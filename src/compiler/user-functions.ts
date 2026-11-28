@@ -84,6 +84,7 @@ import {
     isNativeStructuralView,
     isHandleKind,
     isTypedArrayType,
+    type DataStructField,
     type DataType,
     type DataTypeRegistry,
 } from "./data-types.js";
@@ -357,24 +358,38 @@ function storesReturnedOwners(
                 node,
                 "accessors",
             );
-            return Object.entries(value.recordProperties).every(
-                ([name, member]) => {
-                    if (!carriesCapturedEngineOwner(member, owners))
-                        return true;
-                    const field = fields.find(
-                        (field) => field.sourceName === name,
-                    );
-                    if (!field || field.accessor) return false;
-                    context.dataTypes.requireEngineFieldStorage(field, node);
-                    return storesReturnedOwners(
+            // The fields of the members carrying an owner, up to the first
+            // without a stored one: one replay takes each field's engine
+            // owner (`requireEngineFieldsStorage`) before any is checked.
+            const stored: [Value, DataStructField][] = [];
+            let unstored = false;
+            for (const [name, member] of Object.entries(
+                value.recordProperties,
+            )) {
+                if (!carriesCapturedEngineOwner(member, owners)) continue;
+                const field = fields.find((field) => field.sourceName === name);
+                if (!field || field.accessor) {
+                    unstored = true;
+                    break;
+                }
+                stored.push([member, field]);
+            }
+            context.dataTypes.requireEngineFieldsStorage(
+                stored.map(([, field]) => field),
+                () => node,
+            );
+            return (
+                !unstored &&
+                stored.every(([member, field]) =>
+                    storesReturnedOwners(
                         context,
                         member,
                         field.type,
                         node,
                         seen,
                         owners,
-                    );
-                },
+                    ),
+                )
             );
         }
         case "product":

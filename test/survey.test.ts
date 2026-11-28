@@ -726,6 +726,41 @@ test("a retained record result demands every field's engine owner in one replay"
     assert.deepEqual(report.demands, []);
 });
 
+test("a shared body's returned record demands every field's engine owner in one replay", () => {
+    // `show` lays out `Section` before `makeSection` returns one: the
+    // shared body's return check takes its four elements' owners at once,
+    // not one field per pass.
+    const source = `
+        type Section = ReturnType<typeof makeSection>;
+        let shown = 0;
+        export function show(section: Section): void { if (section.root.isConnected) shown++; }
+        export function makeSection(key: string): { root: HTMLElement; content: HTMLElement; actions: HTMLElement; label: HTMLElement } {
+            const section = document.createElement("section");
+            const label = document.createElement("h3");
+            const content = document.createElement("div");
+            const actions = document.createElement("div");
+            content.appendChild(actions);
+            section.append(label, content);
+            label.textContent = key;
+            return { root: section, content, actions, label };
+        }
+        export function mount(host: HTMLElement): void {
+            const video = makeSection("video");
+            const path = makeSection("path");
+            host.append(video.root, path.root);
+            show(video);
+        }
+        mount(document.body);
+        console.log(shown);
+    `;
+    const { report } = surveySource(source, {
+        fileName: resolve("survey-returned-owners.ts"),
+    });
+    assert.deepEqual(report.refusals, [], listed(report));
+    assert.equal(report.complete, true);
+    assert.equal(report.passes, 2);
+});
+
 test("a refused value return is the calling statement's refusal", () => {
     // `pick` refuses inside its return; the survey must not hand `chosen` a
     // hole, so its declaration refuses at the one site inside `pick`. Its
