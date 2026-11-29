@@ -204,6 +204,19 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     node,
                     "A compound store to an engine property is not spelled yet.",
                 );
+            // A Standard material's diffuse texture, through the setter of
+            // its storage the engine reach prepared: the IR holds a texture
+            // as a `bbl::StoredTexture`, and the reach prepares only the file
+            // one, which it holds.
+            if (object.handle === "material" && name === "diffuseTexture") {
+                const setter = options.prepared.get(value.expression);
+                if (setter === undefined)
+                    return refuse(
+                        node,
+                        "A diffuse texture the engine reach did not prepare.",
+                    );
+                return `bbl::${setter}(${options.engine}, ${object.cpp}, std::get<bbl::FileTexture>(bbl::StoredTexture{${value.cpp}}));`;
+            }
             if (object.handle === "scene" && name === "camera")
                 return sceneCameraAssignmentCpp(object.cpp, value.cpp);
             if (object.handle === "mesh" && name === "material")

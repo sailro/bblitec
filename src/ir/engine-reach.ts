@@ -21,13 +21,21 @@ import { AssetRegistry } from "../compiler/asset-registry.js";
 import { assetPathCpp } from "../compiler/assets.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
 import {
+    defaultTexture2DLoadSettings,
     environmentLoad,
     NO_ENVIRONMENT_OPTIONS,
     registerGltfContainer,
+    texture2DLoadSpelling,
+    textureAddressMode,
+    textureFilter,
+    type Texture2DLoadSettings,
     type EnvironmentLoadOptions,
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
+import { standardDiffuseTexture } from "../compiler/assignments.js";
+import { tableEntry } from "../compiler/table-options.js";
+import { loadTexture2DOptionFields } from "../pinned-address-modes.js";
 import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
 import type {
     IrBlock,
@@ -72,7 +80,8 @@ type Reached =
     | { readonly kind: "light"; readonly value: Value }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     | { readonly kind: "material"; readonly value: Value }
-    | { readonly kind: "asset" };
+    | { readonly kind: "asset" }
+    | { readonly kind: "texture"; readonly storage: "file" };
 
 export function engineReach(
     program: IrProgram,
@@ -223,6 +232,18 @@ export function engineReach(
                 prepared.set(value, assetPathCpp(asset.output));
                 return { kind: "asset" };
             }
+            case "loadTexture2D": {
+                const { value, url } = knownString(call, 1, name);
+                const asset = assetRegistry.registerAsset(url, "texture");
+                prepared.set(
+                    value,
+                    texture2DLoadSpelling(
+                        assetPathCpp(asset.output),
+                        texture2DSettings(argument(call, 2), call.node),
+                    ),
+                );
+                return { kind: "texture", storage: "file" };
+            }
             case "loadEnvironment": {
                 const { value, url } = knownString(call, 1, name);
                 const load = environmentLoad(
@@ -263,7 +284,23 @@ export function engineReach(
         name: string,
         value: Reached | undefined,
         node: ts.Node,
+        stored: IrExpression,
     ): void => {
+        // A Standard material's diffuse slot takes the texture through the
+        // setter of its storage, which emission spells (`prepared`).
+        if (owner?.kind === "material" && name === "diffuseTexture") {
+            if (value?.kind !== "texture")
+                refuse(
+                    node,
+                    "A diffuse texture the engine reach does not know.",
+                );
+            const { setter, features: reached } = standardDiffuseTexture(
+                value.storage,
+            );
+            for (const feature of reached) reachFeature(feature, node);
+            prepared.set(stored, setter);
+            return;
+        }
         if (owner?.kind === "scene" && name === "camera") {
             if (value) owner.camera = value;
             return;
@@ -339,6 +376,7 @@ export function engineReach(
                         value.target.name,
                         stored,
                         value.node,
+                        value.value,
                     );
                 else if (value.target.kind === "local" && stored)
                     values.set(value.target.local, stored);
@@ -466,6 +504,58 @@ export function engineReach(
                 ordered,
             ),
     };
+}
+
+/** `loadTexture2D`'s settings from its options, as generation knows them; refuses others. */
+function texture2DSettings(
+    value: IrExpression | undefined,
+    site: ts.Node,
+): Texture2DLoadSettings {
+    const settings = defaultTexture2DLoadSettings();
+    if (!value) return settings;
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return refuse(
+            value.node,
+            "loadTexture2D's options are not an object generation knows here.",
+        );
+    const fail = (node: ts.Node, message: string): never =>
+        refuse(node, message);
+    for (const [name, field] of Object.entries(known)) {
+        if (!loadTexture2DOptionFields.includes(name))
+            refuse(site, `loadTexture2D has no option ${name}.`);
+        if (
+            name === "minFilter" ||
+            name === "magFilter" ||
+            name === "addressModeU" ||
+            name === "addressModeV"
+        ) {
+            if (typeof field !== "string")
+                refuse(site, `loadTexture2D's ${name} takes a string.`);
+            if (name === "minFilter" || name === "magFilter") {
+                tableEntry({ fail }, textureFilter, field, site);
+                settings[name] = field;
+            } else
+                settings[name] = tableEntry(
+                    { fail },
+                    textureAddressMode,
+                    field,
+                    site,
+                );
+            continue;
+        }
+        if (
+            name !== "mipMaps" &&
+            name !== "invertY" &&
+            name !== "srgb" &&
+            name !== "premultiplyAlpha"
+        )
+            refuse(site, `loadTexture2D's ${name} is not reached yet.`);
+        if (typeof field !== "boolean")
+            refuse(site, `loadTexture2D's ${name} takes a boolean.`);
+        settings[name] = field;
+    }
+    return settings;
 }
 
 /** An object literal's value generation knows. */

@@ -606,6 +606,20 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::load_environment(${scene}, bbl::EnvironmentOptions{${options}})`,
         synchronous: true,
     },
+    /** The file, sampler and upload flags are `texture2DLoadSpelling`'s. */
+    loadTexture2D: {
+        features: ["texture:file"],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: (_engine, [engine, load]) =>
+            `bbl::load_file_texture(${engine}, ${load})`,
+        result: "texture",
+        synchronous: true,
+    },
     createDefaultCamera: {
         features: ["camera:arc-rotate", "camera:default"],
         parameters: [handle("scene")],
