@@ -424,6 +424,47 @@ outer: for (let i = 0, j = i + 1; i < 3; i++) {
     );
 });
 
+test("lowers library bases, run-time keys, constructor values, tagged templates, generators, super reads, static receivers, class expressions, regular expressions and private checks", () => {
+    assertLines(
+        lowered(`class Failure extends Error { constructor(message: string, public code: number) { super(message); } }
+const costs: Record<string, (label: string) => number> = { a: (l) => l.length };
+const key = "a" as string;
+const cost = costs[key]!("xyz");
+const dyn = { [key]: 1, fixed: 2 };
+const Kind = Int16Array;
+const view = new Kind(4);
+function tag(strings: TemplateStringsArray, ...values: number[]): string { return strings.raw.join("|") + values.length; }
+const tagged = tag\`a\${1}b\`;
+function* count(limit: number): Generator<number> { for (let i = 0; i < limit; i++) yield i; yield* [9]; }
+class Base { get label(): string { return "base"; } }
+class Derived extends Base { get label(): string { return super.label + "!"; } }
+class Counter { static total = 0; static bump(): number { return ++this.total; } #secret = 1; static has(o: object): boolean { return #secret in o; } }
+Counter.bump();
+const Shape = class { area(): number { return 1; } };
+const s = new Shape();
+const re = /a+b/gi;
+`),
+        [
+            "class Failure:c0 layout L0 extends library Error construct Failure.constructor@3",
+            "  call(super-library(Error), local(message#18))",
+            '  declare cost#3 = call(keyed-method(local(costs#1), local(key#2)), constant("xyz"))',
+            "  declare dyn#4 = object-members(L2, [local(key#2)]: constant(1), fixed: constant(2))",
+            "  declare view#6 = construct(local(Kind#5), constant(4))",
+            '  declare tagged#7 = tagged-template(value(local(tag#0)), ["a","b"], constant(1))',
+            "function count@2(limit#16: number) -> Generator<number, any, any> generator",
+            "      yield(local(i#17))",
+            "  yield*(array(constant(9)))",
+            '  return binary(+, super-property(Base:c1, label, this), constant("!"))',
+            "  call(function(Counter.bump@10, class(Counter:c3)))",
+            "  return update(prefix ++, property(this, total))",
+            "  return has-private(Counter:c3, #secret, local(o#22))",
+            "  declare Shape#11 = class(Shape:c4)",
+            "  declare s#12 = new(Shape:c4)",
+            "  declare re#13 = regexp(/a+b/gi)",
+        ],
+    );
+});
+
 test("lowers async functions and awaits, the entry's top-level await included", () => {
     assertLines(
         lowered(`async function load(): Promise<number> {
@@ -524,10 +565,10 @@ test("refuses what it does not lower, at the construct's site", () => {
         column: number,
     ][] = [
         [
-            'let k = "a";\nconst o = { [k]: 1 };',
-            "a computed key that is no literal",
+            'let k = "a";\nclass A { [k](): number { return 1; } }',
+            "a class member with a computed name",
             2,
-            13,
+            11,
         ],
         [
             "class A { static get x(): number { return 1; } }",
@@ -536,10 +577,10 @@ test("refuses what it does not lower, at the construct's site", () => {
             11,
         ],
         [
-            "class A { m(): number { return 1; } }\nclass B extends A { m(): number { return super.m.length; } }",
-            "a `super` member access",
+            "class A { static m(): number { return 1; } }\nclass B extends A { static n(): number { return super.m(); } }",
+            "a `super` member outside an instance member of a class extending a program class",
             2,
-            42,
+            49,
         ],
         [
             "const enum E { A }\nconst e = E;",
@@ -547,10 +588,10 @@ test("refuses what it does not lower, at the construct's site", () => {
             2,
             11,
         ],
-        ["const r = /a/;", "a regular expression", 1, 11],
+        ["namespace N { export const x = 1; }", "a namespace", 1, 1],
         [
-            "function* g(): Generator<number> { yield 1; }",
-            "a generator function",
+            "async function* g(): AsyncGenerator<number> { yield 1; }",
+            "an async generator function",
             1,
             1,
         ],
@@ -561,12 +602,7 @@ test("refuses what it does not lower, at the construct's site", () => {
             2,
             6,
         ],
-        [
-            "class A {\n    static n = 1;\n    static m(): number { return this.n; }\n}",
-            "`this` in a static method",
-            3,
-            33,
-        ],
+        ["const make = () => class {};", "a class expression", 1, 20],
         [
             'import { createEngine } from "@babylonjs/lite";\nvoid createEngine;',
             "an import of a package module",

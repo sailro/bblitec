@@ -2841,6 +2841,11 @@ export function isGeneratorFunction(node: ts.Node): boolean {
     return kind === "generator" || kind === "async generator";
 }
 
+/** Whether a `yield` is `yield*`, handing on another iterable's values. */
+export function yieldDelegates(node: ts.YieldExpression): boolean {
+    return node.asteriskToken !== undefined;
+}
+
 /**
  * Whether `node` itself suspends its activation: an `await`, a `for await`
  * loop (every step awaits) and, when asked, a generator's `yield`.

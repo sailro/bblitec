@@ -52,11 +52,13 @@ import {
     patternSlots,
     propertyKey,
     refuseProtoSetter,
+    regularExpressionParts,
     selectionArms,
     sourceFunctionName,
     thisMember,
     unwrapExpression,
     writeSites,
+    yieldDelegates,
     updateStep,
     variableKind,
     type ObjectMember,
@@ -246,6 +248,7 @@ class Frontend {
             this.shell("entry", entry, {
                 returnType: this.checker.getVoidType(),
                 async: false,
+                generator: false,
             }),
             undefined,
         );
@@ -353,6 +356,7 @@ class Frontend {
         options: {
             readonly returnType: ts.Type;
             readonly async: boolean;
+            readonly generator: boolean;
             readonly owner?: IrClass;
         },
     ): Mutable<IrFunction> {
@@ -366,6 +370,7 @@ class Frontend {
             body: { statements: [] },
             returnType: options.returnType,
             async: options.async,
+            generator: options.generator,
             ...(options.owner ? { owner: options.owner } : {}),
         };
         this.functions.push(ir);
@@ -401,8 +406,8 @@ class Frontend {
      * queued to lower once the enclosing body has.
      */
     private functionOf(declaration: FunctionLike, owner?: IrClass): IrFunction {
-        if (isGeneratorFunction(declaration))
-            this.fail(declaration, "a generator function");
+        if (isGeneratorFunction(declaration) && isAsyncFunction(declaration))
+            this.fail(declaration, "an async generator function");
         const known = this.functionsByDeclaration.get(declaration);
         if (known) return known;
         const signature = this.checker.getSignatureFromDeclaration(declaration);
@@ -414,22 +419,16 @@ class Frontend {
                     ? this.checker.getReturnTypeOfSignature(signature)
                     : this.checker.getVoidType(),
                 async: isAsyncFunction(declaration),
+                generator: isGeneratorFunction(declaration),
                 ...(owner ? { owner } : {}),
             },
         );
         const parent = this.current;
         parent.pending.push(() => {
             const state = this.state(ir, parent);
-            // A function other than an arrow reads its own `this`; a static
-            // method's is the class it is called on, which its direct call
-            // does not pass.
-            if (
-                !ts.isArrowFunction(declaration) &&
-                !(
-                    ts.isMethodDeclaration(declaration) &&
-                    isStaticMember(declaration)
-                )
-            )
+            // A function other than an arrow reads its own `this`: a static
+            // method's is the class it is called on.
+            if (!ts.isArrowFunction(declaration))
                 this.thisStates.set(declaration, state);
             this.within(state, () => this.functionBody(declaration, ir));
             this.finish(state);
@@ -754,7 +753,8 @@ class Frontend {
         const scoped = isBlockScopedVariable(list);
         for (const declaration of list.declarations) {
             const value = declaration.initializer
-                ? this.expression(declaration.initializer)
+                ? (this.boundClass(declaration, out) ??
+                  this.expression(declaration.initializer))
                 : undefined;
             if (scoped)
                 this.bindName(declaration.name, value, out, true, declaration);
@@ -1278,13 +1278,44 @@ class Frontend {
 
     // ---- classes ----------------------------------------------------------
 
-    private classDeclaration(
-        declaration: ts.ClassDeclaration,
+    /**
+     * `const C = class { … }`: the class declared where the binding is,
+     * the binding holding it (its name the class's when it has none).
+     */
+    private boundClass(
+        declaration: ts.VariableDeclaration,
         out: IrStatement[],
-    ): void {
-        const name = declaration.name?.text ?? "default";
+    ): IrExpression | undefined {
+        const initializer = declaration.initializer;
+        const literal = initializer && unwrapExpression(initializer);
+        if (
+            !initializer ||
+            !literal ||
+            !ts.isClassExpression(literal) ||
+            !ts.isIdentifier(declaration.name) ||
+            variableKind(declaration) !== "const"
+        )
+            return undefined;
+        const irClass = this.classDeclaration(
+            literal,
+            out,
+            literal.name?.text ?? declaration.name.text,
+        );
+        return this.at(initializer, { kind: "class", class: irClass });
+    }
+
+    private classDeclaration(
+        declaration: ts.ClassLikeDeclaration,
+        out: IrStatement[],
+        name = declaration.name?.text ?? "default",
+    ): IrClass {
         const heritage = classBaseExpression(declaration);
-        const base = heritage ? this.baseClass(heritage) : undefined;
+        const libraryBase =
+            heritage && libraryGlobal(this.checker, heritage.expression);
+        const base =
+            heritage && libraryBase === undefined
+                ? this.baseClass(heritage)
+                : undefined;
         const fields: IrField[] = base ? [...base.layout.fields] : [];
         const addField = (
             key: ts.PropertyName | ts.BindingName,
@@ -1330,6 +1361,7 @@ class Frontend {
             name,
             declaration,
             ...(base ? { base } : {}),
+            ...(libraryBase ? { libraryBase } : {}),
             layout,
             methods,
             accessors,
@@ -1415,6 +1447,7 @@ class Frontend {
                     : {}),
             });
         }
+        return irClass;
     }
 
     private memberName(
@@ -1532,7 +1565,7 @@ class Frontend {
         if (!base)
             this.fail(
                 heritage,
-                "a class extending what is no program class declared before it",
+                "a class extending what is neither a program class declared before it nor a library class",
                 heritage.expression.getText(),
             );
         return base;
@@ -1544,7 +1577,7 @@ class Frontend {
      * properties in declaration order, then the rest of its body.
      */
     private constructorOf(
-        declaration: ts.ClassDeclaration,
+        declaration: ts.ClassLikeDeclaration,
         irClass: IrClass,
         constructor: ts.ConstructorDeclaration | undefined,
         instanceFields: readonly ts.PropertyDeclaration[],
@@ -1557,8 +1590,14 @@ class Frontend {
         const ir = this.shell(`${irClass.name}.constructor`, site, {
             returnType: signature
                 ? this.checker.getReturnTypeOfSignature(signature)
-                : this.checker.getTypeAtLocation(declaration),
+                : // A class expression's type is its constructor's; a declaration's its instance's.
+                  (this.checker
+                      .getTypeAtLocation(declaration)
+                      .getConstructSignatures()[0]
+                      ?.getReturnType() ??
+                  this.checker.getTypeAtLocation(declaration)),
             async: false,
+            generator: false,
             owner: irClass,
         });
         const parent = this.current;
@@ -1600,7 +1639,8 @@ class Frontend {
                             });
                 };
                 if (!constructor) {
-                    if (irClass.base) {
+                    const superCallee = this.superConstructor(irClass);
+                    if (superCallee) {
                         const args = this.newLocal(
                             "args",
                             declaration,
@@ -1612,7 +1652,7 @@ class Frontend {
                             kind: "expression",
                             value: this.at(declaration, {
                                 kind: "call",
-                                callee: { kind: "super", class: irClass.base },
+                                callee: superCallee,
                                 arguments: [
                                     {
                                         value: this.read(args, declaration),
@@ -1631,7 +1671,7 @@ class Frontend {
                 const body = constructor.body!.statements;
                 this.hoistVars(body, out);
                 this.hoistFunctions(body, out);
-                if (!irClass.base) {
+                if (!this.superConstructor(irClass)) {
                     state.thisAt = out.length;
                     initialize();
                     for (const statement of body)
@@ -1703,8 +1743,20 @@ class Frontend {
             this.checker,
             node,
         )?.valueDeclaration;
-        if (!declaration || !ts.isClassLike(declaration)) return undefined;
-        const irClass = this.classesByDeclaration.get(declaration);
+        // `const C = class { … }` names its class too.
+        const initializer =
+            declaration &&
+            ts.isVariableDeclaration(declaration) &&
+            variableKind(declaration) === "const" &&
+            declaration.initializer
+                ? unwrapExpression(declaration.initializer)
+                : undefined;
+        const site =
+            initializer && ts.isClassExpression(initializer)
+                ? initializer
+                : declaration;
+        if (!site || !ts.isClassLike(site)) return undefined;
+        const irClass = this.classesByDeclaration.get(site);
         if (!irClass)
             this.fail(node, "a class used before its declaration", node.text);
         return irClass;
@@ -1856,10 +1908,21 @@ class Frontend {
             });
         }
         if (ts.isClassExpression(node)) this.fail(node, "a class expression");
-        if (ts.isRegularExpressionLiteral(node))
-            this.fail(node, "a regular expression");
+        if (ts.isRegularExpressionLiteral(node)) {
+            const parts = regularExpressionParts(node);
+            if (!parts) this.fail(node, "a regular expression it cannot read");
+            return this.at(node, { kind: "regexp", ...parts });
+        }
         if (ts.isTaggedTemplateExpression(node))
-            this.fail(node, "a tagged template");
+            return this.taggedTemplate(node);
+        if (ts.isYieldExpression(node))
+            return this.at(node, {
+                kind: "yield",
+                ...(node.expression
+                    ? { value: this.expression(node.expression) }
+                    : {}),
+                delegate: yieldDelegates(node),
+            });
         const removed = writeSites(node).find((site) => site.kind === "delete");
         if (removed) {
             const target = this.place(removed.target);
@@ -1994,7 +2057,9 @@ class Frontend {
         if (
             !members.some(
                 (member) =>
-                    member.kind === "spread" || member.kind === "accessor",
+                    member.kind === "spread" ||
+                    member.kind === "accessor" ||
+                    (member.kind !== "proto" && member.key === undefined),
             )
         ) {
             const fields: IrField[] = [];
@@ -2035,6 +2100,19 @@ class Frontend {
                 result.push({
                     kind: "spread",
                     value: this.expression(member.node.expression),
+                });
+                continue;
+            }
+            // A key only the run time knows sets what its value names.
+            if (
+                member.key === undefined &&
+                member.kind !== "accessor" &&
+                ts.isComputedPropertyName(member.node.name)
+            ) {
+                result.push({
+                    kind: "keyed",
+                    key: this.expression(member.node.name.expression),
+                    value: value(member),
                 });
                 continue;
             }
@@ -2091,8 +2169,15 @@ class Frontend {
     private access(
         node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
     ): IrExpression {
-        if (node.expression.kind === ts.SyntaxKind.SuperKeyword)
-            this.fail(node, "a `super` member access");
+        if (node.expression.kind === ts.SyntaxKind.SuperKeyword) {
+            const { owner, name } = this.superMember(node);
+            return this.at(node, {
+                kind: "super-property",
+                class: owner,
+                name,
+                receiver: this.thisExpression(node.expression),
+            });
+        }
         const globals = (expression: ts.Expression): string | undefined =>
             libraryGlobal(this.checker, expression);
         const members = (at: ts.Node) => namedMember(this.checker, at);
@@ -2230,6 +2315,26 @@ class Frontend {
                 value: this.expression(node.right),
             });
         }
+        // `#x in o`: a brand check, not a property key.
+        if (text === "in" && ts.isPrivateIdentifier(node.left)) {
+            const declaration = declaredSymbol(this.checker, node.left)
+                ?.valueDeclaration?.parent;
+            const owner =
+                declaration && ts.isClassLike(declaration)
+                    ? this.classesByDeclaration.get(declaration)
+                    : undefined;
+            if (!owner)
+                this.fail(
+                    node,
+                    "a private name check of a class it cannot find",
+                );
+            return this.at(node, {
+                kind: "has-private",
+                class: owner,
+                name: node.left.text,
+                object: this.expression(node.right),
+            });
+        }
         if (text === ",")
             return this.at(node, {
                 kind: "sequence",
@@ -2263,15 +2368,16 @@ class Frontend {
     private call(node: ts.CallExpression): IrExpression {
         const callee = unwrapExpression(node.expression);
         if (callee.kind === ts.SyntaxKind.SuperKeyword) {
-            const base = this.current.ir.owner?.base;
-            if (!base)
+            const owner = this.current.ir.owner;
+            const superCallee = owner && this.superConstructor(owner);
+            if (!superCallee)
                 this.fail(
                     node,
                     "a `super(...)` call outside a derived constructor",
                 );
             return this.at(node, {
                 kind: "call",
-                callee: { kind: "super", class: base },
+                callee: superCallee,
                 arguments: this.arguments(node.arguments),
                 optional: false,
             });
@@ -2346,8 +2452,22 @@ class Frontend {
                 optional: false,
             };
         const member = namedMember(this.checker, callee);
-        if (!member)
-            this.fail(callee, "a call through a key only the run time knows");
+        if (!member) {
+            if (!ts.isElementAccessExpression(callee))
+                this.fail(
+                    callee,
+                    "a call through a key only the run time knows",
+                );
+            return {
+                callee: {
+                    kind: "keyed-method",
+                    receiver: this.expression(callee.expression),
+                    key: this.expression(callee.argumentExpression),
+                    optional: receiverOptional,
+                },
+                optional,
+            };
+        }
         const declarations =
             accessedPropertySymbol(this.checker, callee)?.declarations ?? [];
         const library = declarations.filter(declarationInDefaultLibrary);
@@ -2383,7 +2503,19 @@ class Frontend {
                 );
             return found.method
                 ? {
-                      callee: { kind: "function", function: found.method },
+                      callee: {
+                          kind: "function",
+                          function: found.method,
+                          // A static method reading `this` reads the class it is called on.
+                          ...(readsOwnThis(found.method.declaration)
+                              ? {
+                                    receiver: this.at(callee.expression, {
+                                        kind: "class",
+                                        class: irClass,
+                                    }),
+                                }
+                              : {}),
+                      },
                       optional: false,
                   }
                 : {
@@ -2407,7 +2539,21 @@ class Frontend {
 
     /** `super.m` called in an instance member: its class's base's `m`, on `this`. */
     private superMethod(callee: MemberAccess): IrCallee {
-        const member = thisMember(callee);
+        const { owner, name } = this.superMember(callee);
+        return {
+            kind: "super-method",
+            class: owner,
+            name,
+            receiver: this.thisExpression(callee.expression),
+        };
+    }
+
+    /** The base class and key a `super.name` in an instance member reads. */
+    private superMember(access: MemberAccess): {
+        owner: IrClass;
+        name: string;
+    } {
+        const member = thisMember(access);
         const owner =
             member &&
             ts.isClassLike(member.parent) &&
@@ -2416,21 +2562,66 @@ class Frontend {
                 : undefined;
         if (!owner)
             this.fail(
-                callee,
-                "a `super` method call outside an instance member",
+                access,
+                "a `super` member outside an instance member of a class extending a program class",
             );
-        const name = namedMember(this.checker, callee)?.name;
+        const name = namedMember(this.checker, access)?.name;
         if (name === undefined)
             this.fail(
-                callee,
-                "a `super` method call through a key only the run time knows",
+                access,
+                "a `super` member read by a key only the run time knows",
             );
-        return {
-            kind: "super-method",
-            class: owner,
-            name,
-            receiver: this.thisExpression(callee.expression),
-        };
+        return { owner, name };
+    }
+
+    /** What `super(...)` runs in a class's constructor: its program base's or its library base's. */
+    private superConstructor(irClass: IrClass): IrCallee | undefined {
+        if (irClass.base) return { kind: "super", class: irClass.base };
+        return irClass.libraryBase === undefined
+            ? undefined
+            : { kind: "super-library", name: irClass.libraryBase };
+    }
+
+    /**
+     * A tagged template: the tag's call with the site's strings and the
+     * values. A member tag is called on its object, a library static
+     * (`String.raw`) is its intrinsic.
+     */
+    private taggedTemplate(node: ts.TaggedTemplateExpression): IrExpression {
+        const template = node.template;
+        const spans = ts.isNoSubstitutionTemplateLiteral(template)
+            ? []
+            : template.templateSpans;
+        const head = ts.isNoSubstitutionTemplateLiteral(template)
+            ? template
+            : template.head;
+        const literals = [head, ...spans.map((span) => span.literal)];
+        const tag = unwrapExpression(node.tag);
+        const library = libraryStaticMember(this.checker, tag);
+        const member = isMemberAccess(tag)
+            ? namedMember(this.checker, tag)
+            : undefined;
+        const callee: IrCallee = library
+            ? {
+                  kind: "intrinsic",
+                  name: `${library.owner}.${library.name}`,
+                  optional: false,
+              }
+            : member
+              ? {
+                    kind: "method",
+                    receiver: this.expression(member.expression),
+                    name: member.name,
+                    optional: false,
+                }
+              : { kind: "value", value: this.expression(node.tag) };
+        return this.at(node, {
+            kind: "tagged-template",
+            callee,
+            strings: literals.map((literal) => literal.text),
+            raw: literals.map((literal) => literal.rawText ?? literal.text),
+            values: spans.map((span) => this.expression(span.expression)),
+        });
     }
 
     /** `Array.prototype.push`: the library prototype method a call on a value runs. */
@@ -2468,11 +2659,11 @@ class Frontend {
             });
         const irClass = this.namedClass(target);
         if (!irClass)
-            this.fail(
-                node,
-                "a construction of what is no program class",
-                target.getText(),
-            );
+            return this.at(node, {
+                kind: "construct",
+                target: this.expression(node.expression),
+                arguments: args,
+            });
         return this.at(node, { kind: "new", class: irClass, arguments: args });
     }
 }
@@ -2490,6 +2681,16 @@ function isPattern(
 ): node is ts.ObjectLiteralExpression | ts.ArrayLiteralExpression {
     return (
         ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)
+    );
+}
+
+/** Whether a function's body reads its own `this` (an arrow's in it included). */
+function readsOwnThis(declaration: ts.Node): boolean {
+    return someAnalysisNode(
+        declaration,
+        (node) =>
+            node.kind === ts.SyntaxKind.ThisKeyword &&
+            thisMember(node) === declaration,
     );
 }
 

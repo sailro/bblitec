@@ -133,6 +133,7 @@ class IrBuilder {
             body: { statements: [] },
             returnType,
             async,
+            generator: false,
             ...(owner ? { owner } : {}),
         };
         this.functions.push(fn);
