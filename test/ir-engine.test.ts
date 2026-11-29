@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import type ts from "typescript";
+import { compileSource } from "../src/compiler.js";
+import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
+import { lowerIrSource } from "../src/ir/compile.js";
 import { engineCallName, engineStage } from "../src/ir/engine.js";
 import {
     engineEmission,
@@ -91,8 +95,8 @@ test("settles the entry wrapper's engine awaits and erases the canvas and its in
     const { facts, dump } = staged(scene2);
     assert.equal(facts.engine, true);
     assert.equal(facts.entryWrapper?.name, "main");
-    assert.equal(facts.settledAwaits, 3);
-    assert.equal(facts.erasedBrowser, 7);
+    assert.equal(facts.settledAwaits.length, 3);
+    assert.equal(facts.erasedBrowser.length, 4);
     assert.equal(facts.engineLocal?.name, "engine");
     assertLines(dump, [
         "  call(function(main@1))",
@@ -238,4 +242,27 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         "bblscene::bbl_register_scene(v_scene);",
         "bbl::start_engine(v_engine);",
     ]);
+});
+
+test("records scene 2's features, scene records and adaptations as the entry compiler does", () => {
+    const fileName = "corpus/babylon-lite/lab/lite/src/lite/scene2.ts";
+    const source = readFileSync(fileName, "utf8");
+    const current = compileSource(source, { fileName });
+    const lowered = lowerIrSource(source, { fileName });
+    // The manifest without the C++, which the emitter spells.
+    const result = projectCompileResult({
+        ...lowered.parts,
+        render: () => ({
+            cpp: "",
+            files: new Map(),
+            sourceUnits: [{ source: fileName, path: "main.cpp" }],
+        }),
+    });
+    result.manifest.inputs = lowered.inputs;
+    assert.deepEqual(result.manifest, current.manifest);
+    assert.deepEqual(
+        Object.keys(result.manifest),
+        Object.keys(current.manifest),
+    );
+    assert.equal(result.cmake, current.cmake);
 });
