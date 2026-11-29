@@ -1,17 +1,30 @@
-import type ts from "typescript";
+import ts from "typescript";
+import { CompilerSymbols } from "../compiler/symbols.js";
+import { executedModuleReference } from "../compiler/assets.js";
+import { unwrapExpression } from "../compiler/syntax.js";
+import { registerNodeMaterial } from "../compiler/node-material.js";
 import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
-import type { CompileAsset, Feature, Value } from "../compiler/types.js";
+import type {
+    CompileAsset,
+    CompiledNodeMaterial,
+    Feature,
+    Value,
+} from "../compiler/types.js";
 import {
     engineOperation,
+    nodeMaterialCreation,
     recordMeshMaterial,
     recordSceneLight,
 } from "../engine-operations.js";
 import {
     engineCallName,
     generationValue,
+    generationDocument,
+    unsettledAwait,
+    unview,
     UNKNOWN_AT_GENERATION,
     type EngineFacts,
     type GenerationValue,
@@ -20,13 +33,29 @@ import { AssetRegistry } from "../compiler/asset-registry.js";
 import { assetPathCpp } from "../compiler/assets.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
 import {
+    defaultTexture2DLoadSettings,
     environmentLoad,
     NO_ENVIRONMENT_OPTIONS,
     registerGltfContainer,
+    texture2DLoadSpelling,
+    textureAddressMode,
+    textureFilter,
+    type Texture2DLoadSettings,
     type EnvironmentLoadOptions,
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
+import { standardDiffuseTexture } from "../compiler/assignments.js";
+import {
+    decidePbrMaterialOptions,
+    PBR_MATERIAL_OPTION_NAMES,
+    PBR_WHITE_FALLBACK_CPP,
+    pbrMaterialOptionsCpp,
+    type PbrMaterialOptionValues,
+} from "../compiler/intrinsics/material-options.js";
+import { floatLiteral } from "../cpp-literals.js";
+import { tableEntry } from "../compiler/table-options.js";
+import { loadTexture2DOptionFields } from "../pinned-address-modes.js";
 import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
 import type {
     IrBlock,
@@ -37,7 +66,7 @@ import type {
     IrStatement,
 } from "./model.js";
 import { refuse } from "./refusal.js";
-import { walker } from "./walk.js";
+import { walkFunction, walker } from "./walk.js";
 
 /**
  * What an IR engine program reaches: its features (with their first sites)
@@ -71,13 +100,15 @@ type Reached =
     | { readonly kind: "light"; readonly value: Value }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     | { readonly kind: "material"; readonly value: Value }
-    | { readonly kind: "asset" };
+    | { readonly kind: "asset" }
+    | { readonly kind: "texture"; readonly storage: "file" };
 
 export function engineReach(
     program: IrProgram,
     facts: EngineFacts,
     sourceFile: ts.SourceFile,
     options: EntryOptions,
+    checker: ts.TypeChecker,
 ): EngineReach {
     const fileName = options.fileName;
     const features = new Set<Feature>(["core"]);
@@ -141,6 +172,172 @@ export function engineReach(
     };
     const values = new Map<IrLocal, Reached>();
     let scenes = 0;
+    const symbols = new CompilerSymbols(checker);
+    /**
+     * `createPbrMaterial`'s props as values generation knows: its textures
+     * the program's own, attached after creation; the props whose settings
+     * the emission does not finish yet refuse.
+     */
+    const pbrMaterialValues = (
+        props: IrExpression,
+    ): PbrMaterialOptionValues => {
+        const object = unview(props);
+        if (object.kind !== "object")
+            return refuse(
+                props.node,
+                "createPbrMaterial's props are not an object literal here.",
+            );
+        const field = (name: string) => objectField(props, name);
+        for (const option of object.layout.fields) {
+            if (
+                !(PBR_MATERIAL_OPTION_NAMES as readonly string[]).includes(
+                    option.name,
+                )
+            )
+                refuse(
+                    props.node,
+                    `createPbrMaterial has no reached option '${option.name}'.`,
+                );
+            if (PBR_OPTIONS_NOT_REACHED.includes(option.name))
+                refuse(
+                    props.node,
+                    `createPbrMaterial's '${option.name}' is not reached by the IR pipeline yet.`,
+                );
+        }
+        for (const name of ["baseColorTexture", "ormTexture"]) {
+            const texture = field(name);
+            // Held in a local, the texture is made before the material, as
+            // the props evaluate before the call.
+            if (
+                texture &&
+                (unview(texture).kind !== "local" ||
+                    expression(texture)?.kind !== "texture")
+            )
+                refuse(
+                    texture.node,
+                    `createPbrMaterial's ${name} is a texture the engine reach does not know.`,
+                );
+        }
+        const number = (name: string) => {
+            const value = field(name);
+            if (!value) return undefined;
+            const known = generationValue(value);
+            if (typeof known !== "number" || !Number.isFinite(known))
+                return refuse(
+                    value.node,
+                    `createPbrMaterial's ${name} is a finite number generation knows here.`,
+                );
+            return { cpp: floatLiteral(known), value: known };
+        };
+        const flag = (name: string) => {
+            const value = field(name);
+            if (!value) return undefined;
+            const known = generationValue(value);
+            if (typeof known !== "boolean")
+                return refuse(
+                    value.node,
+                    `createPbrMaterial's ${name} is a boolean generation knows here.`,
+                );
+            return known;
+        };
+        const doubleSided = flag("doubleSided");
+        return {
+            hasBaseColorTexture: field("baseColorTexture") !== undefined,
+            metallicFactor: number("metallicFactor"),
+            roughnessFactor: number("roughnessFactor"),
+            directIntensity: number("directIntensity"),
+            environmentIntensity: undefined,
+            environmentIntensityProperty: undefined,
+            alpha: number("alpha"),
+            alphaBlend: flag("alphaBlend") ?? false,
+            reflectance: number("reflectance"),
+            occlusionStrength: number("occlusionStrength"),
+            metallicF0Factor: number("_metallicF0Factor"),
+            doubleSided:
+                doubleSided === undefined
+                    ? undefined
+                    : doubleSided
+                      ? "true"
+                      : "false",
+            enableSpecularAA: flag("enableSpecularAA") ?? false,
+            usePhysicalLightFalloff: flag("usePhysicalLightFalloff") ?? true,
+        };
+    };
+    /**
+     * A node material's graph from its options: an inline JSON string, or
+     * the module export generation runs (`executedModuleReference`). The
+     * options the reach does not follow yet (textures, shadow generators,
+     * a block loader) refuse.
+     */
+    const nodeMaterialDocument = (
+        bag: IrExpression | undefined,
+        site: ts.Node,
+    ): CompiledNodeMaterial => {
+        const object = bag && unview(bag);
+        if (object?.kind !== "object")
+            return refuse(
+                bag?.node ?? site,
+                "A node material requires its graph through an inline 'json' option.",
+            );
+        let json: IrExpression | undefined;
+        let hasInstances: boolean | undefined;
+        for (const [index, field] of object.layout.fields.entries()) {
+            const value = object.fields[index];
+            if (!value) continue;
+            if (field.name === "json") json = value;
+            else if (field.name === "hasInstances") {
+                const known = generationValue(value);
+                if (typeof known !== "boolean")
+                    refuse(
+                        value.node,
+                        "A node material's hasInstances flag is a static boolean.",
+                    );
+                hasInstances = known;
+            } else
+                refuse(
+                    value.node,
+                    `A node material's '${field.name}' option is not reached yet.`,
+                );
+        }
+        if (!json)
+            return refuse(
+                object.node,
+                "A node material requires its graph through 'json'.",
+            );
+        const common = {
+            textureNames: [],
+            shadowLights: [],
+            ...(hasInstances === undefined ? {} : { hasInstances }),
+        };
+        const document = generationDocument(json);
+        const graph: unknown =
+            typeof document === "string" ? JSON.parse(document) : document;
+        if (graph !== UNKNOWN_AT_GENERATION) {
+            if (!isPlainRecord(graph))
+                refuse(
+                    json.node,
+                    "A node material JSON document must be an object.",
+                );
+            return { kind: "literal", graph, ...common };
+        }
+        const reference = ts.isExpression(json.node)
+            ? executedModuleReference(
+                  {
+                      symbols,
+                      options,
+                      unwrap: (expression) => unwrapExpression(expression),
+                      fail: (node, message) => refuse(node, message),
+                  },
+                  json.node,
+              )
+            : undefined;
+        if (!reference)
+            return refuse(
+                json.node,
+                "A node material graph must be a static JSON string or a module export this compiler can run at generation.",
+            );
+        return { kind: "module", ...reference, ...common };
+    };
 
     /** The argument at `index` of an engine call, when it is passed. */
     const argument = (
@@ -221,6 +418,75 @@ export function engineReach(
                 prepared.set(value, assetPathCpp(asset.output));
                 return { kind: "asset" };
             }
+            case "createSolidTexture2D":
+                return { kind: "texture", storage: "file" };
+            case "createPbrMaterial": {
+                const props = argument(call, 0);
+                if (!props)
+                    return refuse(
+                        call.node,
+                        "createPbrMaterial takes its props.",
+                    );
+                const decided = decidePbrMaterialOptions(
+                    sceneManifest,
+                    pbrMaterialValues(props),
+                );
+                const texture = (name: string) =>
+                    objectField(props, name) === undefined
+                        ? PBR_WHITE_FALLBACK_CPP
+                        : undefined;
+                prepared.set(
+                    props,
+                    pbrMaterialOptionsCpp(
+                        decided,
+                        texture("baseColorTexture"),
+                        texture("ormTexture"),
+                    ),
+                );
+                return {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        scenePbrMaterialIndex: decided.scenePbrMaterialIndex,
+                    },
+                };
+            }
+            case "parseNodeMaterialFromSnippet": {
+                sceneManifest.recordSceneMaterialSlot();
+                if (generationValue(argument(call, 1) ?? call) !== "")
+                    refuse(
+                        call.node,
+                        "A node material snippet id fetches the graph from the snippet server at load; pass the graph through 'json' instead.",
+                    );
+                const options = argument(call, 2);
+                const index = registerNodeMaterial(
+                    sceneManifest,
+                    nodeMaterialDocument(options, call.node),
+                );
+                if (options)
+                    prepared.set(options, nodeMaterialCreation(index, ""));
+                return {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        nodeMaterialIndex: index,
+                    },
+                };
+            }
+            case "loadTexture2D": {
+                const { value, url } = knownString(call, 1, name);
+                const asset = assetRegistry.registerAsset(url, "texture");
+                prepared.set(
+                    value,
+                    texture2DLoadSpelling(
+                        assetPathCpp(asset.output),
+                        texture2DSettings(argument(call, 2), call.node),
+                    ),
+                );
+                return { kind: "texture", storage: "file" };
+            }
             case "loadEnvironment": {
                 const { value, url } = knownString(call, 1, name);
                 const load = environmentLoad(
@@ -261,7 +527,23 @@ export function engineReach(
         name: string,
         value: Reached | undefined,
         node: ts.Node,
+        stored: IrExpression,
     ): void => {
+        // A Standard material's diffuse slot takes the texture through the
+        // setter of its storage, which emission spells (`prepared`).
+        if (owner?.kind === "material" && name === "diffuseTexture") {
+            if (value?.kind !== "texture")
+                refuse(
+                    node,
+                    "A diffuse texture the engine reach does not know.",
+                );
+            const { setter, features: reached } = standardDiffuseTexture(
+                value.storage,
+            );
+            for (const feature of reached) reachFeature(feature, node);
+            prepared.set(stored, setter);
+            return;
+        }
         if (owner?.kind === "scene" && name === "camera") {
             if (value) owner.camera = value;
             return;
@@ -302,7 +584,26 @@ export function engineReach(
                         body(value.callee.function);
                         return undefined;
                     }
-                    refuseNestedEngine(value);
+                    // A program function running engine operations, called
+                    // here in the order the program runs: followed, its
+                    // parameters bound to what its arguments reached.
+                    if (
+                        value.callee.kind === "function" &&
+                        engineFunctions.running.has(value.callee.function)
+                    )
+                        return follow(
+                            value.callee.function,
+                            value.arguments.map((argument) => {
+                                if (argument.spread)
+                                    refuse(
+                                        argument.value.node,
+                                        "A spread argument of a function the engine reach follows.",
+                                    );
+                                return expression(argument.value);
+                            }),
+                            value.node,
+                        );
+                    refuseNestedEngine(value, engineFunctions);
                     return undefined;
                 }
                 const args = value.arguments.map((argument) =>
@@ -318,32 +619,97 @@ export function engineReach(
                         value.target.name,
                         stored,
                         value.node,
+                        value.value,
                     );
                 else if (value.target.kind === "local" && stored)
                     values.set(value.target.local, stored);
                 return stored;
             }
             default:
-                refuseNestedEngine(value);
+                refuseNestedEngine(value, engineFunctions);
                 return undefined;
         }
     };
 
-    const statement = (each: IrStatement): void => {
+    /** A statement in run order; a `return`'s value is what it returns. */
+    const statement = (
+        each: IrStatement,
+    ): { returned: Reached | undefined } | undefined => {
         if (each.kind === "expression") expression(each.value);
         else if (each.kind === "declare") {
             const reached = each.initializer && expression(each.initializer);
             if (reached) values.set(each.local, reached);
-        } else refuseNestedEngine({ statements: [each] });
+        } else if (each.kind === "return")
+            return { returned: each.value && expression(each.value) };
+        else refuseNestedEngine({ statements: [each] }, engineFunctions);
+        return undefined;
     };
-    const body = (fn: IrFunction): void => {
-        for (const each of fn.body.statements) statement(each);
+    /** A function's body in run order; what its last statement, a `return`, returns. */
+    const body = (fn: IrFunction): Reached | undefined => {
+        const statements = fn.body.statements;
+        for (const [index, each] of statements.entries()) {
+            const result = statement(each);
+            if (!result) continue;
+            if (index !== statements.length - 1)
+                refuseNestedEngine(
+                    { statements: statements.slice(index + 1) },
+                    engineFunctions,
+                );
+            return result.returned;
+        }
+        return undefined;
+    };
+    const followed = new Set<IrFunction>();
+    const following = new Set<IrFunction>();
+    const follow = (
+        fn: IrFunction,
+        args: readonly (Reached | undefined)[],
+        site: ts.Node,
+    ): Reached | undefined => {
+        if (following.has(fn))
+            return refuse(
+                site,
+                "A recursive function running engine operations is not reached yet.",
+            );
+        for (const [index, parameter] of fn.parameters.entries()) {
+            if (parameter.rest || parameter.initializer)
+                refuse(
+                    parameter.local.declaration,
+                    "A rest or defaulted parameter of a function the engine reach follows is not reached yet.",
+                );
+            const reached = args[index];
+            if (reached) values.set(parameter.local, reached);
+            else values.delete(parameter.local);
+        }
+        following.add(fn);
+        followed.add(fn);
+        try {
+            return body(fn);
+        } finally {
+            following.delete(fn);
+        }
+    };
+    const running = functionsRunningEngine(program);
+    const engineFunctions: EngineFunctions = {
+        running,
+        pending: new Map(
+            [...running].flatMap((fn) => {
+                const pending = fn.async
+                    ? unsettledAwait(fn, checker)
+                    : undefined;
+                return pending ? [[fn, pending] as const] : [];
+            }),
+        ),
     };
     body(program.entry);
     // An engine operation anywhere else runs at a time and a count generation does not follow here.
     for (const fn of program.functions)
-        if (fn !== program.entry && fn !== facts.entryWrapper)
-            refuseNestedEngine(fn.body);
+        if (
+            fn !== program.entry &&
+            fn !== facts.entryWrapper &&
+            !followed.has(fn)
+        )
+            refuseNestedEngine(fn.body, engineFunctions);
 
     sceneManifest.settle();
 
@@ -381,6 +747,89 @@ export function engineReach(
                 ordered,
             ),
     };
+}
+
+/** `loadTexture2D`'s settings from its options, as generation knows them; refuses others. */
+function texture2DSettings(
+    value: IrExpression | undefined,
+    site: ts.Node,
+): Texture2DLoadSettings {
+    const settings = defaultTexture2DLoadSettings();
+    if (!value) return settings;
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return refuse(
+            value.node,
+            "loadTexture2D's options are not an object generation knows here.",
+        );
+    const fail = (node: ts.Node, message: string): never =>
+        refuse(node, message);
+    for (const [name, field] of Object.entries(known)) {
+        if (!loadTexture2DOptionFields.includes(name))
+            refuse(site, `loadTexture2D has no option ${name}.`);
+        if (
+            name === "minFilter" ||
+            name === "magFilter" ||
+            name === "addressModeU" ||
+            name === "addressModeV"
+        ) {
+            if (typeof field !== "string")
+                refuse(site, `loadTexture2D's ${name} takes a string.`);
+            if (name === "minFilter" || name === "magFilter") {
+                tableEntry({ fail }, textureFilter, field, site);
+                settings[name] = field;
+            } else
+                settings[name] = tableEntry(
+                    { fail },
+                    textureAddressMode,
+                    field,
+                    site,
+                );
+            continue;
+        }
+        if (
+            name !== "mipMaps" &&
+            name !== "invertY" &&
+            name !== "srgb" &&
+            name !== "premultiplyAlpha"
+        )
+            refuse(site, `loadTexture2D's ${name} is not reached yet.`);
+        if (typeof field !== "boolean")
+            refuse(site, `loadTexture2D's ${name} takes a boolean.`);
+        settings[name] = field;
+    }
+    return settings;
+}
+
+/**
+ * The `createPbrMaterial` props the IR's engine reach does not follow yet:
+ * a run-time base colour factor's storage, the normal-map arm, the
+ * environment intensity the program may read back, and plugins.
+ */
+const PBR_OPTIONS_NOT_REACHED: readonly string[] = [
+    "baseColorFactor",
+    "normalTexture",
+    "normalTextureScale",
+    "environmentIntensity",
+    "plugins",
+];
+
+/** An object literal's field `name`, through views; undefined when it has none. */
+function objectField(
+    expression: IrExpression,
+    name: string,
+): IrExpression | undefined {
+    const object = unview(expression);
+    if (object.kind !== "object") return undefined;
+    const index = object.layout.fields.findIndex(
+        (field) => field.name === name,
+    );
+    return object.fields[index];
+}
+
+/** A parsed JSON object. */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** An object literal's value generation knows. */
@@ -447,22 +896,87 @@ function environmentOptions(
  * left async); an operation the engine operations lack refuses first, by
  * its name, since it is what keeps a wrapper async.
  */
-function refuseNestedEngine(at: IrExpression | IrBlock): void {
-    const calls: { name: string; call: IrExpression }[] = [];
+function refuseNestedEngine(
+    at: IrExpression | IrBlock,
+    engineFunctions: EngineFunctions,
+): void {
+    const calls: { name?: string; call: IrExpression }[] = [];
     const visit = (value: IrExpression): void => {
         const name = engineCallName(value);
         if (name !== undefined) calls.push({ name, call: value });
+        else if (
+            value.kind === "call" &&
+            value.callee.kind === "function" &&
+            engineFunctions.running.has(value.callee.function)
+        )
+            calls.push({ call: value });
     };
     if ("node" in at) walker(visit).expression(at);
     else walker(visit).block(at);
     for (const { name, call } of calls)
-        if (!engineOperation(name)) refuseUnknownOperation(name, call);
+        if (name !== undefined && !engineOperation(name))
+            refuseUnknownOperation(name, call);
     const [first] = calls;
+    // An asynchronous function running engine operations: what keeps it so.
+    const callee =
+        first?.call.kind === "call" && first.call.callee.kind === "function"
+            ? first.call.callee.function
+            : undefined;
+    const pending = callee && engineFunctions.pending.get(callee);
+    const awaited =
+        pending?.kind === "await" ? engineCallName(pending.value) : undefined;
+    if (
+        pending?.kind === "await" &&
+        awaited !== undefined &&
+        !engineOperation(awaited)
+    )
+        refuseUnknownOperation(awaited, pending.value);
+    if (pending)
+        refuse(
+            pending.node,
+            "An await of something other than an engine operation the runtime completes before it returns, in a function running engine operations, is not reached yet.",
+        );
     if (first)
         refuse(
             first.call.node,
             "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
         );
+}
+
+/** The functions running engine operations, and the await keeping each asynchronous one so. */
+interface EngineFunctions {
+    readonly running: ReadonlySet<IrFunction>;
+    readonly pending: ReadonlyMap<IrFunction, IrExpression>;
+}
+
+/** The functions that run engine operations, themselves or through the program functions they call. */
+function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
+    const callees = new Map<IrFunction, Set<IrFunction>>();
+    const running = new Set<IrFunction>();
+    for (const fn of program.functions) {
+        const called = new Set<IrFunction>();
+        walkFunction(fn, (expression) => {
+            if (engineCallName(expression) !== undefined) running.add(fn);
+            else if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function"
+            )
+                called.add(expression.callee.function);
+        });
+        callees.set(fn, called);
+    }
+    for (let grew = true; grew;) {
+        grew = false;
+        for (const [fn, called] of callees)
+            if (
+                !running.has(fn) &&
+                [...called].some((each) => running.has(each))
+            ) {
+                running.add(fn);
+                grew = true;
+            }
+    }
+    return running;
 }
 
 function refuseUnknownOperation(name: string, call: IrExpression): never {

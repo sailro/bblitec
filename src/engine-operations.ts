@@ -11,6 +11,7 @@
  */
 import type { HandleKind } from "./compiler/data-types/model.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
+import { solidTextureFileCpp } from "./compiler/pbr-texture-slots.js";
 import {
     lightKindFacts,
     type Feature,
@@ -63,6 +64,11 @@ export interface EngineOperation {
     ) => string;
     /** The handle kind of its result; undefined for none. */
     readonly result?: HandleKind;
+    /**
+     * How the result's handle storage holds the native result, when that is
+     * not of the handle's type (a solid texture, held as a file one).
+     */
+    readonly held?: (result: string) => string;
     /** The features a call reaches, in order (`reachFeatureIn`). */
     readonly features: readonly Feature[];
     /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
@@ -317,6 +323,11 @@ export function gltfLoadCpp(
     return `bbl::load_gltf(${engine}, ${path}${cameras ? ", true" : ""})`;
 }
 
+/** What `bbl::create_node_material` takes after the engine: the graph's variant index and its textures. */
+export function nodeMaterialCreation(index: number, textures: string): string {
+    return `${index}u, {${textures}}`;
+}
+
 /** `registerScene(scene)`: the program's registration wrapper, which the entry defines. */
 export function sceneRegistrationCpp(scene: string): string {
     return `bblscene::bbl_register_scene(${scene})`;
@@ -398,6 +409,14 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [camera, , scene]) =>
             attachControlCpp(engine, camera ?? "", scene ?? ""),
+        synchronous: true,
+    },
+    attachFreeControl: {
+        features: ["camera:free"],
+        parameters: [handle("camera"), { kind: "surface" }, handle("scene")],
+        required: 3,
+        spell: (engine, [camera, , scene]) =>
+            `bbl::attach_free_control(${engine}, ${camera}, ${scene})`,
         synchronous: true,
     },
     createDirectionalLight: {
@@ -559,6 +578,7 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, r, g, b, a]) =>
             `bbl::create_solid_texture(${engine}, ${r}, ${g}, ${b}, ${a ?? "1.0f"})`,
         result: "texture",
+        held: solidTextureFileCpp,
         synchronous: true,
     },
     setFog: {
@@ -598,6 +618,38 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::load_environment(${scene}, bbl::EnvironmentOptions{${options}})`,
         synchronous: true,
     },
+    /** The file, sampler and upload flags are `texture2DLoadSpelling`'s. */
+    loadTexture2D: {
+        features: ["texture:file"],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: (_engine, [engine, load]) =>
+            `bbl::load_file_texture(${engine}, ${load})`,
+        result: "texture",
+        synchronous: true,
+    },
+    /**
+     * The snippet id is empty (the graph travels through `json`); the
+     * options' graph, registered at generation, is the variant index
+     * `nodeMaterialCreation` spells.
+     */
+    parseNodeMaterialFromSnippet: {
+        features: ["material:node", "renderer:scene"],
+        parameters: [
+            handle("engine"),
+            { kind: "absorbed" },
+            { kind: "prepared" },
+        ],
+        required: 3,
+        spell: (_engine, [engine, , material]) =>
+            `bbl::create_node_material(${engine}, ${material})`,
+        result: "material",
+        synchronous: true,
+    },
     createDefaultCamera: {
         features: ["camera:arc-rotate", "camera:default"],
         parameters: [handle("scene")],
@@ -605,6 +657,20 @@ export const ENGINE_OPERATIONS = operations({
         spell: (engine, [scene]) =>
             `bbl::create_default_camera(${engine}, ${scene})`,
         result: "camera",
+        synchronous: true,
+    },
+    /**
+     * The props are the options struct `pbrMaterialOptionsCpp` spells from
+     * `decidePbrMaterialOptions`; their textures attach after creation
+     * (`pbrMaterialSettings`).
+     */
+    createPbrMaterial: {
+        features: ["material:pbr", "renderer:scene"],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: (engine, [options]) =>
+            `bbl::create_pbr_material(${engine}, ${options})`,
+        result: "material",
         synchronous: true,
     },
     createStandardMaterial: {

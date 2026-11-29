@@ -50,7 +50,7 @@ import type {
     IrUnaryOperator,
 } from "./model.js";
 import { refuse } from "./refusal.js";
-import { engineCallName, type EngineFacts } from "./engine.js";
+import { engineCallName, unview, type EngineFacts } from "./engine.js";
 import type { EngineEmission, EngineOperand } from "./emit-engine.js";
 import { walker, walkFunction } from "./walk.js";
 
@@ -676,11 +676,33 @@ class ProgramEmitter {
         return this.engineSpelling;
     }
 
-    /** An operand of an engine operation: its C++ as held, its IR, its handle. */
+    /**
+     * An operand of an engine operation: its C++ as held, its IR, its
+     * handle. An object literal's (an options bag, whose fields the engine
+     * reach admits only as values generation knows or locals) is spelled
+     * field by field, when engine emission asks.
+     */
     private engineOperand(
         expression: IrExpression,
         scope: Scope,
     ): EngineOperand {
+        const object = unview(expression);
+        if (object.kind === "object") {
+            const spell = () => this.spell(expression, scope).cpp;
+            return {
+                get cpp() {
+                    return spell();
+                },
+                expression,
+                field: (name: string) => {
+                    const index = object.layout.fields.findIndex(
+                        (field) => field.name === name,
+                    );
+                    const value = object.fields[index];
+                    return value && this.engineOperand(value, scope);
+                },
+            };
+        }
         const spelled = this.spell(expression, scope);
         const handle = handleOf(spelled.held);
         return { cpp: spelled.cpp, expression, ...(handle ? { handle } : {}) };
