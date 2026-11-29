@@ -17,6 +17,7 @@ import type { IrExpression, IrProgram, IrStatement } from "../src/ir/model.js";
 import { printProgram } from "../src/ir/print.js";
 import { representationOf } from "../src/ir/storage.js";
 import { compileIrSource } from "../src/ir/compile.js";
+import { IrRefusal } from "../src/ir/refusal.js";
 
 /** Scene 2 of the registry (Directional Light Sphere), as the lab writes it. */
 const scene2 = `import {
@@ -343,4 +344,36 @@ main().catch(console.error);
             lines.includes(expected),
             `missing line:\n${expected}\nin:\n${cpp}`,
         );
+});
+
+test("refuses an engine handle's type at the value it types", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+type Engine = Awaited<ReturnType<typeof createEngine>>;
+
+function same(engine: Engine): Engine {
+    return engine;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(same(engine));
+}
+
+main().catch(console.error);
+`,
+                { fileName: "engine-parameter.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            /An engine held outside/.test(error.message) &&
+            // `same`, whose result holds the engine; not the entry's start.
+            error.line === 5 &&
+            error.column === 1,
+    );
 });
