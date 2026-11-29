@@ -699,7 +699,8 @@ export function compileSceneIntrinsic(
             context.expectArgumentCount(call, 1, 1);
             const engine = context.compileValue(argumentAt(call, 0));
             context.expectKind(engine, "engine", argumentAt(call, 0));
-            context.reachFeature("backend:sdl", call);
+            for (const feature of ENGINE_OPERATIONS.startEngine.features)
+                context.reachFeature(feature, call);
             const asynchronous =
                 context.asyncActivations.compileAsyncEngineStart(engine, call);
             if (asynchronous) return asynchronous;

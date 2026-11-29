@@ -83,7 +83,9 @@ export function compileLightIntrinsic(
             const intensity = call.arguments[1]
                 ? context.compileNumber(call.arguments[1], "double")
                 : undefined;
-            context.reachFeature(lightKindFacts.directional.feature, call);
+            for (const feature of ENGINE_OPERATIONS.createDirectionalLight
+                .features)
+                context.reachFeature(feature, call);
             return {
                 kind: "light",
                 cpp: ENGINE_OPERATIONS.createDirectionalLight.spell(engine, [

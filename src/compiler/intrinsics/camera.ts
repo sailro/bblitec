@@ -165,7 +165,9 @@ export function compileCameraIntrinsic(
         case "createArcRotateCamera": {
             context.expectArgumentCount(call, 4, 4);
             const engine = context.requireDefaultEngine(call);
-            context.reachFeature("camera:arc-rotate", call);
+            for (const feature of ENGINE_OPERATIONS.createArcRotateCamera
+                .features)
+                context.reachFeature(feature, call);
             const program = arcRotateProgram(context, call);
             return {
                 ...(program ? { cameraProgram: program } : {}),

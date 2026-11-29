@@ -2448,8 +2448,8 @@ function compileCreateStandardMaterial(
     context.sceneManifest.recordSceneMaterialSlot();
     context.expectArgumentCount(call, 0, 0);
     const engine = context.requireDefaultEngine(call);
-    context.reachFeature("material:standard", call);
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS.createStandardMaterial.features)
+        context.reachFeature(feature, call);
     return {
         kind: "material",
         cpp: ENGINE_OPERATIONS.createStandardMaterial.spell(engine, []),

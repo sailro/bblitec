@@ -2564,7 +2564,8 @@ function compileCreateSphere(
     const options = call.arguments[1]
         ? context.intrinsicOptions.compileSphereOptions(call.arguments[1])
         : undefined;
-    context.reachFeature("mesh:sphere", call);
+    for (const feature of ENGINE_OPERATIONS.createSphere.features)
+        context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,

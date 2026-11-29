@@ -1,4 +1,5 @@
 import {
+    ENGINE_OPERATIONS,
     engineCreationCpp,
     sceneRegistrationCpp,
 } from "./engine-operations.js";
@@ -6,6 +7,7 @@ import { ShaderCreationsRequired } from "./compiler/shader-derivations.js";
 import { reachLedgerProgram } from "./compiler/shader-material.js";
 import { DeferredCapabilities } from "./compiler/deferred-capabilities.js";
 import { thinInstanceOwnershipFailure } from "./thin-instance-admission.js";
+import { reachFeatureIn } from "./compiler/feature-reach.js";
 import { lowerThinInstanceUploadBody } from "./compiler/thin-instance-upload.js";
 import {
     isNonThenableDataType,
@@ -161,7 +163,6 @@ import {
     windowInputEngine,
 } from "./compiler/window-events.js";
 import { RuntimeSearchParamsRequired } from "./compiler/search-params.js";
-import { featureRequiresApplicationRealm } from "./feature-activation.js";
 import { WindowProperties } from "./compiler/window-properties.js";
 import { EngineObjectProperties } from "./compiler/engine-object-properties.js";
 import { AsyncLowerer, PendingActivationsRequired } from "./compiler/async.js";
@@ -452,7 +453,6 @@ import { engineBodies } from "./compiler/engine-bodies.js";
 import { assertDeterministicRandomUnreached } from "./compiler/deterministic-random.js";
 import {
     featureOrder,
-    impliedFeatures,
     projectFeatures,
     renderMainCpp,
 } from "./compiler/output-projection.js";
@@ -12644,46 +12644,18 @@ class Compiler implements LoweringServices {
         site?: ts.Node | string,
         impliedBy?: Feature,
     ): void {
-        if (
-            feature === "mesh:thin-instances" ||
-            feature === "compute:frame-graph" ||
-            feature === "engine:device-recovery"
-        ) {
-            const failure = thinInstanceOwnershipFailure(this.features, {
-                reached: feature,
-            });
-            if (failure)
-                this.fail(
-                    typeof site === "object" ? site : this.sourceFile,
-                    failure,
-                );
-        }
-        if (
-            !this.options.workers &&
-            featureRequiresApplicationRealm(feature, impliedBy)
-        )
-            throw new ApplicationRealmRequired();
-        if (
-            ((feature === "math:mat4-invert" ||
-                feature === "math:mat4-create" ||
-                feature === "camera:view-projection") &&
-                this.features.has("renderer:high-precision-matrix")) ||
-            (feature === "renderer:high-precision-matrix" &&
-                (this.features.has("math:mat4-invert") ||
-                    this.features.has("math:mat4-create") ||
-                    this.features.has("camera:view-projection")))
-        ) {
-            this.fail(
-                typeof site === "object" ? site : this.sourceFile,
-                "Scene-code matrix intrinsics currently require Float32 Mat4 storage; high-precision matrix allocation is not supported.",
-            );
-        }
-        for (const implied of impliedFeatures(feature))
-            this.reachFeature(implied, site, feature);
-        this.features.add(feature);
-        if (site !== undefined && !this.featureSites.has(feature)) {
-            this.featureSites.set(feature, this.featureSite(site));
-        }
+        reachFeatureIn(
+            { features: this.features, featureSites: this.featureSites },
+            {
+                workers: this.options.workers !== undefined,
+                site: (reached) => this.featureSite(reached),
+                fail: (node, message) =>
+                    this.fail(node ?? this.sourceFile, message),
+            },
+            feature,
+            site,
+            impliedBy,
+        );
     }
 
     /** One reaching site as the `featureSites` record spells it. */
@@ -12697,7 +12669,8 @@ class Compiler implements LoweringServices {
 
     public compileSceneRegistration(scene: Value, node: ts.Node): string {
         // A registered scene renders, its clear color at least, with no mesh.
-        this.reachFeature("renderer:scene", node);
+        for (const feature of ENGINE_OPERATIONS.registerScene.features)
+            this.reachFeature(feature, node);
         if (scene.surfaceCanvas) {
             const task = this.ensureDefaultRenderTask(scene, node);
             return `${task.setup};\n        bbl::register_scene(${task.sceneCpp})`;

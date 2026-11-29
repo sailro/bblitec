@@ -10,6 +10,7 @@
  * compiler's alone.
  */
 import type { HandleKind } from "./compiler/data-types/model.js";
+import { lightKindFacts, type Feature } from "./compiler/types.js";
 
 /**
  * The native form an argument takes: a handle, a number at a precision, a
@@ -41,6 +42,8 @@ export interface EngineOperation {
     ) => string;
     /** The handle kind of its result; undefined for none. */
     readonly result?: HandleKind;
+    /** The features a call reaches, in order (`reachFeatureIn`). */
+    readonly features: readonly Feature[];
     /**
      * Whether the runtime completes it before it returns: awaiting its
      * promise settles at once (the browser's `createEngine` resolves once
@@ -116,6 +119,7 @@ export const ENGINE_OPERATIONS = operations({
      * is that creation's spelling.
      */
     createEngine: {
+        features: [],
         parameters: [{ kind: "surface" }, { kind: "options" }],
         required: 1,
         spell: (engine) => engine,
@@ -123,6 +127,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createSceneContext: {
+        features: [],
         parameters: [handle("engine")],
         required: 1,
         spell: (_engine, [engine]) => `bbl::create_scene_context(${engine})`,
@@ -130,6 +135,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createArcRotateCamera: {
+        features: ["camera:arc-rotate"],
         // JavaScript numbers upstream, doubles here: `Math.PI / 2` is not
         // its own float32 neighbour, and the difference reaches the view.
         parameters: [
@@ -145,6 +151,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     attachControl: {
+        features: [],
         parameters: [handle("camera"), { kind: "surface" }, handle("scene")],
         required: 3,
         spell: (engine, [camera, , scene]) =>
@@ -152,6 +159,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createDirectionalLight: {
+        features: [lightKindFacts.directional.feature],
         parameters: [
             { kind: "vec3", precision: "float" },
             { kind: "number", precision: "double" },
@@ -163,6 +171,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     addToScene: {
+        features: [],
         parameters: [handle("scene"), handle("scene-node")],
         required: 2,
         spell: (_engine, [scene, resource]) =>
@@ -170,6 +179,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createSphere: {
+        features: ["mesh:sphere"],
         parameters: [handle("engine"), { kind: "options" }],
         required: 1,
         spell: (_engine, [engine, options]) =>
@@ -178,6 +188,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createStandardMaterial: {
+        features: ["material:standard", "renderer:scene"],
         parameters: [],
         required: 0,
         spell: (engine) => `bbl::create_standard_material(${engine})`,
@@ -185,12 +196,14 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     registerScene: {
+        features: ["renderer:scene"],
         parameters: [handle("scene")],
         required: 1,
         spell: (_engine, [scene]) => sceneRegistrationCpp(scene ?? ""),
         synchronous: true,
     },
     startEngine: {
+        features: ["backend:sdl"],
         parameters: [handle("engine")],
         required: 1,
         spell: (_engine, [engine]) => `bbl::start_engine(${engine})`,
