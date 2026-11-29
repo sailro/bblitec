@@ -474,14 +474,20 @@ export const IR_GLOBAL_FUNCTIONS: ReadonlyMap<string, number> = new Map([
         ]),
 ]);
 
+/** The library's error classes, as the runtime's class tables: `instanceof` and `extends` read them. */
+export const IR_ERROR_CLASSES: ReadonlyMap<string, string> = new Map([
+    ["Error", "bbl::ir::error_class"],
+    ["TypeError", "bbl::ir::type_error_class"],
+    ["RangeError", "bbl::ir::range_error_class"],
+]);
+
 /** `value instanceof C` for the library's classes a program tests: `value` a `bbl::ir::Value`. */
 export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
     new Map([
-        ...(["Error", "TypeError", "RangeError"] as const).map(
-            (name): [string, (value: string) => string] => [
+        ...[...IR_ERROR_CLASSES].map(
+            ([name, table]): [string, (value: string) => string] => [
                 name,
-                (value) =>
-                    `bbl::ir::instance_of(${value}, bbl::ir::${name === "Error" ? "error" : name === "TypeError" ? "type_error" : "range_error"}_class)`,
+                (value) => `bbl::ir::instance_of(${value}, ${table})`,
             ],
         ),
         ["Array", (value) => `bbl::ir::is_array(${value})`],

@@ -1166,14 +1166,26 @@ inline bool remove_element(const Value& object, const Value& key) {
     return remove(object, property_key(key));
 }
 
+/** A class's construction from dynamic arguments: its instance, constructed. */
+using ConstructThunk = Value (*)(Array<Value> arguments);
+
+namespace detail {
+/** The constructions of the classes read as values, by their function's identity. */
+inline std::map<std::size_t, ConstructThunk>& constructors() {
+    static std::map<std::size_t, ConstructThunk> table;
+    return table;
+}
+} // namespace detail
+
 /**
  * A program class read as a value: one function per class, so it keeps one
- * identity; called without `new` it is JavaScript's TypeError.
+ * identity; called without `new` it is JavaScript's TypeError, constructed
+ * by `construct`.
  */
-[[nodiscard]] inline Value class_value(const Class& cls) {
+[[nodiscard]] inline Value class_value(const Class& cls, ConstructThunk construction) {
     static std::map<const Class*, Value> made;
     auto found = made.find(&cls);
-    if (found == made.end())
+    if (found == made.end()) {
         found = made.emplace(&cls, Value(Function(js::make_closure(
                                        std::tuple<const Class*>{&cls},
                                        [](auto& environment, Value, Array<Value>) -> Value {
@@ -1184,7 +1196,69 @@ inline bool remove_element(const Value& object, const Value& key) {
                                                    " cannot be invoked without 'new'");
                                        }))))
                     .first;
+        detail::constructors()[found->second.get_if<Function>()->identity()] = construction;
+    }
     return found->second;
+}
+
+/** `new target(...arguments)` where `target` is a constructor held in a value. */
+[[nodiscard]] inline Value construct(const Value& target, Array<Value> arguments) {
+    if (const auto* function = target.get_if<Function>()) {
+        const auto found = detail::constructors().find(function->identity());
+        if (found != detail::constructors().end())
+            return found->second(std::move(arguments));
+        throw Unsupported("new of a function that is no program class is not represented.");
+    }
+    throw js::NamedError("TypeError", type_of(target) + " is not a constructor");
+}
+
+/**
+ * `super.key` read on `receiver`: the property of the prototype chain from
+ * `cls` (the calling member's class's base): an accessor run on the
+ * receiver, or a method's function value.
+ */
+[[nodiscard]] inline Value super_property(const Class& cls, std::string_view key,
+                                          const Value& receiver) {
+    if (const auto* accessor = find_accessor(&cls, key))
+        return detail::read_class_accessor(receiver, *accessor);
+    if (const auto* method = find_method(&cls, key))
+        return method_value(*method);
+    return Value();
+}
+
+/** `#name in object`: whether the object was constructed with the private field. */
+[[nodiscard]] inline bool has_private(const Value& object, std::string_view key) {
+    const auto* reference = object.get_if<ObjectRef>();
+    if (!reference)
+        throw js::NamedError("TypeError", "Cannot use 'in' operator to search for '" +
+                                              std::string(key) + "' in " + to_string(object));
+    return (*reference)->shape->find(key).has_value();
+}
+
+/**
+ * `super(message)` of a class extending a library error class: the
+ * instance's own `message` and `name`, neither enumerable, as the error
+ * constructor defines them.
+ */
+inline void construct_error(const Value& self, std::string_view name, const Value& message) {
+    Object& target = **self.get_if<ObjectRef>();
+    for (const auto& [key, value] :
+         {std::pair<std::string_view, Value>{
+              "message", is_nullish(message) ? Value(std::string()) : Value(to_string(message))},
+          std::pair<std::string_view, Value>{"name", Value(std::string(name))}}) {
+        if (target.dictionary)
+            target.own_properties().push_back({std::string(key), false, false});
+        else
+            target.shape = &target.shape->with(key, false);
+        target.slots.push_back(value);
+    }
+}
+
+/** `object[key](...arguments)` for a key only the run time knows. */
+[[nodiscard]] inline Value call_keyed(const Value& object, const Value& key,
+                                      Array<Value> arguments) {
+    MethodCache cache;
+    return call_method(object, property_key(key), cache, std::move(arguments));
 }
 
 // ── arrays ────────────────────────────────────────────────────────────

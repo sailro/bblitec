@@ -296,6 +296,14 @@ export function analyzeStorage(
                         );
                         continue;
                     }
+                    // A run-time key may set any of the layout's fields.
+                    if (member.kind === "keyed") {
+                        expression(member.key, fn);
+                        const stored = expression(member.value, fn);
+                        for (const slot of value.layout.fields)
+                            flow(stored, field(value.layout, slot.name));
+                        continue;
+                    }
                     const slot = field(
                         value.layout,
                         value.layout.fields[member.field]!.name,
@@ -316,6 +324,33 @@ export function analyzeStorage(
                 break;
             case "optional-chain":
                 flow(expression(value.value, fn), result);
+                break;
+            case "regexp":
+                break;
+            case "construct":
+                expression(value.target, fn);
+                argumentNodes(value.arguments);
+                break;
+            case "tagged-template":
+                callee(
+                    value.callee,
+                    [
+                        new FlowNode(),
+                        ...value.values.map((part) => expression(part, fn)),
+                    ],
+                    result,
+                    value,
+                    fn,
+                );
+                break;
+            case "yield":
+                if (value.value) expression(value.value, fn);
+                break;
+            case "super-property":
+                expression(value.receiver, fn);
+                break;
+            case "has-private":
+                expression(value.object, fn);
                 break;
             case "object-rest":
                 add(result, value.layout);
@@ -388,7 +423,18 @@ export function analyzeStorage(
     ): void {
         switch (target.kind) {
             case "function":
-                call(target.function, args, result);
+                call(
+                    target.function,
+                    args,
+                    result,
+                    target.receiver && expression(target.receiver, fn),
+                );
+                return;
+            case "keyed-method":
+                expression(target.receiver, fn);
+                expression(target.key, fn);
+                return;
+            case "super-library":
                 return;
             case "super":
                 if (target.class.construct)

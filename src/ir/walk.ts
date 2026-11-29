@@ -38,6 +38,11 @@ export function walker(
                 const callee = value.callee;
                 if (callee.kind === "method" || callee.kind === "super-method")
                     expression(callee.receiver);
+                else if (callee.kind === "keyed-method") {
+                    expression(callee.receiver);
+                    expression(callee.key);
+                } else if (callee.kind === "function" && callee.receiver)
+                    expression(callee.receiver);
                 else if (callee.kind === "value") expression(callee.value);
                 else if (callee.kind === "intrinsic" && callee.receiver)
                     expression(callee.receiver);
@@ -59,8 +64,34 @@ export function walker(
                 value.fields.forEach(expression);
                 break;
             case "object-members":
-                for (const member of value.members)
+                for (const member of value.members) {
+                    if (member.kind === "keyed") expression(member.key);
                     if (member.kind !== "accessor") expression(member.value);
+                }
+                break;
+            case "construct":
+                expression(value.target);
+                value.arguments.forEach((argument) =>
+                    expression(argument.value),
+                );
+                break;
+            case "tagged-template":
+                if (value.callee.kind === "method")
+                    expression(value.callee.receiver);
+                else if (value.callee.kind === "value")
+                    expression(value.callee.value);
+                value.values.forEach(expression);
+                break;
+            case "yield":
+                if (value.value) expression(value.value);
+                break;
+            case "super-property":
+                expression(value.receiver);
+                break;
+            case "has-private":
+                expression(value.object);
+                break;
+            case "regexp":
                 break;
             case "object-rest":
                 expression(value.value);

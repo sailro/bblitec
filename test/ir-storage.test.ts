@@ -49,6 +49,7 @@ function irFunction(
         body: { statements: [] },
         returnType,
         async: false,
+        generator: false,
     };
 }
 

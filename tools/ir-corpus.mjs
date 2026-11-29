@@ -1,4 +1,5 @@
-// End-to-end coverage of the IR pipeline on the language-constructs corpus.
+// End-to-end coverage of the IR pipeline on its corpus (irCorpusPrograms: the
+// language-constructs programs and the other native tests' self-checking ones).
 // Each program is lowered, analyzed and emitted (src/ir/compile.ts), then
 // compiled and run natively; it passes when its own assertions hold (a
 // failed one throws: the program exits 1). Every program lands in one stage:
@@ -13,7 +14,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { CompileError } from "../dist/src/compiler/compile-error.js";
 import { compileIrSource } from "../dist/src/ir/compile.js";
-import { languageConstructPrograms } from "../dist/test/language-construct-programs.js";
+import { irCorpusPrograms } from "../dist/test/language-construct-programs.js";
 import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
@@ -42,7 +43,7 @@ function rerunNames(path) {
 }
 
 const rerun = filter?.startsWith("@") ? rerunNames(filter.slice(1)) : undefined;
-const programs = languageConstructPrograms().filter((program) =>
+const programs = irCorpusPrograms().filter((program) =>
     rerun ? rerun.has(program.name) : !filter || program.name.includes(filter),
 );
 

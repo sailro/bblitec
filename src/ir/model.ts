@@ -45,6 +45,12 @@ export interface IrClass {
     readonly name: string;
     readonly declaration: ts.ClassLikeDeclaration;
     readonly base?: IrClass;
+    /**
+     * The library class the class extends at the root of its chain
+     * (`Error` in `class Failure extends Error`): its instances are that
+     * library object too, built by `super-library`.
+     */
+    readonly libraryBase?: string;
     readonly layout: IrLayout;
     readonly construct?: IrFunction;
     readonly methods: ReadonlyMap<string, IrFunction>;
@@ -76,6 +82,11 @@ export interface IrFunction {
     readonly body: IrBlock;
     readonly returnType: ts.Type;
     readonly async: boolean;
+    /**
+     * A generator (`function*`): a call runs nothing yet and returns an
+     * iterator whose `next()` runs the body to its next `yield`.
+     */
+    readonly generator: boolean;
     /** The class whose method or constructor this is: `this` is its instance. */
     readonly owner?: IrClass;
 }
@@ -210,8 +221,32 @@ export type IrLogicalOperator = "&&" | "||" | "??";
 
 /** What a call calls. */
 export type IrCallee =
-    /** A function the program defines, called by name. */
-    | { readonly kind: "function"; readonly function: IrFunction }
+    /**
+     * A function the program defines, called by name. `receiver` is the
+     * `this` the call passes: the class a static method is called on
+     * (`class(C)` in `C.m()`); none passes undefined.
+     */
+    | {
+          readonly kind: "function";
+          readonly function: IrFunction;
+          readonly receiver?: IrExpression;
+      }
+    /**
+     * `o[key](...)` with a key only the run time knows: the method the key
+     * names on `receiver`, called on it.
+     */
+    | {
+          readonly kind: "keyed-method";
+          readonly receiver: IrExpression;
+          readonly key: IrExpression;
+          /** Whether the receiver link is `?.`: see `optional-chain`. */
+          readonly optional: boolean;
+      }
+    /**
+     * `super(...)` in a class whose root base is a library class
+     * (`IrClass.libraryBase`): that constructor run on `this`.
+     */
+    | { readonly kind: "super-library"; readonly name: string }
     /** A method of a value: the receiver's own or its class's. */
     | {
           readonly kind: "method";
@@ -312,6 +347,61 @@ export type IrExpression = IrNode &
          * `optional-chain` (a parenthesized chain) is a chain of its own.
          */
         | { readonly kind: "optional-chain"; readonly value: IrExpression }
+        /** `/pattern/flags`: a new RegExp object each evaluation. */
+        | {
+              readonly kind: "regexp";
+              readonly pattern: string;
+              readonly flags: string;
+          }
+        /**
+         * `new target(...)` where `target` is a constructor held in a value
+         * (`const Kind = Int16Array; new Kind(4)`), a program class's or a
+         * library one's.
+         */
+        | {
+              readonly kind: "construct";
+              readonly target: IrExpression;
+              readonly arguments: readonly IrArgument[];
+          }
+        /**
+         * `tag`a${x}b``: calls `callee` with the site's strings array (one frozen
+         * array per site, the same each evaluation, `raw` its raw strings)
+         * and then `values`.
+         */
+        | {
+              readonly kind: "tagged-template";
+              readonly callee: IrCallee;
+              readonly strings: readonly string[];
+              readonly raw: readonly string[];
+              readonly values: readonly IrExpression[];
+          }
+        /**
+         * `yield value` (`yield* value` when `delegate`) in a generator: its
+         * value is what the iterator's next `next(v)` passes in.
+         */
+        | {
+              readonly kind: "yield";
+              readonly value?: IrExpression;
+              readonly delegate: boolean;
+          }
+        /**
+         * `super.name` read in a method or constructor: the property `name`
+         * of `class`'s prototype chain (a method, or an accessor run on
+         * `receiver`, the caller's `this`).
+         */
+        | {
+              readonly kind: "super-property";
+              readonly class: IrClass;
+              readonly name: string;
+              readonly receiver: IrExpression;
+          }
+        /** `#name in object`: whether `object` was constructed with `class`'s private field `#name`. */
+        | {
+              readonly kind: "has-private";
+              readonly class: IrClass;
+              readonly name: string;
+              readonly object: IrExpression;
+          }
         | {
               readonly kind: "new";
               readonly class: IrClass;
@@ -479,6 +569,12 @@ export type IrObjectMember =
       }
     /** `...value`: copies its own enumerable properties; null or undefined copies none. */
     | { readonly kind: "spread"; readonly value: IrExpression }
+    /** `[key]: value` with a key only the run time knows: sets that key. */
+    | {
+          readonly kind: "keyed";
+          readonly key: IrExpression;
+          readonly value: IrExpression;
+      }
     /**
      * `get k() {}` and `set k(v) {}`: the accessor property at the layout
      * field at index `field`, defined where the first of its halves is.

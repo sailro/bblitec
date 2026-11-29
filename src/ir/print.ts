@@ -39,7 +39,7 @@ export function printProgram(
         );
     for (const irClass of program.classes) {
         lines.push(
-            `class ${className(irClass)} layout ${layoutName(irClass.layout)}${irClass.base ? ` extends ${className(irClass.base)}` : ""}${irClass.construct ? ` construct ${functionName(irClass.construct)}` : ""}`,
+            `class ${className(irClass)} layout ${layoutName(irClass.layout)}${irClass.base ? ` extends ${className(irClass.base)}` : ""}${irClass.libraryBase ? ` extends library ${irClass.libraryBase}` : ""}${irClass.construct ? ` construct ${functionName(irClass.construct)}` : ""}`,
         );
         for (const [name, method] of irClass.methods)
             lines.push(`  method ${name} = ${functionName(method)}`);
@@ -62,7 +62,7 @@ function printFunction(
             `${parameter.rest ? "..." : ""}${localName(parameter.local)}: ${type(parameter.local.type)}${parameter.initializer ? ` = ${expression(parameter.initializer)}` : ""}`,
     );
     lines.push(
-        `function ${functionName(fn)}(${parameters.join(", ")}) -> ${type(fn.returnType)}${fn.async ? " async" : ""}${fn.owner ? ` owner ${className(fn.owner)}` : ""}`,
+        `function ${functionName(fn)}(${parameters.join(", ")}) -> ${type(fn.returnType)}${fn.async ? " async" : ""}${fn.generator ? " generator" : ""}${fn.owner ? ` owner ${className(fn.owner)}` : ""}`,
     );
     if (fn.captures.length > 0)
         lines.push(`  captures ${fn.captures.map(localName).join(", ")}`);
@@ -216,6 +216,18 @@ function expression(value: IrExpression): string {
             return `delete(${place(value.target)})`;
         case "optional-chain":
             return `optional-chain(${expression(value.value)})`;
+        case "regexp":
+            return `regexp(/${value.pattern}/${value.flags})`;
+        case "construct":
+            return `construct(${expression(value.target)}${argumentList(value.arguments)})`;
+        case "tagged-template":
+            return `tagged-template(${callee(value.callee)}, ${JSON.stringify(value.strings)}${value.values.map((part) => `, ${expression(part)}`).join("")})`;
+        case "yield":
+            return `yield${value.delegate ? "*" : ""}(${value.value ? expression(value.value) : ""})`;
+        case "super-property":
+            return `super-property(${className(value.class)}, ${value.name}, ${expression(value.receiver)})`;
+        case "has-private":
+            return `has-private(${className(value.class)}, ${value.name}, ${expression(value.object)})`;
         case "array":
             return `array(${value.elements.map(argument).join(", ")})`;
         case "closure":
@@ -254,6 +266,8 @@ function objectMember(member: IrObjectMember, layout: IrLayout): string {
             return `${layout.fields[member.field]?.name}: ${expression(member.value)}`;
         case "spread":
             return `...${expression(member.value)}`;
+        case "keyed":
+            return `[${expression(member.key)}]: ${expression(member.value)}`;
         case "accessor":
             return `${layout.fields[member.field]?.name}: ${accessorText(member)}`;
     }
@@ -271,7 +285,11 @@ function accessorText(accessor: IrAccessor): string {
 function callee(target: IrCallee): string {
     switch (target.kind) {
         case "function":
-            return `function(${functionName(target.function)})`;
+            return `function(${functionName(target.function)}${target.receiver ? `, ${expression(target.receiver)}` : ""})`;
+        case "keyed-method":
+            return `keyed-method${target.optional ? "?" : ""}(${expression(target.receiver)}, ${expression(target.key)})`;
+        case "super-library":
+            return `super-library(${target.name})`;
         case "method":
             return `method${target.optional ? "?" : ""}(${expression(target.receiver)}, ${target.name})`;
         case "value":

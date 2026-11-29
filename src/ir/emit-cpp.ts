@@ -18,6 +18,7 @@ import {
     pinnedRemainderCall,
 } from "../lowering/pinned-operators.js";
 import {
+    IR_ERROR_CLASSES,
     IR_GLOBAL_CLASSES,
     IR_GLOBAL_FUNCTIONS,
     IR_INTRINSICS,
@@ -309,13 +310,20 @@ class ProgramEmitter {
         const functions = this.program.functions.filter(
             (fn) => fn !== entry && !this.constructors.has(fn),
         );
-        for (const fn of [entry, ...functions, ...this.constructors])
+        for (const fn of [entry, ...functions, ...this.constructors]) {
             if (fn.async)
                 refuse(fn.declaration, "An async function is not spelled yet.");
+            if (fn.generator)
+                refuse(
+                    fn.declaration,
+                    "A generator function is not spelled yet.",
+                );
+        }
         const classes = this.classOrder();
         const definitions = [
             ...functions.map((fn) => this.functionDefinition(fn)),
             ...classes.map((cls) => this.constructorDefinition(cls)),
+            ...classes.map((cls) => this.constructionThunk(cls)),
             this.entryDefinition(),
         ];
         return [
@@ -340,6 +348,10 @@ class ProgramEmitter {
             "",
             ...functions.map((fn) => `${this.functionHead(fn)};`),
             ...classes.map((cls) => `${this.constructorHead(cls)};`),
+            ...classes.map(
+                (cls) =>
+                    `bbl::ir::Value ${this.constructorNames.get(cls)!}_new(bbl::js::Array<bbl::ir::Value> arguments);`,
+            ),
             "",
             ...classes.flatMap((cls) => this.classDefinition(cls)),
             ...definitions.flat(),
@@ -369,13 +381,45 @@ class ProgramEmitter {
         const name = `${this.functionNames.get(method)!}_thunk`;
         const call = `${this.functionNames.get(method)!}(${[
             "self",
-            ...this.dynamicArguments(method, "arguments"),
+            ...this.dynamicArguments(method.parameters, "arguments"),
         ].join(", ")})`;
         const result = held(this.resultRepresentation(method));
         return [
             `bbl::ir::Value ${name}(const bbl::ir::Value& self, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) {`,
             `    return ${this.convert(call, result, "value", method.declaration)};`,
             "}",
+        ];
+    }
+
+    /**
+     * A class's base in its table: a program class's, or the library error
+     * class it extends (its instances are errors too).
+     */
+    private baseClass(cls: IrClass): string {
+        if (cls.base) return `&${this.classNames.get(cls.base)!}`;
+        if (cls.libraryBase === undefined) return "nullptr";
+        const error = IR_ERROR_CLASSES.get(cls.libraryBase);
+        if (!error)
+            return refuse(
+                cls.declaration,
+                `A class extending the library's ${cls.libraryBase} is not spelled yet.`,
+            );
+        return `&${error}`;
+    }
+
+    /**
+     * `new C(...)` through a value holding the class (`construct`): an
+     * instance, its constructor run with the arguments unboxed.
+     */
+    private constructionThunk(cls: IrClass): string[] {
+        const name = this.constructorNames.get(cls)!;
+        return [
+            `bbl::ir::Value ${name}_new([[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) {`,
+            `    auto self = bbl::ir::make_instance(${this.classNames.get(cls)!});`,
+            `    ${name}(${["self", ...this.dynamicArguments(this.constructorParameters(cls), "arguments")].join(", ")});`,
+            "    return self;",
+            "}",
+            "",
         ];
     }
 
@@ -401,9 +445,7 @@ class ProgramEmitter {
             fn ? `&${this.functionNames.get(fn)!}_thunk` : "nullptr";
         return [
             ...functions.flatMap((fn) => this.methodThunk(fn)),
-            `inline const bbl::ir::Class ${this.classNames.get(cls)!}{${stringLiteral(cls.name)}, ${
-                cls.base ? `&${this.classNames.get(cls.base)!}` : "nullptr"
-            }, {${methods
+            `inline const bbl::ir::Class ${this.classNames.get(cls)!}{${stringLiteral(cls.name)}, ${this.baseClass(cls)}, {${methods
                 .map(
                     ([name, method]) =>
                         `{${stringLiteral(name)}, ${thunk(method)}}`,
@@ -1265,7 +1307,7 @@ class ProgramEmitter {
                 return this.globalValue(expression.name, node);
             case "class":
                 return {
-                    cpp: `bbl::ir::class_value(${this.classNames.get(expression.class)!})`,
+                    cpp: `bbl::ir::class_value(${this.classNames.get(expression.class)!}, &${this.constructorNames.get(expression.class)!}_new)`,
                     held: "value",
                 };
             case "object-members":
@@ -1279,6 +1321,44 @@ class ProgramEmitter {
                 };
             case "delete":
                 return this.deletion(expression.target, scope, node);
+            case "construct": {
+                const target = this.operand(expression.target, scope);
+                const operands = this.dynamicCallArguments(
+                    expression.arguments,
+                    scope,
+                    node,
+                );
+                return this.sequenced(
+                    [
+                        {
+                            ...target,
+                            cpp: this.boxed(target, node),
+                            held: "value",
+                        },
+                        ...operands,
+                    ],
+                    ([constructor, ...values]) => ({
+                        cpp: `bbl::ir::construct(${constructor!}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                        held: "value",
+                    }),
+                );
+            }
+            case "super-property":
+                return {
+                    cpp: `bbl::ir::super_property(${this.classNames.get(expression.class)!}, ${stringLiteral(expression.name)}, ${this.expression(expression.receiver, "value", scope)})`,
+                    held: "value",
+                };
+            case "has-private":
+                return {
+                    cpp: `bbl::ir::has_private(${this.expression(expression.object, "value", scope)}, ${stringLiteral(expression.name)})`,
+                    held: "boolean",
+                };
+            case "regexp":
+                return refuse(node, "A regular expression is not spelled yet.");
+            case "tagged-template":
+                return refuse(node, "A tagged template is not spelled yet.");
+            case "yield":
+                return refuse(node, "yield is not spelled yet.");
             case "optional-chain":
                 return this.optionalChain(expression.value, kind, scope, node);
             case "property":
@@ -2003,6 +2083,11 @@ class ProgramEmitter {
             switch (member.kind) {
                 case "field":
                     return `bbl::ir::define(${object}, ${stringLiteral(fields[member.field]!.name)}, ${this.expression(member.value, "value", scope)}, ${this.cache("PropertyCache")});`;
+                case "keyed": {
+                    // `[key]: value`: the key, then the value, then the definition.
+                    const key = this.temporary();
+                    return `auto ${key} = bbl::ir::property_key(${this.expression(member.key, "value", scope)}); { bbl::ir::PropertyCache uncached; bbl::ir::define(${object}, ${key}, ${this.expression(member.value, "value", scope)}, uncached); }`;
+                }
                 case "spread":
                     return `bbl::ir::define_spread(${object}, ${this.expression(member.value, "value", scope)});`;
                 case "accessor": {
@@ -2114,8 +2199,11 @@ class ProgramEmitter {
     }
 
     /** A call of `fn`'s definition with dynamic arguments: each unboxed to its parameter. */
-    private dynamicArguments(fn: IrFunction, values: string): string[] {
-        return fn.parameters.map((parameter, index) => {
+    private dynamicArguments(
+        parameters: readonly IrParameter[],
+        values: string,
+    ): string[] {
+        return parameters.map((parameter, index) => {
             if (parameter.rest)
                 return `bbl::ir::Value(bbl::js::Array<bbl::ir::Value>(${values}.begin() + std::min<std::ptrdiff_t>(${index}, std::ssize(${values})), ${values}.end()))`;
             const kind = this.localHeld(parameter.local);
@@ -2153,7 +2241,7 @@ class ProgramEmitter {
         const call = `${this.functionNames.get(fn)!}(${[
             ...environment.map((_, index) => `std::get<${index}>(environment)`),
             ...receiver,
-            ...this.dynamicArguments(fn, "arguments"),
+            ...this.dynamicArguments(fn.parameters, "arguments"),
         ].join(", ")})`;
         return {
             cpp: `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<${tuple.join(", ")}>{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { return ${this.convert(call, held(this.resultRepresentation(fn)), "value", node)}; })))`,
@@ -2285,7 +2373,9 @@ class ProgramEmitter {
         const callee = expression.callee;
         if (
             expression.optional ||
-            ((callee.kind === "method" || callee.kind === "intrinsic") &&
+            ((callee.kind === "method" ||
+                callee.kind === "intrinsic" ||
+                callee.kind === "keyed-method") &&
                 callee.optional)
         )
             return refuse(
@@ -2295,15 +2385,24 @@ class ProgramEmitter {
         switch (callee.kind) {
             case "function": {
                 const fn = callee.function;
-                if (fn.owner)
+                if (fn.owner && !callee.receiver)
                     return refuse(
                         node,
                         "A method called by name is not spelled yet.",
                     );
-                // A function's own `this` is its caller's receiver: undefined in a plain call.
+                // A function's own `this` is its caller's receiver: the class a
+                // static method is called on, else undefined.
                 const receiver =
                     this.withSelf.has(fn) && !this.lexicalThis(fn)
-                        ? ["bbl::ir::Value()"]
+                        ? [
+                              callee.receiver
+                                  ? this.expression(
+                                        callee.receiver,
+                                        "value",
+                                        scope,
+                                    )
+                                  : "bbl::ir::Value()",
+                          ]
                         : [];
                 const environment = this.environment(fn, scope, node);
                 const { operands, spell } = this.callArguments(
@@ -2335,6 +2434,37 @@ class ProgramEmitter {
             case "super-method":
                 return this.superMethodCall(
                     callee,
+                    expression.arguments,
+                    scope,
+                    node,
+                );
+            case "super-library": {
+                if (!scope.self)
+                    return refuse(node, "super() outside a constructor.");
+                if (!IR_ERROR_CLASSES.has(callee.name))
+                    return refuse(
+                        node,
+                        `super() of the library's ${callee.name} is not spelled yet.`,
+                    );
+                if (expression.arguments.length > 1)
+                    return refuse(
+                        node,
+                        "An error's options (its cause) are not spelled yet.",
+                    );
+                const [message] = this.dynamicCallArguments(
+                    expression.arguments,
+                    scope,
+                    node,
+                );
+                return {
+                    cpp: `bbl::ir::construct_error(self, ${stringLiteral(callee.name)}, ${message?.cpp ?? "bbl::ir::Value()"})`,
+                    held: "void",
+                };
+            }
+            case "keyed-method":
+                return this.keyedCall(
+                    this.operand(callee.receiver, scope),
+                    callee.key,
                     expression.arguments,
                     scope,
                     node,
@@ -2453,6 +2583,29 @@ class ProgramEmitter {
             ([self, ...values]) => ({
                 cpp: `${this.functionNames.get(method)!}(${[self!, ...spell(values)].join(", ")})`,
                 held: result,
+            }),
+        );
+    }
+
+    /** `receiver[key](...)`: the receiver, the key, the arguments, then the call on the receiver. */
+    private keyedCall(
+        receiver: Operand,
+        key: IrExpression,
+        args: readonly IrArgument[],
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const name = this.operand(key, scope);
+        const operands = this.dynamicCallArguments(args, scope, node);
+        return this.sequenced(
+            [
+                { ...receiver, cpp: this.boxed(receiver, node), held: "value" },
+                { ...name, cpp: this.boxed(name, node), held: "value" },
+                ...operands,
+            ],
+            ([object, value, ...values]) => ({
+                cpp: `bbl::ir::call_keyed(${object!}, ${value!}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                held: "value",
             }),
         );
     }
@@ -2594,6 +2747,21 @@ class ProgramEmitter {
                         return as(
                             this.valueCall(
                                 object(callee.value, link.optional),
+                                link.arguments,
+                                scope,
+                                node,
+                            ),
+                        );
+                    case "keyed-method":
+                        if (link.optional)
+                            return refuse(
+                                node,
+                                "An optional call through a run-time key is not spelled yet.",
+                            );
+                        return as(
+                            this.keyedCall(
+                                object(callee.receiver, callee.optional),
+                                callee.key,
                                 link.arguments,
                                 scope,
                                 node,
