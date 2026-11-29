@@ -383,6 +383,24 @@ new Derived().describe();
     );
 });
 
+test("lowers enums to objects and folds member reads; reads keys the checker fixes", () => {
+    assertLines(
+        lowered(`enum Color { Red, Green = 5, Blue }
+enum Label { A = "a", B = "b" }
+const enum Fixed { One = 1 }
+const KEY = "dynamic";
+const o = { [KEY]: Color.Green, [Fixed.One]: Label.B };
+const name = Color[5];
+`),
+        [
+            "  local Color#0: typeof Color",
+            '  declare Color#0 = object(L0, Red: constant(0), 0: constant("Red"), Green: constant(5), 5: constant("Green"), Blue: constant(6), 6: constant("Blue"))',
+            '  declare o#3 = object(L2, dynamic: constant(5), 1: constant("b"))',
+            "  declare name#4 = element(local(Color#0), constant(5))",
+        ],
+    );
+});
+
 test("lowers async functions and awaits, the entry's top-level await included", () => {
     assertLines(
         lowered(`async function load(): Promise<number> {
@@ -483,7 +501,7 @@ test("refuses what it does not lower, at the construct's site", () => {
         column: number,
     ][] = [
         [
-            'const k = "a";\nconst o = { [k]: 1 };',
+            'let k = "a";\nconst o = { [k]: 1 };',
             "a computed key that is no literal",
             2,
             13,
@@ -500,7 +518,12 @@ test("refuses what it does not lower, at the construct's site", () => {
             2,
             42,
         ],
-        ["enum E { A }", "an enum", 1, 1],
+        [
+            "const enum E { A }\nconst e = E;",
+            "a const enum read as a value",
+            2,
+            11,
+        ],
         ["const r = /a/;", "a regular expression", 1, 11],
         [
             "function* g(): Generator<number> { yield 1; }",

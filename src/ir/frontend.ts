@@ -8,6 +8,10 @@ import { isProgramSourceFile } from "../compiler/program.js";
 import { arrayElementType } from "../compiler/type-facts.js";
 import {
     absentLiteral,
+    computedEnumMember,
+    enumMemberConstant,
+    staticPropertyKey,
+    symbolPropertyKey,
     accessedPropertySymbol,
     declarationInDefaultLibrary,
     declaredInDefaultLibrary,
@@ -23,6 +27,7 @@ import {
     classBaseExpression,
     conditionalExpression,
     directCallOf,
+    expressionHasEffects,
     hasDeclareModifier,
     isAssignmentOperator,
     isAsyncFunction,
@@ -694,7 +699,8 @@ class Frontend {
             if (!hasDeclareModifier(statement))
                 this.classDeclaration(statement, out);
         } else if (ts.isEnumDeclaration(statement)) {
-            this.fail(statement, "an enum");
+            if (!hasDeclareModifier(statement))
+                this.enumDeclaration(statement, out);
         } else if (ts.isModuleDeclaration(statement)) {
             if (!hasDeclareModifier(statement))
                 this.fail(statement, "a namespace");
@@ -1203,10 +1209,103 @@ class Frontend {
         const key =
             ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)
                 ? undefined
-                : propertyKey(name);
+                : this.literalKey(name);
         if (key === undefined)
             this.fail(member, "a class member with a computed name");
         return key;
+    }
+
+    /**
+     * The key a member name declares where the checker fixes it: as
+     * written, or a computed key's string or number literal type
+     * (`[KEY]` with `const KEY = "a"`) whose expression runs nothing. A
+     * symbol key or one only the run time knows is none.
+     */
+    private literalKey(name: ts.PropertyName): string | undefined {
+        if (!ts.isComputedPropertyName(name)) return propertyKey(name);
+        return symbolPropertyKey(this.checker, name.expression) === undefined &&
+            !expressionHasEffects(name.expression)
+            ? staticPropertyKey(this.checker, name)
+            : undefined;
+    }
+
+    /**
+     * A (non-`const`) enum: a local holding its object, each member's
+     * name keying its value and each numeric value keying its name back.
+     * A `const` enum has no object; every member read folds to its value.
+     */
+    private enumDeclaration(
+        declaration: ts.EnumDeclaration,
+        out: IrStatement[],
+    ): void {
+        const computed = computedEnumMember(this.checker, declaration);
+        if (computed)
+            this.fail(computed, "an enum member whose value is no constant");
+        if (
+            (declaration.modifiers ?? []).some(
+                (modifier) => modifier.kind === ts.SyntaxKind.ConstKeyword,
+            )
+        )
+            return;
+        const symbol = declaredSymbol(this.checker, declaration.name);
+        if (
+            (symbol?.declarations ?? []).filter(ts.isEnumDeclaration).length > 1
+        )
+            this.fail(declaration, "an enum declared in several parts");
+        const fields: IrField[] = [];
+        const values: IrExpression[] = [];
+        const set = (
+            name: string,
+            type: ts.Type,
+            value: IrExpression,
+        ): void => {
+            const index = fields.findIndex((field) => field.name === name);
+            if (index >= 0) values[index] = value;
+            else {
+                fields.push({ name, type });
+                values.push(value);
+            }
+        };
+        for (const member of declaration.members) {
+            const name = propertyKey(member.name);
+            const type = this.checker.getTypeAtLocation(member);
+            if (
+                name === undefined ||
+                !(type.isNumberLiteral() || type.isStringLiteral())
+            )
+                this.fail(member, "an enum member whose value is no constant");
+            set(name, type, this.constant(member, type.value));
+            if (type.isNumberLiteral())
+                set(
+                    String(type.value),
+                    this.checker.getStringType(),
+                    this.constant(member, name),
+                );
+        }
+        // The enum object's type (`typeof E`), not its members' (`E`).
+        const type = symbol && this.checker.getTypeOfSymbol(symbol);
+        if (!symbol?.valueDeclaration || !type)
+            this.fail(declaration, "an enum the checker binds no symbol to");
+        const local = this.newLocal(
+            declaration.name.text,
+            declaration,
+            type,
+            false,
+            symbol.valueDeclaration,
+        );
+        out.push({
+            kind: "declare",
+            local,
+            initializer: this.at(
+                declaration,
+                {
+                    kind: "object",
+                    layout: this.literalLayout(declaration, fields),
+                    fields: values,
+                },
+                type,
+            ),
+        });
     }
 
     private baseClass(heritage: ts.ExpressionWithTypeArguments): IrClass {
@@ -1586,7 +1685,7 @@ class Frontend {
         if (declaration && ts.isSourceFile(declaration))
             this.fail(node, "a namespace import", node.text);
         if (declaration && ts.isEnumDeclaration(declaration))
-            this.fail(node, "an enum");
+            this.fail(node, "a const enum read as a value", node.text);
         if (declaration && ts.isFunctionExpression(declaration))
             this.fail(
                 node,
@@ -1647,7 +1746,9 @@ class Frontend {
      */
     private objectLiteral(node: ts.ObjectLiteralExpression): IrExpression {
         const literalType = this.checker.getTypeAtLocation(node);
-        const members = objectLiteralMembers(node);
+        const members = objectLiteralMembers(node, (name) =>
+            this.literalKey(name),
+        );
         for (const member of members)
             if (member.kind === "proto")
                 refuseProtoSetter(member.node, (at, message) =>
@@ -1780,6 +1881,8 @@ class Frontend {
         const globals = (expression: ts.Expression): string | undefined =>
             libraryGlobal(this.checker, expression);
         const members = (at: ts.Node) => namedMember(this.checker, at);
+        const enumValue = enumMemberConstant(this.checker, node);
+        if (enumValue !== undefined) return this.constant(node, enumValue);
         const math = mathConstantAccess(node, globals, members);
         if (math) return this.constant(node, math.value);
         const number = numberConstant(node, globals);
