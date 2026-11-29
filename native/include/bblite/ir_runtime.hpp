@@ -497,6 +497,8 @@ struct Object {
     Internal internal;
     /** Its private fields, which no key, `in`, spread or JSON sees. */
     PrivateSlots privates;
+    /** Whether `Object.freeze` froze it (in dictionary mode then: no cache writes it). */
+    bool frozen = false;
     void gc_trace(const js::TraceVisitor& visitor) const {
         visitor(slots);
         visitor(internal);
@@ -932,8 +934,50 @@ template <typename Numbers, typename BigInts>
 
 // ── property access ───────────────────────────────────────────────────
 
+/**
+ * Whether the code writing is strict (a module, a class body, under "use
+ * strict"): a failed write throws there and is ignored in sloppy code. The
+ * specification's own operations write strictly (`Set(O, P, V, true)`).
+ */
+enum class Strictness : bool { sloppy, strict };
+
 /** Whether `key` is `value`'s own property (`has_own`, with the keys). */
 [[nodiscard]] inline bool has_own(const Value& value, const std::string& key);
+
+namespace detail {
+/** A write that fails (a frozen target, a primitive's property): a TypeError in strict code, ignored in sloppy code. */
+inline void failed_write(Strictness strictness, const std::string& message) {
+    if (strictness == Strictness::strict)
+        throw js::NamedError("TypeError", message);
+}
+
+/**
+ * The arrays `Object.freeze` froze, by their storage, each with its
+ * storage's lifetime: an expired entry's address may be a new array's.
+ */
+inline std::map<const void*, std::weak_ptr<const void>>& frozen_arrays() {
+    static std::map<const void*, std::weak_ptr<const void>> table;
+    return table;
+}
+
+[[nodiscard]] inline bool frozen(const Array<Value>& values) {
+    auto& table = frozen_arrays();
+    const auto found = table.find(values.retained_storage().get());
+    if (found == table.end())
+        return false;
+    if (!found->second.expired())
+        return true;
+    table.erase(found);
+    return false;
+}
+
+/**
+ * An array an operation writes (`push`, `pop`, `splice`...): its methods
+ * set its length whatever they change, which a frozen array refuses in any
+ * mode (a TypeError).
+ */
+[[nodiscard]] inline Array<Value> writable_array(const Value& array, std::string_view operation);
+} // namespace detail
 
 namespace detail {
 [[noreturn]] inline void nullish_property(const Value& object, std::string_view key,
@@ -1003,7 +1047,13 @@ inline constexpr std::array<std::string_view, 38> array_prototype_members{
 }
 
 /** An array element write: past the end, the slots between are holes. */
-inline void store_element(Array<Value> values, double index, const Value& value) {
+inline void store_element(Array<Value> values, double index, const Value& value,
+                          Strictness strictness = Strictness::strict) {
+    if (frozen(values)) {
+        failed_write(strictness, "Cannot assign to read only property '" +
+                                     js::number_to_string(index) + "' of object '[object Array]'");
+        return;
+    }
     if (js::array_has_index(values, index)) {
         values[js::array_index(index)] = value;
         return;
@@ -1223,8 +1273,8 @@ inline void add_property(Object& target, std::string_view key, const Value& valu
  * `object.key = value`: the cached slot, or the cached transition that adds
  * the property; a class accessor's or an own accessor's setter.
  */
-inline void set(const Value& object, std::string_view key, const Value& value,
-                PropertyCache& cache) {
+inline void set(const Value& object, std::string_view key, const Value& value, PropertyCache& cache,
+                Strictness strictness = Strictness::strict) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
         Object& target = **reference;
         if (target.shape == cache.shape) {
@@ -1247,9 +1297,19 @@ inline void set(const Value& object, std::string_view key, const Value& value,
                 detail::write_accessor(object, key, target.slots[*slot], value);
                 return;
             }
+            if (target.frozen) {
+                detail::failed_write(strictness, "Cannot assign to read only property '" +
+                                                     std::string(key) + "' of object '#<Object>'");
+                return;
+            }
             if (!target.shape->is_dictionary())
                 cache = {target.shape, nullptr, *slot};
             target.slots[*slot] = value;
+            return;
+        }
+        if (target.frozen) {
+            detail::failed_write(strictness, "Cannot add property " + std::string(key) +
+                                                 ", object is not extensible");
             return;
         }
         detail::add_property(target, key, value, false,
@@ -1260,7 +1320,12 @@ inline void set(const Value& object, std::string_view key, const Value& value,
         detail::nullish_property(object, key, "set");
     if (const auto* values = object.get_if<Array<Value>>()) {
         if (const auto index = detail::index_key(key)) {
-            detail::store_element(*values, static_cast<double>(*index), value);
+            detail::store_element(*values, static_cast<double>(*index), value, strictness);
+            return;
+        }
+        if (key == "length" && detail::frozen(*values)) {
+            detail::failed_write(strictness, "Cannot assign to read only property 'length' of "
+                                             "object '[object Array]'");
             return;
         }
         if (key == "length") {
@@ -1281,11 +1346,11 @@ inline void set(const Value& object, std::string_view key, const Value& value,
         if (created)
             own->second = make_literal();
         PropertyCache own_cache;
-        set(own->second, key, value, own_cache);
+        set(own->second, key, value, own_cache, strictness);
         return;
     }
-    throw js::NamedError("TypeError", "Cannot create property '" + std::string(key) + "' on " +
-                                          type_name(object));
+    detail::failed_write(strictness, "Cannot create property '" + std::string(key) + "' on " +
+                                         type_name(object));
 }
 
 /** A property key: its string. */
@@ -1308,23 +1373,25 @@ inline void set(const Value& object, std::string_view key, const Value& value,
 }
 
 /** `object[index] = value` for a number index. */
-inline void set_element(const Value& object, double index, const Value& value) {
+inline void set_element(const Value& object, double index, const Value& value,
+                        Strictness strictness = Strictness::strict) {
     if (const auto* values = object.get_if<Array<Value>>()) {
-        detail::store_element(*values, index, value);
+        detail::store_element(*values, index, value, strictness);
         return;
     }
     PropertyCache cache;
-    set(object, js::number_to_string(index), value, cache);
+    set(object, js::number_to_string(index), value, cache, strictness);
 }
 
 /** `object[key] = value`. */
-inline void set_element(const Value& object, const Value& key, const Value& value) {
+inline void set_element(const Value& object, const Value& key, const Value& value,
+                        Strictness strictness = Strictness::strict) {
     if (const auto* index = key.get_if<double>()) {
-        set_element(object, *index, value);
+        set_element(object, *index, value, strictness);
         return;
     }
     PropertyCache cache;
-    set(object, property_key(key), value, cache);
+    set(object, property_key(key), value, cache, strictness);
 }
 
 /** `key in object`. */
@@ -2265,10 +2332,16 @@ inline void define_spread(const Value& object, const Value& source) {
  * dictionary mode; an array's element becomes a hole. A property it does
  * not own is no change. Its value is true.
  */
-inline bool remove(const Value& object, std::string_view key) {
+inline bool remove(const Value& object, std::string_view key,
+                   Strictness strictness = Strictness::strict) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
         Object& target = **reference;
         if (const auto slot = target.shape->find(key)) {
+            if (target.frozen) {
+                detail::failed_write(strictness, "Cannot delete property '" + std::string(key) +
+                                                     "' of #<Object>");
+                return false;
+            }
             auto& properties = target.own_properties();
             properties.erase(properties.begin() + static_cast<std::ptrdiff_t>(*slot));
             target.slots.erase(target.slots.begin() + static_cast<std::ptrdiff_t>(*slot));
@@ -2277,30 +2350,40 @@ inline bool remove(const Value& object, std::string_view key) {
     }
     if (const auto* values = object.get_if<Array<Value>>()) {
         if (const auto index = detail::index_key(key)) {
-            if (*index < values->size()) {
+            if (*index < values->size() && !(*values)[*index].is<Hole>()) {
+                if (detail::frozen(*values)) {
+                    detail::failed_write(strictness, "Cannot delete property '" + std::string(key) +
+                                                         "' of [object Array]");
+                    return false;
+                }
                 auto storage = *values;
                 storage[*index] = Value(Hole{});
             }
             return true;
         }
-        if (key == "length")
-            throw js::NamedError("TypeError", "Cannot delete property 'length' of [object Array]");
+        if (key == "length") {
+            detail::failed_write(strictness, "Cannot delete property 'length' of [object Array]");
+            return false;
+        }
         return true;
     }
     if (is_nullish(object))
         throw js::NamedError("TypeError", "Cannot convert undefined or null to object");
     if (const auto* text = object.get_if<std::string>()) {
         const auto index = detail::index_key(key);
-        if (key == "length" || (index && static_cast<double>(*index) < js::string_length(*text)))
-            throw js::NamedError("TypeError", "Cannot delete property '" + std::string(key) +
-                                                  "' of [object String]");
+        if (key == "length" || (index && static_cast<double>(*index) < js::string_length(*text))) {
+            detail::failed_write(strictness, "Cannot delete property '" + std::string(key) +
+                                                 "' of [object String]");
+            return false;
+        }
     }
     return true;
 }
 
 /** `delete object[key]` for a computed key. */
-inline bool remove_element(const Value& object, const Value& key) {
-    return remove(object, property_key(key));
+inline bool remove_element(const Value& object, const Value& key,
+                           Strictness strictness = Strictness::strict) {
+    return remove(object, property_key(key), strictness);
 }
 
 namespace detail {
@@ -2544,6 +2627,16 @@ inline void construct_error(const Value& self, const Value& message) {
     throw js::NamedError("TypeError", type_of(value) + " is not an array");
 }
 
+namespace detail {
+inline Array<Value> writable_array(const Value& array, std::string_view operation) {
+    auto values = array_of(array);
+    if (frozen(values))
+        throw js::NamedError("TypeError", "Cannot " + std::string(operation) +
+                                              " a frozen array: its length is read-only");
+    return values;
+}
+} // namespace detail
+
 /** `[...values, ...]`: appends a spread value's elements, a hole as undefined. */
 inline void append_spread(Array<Value>& target, const Value& spread) {
     js::array_append(target, collect(spread));
@@ -2551,7 +2644,7 @@ inline void append_spread(Array<Value>& target, const Value& spread) {
 
 /** `Array.prototype.push`: the new length. */
 inline double array_push(const Value& array, const Array<Value>& items) {
-    auto values = array_of(array);
+    auto values = detail::writable_array(array, "push");
     for (const auto& item : items)
         values.push_back(item);
     return js::array_length(values);
@@ -2559,7 +2652,7 @@ inline double array_push(const Value& array, const Array<Value>& items) {
 
 /** `Array.prototype.pop`. */
 inline Value array_pop(const Value& array) {
-    auto values = array_of(array);
+    auto values = detail::writable_array(array, "pop");
     if (values.empty())
         return Value();
     Value last = detail::read_slot(values.back());
@@ -2874,25 +2967,25 @@ array_last_index_of(const Value& array, const Value& search,
 
 /** `splice(start)` removes to the end; `splice(start, count, ...items)`: the removed elements. */
 [[nodiscard]] inline Value array_splice(const Value& array, double start) {
-    auto values = array_of(array);
+    auto values = detail::writable_array(array, "splice");
     return Value(
         js::array_splice(values, start, std::numeric_limits<double>::infinity(), Array<Value>{}));
 }
 [[nodiscard]] inline Value array_splice(const Value& array, double start, double count,
                                         const Array<Value>& items = {}) {
-    auto values = array_of(array);
+    auto values = detail::writable_array(array, "splice");
     return Value(js::array_splice(values, start, std::isnan(count) ? 0.0 : count, items));
 }
 
 /** `shift`: the first element (undefined for an empty array or a hole). */
 [[nodiscard]] inline Value array_shift(const Value& array) {
-    auto values = array_of(array);
+    auto values = detail::writable_array(array, "shift");
     return values.empty() ? Value() : detail::read_slot(js::array_shift(values));
 }
 
 /** `unshift(...items)`: the new length. */
 inline double array_unshift(const Value& array, const Array<Value>& items) {
-    auto values = array_of(array);
+    auto values = detail::writable_array(array, "unshift");
     static_cast<void>(js::array_splice(values, 0.0, 0.0, items));
     return js::array_length(values);
 }
@@ -2900,6 +2993,8 @@ inline double array_unshift(const Value& array, const Array<Value>& items) {
 /** `reverse`: in place, holes mirrored. */
 inline Value array_reverse(const Value array) {
     auto values = array_of(array);
+    if (values.size() > 1 && detail::frozen(values))
+        throw js::NamedError("TypeError", "Cannot reverse a frozen array");
     std::reverse(values.begin(), values.end());
     return array;
 }
@@ -2909,6 +3004,8 @@ inline Value array_fill(const Value array, const Value& value, double start = 0.
                         double end = std::numeric_limits<double>::infinity()) {
     auto values = array_of(array);
     const auto [first, last] = js::relative_slice_bounds(values.size(), start, end);
+    if (first < last && detail::frozen(values))
+        throw js::NamedError("TypeError", "Cannot fill a frozen array");
     for (std::size_t index = first; index < last; ++index)
         values[index] = value;
     return array;
@@ -3088,6 +3185,44 @@ inline Value object_assign(const Value target, const Array<Value>& sources) {
         }
     }
     return target;
+}
+
+/**
+ * `Object.freeze(value)`: an object (in dictionary mode from then: no
+ * cache writes it), an array (its storage), a function's own properties;
+ * a primitive is returned as it is. A typed array with elements cannot be.
+ */
+inline Value object_freeze(const Value value) {
+    if (const auto* reference = value.get_if<ObjectRef>()) {
+        Object& target = **reference;
+        if (const auto* numbers = detail::typed_numbers_of(target.internal))
+            if (detail::typed_length(*numbers) > 0)
+                throw js::NamedError("TypeError", "Cannot freeze array buffer views with elements");
+        static_cast<void>(target.own_properties());
+        target.frozen = true;
+    } else if (const auto* values = value.get_if<Array<Value>>()) {
+        const auto& storage = values->retained_storage();
+        detail::frozen_arrays()[storage.get()] = storage;
+    } else if (const auto* function = value.get_if<Function>()) {
+        auto [own, created] = detail::function_properties().try_emplace(function->identity());
+        if (created)
+            own->second = make_literal();
+        static_cast<void>(object_freeze(own->second));
+    }
+    return value;
+}
+
+/** `Object.isFrozen(value)`: a primitive is; an object, an array or a function once frozen. */
+[[nodiscard]] inline bool object_is_frozen(const Value& value) {
+    if (const auto* reference = value.get_if<ObjectRef>())
+        return (*reference)->frozen;
+    if (const auto* values = value.get_if<Array<Value>>())
+        return detail::frozen(*values);
+    if (const auto* function = value.get_if<Function>()) {
+        const Value* own = detail::function_own_properties(*function);
+        return own && (*own->get_if<ObjectRef>())->frozen;
+    }
+    return true;
 }
 
 /** `Object.is`: SameValue (NaN is NaN, -0 is not +0). */
