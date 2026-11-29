@@ -11,8 +11,10 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import ts from "typescript";
-import type { HandleKind } from "../compiler/data-types/model.js";
-import { isHandleKind } from "../compiler/data-types/handles.js";
+import {
+    isEngineObjectKind,
+    type EngineObjectKind,
+} from "../compiler/data-types/handles.js";
 import {
     exponentiationCall,
     jsBitwiseCall,
@@ -61,6 +63,8 @@ import { walker, walkFunction } from "./walk.js";
  */
 export interface EngineProgram {
     readonly facts: EngineFacts;
+    /** The functions only generation runs (`absorbedFunctions`): not spelled. */
+    readonly absorbed: ReadonlySet<IrFunction>;
     readonly emission: (engine: string) => EngineEmission;
     readonly frame: {
         /** What precedes the IR runtime: the includes and the scene registration wrapper. */
@@ -98,6 +102,8 @@ function held(representation: Representation): Held {
             return representation.kind;
         case "handle":
             return `handle:${representation.handle}`;
+        case "resource":
+            return `handle:${representation.resource}`;
         default:
             return "value";
     }
@@ -137,9 +143,11 @@ function strictCode(declaration: ts.Node): boolean {
 }
 
 /** The engine object a value held as `kind` is the handle of, if it is one. */
-function handleOf(kind: Held): HandleKind | undefined {
+function handleOf(kind: Held): EngineObjectKind | undefined {
     const handle = kind.startsWith("handle:") ? kind.slice(7) : undefined;
-    return handle !== undefined && isHandleKind(handle) ? handle : undefined;
+    return handle !== undefined && isEngineObjectKind(handle)
+        ? handle
+        : undefined;
 }
 
 /** A C++ identifier fragment of a source name. */
@@ -458,7 +466,10 @@ class ProgramEmitter {
         if (entry.parameters.length > 0)
             refuse(entry.declaration, "The entry takes no parameters.");
         const functions = this.program.functions.filter(
-            (fn) => fn !== entry && !this.constructors.has(fn),
+            (fn) =>
+                fn !== entry &&
+                !this.constructors.has(fn) &&
+                !this.engineProgram?.absorbed.has(fn),
         );
         for (const fn of [entry, ...functions, ...this.constructors])
             this.lines(fn, () => {
@@ -746,17 +757,28 @@ class ProgramEmitter {
 
     /**
      * An operand of an engine operation: its C++ as held, its IR, its
-     * handle. An object literal's (an options bag, whose fields the engine
-     * reach admits only as values generation knows or locals) is spelled
-     * field by field, when engine emission asks.
+     * handle. An object or array literal's (an options bag, a tuple) is
+     * spelled whole, field by field or element by element, when engine
+     * emission asks.
      */
     private engineOperand(
         expression: IrExpression,
         scope: Scope,
     ): EngineOperand {
         const object = unview(expression);
+        const spell = () => this.spell(expression, scope).cpp;
+        if (object.kind === "array" && !object.elements.some((e) => e.spread))
+            return {
+                get cpp() {
+                    return spell();
+                },
+                expression,
+                elements: () =>
+                    object.elements.map((element) =>
+                        this.engineOperand(element.value, scope),
+                    ),
+            };
         if (object.kind === "object") {
-            const spell = () => this.spell(expression, scope).cpp;
             return {
                 get cpp() {
                     return spell();
@@ -782,7 +804,7 @@ class ProgramEmitter {
      * is a statement.
      */
     private engineResult(
-        spelled: { readonly cpp: string; readonly handle?: HandleKind },
+        spelled: { readonly cpp: string; readonly handle?: EngineObjectKind },
         held: Held,
     ): Spelled {
         return {

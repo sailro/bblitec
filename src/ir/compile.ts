@@ -51,6 +51,8 @@ export interface IrCompilation {
     readonly prepared: ReadonlyMap<IrExpression, string>;
     /** The functions the engine reach walked as frame callbacks. */
     readonly frameCallbacks: ReadonlySet<IrFunction>;
+    /** The functions only prepared arguments reach, which emission spells none of. */
+    readonly absorbed: ReadonlySet<IrFunction>;
 }
 
 /**
@@ -144,6 +146,7 @@ function lowerIr(
         options: resolved,
         prepared: reach.prepared,
         frameCallbacks: reach.frameCallbacks,
+        absorbed: reach.absorbed,
     };
 }
 
@@ -238,6 +241,7 @@ function engineProgram(
     const window = lowered.options;
     return {
         facts: lowered.facts,
+        absorbed: lowered.absorbed,
         emission: (engineCpp) =>
             engineEmission({
                 title: stringLiteral(window.title),

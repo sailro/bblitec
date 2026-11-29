@@ -1,5 +1,6 @@
 import type ts from "typescript";
 import type { HandleKind } from "../compiler/data-types/model.js";
+import type { ResourceKind } from "../compiler/data-types/handles.js";
 
 /**
  * The typed IR the redesigned compiler lowers a program to
@@ -655,6 +656,17 @@ export type IrRepresentation =
     | {
           readonly kind: "handle";
           readonly handle: HandleKind;
+          readonly absent: "none" | "null" | "undefined" | "both";
+      }
+    /**
+     * A resource value the native runtime holds as one type (a sprite
+     * renderer, an animation manager, a gizmo: `resourceValueCppType`).
+     * Storage gives it to a value of the pinned type its kind names
+     * (`pinnedResourceValueKind`).
+     */
+    | {
+          readonly kind: "resource";
+          readonly resource: ResourceKind;
           readonly absent: "none" | "null" | "undefined" | "both";
       }
     | { readonly kind: "dynamic" };
