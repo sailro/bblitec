@@ -656,10 +656,10 @@ test("refuses what it does not lower, at the construct's site", () => {
         ],
         ["const make = () => class {};", "a class expression", 1, 20],
         [
-            'import { createEngine } from "@babylonjs/lite";\nvoid createEngine;',
+            'import { init } from "navcat";\nvoid init;',
             "an import of a package module",
             1,
-            30,
+            22,
         ],
     ];
     for (const [source, construct, line, column] of refusals)

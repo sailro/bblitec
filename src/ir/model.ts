@@ -1,4 +1,5 @@
 import type ts from "typescript";
+import type { HandleKind } from "../compiler/data-types/model.js";
 
 /**
  * The typed IR the redesigned compiler lowers a program to
@@ -123,7 +124,12 @@ export interface IrFunction {
     readonly captures: IrLocal[];
     readonly body: IrBlock;
     readonly returnType: ts.Type;
-    readonly async: boolean;
+    /**
+     * An `async` function: its call returns a promise. The engine stage
+     * (`src/ir/engine.ts`) clears it for an entry wrapper whose awaits it
+     * settles at generation.
+     */
+    async: boolean;
     /**
      * A generator (`function*`): a call runs nothing yet and returns an
      * iterator whose `next()` runs the body to its next `yield`.
@@ -611,6 +617,17 @@ export type IrRepresentation =
           readonly kind: "function";
           readonly parameters: readonly IrRepresentation[];
           readonly result: IrRepresentation;
+          readonly absent: "none" | "null" | "undefined" | "both";
+      }
+    /**
+     * An engine object the native runtime holds (the engine, a scene, a
+     * mesh, a camera): its handle kind (`HandleKind`, spelled by
+     * `handleCppType`). Storage gives it to a value of a pinned engine
+     * type (`pinnedHandleKind`).
+     */
+    | {
+          readonly kind: "handle";
+          readonly handle: HandleKind;
           readonly absent: "none" | "null" | "undefined" | "both";
       }
     | { readonly kind: "dynamic" };

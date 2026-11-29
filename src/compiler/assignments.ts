@@ -18,7 +18,7 @@ import {
 import type { LoweringServices } from "./lowering-services.js";
 type AssignmentValueKind = "color3" | "number";
 
-interface DirectPropertyAssignment {
+export interface DirectPropertyAssignment {
     collection: "lights";
     nativeProperty: string;
     valueKind: AssignmentValueKind;
@@ -509,7 +509,8 @@ const lightExponentProperty: DirectPropertyAssignment = {
     supportsCompound: true,
 };
 
-const lightProperties: Readonly<
+/** Each light kind's direct stores, which IR engine emission spells too. */
+export const lightProperties: Readonly<
     Record<LightKind, Readonly<Record<string, DirectPropertyAssignment>>>
 > = {
     directional: positionalLightProperties,
