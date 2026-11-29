@@ -65,12 +65,16 @@ export function engineStage(
             erasedBrowser: [],
             engineLocal: undefined,
         };
+    // A top-level await settles in the entry itself.
+    const topLevel = program.entry.async
+        ? (settleAwaits(program.entry) ?? [])
+        : [];
     const wrapper = settleEntryWrapper(program, checker);
     recordLocalInitializers(program);
     return {
         engine,
         entryWrapper: wrapper?.function,
-        settledAwaits: wrapper?.settled ?? [],
+        settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
         erasedBrowser: eraseBrowserHost(program),
         engineLocal: engineLocal(program),
     };
@@ -250,7 +254,32 @@ function settledAwait(expression: IrExpression): IrExpression | undefined {
         : undefined;
 }
 
-/** `main().catch(handler)` (or `main();`) at the top level, made synchronous when its awaits all settle. */
+/**
+ * Makes `fn` synchronous when every await of its body awaits an engine
+ * operation the runtime completes before it returns, dropping them; the
+ * awaits it settled, or undefined when one does not settle (it stays
+ * async).
+ */
+function settleAwaits(fn: IrFunction): readonly ts.Node[] | undefined {
+    let awaits = 0;
+    walkFunction(fn, (expression) => {
+        if (expression.kind === "await") awaits++;
+    });
+    const settleable: IrExpression[] = [];
+    countBlocks(fn.body, (statement) => settleStatement(statement, settleable));
+    if (settleable.length !== awaits) return undefined;
+    const settledAwaits: IrExpression[] = [];
+    rewriteBlocks(fn.body, (statement) =>
+        settleStatement(statement, settledAwaits),
+    );
+    fn.async = false;
+    return settledAwaits.map((expression) => expression.node);
+}
+
+/**
+ * `main().catch(handler)`, `main();` or `void main();` at the top level,
+ * made synchronous when its awaits all settle.
+ */
 function settleEntryWrapper(
     program: IrProgram,
     checker: ts.TypeChecker,
@@ -264,7 +293,9 @@ function settleEntryWrapper(
             value.callee.kind === "intrinsic" &&
             value.callee.name === "Promise.prototype.catch"
                 ? value.callee.receiver
-                : value;
+                : value.kind === "unary" && value.operator === "void"
+                  ? value.operand
+                  : value;
         if (
             !call ||
             call.kind !== "call" ||
@@ -275,22 +306,9 @@ function settleEntryWrapper(
         const fn = call.callee.function;
         if (!fn.async || fn.generator || calledElsewhere(program, fn, call))
             continue;
-        let awaits = 0;
-        walkFunction(fn, (expression) => {
-            if (expression.kind === "await") awaits++;
-        });
         // Every await must settle, or none is: the function stays async.
-        const settleable: IrExpression[] = [];
-        countBlocks(fn.body, (statement) =>
-            settleStatement(statement, settleable),
-        );
-        if (settleable.length !== awaits) return undefined;
-        const settledAwaits: IrExpression[] = [];
-        rewriteBlocks(fn.body, (statement) =>
-            settleStatement(statement, settledAwaits),
-        );
-        const settled = settledAwaits.map((expression) => expression.node);
-        fn.async = false;
+        const settled = settleAwaits(fn);
+        if (!settled) return undefined;
         // Its call yields what its promise held (`Promise<void>` is `void`).
         const awaited = checker.getAwaitedType(fn.returnType);
         if (!awaited)
