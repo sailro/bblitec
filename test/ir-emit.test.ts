@@ -11,6 +11,7 @@ import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { CompileError } from "../src/compiler/compile-error.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
+import { compileIrSource } from "../src/ir/compile.js";
 import { emitProgram } from "../src/ir/emit-cpp.js";
 import { analyzeStorage } from "../src/ir/storage.js";
 import type {
@@ -1309,6 +1310,67 @@ console.log(n);
         b.log(b.get(n)),
     );
     await check(t, "loops", b);
+});
+
+test("private names stay out of keys and JSON, and check the objects they are read on", (t) => {
+    const source = `
+class Account {
+    #balance = 0;
+    static #count = 0;
+    #log: string[] = [];
+    constructor(readonly owner: string) {
+        Account.#count++;
+    }
+    get #summary(): string {
+        return this.owner + ":" + this.#balance;
+    }
+    set #amount(value: number) {
+        this.#balance += value;
+        this.#log.push("+" + value);
+    }
+    #describe(prefix: string): string {
+        return prefix + this.#summary;
+    }
+    deposit(value: number): Account {
+        this.#amount = value;
+        return this;
+    }
+    describe(): string {
+        return this.#describe("[") + " " + (this.#describe === this.#describe) + " " + this.#log.join("");
+    }
+    static count(): number {
+        return Account.#count;
+    }
+    static owns(value: object): boolean {
+        return #balance in value;
+    }
+    static peek(value: object): number {
+        return (value as Account).#balance;
+    }
+}
+const a = new Account("ann").deposit(5).deposit(7);
+new Account("bob");
+console.log(a.describe(), Account.count(), Account.owns(a), Account.owns({}));
+console.log(Object.keys(a).join(","), JSON.stringify(a));
+for (const key in a) console.log("key", key);
+try {
+    Account.peek({});
+} catch (error) {
+    console.log(error instanceof TypeError, (error as Error).message);
+}
+`;
+    const { cpp } = compileIrSource(source, { fileName: "private-names.ts" });
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/private-names", cpp, {
+                expectedOutput: expected.stdout,
+            });
+        },
+    );
 });
 
 test("emission refuses what it does not spell at the IR node's site", () => {

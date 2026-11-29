@@ -961,12 +961,16 @@ class Frontend {
         const held = this.temporary(part, out);
         return this.at(slot.element, {
             kind: "conditional",
-            test: this.at(slot.element, {
-                kind: "binary",
-                operator: "===",
-                left: this.read(held, slot.element),
-                right: this.constant(slot.element, undefined),
-            }),
+            test: this.at(
+                slot.element,
+                {
+                    kind: "binary",
+                    operator: "===",
+                    left: this.read(held, slot.element),
+                    right: this.constant(slot.element, undefined),
+                },
+                this.checker.getBooleanType(),
+            ),
             then: this.expression(slot.fallback),
             otherwise: this.read(held, slot.element),
         });
@@ -1489,7 +1493,11 @@ class Frontend {
                     kind: "expression",
                     value: this.storePrivate(
                         member,
-                        this.at(member, { kind: "class", class: irClass }),
+                        this.at(
+                            member,
+                            { kind: "class", class: irClass },
+                            this.checker.getTypeAtLocation(irClass.declaration),
+                        ),
                         member.name,
                     ),
                 });
@@ -1768,7 +1776,7 @@ class Frontend {
                             value: ts.isPrivateIdentifier(field.name)
                                 ? this.storePrivate(
                                       field,
-                                      this.at(field, { kind: "this" }),
+                                      this.initializerThis(field),
                                       field.name,
                                   )
                                 : this.storeThis(
@@ -1879,18 +1887,25 @@ class Frontend {
     ): IrExpression {
         const target: IrPlace = {
             kind: "property",
-            // The receiver is the class's instance, whatever value `node` (a
-            // field's initializer, a parameter property) has.
-            object: this.at(
-                node,
-                { kind: "this" },
-                this.checker.getTypeAtLocation(
-                    ts.findAncestor(node, ts.isClassLike) ?? node,
-                ),
-            ),
+            object: this.initializerThis(node),
             name,
         };
         return this.at(node, { kind: "assign", target, value });
+    }
+
+    /**
+     * The receiver a field's definition stores to: the class's instance,
+     * whatever value `node` (a field, its initializer, a parameter
+     * property) has.
+     */
+    private initializerThis(node: ts.Node): IrExpression {
+        return this.at(
+            node,
+            { kind: "this" },
+            this.checker.getTypeAtLocation(
+                ts.findAncestor(node, ts.isClassLike) ?? node,
+            ),
+        );
     }
 
     /** The class a static initializer's or static block's `this` (or `super`) is, if it is in one. */
@@ -1965,11 +1980,29 @@ class Frontend {
         return { node, type, ...body };
     }
 
+    /**
+     * A constant at `node`, typed as its value is: `node` may be what it
+     * stands in for (a destructuring's element, an enum member's reverse
+     * mapping), whose type is not the constant's.
+     */
     private constant(
         node: ts.Node,
         value: number | string | boolean | bigint | null | undefined,
     ): IrExpression {
-        return this.at(node, { kind: "constant", value });
+        const checker = this.checker;
+        const type =
+            value === undefined
+                ? checker.getUndefinedType()
+                : value === null
+                  ? checker.getNullType()
+                  : typeof value === "number"
+                    ? checker.getNumberType()
+                    : typeof value === "string"
+                      ? checker.getStringType()
+                      : typeof value === "boolean"
+                        ? checker.getBooleanType()
+                        : checker.getBigIntType();
+        return this.at(node, { kind: "constant", value }, type);
     }
 
     private expression(node: ts.Expression): IrExpression {

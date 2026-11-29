@@ -2,6 +2,7 @@ import {
     ENGINE_OPERATIONS,
     engineCreationCpp,
     sceneRegistrationCpp,
+    sceneRegistrationDefinition,
 } from "./engine-operations.js";
 import { ShaderCreationsRequired } from "./compiler/shader-derivations.js";
 import { reachLedgerProgram } from "./compiler/shader-material.js";
@@ -9,6 +10,7 @@ import { DeferredCapabilities } from "./compiler/deferred-capabilities.js";
 import { thinInstanceOwnershipFailure } from "./thin-instance-admission.js";
 import { reachFeatureIn } from "./compiler/feature-reach.js";
 import { projectCompileResult } from "./compiler/compile-result.js";
+import { compiledWindow } from "./compiler/window-options.js";
 import { lowerThinInstanceUploadBody } from "./compiler/thin-instance-upload.js";
 import {
     isNonThenableDataType,
@@ -789,9 +791,7 @@ function lowerSourceApplication(
                 ? { deferredCapabilities: options.deferredCapabilities }
                 : {}),
             fileName: workers?.namespace ? input.sourceFile.fileName : fileName,
-            title: options.title ?? "Babylon Lite Native",
-            width: options.width ?? 1280,
-            height: options.height ?? 720,
+            ...compiledWindow(options),
             search: options.search ?? "",
             ...(options.initialSearch !== undefined
                 ? { initialSearch: options.initialSearch }
@@ -12652,15 +12652,10 @@ class Compiler implements LoweringServices {
                   this.sceneRegistrationSite,
               )
             : undefined;
-        this.nativeEmission.registerNativeFunction(
-            "void bbl_register_scene(bbl::Scene& scene);",
-            [
-                "void bbl_register_scene(bbl::Scene& scene) {",
-                ...(task ? [`    ${task.setup};`] : []),
-                `    bbl::register_scene(${task?.sceneCpp ?? "scene"});`,
-                "}",
-            ],
-        );
+        const registration = sceneRegistrationDefinition(task);
+        this.nativeEmission.registerNativeFunction(registration.prototype, [
+            ...registration.lines,
+        ]);
     }
 
     public ensureDefaultRenderTask(

@@ -191,12 +191,16 @@ function engineLocal(program: IrProgram): IrLocal | undefined {
     return found;
 }
 
-/** Whether an expression awaits an engine operation the runtime completes before it returns. */
+/**
+ * The operation an expression awaits, when it is an engine operation the
+ * runtime completes before it returns: settled, it has the await's type
+ * (the operation's result, not its promise).
+ */
 function settledAwait(expression: IrExpression): IrExpression | undefined {
     if (expression.kind !== "await") return undefined;
     const name = engineCallName(expression.value);
     return name !== undefined && engineOperation(name)?.synchronous
-        ? expression.value
+        ? { ...expression.value, type: expression.type }
         : undefined;
 }
 

@@ -121,6 +121,26 @@ export function sceneRegistrationCpp(scene: string): string {
     return `bblscene::bbl_register_scene(${scene})`;
 }
 
+/**
+ * The registration wrapper `sceneRegistrationCpp` calls (in `bblscene`):
+ * its prototype and its definition; `task` is the default render task a
+ * timed scene sets up first.
+ */
+export function sceneRegistrationDefinition(task?: {
+    readonly setup: string;
+    readonly sceneCpp: string;
+}): { readonly prototype: string; readonly lines: readonly string[] } {
+    return {
+        prototype: "void bbl_register_scene(bbl::Scene& scene);",
+        lines: [
+            "void bbl_register_scene(bbl::Scene& scene) {",
+            ...(task ? [`    ${task.setup};`] : []),
+            `    bbl::register_scene(${task?.sceneCpp ?? "scene"});`,
+            "}",
+        ],
+    };
+}
+
 const handle = (kind: HandleKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
