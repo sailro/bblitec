@@ -284,6 +284,9 @@ interface SpelledPlace {
 
 const indentUnit = "    ";
 
+/** The program's `bbl::StoredEngine`, through which a function not owning the engine reaches it (`engineReference`). */
+const storedEngine = "stored_engine";
+
 /** A C++ condition: an operand's outer parentheses removed (`if ((a == b))` warns). */
 function condition(cpp: string): string {
     if (!cpp.startsWith("(") || !cpp.endsWith(")")) return cpp;
@@ -392,7 +395,7 @@ class ProgramEmitter {
     private lastAwait: ts.Node | undefined;
 
     /** The engine spelling of an engine program, over its engine's local. */
-    private engineSpelling: EngineEmission | undefined;
+    private readonly engineSpellings = new Map<string, EngineEmission>();
 
     public constructor(
         private readonly program: IrProgram,
@@ -422,7 +425,11 @@ class ProgramEmitter {
         for (const fn of program.functions)
             this.functionNames.set(fn, `f${fn.id}_${identifier(fn.name)}`);
         for (const statement of program.entry.body.statements)
-            if (statement.kind === "declare") this.globals.add(statement.local);
+            if (
+                statement.kind === "declare" &&
+                statement.local !== engineProgram?.facts.engineLocal
+            )
+                this.globals.add(statement.local);
         this.findReceivers();
         this.findPrivateNames();
         let literalAccessors = false;
@@ -490,6 +497,9 @@ class ProgramEmitter {
                     ? `${this.storedType(this.storage.representation(local))} ${this.localName(local)}{};`
                     : `bbl::ir::Binding<${this.storedType(this.storage.representation(local))}> ${this.localName(local)};`,
             ),
+            ...(this.engineProgram?.facts.engineLocal
+                ? [`bbl::StoredEngine ${storedEngine};`]
+                : []),
             ...this.caches,
             ...this.globalDefinitions,
             "",
@@ -660,9 +670,13 @@ class ProgramEmitter {
 
     // ── engine ────────────────────────────────────────────────────────
 
-    /** The engine spelling; a program the engine stage found no engine in has none. */
-    private engine(node: ts.Node): EngineEmission {
-        if (this.engineSpelling) return this.engineSpelling;
+    /**
+     * The engine spelling in `scope`, over the engine's C++ there
+     * (`engineReference`); without a scope, over the stored engine, for
+     * what names no engine (handle types). A program the engine stage
+     * found no engine in has none.
+     */
+    private engine(node: ts.Node, scope?: Scope): EngineEmission {
         const program = this.engineProgram;
         if (!program?.facts.engine)
             return refuse(
@@ -672,8 +686,25 @@ class ProgramEmitter {
         const local = program.facts.engineLocal;
         if (!local)
             return refuse(node, "An engine program without createEngine.");
-        this.engineSpelling = program.emission(this.localName(local));
-        return this.engineSpelling;
+        const engine = this.engineReference(local, scope);
+        let spelling = this.engineSpellings.get(engine);
+        if (!spelling) {
+            spelling = program.emission(engine);
+            this.engineSpellings.set(engine, spelling);
+        }
+        return spelling;
+    }
+
+    /**
+     * The program's one engine (`EngineFacts.engineLocal`) is a `bbl::Engine`
+     * local of the function creating it, which owns it; any other function
+     * (a closure, a frame callback) reaches it through the program's
+     * `bbl::StoredEngine`, which throws once the engine is gone.
+     */
+    private engineReference(engine: IrLocal, scope: Scope | undefined): string {
+        return scope?.function.locals.includes(engine)
+            ? this.localName(engine)
+            : `(*${storedEngine})`;
     }
 
     /**
@@ -738,14 +769,7 @@ class ProgramEmitter {
                 );
             return this.engineOperand(argument.value, scope);
         });
-        const engine = this.engine(node);
-        const local = this.engineProgram?.facts.engineLocal;
-        if (name !== "createEngine" && local && !scope.visible.has(local))
-            refuse(
-                node,
-                "An engine operation outside the function holding the engine is not spelled yet.",
-            );
-        const call = engine.call(name, args, node);
+        const call = this.engine(node, scope).call(name, args, node);
         if (!call)
             return refuse(
                 node,
@@ -763,7 +787,7 @@ class ProgramEmitter {
         )
             return undefined;
         const object = this.engineOperand(value.target.object, scope);
-        return this.engine(value.node).write(
+        return this.engine(value.node, scope).write(
             object,
             value.target.name,
             this.engineOperand(value.value, scope),
@@ -788,7 +812,7 @@ class ProgramEmitter {
         )
             return undefined;
         const vector = value.callee.receiver;
-        return this.engine(value.node).vectorSet(
+        return this.engine(value.node, scope).vectorSet(
             this.engineOperand(vector.object, scope),
             vector.name,
             value.arguments.map((argument) => {
@@ -920,7 +944,11 @@ class ProgramEmitter {
 
     /** Whether the local lives in a shared cell (`bbl::js::Ref`) its closures reach. */
     private celled(local: IrLocal): boolean {
-        return local.captured && !this.globals.has(local);
+        return (
+            local.captured &&
+            !this.globals.has(local) &&
+            local !== this.engineProgram?.facts.engineLocal
+        );
     }
 
     private localHeld(local: IrLocal): Held {
@@ -933,6 +961,8 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): string {
+        if (local === this.engineProgram?.facts.engineLocal)
+            return this.engineReference(local, scope);
         const name = this.localName(local);
         if (this.globals.has(local))
             return this.statics.has(local)
@@ -1105,7 +1135,7 @@ class ProgramEmitter {
 
     /** The captured locals a function receives as cells (the top level's are globals). */
     private cellCaptures(fn: IrFunction): IrLocal[] {
-        return fn.captures.filter((local) => !this.globals.has(local));
+        return fn.captures.filter((local) => this.celled(local));
     }
 
     private resultRepresentation(fn: IrFunction): Representation {
@@ -1199,14 +1229,14 @@ class ProgramEmitter {
     private declaration(local: IrLocal, value: string | undefined): string {
         const name = this.localName(local);
         // The program's engine is the `bbl::Engine` its creation returns, which
-        // the engine's operations take by reference.
+        // the engine's operations take by reference (`engineReference`).
         if (local === this.engineProgram?.facts.engineLocal) {
-            if (this.globals.has(local) || this.celled(local) || !value)
+            if (!value)
                 refuse(
                     local.declaration,
-                    "The engine held in a global, a captured local or a local declared without createEngine's result is not spelled yet.",
+                    "The engine held in a local declared without createEngine's result is not spelled yet.",
                 );
-            return `auto ${name} = ${value};`;
+            return `auto ${name} = ${value}; ${storedEngine} = bbl::StoredEngine(${name});`;
         }
         const type = this.heldType(this.localHeld(local));
         if (this.globals.has(local))
@@ -2045,7 +2075,7 @@ class ProgramEmitter {
                 // A handle-held object's property is the engine's.
                 if (handle)
                     return this.engineResult(
-                        this.engine(node).read(
+                        this.engine(node, scope).read(
                             {
                                 cpp: object.cpp,
                                 expression: expression.object,

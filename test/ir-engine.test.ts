@@ -296,3 +296,50 @@ test("compiles scene 2 into the entry compiler's frame through the emitter's eng
             `missing line:\n${expected}\nin:\n${cpp}`,
         );
 });
+
+test("reaches the engine outside the function creating it through the program's stored engine", () => {
+    const { cpp } = compileIrSource(
+        `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createDirectionalLight, createSphere, registerScene,
+} from "babylon-lite";
+import type { DirectionalLight, Mesh } from "babylon-lite";
+
+function paint(light: DirectionalLight): void {
+    light.diffuse = [1, 0, 0];
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([0, -1, 0]);
+    paint(light);
+    addToScene(scene, light);
+    function make(): Mesh {
+        return createSphere(engine);
+    }
+    addToScene(scene, make());
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "stored-engine.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        "bbl::StoredEngine stored_engine;",
+        // The function creating the engine owns it; the others reach it stored.
+        'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine);',
+        "bbl::handle_at((*stored_engine).lights, l0_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
+        "return bbl::create_sphere((*stored_engine), bbl::SphereOptions{32u, 1.0, 1.0, 1.0});",
+        "static_cast<void>(bbl::start_engine(l2_engine));",
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
+});
