@@ -316,6 +316,11 @@ class ProgramEmitter {
                 `construct_${cls.id}_${identifier(cls.name)}`,
             );
             if (cls.construct) this.constructors.add(cls.construct);
+            if (cls.keyedMethods.length > 0)
+                refuse(
+                    cls.declaration,
+                    "A method of a computed key is not spelled yet.",
+                );
             for (const local of cls.statics.values()) {
                 this.globals.add(local);
                 this.statics.add(local);
@@ -1122,6 +1127,8 @@ class ProgramEmitter {
         statement: IrStatement & { kind: "for-of" },
         scope: Scope,
     ): string[] {
+        if (statement.await)
+            refuse(statement.iterable.node, "for await is not spelled yet.");
         return this.elementLoop(
             `bbl::ir::iteration(${this.expression(statement.iterable, "value", scope)})`,
             statement.local,
@@ -1377,6 +1384,11 @@ class ProgramEmitter {
                         "`this` outside a method is not spelled.",
                     );
                 return { cpp: "self", held: "value" };
+            case "unbound":
+                return refuse(
+                    node,
+                    "A read of a global nothing provides is not spelled yet.",
+                );
             case "global":
                 return this.globalValue(expression.name, node);
             case "class":
