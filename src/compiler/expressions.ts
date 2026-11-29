@@ -155,6 +155,7 @@ import {
     selectionArms,
     thisMember,
     unwrapExpression,
+    isParsedSource,
 } from "./syntax.js";
 import {
     compileErrorConstruction,
@@ -3921,8 +3922,7 @@ export class ExpressionLowerer {
         if (
             ts.isElementAccessExpression(node) &&
             path.length === 0 &&
-            node.pos >= 0 &&
-            (node.flags & ts.NodeFlags.Synthesized) === 0 &&
+            isParsedSource(node) &&
             !ts.isConditionalExpression(this.context.unwrap(node.expression))
         ) {
             const type = this.context.checker.getTypeAtLocation(node);

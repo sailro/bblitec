@@ -5,7 +5,6 @@ import {
     babylonSubpathModule,
     compilerPackageTypings,
     isBabylonModule,
-    isParsedSource,
     pinnedModuleTypingsPath,
     pinnedTypingsModule,
 } from "./symbols.js";
@@ -22,7 +21,7 @@ import {
 } from "../upstream-source.js";
 import { pinnedModuleTypings } from "../pinned-module-typings.js";
 import { isRelativeSpecifier } from "../typescript-module-specifiers.js";
-import { specifierSourceName } from "./syntax.js";
+import { isParsedSource, specifierSourceName } from "./syntax.js";
 import {
     pinnedProgramExportNames,
     pinnedProgramSources,

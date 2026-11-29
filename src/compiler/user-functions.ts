@@ -139,7 +139,6 @@ import {
     calledFunction,
     memberAccessors,
     namedMember,
-    isParsedSource,
     namesWithin,
     type MemberReader,
 } from "./symbols.js";
@@ -173,6 +172,7 @@ import {
     variableKind,
     jumpBinding,
     expressionHasEffects,
+    isParsedSource,
 } from "./syntax.js";
 import {
     emitReachableStatements,

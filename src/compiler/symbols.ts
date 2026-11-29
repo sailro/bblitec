@@ -18,6 +18,7 @@ import {
     isMemberAccess,
     type MemberAccess,
     isConstDeclaration,
+    isParsedSource,
 } from "./syntax.js";
 import { someAnalysisNode } from "./analysis-walk.js";
 import {
@@ -499,15 +500,6 @@ export function isAbsentTypeofIdentifier(
                     0,
         )
     );
-}
-
-/**
- * Whether `node` is parsed source, which is immutable for a checker: what
- * the checker answers about it can be kept. Factory nodes may acquire a
- * different parent even when their text range was copied from source.
- */
-export function isParsedSource(node: ts.Node): boolean {
-    return node.pos >= 0 && (node.flags & ts.NodeFlags.Synthesized) === 0;
 }
 
 const declaredSymbols = new WeakMap<
@@ -1030,8 +1022,7 @@ export function namedMember(
         };
     if (!ts.isElementAccessExpression(node)) return undefined;
     // A keyed access analyzes its key; a parsed one's answer is kept.
-    const parsed =
-        node.pos >= 0 && (node.flags & ts.NodeFlags.Synthesized) === 0;
+    const parsed = isParsedSource(node);
     let known = parsed ? keyedMembers.get(checker) : undefined;
     if (parsed && !known) keyedMembers.set(checker, (known = new WeakMap()));
     const kept = known?.get(node);
