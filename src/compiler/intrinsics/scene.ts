@@ -2,6 +2,8 @@ import {
     attachControlCpp,
     cameraControlOptionsCpp,
     ENGINE_OPERATIONS,
+    FOG_OPTIONS,
+    recordSceneLight,
 } from "../../engine-operations.js";
 import { EmissionSet, writable } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
@@ -121,25 +123,8 @@ export function compileSceneIntrinsic(
                     "adding material groups after registration",
                 );
             }
-            // The slot this light lands in. `scene.lights` order is what the
-            // pin's shadow receiver fragment names its per-light varyings
-            // and bindings by. Generators created before this call are
-            // patched to the slot here.
-            if (resource.kind === "light") {
-                if (resource.lightKind && resource.lightIdentity) {
-                    context.sceneManifest.addSceneLight(
-                        scene,
-                        resource,
-                        resource.lightKind,
-                    );
-                } else {
-                    // A light read from native data has the runtime handle
-                    // but no single generation-time identity/kind. The
-                    // pipeline therefore composes its dynamic light arms;
-                    // the runtime add keeps the handle's actual kind/order.
-                    context.sceneManifest.addDynamicSceneLight();
-                }
-            }
+            if (resource.kind === "light")
+                recordSceneLight(context.sceneManifest, scene, resource);
             // A container's entity takes the pin's entity walk alone: its
             // animation groups, per-frame tick, camera and clear colour
             // belong to the container arm, which a scene iterating
@@ -526,23 +511,33 @@ export function compileSceneIntrinsic(
             if (
                 mode.kind !== "number" ||
                 mode.staticNumber === undefined ||
-                ![0, 1, 2, 3].includes(mode.staticNumber)
+                !FOG_OPTIONS.choices?.mode?.includes(mode.staticNumber)
             ) {
                 context.fail(
                     modeExpression,
                     "setFog mode must be a static 0 (none), 1 (exp), 2 (exp2), or 3 (linear) literal.",
                 );
             }
-            context.reachFeature("renderer:fog", call);
+            for (const feature of ENGINE_OPERATIONS.setFog.features)
+                context.reachFeature(feature, call);
+            const fields = new Map<string, string>([
+                ["mode", `${mode.staticNumber}.0f`],
+                [
+                    "density",
+                    context.compileNumber(property("density"), "float"),
+                ],
+                ["start", context.compileNumber(property("start"), "float")],
+                ["end", context.compileNumber(property("end"), "float")],
+                ["color", context.compileColor3(property("color"))],
+            ]);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::set_scene_fog(${scene.cpp}, ` +
-                    `${mode.staticNumber}.0f, ` +
-                    `${context.compileNumber(property("density"), "float")}, ` +
-                    `${context.compileNumber(property("start"), "float")}, ` +
-                    `${context.compileNumber(property("end"), "float")}, ` +
-                    `${context.compileColor3(property("color"))})`,
+                cpp: ENGINE_OPERATIONS.setFog.spell(scene.cpp, [
+                    scene.cpp,
+                    FOG_OPTIONS.initializer(
+                        FOG_OPTIONS.fields((name) => fields.get(name), "float"),
+                    ),
+                ]),
             };
         }
 
@@ -699,7 +694,8 @@ export function compileSceneIntrinsic(
             context.expectArgumentCount(call, 1, 1);
             const engine = context.compileValue(argumentAt(call, 0));
             context.expectKind(engine, "engine", argumentAt(call, 0));
-            context.reachFeature("backend:sdl", call);
+            for (const feature of ENGINE_OPERATIONS.startEngine.features)
+                context.reachFeature(feature, call);
             const asynchronous =
                 context.asyncActivations.compileAsyncEngineStart(engine, call);
             if (asynchronous) return asynchronous;

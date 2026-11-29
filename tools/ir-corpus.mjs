@@ -244,7 +244,7 @@ for (const { name, source } of programs) {
     /** @type {string} */
     let cpp;
     try {
-        cpp = compileIrSource(source, `${name}.ts`).cpp;
+        cpp = compileIrSource(source, { fileName: `${name}.ts` }).cpp;
     } catch (error) {
         results.push(
             error instanceof CompileError

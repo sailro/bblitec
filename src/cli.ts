@@ -128,6 +128,7 @@ import {
     pinnedBuildConditions,
 } from "./compiler-node-flags.js";
 import { parseArguments } from "./cli-arguments.js";
+import { compileIrSource } from "./ir/compile.js";
 import {
     composeSplatModule,
     composeSplatShModule,
@@ -832,19 +833,23 @@ async function main(): Promise<void> {
     const outputPath = resolve(options.target.output);
     // A long compile leaves its furthest attempt's coverage every ten minutes,
     // between attempts, as a survey does: one stopped early is still read.
-    const result = withCoverage(options.coverage, (leave) => {
-        let coverageLeftAt = Date.now();
-        return compileSource(source, {
-            ...compileOptions,
-            readAssetBytes: readAssetBytesSync,
-            compileProgress: (line) => {
-                console.error(line);
-                if (Date.now() - coverageLeftAt < 10 * 60 * 1000) return;
-                coverageLeftAt = Date.now();
-                leave();
-            },
-        });
-    });
+    const result =
+        options.pipeline === "ir"
+            ? compileIrSource(source, compileOptions)
+            : withCoverage(options.coverage, (leave) => {
+                  let coverageLeftAt = Date.now();
+                  return compileSource(source, {
+                      ...compileOptions,
+                      readAssetBytes: readAssetBytesSync,
+                      compileProgress: (line) => {
+                          console.error(line);
+                          if (Date.now() - coverageLeftAt < 10 * 60 * 1000)
+                              return;
+                          coverageLeftAt = Date.now();
+                          leave();
+                      },
+                  });
+              });
 
     // The frozen node-particle bake is a Chromium run that nothing between
     // here and the emitters depends on, so it is started rather than

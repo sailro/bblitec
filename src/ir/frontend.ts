@@ -543,6 +543,9 @@ class Frontend {
         );
     }
 
+    /** The temporaries holding the values an array pattern took off an iteration (`iterated`). */
+    private readonly iteratedSources = new Set<IrLocal>();
+
     /** A temporary holding a value read more than once (a destructured value). */
     private temporary(value: IrExpression, out: IrStatement[]): IrLocal {
         const local = this.newLocal("tmp", value.node, value.type);
@@ -824,11 +827,93 @@ class Frontend {
         out: IrStatement[],
         scoped: boolean,
     ): void {
-        const source = this.temporary(value, out);
+        const source = this.patternSource(pattern, value, out);
         for (const slot of patternSlots(pattern)) {
             const part = this.slotValue(pattern, source, slot, out);
             this.bindName(slot.target, part, out, scoped, slot.element);
         }
+    }
+
+    /**
+     * The local a pattern reads its elements off: `value`, or, for an
+     * array pattern over a value that is not statically an array or a
+     * tuple, the values its iteration yields (`iterated`). Those are
+     * taken before any element binds, so a default or a nested or
+     * non-local target, which would run between the iterator's steps,
+     * refuses there.
+     */
+    private patternSource(
+        pattern:
+            | ts.BindingPattern
+            | ts.ObjectLiteralExpression
+            | ts.ArrayLiteralExpression,
+        value: IrExpression,
+        out: IrStatement[],
+    ): IrLocal {
+        if (
+            !(
+                ts.isArrayBindingPattern(pattern) ||
+                ts.isArrayLiteralExpression(pattern)
+            ) ||
+            this.staticallyArray(value.type, value.node)
+        )
+            return this.temporary(value, out);
+        for (const slot of patternSlots(pattern))
+            if (
+                slot.fallback ||
+                !ts.isIdentifier(withoutParentheses(slot.target))
+            )
+                this.fail(
+                    slot.element,
+                    "an array pattern with a default or a nested or non-local target over a value that is not statically an array",
+                );
+        const elements: readonly ts.Node[] = pattern.elements;
+        const rest = elements.some(
+            (element) =>
+                ts.isSpreadElement(element) ||
+                (ts.isBindingElement(element) &&
+                    element.dotDotDotToken !== undefined),
+        );
+        const type = this.checker.isArrayLikeType(value.type)
+            ? value.type
+            : this.checker.getTypeAtLocation(pattern);
+        const source = this.temporary(
+            this.at(
+                pattern,
+                {
+                    kind: "iterated",
+                    value,
+                    count: elements.length - (rest ? 1 : 0),
+                    rest,
+                },
+                type,
+            ),
+            out,
+        );
+        this.iteratedSources.add(source);
+        return source;
+    }
+
+    /**
+     * Whether a value of `type` from `node` is statically an array or a
+     * tuple: its type is one, and no type assertion at `node` made it one
+     * out of another type (a parsed document cast to `string[]` may be a
+     * string).
+     */
+    private staticallyArray(type: ts.Type, node: ts.Node): boolean {
+        if (
+            type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ||
+            !this.checker.isArrayLikeType(type)
+        )
+            return false;
+        const unwrapped = withoutParentheses(node);
+        return ts.isAsExpression(unwrapped) ||
+            ts.isTypeAssertionExpression(unwrapped)
+            ? this.staticallyArray(
+                  this.checker.getTypeAtLocation(unwrapped.expression),
+                  unwrapped.expression,
+              )
+            : true;
     }
 
     /** Assign a destructuring assignment's target (`[a, b] = [b, a]`). */
@@ -849,7 +934,7 @@ class Frontend {
             });
             return;
         }
-        const source = this.temporary(value, out);
+        const source = this.patternSource(pattern, value, out);
         for (const slot of patternSlots(pattern))
             this.assignPattern(
                 slot.target,
@@ -870,7 +955,8 @@ class Frontend {
         const array =
             ts.isArrayBindingPattern(pattern) ||
             ts.isArrayLiteralExpression(pattern);
-        if (array && !this.checker.isArrayLikeType(source.type))
+        const iterated = this.iteratedSources.has(source);
+        if (array && !iterated && !this.checker.isArrayLikeType(source.type))
             this.fail(
                 pattern,
                 "array destructuring of a value that is no array",
@@ -926,9 +1012,11 @@ class Frontend {
             );
             const type = member
                 ? this.checker.getTypeOfSymbol(member)
-                : array
-                  ? arrayElementType(this.checker, source.type)
-                  : undefined;
+                : iterated
+                  ? this.checker.getTypeAtLocation(slot.element)
+                  : array
+                    ? arrayElementType(this.checker, source.type)
+                    : undefined;
             if (!type)
                 this.fail(
                     slot.element,
@@ -2973,6 +3061,13 @@ type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
 
 function labelled(label: string | undefined): { label?: string } {
     return label === undefined ? {} : { label };
+}
+
+/** `node` without the parentheses around it. */
+function withoutParentheses(node: ts.Node): ts.Node {
+    return ts.isParenthesizedExpression(node)
+        ? withoutParentheses(node.expression)
+        : node;
 }
 
 function isPattern(

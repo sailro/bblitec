@@ -100,6 +100,7 @@ export function walker(
             case "regexp":
                 break;
             case "object-rest":
+            case "iterated":
                 expression(value.value);
                 break;
             case "delete":

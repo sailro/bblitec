@@ -1,3 +1,4 @@
+import type ts from "typescript";
 import { engineOperation } from "../engine-operations.js";
 import { libraryName } from "../compiler/symbols.js";
 import { PINNED_PACKAGE } from "./frontend.js";
@@ -36,9 +37,9 @@ export interface EngineFacts {
     /** The browser entry wrapper the entry now calls synchronously, when there was one. */
     readonly entryWrapper: IrFunction | undefined;
     /** The awaits of engine operations the stage settled. */
-    readonly settledAwaits: number;
-    /** The browser statements and declarations the stage erased. */
-    readonly erasedBrowser: number;
+    readonly settledAwaits: readonly ts.Node[];
+    /** The canvas lookups and instrumentation writes the stage erased. */
+    readonly erasedBrowser: readonly ts.Node[];
     /**
      * The local holding the program's engine (`createEngine`'s result):
      * the engine every operation runs on. A program creating several
@@ -47,7 +48,10 @@ export interface EngineFacts {
     readonly engineLocal: IrLocal | undefined;
 }
 
-export function engineStage(program: IrProgram): EngineFacts {
+export function engineStage(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): EngineFacts {
     let engine = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
@@ -57,15 +61,15 @@ export function engineStage(program: IrProgram): EngineFacts {
         return {
             engine,
             entryWrapper: undefined,
-            settledAwaits: 0,
-            erasedBrowser: 0,
+            settledAwaits: [],
+            erasedBrowser: [],
             engineLocal: undefined,
         };
-    const wrapper = settleEntryWrapper(program);
+    const wrapper = settleEntryWrapper(program, checker);
     return {
         engine,
         entryWrapper: wrapper?.function,
-        settledAwaits: wrapper?.settled ?? 0,
+        settledAwaits: wrapper?.settled ?? [],
         erasedBrowser: eraseBrowserHost(program),
         engineLocal: engineLocal(program),
     };
@@ -203,7 +207,8 @@ function settledAwait(expression: IrExpression): IrExpression | undefined {
 /** `main().catch(handler)` (or `main();`) at the top level, made synchronous when its awaits all settle. */
 function settleEntryWrapper(
     program: IrProgram,
-): { function: IrFunction; settled: number } | undefined {
+    checker: ts.TypeChecker,
+): { function: IrFunction; settled: readonly ts.Node[] } | undefined {
     const statements = program.entry.body.statements;
     for (const [index, statement] of statements.entries()) {
         if (statement.kind !== "expression") continue;
@@ -230,12 +235,78 @@ function settleEntryWrapper(
         });
         // Every await must settle, or none is: the function stays async.
         if (countBlocks(fn.body, settleStatement) !== awaits) return undefined;
-        const settled = rewriteBlocks(fn.body, settleStatement);
+        const settled = rewriteBlocks(fn.body, settleStatement).map(
+            statementNode,
+        );
         fn.async = false;
+        // Its call yields what its promise held (`Promise<void>` is `void`).
+        const awaited = checker.getAwaitedType(fn.returnType);
+        if (!awaited)
+            refuse(
+                fn.declaration,
+                "An entry wrapper whose result the checker cannot unwrap.",
+            );
+        fn.returnType = awaited;
         statements[index] = { kind: "expression", value: call };
+        // The handler reported the wrapper's rejection in the browser; the
+        // native uncaught-error report stands in, so its functions go.
+        if (value !== call) dropUnreachedFunctions(program, value);
         return { function: fn, settled };
     }
     return undefined;
+}
+
+/**
+ * Removes the functions `dropped` (an expression the stage took out of
+ * the program) referenced that the entry no longer reaches.
+ */
+function dropUnreachedFunctions(
+    program: IrProgram,
+    dropped: IrExpression,
+): void {
+    const referenced =
+        (visit: (each: IrExpression) => void) => (expression: IrExpression) => {
+            if (expression.kind === "closure") visit(expression);
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function"
+            )
+                visit(expression);
+        };
+    const functionOf = (expression: IrExpression): IrFunction | undefined =>
+        expression.kind === "closure"
+            ? expression.function
+            : expression.kind === "call" &&
+                expression.callee.kind === "function"
+              ? expression.callee.function
+              : undefined;
+    const reach = (from: IrFunction[], seen: Set<IrFunction>): void => {
+        for (let fn = from.pop(); fn; fn = from.pop()) {
+            if (seen.has(fn)) continue;
+            seen.add(fn);
+            walkFunction(
+                fn,
+                referenced((expression) => {
+                    const target = functionOf(expression);
+                    if (target) from.push(target);
+                }),
+            );
+        }
+    };
+    const kept = new Set<IrFunction>();
+    reach([program.entry], kept);
+    const handlers: IrFunction[] = [];
+    walker(
+        referenced((expression) => {
+            const target = functionOf(expression);
+            if (target) handlers.push(target);
+        }),
+    ).expression(dropped);
+    const gone = new Set<IrFunction>();
+    reach(handlers, gone);
+    program.functions = program.functions.filter(
+        (fn) => kept.has(fn) || !gone.has(fn),
+    );
 }
 
 /** Whether anything but `call` reaches `fn`: another call, a closure of it. */
@@ -275,19 +346,19 @@ function settleStatement(statement: IrStatement): IrStatement | undefined {
 
 /**
  * Rewrites every statement `rewrite` answers for, in `block` and the
- * blocks nested in it, in place; the count of rewritten statements.
+ * blocks nested in it, in place; the statements it rewrote, as they were.
  * `null` erases a statement.
  */
 function rewriteBlocks(
     block: IrBlock,
     rewrite: (statement: IrStatement) => IrStatement | null | undefined,
-): number {
-    let count = 0;
+): IrStatement[] {
+    const rewrote: IrStatement[] = [];
     const statements = block.statements;
     for (let index = 0; index < statements.length;) {
         const statement = statements[index]!;
         const rewritten = rewrite(statement);
-        if (rewritten !== undefined) count++;
+        if (rewritten !== undefined) rewrote.push(statement);
         if (rewritten === null) {
             statements.splice(index, 1);
             continue;
@@ -295,10 +366,18 @@ function rewriteBlocks(
         const current = rewritten ?? statement;
         statements[index] = current;
         for (const nested of nestedBlocks(current))
-            count += rewriteBlocks(nested, rewrite);
+            rewrote.push(...rewriteBlocks(nested, rewrite));
         index++;
     }
-    return count;
+    return rewrote;
+}
+
+/** The source of a statement `rewriteBlocks` rewrote: its value, or its declaration's initializer. */
+function statementNode(statement: IrStatement): ts.Node {
+    if (statement.kind === "expression") return statement.value.node;
+    if (statement.kind === "declare" && statement.initializer)
+        return statement.initializer.node;
+    throw new Error(`A rewritten ${statement.kind} statement has no source.`);
 }
 
 /** How many statements `rewrite` would rewrite, in `block` and the blocks nested in it. */
@@ -355,21 +434,25 @@ const INSTRUMENTATION_CALLS: ReadonlySet<string> = new Set([
  * The canvas and the instrumentation around it: the canvas's place in an
  * engine operation becomes `undefined` (the PAL surface stands in), its
  * `dataset` writes are erased, and so are the canvas and the timings once
- * nothing reads them. Returns how many statements it erased.
+ * nothing reads them. Returns what the adaptations count of it
+ * (`browser-setup-erasure`): the canvas lookups and the instrumentation
+ * writes it erased.
  */
-function eraseBrowserHost(program: IrProgram): number {
+function eraseBrowserHost(program: IrProgram): ts.Node[] {
     const canvases = new Set<IrLocal>();
     for (const fn of program.functions)
         for (const local of fn.locals)
             if (libraryName(local.type) === "HTMLCanvasElement")
                 canvases.add(local);
-    if (canvases.size === 0) return 0;
-    let erased = 0;
+    if (canvases.size === 0) return [];
+    const erased: ts.Node[] = [];
     for (const fn of program.functions)
-        erased += rewriteBlocks(fn.body, (statement) => {
+        rewriteBlocks(fn.body, (statement) => {
             if (statement.kind === "expression") {
-                if (isInstrumentationWrite(statement.value, canvases))
+                if (isInstrumentationWrite(statement.value, canvases)) {
+                    erased.push(statement.value.node);
                     return null;
+                }
                 const value = withoutSurface(statement.value, canvases);
                 return value && { kind: "expression", value };
             }
@@ -385,15 +468,19 @@ function eraseBrowserHost(program: IrProgram): number {
     // The canvas and the timings, once nothing reads them.
     const reads = localReads(program);
     for (const fn of program.functions)
-        erased += rewriteBlocks(fn.body, (statement) =>
-            statement.kind === "declare" &&
-            !reads.has(statement.local) &&
-            (canvases.has(statement.local) ||
-                (statement.initializer !== undefined &&
-                    isInstrumentation(statement.initializer)))
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "declare" || reads.has(statement.local))
+                return undefined;
+            if (canvases.has(statement.local)) {
+                if (statement.initializer)
+                    erased.push(statement.initializer.node);
+                return null;
+            }
+            return statement.initializer !== undefined &&
+                isInstrumentation(statement.initializer)
                 ? null
-                : undefined,
-        );
+                : undefined;
+        });
     return erased;
 }
 

@@ -1,4 +1,10 @@
-import { ENGINE_OPERATIONS } from "../../engine-operations.js";
+import {
+    BOX_OPTIONS,
+    ENGINE_OPERATIONS,
+    GROUND_OPTIONS,
+    SPHERE_OPTIONS,
+    TORUS_OPTIONS,
+} from "../../engine-operations.js";
 import {
     EmissionSet,
     EmissionMap,
@@ -19,11 +25,6 @@ import {
     type ObjectValidationContext,
     type PositiveIntegerContext,
 } from "../option-helpers.js";
-import {
-    BOX_OPTION_NAMES,
-    GROUND_OPTION_DEFAULTS,
-    SPHERE_OPTION_NAMES,
-} from "./mesh-options.js";
 import {
     transformNodeDefaults,
     type TransformNodeParameter,
@@ -430,14 +431,14 @@ function csgSourceFromCall(
             const size = staticNumberValue(context, unwrapped);
             return size === undefined ? undefined : { factory, options: size };
         }
-        const bag = csgOptionBag(context, unwrapped, BOX_OPTION_NAMES);
+        const bag = csgOptionBag(context, unwrapped, BOX_OPTIONS.names);
         return bag && { factory, options: bag };
     }
     if (factory === "createSphere") {
         if (!options) return { factory, options: {} };
         const unwrapped = context.unwrap(options);
         if (!ts.isObjectLiteralExpression(unwrapped)) return undefined;
-        const bag = csgOptionBag(context, unwrapped, SPHERE_OPTION_NAMES);
+        const bag = csgOptionBag(context, unwrapped, SPHERE_OPTIONS.names);
         return bag && { factory, options: bag };
     }
     return undefined;
@@ -2448,48 +2449,22 @@ function compileCreateBox(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    const sceneMeshIndex = context.sceneManifest.recordSceneMesh("box");
-    context.expectArgumentCount(call, 1, 2);
-    const engine = context.compileValue(argumentAt(call, 0));
-    context.expectKind(engine, "engine", argumentAt(call, 0));
-    const options = call.arguments[1]
-        ? context.intrinsicOptions.compileBoxOptions(call.arguments[1], "float")
-        : ["1.0f", "1.0f", "1.0f"];
-    context.reachFeature("mesh:box", call);
-    return {
-        kind: "mesh",
-        sceneMeshIndex,
-        cpp:
-            `bbl::create_box(${engine.cpp}, ` +
-            `bbl::BoxOptions{${options.join(", ")}})`,
-        engineCpp: engine.engineCpp ?? engine.cpp,
-        directMorphCompatible: true,
-    };
+    return createdMesh(context, call, "createBox", (options) =>
+        BOX_OPTIONS.initializer(
+            context.intrinsicOptions.compileBoxOptions(options, "float"),
+        ),
+    );
 }
 
 function compileCreateGround(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    const sceneMeshIndex = context.sceneManifest.recordSceneMesh("ground");
-    context.expectArgumentCount(call, 1, 2);
-    const engine = context.compileValue(argumentAt(call, 0));
-    context.expectKind(engine, "engine", argumentAt(call, 0));
-    const options = call.arguments[1]
-        ? context.intrinsicOptions.compileGroundOptions(call.arguments[1])
-        : GROUND_OPTION_DEFAULTS;
-    context.reachFeature("mesh:ground", call);
-    return {
-        kind: "mesh",
-        sceneMeshIndex,
-        cpp:
-            `bbl::create_ground(${engine.cpp}, ` +
-            `bbl::GroundOptions{${options[0]}, ` +
-            `${options[1]}, ${options[2]}, ` +
-            `bbl::Vec2{${options[3]}, ${options[4]}}})`,
-        engineCpp: engine.engineCpp ?? engine.cpp,
-        directMorphCompatible: true,
-    };
+    return createdMesh(context, call, "createGround", (options) =>
+        GROUND_OPTIONS.initializer(
+            context.intrinsicOptions.compileGroundOptions(options),
+        ),
+    );
 }
 
 function compileCreateGroundFromHeightMap(
@@ -2509,7 +2484,7 @@ function compileCreateGroundFromHeightMap(
               call.arguments[2],
           )
         : [
-              ...GROUND_OPTION_DEFAULTS,
+              ...GROUND_OPTIONS.fields(() => undefined, "double"),
               // createGroundFromHeightMap's own two.
               "0.0",
               "1.0",
@@ -2557,21 +2532,40 @@ function compileCreateSphere(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    const sceneMeshIndex = context.sceneManifest.recordSceneMesh("sphere");
+    return createdMesh(context, call, "createSphere", (options) =>
+        SPHERE_OPTIONS.initializer(
+            context.intrinsicOptions.compileSphereOptions(options),
+        ),
+    );
+}
+
+/**
+ * A primitive an engine operation builds from the engine and its options:
+ * its scene mesh profile, its features, its spelling (`options` compiles
+ * a passed options argument to the struct's initializer).
+ */
+function createdMesh(
+    context: MeshIntrinsicContext,
+    call: ts.CallExpression,
+    name: "createBox" | "createGround" | "createSphere" | "createTorus",
+    options: (argument: ts.Expression) => string,
+): Value {
+    const operation = ENGINE_OPERATIONS[name];
+    const sceneMeshIndex = context.sceneManifest.recordSceneMesh(
+        operation.sceneMesh,
+    );
     context.expectArgumentCount(call, 1, 2);
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));
-    const options = call.arguments[1]
-        ? context.intrinsicOptions.compileSphereOptions(call.arguments[1])
+    const initializer = call.arguments[1]
+        ? options(call.arguments[1])
         : undefined;
-    context.reachFeature("mesh:sphere", call);
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp: ENGINE_OPERATIONS.createSphere.spell(engine.cpp, [
-            engine.cpp,
-            options?.join(", "),
-        ]),
+        cpp: operation.spell(engine.cpp, [engine.cpp, initializer]),
         engineCpp: engine.engineCpp ?? engine.cpp,
         directMorphCompatible: true,
     };
@@ -3444,23 +3438,11 @@ function compileCreateTorus(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    const sceneMeshIndex = context.sceneManifest.recordSceneMesh("torus");
-    context.expectArgumentCount(call, 1, 2);
-    const engine = context.compileValue(argumentAt(call, 0));
-    context.expectKind(engine, "engine", argumentAt(call, 0));
-    const options = call.arguments[1]
-        ? context.intrinsicOptions.compileTorusOptions(call.arguments[1])
-        : ["1.0f", "0.5f", "16u"];
-    context.reachFeature("mesh:torus", call);
-    return {
-        kind: "mesh",
-        sceneMeshIndex,
-        cpp:
-            `bbl::create_torus(${engine.cpp}, ` +
-            `bbl::TorusOptions{${options.join(", ")}})`,
-        engineCpp: engine.engineCpp ?? engine.cpp,
-        directMorphCompatible: true,
-    };
+    return createdMesh(context, call, "createTorus", (options) =>
+        TORUS_OPTIONS.initializer(
+            context.intrinsicOptions.compileTorusOptions(options),
+        ),
+    );
 }
 
 const meshIntrinsicHandlers = new EmissionMap<

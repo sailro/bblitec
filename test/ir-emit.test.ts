@@ -1362,7 +1362,7 @@ try {
     console.log(error instanceof TypeError, (error as Error).message);
 }
 `;
-    const { cpp } = compileIrSource(source, "private-names.ts");
+    const { cpp } = compileIrSource(source, { fileName: "private-names.ts" });
     const expected = nodeRun(source);
     assert.equal(expected.uncaught, undefined);
     return t.test(

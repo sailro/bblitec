@@ -1,4 +1,5 @@
 import {
+    ENGINE_OPERATIONS,
     engineCreationCpp,
     sceneRegistrationCpp,
     sceneRegistrationDefinition,
@@ -7,6 +8,9 @@ import { ShaderCreationsRequired } from "./compiler/shader-derivations.js";
 import { reachLedgerProgram } from "./compiler/shader-material.js";
 import { DeferredCapabilities } from "./compiler/deferred-capabilities.js";
 import { thinInstanceOwnershipFailure } from "./thin-instance-admission.js";
+import { reachFeatureIn } from "./compiler/feature-reach.js";
+import { projectCompileResult } from "./compiler/compile-result.js";
+import { compiledWindow } from "./compiler/window-options.js";
 import { lowerThinInstanceUploadBody } from "./compiler/thin-instance-upload.js";
 import {
     isNonThenableDataType,
@@ -162,7 +166,6 @@ import {
     windowInputEngine,
 } from "./compiler/window-events.js";
 import { RuntimeSearchParamsRequired } from "./compiler/search-params.js";
-import { featureRequiresApplicationRealm } from "./feature-activation.js";
 import { WindowProperties } from "./compiler/window-properties.js";
 import { EngineObjectProperties } from "./compiler/engine-object-properties.js";
 import { AsyncLowerer, PendingActivationsRequired } from "./compiler/async.js";
@@ -451,12 +454,7 @@ import { ClassHierarchy } from "./compiler/class-members.js";
 import { EvaluationOrder } from "./compiler/evaluation-order.js";
 import { engineBodies } from "./compiler/engine-bodies.js";
 import { assertDeterministicRandomUnreached } from "./compiler/deterministic-random.js";
-import {
-    featureOrder,
-    impliedFeatures,
-    projectFeatures,
-    renderMainCpp,
-} from "./compiler/output-projection.js";
+import { renderMainCpp } from "./compiler/output-projection.js";
 import {
     SceneManifestRecorder,
     type ResourceConstructionState,
@@ -793,9 +791,7 @@ function lowerSourceApplication(
                 ? { deferredCapabilities: options.deferredCapabilities }
                 : {}),
             fileName: workers?.namespace ? input.sourceFile.fileName : fileName,
-            title: options.title ?? "Babylon Lite Native",
-            width: options.width ?? 1280,
-            height: options.height ?? 720,
+            ...compiledWindow(options),
             search: options.search ?? "",
             ...(options.initialSearch !== undefined
                 ? { initialSearch: options.initialSearch }
@@ -1638,68 +1634,43 @@ class Compiler implements LoweringServices {
         // After every packaged file is known.
         this.assetRegistry.registerContentImages();
 
-        const features = featureOrder.filter((feature) =>
-            this.features.has(feature),
-        );
-        // Emitted in `features` order so the parallel record serializes
-        // deterministically beside the array it annotates.
-        const featureSites: Record<string, string> = {};
-        for (const feature of features) {
-            const site = this.featureSites.get(feature);
-            if (site !== undefined) {
-                featureSites[feature] = site;
-            }
-        }
-        const application = this.renderCpp(features);
-        this.staticExpansionBudget.assertWithinBudget();
-        const { runtimeSources, generatedSources, cmake } = projectFeatures(
-            features,
-            application.sourceUnits.map(({ path }) => path),
-        );
-        return {
-            cpp: application.cpp,
-            cppFiles: application.files,
-            cmake,
+        return projectCompileResult({
+            features: this.features,
+            featureSites: this.featureSites,
+            render: (features) => {
+                const application = this.renderCpp([...features]);
+                this.staticExpansionBudget.assertWithinBudget();
+                return application;
+            },
+            records: (features) =>
+                this.sceneManifest.manifestRecords(
+                    compileAdaptations(this, features),
+                ),
+            source: this.options.fileName,
+            assets: [...this.assets.values()],
             assetPayloads: this.assetPayloads,
+            ...(this.deferredCapabilities.sites.length
+                ? { deferredCapabilities: this.deferredCapabilities.sites }
+                : {}),
+            ...(this.ui.primaryCanvasReadyGate || this.ui.windowCanvasReadyGate
+                ? { canvasReadyGate: true as const }
+                : {}),
+            ...(this.engineMsaaSamples !== undefined
+                ? { engineMsaaSamples: this.engineMsaaSamples }
+                : {}),
+            ...(this.assetRegistry.assetDecoders.has("configuration")
+                ? {
+                      assetDecoders:
+                          this.assetRegistry.assetDecoders.get(
+                              "configuration",
+                          )!,
+                  }
+                : {}),
             ...(particles.sets.length > 0 ? { nodeParticles: particles } : {}),
             ...(this.sourceProfileScopes.size > 0
                 ? { sourceProfileScopes: [...this.sourceProfileScopes] }
                 : {}),
-            manifest: {
-                ...(this.deferredCapabilities.sites.length
-                    ? { deferredCapabilities: this.deferredCapabilities.sites }
-                    : {}),
-                source: this.options.fileName,
-                // The compiler's half of the reached-file list is the
-                // program's, filled in by `compileSource`; generation
-                // appends the files it reads beside the program.
-                inputs: [],
-                features,
-                ...(this.ui.primaryCanvasReadyGate ||
-                this.ui.windowCanvasReadyGate
-                    ? { canvasReadyGate: true as const }
-                    : {}),
-                ...(this.engineMsaaSamples !== undefined
-                    ? { engineMsaaSamples: this.engineMsaaSamples }
-                    : {}),
-                featureSites,
-                runtimeSources,
-                generatedSources,
-                sourceUnits: application.sourceUnits,
-                assets: [...this.assets.values()],
-                ...(this.assetRegistry.assetDecoders.has("configuration")
-                    ? {
-                          assetDecoders:
-                              this.assetRegistry.assetDecoders.get(
-                                  "configuration",
-                              )!,
-                      }
-                    : {}),
-                ...this.sceneManifest.manifestRecords(
-                    compileAdaptations(this, features),
-                ),
-            },
-        };
+        });
     }
 
     /** Host page element lookups bound before the engine exists, declared once it does. */
@@ -12645,60 +12616,25 @@ class Compiler implements LoweringServices {
         site?: ts.Node | string,
         impliedBy?: Feature,
     ): void {
-        if (
-            feature === "mesh:thin-instances" ||
-            feature === "compute:frame-graph" ||
-            feature === "engine:device-recovery"
-        ) {
-            const failure = thinInstanceOwnershipFailure(this.features, {
-                reached: feature,
-            });
-            if (failure)
-                this.fail(
-                    typeof site === "object" ? site : this.sourceFile,
-                    failure,
-                );
-        }
-        if (
-            !this.options.workers &&
-            featureRequiresApplicationRealm(feature, impliedBy)
-        )
-            throw new ApplicationRealmRequired();
-        if (
-            ((feature === "math:mat4-invert" ||
-                feature === "math:mat4-create" ||
-                feature === "camera:view-projection") &&
-                this.features.has("renderer:high-precision-matrix")) ||
-            (feature === "renderer:high-precision-matrix" &&
-                (this.features.has("math:mat4-invert") ||
-                    this.features.has("math:mat4-create") ||
-                    this.features.has("camera:view-projection")))
-        ) {
-            this.fail(
-                typeof site === "object" ? site : this.sourceFile,
-                "Scene-code matrix intrinsics currently require Float32 Mat4 storage; high-precision matrix allocation is not supported.",
-            );
-        }
-        for (const implied of impliedFeatures(feature))
-            this.reachFeature(implied, site, feature);
-        this.features.add(feature);
-        if (site !== undefined && !this.featureSites.has(feature)) {
-            this.featureSites.set(feature, this.featureSite(site));
-        }
-    }
-
-    /** One reaching site as the `featureSites` record spells it. */
-    private featureSite(site: ts.Node | string): string {
-        if (typeof site === "string") return site;
-        const { file, line } = sourceLocation(site);
-        const fileName =
-            file === this.sourceFile ? this.options.fileName : file.fileName;
-        return `${fileName}:${line}`;
+        reachFeatureIn(
+            { features: this.features, featureSites: this.featureSites },
+            {
+                workers: this.options.workers !== undefined,
+                entry: this.sourceFile,
+                entryName: this.options.fileName,
+                fail: (node, message) =>
+                    this.fail(node ?? this.sourceFile, message),
+            },
+            feature,
+            site,
+            impliedBy,
+        );
     }
 
     public compileSceneRegistration(scene: Value, node: ts.Node): string {
         // A registered scene renders, its clear color at least, with no mesh.
-        this.reachFeature("renderer:scene", node);
+        for (const feature of ENGINE_OPERATIONS.registerScene.features)
+            this.reachFeature(feature, node);
         if (scene.surfaceCanvas) {
             const task = this.ensureDefaultRenderTask(scene, node);
             return `${task.setup};\n        bbl::register_scene(${task.sceneCpp})`;

@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
+import { parseArguments } from "../src/cli-arguments.js";
 
 // `bblitec`'s usage line is generated from its option table; the parser
 // is a switch over the same names. Both must name one set, or an accepted
@@ -30,5 +31,34 @@ test("bblitec usage names exactly the options the parser accepts", () => {
         ].map((match) => match[1]),
     );
     assert.ok(parsed.has("--initial-search"));
+    assert.ok(parsed.has("--pipeline"));
     assert.deepEqual([...documented].sort(), [...parsed].sort());
+});
+
+test("--pipeline selects the IR pipeline for a generated tree only", () => {
+    assert.equal(
+        parseArguments(["scene.ts", "--out", "out"]).pipeline,
+        "current",
+    );
+    assert.equal(
+        parseArguments(["scene.ts", "--out", "out", "--pipeline", "ir"])
+            .pipeline,
+        "ir",
+    );
+    assert.throws(
+        () =>
+            parseArguments(["scene.ts", "--out", "out", "--pipeline", "next"]),
+        /--pipeline expects current or ir/,
+    );
+    assert.throws(
+        () =>
+            parseArguments([
+                "scene.ts",
+                "--survey",
+                "census.json",
+                "--pipeline",
+                "ir",
+            ]),
+        /--pipeline ir compiles a generated tree/,
+    );
 });

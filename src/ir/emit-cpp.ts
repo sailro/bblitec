@@ -749,6 +749,37 @@ class ProgramEmitter {
         );
     }
 
+    /** `object.<vector>.set(...)` on a handle-held object, as statements; undefined for another call. */
+    private engineVectorSet(
+        value: IrExpression,
+        scope: Scope,
+    ): readonly string[] | undefined {
+        if (
+            value.kind !== "call" ||
+            value.callee.kind !== "method" ||
+            value.callee.name !== "set" ||
+            value.callee.receiver.kind !== "property" ||
+            !handleOf(
+                held(this.storage.representation(value.callee.receiver.object)),
+            )
+        )
+            return undefined;
+        const vector = value.callee.receiver;
+        return this.engine(value.node).vectorSet(
+            this.engineOperand(vector.object, scope),
+            vector.name,
+            value.arguments.map((argument) => {
+                if (argument.spread)
+                    refuse(
+                        argument.value.node,
+                        "A spread argument of an engine vector's set is not spelled.",
+                    );
+                return this.engineOperand(argument.value, scope);
+            }),
+            value.node,
+        );
+    }
+
     // ── conversions ───────────────────────────────────────────────────
 
     /** The C++ type of a value held as `kind`: an engine handle's is the engine spelling's. */
@@ -1269,6 +1300,8 @@ class ProgramEmitter {
             case "expression": {
                 const store = this.engineStore(statement.value, scope);
                 if (store !== undefined) return [store];
+                const set = this.engineVectorSet(statement.value, scope);
+                if (set) return [...set];
                 // Its value is discarded: spelled as it is naturally held.
                 return [
                     `static_cast<void>(${this.unconverted(statement.value, scope).cpp});`,
@@ -1799,6 +1832,11 @@ class ProgramEmitter {
                 };
             case "object-members":
                 return this.objectMembers(expression, scope);
+            case "iterated":
+                return refuse(
+                    expression.node,
+                    "An array pattern over an iterated value is not spelled yet.",
+                );
             case "object-rest":
                 return {
                     cpp: `bbl::ir::object_rest(${this.expression(expression.value, "value", scope)}, {${expression.excluded

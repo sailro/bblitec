@@ -1,5 +1,6 @@
 import {
     meshMaterialAssignmentCpp,
+    recordMeshMaterial,
     sceneCameraAssignmentCpp,
 } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
@@ -109,6 +110,23 @@ const MATERIAL_COLOR_ARRAYS: ReadonlyMap<
         { property, channels, setter },
     ]),
 );
+
+/** A material colour the record keeps as a whole numeric array, or undefined. */
+export function materialColorArray(
+    property: string,
+): { readonly channels: 3 | 4; readonly setter: string } | undefined {
+    return MATERIAL_COLOR_ARRAYS.get(property);
+}
+
+/** `material.<colour> = values`: the colour array's setter over the values' spelling. */
+export function materialColorArrayCpp(
+    colorArray: { readonly setter: string },
+    engine: string,
+    material: string,
+    values: string,
+): string {
+    return `bbl::${colorArray.setter}(${engine}, ${material}, ${values});`;
+}
 
 /** The refusal of a colour written as anything but a whole numeric array. */
 function colorChannelsRequired(property: string, channels: 3 | 4): string {
@@ -621,6 +639,23 @@ export function lightSetter(
     return properties.includes(property)
         ? `set_${facts.native}_light_${property}`
         : undefined;
+}
+
+/** A light setter's call (`lightSetter`) over its value's spelling. */
+export function lightSetterCpp(
+    setter: string,
+    engine: string,
+    light: string,
+    value: string,
+): string {
+    return `bbl::${setter}(${engine}, ${light}, ${value});`;
+}
+
+/** The precision a direct light store's number takes (`lightProperties`). */
+export function directPropertyPrecision(
+    direct: DirectPropertyAssignment,
+): "float" | "double" {
+    return direct.nativeProperty === "intensity" ? "double" : "float";
 }
 
 function emitLightVectorComponentAssignment(
@@ -2910,7 +2945,11 @@ import {
     type DeterministicRandomContext,
 } from "./deterministic-random.js";
 import { noteCameraRecordWrite } from "./intrinsics/camera.js";
-import { absentReceiverMessage, cameraRecordField } from "./properties.js";
+import {
+    absentReceiverMessage,
+    cameraRecordField,
+    fieldLocation,
+} from "./properties.js";
 import { compileRenderTextureValue } from "./intrinsics/engine-options.js";
 import {
     compileNormalInput,
@@ -3581,7 +3620,12 @@ function emitTargetPropertyAssignment(
                 }
                 context.emit({
                     kind: "expression",
-                    code: `bbl::${colorArray.setter}(${context.requireEngine(target, expression)}, ${owner}, ${values});`,
+                    code: materialColorArrayCpp(
+                        colorArray,
+                        context.requireEngine(target, expression),
+                        owner,
+                        values,
+                    ),
                 });
                 // The pin composes a PBR factor's presence.
                 if (property === "baseColorFactor")
@@ -3790,15 +3834,18 @@ function emitTargetPropertyAssignment(
         const engine = context.requireEngine(target, expression);
         context.emit({
             kind: "expression",
-            code:
-                `bbl::${scalarSetter}(${engine}, ${target.cpp}, ` +
-                `${numericFieldValue(
+            code: lightSetterCpp(
+                scalarSetter,
+                engine,
+                target.cpp,
+                numericFieldValue(
                     context,
                     `${recordAt(`${engine}.lights`, target.cpp)}.${property}`,
                     operator,
                     expression.right,
                     "double",
-                )});`,
+                ),
+            ),
         });
         return true;
     }
@@ -3823,9 +3870,7 @@ function emitTargetPropertyAssignment(
                           place,
                           operator,
                           expression.right,
-                          direct.nativeProperty === "intensity"
-                              ? "double"
-                              : "float",
+                          directPropertyPrecision(direct),
                       )};`,
         });
         return true;
@@ -3916,9 +3961,12 @@ function emitClearColorAssignment(
     const { expression, target, property } = state;
     if (target.kind === "scene" && property === "clearColor") {
         requireSimpleAssignment(context, expression, "scene clearColor");
+        const location =
+            fieldLocation("scene", property, target.cpp, "") ??
+            context.fail(expression, "The scene clearColor has no field rule.");
         context.emit({
             kind: "expression",
-            code: `${target.cpp}.clear_color = ${context.compileColor4(expression.right)};`,
+            code: `${location} = ${context.compileColor4(expression.right)};`,
         });
         return true;
     }
@@ -4411,22 +4459,7 @@ function emitMaterialAssignment(
             );
         }
         if (meshProfile !== undefined) {
-            context.sceneManifest.recordSceneMeshMaterial(meshProfile, {
-                pbrMaterial: material.scenePbrMaterialIndex ?? null,
-                nodeMaterial: material.nodeMaterialIndex ?? null,
-                standardMaterial: material.standardMaterial === true,
-                standardMaterialPluginIndex:
-                    material.standardMaterialPluginIndex,
-                // Only a scene-local program: the other families that carry a
-                // variant settle their own instanced form from their options.
-                sceneShaderVariant: material.sceneShaderVariant,
-                sceneShaderVariants: material.possibleSceneShaderVariants,
-            });
-            if (material.assetPbrMaterial) {
-                context.sceneManifest.recordSceneMeshAssetPbrMaterial(
-                    meshProfile,
-                );
-            }
+            recordMeshMaterial(context.sceneManifest, meshProfile, material);
         }
         if (
             target.sceneMeshIndex === undefined &&

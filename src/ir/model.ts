@@ -14,8 +14,12 @@ import type { HandleKind } from "../compiler/data-types/model.js";
 export interface IrProgram {
     /** The entry module's top level, run once, as a function with no parameters. */
     readonly entry: IrFunction;
-    /** Every function and method the program defines, the entry included. */
-    readonly functions: readonly IrFunction[];
+    /**
+     * Every function and method the program defines, the entry included.
+     * The engine stage removes those only a browser handler it erased
+     * reached (`src/ir/engine.ts`).
+     */
+    functions: readonly IrFunction[];
     readonly classes: readonly IrClass[];
     /** Every object layout a creation site defines: literals, classes, closures' environments. */
     readonly layouts: readonly IrLayout[];
@@ -123,11 +127,14 @@ export interface IrFunction {
     /** The enclosing functions' locals the body reads or writes. */
     readonly captures: IrLocal[];
     readonly body: IrBlock;
-    readonly returnType: ts.Type;
+    /**
+     * The type a call yields. The engine stage (`src/ir/engine.ts`) makes
+     * a settled entry wrapper's the type its promise held.
+     */
+    returnType: ts.Type;
     /**
      * An `async` function: its call returns a promise. The engine stage
-     * (`src/ir/engine.ts`) clears it for an entry wrapper whose awaits it
-     * settles at generation.
+     * clears it for an entry wrapper whose awaits it settles at generation.
      */
     async: boolean;
     /**
@@ -515,6 +522,24 @@ export type IrExpression = IrNode &
               readonly kind: "object-members";
               readonly layout: IrLayout;
               readonly members: readonly IrObjectMember[];
+          }
+        /**
+         * The values array destructuring takes off a value that is not
+         * statically an array or a tuple (`const [a, , b, ...rest] =
+         * parsed`), as a new array: `value`'s iterator (a TypeError for a
+         * value that is not iterable: a string iterates its code points, a
+         * Map or Set its entries, an iterator its values) stepped `count`
+         * times or until done, then, with `rest`, to its end; without it,
+         * closed if not done (IteratorClose). The pattern's elements are
+         * element reads of it (undefined past its end), its rest
+         * `slice(count)`. The frontend refuses a pattern whose defaults or
+         * targets would run between the iterator's steps.
+         */
+        | {
+              readonly kind: "iterated";
+              readonly value: IrExpression;
+              readonly count: number;
+              readonly rest: boolean;
           }
         /**
          * `rest` in `const { a, ...rest } = o`: a new object of `value`'s own

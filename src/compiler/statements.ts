@@ -34,6 +34,7 @@ import {
 import type { Value } from "./types.js";
 import {
     lightSetter,
+    lightSetterCpp,
     recordMaterialDraw,
     typedLightOwner,
 } from "./assignments.js";
@@ -42,6 +43,7 @@ import {
     isRefusedRealmHostWrite,
 } from "./host-globals.js";
 import {
+    meshTransformSetCpp,
     sceneNodeTransformDescriptor,
     type SceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
@@ -5561,29 +5563,13 @@ export class StatementLowerer {
             `${transform.sourceProperty}.set`,
             transform.precision,
         );
-        const vector = `${transform.cppType}{${components.join(", ")}}`;
-        const engine = context.requireEngine(target, call);
-        if (transform.meshSetter) {
-            context.emit({
-                kind: "expression",
-                code:
-                    `bbl::${transform.meshSetter}(` +
-                    `${engine}, ${target.cpp}, ${vector});`,
-            });
-            return true;
-        }
-        context.emit({
-            kind: "expression",
-            code:
-                `${recordAt(`${engine}.meshes`, target.cpp)}.` +
-                `${transform.nativeField} = ${vector};`,
-        });
-        // The world-matrix state's `markLocalDirty`, pushed through the
-        // subtree the parent setter registered.
-        context.emit({
-            kind: "expression",
-            code: `bbl::mark_mesh_dirty(${engine}, ${target.cpp});`,
-        });
+        for (const code of meshTransformSetCpp(
+            transform,
+            context.requireEngine(target, call),
+            target.cpp,
+            components,
+        ))
+            context.emit({ kind: "expression", code });
         return true;
     }
 
@@ -5629,11 +5615,12 @@ export class StatementLowerer {
         );
         context.emit({
             kind: "expression",
-            code:
-                `bbl::${setter}(` +
-                `${context.requireEngine(target, call)}, ` +
-                `${target.cpp}, ` +
-                `bbl::Vec3{${components.join(", ")}});`,
+            code: lightSetterCpp(
+                setter,
+                context.requireEngine(target, call),
+                target.cpp,
+                `bbl::Vec3{${components.join(", ")}}`,
+            ),
         });
         return true;
     }

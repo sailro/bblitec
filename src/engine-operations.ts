@@ -10,20 +10,34 @@
  * compiler's alone.
  */
 import type { HandleKind } from "./compiler/data-types/model.js";
+import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
+import {
+    lightKindFacts,
+    type Feature,
+    type LightKind,
+    type Value,
+} from "./compiler/types.js";
 
 /**
  * The native form an argument takes: a handle, a number at a precision, a
  * three-lane vector (`bbl::Vec3`, `bbl::Vec3d`), a colour (`bbl::Color3`),
- * an options struct the operation spells, or the canvas, which the PAL
- * surface replaces and which spells nothing.
+ * a builder's options struct at a precision, the canvas, which the PAL
+ * surface replaces and which spells nothing, or an argument no spelling
+ * takes yet (`createEngine`'s options), which refuses when passed.
  */
 export type EngineArgument =
     | { readonly kind: "handle"; readonly handle: HandleKind }
     | { readonly kind: "number"; readonly precision: "float" | "double" }
     | { readonly kind: "vec3"; readonly precision: "float" | "double" }
     | { readonly kind: "color3" }
-    | { readonly kind: "options" }
-    | { readonly kind: "surface" };
+    | { readonly kind: "color4" }
+    | {
+          readonly kind: "options";
+          readonly options: SpelledOptions;
+          readonly precision: "float" | "double";
+      }
+    | { readonly kind: "surface" }
+    | { readonly kind: "unspelled" };
 
 export interface EngineOperation {
     /** Its parameters' native forms, in order. */
@@ -41,6 +55,17 @@ export interface EngineOperation {
     ) => string;
     /** The handle kind of its result; undefined for none. */
     readonly result?: HandleKind;
+    /** The features a call reaches, in order (`reachFeatureIn`). */
+    readonly features: readonly Feature[];
+    /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
+    readonly sceneMesh?: string;
+    /**
+     * The family facts of the material a call makes; making one records a
+     * scene material slot (`SceneManifest.recordSceneMaterialSlot`).
+     */
+    readonly material?: Pick<Value, "standardMaterial">;
+    /** The light kind of the light a call makes. */
+    readonly lightKind?: LightKind;
     /**
      * Whether the runtime completes it before it returns: awaiting its
      * promise settles at once (the browser's `createEngine` resolves once
@@ -49,8 +74,185 @@ export interface EngineOperation {
     readonly synchronous: boolean;
 }
 
-/** `SphereOptions`'s defaults: `{ segments: 32, diameter: 1, ... }`. */
-export const SPHERE_OPTION_DEFAULTS = ["32u", "1.0", "1.0", "1.0"] as const;
+/**
+ * An option's native form: a number at the call's precision, a float or
+ * a double, a 32-bit count, two float lanes (read as `name.0`,
+ * `name.1`), or a three-number colour (`bbl::Color3`).
+ */
+export type EngineOptionForm =
+    "number" | "float" | "double" | "count" | "float2" | "color3";
+
+/**
+ * A builder's options: the names a call may pass, in the order the entry
+ * compiler compiles them, each one's native form, and the native struct's
+ * fields from the supplied options' spellings and the pinned defaults.
+ * Every reader of a builder's options (validation, the CSG source, the
+ * IR) reads this one list, so an option none ignores reaches the geometry.
+ */
+export interface EngineOptions<Fields extends readonly string[]> {
+    readonly names: readonly string[];
+    readonly forms: Readonly<Record<string, EngineOptionForm>>;
+    /** The option a number passed in place of the options object is. */
+    readonly scalar?: string;
+    /** The options a call must pass. */
+    readonly required?: readonly string[];
+    /** The values an option takes, where it takes only some. */
+    readonly choices?: Readonly<Record<string, readonly number[]>>;
+    readonly fields: (
+        option: (name: string) => string | undefined,
+        precision: "float" | "double",
+    ) => Fields;
+    /** The native struct's initializer from its fields. */
+    readonly initializer: (fields: Fields) => string;
+}
+
+const joinedFields = (fields: readonly string[]): string => fields.join(", ");
+
+/** What spells an options argument the IR passes: its names and forms, and its initializer from supplied spellings. */
+export interface SpelledOptions {
+    readonly names: readonly string[];
+    readonly forms: Readonly<Record<string, EngineOptionForm>>;
+    readonly scalar?: string;
+    readonly required?: readonly string[];
+    readonly choices?: Readonly<Record<string, readonly number[]>>;
+    /** The initializer from the supplied options' spellings. */
+    spell(
+        option: (name: string) => string | undefined,
+        precision: "float" | "double",
+    ): string;
+}
+
+/** A builder's options as an options argument spells them. */
+export function spelledOptions<Fields extends readonly string[]>(
+    options: EngineOptions<Fields>,
+): SpelledOptions {
+    return {
+        names: options.names,
+        forms: options.forms,
+        ...(options.scalar !== undefined ? { scalar: options.scalar } : {}),
+        ...(options.required ? { required: options.required } : {}),
+        ...(options.choices ? { choices: options.choices } : {}),
+        spell: (option, precision) =>
+            options.initializer(options.fields(option, precision)),
+    };
+}
+
+/** `BoxOptions`: a side defaults to `size`, which defaults to 1. */
+export const BOX_OPTIONS: EngineOptions<[string, string, string]> = {
+    names: ["size", "width", "height", "depth"],
+    forms: {
+        size: "number",
+        width: "number",
+        height: "number",
+        depth: "number",
+    },
+    scalar: "size",
+    fields: (option, precision) => {
+        const size = option("size") ?? (precision === "float" ? "1.0f" : "1.0");
+        return [
+            option("width") ?? size,
+            option("height") ?? size,
+            option("depth") ?? size,
+        ];
+    },
+    initializer: joinedFields,
+};
+
+/**
+ * `SphereOptions`: 32 segments, each axis's diameter defaulting to
+ * `diameter`, which defaults to 1. Diameters are doubles: the pin halves
+ * them as JavaScript numbers before the vertex chain rounds.
+ */
+export const SPHERE_OPTIONS: EngineOptions<[string, string, string, string]> = {
+    names: ["segments", "diameter", "diameterX", "diameterY", "diameterZ"],
+    forms: {
+        segments: "count",
+        diameter: "double",
+        diameterX: "double",
+        diameterY: "double",
+        diameterZ: "double",
+    },
+    fields: (option) => {
+        const diameter = option("diameter") ?? "1.0";
+        return [
+            option("segments") ?? "32u",
+            option("diameterX") ?? diameter,
+            option("diameterY") ?? diameter,
+            option("diameterZ") ?? diameter,
+        ];
+    },
+    initializer: joinedFields,
+};
+
+/** `createFlatGroundData`'s options, in the order the native record takes them. */
+export const GROUND_OPTIONS: EngineOptions<
+    [string, string, string, string, string]
+> = {
+    names: ["width", "height", "subdivisions", "uvScale"],
+    forms: {
+        width: "double",
+        height: "double",
+        subdivisions: "count",
+        uvScale: "float2",
+    },
+    fields: (option) => [
+        option("width") ?? "1.0",
+        option("height") ?? "1.0",
+        option("subdivisions") ?? "1u",
+        option("uvScale.0") ?? "1.0f",
+        option("uvScale.1") ?? "1.0f",
+    ],
+    // The UV scale's lanes are a `bbl::Vec2`.
+    initializer: ([width, height, subdivisions, u, v]) =>
+        `${width}, ${height}, ${subdivisions}, bbl::Vec2{${u}, ${v}}`,
+};
+
+/** `TorusOptions`: diameter 1, thickness 0.5, 16 segments; lengths are doubles. */
+export const TORUS_OPTIONS: EngineOptions<[string, string, string]> = {
+    names: ["diameter", "thickness", "tessellation"],
+    forms: { diameter: "double", thickness: "double", tessellation: "count" },
+    fields: (option) => [
+        option("diameter") ?? "1.0",
+        option("thickness") ?? "0.5",
+        option("tessellation") ?? "16u",
+    ],
+    initializer: joinedFields,
+};
+
+/**
+ * `setFog`'s config: every field required; `mode` is 0 (none), 1 (exp),
+ * 2 (exp2) or 3 (linear), which the native setter takes as a float.
+ */
+export const FOG_OPTIONS: EngineOptions<
+    [string, string, string, string, string]
+> = {
+    names: ["mode", "density", "start", "end", "color"],
+    forms: {
+        mode: "float",
+        density: "float",
+        start: "float",
+        end: "float",
+        color: "color3",
+    },
+    required: ["mode", "density", "start", "end", "color"],
+    choices: { mode: [0, 1, 2, 3] },
+    fields: (option) => [
+        option("mode") ?? "",
+        option("density") ?? "",
+        option("start") ?? "",
+        option("end") ?? "",
+        option("color") ?? "",
+    ],
+    initializer: joinedFields,
+};
+
+/** A builder's native struct's initializer with no options passed. */
+export function defaultOptionFields<Fields extends readonly string[]>(
+    options: EngineOptions<Fields>,
+    precision: "float" | "double",
+): string {
+    return options.initializer(options.fields(() => undefined, precision));
+}
 
 /** `createDirectionalLight`'s and the other positional lights' default intensity. */
 export const LIGHT_INTENSITY_DEFAULT = "1.0f";
@@ -123,6 +325,12 @@ export function sceneRegistrationDefinition(task?: {
     };
 }
 
+const sphereOptions = spelledOptions(SPHERE_OPTIONS);
+const boxOptions = spelledOptions(BOX_OPTIONS);
+const groundOptions = spelledOptions(GROUND_OPTIONS);
+const torusOptions = spelledOptions(TORUS_OPTIONS);
+const fogOptions = spelledOptions(FOG_OPTIONS);
+
 const handle = (kind: HandleKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
@@ -136,13 +344,15 @@ export const ENGINE_OPERATIONS = operations({
      * is that creation's spelling.
      */
     createEngine: {
-        parameters: [{ kind: "surface" }, { kind: "options" }],
+        features: [],
+        parameters: [{ kind: "surface" }, { kind: "unspelled" }],
         required: 1,
         spell: (engine) => engine,
         result: "engine",
         synchronous: true,
     },
     createSceneContext: {
+        features: [],
         parameters: [handle("engine")],
         required: 1,
         spell: (_engine, [engine]) => `bbl::create_scene_context(${engine})`,
@@ -150,6 +360,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createArcRotateCamera: {
+        features: ["camera:arc-rotate"],
         // JavaScript numbers upstream, doubles here: `Math.PI / 2` is not
         // its own float32 neighbour, and the difference reaches the view.
         parameters: [
@@ -165,6 +376,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     attachControl: {
+        features: [],
         parameters: [handle("camera"), { kind: "surface" }, handle("scene")],
         required: 3,
         spell: (engine, [camera, , scene]) =>
@@ -172,6 +384,8 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createDirectionalLight: {
+        lightKind: "directional",
+        features: [lightKindFacts.directional.feature],
         parameters: [
             { kind: "vec3", precision: "float" },
             { kind: "number", precision: "double" },
@@ -182,7 +396,56 @@ export const ENGINE_OPERATIONS = operations({
         result: "light",
         synchronous: true,
     },
+    createHemisphericLight: {
+        lightKind: "hemispheric",
+        features: [lightKindFacts.hemispheric.feature],
+        parameters: [
+            { kind: "vec3", precision: "float" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 0,
+        spell: (engine, [direction, intensity]) =>
+            `bbl::create_hemispheric_light(${engine}, ${direction ?? "bbl::Vec3{0.0f, 1.0f, 0.0f}"}, ${intensity ?? LIGHT_INTENSITY_DEFAULT})`,
+        result: "light",
+        synchronous: true,
+    },
+    createPointLight: {
+        lightKind: "point",
+        features: [lightKindFacts.point.feature],
+        parameters: [
+            { kind: "vec3", precision: "float" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 1,
+        spell: (engine, [position, intensity]) =>
+            `bbl::create_point_light(${engine}, ${position}, ${intensity ?? LIGHT_INTENSITY_DEFAULT})`,
+        result: "light",
+        synchronous: true,
+    },
+    /**
+     * The pinned factory evaluates `Math.cos(angle * 0.5)` while the angle
+     * is still a JavaScript number, then rounds once at its Float32Array
+     * UBO store: the angle crosses the native boundary as a double, since
+     * rounding it first can move the hard cone test by one ULP.
+     */
+    createSpotLight: {
+        lightKind: "spot",
+        features: [lightKindFacts.spot.feature],
+        parameters: [
+            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "float" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "float" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 4,
+        spell: (engine, [position, direction, angle, exponent, intensity]) =>
+            `bbl::create_spot_light(${engine}, ${position}, ${direction}, ${angle}, ${exponent}, ${intensity ?? LIGHT_INTENSITY_DEFAULT})`,
+        result: "light",
+        synchronous: true,
+    },
     addToScene: {
+        features: [],
         parameters: [handle("scene"), handle("scene-node")],
         required: 2,
         spell: (_engine, [scene, resource]) =>
@@ -190,14 +453,111 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createSphere: {
-        parameters: [handle("engine"), { kind: "options" }],
+        sceneMesh: "sphere",
+        features: ["mesh:sphere"],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "options",
+                options: sphereOptions,
+                precision: "double",
+            },
+        ],
         required: 1,
         spell: (_engine, [engine, options]) =>
-            `bbl::create_sphere(${engine}, bbl::SphereOptions{${options ?? SPHERE_OPTION_DEFAULTS.join(", ")}})`,
+            `bbl::create_sphere(${engine}, bbl::SphereOptions{${options ?? defaultOptionFields(SPHERE_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
     },
+    createBox: {
+        sceneMesh: "box",
+        features: ["mesh:box"],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "options",
+                options: boxOptions,
+                precision: "float",
+            },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_box(${engine}, bbl::BoxOptions{${options ?? defaultOptionFields(BOX_OPTIONS, "float")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    createGround: {
+        sceneMesh: "ground",
+        features: ["mesh:ground"],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "options",
+                options: groundOptions,
+                precision: "double",
+            },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_ground(${engine}, bbl::GroundOptions{${options ?? defaultOptionFields(GROUND_OPTIONS, "double")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    createTorus: {
+        sceneMesh: "torus",
+        features: ["mesh:torus"],
+        parameters: [
+            handle("engine"),
+            { kind: "options", options: torusOptions, precision: "double" },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_torus(${engine}, bbl::TorusOptions{${options ?? defaultOptionFields(TORUS_OPTIONS, "double")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    createFreeCamera: {
+        features: ["camera:free"],
+        parameters: [
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [position, target]) =>
+            `bbl::create_free_camera(${engine}, ${position}, ${target})`,
+        result: "camera",
+        synchronous: true,
+    },
+    /** An opaque colour when the alpha is omitted. */
+    createSolidTexture2D: {
+        features: ["texture:file"],
+        parameters: [
+            handle("engine"),
+            { kind: "number", precision: "float" },
+            { kind: "number", precision: "float" },
+            { kind: "number", precision: "float" },
+            { kind: "number", precision: "float" },
+        ],
+        required: 4,
+        spell: (_engine, [engine, r, g, b, a]) =>
+            `bbl::create_solid_texture(${engine}, ${r}, ${g}, ${b}, ${a ?? "1.0f"})`,
+        result: "texture",
+        synchronous: true,
+    },
+    setFog: {
+        features: ["renderer:fog"],
+        parameters: [
+            handle("scene"),
+            { kind: "options", options: fogOptions, precision: "float" },
+        ],
+        required: 2,
+        spell: (_engine, [scene, options]) =>
+            `bbl::set_scene_fog(${scene}, ${options})`,
+        synchronous: true,
+    },
     createStandardMaterial: {
+        material: { standardMaterial: true },
+        features: ["material:standard", "renderer:scene"],
         parameters: [],
         required: 0,
         spell: (engine) => `bbl::create_standard_material(${engine})`,
@@ -205,12 +565,14 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     registerScene: {
+        features: ["renderer:scene"],
         parameters: [handle("scene")],
         required: 1,
         spell: (_engine, [scene]) => sceneRegistrationCpp(scene ?? ""),
         synchronous: true,
     },
     startEngine: {
+        features: ["backend:sdl"],
         parameters: [handle("engine")],
         required: 1,
         spell: (_engine, [engine]) => `bbl::start_engine(${engine})`,
@@ -218,10 +580,18 @@ export const ENGINE_OPERATIONS = operations({
     },
 });
 
-/** A table of operations, each typed as an `EngineOperation`. */
-function operations<const Name extends string>(
-    table: Record<Name, EngineOperation>,
-): Readonly<Record<Name, EngineOperation>> {
+/** The facts of an operation a caller reads by its name, typed as written. */
+type OperationFacts = "sceneMesh" | "material" | "lightKind";
+
+/** A table of operations, each an `EngineOperation` whose facts keep their written types. */
+function operations<
+    const Table extends Readonly<Record<string, EngineOperation>>,
+>(
+    table: Table,
+): {
+    readonly [Name in keyof Table]: EngineOperation &
+        Pick<Table[Name], OperationFacts & keyof Table[Name]>;
+} {
     return table;
 }
 
@@ -232,4 +602,56 @@ const operationsByName: ReadonlyMap<string, EngineOperation> = new Map(
 /** The operation a pinned export names, when the engine operations have it. */
 export function engineOperation(name: string): EngineOperation | undefined {
     return operationsByName.get(name);
+}
+
+/** The scene records the operations' scene rules write. */
+type SceneRecords = Pick<
+    SceneManifestRecorder,
+    | "addSceneLight"
+    | "addDynamicSceneLight"
+    | "recordSceneMeshMaterial"
+    | "recordSceneMeshAssetPbrMaterial"
+>;
+
+/**
+ * `addToScene(scene, light)`: the light takes the next of its scene's
+ * light slots. `scene.lights` order is what the pin's shadow receiver
+ * fragment names its per-light varyings and bindings by; generators
+ * created before the call are patched to the slot. A light read from
+ * native data has the runtime handle but no single generation-time
+ * identity or kind: the pipeline composes its dynamic light arms, and the
+ * runtime add keeps the handle's actual kind and order.
+ */
+export function recordSceneLight(
+    records: SceneRecords,
+    scene: Value,
+    light: Value,
+): void {
+    if (light.lightKind && light.lightIdentity)
+        records.addSceneLight(scene, light, light.lightKind);
+    else records.addDynamicSceneLight();
+}
+
+/**
+ * `mesh.material = material` on a mesh with a scene profile: the profile
+ * records the material's families (PBR, node, standard and its plugins, a
+ * scene shader program) and a loaded asset PBR material.
+ */
+export function recordMeshMaterial(
+    records: SceneRecords,
+    meshProfile: number,
+    material: Value,
+): void {
+    records.recordSceneMeshMaterial(meshProfile, {
+        pbrMaterial: material.scenePbrMaterialIndex ?? null,
+        nodeMaterial: material.nodeMaterialIndex ?? null,
+        standardMaterial: material.standardMaterial === true,
+        standardMaterialPluginIndex: material.standardMaterialPluginIndex,
+        // Only a scene-local program: the other families that carry a
+        // variant settle their own instanced form from their options.
+        sceneShaderVariant: material.sceneShaderVariant,
+        sceneShaderVariants: material.possibleSceneShaderVariants,
+    });
+    if (material.assetPbrMaterial)
+        records.recordSceneMeshAssetPbrMaterial(meshProfile);
 }
