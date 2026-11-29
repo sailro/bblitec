@@ -192,9 +192,13 @@ export function compileSceneIntrinsic(
             context.expectKind(scene, "scene", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp:
-                    `bbl::on_before_render(${scene.cpp}, ` +
-                    `${context.callbacks.compileFrameCallback(argumentAt(call, 1), "double-delta")})`,
+                cpp: ENGINE_OPERATIONS.onBeforeRender.spell(scene.cpp, [
+                    scene.cpp,
+                    context.callbacks.compileFrameCallback(
+                        argumentAt(call, 1),
+                        "double-delta",
+                    ),
+                ]),
             };
         }
 

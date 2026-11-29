@@ -37,12 +37,14 @@ import {
 } from "../engine-operations.js";
 import {
     generationValue,
+    unview,
     UNKNOWN_AT_GENERATION,
     type GenerationValue,
 } from "./engine.js";
 import type {
     IrBinaryOperator,
     IrExpression,
+    IrFunction,
     IrLogicalOperator,
 } from "./model.js";
 import { refuse } from "./refusal.js";
@@ -118,6 +120,8 @@ export interface EngineEmissionOptions {
      * (`src/ir/engine-reach.ts`), by argument.
      */
     readonly prepared: ReadonlyMap<IrExpression, string>;
+    /** The functions the engine reach walked as frame callbacks; no other spells as one. */
+    readonly frameCallbacks: ReadonlySet<IrFunction>;
 }
 
 export function engineEmission(options: EngineEmissionOptions): EngineEmission {
@@ -147,6 +151,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const spelled = operation.parameters.map((parameter, index) => {
                 const operand = args[index];
                 if (!operand || parameter.kind === "absorbed") return undefined;
+                if (parameter.kind === "frame-callback") {
+                    const closure = unview(operand.expression);
+                    if (
+                        closure.kind !== "closure" ||
+                        !options.frameCallbacks.has(closure.function)
+                    )
+                        refuse(
+                            operand.expression.node,
+                            `${name}'s frame callback is not one the engine reach walked.`,
+                        );
+                    return refuse(
+                        operand.expression.node,
+                        "A frame callback is not spelled yet.",
+                    );
+                }
                 if (parameter.kind !== "prepared")
                     return spellArgument(parameter, operand, name);
                 const prepared = options.prepared.get(operand.expression);
@@ -438,6 +457,7 @@ function spellArgument(
             return refuse(node, `${operation}'s options are not spelled yet.`);
         case "prepared":
         case "absorbed":
+        case "frame-callback":
             return refuse(
                 node,
                 `${operation}'s argument is spelled by its call alone.`,
