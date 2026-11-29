@@ -535,22 +535,48 @@ function eraseBrowserHost(program: IrProgram): ts.Node[] {
     return erased;
 }
 
-/** `canvas.dataset.key = value`, its value instrumentation: erased. */
+/**
+ * `canvas.dataset.key = value` or `Object.assign(canvas.dataset, {...})`,
+ * its values instrumentation: erased.
+ */
 function isInstrumentationWrite(
     value: IrExpression,
     canvases: ReadonlySet<IrLocal>,
 ): boolean {
+    if (
+        value.kind === "call" &&
+        value.callee.kind === "intrinsic" &&
+        value.callee.name === "Object.assign" &&
+        value.callee.receiver === undefined
+    ) {
+        const [target, ...sources] = value.arguments;
+        return (
+            target !== undefined &&
+            !target.spread &&
+            isCanvasDataset(target.value, canvases) &&
+            sources.every(
+                (source) => !source.spread && isInstrumentation(source.value),
+            )
+        );
+    }
     if (value.kind !== "assign" || value.operator !== undefined) return false;
     const target = value.target;
-    if (target.kind !== "property") return false;
-    const dataset = unview(target.object);
-    if (dataset.kind !== "property" || dataset.name !== "dataset") return false;
-    const owner = unview(dataset.object);
     return (
-        owner.kind === "local" &&
-        canvases.has(owner.local) &&
+        target.kind === "property" &&
+        isCanvasDataset(target.object, canvases) &&
         isInstrumentation(value.value)
     );
+}
+
+/** `canvas.dataset` of a canvas the PAL surface stands in for. */
+function isCanvasDataset(
+    expression: IrExpression,
+    canvases: ReadonlySet<IrLocal>,
+): boolean {
+    const dataset = unview(expression);
+    if (dataset.kind !== "property" || dataset.name !== "dataset") return false;
+    const owner = unview(dataset.object);
+    return owner.kind === "local" && canvases.has(owner.local);
 }
 
 /** Whether an expression only reads values and runs instrumentation calls: erasing it changes nothing else. */
@@ -573,6 +599,7 @@ function isInstrumentation(expression: IrExpression): boolean {
             case "unary":
             case "template":
             case "view":
+            case "object":
                 return;
             default:
                 pure = false;
