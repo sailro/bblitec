@@ -22,7 +22,7 @@
  * raised outside statement lowering ends the survey as incomplete.
  */
 import ts from "typescript";
-import { CompileError } from "./compile-error.js";
+import { CompileError, refusalClass } from "./compile-error.js";
 import { declaredSymbol } from "./symbols.js";
 import {
     nodeSite,
@@ -45,9 +45,10 @@ import {
 } from "./source-coverage.js";
 import {
     bindingNameIdentifiers,
+    functionOwner,
+    functionOwnerName,
     hasDeclareModifier,
     reachedThroughName,
-    sourceFunctionName,
     statementDeclaredNames,
 } from "./syntax.js";
 
@@ -476,34 +477,6 @@ export function heldStatements(statement: ts.Statement): {
     return { names: [], statements: [] };
 }
 
-/** The message shape: names, numbers and parenthesised detail elided. */
-export function refusalClass(message: string): string {
-    return message
-        .replace(/'[^']*'/g, "'…'")
-        .replace(/"[^"]*"/g, '"…"')
-        .replace(/\([^()]*\)/g, "(…)")
-        .replace(/\b\d+(?:\.\d+)?\b/g, "N");
-}
-
-/** The function holding `statement`, or its module. */
-function censusOwner(statement: ts.Statement): ts.Node {
-    return ts.findAncestor(
-        statement.parent,
-        (node) => ts.isFunctionLike(node) || ts.isSourceFile(node),
-    )!;
-}
-
-/** A census owner's name: its function's, `<anonymous>`, or `<module>`. */
-function ownerName(owner: ts.Node): string {
-    return ts.isFunctionLike(owner)
-        ? (sourceFunctionName(owner) ?? "<anonymous>")
-        : "<module>";
-}
-
-function enclosingFunctionName(statement: ts.Statement): string {
-    return ownerName(censusOwner(statement));
-}
-
 /** `statement` as the census names it. */
 function censusStatement(statement: ts.Statement): SurveyStatement {
     const location = sourceLocation(statement);
@@ -511,7 +484,7 @@ function censusStatement(statement: ts.Statement): SurveyStatement {
         file: location.file.fileName,
         line: location.line,
         kind: syntaxKindName(statement.kind),
-        function: enclosingFunctionName(statement),
+        function: functionOwnerName(functionOwner(statement)),
     };
 }
 
@@ -1070,7 +1043,7 @@ export class SurveyCollector {
         };
         let attempted = 0;
         const untried = new Map<
-            ts.Node,
+            ts.SignatureDeclaration | ts.SourceFile,
             { first: ts.Statement; statements: number }
         >();
         for (const statement of program.statements) {
@@ -1078,7 +1051,7 @@ export class SurveyCollector {
                 attempted++;
                 continue;
             }
-            const owner = censusOwner(statement);
+            const owner = functionOwner(statement);
             const entry = untried.get(owner);
             if (entry) entry.statements++;
             else untried.set(owner, { first: statement, statements: 1 });
@@ -1091,7 +1064,7 @@ export class SurveyCollector {
                 .sort((a, b) => b[1].statements - a[1].statements)
                 .slice(0, untriedKept)
                 .map(([owner, { first, statements }]) => ({
-                    function: ownerName(owner),
+                    function: functionOwnerName(owner),
                     at: nodeSite(ts.isSourceFile(owner) ? first : owner),
                     kind: syntaxKindName(owner.kind),
                     statements,

@@ -12,7 +12,7 @@ import type {
     IrStatement,
 } from "./model.js";
 import { walkFunction, walker } from "./walk.js";
-import { refuse } from "./refusal.js";
+import { refuse, refusalUnit } from "./refusal.js";
 
 /**
  * The generation stage of an engine program, between the frontend and
@@ -298,10 +298,16 @@ function engineLocal(program: IrProgram): IrLocal | undefined {
                         "createEngine"
                 )
                     return;
+                const site = statement.initializer.node;
                 if (found)
-                    refuse(
-                        statement.initializer.node,
-                        "A program creating a second engine is not spelled yet.",
+                    return refusalUnit(
+                        undefined,
+                        () =>
+                            refuse(
+                                site,
+                                "A program creating a second engine is not spelled yet.",
+                            ),
+                        () => undefined,
                     );
                 found = statement.local;
             },

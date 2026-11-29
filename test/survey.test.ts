@@ -12,11 +12,8 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { jsonArray, jsonObject } from "./json.js";
 import { compileSource, surveySource } from "../src/compiler.js";
-import {
-    publishedSurvey,
-    refusalClass,
-    type SurveyReport,
-} from "../src/compiler/survey.js";
+import { refusalClass } from "../src/compiler/compile-error.js";
+import { publishedSurvey, type SurveyReport } from "../src/compiler/survey.js";
 import {
     getScene,
     registrySceneCompileOptions,

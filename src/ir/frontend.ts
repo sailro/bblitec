@@ -4,7 +4,12 @@ import {
     sourceFileNodes,
 } from "../compiler/analysis-walk.js";
 import { isStaticMember } from "../compiler/class-members.js";
-import { IrRefusal } from "./refusal.js";
+import {
+    IrRefusal,
+    refusalUnit,
+    skippedUnitOf,
+    type RecordedRefusal,
+} from "./refusal.js";
 import { mathConstantAccess } from "../compiler/math-intrinsics.js";
 import { numberConstant } from "../compiler/number-intrinsics.js";
 import { isProgramSourceFile } from "../compiler/program.js";
@@ -264,7 +269,7 @@ class Frontend {
             }),
             undefined,
         );
-        this.within(state, () => {
+        this.within(state, entry, () => {
             const out = state.ir.body.statements;
             for (const file of modules) this.hoistVars(file.statements, out);
             for (const file of modules)
@@ -276,13 +281,19 @@ class Frontend {
         this.finish(state);
         for (const { local, node } of this.loopHeadLocals)
             if (local.captured && local.reassigned)
-                this.fail(
-                    node,
-                    "a closure capturing a per-iteration `for` binding",
-                    local.name,
+                refusalUnit(
+                    undefined,
+                    () =>
+                        this.fail(
+                            node,
+                            "a closure capturing a per-iteration `for` binding",
+                            local.name,
+                        ),
+                    () => undefined,
                 );
         return {
             entry: state.ir,
+            modules,
             functions: this.functions,
             classes: this.classes,
             layouts: this.layouts,
@@ -292,6 +303,17 @@ class Frontend {
     // ---- refusals --------------------------------------------------------
 
     private fail(node: ts.Node, construct: string, detail?: string): never {
+        // In collect mode, a name declared in a skipped unit refuses as that unit's cascade.
+        const skipped = ts.isIdentifier(node)
+            ? this.skippedDeclaration(node)
+            : undefined;
+        if (skipped)
+            throw new IrRefusal(
+                node,
+                "a read of a binding a skipped unit declares",
+                `${node.getText()} is declared in a unit skipped for an earlier refusal.`,
+                skipped,
+            );
         throw new IrRefusal(
             node,
             construct,
@@ -315,8 +337,11 @@ class Frontend {
                     statement.moduleSpecifier !== undefined &&
                     isRuntimeImport(this.checker, statement)
                 ) {
-                    const module = this.importedModule(
-                        statement.moduleSpecifier,
+                    const specifier = statement.moduleSpecifier;
+                    const module = refusalUnit(
+                        statement,
+                        () => this.importedModule(specifier),
+                        () => undefined,
                     );
                     if (module) visit(module);
                 }
@@ -409,11 +434,21 @@ class Frontend {
         return { ir, parent, pending: [], thisLocal: undefined, thisAt: 0 };
     }
 
-    private within(state: FunctionState, lower: () => void): void {
+    /**
+     * Lowers in `state`'s function. A refusal in `unit` (its body) skips
+     * the body in collect mode (`refusalUnit`).
+     */
+    private within(
+        state: FunctionState,
+        unit: ts.Node | undefined,
+        lower: () => void,
+    ): void {
         const outer = this.current;
         this.current = state;
         try {
-            lower();
+            refusalUnit(unit, lower, () => {
+                state.ir.body.statements.length = 0;
+            });
         } finally {
             this.current = outer;
         }
@@ -452,7 +487,9 @@ class Frontend {
             // method's is the class it is called on.
             if (!ts.isArrowFunction(declaration))
                 this.thisStates.set(declaration, state);
-            this.within(state, () => this.functionBody(declaration, ir));
+            this.within(state, declaration, () =>
+                this.functionBody(declaration, ir),
+            );
             this.finish(state);
         });
         return ir;
@@ -657,6 +694,36 @@ class Frontend {
     }
 
     private statement(
+        statement: ts.Statement,
+        out: IrStatement[],
+        label?: string,
+    ): void {
+        const kept = out.length;
+        refusalUnit(
+            statement,
+            () => this.lowerStatement(statement, out, label),
+            () => {
+                // Skipped, its bindings stay declared, unset, for the
+                // statements after it to read.
+                out.length = kept;
+                if (
+                    ts.isVariableStatement(statement) &&
+                    isBlockScopedVariable(statement.declarationList)
+                )
+                    for (const declaration of statement.declarationList
+                        .declarations)
+                        for (const name of bindingNameIdentifiers(
+                            declaration.name,
+                        ))
+                            out.push({
+                                kind: "declare",
+                                local: this.declareLocal(name, declaration),
+                            });
+            },
+        );
+    }
+
+    private lowerStatement(
         statement: ts.Statement,
         out: IrStatement[],
         label?: string,
@@ -1598,11 +1665,16 @@ class Frontend {
                 this.checker.getTypeAtLocation(member),
             );
             statics.set(key, local);
+            const initializer = member.initializer;
             out.push({
                 kind: "declare",
                 local,
-                ...(member.initializer
-                    ? { initializer: this.expression(member.initializer) }
+                ...(initializer
+                    ? refusalUnit(
+                          member,
+                          () => ({ initializer: this.expression(initializer) }),
+                          () => ({}),
+                      )
                     : {}),
             });
         }
@@ -1855,26 +1927,40 @@ class Frontend {
             this.loweredConstructors.add(ir);
             for (const field of instanceFields)
                 this.thisStates.set(field, state);
-            this.within(state, () => {
+            this.within(state, site, () => {
                 const out = ir.body.statements;
                 const initialize = (): void => {
                     for (const field of instanceFields)
-                        out.push({
-                            kind: "expression",
-                            value: ts.isPrivateIdentifier(field.name)
-                                ? this.storePrivate(
-                                      field,
-                                      this.initializerThis(field),
-                                      field.name,
-                                  )
-                                : this.storeThis(
-                                      field,
-                                      this.memberName(field.name, field),
-                                      field.initializer
-                                          ? this.expression(field.initializer)
-                                          : this.constant(field, undefined),
-                                  ),
-                        });
+                        refusalUnit(
+                            field,
+                            () => {
+                                out.push({
+                                    kind: "expression",
+                                    value: ts.isPrivateIdentifier(field.name)
+                                        ? this.storePrivate(
+                                              field,
+                                              this.initializerThis(field),
+                                              field.name,
+                                          )
+                                        : this.storeThis(
+                                              field,
+                                              this.memberName(
+                                                  field.name,
+                                                  field,
+                                              ),
+                                              field.initializer
+                                                  ? this.expression(
+                                                        field.initializer,
+                                                    )
+                                                  : this.constant(
+                                                        field,
+                                                        undefined,
+                                                    ),
+                                          ),
+                                });
+                            },
+                            () => undefined,
+                        );
                     for (const parameter of parameterFields)
                         if (ts.isIdentifier(parameter.name))
                             out.push({
@@ -2295,6 +2381,28 @@ class Frontend {
             "a read of a binding no program declaration lowers",
             node.text,
         );
+    }
+
+    /**
+     * In collect mode, the recorded refusal whose skipped unit declares
+     * the binding `node` reads, through each import or export alias.
+     */
+    private skippedDeclaration(
+        node: ts.Identifier,
+    ): RecordedRefusal | undefined {
+        for (
+            let symbol = this.checker.getSymbolAtLocation(node);
+            symbol;
+            symbol =
+                symbol.flags & ts.SymbolFlags.Alias
+                    ? this.checker.getImmediateAliasedSymbol(symbol)
+                    : undefined
+        )
+            for (const declaration of symbol.declarations ?? []) {
+                const skipped = skippedUnitOf(declaration);
+                if (skipped) return skipped;
+            }
+        return undefined;
     }
 
     private thisExpression(node: ts.Node): IrExpression {

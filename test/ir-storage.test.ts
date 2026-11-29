@@ -213,6 +213,7 @@ test("layouts flow through parameters, fields, array elements and callbacks", ()
     const storage = analyzeStorage(
         {
             entry,
+            modules: [],
             functions: [entry, reader, mapper],
             classes: [],
             layouts: [layoutA, layoutB, layoutHolder],
