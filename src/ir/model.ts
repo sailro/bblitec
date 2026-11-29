@@ -217,6 +217,8 @@ export type IrCallee =
           readonly kind: "method";
           readonly receiver: IrExpression;
           readonly name: string;
+          /** Whether the receiver link is `?.` (`o?.m()`): see `optional-chain`. */
+          readonly optional: boolean;
       }
     /** A function value. */
     | { readonly kind: "value"; readonly value: IrExpression }
@@ -225,9 +227,22 @@ export type IrCallee =
           readonly kind: "intrinsic";
           readonly name: string;
           readonly receiver?: IrExpression;
+          /** Whether the receiver link is `?.` (`xs?.push(v)`): see `optional-chain`. */
+          readonly optional: boolean;
       }
     /** The base class's constructor, from a derived constructor. */
-    | { readonly kind: "super"; readonly class: IrClass };
+    | { readonly kind: "super"; readonly class: IrClass }
+    /**
+     * `super.name(...)` in a method or constructor: the method `name` of
+     * `class` (the calling member's class's base) or of the nearest class
+     * it extends that has one, called on `receiver`, the caller's `this`.
+     */
+    | {
+          readonly kind: "super-method";
+          readonly class: IrClass;
+          readonly name: string;
+          readonly receiver: IrExpression;
+      };
 
 interface IrNode {
     /** The source this expression lowers. */
@@ -265,20 +280,38 @@ export type IrExpression = IrNode &
               readonly kind: "property";
               readonly object: IrExpression;
               readonly name: string;
+              /** Whether the link is `o?.name`: see `optional-chain`. */
               readonly optional: boolean;
           }
         | {
               readonly kind: "element";
               readonly object: IrExpression;
               readonly index: IrExpression;
+              /** Whether the link is `o?.[index]`: see `optional-chain`. */
               readonly optional: boolean;
           }
         | {
               readonly kind: "call";
               readonly callee: IrCallee;
               readonly arguments: readonly IrArgument[];
+              /**
+               * Whether the call is `?.()` (`f?.()`, `o.m?.()`): it tests the
+               * function it calls (a method callee's method value): see
+               * `optional-chain`.
+               */
               readonly optional: boolean;
           }
+        /**
+         * The end of an optional chain (`a?.b.c`, `o?.m()`, `f?.()`): where an
+         * optional link of `value` finds what it tests null or undefined
+         * (the object of a property or element, a method's receiver, a
+         * `?.()` call's function), the whole chain is undefined and the
+         * links after it, their arguments and keys included, do not run.
+         * The links are `value` and, down its spine, each link's object,
+         * receiver or callee value, through `view`; a nested
+         * `optional-chain` (a parenthesized chain) is a chain of its own.
+         */
+        | { readonly kind: "optional-chain"; readonly value: IrExpression }
         | {
               readonly kind: "new";
               readonly class: IrClass;

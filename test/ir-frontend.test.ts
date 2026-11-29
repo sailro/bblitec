@@ -6,7 +6,7 @@ import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerProgram } from "../src/ir/frontend.js";
 import { IrRefusal } from "../src/ir/refusal.js";
 import { printProgram } from "../src/ir/print.js";
-import { languageConstructPrograms } from "./language-construct-programs.js";
+import { irCorpusPrograms } from "./language-construct-programs.js";
 
 function lowered(source: string, fileName = "ir-frontend.ts"): string {
     const { program, checker, sourceFile } = createCompilerProgram(
@@ -87,7 +87,7 @@ const items = [1, ...rest];
             "  declare tmp#15 = array(local(q#14), local(p#13))",
             "  assign(local(p#13), element(local(tmp#15), constant(0)))",
             "  assign(local(q#14), element(local(tmp#15), constant(1)))",
-            "  declare read#16 = binary(+, binary(+, property(property(local(tagged#3), k), x), property(property(local(tagged#3), label), length)), property?(local(other#1), y))",
+            "  declare read#16 = binary(+, binary(+, property(property(local(tagged#3), k), x), property(property(local(tagged#3), label), length)), optional-chain(property?(local(other#1), y)))",
             "  declare items#17 = array(constant(1), ...local(rest#12))",
         ],
     );
@@ -113,7 +113,7 @@ const error = new Error("e");
             "  declare doubled#2 = call(intrinsic(Array.prototype.filter, call(intrinsic(Array.prototype.map, local(xs#1)), local(twice#0))), closure(anonymous@3))",
             '  call(intrinsic(console.log), call(intrinsic(Array.prototype.join, local(doubled#2)), constant(",")), call(intrinsic(Math.floor), constant(1.5)), constant(3.141592653589793), call(intrinsic(String.prototype.toUpperCase, constant("a"))), call(intrinsic(JSON.stringify), local(xs#1)), call(intrinsic(Object.keys), object(L0, a: constant(1))))',
             "  call(method(local(holder#3), run), constant(1))",
-            "  call?(method(local(maybe#4), run))",
+            "  optional-chain(call?(method(local(maybe#4), run)))",
             "  call(value(local(twice#0)), constant(3))",
             '  declare error#5 = new-intrinsic(Error, constant("e"))',
             "function add@1(a#6: number, b#7: number = constant(1), ...more#8: number[]) -> number",
@@ -345,6 +345,85 @@ const removed = delete record.a;
     );
 });
 
+test("ends each optional chain where its links stop", () => {
+    assertLines(
+        lowered(`class Box { constructor(public n: number) {} get(): number { return this.n; } }
+const maybe: Box | undefined = new Box(1) as Box | undefined;
+const hooks: { done?: (v: number) => void; box?: Box } = {};
+const a = maybe?.get();
+const b = hooks.done?.(1);
+const c = hooks.box?.n.toFixed(1);
+const e = (maybe?.n)?.toString();
+`),
+        [
+            "  declare a#2 = optional-chain(call(method?(local(maybe#0), get)))",
+            "  declare b#3 = optional-chain(call?(method(local(hooks#1), done), constant(1)))",
+            "  declare c#4 = optional-chain(call(intrinsic(Number.prototype.toFixed, property?(property(local(hooks#1), box), n)), constant(1)))",
+            "  declare e#5 = optional-chain(call(intrinsic?(Number.prototype.toString, optional-chain(property?(local(maybe#0), n)))))",
+        ],
+    );
+});
+
+test("lowers static blocks and super method calls", () => {
+    assertLines(
+        lowered(`class Base { describe(): string { return "base"; } }
+class Derived extends Base {
+    static count = 0;
+    static { this.count = 2; }
+    describe(): string { const inner = () => super.describe(); return inner() + super.describe(); }
+}
+new Derived().describe();
+`),
+        [
+            "  block",
+            "    assign(static(Derived.count#0), constant(2))",
+            "  return binary(+, call(value(local(inner#2))), call(super-method(Base:c0, describe, this)))",
+            "  return call(super-method(Base:c0, describe, local(this#3)))",
+        ],
+    );
+});
+
+test("lowers enums to objects and folds member reads; reads keys the checker fixes", () => {
+    assertLines(
+        lowered(`enum Color { Red, Green = 5, Blue }
+enum Label { A = "a", B = "b" }
+const enum Fixed { One = 1 }
+const KEY = "dynamic";
+const o = { [KEY]: Color.Green, [Fixed.One]: Label.B };
+const name = Color[5];
+`),
+        [
+            "  local Color#0: typeof Color",
+            '  declare Color#0 = object(L0, Red: constant(0), 0: constant("Red"), Green: constant(5), 5: constant("Green"), Blue: constant(6), 6: constant("Blue"))',
+            '  declare o#3 = object(L2, dynamic: constant(5), 1: constant("b"))',
+            "  declare name#4 = element(local(Color#0), constant(5))",
+        ],
+    );
+});
+
+test("gives each iteration of a for loop its own let bindings where a closure captures them", () => {
+    assertLines(
+        lowered(`const fs: (() => number)[] = [];
+outer: for (let i = 0, j = i + 1; i < 3; i++) {
+    if (i === 1) continue;
+    if (i === 2) break outer;
+    fs.push(() => i + j);
+}
+`),
+        [
+            "    declare j#2 = binary(+, local(i#1), constant(1))",
+            "    loop outer:",
+            "      declare i#3 = local(i#1)",
+            "        update(postfix ++, local(i#3))",
+            "        break outer",
+            "      labeled for_body_0:",
+            "          break for_body_0",
+            "      assign(local(i#1), local(i#3))",
+            "  captures i#3, j#4",
+        ],
+    );
+});
+
 test("lowers async functions and awaits, the entry's top-level await included", () => {
     assertLines(
         lowered(`async function load(): Promise<number> {
@@ -402,8 +481,8 @@ const shape: Shape = { sides: scale(bump()) + count };
     assert.doesNotMatch(dump, /typesRan/);
 });
 
-test("lowers the language-constructs programs or refuses them explicitly", (t) => {
-    const programs = languageConstructPrograms();
+test("lowers the IR corpus programs or refuses them explicitly", (t) => {
+    const programs = irCorpusPrograms();
     assert.ok(programs.length > 0);
     const refused = new Map<string, string[]>();
     let lowers = 0;
@@ -425,7 +504,7 @@ test("lowers the language-constructs programs or refuses them explicitly", (t) =
         }
     }
     t.diagnostic(
-        `${lowers} of ${programs.length} language-constructs programs lower to IR`,
+        `${lowers} of ${programs.length} IR corpus programs lower to IR`,
     );
     for (const [construct, names] of [...refused].sort(
         (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
@@ -445,7 +524,7 @@ test("refuses what it does not lower, at the construct's site", () => {
         column: number,
     ][] = [
         [
-            'const k = "a";\nconst o = { [k]: 1 };',
+            'let k = "a";\nconst o = { [k]: 1 };',
             "a computed key that is no literal",
             2,
             13,
@@ -457,12 +536,17 @@ test("refuses what it does not lower, at the construct's site", () => {
             11,
         ],
         [
-            "class A { m(): number { return 1; } }\nclass B extends A { m(): number { return super.m(); } }",
-            "a `super` method call",
+            "class A { m(): number { return 1; } }\nclass B extends A { m(): number { return super.m.length; } }",
+            "a `super` member access",
             2,
             42,
         ],
-        ["enum E { A }", "an enum", 1, 1],
+        [
+            "const enum E { A }\nconst e = E;",
+            "a const enum read as a value",
+            2,
+            11,
+        ],
         ["const r = /a/;", "a regular expression", 1, 11],
         [
             "function* g(): Generator<number> { yield 1; }",
@@ -472,7 +556,7 @@ test("refuses what it does not lower, at the construct's site", () => {
         ],
         ["const t = this;", "`this` at a module's top level", 1, 11],
         [
-            "const fs: (() => number)[] = [];\nfor (let i = 0; i < 2; i++) fs.push(() => i);",
+            "const fs: (() => number)[] = [];\nfor (let [i] = [0]; i < 2; i++) fs.push(() => i);",
             "a closure capturing a per-iteration `for` binding",
             2,
             6,

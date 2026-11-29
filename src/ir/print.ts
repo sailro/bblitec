@@ -214,6 +214,8 @@ function expression(value: IrExpression): string {
             return `object-rest(${layoutName(value.layout)}, ${expression(value.value)}${value.excluded.map((key) => `, -${key}`).join("")})`;
         case "delete":
             return `delete(${place(value.target)})`;
+        case "optional-chain":
+            return `optional-chain(${expression(value.value)})`;
         case "array":
             return `array(${value.elements.map(argument).join(", ")})`;
         case "closure":
@@ -271,13 +273,15 @@ function callee(target: IrCallee): string {
         case "function":
             return `function(${functionName(target.function)})`;
         case "method":
-            return `method(${expression(target.receiver)}, ${target.name})`;
+            return `method${target.optional ? "?" : ""}(${expression(target.receiver)}, ${target.name})`;
         case "value":
             return `value(${expression(target.value)})`;
         case "intrinsic":
-            return `intrinsic(${target.name}${target.receiver ? `, ${expression(target.receiver)}` : ""})`;
+            return `intrinsic${target.optional ? "?" : ""}(${target.name}${target.receiver ? `, ${expression(target.receiver)}` : ""})`;
         case "super":
             return `super(${className(target.class)})`;
+        case "super-method":
+            return `super-method(${className(target.class)}, ${target.name}, ${expression(target.receiver)})`;
     }
 }
 

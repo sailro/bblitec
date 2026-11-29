@@ -177,6 +177,7 @@ test("layouts flow through parameters, fields, array elements and callbacks", ()
                         kind: "array",
                         elements: [{ value: read(a), spread: false }],
                     }),
+                    optional: false,
                 },
                 arguments: [
                     {

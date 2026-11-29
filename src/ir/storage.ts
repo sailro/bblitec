@@ -314,6 +314,9 @@ export function analyzeStorage(
             case "delete":
                 place(value.target, fn);
                 break;
+            case "optional-chain":
+                flow(expression(value.value, fn), result);
+                break;
             case "object-rest":
                 add(result, value.layout);
                 copyFields(
@@ -396,6 +399,12 @@ export function analyzeStorage(
                         receiver(fn),
                     );
                 return;
+            case "super-method": {
+                const self = expression(target.receiver, fn);
+                const found = method(target.class.layout, target.name);
+                if (found) call(found, args, result, self);
+                return;
+            }
             case "value": {
                 const value = expression(target.value, fn);
                 rule(value, (allocation) => {

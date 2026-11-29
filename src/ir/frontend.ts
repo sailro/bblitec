@@ -1,5 +1,8 @@
 import ts from "typescript";
-import { sourceFileNodes } from "../compiler/analysis-walk.js";
+import {
+    someAnalysisNode,
+    sourceFileNodes,
+} from "../compiler/analysis-walk.js";
 import { isStaticMember } from "../compiler/class-members.js";
 import { IrRefusal } from "./refusal.js";
 import { mathConstantAccess } from "../compiler/math-intrinsics.js";
@@ -8,6 +11,10 @@ import { isProgramSourceFile } from "../compiler/program.js";
 import { arrayElementType } from "../compiler/type-facts.js";
 import {
     absentLiteral,
+    computedEnumMember,
+    enumMemberConstant,
+    staticPropertyKey,
+    symbolPropertyKey,
     accessedPropertySymbol,
     declarationInDefaultLibrary,
     declaredInDefaultLibrary,
@@ -23,6 +30,7 @@ import {
     classBaseExpression,
     conditionalExpression,
     directCallOf,
+    expressionHasEffects,
     hasDeclareModifier,
     isAssignmentOperator,
     isAsyncFunction,
@@ -31,11 +39,14 @@ import {
     isGeneratorFunction,
     isGroupingParentheses,
     isMemberAccess,
+    type MemberAccess,
     isSuspensionPoint,
     isTypeOnlyWrapper,
     isUpdateExpression,
     isValueReference,
+    jumpBinding,
     keyIndex,
+    labeledBody,
     objectLiteralMembers,
     ownParameters,
     patternSlots,
@@ -47,6 +58,7 @@ import {
     unwrapExpression,
     writeSites,
     updateStep,
+    variableKind,
     type ObjectMember,
     type PatternSlot,
 } from "../compiler/syntax.js";
@@ -213,6 +225,12 @@ class Frontend {
     private readonly functionValues = new Set<ts.Node>();
     /** `let` bindings of `for` heads: one binding per iteration, which a capturing closure would observe. */
     private readonly loopHeadLocals: { local: IrLocal; node: ts.Node }[] = [];
+    /** The labels a `for` lowered per iteration jumps to: its loop's (break) and its body's (continue). */
+    private readonly jumpRewrites = new Map<
+        ts.Node,
+        { loop: string; body: string }
+    >();
+    private nextLabel = 0;
     private nextLocal = 0;
     private current!: FunctionState;
 
@@ -671,10 +689,7 @@ class Frontend {
             ts.isBreakStatement(statement) ||
             ts.isContinueStatement(statement)
         ) {
-            out.push({
-                kind: ts.isBreakStatement(statement) ? "break" : "continue",
-                ...labelled(statement.label?.text),
-            });
+            out.push(this.jump(statement));
         } else if (ts.isReturnStatement(statement)) {
             out.push({
                 kind: "return",
@@ -693,7 +708,8 @@ class Frontend {
             if (!hasDeclareModifier(statement))
                 this.classDeclaration(statement, out);
         } else if (ts.isEnumDeclaration(statement)) {
-            this.fail(statement, "an enum");
+            if (!hasDeclareModifier(statement))
+                this.enumDeclaration(statement, out);
         } else if (ts.isModuleDeclaration(statement)) {
             if (!hasDeclareModifier(statement))
                 this.fail(statement, "a namespace");
@@ -866,6 +882,7 @@ class Frontend {
                     kind: "intrinsic",
                     name: "Array.prototype.slice",
                     receiver: object,
+                    optional: false,
                 },
                 arguments: [
                     {
@@ -934,11 +951,38 @@ class Frontend {
         });
     }
 
+    /**
+     * A break or continue, as written; one to a `for` lowered per iteration
+     * (`perIterationFor`) jumps to its loop's or its body's label.
+     */
+    private jump(
+        statement: ts.BreakStatement | ts.ContinueStatement,
+    ): IrStatement {
+        const binding = jumpBinding(statement);
+        const target =
+            binding && ts.isLabeledStatement(binding)
+                ? labeledBody(binding)
+                : binding;
+        const rewrite = target && this.jumpRewrites.get(target);
+        if (rewrite)
+            return {
+                kind: "break",
+                label: ts.isBreakStatement(statement)
+                    ? rewrite.loop
+                    : rewrite.body,
+            };
+        return {
+            kind: ts.isBreakStatement(statement) ? "break" : "continue",
+            ...labelled(statement.label?.text),
+        };
+    }
+
     private forStatement(
         statement: ts.ForStatement,
         out: IrStatement[],
         label?: string,
     ): void {
+        if (this.perIterationFor(statement, out, label)) return;
         const head: IrStatement[] = [];
         const initializer = statement.initializer;
         if (initializer && ts.isVariableDeclarationList(initializer)) {
@@ -964,6 +1008,185 @@ class Frontend {
         };
         if (head.length === 0) out.push(loop);
         else out.push({ kind: "block", body: { statements: [...head, loop] } });
+    }
+
+    /**
+     * `for (let i = …; test; update) body` whose `let` bindings a closure in
+     * its test, update or body captures: each iteration has bindings of its
+     * own, copied from the previous one's before the update runs. Lowered
+     * as a loop declaring fresh locals from carried ones:
+     *
+     *     declare i_carried = init; declare first = true
+     *     loop L { declare i = i_carried
+     *              if first { first = false } else { update }
+     *              if !test { break L }
+     *              labeled L_body: { body }   (continue → break L_body)
+     *              i_carried = i }
+     *
+     * False, lowering nothing, for any other `for`.
+     */
+    private perIterationFor(
+        statement: ts.ForStatement,
+        out: IrStatement[],
+        label: string | undefined,
+    ): boolean {
+        const list = statement.initializer;
+        if (
+            !list ||
+            !ts.isVariableDeclarationList(list) ||
+            variableKind(list) !== "let" ||
+            !list.declarations.every((declaration) =>
+                ts.isIdentifier(declaration.name),
+            )
+        )
+            return false;
+        const keys = new Set(
+            list.declarations.map(
+                (declaration) =>
+                    declaredSymbol(this.checker, declaration.name)
+                        ?.valueDeclaration,
+            ),
+        );
+        const captured = [
+            statement.condition,
+            statement.incrementor,
+            statement.statement,
+        ].some(
+            (part) =>
+                part !== undefined &&
+                someAnalysisNode(
+                    part,
+                    (node) =>
+                        ts.isFunctionLike(node) &&
+                        someAnalysisNode(
+                            node,
+                            (inner) =>
+                                ts.isIdentifier(inner) &&
+                                keys.has(
+                                    valueSymbolOf(this.checker, inner)
+                                        ?.valueDeclaration,
+                                ),
+                        ),
+                ),
+        );
+        if (!captured) return false;
+        const node = list;
+        const head: IrStatement[] = [];
+        const carriedLocals: { key: ts.Node; carried: IrLocal }[] = [];
+        for (const declaration of list.declarations) {
+            const name = declaration.name;
+            const key =
+                ts.isIdentifier(name) &&
+                declaredSymbol(this.checker, name)?.valueDeclaration;
+            if (!ts.isIdentifier(name) || !key)
+                this.fail(name, "a declaration the checker binds no symbol to");
+            const type = this.checker.getTypeAtLocation(name);
+            // The head's initializers read the carried bindings.
+            const carried = this.newLocal(
+                name.text,
+                declaration,
+                type,
+                false,
+                key,
+            );
+            head.push({
+                kind: "declare",
+                local: carried,
+                ...(declaration.initializer
+                    ? { initializer: this.expression(declaration.initializer) }
+                    : {}),
+            });
+            carriedLocals.push({ key, carried });
+        }
+        // From here on, closures included, the source's bindings are the fresh ones.
+        const pairs = carriedLocals.map(({ key, carried }) => ({
+            carried,
+            fresh: this.newLocal(
+                carried.name,
+                carried.declaration,
+                carried.type,
+                false,
+                key,
+            ),
+        }));
+        const first = this.newLocal(
+            "first",
+            node,
+            this.checker.getBooleanType(),
+        );
+        head.push({
+            kind: "declare",
+            local: first,
+            initializer: this.constant(node, true),
+        });
+        const loopLabel = label ?? `for_${this.nextLabel++}`;
+        const bodyLabel = `for_body_${this.nextLabel++}`;
+        this.jumpRewrites.set(statement, { loop: loopLabel, body: bodyLabel });
+        const body: IrStatement[] = pairs.map(({ carried, fresh }) => ({
+            kind: "declare",
+            local: fresh,
+            initializer: this.read(carried, node),
+        }));
+        if (statement.incrementor)
+            body.push({
+                kind: "if",
+                test: this.read(first, node),
+                then: {
+                    statements: [
+                        {
+                            kind: "expression",
+                            value: this.assignLocal(
+                                first,
+                                node,
+                                this.constant(node, false),
+                            ),
+                        },
+                    ],
+                },
+                otherwise: {
+                    statements: [
+                        {
+                            kind: "expression",
+                            value: this.expression(statement.incrementor),
+                        },
+                    ],
+                },
+            });
+        if (statement.condition)
+            body.push({
+                kind: "if",
+                test: this.at(statement.condition, {
+                    kind: "unary",
+                    operator: "!",
+                    operand: this.expression(statement.condition),
+                }),
+                then: { statements: [{ kind: "break", label: loopLabel }] },
+            });
+        body.push({
+            kind: "labeled",
+            label: bodyLabel,
+            body: this.blockOf(statement.statement),
+        });
+        for (const { carried, fresh } of pairs)
+            body.push({
+                kind: "expression",
+                value: this.assignLocal(carried, node, this.read(fresh, node)),
+            });
+        out.push({
+            kind: "block",
+            body: {
+                statements: [
+                    ...head,
+                    {
+                        kind: "loop",
+                        testAfter: false,
+                        body: { statements: body },
+                        label: loopLabel,
+                    },
+                ],
+            },
+        });
+        return true;
     }
 
     private forEachStatement(
@@ -1161,11 +1384,16 @@ class Frontend {
                 accessor[ts.isGetAccessorDeclaration(member) ? "get" : "set"] =
                     this.functionOf(member, irClass);
                 accessors.set(key, accessor);
-            } else if (ts.isClassStaticBlockDeclaration(member)) {
-                this.fail(member, "a class static block");
             }
         }
+        // Static fields and blocks run in declaration order, `this` the class.
         for (const member of declaration.members) {
+            if (ts.isClassStaticBlockDeclaration(member)) {
+                const statements: IrStatement[] = [];
+                this.statementList(member.body.statements, statements, true);
+                out.push({ kind: "block", body: { statements } });
+                continue;
+            }
             if (
                 !ts.isPropertyDeclaration(member) ||
                 !isStaticMember(member) ||
@@ -1196,10 +1424,103 @@ class Frontend {
         const key =
             ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)
                 ? undefined
-                : propertyKey(name);
+                : this.literalKey(name);
         if (key === undefined)
             this.fail(member, "a class member with a computed name");
         return key;
+    }
+
+    /**
+     * The key a member name declares where the checker fixes it: as
+     * written, or a computed key's string or number literal type
+     * (`[KEY]` with `const KEY = "a"`) whose expression runs nothing. A
+     * symbol key or one only the run time knows is none.
+     */
+    private literalKey(name: ts.PropertyName): string | undefined {
+        if (!ts.isComputedPropertyName(name)) return propertyKey(name);
+        return symbolPropertyKey(this.checker, name.expression) === undefined &&
+            !expressionHasEffects(name.expression)
+            ? staticPropertyKey(this.checker, name)
+            : undefined;
+    }
+
+    /**
+     * A (non-`const`) enum: a local holding its object, each member's
+     * name keying its value and each numeric value keying its name back.
+     * A `const` enum has no object; every member read folds to its value.
+     */
+    private enumDeclaration(
+        declaration: ts.EnumDeclaration,
+        out: IrStatement[],
+    ): void {
+        const computed = computedEnumMember(this.checker, declaration);
+        if (computed)
+            this.fail(computed, "an enum member whose value is no constant");
+        if (
+            (declaration.modifiers ?? []).some(
+                (modifier) => modifier.kind === ts.SyntaxKind.ConstKeyword,
+            )
+        )
+            return;
+        const symbol = declaredSymbol(this.checker, declaration.name);
+        if (
+            (symbol?.declarations ?? []).filter(ts.isEnumDeclaration).length > 1
+        )
+            this.fail(declaration, "an enum declared in several parts");
+        const fields: IrField[] = [];
+        const values: IrExpression[] = [];
+        const set = (
+            name: string,
+            type: ts.Type,
+            value: IrExpression,
+        ): void => {
+            const index = fields.findIndex((field) => field.name === name);
+            if (index >= 0) values[index] = value;
+            else {
+                fields.push({ name, type });
+                values.push(value);
+            }
+        };
+        for (const member of declaration.members) {
+            const name = propertyKey(member.name);
+            const type = this.checker.getTypeAtLocation(member);
+            if (
+                name === undefined ||
+                !(type.isNumberLiteral() || type.isStringLiteral())
+            )
+                this.fail(member, "an enum member whose value is no constant");
+            set(name, type, this.constant(member, type.value));
+            if (type.isNumberLiteral())
+                set(
+                    String(type.value),
+                    this.checker.getStringType(),
+                    this.constant(member, name),
+                );
+        }
+        // The enum object's type (`typeof E`), not its members' (`E`).
+        const type = symbol && this.checker.getTypeOfSymbol(symbol);
+        if (!symbol?.valueDeclaration || !type)
+            this.fail(declaration, "an enum the checker binds no symbol to");
+        const local = this.newLocal(
+            declaration.name.text,
+            declaration,
+            type,
+            false,
+            symbol.valueDeclaration,
+        );
+        out.push({
+            kind: "declare",
+            local,
+            initializer: this.at(
+                declaration,
+                {
+                    kind: "object",
+                    layout: this.literalLayout(declaration, fields),
+                    fields: values,
+                },
+                type,
+            ),
+        });
     }
 
     private baseClass(heritage: ts.ExpressionWithTypeArguments): IrClass {
@@ -1363,18 +1684,28 @@ class Frontend {
         return this.at(node, { kind: "assign", target, value });
     }
 
+    /** The class a static initializer's or static block's `this` (or `super`) is, if it is in one. */
+    private staticThisClass(node: ts.Node): IrClass | undefined {
+        const member = thisMember(node);
+        if (
+            !member ||
+            !ts.isClassLike(member.parent) ||
+            !(
+                ts.isClassStaticBlockDeclaration(member) ||
+                (ts.isPropertyDeclaration(member) && isStaticMember(member))
+            )
+        )
+            return undefined;
+        const irClass = this.classesByDeclaration.get(member.parent);
+        if (!irClass) this.fail(node, "a class used before its declaration");
+        return irClass;
+    }
+
     /** The program class an expression names (`Point` in `Point.origin`), if it names one. */
     private namedClass(expression: ts.Expression): IrClass | undefined {
         const node = unwrapExpression(expression);
-        if (node.kind === ts.SyntaxKind.ThisKeyword) {
-            const member = thisMember(node);
-            return member &&
-                ts.isPropertyDeclaration(member) &&
-                isStaticMember(member) &&
-                ts.isClassLike(member.parent)
-                ? this.classesByDeclaration.get(member.parent)
-                : undefined;
-        }
+        if (node.kind === ts.SyntaxKind.ThisKeyword)
+            return this.staticThisClass(node);
         if (!ts.isIdentifier(node)) return undefined;
         const declaration = resolvedSymbol(
             this.checker,
@@ -1421,6 +1752,23 @@ class Frontend {
     }
 
     private expression(node: ts.Expression): IrExpression {
+        // The outermost link of an optional chain ends it: `(a?.b).c` ends at `a?.b`.
+        if (
+            ts.isOptionalChain(node) &&
+            !(
+                ts.isOptionalChain(node.parent) &&
+                node.parent.expression === node
+            )
+        )
+            return this.at(node, {
+                kind: "optional-chain",
+                value: this.link(node),
+            });
+        return this.link(node);
+    }
+
+    /** An expression, an optional chain's link included. */
+    private link(node: ts.Expression): IrExpression {
         if (isGroupingParentheses(node))
             return this.expression(node.expression);
         if (isTypeOnlyWrapper(node))
@@ -1560,7 +1908,7 @@ class Frontend {
         if (declaration && ts.isSourceFile(declaration))
             this.fail(node, "a namespace import", node.text);
         if (declaration && ts.isEnumDeclaration(declaration))
-            this.fail(node, "an enum");
+            this.fail(node, "a const enum read as a value", node.text);
         if (declaration && ts.isFunctionExpression(declaration))
             this.fail(
                 node,
@@ -1577,17 +1925,8 @@ class Frontend {
     private thisExpression(node: ts.Node): IrExpression {
         const member = thisMember(node);
         if (!member) this.fail(node, "`this` at a module's top level");
-        // A static initializer's `this` is its class.
-        if (
-            ts.isPropertyDeclaration(member) &&
-            isStaticMember(member) &&
-            ts.isClassLike(member.parent)
-        ) {
-            const irClass = this.classesByDeclaration.get(member.parent);
-            if (!irClass)
-                this.fail(node, "a class used before its declaration");
-            return this.at(node, { kind: "class", class: irClass });
-        }
+        const irClass = this.staticThisClass(node);
+        if (irClass) return this.at(node, { kind: "class", class: irClass });
         const owner = this.thisStates.get(member);
         if (!owner) this.fail(node, "`this` in a static method");
         if (owner === this.current) return this.at(node, { kind: "this" });
@@ -1630,7 +1969,9 @@ class Frontend {
      */
     private objectLiteral(node: ts.ObjectLiteralExpression): IrExpression {
         const literalType = this.checker.getTypeAtLocation(node);
-        const members = objectLiteralMembers(node);
+        const members = objectLiteralMembers(node, (name) =>
+            this.literalKey(name),
+        );
         for (const member of members)
             if (member.kind === "proto")
                 refuseProtoSetter(member.node, (at, message) =>
@@ -1763,6 +2104,8 @@ class Frontend {
         const globals = (expression: ts.Expression): string | undefined =>
             libraryGlobal(this.checker, expression);
         const members = (at: ts.Node) => namedMember(this.checker, at);
+        const enumValue = enumMemberConstant(this.checker, node);
+        if (enumValue !== undefined) return this.constant(node, enumValue);
         const math = mathConstantAccess(node, globals, members);
         if (math) return this.constant(node, math.value);
         const number = numberConstant(node, globals);
@@ -1806,6 +2149,8 @@ class Frontend {
     /** Where an assignment, a compound assignment or an update stores. */
     private place(target: ts.Expression): IrPlace {
         const node = unwrapExpression(target);
+        if (ts.isOptionalChain(node))
+            this.fail(node, "an optional chain as a target");
         if (ts.isIdentifier(node)) {
             const declaration = valueSymbolOf(
                 this.checker,
@@ -1950,17 +2295,28 @@ class Frontend {
         });
     }
 
+    /**
+     * What a call calls, and whether the call is `?.()`: skipped where the
+     * function it calls is null or undefined. A method's or a library
+     * method's own `optional` is its receiver link's `?.` (`o?.m()`). A
+     * function the program declares, a static method and a library static
+     * are never absent.
+     */
     private callee(
         call: ts.CallExpression,
         callee: ts.Expression,
     ): { callee: IrCallee; optional: boolean } {
-        const optionalCall = call.questionDotToken !== undefined;
+        const optional = call.questionDotToken !== undefined;
         if (ts.isIdentifier(callee)) {
             const symbol = resolvedSymbol(this.checker, callee);
             if (declaredInDefaultLibrary(symbol))
                 return {
-                    callee: { kind: "intrinsic", name: callee.text },
-                    optional: optionalCall,
+                    callee: {
+                        kind: "intrinsic",
+                        name: callee.text,
+                        optional: false,
+                    },
+                    optional: false,
                 };
             const declaration = symbol?.declarations?.find(
                 (candidate) =>
@@ -1973,7 +2329,7 @@ class Frontend {
             if (fn)
                 return {
                     callee: { kind: "function", function: fn },
-                    optional: optionalCall,
+                    optional: false,
                 };
         }
         if (!isMemberAccess(callee))
@@ -1982,19 +2338,20 @@ class Frontend {
                     kind: "value",
                     value: this.expression(call.expression),
                 },
-                optional: optionalCall,
+                optional,
             };
         if (callee.expression.kind === ts.SyntaxKind.SuperKeyword)
-            this.fail(callee, "a `super` method call");
-        const optional = optionalCall || callee.questionDotToken !== undefined;
+            return { callee: this.superMethod(callee), optional };
+        const receiverOptional = callee.questionDotToken !== undefined;
         const statics = libraryStaticMember(this.checker, callee);
         if (statics)
             return {
                 callee: {
                     kind: "intrinsic",
                     name: `${statics.owner}.${statics.name}`,
+                    optional: false,
                 },
-                optional,
+                optional: false,
             };
         const member = namedMember(this.checker, callee);
         if (!member)
@@ -2018,6 +2375,7 @@ class Frontend {
                         member.name,
                     ),
                     receiver: this.expression(callee.expression),
+                    optional: receiverOptional,
                 },
                 optional,
             };
@@ -2034,7 +2392,7 @@ class Frontend {
             return found.method
                 ? {
                       callee: { kind: "function", function: found.method },
-                      optional,
+                      optional: false,
                   }
                 : {
                       callee: {
@@ -2044,14 +2402,42 @@ class Frontend {
                       optional,
                   };
         }
-        // `o.m?.()` keeps `o` as the receiver, as `o.m()` does.
         return {
             callee: {
                 kind: "method",
                 receiver: this.expression(callee.expression),
                 name: member.name,
+                optional: receiverOptional,
             },
             optional,
+        };
+    }
+
+    /** `super.m` called in an instance member: its class's base's `m`, on `this`. */
+    private superMethod(callee: MemberAccess): IrCallee {
+        const member = thisMember(callee);
+        const owner =
+            member &&
+            ts.isClassLike(member.parent) &&
+            !(ts.isClassElement(member) && isStaticMember(member))
+                ? this.classesByDeclaration.get(member.parent)?.base
+                : undefined;
+        if (!owner)
+            this.fail(
+                callee,
+                "a `super` method call outside an instance member",
+            );
+        const name = namedMember(this.checker, callee)?.name;
+        if (name === undefined)
+            this.fail(
+                callee,
+                "a `super` method call through a key only the run time knows",
+            );
+        return {
+            kind: "super-method",
+            class: owner,
+            name,
+            receiver: this.thisExpression(callee.expression),
         };
     }
 

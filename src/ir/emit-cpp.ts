@@ -30,6 +30,7 @@ import type {
     IrArgument,
     IrBinaryOperator,
     IrBlock,
+    IrCallee,
     IrClass,
     IrExpression,
     IrFunction,
@@ -1278,32 +1279,27 @@ class ProgramEmitter {
                 };
             case "delete":
                 return this.deletion(expression.target, scope, node);
+            case "optional-chain":
+                return this.optionalChain(expression.value, kind, scope, node);
             case "property":
-                return this.optional(
-                    expression.optional,
-                    expression.object,
-                    kind,
-                    scope,
-                    (object) =>
-                        this.propertyRead(object, expression.name, node),
+                if (expression.optional)
+                    return refuse(
+                        node,
+                        "An optional link outside its optional chain is not spelled.",
+                    );
+                return this.propertyRead(
+                    this.spell(expression.object, scope),
+                    expression.name,
+                    node,
                 );
             case "element": {
-                const index = expression.index;
                 if (expression.optional)
-                    return this.optional(
-                        true,
-                        expression.object,
-                        kind,
-                        scope,
-                        (object) =>
-                            this.elementRead(
-                                object,
-                                this.spell(index, scope),
-                                node,
-                            ),
+                    return refuse(
+                        node,
+                        "An optional link outside its optional chain is not spelled.",
                     );
                 const object = this.operand(expression.object, scope);
-                const key = this.operand(index, scope);
+                const key = this.operand(expression.index, scope);
                 return this.sequenced([object, key], ([held, value]) =>
                     this.elementRead(
                         { cpp: held!, held: object.held },
@@ -1313,7 +1309,7 @@ class ProgramEmitter {
                 );
             }
             case "call":
-                return this.call(expression, kind, scope);
+                return this.call(expression, scope);
             case "new":
                 return this.construction(expression, scope);
             // A library construction (`new Error(m)`) is its intrinsic row.
@@ -1415,26 +1411,6 @@ class ProgramEmitter {
                     held: "value",
                 };
         }
-    }
-
-    /** `object?.…`: undefined where the object is null or undefined. */
-    private optional(
-        optional: boolean,
-        objectExpression: IrExpression,
-        kind: Held,
-        scope: Scope,
-        access: (object: Spelled) => Spelled,
-    ): Spelled {
-        const object = this.spell(objectExpression, scope);
-        if (!optional) return access(object);
-        const node = objectExpression.node;
-        const name = this.temporary();
-        const holder: Spelled = { cpp: name, held: object.held };
-        const read = access(holder);
-        return {
-            cpp: `[&]() -> ${heldType(kind)} { const auto& ${name} = ${object.cpp}; if (${this.nullish(holder, "nullish")}) ${this.returnUndefined(kind, node)} return ${this.convert(read.cpp, read.held, kind, node)}; }()`,
-            held: kind,
-        };
     }
 
     /**
@@ -2303,19 +2279,18 @@ class ProgramEmitter {
 
     private call(
         expression: IrExpression & { kind: "call" },
-        kind: Held,
         scope: Scope,
     ): Spelled {
         const node = expression.node;
         const callee = expression.callee;
         if (
-            expression.optional &&
-            callee.kind !== "value" &&
-            callee.kind !== "method"
+            expression.optional ||
+            ((callee.kind === "method" || callee.kind === "intrinsic") &&
+                callee.optional)
         )
             return refuse(
                 node,
-                "An optional call of a function or an intrinsic is not spelled yet.",
+                "An optional link outside its optional chain is not spelled.",
             );
         switch (callee.kind) {
             case "function": {
@@ -2357,73 +2332,33 @@ class ProgramEmitter {
                     held: "void",
                 }));
             }
-            case "method": {
-                const receiverKind = this.storage.representation(
-                    callee.receiver,
-                ).kind;
-                // An array's or a string's own callable property is an element; any
-                // other member is the library's, which the frontend names as an intrinsic.
-                if (
-                    (receiverKind === "array" || receiverKind === "string") &&
-                    !/^(?:0|[1-9]\d*)$/.test(callee.name)
-                )
-                    return refuse(
-                        node,
-                        `The library method ${receiverKind === "array" ? "Array" : "String"}.prototype.${callee.name} is not spelled yet.`,
-                    );
-                const receiver = this.operand(callee.receiver, scope);
-                const operands = this.dynamicCallArguments(
+            case "super-method":
+                return this.superMethodCall(
+                    callee,
                     expression.arguments,
                     scope,
                     node,
                 );
-                if (expression.optional) {
-                    // `o?.m()` and `o.m?.()`: undefined, the arguments unevaluated,
-                    // where the receiver or the method is null or undefined.
-                    const object = this.temporary();
-                    const method = this.temporary();
-                    const names = operands.map(() => this.temporary());
-                    return {
-                        cpp: `[&]() -> bbl::ir::Value { auto ${object} = ${this.boxed(receiver, node)}; if (bbl::ir::is_nullish(${object})) return bbl::ir::Value(); auto ${method} = bbl::ir::get(${object}, ${stringLiteral(callee.name)}, ${this.cache("PropertyCache")}); if (bbl::ir::is_nullish(${method})) return bbl::ir::Value(); ${operands
-                            .map(
-                                (operand, index) =>
-                                    `auto ${names[index]!} = ${operand.cpp};`,
-                            )
-                            .join(
-                                " ",
-                            )} return bbl::ir::call(${method}, ${object}, bbl::js::Array<bbl::ir::Value>{${names.join(", ")}}); }()`,
-                        held: "value",
-                    };
-                }
-                const cache = this.cache("MethodCache");
-                return this.sequenced(
-                    [
-                        {
-                            ...receiver,
-                            cpp: this.boxed(receiver, node),
-                            held: "value",
-                        },
-                        ...operands,
-                    ],
-                    ([object, ...values]) => ({
-                        cpp: `bbl::ir::call_method(${object!}, ${stringLiteral(callee.name)}, ${cache}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
-                        held: "value",
-                    }),
+            case "method":
+                return this.methodCall(
+                    this.operand(callee.receiver, scope),
+                    callee.receiver,
+                    callee.name,
+                    expression.arguments,
+                    scope,
+                    node,
                 );
-            }
             case "value":
                 return this.valueCall(
-                    callee.value,
+                    this.operand(callee.value, scope),
                     expression.arguments,
-                    expression.optional,
-                    kind,
                     scope,
                     node,
                 );
             case "intrinsic":
                 return this.intrinsicCall(
                     callee.name,
-                    callee.receiver,
+                    callee.receiver && this.operand(callee.receiver, scope),
                     expression.arguments,
                     scope,
                     node,
@@ -2431,45 +2366,263 @@ class ProgramEmitter {
         }
     }
 
+    /**
+     * `receiver.name(...)` through the receiver's shape and the site's
+     * method cache; `receiverExpression` is the receiver's IR, which tells
+     * an array's or a string's library member (the frontend's intrinsic)
+     * from its element.
+     */
+    private methodCall(
+        receiver: Operand,
+        receiverExpression: IrExpression,
+        name: string,
+        args: readonly IrArgument[],
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const receiverKind =
+            this.storage.representation(receiverExpression).kind;
+        if (
+            (receiverKind === "array" || receiverKind === "string") &&
+            !/^(?:0|[1-9]\d*)$/.test(name)
+        )
+            return refuse(
+                node,
+                `The library method ${receiverKind === "array" ? "Array" : "String"}.prototype.${name} is not spelled yet.`,
+            );
+        const operands = this.dynamicCallArguments(args, scope, node);
+        const cache = this.cache("MethodCache");
+        return this.sequenced(
+            [
+                { ...receiver, cpp: this.boxed(receiver, node), held: "value" },
+                ...operands,
+            ],
+            ([object, ...values]) => ({
+                cpp: `bbl::ir::call_method(${object!}, ${stringLiteral(name)}, ${cache}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                held: "value",
+            }),
+        );
+    }
+
+    /** The method a class's instances run for `name`: their class's or the nearest base's. */
+    private findMethod(
+        cls: IrClass | undefined,
+        name: string,
+    ): IrFunction | undefined {
+        for (let current = cls; current; current = current.base) {
+            const method = current.methods.get(name);
+            if (method) return method;
+        }
+        return undefined;
+    }
+
+    /**
+     * `super.name(...)`: the method of the base class (or the nearest class
+     * it extends that has one), found statically, called on the receiver.
+     */
+    private superMethodCall(
+        callee: IrCallee & { kind: "super-method" },
+        args: readonly IrArgument[],
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const method = this.findMethod(callee.class, callee.name);
+        if (!method)
+            return refuse(
+                node,
+                `super.${callee.name}() names no method of ${callee.class.name} or its bases.`,
+            );
+        if (this.cellCaptures(method).length > 0)
+            return refuse(
+                node,
+                "A method capturing a local is not spelled yet.",
+            );
+        const receiver = this.operand(callee.receiver, scope);
+        const { operands, spell } = this.callArguments(
+            method.parameters,
+            args,
+            scope,
+            node,
+        );
+        const result = held(this.resultRepresentation(method));
+        return this.sequenced(
+            [
+                { ...receiver, cpp: this.boxed(receiver, node), held: "value" },
+                ...operands,
+            ],
+            ([self, ...values]) => ({
+                cpp: `${this.functionNames.get(method)!}(${[self!, ...spell(values)].join(", ")})`,
+                held: result,
+            }),
+        );
+    }
+
     /** A call of a function value, with undefined as its receiver. */
     private valueCall(
-        calleeExpression: IrExpression,
+        callee: Operand,
         args: readonly IrArgument[],
-        optional: boolean,
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const operands = this.dynamicCallArguments(args, scope, node);
+        return this.sequenced(
+            [
+                { ...callee, cpp: this.boxed(callee, node), held: "value" },
+                ...operands,
+            ],
+            ([function_, ...values]) => ({
+                cpp: `bbl::ir::call(${function_!}, bbl::ir::Value(), bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                held: "value",
+            }),
+        );
+    }
+
+    /**
+     * An optional chain (`a?.b.c`, `o?.m()`, `f?.()`): one lambda evaluating
+     * the chain's links in order into temporaries; where an optional link
+     * finds what it tests null or undefined, the chain is undefined and the
+     * links after it, their keys and arguments, do not run.
+     */
+    private optionalChain(
+        value: IrExpression,
         kind: Held,
         scope: Scope,
         node: ts.Node,
     ): Spelled {
-        const callee = this.operand(calleeExpression, scope);
-        const operands = this.dynamicCallArguments(args, scope, node);
-        const call = (function_: string, values: readonly string[]): string =>
-            `bbl::ir::call(${function_}, bbl::ir::Value(), bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`;
-        if (!optional)
-            return this.sequenced(
-                [
-                    { ...callee, cpp: this.boxed(callee, node), held: "value" },
-                    ...operands,
-                ],
-                ([function_, ...values]) => ({
-                    cpp: call(function_!, values),
-                    held: "value",
-                }),
-            );
-        const target = this.temporary();
-        const names = operands.map(() => this.temporary());
+        const statements: string[] = [];
+        const result = this.chainLink(value, kind, scope, statements);
         return {
-            cpp: `[&]() -> ${heldType(kind)} { auto ${target} = ${this.boxed(callee, node)}; if (bbl::ir::is_nullish(${target})) ${this.returnUndefined(kind, node)} ${operands
-                .map(
-                    (operand, index) =>
-                        `auto ${names[index]!} = ${operand.cpp};`,
-                )
-                .join(
-                    " ",
-                )} return ${this.convert(call(target, names), "value", kind, node)}; }()`,
+            cpp: `[&]() -> ${heldType(kind)} { ${statements.join(" ")} return ${this.convert(result.cpp, result.held, kind, node)}; }()`,
             held: kind,
         };
     }
 
+    /**
+     * One link of an optional chain, its objects' links first: its value as
+     * storage holds it. `statements` evaluates the links before it; a link
+     * that is no property, element or call of the chain is its base.
+     */
+    private chainLink(
+        link: IrExpression,
+        kind: Held,
+        scope: Scope,
+        statements: string[],
+    ): Spelled {
+        const node = link.node;
+        const hold = (value: Spelled): Operand => {
+            const name = this.temporary();
+            statements.push(`auto ${name} = ${value.cpp};`);
+            return {
+                cpp: name,
+                held: value.held,
+                node,
+                effects: false,
+                constant: false,
+            };
+        };
+        const stopsAt = (value: Spelled): void => {
+            statements.push(
+                `if (${this.nullish(value, "nullish")}) ${this.returnUndefined(kind, node)}`,
+            );
+        };
+        const object = (part: IrExpression, optional: boolean): Operand => {
+            const held = hold(this.chainLink(part, kind, scope, statements));
+            if (optional) stopsAt(held);
+            return held;
+        };
+        const stored = held(this.storage.representation(link));
+        const as = (natural: Spelled): Spelled => ({
+            cpp: this.convert(natural.cpp, natural.held, stored, node),
+            held: stored,
+        });
+        switch (link.kind) {
+            case "view":
+                return as(this.chainLink(link.value, kind, scope, statements));
+            case "property":
+                return as(
+                    this.propertyRead(
+                        object(link.object, link.optional),
+                        link.name,
+                        node,
+                    ),
+                );
+            case "element": {
+                const target = object(link.object, link.optional);
+                return as(
+                    this.elementRead(
+                        target,
+                        this.spell(link.index, scope),
+                        node,
+                    ),
+                );
+            }
+            case "call": {
+                const callee = link.callee;
+                switch (callee.kind) {
+                    case "method": {
+                        const receiver = object(
+                            callee.receiver,
+                            callee.optional,
+                        );
+                        if (!link.optional)
+                            return as(
+                                this.methodCall(
+                                    receiver,
+                                    callee.receiver,
+                                    callee.name,
+                                    link.arguments,
+                                    scope,
+                                    node,
+                                ),
+                            );
+                        // `o.m?.()`: the method value is tested, then called on `o`.
+                        const method = hold(
+                            this.propertyRead(receiver, callee.name, node),
+                        );
+                        stopsAt(method);
+                        const operands = this.dynamicCallArguments(
+                            link.arguments,
+                            scope,
+                            node,
+                        );
+                        return as({
+                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${this.boxed(receiver, node)}, bbl::js::Array<bbl::ir::Value>{${operands.map((operand) => operand.cpp).join(", ")}})`,
+                            held: "value",
+                        });
+                    }
+                    case "value":
+                        return as(
+                            this.valueCall(
+                                object(callee.value, link.optional),
+                                link.arguments,
+                                scope,
+                                node,
+                            ),
+                        );
+                    case "intrinsic":
+                        if (link.optional)
+                            return refuse(
+                                node,
+                                "An optional call of a library operation is not spelled yet.",
+                            );
+                        return as(
+                            this.intrinsicCall(
+                                callee.name,
+                                callee.receiver &&
+                                    object(callee.receiver, callee.optional),
+                                link.arguments,
+                                scope,
+                                node,
+                            ),
+                        );
+                    default:
+                        return this.spell(link, scope);
+                }
+            }
+            default:
+                return this.spell(link, scope);
+        }
+    }
     /** What an intrinsic's row spells with: conversions and refusals at `node`. */
     private intrinsicSpelling(node: ts.Node): IntrinsicSpelling {
         return {
@@ -2484,7 +2637,7 @@ class ProgramEmitter {
     /** A library operation, spelled by its row of `IR_INTRINSICS`. */
     private intrinsicCall(
         name: string,
-        receiverExpression: IrExpression | undefined,
+        receiver: Operand | undefined,
         args: readonly IrArgument[],
         scope: Scope,
         node: ts.Node,
@@ -2495,9 +2648,6 @@ class ProgramEmitter {
                 node,
                 `The library operation ${name} is not spelled yet.`,
             );
-        const receiver = receiverExpression
-            ? this.operand(receiverExpression, scope)
-            : undefined;
         const operands = args.map((argument) =>
             this.operand(argument.value, scope),
         );

@@ -36,7 +36,8 @@ export function walker(
                 break;
             case "call": {
                 const callee = value.callee;
-                if (callee.kind === "method") expression(callee.receiver);
+                if (callee.kind === "method" || callee.kind === "super-method")
+                    expression(callee.receiver);
                 else if (callee.kind === "value") expression(callee.value);
                 else if (callee.kind === "intrinsic" && callee.receiver)
                     expression(callee.receiver);
@@ -66,6 +67,9 @@ export function walker(
                 break;
             case "delete":
                 place(value.target);
+                break;
+            case "optional-chain":
+                expression(value.value);
                 break;
             case "unary":
                 expression(value.operand);
