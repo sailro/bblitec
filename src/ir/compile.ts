@@ -32,12 +32,18 @@ export interface IrCompilation {
     readonly inputs: string[];
 }
 
-/** The compile options the IR pipeline follows; any other refuses. */
-const FOLLOWED_OPTIONS: ReadonlySet<string> = new Set([
+/**
+ * The compile options the IR pipeline takes: those it follows (the entry's
+ * name, its window), and the deployment's public URL, which only asset
+ * URLs resolve against and the IR pipeline reaches no asset yet (an asset
+ * operation refuses at its site). Any other option refuses.
+ */
+const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
     "fileName",
     "title",
     "width",
     "height",
+    "publicUrl",
 ]);
 
 /**
@@ -59,7 +65,7 @@ export function lowerIrSource(
         ...Object.entries(others)
             .filter(
                 ([option, value]) =>
-                    value !== undefined && !FOLLOWED_OPTIONS.has(option),
+                    value !== undefined && !TAKEN_OPTIONS.has(option),
             )
             .map(([option]) => option),
     ];
