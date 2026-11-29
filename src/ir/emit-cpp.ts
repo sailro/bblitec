@@ -236,6 +236,11 @@ function walker(visit: (expression: IrExpression) => void): {
                 const callee = value.callee;
                 if (callee.kind === "method" || callee.kind === "super-method")
                     expression(callee.receiver);
+                else if (callee.kind === "keyed-method") {
+                    expression(callee.receiver);
+                    expression(callee.key);
+                } else if (callee.kind === "function" && callee.receiver)
+                    expression(callee.receiver);
                 else if (callee.kind === "value") expression(callee.value);
                 else if (callee.kind === "intrinsic" && callee.receiver)
                     expression(callee.receiver);
@@ -257,8 +262,34 @@ function walker(visit: (expression: IrExpression) => void): {
                 value.fields.forEach(expression);
                 break;
             case "object-members":
-                for (const member of value.members)
+                for (const member of value.members) {
+                    if (member.kind === "keyed") expression(member.key);
                     if (member.kind !== "accessor") expression(member.value);
+                }
+                break;
+            case "construct":
+                expression(value.target);
+                value.arguments.forEach((argument) =>
+                    expression(argument.value),
+                );
+                break;
+            case "tagged-template":
+                if (value.callee.kind === "method")
+                    expression(value.callee.receiver);
+                else if (value.callee.kind === "value")
+                    expression(value.callee.value);
+                value.values.forEach(expression);
+                break;
+            case "yield":
+                if (value.value) expression(value.value);
+                break;
+            case "super-property":
+                expression(value.receiver);
+                break;
+            case "has-private":
+                expression(value.object);
+                break;
+            case "regexp":
                 break;
             case "object-rest":
                 expression(value.value);
@@ -1421,6 +1452,24 @@ class ProgramEmitter {
                 );
             case "delete":
                 return refuse(node, "delete is not spelled yet.");
+            case "regexp":
+                return refuse(node, "A regular expression is not spelled yet.");
+            case "construct":
+                return refuse(
+                    node,
+                    "new of a constructor value is not spelled yet.",
+                );
+            case "tagged-template":
+                return refuse(node, "A tagged template is not spelled yet.");
+            case "yield":
+                return refuse(node, "yield is not spelled yet.");
+            case "super-property":
+                return refuse(
+                    node,
+                    "A super property read is not spelled yet.",
+                );
+            case "has-private":
+                return refuse(node, "A private name check is not spelled yet.");
             // Each optional link tests its own object; a chain is spelled
             // where no link but its last is optional.
             case "optional-chain":
@@ -2372,6 +2421,11 @@ class ProgramEmitter {
         switch (callee.kind) {
             case "function": {
                 const fn = callee.function;
+                if (callee.receiver)
+                    return refuse(
+                        node,
+                        "A static method reading this is not spelled yet.",
+                    );
                 if (fn.owner)
                     return refuse(
                         node,
@@ -2397,6 +2451,16 @@ class ProgramEmitter {
             }
             case "super-method":
                 return refuse(node, "A super method call is not spelled yet.");
+            case "keyed-method":
+                return refuse(
+                    node,
+                    "A call through a run-time key is not spelled yet.",
+                );
+            case "super-library":
+                return refuse(
+                    node,
+                    "super() of a library class is not spelled yet.",
+                );
             case "super": {
                 if (!scope.self)
                     return refuse(node, "super() outside a constructor.");
