@@ -1,0 +1,269 @@
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import test from "node:test";
+import ts from "typescript";
+import { createCompilerProgram } from "../src/compiler/program.js";
+import type {
+    IrExpression,
+    IrFunction,
+    IrLayout,
+    IrLocal,
+    IrStatement,
+} from "../src/ir/model.js";
+import { analyzeStorage, representationOf } from "../src/ir/storage.js";
+
+/** A checked program, and the type of the first node its text names. */
+function checked(source: string) {
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker } = createCompilerProgram(source, fileName);
+    const file = program.getSourceFile(fileName)!;
+    const find = (text: string): ts.Node => {
+        let found: ts.Node | undefined;
+        const visit = (node: ts.Node): void => {
+            if (!found && node.getText(file) === text) found = node;
+            else ts.forEachChild(node, visit);
+        };
+        visit(file);
+        assert.ok(found, text);
+        return found;
+    };
+    return {
+        checker,
+        find,
+        type: (text: string) => checker.getTypeAtLocation(find(text)),
+    };
+}
+
+function irFunction(
+    name: string,
+    declaration: ts.Node,
+    returnType: ts.Type,
+): IrFunction {
+    return {
+        id: 0,
+        name,
+        declaration,
+        parameters: [],
+        locals: [],
+        captures: [],
+        body: { statements: [] },
+        returnType,
+        async: false,
+    };
+}
+
+function local(
+    fn: IrFunction,
+    name: string,
+    type: ts.Type,
+    declaration: ts.Node,
+): IrLocal {
+    return {
+        id: 0,
+        name,
+        type,
+        declaration,
+        function: fn,
+        captured: false,
+        reassigned: false,
+    };
+}
+
+test("layouts flow through parameters, fields, array elements and callbacks", () => {
+    const { checker, find, type } = checked(`
+        interface Point { x: number }
+        function read(at: Point): number { return at.x; }
+        const a = { x: 1 };
+        const b = { x: 2, y: 3 };
+        read(a); read(b);
+        const holder = { at: a };
+        [a].map((each: Point) => each.x);
+    `);
+    const voidType = checker.getVoidType();
+    const entry = irFunction("main", find("read(a)"), voidType);
+    const reader = irFunction("read", find("read"), type("read(a)"));
+    const mapper = irFunction(
+        "each",
+        find("(each: Point) => each.x"),
+        type("each.x"),
+    );
+    const at = local(reader, "at", type("at"), find("at"));
+    reader.parameters.push({ local: at, rest: false });
+    const each = local(mapper, "each", type("each"), find("each"));
+    mapper.parameters.push({ local: each, rest: false });
+    const layout = (id: number, text: string, names: string[]): IrLayout => ({
+        id,
+        site: find(text),
+        kind: "literal",
+        fields: names.map((name) => ({
+            name,
+            type: type(name === "at" ? "a" : "1"),
+        })),
+    });
+    const layoutA = layout(1, "{ x: 1 }", ["x"]);
+    const layoutB = layout(2, "{ x: 2, y: 3 }", ["x", "y"]);
+    const layoutHolder = layout(3, "{ at: a }", ["at"]);
+    const a = local(entry, "a", type("a"), find("a"));
+    const b = local(entry, "b", type("b"), find("b"));
+    const holder = local(entry, "holder", type("holder"), find("holder"));
+    const number = checker.getNumberType();
+    const expr = (
+        node: ts.Node,
+        value: Record<string, unknown>,
+    ): IrExpression =>
+        ({
+            node,
+            type: checker.getTypeAtLocation(node),
+            ...value,
+        }) as IrExpression;
+    const constant = (text: string): IrExpression =>
+        expr(find(text), { kind: "constant", value: Number(text) });
+    const read = (target: IrLocal): IrExpression =>
+        expr(target.declaration, { kind: "local", local: target });
+    const statements: IrStatement[] = [
+        {
+            kind: "declare",
+            local: a,
+            initializer: expr(find("{ x: 1 }"), {
+                kind: "object",
+                layout: layoutA,
+                fields: [constant("1")],
+            }),
+        },
+        {
+            kind: "declare",
+            local: b,
+            initializer: expr(find("{ x: 2, y: 3 }"), {
+                kind: "object",
+                layout: layoutB,
+                fields: [constant("2"), constant("3")],
+            }),
+        },
+        {
+            kind: "expression",
+            value: expr(find("read(a)"), {
+                kind: "call",
+                callee: { kind: "function", function: reader },
+                arguments: [{ value: read(a), spread: false }],
+                optional: false,
+            }),
+        },
+        {
+            kind: "expression",
+            value: expr(find("read(b)"), {
+                kind: "call",
+                callee: { kind: "function", function: reader },
+                arguments: [{ value: read(b), spread: false }],
+                optional: false,
+            }),
+        },
+        {
+            kind: "declare",
+            local: holder,
+            initializer: expr(find("{ at: a }"), {
+                kind: "object",
+                layout: layoutHolder,
+                fields: [read(a)],
+            }),
+        },
+        {
+            kind: "expression",
+            value: expr(find("[a].map((each: Point) => each.x)"), {
+                kind: "call",
+                callee: {
+                    kind: "intrinsic",
+                    name: "Array.prototype.map",
+                    receiver: expr(find("[a]"), {
+                        kind: "array",
+                        elements: [{ value: read(a), spread: false }],
+                    }),
+                },
+                arguments: [
+                    {
+                        value: expr(find("(each: Point) => each.x"), {
+                            kind: "closure",
+                            function: mapper,
+                        }),
+                        spread: false,
+                    },
+                ],
+                optional: false,
+            }),
+        },
+    ];
+    entry.body.statements.push(...statements);
+    const fieldRead = expr(find("at.x"), {
+        kind: "property",
+        object: read(at),
+        name: "x",
+        optional: false,
+    });
+    reader.body.statements.push({ kind: "return", value: fieldRead });
+    const heldRead = expr(find("{ at: a }"), {
+        kind: "property",
+        object: read(holder),
+        name: "at",
+        optional: false,
+    });
+    entry.body.statements.push({ kind: "expression", value: heldRead });
+    const storage = analyzeStorage(
+        {
+            entry,
+            functions: [entry, reader, mapper],
+            classes: [],
+            layouts: [layoutA, layoutB, layoutHolder],
+        },
+        checker,
+    );
+    assert.deepEqual(
+        storage.layouts(at).map((each) => each.id),
+        [1, 2],
+    );
+    assert.deepEqual(
+        storage.layouts(each).map((each) => each.id),
+        [1],
+    );
+    assert.deepEqual(
+        storage.layouts(heldRead).map((each) => each.id),
+        [1],
+    );
+    assert.deepEqual(
+        storage
+            .layouts({ layout: layoutHolder, field: layoutHolder.fields[0]! })
+            .map((each) => each.id),
+        [1],
+    );
+    assert.deepEqual(storage.representation(at), {
+        kind: "object",
+        absent: "none",
+    });
+    assert.deepEqual(representationOf(checker, number), { kind: "number" });
+});
+
+test("a value whose type mixes kinds is dynamic; a nullable object keeps its absence", () => {
+    const { checker, type } = checked(`
+        declare const mixed: string | number;
+        declare const maybe: { x: number } | undefined;
+        declare const list: number[] | null;
+        declare const callback: (value: number) => string;
+        console.log(mixed, maybe, list, callback);
+    `);
+    assert.deepEqual(representationOf(checker, type("mixed")), {
+        kind: "dynamic",
+    });
+    assert.deepEqual(representationOf(checker, type("maybe")), {
+        kind: "object",
+        absent: "undefined",
+    });
+    assert.deepEqual(representationOf(checker, type("list")), {
+        kind: "array",
+        element: { kind: "number" },
+        absent: "null",
+    });
+    assert.deepEqual(representationOf(checker, type("callback")), {
+        kind: "function",
+        parameters: [{ kind: "number" }],
+        result: { kind: "string" },
+        absent: "none",
+    });
+});

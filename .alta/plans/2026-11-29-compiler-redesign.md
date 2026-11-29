@@ -12,17 +12,17 @@ Task: `rr5w`. Today lowering emits C++ while it discovers storage, and every dis
 ## Decisions
 
 1. **Pipeline.** TypeScript program -> typed IR (`src/ir/`) -> whole-program storage analysis -> C++ emission. Lowering never decides storage; emission never discovers it. One pass, no replay.
-2. **Objects.** An object's layout is its creation site's (object literal shape, class). One object is one allocation with one identity; a static type is a view of the objects that reach it.
-3. **Property access.** Through a static type that one layout reaches: the field directly. That several layouts reach: a switch on the object's shape id (closed world: every layout is known). No record joins exist.
-4. **Analysis.** A whole-program flow analysis (allocation sites flowing through values, fields, elements, parameters, returns, closures) decides which layouts reach each view, field storage kinds, and every other storage fact the current replays discover (engine owners, numeric tuple slots, dynamic values). It only optimizes: where it cannot decide, the general representation (shape dispatch, dynamic value) is correct.
+2. **Objects, dynamic first.** Every object is one allocation with one identity and a runtime shape (its property names and slots, transitioned when a property is added or deleted), as V8 and Hopc do. A static type is only a view; no record type has a layout of its own, so no record joins exist. Numbers, strings and booleans whose checked type is exact are held unboxed.
+3. **Property access.** By default through the object's shape, with an inline cache at the access site. Where the analysis proves that one creation-site layout, never reshaped, reaches the site, a direct field access.
+4. **Analysis.** A whole-program flow analysis (`src/ir/storage.ts`: allocation sites through values, fields, elements, parameters, returns, closures) only optimizes: a flow it misses costs speed, never correctness. It also decides the other storage facts the current replays discover (engine owners, numeric slots).
 5. **Migration.** The new pipeline is selected by `--pipeline ir` and grows beside the current lowering, corpus by corpus; the current lowering's storage replay is deleted once the registry and the application compile through the new one. Rules and native helpers the new pipeline needs move to one owner shared by both until then.
 
 ## Steps
 
-- [ ] 1. IR model (`src/ir/model.ts`): modules, functions, blocks, typed values, operations (constants, locals, property and element access, calls, object/array/closure creation, control flow, exceptions, async).
-- [ ] 2. Vertical slice: frontend for the core language (numbers, strings, booleans, object literals, arrays, functions, closures, classes, control flow), layout per creation site, shape-dispatched access, C++ emission over the `bbl::js` runtime; tests compile and run self-checking programs natively.
+- [x] 1. IR model (`src/ir/model.ts`): modules, functions, blocks, typed values, operations (constants, locals, property and element access, calls, object/array/closure creation, control flow, exceptions, async).
+- [ ] 2. Vertical slice: frontend for the core language (numbers, strings, booleans, object literals, arrays, functions, closures, classes, control flow), shaped objects with inline caches, C++ emission over the `bbl::js` runtime; tests compile and run self-checking programs natively.
 - [ ] 3. Corpus coverage: run every `check(...)` program of `test/language-constructs-*.test.ts` through `--pipeline ir`; report the covered share; grow the frontend and runtime until it covers them.
-- [ ] 4. Whole-program analysis: direct field access where one layout reaches, field storage kinds, numeric slots, dynamic values; measure dispatch sites left.
+- [ ] 4. Whole-program analysis as optimization: direct field access where one never-reshaped layout reaches, unboxed fields, numeric slots; measure the cached accesses left on the hot paths.
 - [ ] 5. Engine and platform: the Babylon Lite API, pinned functions and generation-time evaluation (scene baking) as IR stages and intrinsic operations.
 - [ ] 6. Registry: every scene through `--pipeline ir`, rendering unchanged (sweep + `neutrality`).
 - [ ] 7. Application: compile in one pass; then make `ir` the default and delete the storage replay, surveys' passes and their docs.
