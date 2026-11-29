@@ -1423,11 +1423,12 @@ class ProgramEmitter {
                     held: "value",
                 };
             case "has-private":
-                this.publicName(expression.name, node);
-                return {
-                    cpp: `bbl::ir::has_private(${this.expression(expression.object, "value", scope)}, ${stringLiteral(expression.name)})`,
-                    held: "boolean",
-                };
+                return refuse(node, "A private name check is not spelled yet.");
+            case "private":
+                return refuse(
+                    node,
+                    "A private member read is not spelled yet.",
+                );
             case "regexp":
                 return refuse(node, "A regular expression is not spelled yet.");
             case "tagged-template":
@@ -1726,6 +1727,11 @@ class ProgramEmitter {
                     held: "value",
                 };
             }
+            case "private":
+                return refuse(
+                    node,
+                    "A private member store is not spelled yet.",
+                );
             case "element": {
                 const index = this.spell(target.index, scope);
                 const holder = this.temporary();
@@ -2621,6 +2627,11 @@ class ProgramEmitter {
                     held: "void",
                 };
             }
+            case "private":
+                return refuse(
+                    node,
+                    "A private method call is not spelled yet.",
+                );
             case "keyed-method":
                 return this.keyedCall(
                     this.operand(callee.receiver, scope),
