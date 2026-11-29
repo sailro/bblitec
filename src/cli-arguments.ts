@@ -39,6 +39,11 @@ export interface CliOptions {
     deferredCapabilities?: CompileOptions["deferredCapabilities"];
     /** The bundler conditions the run builds under (`compiler-node-flags.ts`). */
     conditions: string[];
+    /**
+     * The pipeline a generated tree is compiled through: the entry
+     * compiler, or the IR pipeline (`src/ir/compile.ts`).
+     */
+    pipeline: "current" | "ir";
 }
 
 /**
@@ -71,6 +76,7 @@ const OPTION_FLAGS: ReadonlyArray<{ flag: string; value?: string }> = [
     { flag: "--converge-storage", value: "<passes>" },
     { flag: "--deferred-capabilities", value: "runtime-throw" },
     { flag: "--condition", value: "<name>" },
+    { flag: "--pipeline", value: "current|ir" },
 ];
 
 function usage(): never {
@@ -121,6 +127,7 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
     let convergePasses: number | undefined;
     let deferredCapabilities: CompileOptions["deferredCapabilities"];
     const conditions: string[] = [];
+    let pipeline: CliOptions["pipeline"] = "current";
 
     for (let index = 1; index < arguments_.length; index += 1) {
         const flag = arguments_[index];
@@ -229,6 +236,12 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
                 index += 1;
                 break;
             }
+            case "--pipeline":
+                if (value !== "current" && value !== "ir")
+                    throw new Error("--pipeline expects current or ir.");
+                pipeline = value;
+                index += 1;
+                break;
             case "--id-diagnostics":
                 idDiagnostics = true;
                 break;
@@ -261,9 +274,15 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
           ? { kind: "generate", output }
           : usage();
 
+    if (pipeline === "ir" && (target.kind !== "generate" || coverage))
+        throw new Error(
+            "--pipeline ir compiles a generated tree (--out), without --coverage.",
+        );
+
     return {
         input,
         target,
+        pipeline,
         idDiagnostics,
         environment: Object.fromEntries(environment),
         ...(title ? { title } : {}),
