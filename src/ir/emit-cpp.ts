@@ -103,6 +103,39 @@ function held(representation: Representation): Held {
     }
 }
 
+/**
+ * Whether a function's code is strict: a module's, a class body's, or under
+ * a "use strict" directive of its own or of an enclosing function's or the
+ * file's (JavaScript's rule).
+ */
+function strictCode(declaration: ts.Node): boolean {
+    const directive = (statements: ts.NodeArray<ts.Statement>): boolean => {
+        for (const statement of statements) {
+            if (
+                !ts.isExpressionStatement(statement) ||
+                !ts.isStringLiteral(statement.expression)
+            )
+                return false;
+            if (statement.expression.text === "use strict") return true;
+        }
+        return false;
+    };
+    for (let at: ts.Node | undefined = declaration; at; at = at.parent) {
+        if (ts.isClassLike(at)) return true;
+        if (ts.isSourceFile(at))
+            return ts.isExternalModule(at) || directive(at.statements);
+        if (
+            ts.isFunctionLike(at) &&
+            "body" in at &&
+            at.body !== undefined &&
+            ts.isBlock(at.body) &&
+            directive(at.body.statements)
+        )
+            return true;
+    }
+    return false;
+}
+
 /** The engine object a value held as `kind` is the handle of, if it is one. */
 function handleOf(kind: Held): HandleKind | undefined {
     const handle = kind.startsWith("handle:") ? kind.slice(7) : undefined;
@@ -212,6 +245,12 @@ interface Scope {
     finallyDepth: number;
     /** Whether the body is an async function's coroutine: it returns with `co_return`. */
     readonly async: boolean;
+    /**
+     * The trailing argument a write or a delete takes: none in strict code
+     * (the runtime's default), `Strictness::sloppy` in sloppy code, where a
+     * failed one is ignored.
+     */
+    readonly strictness: string;
 }
 
 /** A place an assignment stores to: its operands evaluated once, then a read and a write. */
@@ -1087,6 +1126,9 @@ class ProgramEmitter {
             targets: [],
             finallyDepth: 0,
             async: fn.async,
+            strictness: strictCode(fn.declaration)
+                ? ""
+                : ", bbl::ir::Strictness::sloppy",
         };
     }
 
@@ -2055,8 +2097,13 @@ class ProgramEmitter {
     }
 
     /** `object.name = value` (the one owner of property writes), as `propertyRead`. */
-    private propertyWrite(object: string, name: string, value: string): string {
-        return `bbl::ir::set(${object}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")});`;
+    private propertyWrite(
+        object: string,
+        name: string,
+        value: string,
+        scope: Scope,
+    ): string {
+        return `bbl::ir::set(${object}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")}${scope.strictness});`;
     }
 
     /** `object[index]`: an array's element directly for a number index. */
@@ -2122,7 +2169,7 @@ class ProgramEmitter {
                         node,
                     ).cpp,
                     write: (value) =>
-                        this.propertyWrite(holder, target.name, value),
+                        this.propertyWrite(holder, target.name, value, scope),
                     held: "value",
                 };
             }
@@ -2174,7 +2221,7 @@ class ProgramEmitter {
                     ],
                     read: `bbl::ir::element(${holder}, ${key})`,
                     write: (value) =>
-                        `bbl::ir::set_element(${holder}, ${key}, ${value});`,
+                        `bbl::ir::set_element(${holder}, ${key}, ${value}${scope.strictness});`,
                     held: "value",
                 };
             }
@@ -2723,14 +2770,14 @@ class ProgramEmitter {
         };
         if (target.kind === "property")
             return {
-                cpp: `bbl::ir::remove(${boxed.cpp}, ${stringLiteral(target.name)})`,
+                cpp: `bbl::ir::remove(${boxed.cpp}, ${stringLiteral(target.name)}${scope.strictness})`,
                 held: "boolean",
             };
         const key = this.operand(target.index, scope);
         return this.sequenced(
             [boxed, { ...key, cpp: this.boxed(key, node), held: "value" }],
             ([held, value]) => ({
-                cpp: `bbl::ir::remove_element(${held!}, ${value!})`,
+                cpp: `bbl::ir::remove_element(${held!}, ${value!}${scope.strictness})`,
                 held: "boolean",
             }),
         );

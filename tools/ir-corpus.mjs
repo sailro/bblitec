@@ -88,7 +88,8 @@ function nativeFailure(text) {
 
 /**
  * The failure of a program's own assertions in Node, if they fail: run as
- * test/ir-emit.test.ts's check() runs a source (transpiled, in a new context
+ * test/ir-emit.test.ts's check() runs a source (transpiled strict, as the
+ * compiler compiles it, in a new context
  * with `console` and the web platform globals Node provides), with what an
  * asynchronous program needs (timers,
  * `queueMicrotask`, and `close()`, which ends it as `globalThis.close()`
@@ -149,6 +150,8 @@ async function nodeFailure(source) {
             compilerOptions: {
                 target: ts.ScriptTarget.ESNext,
                 module: ts.ModuleKind.None,
+                // As the compiler compiles it: strict (`strict` implies it).
+                alwaysStrict: true,
             },
         }).outputText;
         const context = {

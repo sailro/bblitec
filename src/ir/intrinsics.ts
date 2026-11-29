@@ -825,6 +825,8 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ],
     ["Object.is", dynamicFunction("object_is", 2, 2, "boolean")],
+    ["Object.freeze", dynamicFunction("object_freeze", 1, 1, "value")],
+    ["Object.isFrozen", dynamicFunction("object_is_frozen", 1, 1, "boolean")],
     ["Array.prototype.map", arrayMethod("array_map", ["value"], 1, "value")],
     [
         "Array.prototype.filter",
