@@ -1,4 +1,7 @@
-import { EmissionMutationObserver } from "./emission-transaction.js";
+import {
+    EmissionMutationObserver,
+    emissionTarget,
+} from "./emission-transaction.js";
 import type { Value, VariableBinding } from "./types.js";
 
 type Input =
@@ -18,9 +21,24 @@ interface Node {
     children: Set<Node>;
     parents: Set<Node>;
     keys: object[];
+    /**
+     * Whether a value this node holds through record properties may be a
+     * collection (`holdsCollection`); unknown after it or a node it holds
+     * changed.
+     */
+    collections: boolean | undefined;
 }
 
-/** A derived alias index over the live binding graph; writes and rollback update only changed edges. */
+/** Whether a value is a collection: it carries a cardinality or its elements. */
+export function holdsCollection(value: Value): boolean {
+    return Boolean(
+        value.collectionCardinality ||
+        value.staticElements ||
+        value.staticElementsOwner,
+    );
+}
+
+/** A derived alias and collection index over the live binding graph; writes and rollback update only changed edges. */
 export class ScopedValueIndex {
     /** @unjournaled Derived from observed values; mutations and rollback queue edge refreshes. */
     private readonly observer = new EmissionMutationObserver();
@@ -32,6 +50,60 @@ export class ScopedValueIndex {
 
     constructor(scopes: readonly ReadonlyMap<unknown, VariableBinding>[]) {
         this.root = this.node({ kind: "scopes", value: scopes });
+    }
+
+    /**
+     * Whether a scope binding's value, or a value it holds through record
+     * properties, may be a collection: false only when none is.
+     */
+    public mayHoldCollections(binding: VariableBinding): boolean {
+        if (this.observer.hasChanges()) this.refresh();
+        const node = this.nodes.get(emissionTarget(binding));
+        if (!node)
+            throw new Error(
+                "A scope binding is outside the scoped value index.",
+            );
+        return node.collections ?? this.reachesCollection(node, new Set());
+    }
+
+    /**
+     * Each answer is kept until the node or one it holds changes. A node
+     * met again on its own path (a cyclic record) answers true: a false
+     * answer never rests on one still being decided.
+     */
+    private reachesCollection(node: Node, deciding: Set<Node>): boolean {
+        if (node.collections !== undefined) return node.collections;
+        if (deciding.has(node)) return true;
+        deciding.add(node);
+        let found =
+            node.input.kind === "value" && holdsCollection(node.input.value);
+        // Record properties hold values; elements are a collection's own.
+        if (!found)
+            for (const child of node.children)
+                if (
+                    child.input.kind !== "elements" &&
+                    this.reachesCollection(child, deciding)
+                ) {
+                    found = true;
+                    break;
+                }
+        deciding.delete(node);
+        node.collections = found;
+        return found;
+    }
+
+    /** Forget the collection answers of `node` and of every node holding it. */
+    private unsettle(node: Node): void {
+        const pending = [node];
+        const seen = new Set<Node>(pending);
+        for (let current = pending.pop(); current; current = pending.pop()) {
+            current.collections = undefined;
+            for (const parent of current.parents)
+                if (!seen.has(parent)) {
+                    seen.add(parent);
+                    pending.push(parent);
+                }
+        }
     }
 
     public matching(keys: readonly (object | undefined)[]): Set<Value> {
@@ -54,6 +126,7 @@ export class ScopedValueIndex {
                 children: new Set(),
                 parents: new Set(),
                 keys: [],
+                collections: undefined,
             };
             this.nodes.set(target, node);
             this.update(node, new Set());
@@ -153,6 +226,7 @@ export class ScopedValueIndex {
             }
         for (const child of next) child.parents.add(node);
         node.children = next;
+        this.unsettle(node);
     }
 
     private refresh(): void {

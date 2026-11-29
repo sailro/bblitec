@@ -47,7 +47,7 @@ import type { LoweringServices } from "./lowering-services.js";
 import { nativeReturnTsType } from "./native-return-type.js";
 import { numberConstantValue } from "./number-intrinsics.js";
 import { recordAt } from "./record-access.js";
-import { ScopedValueIndex } from "./scoped-value-index.js";
+import { holdsCollection, ScopedValueIndex } from "./scoped-value-index.js";
 import { emitSharedCell, sharedCellCpp } from "./shared-cells.js";
 import { retainTextValue } from "./text-surface.js";
 import {
@@ -1994,7 +1994,6 @@ export class BindingScopes {
         body: ts.Node,
         visitor: (value: Value, elementsUnchanged: boolean) => void,
     ): void {
-        const visited = new Set<ts.Symbol>();
         let entry: RepeatedBodyEntry | undefined;
         const mayChange = (
             bound: ts.Identifier,
@@ -2021,10 +2020,18 @@ export class BindingScopes {
             }
             return changed;
         };
+        // Each name's innermost binding, among those that may hold a
+        // collection: the index answers for the values a visit changed.
+        // The names of the scopes already walked shadow the outer ones.
+        const inner = new Set<ts.Symbol>();
         for (let index = this.variableScopes.length - 1; index >= 0; index--) {
-            for (const [symbol, binding] of this.variableScopes[index]!) {
-                if (visited.has(symbol)) continue;
-                visited.add(symbol);
+            const scope = this.variableScopes[index]!;
+            for (const [symbol, binding] of scope) {
+                if (
+                    !this.factIndex.mayHoldCollections(binding) ||
+                    inner.has(symbol)
+                )
+                    continue;
                 const declaration = symbol.valueDeclaration;
                 if (
                     !declaration ||
@@ -2051,6 +2058,7 @@ export class BindingScopes {
                         );
                 }
             }
+            if (index > 0) for (const symbol of scope.keys()) inner.add(symbol);
         }
     }
 
@@ -3834,14 +3842,6 @@ export function sceneNodeVectorProperties(
 }
 
 const NO_COLLECTIONS: readonly Value[] = [];
-
-function holdsCollection(value: Value): boolean {
-    return Boolean(
-        value.collectionCardinality ||
-        value.staticElements ||
-        value.staticElementsOwner,
-    );
-}
 
 /**
  * The collections a value holds: itself, then through its record

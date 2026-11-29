@@ -27,13 +27,18 @@ const mutationObservers = new WeakMap<
 const observedWrites = new WeakMap<object, object>();
 
 /** Derived graphs observe writes and rollback without retaining their compiler through source values. */
+/** The object a journaled or observed view writes: `value` itself when it is none. */
+export function emissionTarget(value: object): object {
+    return proxyTargets.get(value) ?? value;
+}
+
 export class EmissionMutationObserver {
     private readonly reference = new WeakRef(this);
     private readonly observed = new WeakSet<object>();
     private readonly pending = new Set<object>();
 
     public watch(value: object): object {
-        const target = proxyTargets.get(value) ?? value;
+        const target = emissionTarget(value);
         if (!this.observed.has(target)) {
             this.observed.add(target);
             let observers = mutationObservers.get(target);
@@ -49,10 +54,14 @@ export class EmissionMutationObserver {
     }
 
     public unwatch(value: object): void {
-        const target = proxyTargets.get(value) ?? value;
+        const target = emissionTarget(value);
         mutationObservers.get(target)?.delete(this.reference);
         this.observed.delete(target);
         this.pending.delete(target);
+    }
+
+    public hasChanges(): boolean {
+        return this.pending.size > 0;
     }
 
     public takeChanges(): ReadonlySet<object> {
