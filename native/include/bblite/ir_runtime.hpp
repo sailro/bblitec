@@ -1713,6 +1713,26 @@ private:
     Value iterator_;
 };
 
+/**
+ * What array destructuring takes off a value that is not statically an
+ * array (`iterated`): a new array of its iteration's first `count` values
+ * (fewer when it is done first; no step after it is), with `rest` all of
+ * them. Without `rest`, an iteration not done is closed: the runtime's
+ * iterators have no `return()`, so closing releases a collection's
+ * iteration (its compaction waits for none).
+ */
+[[nodiscard]] inline Value iterated(const Value& value, double count, bool rest) {
+    Array<Value> values;
+    Iteration iteration(value);
+    while (rest || static_cast<double>(values.size()) < count) {
+        auto next = iteration.next();
+        if (!next)
+            break;
+        values.push_back(std::move(*next));
+    }
+    return Value(std::move(values));
+}
+
 /** Every value an iteration gives, in an array. */
 [[nodiscard]] inline Array<Value> collect(const Value& iterable) {
     Array<Value> values;
