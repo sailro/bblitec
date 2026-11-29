@@ -241,6 +241,11 @@ export function analyzeStorage(
                     );
                 break;
             }
+            case "new-intrinsic":
+                // A library object (`Error`, `Map`) holds no program
+                // allocation the analysis follows.
+                argumentNodes(value.arguments);
+                break;
             case "object":
                 add(result, value.layout);
                 value.layout.fields.forEach((slot, index) =>
