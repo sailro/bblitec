@@ -17,6 +17,7 @@
 #include <bblite/uncaught_error.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -931,6 +932,9 @@ template <typename Numbers, typename BigInts>
 
 // ── property access ───────────────────────────────────────────────────
 
+/** Whether `key` is `value`'s own property (`has_own`, with the keys). */
+[[nodiscard]] inline bool has_own(const Value& value, const std::string& key);
+
 namespace detail {
 [[noreturn]] inline void nullish_property(const Value& object, std::string_view key,
                                           const char* verb) {
@@ -965,6 +969,23 @@ namespace detail {
 [[nodiscard]] inline Value prototype_read(const char* receiver,
                                           std::initializer_list<std::string_view> members,
                                           std::string_view key);
+template <std::size_t N>
+[[nodiscard]] Value prototype_read(const char* receiver,
+                                   const std::array<std::string_view, N>& members,
+                                   std::string_view key);
+
+/** The members `Array.prototype` names (a read of one as a value refuses; `in` finds it). */
+inline constexpr std::array<std::string_view, 38> array_prototype_members{
+    "at",        "concat",     "copyWithin",     "entries",
+    "every",     "fill",       "filter",         "find",
+    "findIndex", "findLast",   "findLastIndex",  "flat",
+    "flatMap",   "forEach",    "includes",       "indexOf",
+    "join",      "keys",       "lastIndexOf",    "map",
+    "pop",       "push",       "reduce",         "reduceRight",
+    "reverse",   "shift",      "slice",          "some",
+    "sort",      "splice",     "toLocaleString", "toReversed",
+    "toSorted",  "toSpliced",  "unshift",        "values",
+    "with",      "constructor"};
 
 /** What reading an element slot gives: a hole reads undefined. */
 [[nodiscard]] inline Value read_slot(const Value& slot) { return slot.is<Hole>() ? Value() : slot; }
@@ -1044,7 +1065,24 @@ inline bool internal_set(Object& target, std::string_view key, const Value& valu
 [[nodiscard]] inline std::size_t typed_length(const TypedNumbers& numbers);
 /** The class a function value is, if it is one. */
 [[nodiscard]] inline const Class* class_of(const Function& function);
+
+/**
+ * The properties a program gives its function values (`fn.x = 1`,
+ * `Object.assign(fn, ...)`): an object per function, by the function's
+ * identity, which a realm never reuses. A function given none has none.
+ */
+inline std::map<std::size_t, Value>& function_properties() {
+    static std::map<std::size_t, Value> table;
+    return table;
+}
+[[nodiscard]] inline const Value* function_own_properties(const Function& function) {
+    const auto found = function_properties().find(function.identity());
+    return found == function_properties().end() ? nullptr : &found->second;
+}
 } // namespace detail
+
+/** A new object literal of no properties, to add them to. */
+[[nodiscard]] inline Value make_literal();
 
 [[nodiscard]] inline Value class_value(const Class& cls);
 
@@ -1091,18 +1129,7 @@ inline bool internal_set(Object& target, std::string_view key, const Value& valu
             return Value(js::array_length(*values));
         if (const auto index = detail::index_key(key))
             return detail::array_element(*values, static_cast<double>(*index));
-        return detail::prototype_read("an array",
-                                      {"at",        "concat",     "copyWithin",     "entries",
-                                       "every",     "fill",       "filter",         "find",
-                                       "findIndex", "findLast",   "findLastIndex",  "flat",
-                                       "flatMap",   "forEach",    "includes",       "indexOf",
-                                       "join",      "keys",       "lastIndexOf",    "map",
-                                       "pop",       "push",       "reduce",         "reduceRight",
-                                       "reverse",   "shift",      "slice",          "some",
-                                       "sort",      "splice",     "toLocaleString", "toReversed",
-                                       "toSorted",  "toSpliced",  "unshift",        "values",
-                                       "with",      "constructor"},
-                                      key);
+        return detail::prototype_read("an array", detail::array_prototype_members, key);
     }
     if (const auto* text = object.get_if<std::string>()) {
         if (key == "length")
@@ -1149,6 +1176,12 @@ inline bool internal_set(Object& target, std::string_view key, const Value& valu
                                       key);
     }
     if (const auto* function = object.get_if<Function>()) {
+        // Its own properties, which the program gave it, first.
+        if (const Value* own = detail::function_own_properties(*function))
+            if ((*own->get_if<ObjectRef>())->shape->find(key)) {
+                PropertyCache own_cache;
+                return get(*own, key, own_cache);
+            }
         // A class's value answers its static methods.
         if (const Class* cls = detail::class_of(*function))
             for (const auto& method : cls->statics)
@@ -1242,6 +1275,15 @@ inline void set(const Value& object, std::string_view key, const Value& value,
         }
         throw Unsupported("Setting '" + std::string(key) + "' on an array is not represented.");
     }
+    // A function is an object: its properties are its own object's.
+    if (const auto* function = object.get_if<Function>()) {
+        auto [own, created] = detail::function_properties().try_emplace(function->identity());
+        if (created)
+            own->second = make_literal();
+        PropertyCache own_cache;
+        set(own->second, key, value, own_cache);
+        return;
+    }
     throw js::NamedError("TypeError", "Cannot create property '" + std::string(key) + "' on " +
                                           type_name(object));
 }
@@ -1306,8 +1348,14 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
             return true;
         if (const auto index = detail::index_key(name))
             return *index < values->size() && !(*values)[*index].is<Hole>();
-        throw Unsupported("'in' over an array's prototype members is not represented.");
+        const auto& members = detail::array_prototype_members;
+        return std::find(members.begin(), members.end(), name) != members.end() ||
+               js::object_prototype_has_property(name);
     }
+    if (const auto* function = object.get_if<Function>())
+        if (const Value* own = detail::function_own_properties(*function))
+            if ((*own->get_if<ObjectRef>())->shape->find(name))
+                return true;
     throw js::NamedError("TypeError", "Cannot use 'in' operator to search for '" + name + "' in " +
                                           to_string(object));
 }
@@ -1420,13 +1468,8 @@ namespace detail {
                                                  : to_string(self));
                             if (name == "valueOf")
                                 return self;
-                            if (name == "hasOwnProperty") {
-                                const auto* reference = self.get_if<ObjectRef>();
-                                return Value(reference &&
-                                             (*reference)
-                                                 ->shape->find(to_string(argument(arguments, 0)))
-                                                 .has_value());
-                            }
+                            if (name == "hasOwnProperty")
+                                return Value(has_own(self, property_key(argument(arguments, 0))));
                             throw Unsupported("Object.prototype." + name + " is not represented.");
                         }))))
                 .first;
@@ -1435,14 +1478,25 @@ namespace detail {
 } // namespace detail
 
 namespace detail {
-[[nodiscard]] inline Value prototype_read(const char* receiver,
-                                          std::initializer_list<std::string_view> members,
+template <typename Members>
+[[nodiscard]] Value read_prototype_member(const char* receiver, const Members& members,
                                           std::string_view key) {
     if (std::find(members.begin(), members.end(), key) != members.end())
         unrepresented_member(receiver, key);
     if (js::object_prototype_has_property(key))
         return object_prototype_member(key);
     return Value();
+}
+[[nodiscard]] inline Value prototype_read(const char* receiver,
+                                          std::initializer_list<std::string_view> members,
+                                          std::string_view key) {
+    return read_prototype_member(receiver, members, key);
+}
+template <std::size_t N>
+[[nodiscard]] Value prototype_read(const char* receiver,
+                                   const std::array<std::string_view, N>& members,
+                                   std::string_view key) {
+    return read_prototype_member(receiver, members, key);
 }
 } // namespace detail
 
@@ -2174,6 +2228,7 @@ inline std::map<std::size_t, const Class*>& class_values() {
     const auto found = class_values().find(function.identity());
     return found == class_values().end() ? nullptr : found->second;
 }
+
 } // namespace detail
 
 /**
@@ -2422,8 +2477,9 @@ template <typename Visit> void each_element(const Value& array, Visit visit) {
     for (std::size_t index = 0; index < length; ++index) {
         if (index >= values.size() || values[index].is<Hole>())
             continue;
-        visit(index, values[index],
-              Array<Value>{values[index], Value(static_cast<double>(index)), array});
+        // The element as read: the callback may rewrite its slot.
+        const Value element = values[index];
+        visit(index, element, Array<Value>{element, Value(static_cast<double>(index)), array});
     }
 }
 } // namespace detail
@@ -2478,6 +2534,252 @@ inline void array_for_each(const Value array, const Value callback) {
     return Value(js::array_slice(array_of(array), begin, end));
 }
 
+namespace detail {
+/**
+ * A stable merge sort asking only whether `b` goes before `a`: a
+ * comparator need not be consistent (std::stable_sort's would be undefined).
+ */
+template <typename Before> void merge_sort(std::vector<Value>& values, Before before) {
+    std::vector<Value> merged(values.size());
+    for (std::size_t width = 1; width < values.size(); width *= 2) {
+        for (std::size_t low = 0; low < values.size(); low += 2 * width) {
+            const std::size_t middle = std::min(low + width, values.size());
+            const std::size_t high = std::min(low + 2 * width, values.size());
+            std::size_t left = low, right = middle, out = low;
+            while (left < middle && right < high)
+                merged[out++] =
+                    before(values[right], values[left]) ? values[right++] : values[left++];
+            while (left < middle)
+                merged[out++] = values[left++];
+            while (right < high)
+                merged[out++] = values[right++];
+        }
+        std::swap(values, merged);
+    }
+}
+
+/** An element as a search reads it: past the end or at a hole, undefined. */
+[[nodiscard]] inline Value read_at(const Array<Value>& values, std::size_t index) {
+    return index < values.size() ? read_slot(values[index]) : Value();
+}
+} // namespace detail
+
+/**
+ * `sort(compare)`: stable; undefined after every value, holes after them;
+ * without `compare`, by the values' strings in UTF-16 code units. The array
+ * is sorted in place and returned.
+ */
+inline Value array_sort(const Value array, const Value compare = Value()) {
+    if (!compare.is<Undefined>() && !compare.is<Function>())
+        throw js::NamedError("TypeError",
+                             "The comparison function must be either a function or undefined");
+    auto values = array_of(array);
+    const std::size_t length = values.size();
+    std::vector<Value> present;
+    std::size_t undefineds = 0;
+    for (std::size_t index = 0; index < length; ++index) {
+        if (values[index].is<Hole>())
+            continue;
+        if (values[index].is<Undefined>())
+            ++undefineds;
+        else
+            present.push_back(values[index]);
+    }
+    if (compare.is<Function>())
+        detail::merge_sort(present, [&](const Value& b, const Value& a) {
+            const double order = to_number(call(compare, Value(), Array<Value>{b, a}));
+            return order < 0;
+        });
+    else
+        detail::merge_sort(present, [](const Value& b, const Value& a) {
+            return string_less(to_string(b), to_string(a));
+        });
+    // Written back as JavaScript sets each index: a receiver the comparator
+    // shrank grows again; past the values, the old indices become holes.
+    std::size_t index = 0;
+    for (auto& value : present)
+        detail::store_element(values, static_cast<double>(index++), value);
+    for (; undefineds > 0; --undefineds)
+        detail::store_element(values, static_cast<double>(index++), Value());
+    for (; index < values.size() && index < length; ++index)
+        values[index] = Value(Hole{});
+    return array;
+}
+
+/** `find`, `findIndex`, `findLast`, `findLastIndex`: every index (a hole reads undefined). */
+[[nodiscard]] inline Value array_find(const Value array, const Value callback, bool last,
+                                      bool index_of) {
+    const auto values = array_of(array);
+    const std::size_t length = values.size();
+    for (std::size_t step = 0; step < length; ++step) {
+        const std::size_t index = last ? length - 1 - step : step;
+        Value element = detail::read_at(values, index);
+        if (truthy(call(callback, Value(),
+                        Array<Value>{element, Value(static_cast<double>(index)), array})))
+            return index_of ? Value(static_cast<double>(index)) : element;
+    }
+    return index_of ? Value(-1.0) : Value();
+}
+
+/** `some` (`every` with `all`): the elements present, until one answers. */
+[[nodiscard]] inline bool array_some(const Value array, const Value callback, bool all = false) {
+    bool answer = all;
+    const auto values = array_of(array);
+    for (std::size_t index = 0; index < values.size() && answer == all; ++index) {
+        if (values[index].is<Hole>())
+            continue;
+        if (truthy(call(callback, Value(),
+                        Array<Value>{values[index], Value(static_cast<double>(index)), array})) !=
+            all)
+            answer = !all;
+    }
+    return answer;
+}
+
+/** `reduce` and `reduceRight` (`right`): over the elements present; `initial` absent takes the first. */
+[[nodiscard]] inline Value array_reduce(const Value array, const Value callback, bool right,
+                                        std::optional<Value> initial) {
+    const auto values = array_of(array);
+    const std::size_t length = values.size();
+    std::optional<Value> accumulator = std::move(initial);
+    for (std::size_t step = 0; step < length; ++step) {
+        const std::size_t index = right ? length - 1 - step : step;
+        if (index >= values.size() || values[index].is<Hole>())
+            continue;
+        if (!accumulator) {
+            accumulator = values[index];
+            continue;
+        }
+        accumulator = call(
+            callback, Value(),
+            Array<Value>{*accumulator, values[index], Value(static_cast<double>(index)), array});
+    }
+    if (!accumulator)
+        throw js::NamedError("TypeError", "Reduce of empty array with no initial value");
+    return *accumulator;
+}
+
+/** `includes(search, from)`: SameValueZero, a hole reading undefined. */
+[[nodiscard]] inline bool array_includes(const Value& array, const Value& search,
+                                         double from = 0.0) {
+    const auto values = array_of(array);
+    for (std::size_t index = js::relative_index(values.size(), from); index < values.size();
+         ++index)
+        if (detail::KeyEqual{}(detail::read_slot(values[index]), search))
+            return true;
+    return false;
+}
+
+/** `lastIndexOf(search, from)`: strict equality over the elements present. */
+[[nodiscard]] inline double
+array_last_index_of(const Value& array, const Value& search,
+                    double from = std::numeric_limits<double>::infinity()) {
+    return js::array_last_index_of(array_of(array), search, from);
+}
+
+/** `splice(start)` removes to the end; `splice(start, count, ...items)`: the removed elements. */
+[[nodiscard]] inline Value array_splice(const Value& array, double start) {
+    auto values = array_of(array);
+    return Value(
+        js::array_splice(values, start, std::numeric_limits<double>::infinity(), Array<Value>{}));
+}
+[[nodiscard]] inline Value array_splice(const Value& array, double start, double count,
+                                        std::initializer_list<Value> items = {}) {
+    auto values = array_of(array);
+    return Value(
+        js::array_splice(values, start, std::isnan(count) ? 0.0 : count, Array<Value>(items)));
+}
+
+/** `shift`: the first element (undefined for an empty array or a hole). */
+[[nodiscard]] inline Value array_shift(const Value& array) {
+    auto values = array_of(array);
+    return values.empty() ? Value() : detail::read_slot(js::array_shift(values));
+}
+
+/** `unshift(...items)`: the new length. */
+inline double array_unshift(const Value& array, std::initializer_list<Value> items) {
+    auto values = array_of(array);
+    return js::array_unshift(values, items);
+}
+
+/** `reverse`: in place, holes mirrored. */
+inline Value array_reverse(const Value array) {
+    auto values = array_of(array);
+    std::reverse(values.begin(), values.end());
+    return array;
+}
+
+/** `fill(value, start, end)`: in place. */
+inline Value array_fill(const Value array, const Value& value, double start = 0.0,
+                        double end = std::numeric_limits<double>::infinity()) {
+    auto values = array_of(array);
+    const auto [first, last] = js::relative_slice_bounds(values.size(), start, end);
+    for (std::size_t index = first; index < last; ++index)
+        values[index] = value;
+    return array;
+}
+
+/** `at(index)`: from the end for a negative index; undefined outside. */
+[[nodiscard]] inline Value array_at(const Value& array, double index) {
+    const auto values = array_of(array);
+    const double integer = js::to_integer_or_infinity(index);
+    const double at = integer < 0 ? static_cast<double>(values.size()) + integer : integer;
+    return at < 0 || at >= static_cast<double>(values.size())
+               ? Value()
+               : detail::read_slot(values[static_cast<std::size_t>(at)]);
+}
+
+namespace detail {
+/** Appends `value`'s elements present, flattened `depth` levels, as `flat` does. */
+inline void flatten_into(Array<Value>& target, const Value& value, double depth) {
+    const auto* values = value.get_if<Array<Value>>();
+    if (!values || depth < 1) {
+        target.push_back(value);
+        return;
+    }
+    for (const auto& element : *values)
+        if (!element.is<Hole>())
+            flatten_into(target, element, depth - 1);
+}
+} // namespace detail
+
+/** `flat(depth)`: the elements present, arrays flattened `depth` levels. */
+[[nodiscard]] inline Value array_flat(const Value& array, double depth = 1.0) {
+    Array<Value> result;
+    for (const auto& element : array_of(array))
+        if (!element.is<Hole>())
+            detail::flatten_into(result, element, std::isnan(depth) ? 0.0 : depth);
+    return Value(std::move(result));
+}
+
+/** `flatMap(callback)`: each result, an array's elements present spread one level. */
+[[nodiscard]] inline Value array_flat_map(const Value array, const Value callback) {
+    Array<Value> result;
+    detail::each_element(array, [&](std::size_t, const Value&, Array<Value> arguments) {
+        detail::flatten_into(result, call(callback, Value(), std::move(arguments)), 1.0);
+    });
+    return Value(std::move(result));
+}
+
+/** `concat(...items)`: a new array; an array item's elements (holes kept), another item itself. */
+[[nodiscard]] inline Value array_concat(const Value& array, std::initializer_list<Value> items) {
+    Array<Value> result(array_of(array).begin(), array_of(array).end());
+    for (const auto& item : items) {
+        if (const auto* values = item.get_if<Array<Value>>())
+            for (const auto& element : *values)
+                result.push_back(element);
+        else
+            result.push_back(item);
+    }
+    return Value(std::move(result));
+}
+
+/** `entries`, `keys`, `values`: an iterator over the array (its live length). */
+[[nodiscard]] inline Value array_iterator(const Value& array, IteratorState::Kind kind) {
+    static_cast<void>(array_of(array));
+    return make_iterator(array, kind);
+}
+
 // ── keys ──────────────────────────────────────────────────────────────
 
 /** An object's enumerable own keys, in JavaScript's order: array indices ascending, then insertion order. */
@@ -2508,12 +2810,98 @@ own_keys(const Object& object) {
         for (std::size_t index = 0; index < values->size(); ++index)
             if (!(*values)[index].is<Hole>())
                 keys.push_back(Value(std::to_string(index)));
+    } else if (const auto* text = value.get_if<std::string>()) {
+        // A string's own keys are its UTF-16 indices.
+        const auto length = static_cast<std::size_t>(js::string_length(*text));
+        for (std::size_t index = 0; index < length; ++index)
+            keys.push_back(Value(std::to_string(index)));
+    } else if (const auto* function = value.get_if<Function>()) {
+        if (const Value* own = detail::function_own_properties(*function))
+            return object_keys(*own);
     } else if (is_nullish(value)) {
         js::throw_nullish_access("Cannot convert undefined or null to object");
-    } else if (!value.is<double>() && !value.is<bool>() && !value.is<BigInt>()) {
-        throw Unsupported("Object.keys of a " + type_name(value) + " is not represented.");
     }
     return Value(std::move(keys));
+}
+
+/** Whether `key` is `value`'s own property (`Object.hasOwn`, `hasOwnProperty`). */
+[[nodiscard]] inline bool has_own(const Value& value, const std::string& key) {
+    if (const auto* reference = value.get_if<ObjectRef>()) {
+        const Object& target = **reference;
+        if (const auto* numbers = detail::typed_numbers_of(target.internal))
+            if (const auto index = detail::index_key(key))
+                return *index < detail::typed_length(*numbers);
+        return target.shape->find(key).has_value();
+    }
+    if (const auto* values = value.get_if<Array<Value>>()) {
+        if (key == "length")
+            return true;
+        const auto index = detail::index_key(key);
+        return index && *index < values->size() && !(*values)[*index].is<Hole>();
+    }
+    if (const auto* text = value.get_if<std::string>()) {
+        if (key == "length")
+            return true;
+        const auto index = detail::index_key(key);
+        return index && static_cast<double>(*index) < js::string_length(*text);
+    }
+    if (is_nullish(value))
+        js::throw_nullish_access("Cannot convert undefined or null to object");
+    if (const auto* function = value.get_if<Function>()) {
+        const Value* own = detail::function_own_properties(*function);
+        return own && (*own->get_if<ObjectRef>())->shape->find(key).has_value();
+    }
+    return false;
+}
+
+/** `Object.entries` (`values` alone with `values_only`): each enumerable own key's value, read. */
+[[nodiscard]] inline Value object_entries(const Value& value, bool values_only = false) {
+    Array<Value> result;
+    const Value keys = object_keys(value);
+    for (const auto& key : *keys.get_if<Array<Value>>()) {
+        PropertyCache cache;
+        Value member = get(value, *key.get_if<std::string>(), cache);
+        result.push_back(values_only ? std::move(member)
+                                     : Value(Array<Value>{key, std::move(member)}));
+    }
+    return Value(std::move(result));
+}
+
+/** `Object.fromEntries(entries)`: each entry's key (ToPropertyKey) and value, defined in order. */
+[[nodiscard]] inline Value object_from_entries(const Value& entries) {
+    Value object = make_literal();
+    Iteration iteration(entries);
+    while (auto entry = iteration.next()) {
+        PropertyCache cache;
+        set(object, property_key(element(*entry, 0.0)), element(*entry, 1.0), cache);
+    }
+    return object;
+}
+
+/** `Object.assign(target, ...sources)`: each source's enumerable own properties, read and set. */
+inline Value object_assign(const Value target, std::initializer_list<Value> sources) {
+    if (is_nullish(target))
+        js::throw_nullish_access("Cannot convert undefined or null to object");
+    for (const auto& source : sources) {
+        if (is_nullish(source))
+            continue;
+        const Value keys = object_keys(source);
+        for (const auto& key : *keys.get_if<Array<Value>>()) {
+            PropertyCache read, write;
+            const auto& name = *key.get_if<std::string>();
+            set(target, name, get(source, name, read), write);
+        }
+    }
+    return target;
+}
+
+/** `Object.is`: SameValue (NaN is NaN, -0 is not +0). */
+[[nodiscard]] inline bool object_is(const Value& left, const Value& right) {
+    const auto* a = left.get_if<double>();
+    const auto* b = right.get_if<double>();
+    if (a && b)
+        return js::same_value(*a, *b);
+    return left == right;
 }
 
 /** What `for...in` walks: the enumerable keys; none for null or undefined. */

@@ -208,6 +208,22 @@ function valueFunction(helper: string, result: Held): Speller {
     };
 }
 
+/** An `Array.prototype` method of the receiver and any number of dynamic items (`unshift`, `concat`). */
+function variadicArrayMethod(helper: string, result: Held): Speller {
+    return (call, spelling) => {
+        const items = plainArguments(
+            call,
+            spelling,
+            0,
+            Number.POSITIVE_INFINITY,
+        ).map((item) => spelling.convert(item, "value"));
+        return {
+            cpp: `bbl::ir::${helper}(${receiver(call, spelling, "value")}, {${items.join(", ")}})`,
+            held: result,
+        };
+    };
+}
+
 /** A runtime function of its dynamic arguments, between `min` and `max` of them. */
 function dynamicFunction(
     helper: string,
@@ -500,6 +516,146 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         }),
     ],
     ["Array.prototype.pop", arrayMethod("array_pop", [], 0, "value")],
+    ["Array.prototype.sort", arrayMethod("array_sort", ["value"], 0, "value")],
+    ...(
+        [
+            ["find", false, false],
+            ["findIndex", false, true],
+            ["findLast", true, false],
+            ["findLastIndex", true, true],
+        ] as const
+    ).map(([name, last, index]): [string, Speller] => [
+        `Array.prototype.${name}`,
+        (call, spelling) => {
+            const [callback] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::array_find(${receiver(call, spelling, "value")}, ${spelling.convert(callback!, "value")}, ${last}, ${index})`,
+                held: "value",
+            };
+        },
+    ]),
+    ...(["some", "every"] as const).map((name): [string, Speller] => [
+        `Array.prototype.${name}`,
+        (call, spelling) => {
+            const [callback] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::array_some(${receiver(call, spelling, "value")}, ${spelling.convert(callback!, "value")}, ${name === "every"})`,
+                held: "boolean",
+            };
+        },
+    ]),
+    ...(["reduce", "reduceRight"] as const).map((name): [string, Speller] => [
+        `Array.prototype.${name}`,
+        (call, spelling) => {
+            const [callback, initial] = plainArguments(call, spelling, 1, 2);
+            return {
+                cpp: `bbl::ir::array_reduce(${receiver(call, spelling, "value")}, ${spelling.convert(callback!, "value")}, ${name === "reduceRight"}, ${initial ? `std::optional<bbl::ir::Value>(${spelling.convert(initial, "value")})` : "std::nullopt"})`,
+                held: "value",
+            };
+        },
+    ]),
+    [
+        "Array.prototype.includes",
+        arrayMethod("array_includes", ["value", "number"], 1, "boolean"),
+    ],
+    [
+        "Array.prototype.lastIndexOf",
+        arrayMethod("array_last_index_of", ["value", "number"], 1, "number"),
+    ],
+    [
+        "Array.prototype.splice",
+        (call, spelling) => {
+            const [start, count, ...items] = plainArguments(
+                call,
+                spelling,
+                1,
+                Number.POSITIVE_INFINITY,
+            );
+            const tail = count
+                ? `, ${spelling.number(count)}, {${items.map((item) => spelling.convert(item, "value")).join(", ")}}`
+                : "";
+            return {
+                cpp: `bbl::ir::array_splice(${receiver(call, spelling, "value")}, ${spelling.number(start!)}${tail})`,
+                held: "value",
+            };
+        },
+    ],
+    ["Array.prototype.shift", arrayMethod("array_shift", [], 0, "value")],
+    ["Array.prototype.unshift", variadicArrayMethod("array_unshift", "number")],
+    ["Array.prototype.concat", variadicArrayMethod("array_concat", "value")],
+    ["Array.prototype.reverse", arrayMethod("array_reverse", [], 0, "value")],
+    [
+        "Array.prototype.fill",
+        arrayMethod("array_fill", ["value", "number", "end"], 1, "value"),
+    ],
+    ["Array.prototype.at", arrayMethod("array_at", ["number"], 1, "value")],
+    ["Array.prototype.flat", arrayMethod("array_flat", ["number"], 0, "value")],
+    [
+        "Array.prototype.flatMap",
+        arrayMethod("array_flat_map", ["value"], 1, "value"),
+    ],
+    ...(["keys", "values", "entries"] as const).map(
+        (kind): [string, Speller] => [
+            `Array.prototype.${kind}`,
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `bbl::ir::array_iterator(${receiver(call, spelling, "value")}, bbl::ir::IteratorState::Kind::${kind})`,
+                    held: "value",
+                };
+            },
+        ],
+    ),
+    [
+        "Object.entries",
+        (call, spelling) => {
+            const [value] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::object_entries(${spelling.convert(value!, "value")})`,
+                held: "value",
+            };
+        },
+    ],
+    [
+        "Object.values",
+        (call, spelling) => {
+            const [value] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::object_entries(${spelling.convert(value!, "value")}, true)`,
+                held: "value",
+            };
+        },
+    ],
+    [
+        "Object.fromEntries",
+        dynamicFunction("object_from_entries", 1, 1, "value"),
+    ],
+    [
+        "Object.assign",
+        (call, spelling) => {
+            const [target, ...sources] = plainArguments(
+                call,
+                spelling,
+                1,
+                Number.POSITIVE_INFINITY,
+            );
+            return {
+                cpp: `bbl::ir::object_assign(${spelling.convert(target!, "value")}, {${sources.map((source) => spelling.convert(source, "value")).join(", ")}})`,
+                held: "value",
+            };
+        },
+    ],
+    [
+        "Object.hasOwn",
+        (call, spelling) => {
+            const [object, key] = plainArguments(call, spelling, 2, 2);
+            return {
+                cpp: `bbl::ir::has_own(${spelling.convert(object!, "value")}, bbl::ir::property_key(${spelling.convert(key!, "value")}))`,
+                held: "boolean",
+            };
+        },
+    ],
+    ["Object.is", dynamicFunction("object_is", 2, 2, "boolean")],
     ["Array.prototype.map", arrayMethod("array_map", ["value"], 1, "value")],
     [
         "Array.prototype.filter",
