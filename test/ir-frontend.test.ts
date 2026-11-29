@@ -401,6 +401,29 @@ const name = Color[5];
     );
 });
 
+test("gives each iteration of a for loop its own let bindings where a closure captures them", () => {
+    assertLines(
+        lowered(`const fs: (() => number)[] = [];
+outer: for (let i = 0, j = i + 1; i < 3; i++) {
+    if (i === 1) continue;
+    if (i === 2) break outer;
+    fs.push(() => i + j);
+}
+`),
+        [
+            "    declare j#2 = binary(+, local(i#1), constant(1))",
+            "    loop outer:",
+            "      declare i#3 = local(i#1)",
+            "        update(postfix ++, local(i#3))",
+            "        break outer",
+            "      labeled for_body_0:",
+            "          break for_body_0",
+            "      assign(local(i#1), local(i#3))",
+            "  captures i#3, j#4",
+        ],
+    );
+});
+
 test("lowers async functions and awaits, the entry's top-level await included", () => {
     assertLines(
         lowered(`async function load(): Promise<number> {
@@ -533,7 +556,7 @@ test("refuses what it does not lower, at the construct's site", () => {
         ],
         ["const t = this;", "`this` at a module's top level", 1, 11],
         [
-            "const fs: (() => number)[] = [];\nfor (let i = 0; i < 2; i++) fs.push(() => i);",
+            "const fs: (() => number)[] = [];\nfor (let [i] = [0]; i < 2; i++) fs.push(() => i);",
             "a closure capturing a per-iteration `for` binding",
             2,
             6,

@@ -1,5 +1,8 @@
 import ts from "typescript";
-import { sourceFileNodes } from "../compiler/analysis-walk.js";
+import {
+    someAnalysisNode,
+    sourceFileNodes,
+} from "../compiler/analysis-walk.js";
 import { isStaticMember } from "../compiler/class-members.js";
 import { IrRefusal } from "./refusal.js";
 import { mathConstantAccess } from "../compiler/math-intrinsics.js";
@@ -41,7 +44,9 @@ import {
     isTypeOnlyWrapper,
     isUpdateExpression,
     isValueReference,
+    jumpBinding,
     keyIndex,
+    labeledBody,
     objectLiteralMembers,
     ownParameters,
     patternSlots,
@@ -53,6 +58,7 @@ import {
     unwrapExpression,
     writeSites,
     updateStep,
+    variableKind,
     type ObjectMember,
     type PatternSlot,
 } from "../compiler/syntax.js";
@@ -219,6 +225,12 @@ class Frontend {
     private readonly functionValues = new Set<ts.Node>();
     /** `let` bindings of `for` heads: one binding per iteration, which a capturing closure would observe. */
     private readonly loopHeadLocals: { local: IrLocal; node: ts.Node }[] = [];
+    /** The labels a `for` lowered per iteration jumps to: its loop's (break) and its body's (continue). */
+    private readonly jumpRewrites = new Map<
+        ts.Node,
+        { loop: string; body: string }
+    >();
+    private nextLabel = 0;
     private nextLocal = 0;
     private current!: FunctionState;
 
@@ -677,10 +689,7 @@ class Frontend {
             ts.isBreakStatement(statement) ||
             ts.isContinueStatement(statement)
         ) {
-            out.push({
-                kind: ts.isBreakStatement(statement) ? "break" : "continue",
-                ...labelled(statement.label?.text),
-            });
+            out.push(this.jump(statement));
         } else if (ts.isReturnStatement(statement)) {
             out.push({
                 kind: "return",
@@ -942,11 +951,38 @@ class Frontend {
         });
     }
 
+    /**
+     * A break or continue, as written; one to a `for` lowered per iteration
+     * (`perIterationFor`) jumps to its loop's or its body's label.
+     */
+    private jump(
+        statement: ts.BreakStatement | ts.ContinueStatement,
+    ): IrStatement {
+        const binding = jumpBinding(statement);
+        const target =
+            binding && ts.isLabeledStatement(binding)
+                ? labeledBody(binding)
+                : binding;
+        const rewrite = target && this.jumpRewrites.get(target);
+        if (rewrite)
+            return {
+                kind: "break",
+                label: ts.isBreakStatement(statement)
+                    ? rewrite.loop
+                    : rewrite.body,
+            };
+        return {
+            kind: ts.isBreakStatement(statement) ? "break" : "continue",
+            ...labelled(statement.label?.text),
+        };
+    }
+
     private forStatement(
         statement: ts.ForStatement,
         out: IrStatement[],
         label?: string,
     ): void {
+        if (this.perIterationFor(statement, out, label)) return;
         const head: IrStatement[] = [];
         const initializer = statement.initializer;
         if (initializer && ts.isVariableDeclarationList(initializer)) {
@@ -972,6 +1008,185 @@ class Frontend {
         };
         if (head.length === 0) out.push(loop);
         else out.push({ kind: "block", body: { statements: [...head, loop] } });
+    }
+
+    /**
+     * `for (let i = …; test; update) body` whose `let` bindings a closure in
+     * its test, update or body captures: each iteration has bindings of its
+     * own, copied from the previous one's before the update runs. Lowered
+     * as a loop declaring fresh locals from carried ones:
+     *
+     *     declare i_carried = init; declare first = true
+     *     loop L { declare i = i_carried
+     *              if first { first = false } else { update }
+     *              if !test { break L }
+     *              labeled L_body: { body }   (continue → break L_body)
+     *              i_carried = i }
+     *
+     * False, lowering nothing, for any other `for`.
+     */
+    private perIterationFor(
+        statement: ts.ForStatement,
+        out: IrStatement[],
+        label: string | undefined,
+    ): boolean {
+        const list = statement.initializer;
+        if (
+            !list ||
+            !ts.isVariableDeclarationList(list) ||
+            variableKind(list) !== "let" ||
+            !list.declarations.every((declaration) =>
+                ts.isIdentifier(declaration.name),
+            )
+        )
+            return false;
+        const keys = new Set(
+            list.declarations.map(
+                (declaration) =>
+                    declaredSymbol(this.checker, declaration.name)
+                        ?.valueDeclaration,
+            ),
+        );
+        const captured = [
+            statement.condition,
+            statement.incrementor,
+            statement.statement,
+        ].some(
+            (part) =>
+                part !== undefined &&
+                someAnalysisNode(
+                    part,
+                    (node) =>
+                        ts.isFunctionLike(node) &&
+                        someAnalysisNode(
+                            node,
+                            (inner) =>
+                                ts.isIdentifier(inner) &&
+                                keys.has(
+                                    valueSymbolOf(this.checker, inner)
+                                        ?.valueDeclaration,
+                                ),
+                        ),
+                ),
+        );
+        if (!captured) return false;
+        const node = list;
+        const head: IrStatement[] = [];
+        const carriedLocals: { key: ts.Node; carried: IrLocal }[] = [];
+        for (const declaration of list.declarations) {
+            const name = declaration.name;
+            const key =
+                ts.isIdentifier(name) &&
+                declaredSymbol(this.checker, name)?.valueDeclaration;
+            if (!ts.isIdentifier(name) || !key)
+                this.fail(name, "a declaration the checker binds no symbol to");
+            const type = this.checker.getTypeAtLocation(name);
+            // The head's initializers read the carried bindings.
+            const carried = this.newLocal(
+                name.text,
+                declaration,
+                type,
+                false,
+                key,
+            );
+            head.push({
+                kind: "declare",
+                local: carried,
+                ...(declaration.initializer
+                    ? { initializer: this.expression(declaration.initializer) }
+                    : {}),
+            });
+            carriedLocals.push({ key, carried });
+        }
+        // From here on, closures included, the source's bindings are the fresh ones.
+        const pairs = carriedLocals.map(({ key, carried }) => ({
+            carried,
+            fresh: this.newLocal(
+                carried.name,
+                carried.declaration,
+                carried.type,
+                false,
+                key,
+            ),
+        }));
+        const first = this.newLocal(
+            "first",
+            node,
+            this.checker.getBooleanType(),
+        );
+        head.push({
+            kind: "declare",
+            local: first,
+            initializer: this.constant(node, true),
+        });
+        const loopLabel = label ?? `for_${this.nextLabel++}`;
+        const bodyLabel = `for_body_${this.nextLabel++}`;
+        this.jumpRewrites.set(statement, { loop: loopLabel, body: bodyLabel });
+        const body: IrStatement[] = pairs.map(({ carried, fresh }) => ({
+            kind: "declare",
+            local: fresh,
+            initializer: this.read(carried, node),
+        }));
+        if (statement.incrementor)
+            body.push({
+                kind: "if",
+                test: this.read(first, node),
+                then: {
+                    statements: [
+                        {
+                            kind: "expression",
+                            value: this.assignLocal(
+                                first,
+                                node,
+                                this.constant(node, false),
+                            ),
+                        },
+                    ],
+                },
+                otherwise: {
+                    statements: [
+                        {
+                            kind: "expression",
+                            value: this.expression(statement.incrementor),
+                        },
+                    ],
+                },
+            });
+        if (statement.condition)
+            body.push({
+                kind: "if",
+                test: this.at(statement.condition, {
+                    kind: "unary",
+                    operator: "!",
+                    operand: this.expression(statement.condition),
+                }),
+                then: { statements: [{ kind: "break", label: loopLabel }] },
+            });
+        body.push({
+            kind: "labeled",
+            label: bodyLabel,
+            body: this.blockOf(statement.statement),
+        });
+        for (const { carried, fresh } of pairs)
+            body.push({
+                kind: "expression",
+                value: this.assignLocal(carried, node, this.read(fresh, node)),
+            });
+        out.push({
+            kind: "block",
+            body: {
+                statements: [
+                    ...head,
+                    {
+                        kind: "loop",
+                        testAfter: false,
+                        body: { statements: body },
+                        label: loopLabel,
+                    },
+                ],
+            },
+        });
+        return true;
     }
 
     private forEachStatement(
