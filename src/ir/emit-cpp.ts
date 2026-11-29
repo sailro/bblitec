@@ -164,6 +164,10 @@ interface Operand extends Spelled {
     readonly effects: boolean;
     /** Whether it reads nothing a write could change. */
     readonly constant: boolean;
+    /** The local it reads, where it is a local's read. */
+    readonly local?: IrLocal;
+    /** The locals its evaluation assigns. */
+    readonly assigns?: ReadonlySet<IrLocal>;
 }
 
 interface JumpTarget {
@@ -214,11 +218,30 @@ function indent(lines: readonly string[]): string[] {
     return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
 }
 
-/** Whether evaluating the expression may write state (a call, an assignment). */
-function hasEffects(expression: IrExpression): boolean {
+/**
+ * Whether evaluating the expression may write state: a call, an
+ * assignment, a construction; and, where `reads` (the program defines
+ * accessors, whose getters run code), a property or element read.
+ */
+function hasEffects(expression: IrExpression, reads: boolean): boolean {
     let effects = false;
     walker((value) => {
-        if (["call", "new", "assign", "update", "await"].includes(value.kind))
+        if (
+            [
+                "call",
+                "new",
+                "new-intrinsic",
+                "construct",
+                "assign",
+                "update",
+                "delete",
+                "await",
+                "yield",
+                "tagged-template",
+            ].includes(value.kind) ||
+            (reads &&
+                ["property", "element", "super-property"].includes(value.kind))
+        )
             effects = true;
     }).expression(expression);
     return effects;
@@ -274,6 +297,8 @@ class ProgramEmitter {
     /** The library globals read as values, each one namespace-scope function. */
     private readonly globalValues = new Map<string, string>();
     private readonly globalDefinitions: string[] = [];
+    /** Whether the program defines accessors: a property read may then run a getter. */
+    private readonly accessorsDefined: boolean;
     private temporaries = 0;
     private labels = 0;
 
@@ -301,6 +326,20 @@ class ProgramEmitter {
         for (const statement of program.entry.body.statements)
             if (statement.kind === "declare") this.globals.add(statement.local);
         this.findReceivers();
+        let literalAccessors = false;
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                if (
+                    expression.kind === "object-members" &&
+                    expression.members.some(
+                        (member) => member.kind === "accessor",
+                    )
+                )
+                    literalAccessors = true;
+            });
+        this.accessorsDefined =
+            literalAccessors ||
+            program.classes.some((cls) => cls.accessors.size > 0);
     }
 
     public emit(): string {
@@ -1047,15 +1086,19 @@ class ProgramEmitter {
         body: IrBlock,
         label: string | undefined,
         scope: Scope,
+        prelude: readonly string[] = [],
+        skip?: (values: string, index: string) => string,
     ): string[] {
         const values = this.temporary();
         const index = this.temporary();
         return this.withTarget(scope, "loop", label, (target) => [
             "{",
+            ...prelude.map((line) => `${indentUnit}${line}`),
             `${indentUnit}auto ${values} = ${source};`,
             `${indentUnit}for (std::size_t ${index} = 0; ${index} < ${values}.size(); ++${index}) {`,
             ...indent(
                 indent([
+                    ...(skip ? [`if (${skip(values, index)}) continue;`] : []),
                     this.declaration(
                         local,
                         this.convert(
@@ -1088,17 +1131,23 @@ class ProgramEmitter {
         );
     }
 
-    /** `for...in` over the enumerable keys. */
+    /** `for...in` over the enumerable keys, skipping a key deleted before its turn. */
     private forInStatement(
         statement: IrStatement & { kind: "for-in" },
         scope: Scope,
     ): string[] {
+        const object = this.temporary();
         return this.elementLoop(
-            `bbl::ir::for_in_keys(${this.expression(statement.object, "value", scope)})`,
+            `bbl::ir::for_in_keys(${object})`,
             statement.local,
             statement.body,
             statement.label,
             scope,
+            [
+                `const bbl::ir::Value ${object} = ${this.expression(statement.object, "value", scope)};`,
+            ],
+            (values, index) =>
+                `!bbl::ir::still_enumerable(${object}, ${values}[${index}])`,
         );
     }
 
@@ -1239,17 +1288,27 @@ class ProgramEmitter {
                 scope,
             ),
             node: expression.node,
-            effects: hasEffects(expression),
+            effects: hasEffects(expression, this.accessorsDefined),
             constant: isConstant(expression),
         };
     }
 
     private operand(expression: IrExpression, scope: Scope): Operand {
+        const assigns = new Set<IrLocal>();
+        walker((value) => {
+            if (
+                (value.kind === "assign" || value.kind === "update") &&
+                value.target.kind === "local"
+            )
+                assigns.add(value.target.local);
+        }).expression(expression);
         return {
             ...this.spell(expression, scope),
             node: expression.node,
-            effects: hasEffects(expression),
+            effects: hasEffects(expression, this.accessorsDefined),
             constant: isConstant(expression),
+            ...(expression.kind === "local" ? { local: expression.local } : {}),
+            assigns,
         };
     }
 
@@ -1266,11 +1325,26 @@ class ProgramEmitter {
         const reading = operands.filter((operand) => !operand.constant).length;
         if (reading < 2 || !operands.some((operand) => operand.effects))
             return combine(operands.map((operand) => operand.cpp));
-        const names = operands.map((operand) =>
-            operand.constant ? operand.cpp : this.temporary(),
+        // A read of a local no function writes (neither captured nor global)
+        // that no later operand assigns keeps its value: it needs no copy (a
+        // long string's would cost its length).
+        const stable = (operand: Operand, index: number): boolean => {
+            const local = operand.local;
+            return (
+                operand.constant ||
+                (local !== undefined &&
+                    !local.captured &&
+                    !this.globals.has(local) &&
+                    operands
+                        .slice(index + 1)
+                        .every((later) => !later.assigns?.has(local)))
+            );
+        };
+        const names = operands.map((operand, index) =>
+            stable(operand, index) ? operand.cpp : this.temporary(),
         );
         const declarations = operands.flatMap((operand, index) =>
-            operand.constant
+            stable(operand, index)
                 ? []
                 : [`[[maybe_unused]] auto ${names[index]!} = ${operand.cpp};`],
         );
@@ -1349,6 +1423,7 @@ class ProgramEmitter {
                     held: "value",
                 };
             case "has-private":
+                this.publicName(expression.name, node);
                 return {
                     cpp: `bbl::ir::has_private(${this.expression(expression.object, "value", scope)}, ${stringLiteral(expression.name)})`,
                     held: "boolean",
@@ -1361,17 +1436,28 @@ class ProgramEmitter {
                 return refuse(node, "yield is not spelled yet.");
             case "optional-chain":
                 return this.optionalChain(expression.value, kind, scope, node);
-            case "property":
+            case "property": {
                 if (expression.optional)
                     return refuse(
                         node,
                         "An optional link outside its optional chain is not spelled.",
                     );
+                const field = this.staticField(
+                    expression.object,
+                    expression.name,
+                    scope,
+                );
+                if (field)
+                    return {
+                        cpp: this.localName(field),
+                        held: this.localHeld(field),
+                    };
                 return this.propertyRead(
                     this.spell(expression.object, scope),
                     expression.name,
                     node,
                 );
+            }
             case "element": {
                 if (expression.optional)
                     return refuse(
@@ -1494,6 +1580,39 @@ class ProgramEmitter {
     }
 
     /**
+     * `this.name` in a static method or static block: the class's static
+     * field `name` (or its base's), which are globals; undefined elsewhere.
+     */
+    private staticField(
+        object: IrExpression,
+        name: string,
+        scope: Scope,
+    ): IrLocal | undefined {
+        const fn = scope.function;
+        // A static method or block has no owner: its class is its declaration's parent.
+        const owner =
+            fn.owner ??
+            this.program.classes.find(
+                (cls) => cls.declaration === fn.declaration.parent,
+            );
+        if (object.kind !== "this" || !owner) return undefined;
+        const instance =
+            scope.function === owner.construct ||
+            [...owner.methods.values()].includes(scope.function) ||
+            [...owner.accessors.values()].some(
+                (accessor) =>
+                    accessor.get === scope.function ||
+                    accessor.set === scope.function,
+            );
+        if (instance) return undefined;
+        for (let cls: IrClass | undefined = owner; cls; cls = cls.base) {
+            const field = cls.statics.get(name);
+            if (field) return field;
+        }
+        return undefined;
+    }
+
+    /**
      * `object.name`: through the object's shape, with the site's inline
      * cache. The one owner of property reads (a proven single-layout site's
      * direct field access comes here).
@@ -1503,6 +1622,7 @@ class ProgramEmitter {
         name: string,
         node: ts.Node,
     ): Spelled {
+        this.publicName(name, node);
         if (object.held === "string" && name === "length")
             return {
                 cpp: `bbl::js::string_length(${object.cpp})`,
@@ -1515,8 +1635,28 @@ class ProgramEmitter {
     }
 
     /** `object.name = value` (the one owner of property writes), as `propertyRead`. */
-    private propertyWrite(object: string, name: string, value: string): string {
+    private propertyWrite(
+        object: string,
+        name: string,
+        value: string,
+        node: ts.Node,
+    ): string {
+        this.publicName(name, node);
         return `bbl::ir::set(${object}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")});`;
+    }
+
+    /**
+     * Refuses a private name (`#x`): the IR names it as it names a string
+     * key (`o["#x"]`), so a private read that must throw where the object
+     * lacks the field, and that keys and JSON must not see, cannot be told
+     * from a public one.
+     */
+    private publicName(name: string, node: ts.Node): void {
+        if (name.startsWith("#"))
+            refuse(
+                node,
+                "A private field (#name) is not spelled yet: the IR does not tell it from a string key.",
+            );
     }
 
     /** `object[index]`: an array's element directly for a number index. */
@@ -1527,6 +1667,12 @@ class ProgramEmitter {
     ): Spelled {
         const key =
             index.held === "number" ? index.cpp : this.boxed(index, node);
+        // A string held unboxed is indexed in place, not copied into a value.
+        if (object.held === "string" && index.held === "number")
+            return {
+                cpp: `bbl::ir::string_element(${object.cpp}, ${key})`,
+                held: "value",
+            };
         return {
             cpp: `bbl::ir::element(${this.boxed(object, node)}, ${key})`,
             held: "value",
@@ -1551,6 +1697,20 @@ class ProgramEmitter {
                 };
             }
             case "property": {
+                const field = this.staticField(
+                    target.object,
+                    target.name,
+                    scope,
+                );
+                if (field) {
+                    const name = this.localName(field);
+                    return {
+                        prelude: [],
+                        read: name,
+                        write: (value) => `${name} = ${value};`,
+                        held: this.localHeld(field),
+                    };
+                }
                 const holder = this.temporary();
                 return {
                     prelude: [
@@ -1562,7 +1722,7 @@ class ProgramEmitter {
                         node,
                     ).cpp,
                     write: (value) =>
-                        this.propertyWrite(holder, target.name, value),
+                        this.propertyWrite(holder, target.name, value, node),
                     held: "value",
                 };
             }
@@ -2524,7 +2684,11 @@ class ProgramEmitter {
         const cache = this.cache("MethodCache");
         return this.sequenced(
             [
-                { ...receiver, cpp: this.boxed(receiver, node), held: "value" },
+                {
+                    ...receiver,
+                    cpp: `bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${stringLiteral(name)})`,
+                    held: "value",
+                },
                 ...operands,
             ],
             ([object, ...values]) => ({

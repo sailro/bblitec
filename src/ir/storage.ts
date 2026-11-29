@@ -715,8 +715,9 @@ export function analyzeStorage(
     /**
      * Whether an expression may be the undefined of an unchecked read
      * whatever its checked type says: an element read past the end, an
-     * optional chain that stops, an index signature's missing key, and
-     * what passes them on (`??`'s and `||`'s right side, `&&`, a
+     * optional chain that stops, an index signature's missing key, a
+     * property its object lacks, a null or undefined constant, and what
+     * passes them on (`??`'s and `||`'s right side, `&&`, a
      * conditional's arms, an assignment, a local holding one). Such a
      * value is never held unboxed.
      */
@@ -725,9 +726,24 @@ export function analyzeStorage(
             representation(part).kind === "dynamic" &&
             unboxed(representationOf(checker, part.type));
         switch (value.kind) {
+            // A constant null or undefined (a declared field's first value)
+            // holds no number, whatever the type it is given.
+            case "constant":
+                return value.value === null || value.value === undefined;
             case "element":
+            case "optional-chain":
                 return true;
-            case "property":
+            // An object may lack a property its type names (`{} as T`, a
+            // partial record): the read is undefined until the analysis
+            // proves the field present.
+            case "property": {
+                // A string's or an array's length is always a number.
+                const object = representation(value.object).kind;
+                return !(
+                    value.name === "length" &&
+                    (object === "string" || object === "array")
+                );
+            }
             case "call":
                 return value.optional;
             case "local":

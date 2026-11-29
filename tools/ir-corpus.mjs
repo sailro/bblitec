@@ -60,11 +60,12 @@ const message = (error) =>
  */
 function nativeFailure(text) {
     if (/check\.exe failed/.test(text)) {
+        // The failure's status line (an exit code, a timeout), then its stderr.
         const stderr = text.indexOf("stderr:");
         return {
             name: "",
             stage: "run-failed",
-            detail: text.slice(stderr, stderr + 600),
+            detail: `${text.slice(0, text.indexOf("\n"))}\n${text.slice(stderr, stderr + 600)}`,
         };
     }
     const diagnostics = text.match(/\): (?:error|warning)[^\r\n]*/g) ?? [

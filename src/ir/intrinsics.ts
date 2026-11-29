@@ -275,7 +275,13 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ],
     [
         "String.prototype.charCodeAt",
-        stringMethod("string_char_code_at", ["number"], 1, "number"),
+        (call, spelling) => {
+            const [index] = plainArguments(call, spelling, 0, 1);
+            return {
+                cpp: `bbl::ir::string_char_code_at(${receiver(call, spelling, "string")}, ${index ? spelling.number(index) : "0.0"})`,
+                held: "number",
+            };
+        },
     ],
     [
         "String.prototype.indexOf",

@@ -746,8 +746,24 @@ namespace detail {
                       " is not represented.");
 }
 
+/**
+ * A key read on a primitive, an array or a function that none of its own
+ * properties holds: a member of its prototype (`members`) is not
+ * represented; Object.prototype's is its function; any other is undefined.
+ */
+[[nodiscard]] inline Value prototype_read(const char* receiver,
+                                          std::initializer_list<std::string_view> members,
+                                          std::string_view key);
+
 /** What reading an element slot gives: a hole reads undefined. */
 [[nodiscard]] inline Value read_slot(const Value& slot) { return slot.is<Hole>() ? Value() : slot; }
+
+/**
+ * A member of `Object.prototype` read as a value (`o.toString`): its
+ * function, one per name. `toString`, `hasOwnProperty` and `valueOf` run;
+ * calling another refuses.
+ */
+[[nodiscard]] inline Value object_prototype_member(std::string_view key);
 
 /** An array element; past the end or at a hole, undefined. */
 [[nodiscard]] inline Value array_element(const Array<Value>& values, double index) {
@@ -831,7 +847,7 @@ inline void write_class_accessor(const Value& object, const Accessor& accessor,
         if (const auto* method = find_method(target.shape->owner(), key))
             return method_value(*method);
         if (js::object_prototype_has_property(key))
-            detail::unrepresented_member("Object.prototype", key);
+            return detail::object_prototype_member(key);
         return Value();
     }
     if (is_nullish(object))
@@ -841,7 +857,18 @@ inline void write_class_accessor(const Value& object, const Accessor& accessor,
             return Value(js::array_length(*values));
         if (const auto index = detail::index_key(key))
             return detail::array_element(*values, static_cast<double>(*index));
-        detail::unrepresented_member("an array", key);
+        return detail::prototype_read("an array",
+                                      {"at",        "concat",     "copyWithin",     "entries",
+                                       "every",     "fill",       "filter",         "find",
+                                       "findIndex", "findLast",   "findLastIndex",  "flat",
+                                       "flatMap",   "forEach",    "includes",       "indexOf",
+                                       "join",      "keys",       "lastIndexOf",    "map",
+                                       "pop",       "push",       "reduce",         "reduceRight",
+                                       "reverse",   "shift",      "slice",          "some",
+                                       "sort",      "splice",     "toLocaleString", "toReversed",
+                                       "toSorted",  "toSpliced",  "unshift",        "values",
+                                       "with",      "constructor"},
+                                      key);
     }
     if (const auto* text = object.get_if<std::string>()) {
         if (key == "length")
@@ -850,9 +877,57 @@ inline void write_class_accessor(const Value& object, const Accessor& accessor,
             const auto unit = js::string_index(*text, static_cast<double>(*index));
             return unit.has_value() ? Value(*unit) : Value();
         }
-        detail::unrepresented_member("a string", key);
+        return detail::prototype_read("a string",
+                                      {"at",
+                                       "charAt",
+                                       "charCodeAt",
+                                       "codePointAt",
+                                       "concat",
+                                       "endsWith",
+                                       "includes",
+                                       "indexOf",
+                                       "lastIndexOf",
+                                       "localeCompare",
+                                       "match",
+                                       "matchAll",
+                                       "normalize",
+                                       "padEnd",
+                                       "padStart",
+                                       "repeat",
+                                       "replace",
+                                       "replaceAll",
+                                       "search",
+                                       "slice",
+                                       "split",
+                                       "startsWith",
+                                       "substr",
+                                       "substring",
+                                       "toLocaleLowerCase",
+                                       "toLocaleUpperCase",
+                                       "toLowerCase",
+                                       "toString",
+                                       "toUpperCase",
+                                       "trim",
+                                       "trimEnd",
+                                       "trimStart",
+                                       "valueOf",
+                                       "constructor"},
+                                      key);
     }
-    detail::unrepresented_member(object.is<Function>() ? "a function" : "a primitive", key);
+    if (object.is<Function>())
+        return detail::prototype_read(
+            "a function",
+            {"name", "length", "call", "apply", "bind", "toString", "prototype", "constructor"},
+            key);
+    if (object.is<BigInt>())
+        return detail::prototype_read(
+            "a bigint", {"toString", "toLocaleString", "valueOf", "constructor"}, key);
+    if (object.is<bool>())
+        return detail::prototype_read("a boolean", {"toString", "valueOf", "constructor"}, key);
+    return detail::prototype_read("a number",
+                                  {"toExponential", "toFixed", "toLocaleString", "toPrecision",
+                                   "toString", "valueOf", "constructor"},
+                                  key);
 }
 
 namespace detail {
@@ -988,6 +1063,60 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
                                           to_string(object));
 }
 
+/**
+ * A method call's receiver, checked before the arguments run: a call on
+ * null or undefined is a TypeError before them, as JavaScript reads the
+ * method first.
+ */
+[[nodiscard]] inline Value checked_receiver(Value receiver, std::string_view key) {
+    if (is_nullish(receiver))
+        detail::nullish_property(receiver, key, "read");
+    return receiver;
+}
+
+namespace detail {
+/** Text this short is indexed directly; longer text through `utf16_units`. */
+inline constexpr std::size_t short_text = 64;
+
+/**
+ * The UTF-16 units of the long text last indexed: a loop over a long
+ * non-ASCII string reads them instead of counting units from its start each
+ * time. The cache holds the text it was built from and compares it whole.
+ */
+[[nodiscard]] inline const std::u16string& utf16_units(const std::string& text) {
+    thread_local std::string cached_text;
+    thread_local std::u16string cached_units;
+    if (cached_text.size() != text.size() || cached_text != text) {
+        cached_text = text;
+        cached_units = js::string_code_units(text);
+    }
+    return cached_units;
+}
+} // namespace detail
+
+/** `text[index]`: the UTF-16 code unit as a string, undefined out of range. */
+[[nodiscard]] inline Value string_element(const std::string& text, double index) {
+    if (text.size() <= detail::short_text) {
+        const auto unit = js::string_index(text, index);
+        return unit.has_value() ? Value(*unit) : Value();
+    }
+    const auto& units = detail::utf16_units(text);
+    if (!js::array_has_index(units, index))
+        return Value();
+    return Value(js::string_from_code_units(std::u16string(1, units[js::array_index(index)])));
+}
+
+/** `String.prototype.charCodeAt`: NaN out of range. */
+[[nodiscard]] inline double string_char_code_at(const std::string& text, double index) {
+    if (text.size() <= detail::short_text)
+        return js::string_char_code_at(text, index);
+    const double position = js::to_integer_or_infinity(index);
+    const auto& units = detail::utf16_units(text);
+    return js::array_has_index(units, position)
+               ? static_cast<double>(units[js::array_index(position)])
+               : std::numeric_limits<double>::quiet_NaN();
+}
+
 /** `object.key(...arguments)`: a class method or an own property holding a function, through the site's cache. */
 [[nodiscard]] inline Value call_method(const Value& object, std::string_view key,
                                        MethodCache& cache, Array<Value> arguments) {
@@ -1023,6 +1152,50 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
     PropertyCache property;
     return call(get(object, key, property), object, std::move(arguments));
 }
+
+namespace detail {
+[[nodiscard]] inline Value object_prototype_member(std::string_view key) {
+    static std::map<std::string, Value, std::less<>> made;
+    auto found = made.find(key);
+    if (found == made.end())
+        found =
+            made.emplace(
+                    std::string(key),
+                    Value(Function(js::make_closure(
+                        std::tuple<std::string>{std::string(key)},
+                        [](auto& environment, Value self, Array<Value> arguments) -> Value {
+                            const std::string& name = std::get<0>(environment);
+                            if (name == "toString")
+                                return Value(self.is<ObjectRef>() && !is_error(self)
+                                                 ? std::string("[object Object]")
+                                                 : to_string(self));
+                            if (name == "valueOf")
+                                return self;
+                            if (name == "hasOwnProperty") {
+                                const auto* reference = self.get_if<ObjectRef>();
+                                return Value(reference &&
+                                             (*reference)
+                                                 ->shape->find(to_string(argument(arguments, 0)))
+                                                 .has_value());
+                            }
+                            throw Unsupported("Object.prototype." + name + " is not represented.");
+                        }))))
+                .first;
+    return found->second;
+}
+} // namespace detail
+
+namespace detail {
+[[nodiscard]] inline Value prototype_read(const char* receiver,
+                                          std::initializer_list<std::string_view> members,
+                                          std::string_view key) {
+    if (std::find(members.begin(), members.end(), key) != members.end())
+        unrepresented_member(receiver, key);
+    if (js::object_prototype_has_property(key))
+        return object_prototype_member(key);
+    return Value();
+}
+} // namespace detail
 
 // ── object literals, rest, delete, classes as values ────────────────
 
@@ -1432,6 +1605,21 @@ own_keys(const Object& object) {
         return keys;
     }
     return array_of(object_keys(value));
+}
+
+/**
+ * Whether `for...in` still visits `key` of `object` at its turn: a key
+ * deleted after the keys were taken is skipped.
+ */
+[[nodiscard]] inline bool still_enumerable(const Value& object, const Value& key) {
+    const std::string name = to_string(key);
+    if (const auto* reference = object.get_if<ObjectRef>())
+        return (*reference)->shape->find(name).has_value();
+    if (const auto* values = object.get_if<Array<Value>>()) {
+        const auto index = detail::index_key(name);
+        return index && *index < values->size() && !(*values)[*index].is<Hole>();
+    }
+    return true;
 }
 
 // ── JSON.stringify ───────────────────────────────────────────────────
