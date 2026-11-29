@@ -1789,7 +1789,7 @@ class ProgramEmitter {
                 return this.deletion(expression.target, scope, node);
             case "construct": {
                 const target = this.operand(expression.target, scope);
-                const operands = this.dynamicCallArguments(
+                const { operands, array } = this.dynamicCallArguments(
                     expression.arguments,
                     scope,
                     node,
@@ -1804,7 +1804,7 @@ class ProgramEmitter {
                         ...operands,
                     ],
                     ([constructor, ...values]) => ({
-                        cpp: `bbl::ir::construct(${constructor!}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                        cpp: `bbl::ir::construct(${constructor!}, ${array(values)})`,
                         held: "value",
                     }),
                 );
@@ -2954,22 +2954,66 @@ class ProgramEmitter {
         };
     }
 
-    /** Arguments of a dynamic call, boxed in a `bbl::js::Array`. */
+    /**
+     * Arguments of a dynamic call, each boxed, and the `bbl::js::Array`
+     * they make (their values as `sequenced` gives them): a spread
+     * argument's iteration appended in its place.
+     */
     private dynamicCallArguments(
         args: readonly IrArgument[],
         scope: Scope,
         node: ts.Node,
-    ): Operand[] {
-        if (args.some((argument) => argument.spread))
-            return refuse(node, "A spread argument is not spelled yet.");
-        return args.map((argument) => {
+    ): {
+        readonly operands: Operand[];
+        readonly array: (values: readonly string[]) => string;
+    } {
+        const operands = args.map((argument): Operand => {
             const spelled = this.operand(argument.value, scope);
+            const boxed = this.boxed(spelled, node);
             return {
                 ...spelled,
-                cpp: this.boxed(spelled, node),
+                cpp: argument.spread ? this.spreadSnapshot(boxed) : boxed,
                 held: "value",
+                effects: spelled.effects || argument.spread,
             };
         });
+        return {
+            operands,
+            array: (values) =>
+                this.argumentArray(
+                    values.map((cpp, index) => ({
+                        cpp,
+                        spread: args[index]!.spread,
+                    })),
+                ),
+        };
+    }
+
+    /**
+     * A spread argument's values, iterated where it stands: the arguments
+     * after it run after its iteration, as JavaScript evaluates them.
+     */
+    private spreadSnapshot(value: string): string {
+        return `bbl::ir::Value(bbl::ir::collect(${value}))`;
+    }
+
+    /** A call's arguments (each a value's C++) as a `bbl::js::Array`, a spread's iteration appended. */
+    private argumentArray(
+        values: readonly { readonly cpp: string; readonly spread: boolean }[],
+    ): string {
+        if (!values.some((value) => value.spread))
+            return `bbl::js::Array<bbl::ir::Value>{${values.map((value) => value.cpp).join(", ")}}`;
+        const array = this.temporary();
+        return this.immediate(
+            "bbl::js::Array<bbl::ir::Value>",
+            `bbl::js::Array<bbl::ir::Value> ${array}; ${values
+                .map((value) =>
+                    value.spread
+                        ? `bbl::ir::append_spread(${array}, ${value.cpp});`
+                        : `${array}.push_back(${value.cpp});`,
+                )
+                .join(" ")} return ${array};`,
+        );
     }
 
     private call(
@@ -3013,13 +3057,34 @@ class ProgramEmitter {
                           ]
                         : [];
                 const environment = this.environment(fn, scope, node);
+                const result = held(this.resultRepresentation(fn));
+                // Spread arguments bind the parameters from their array, as a dynamic call does.
+                if (expression.arguments.some((argument) => argument.spread)) {
+                    const { operands, array } = this.dynamicCallArguments(
+                        expression.arguments,
+                        scope,
+                        node,
+                    );
+                    const values = this.temporary();
+                    const invoke = `${this.functionNames.get(fn)!}(${[
+                        ...environment,
+                        ...receiver,
+                        ...this.dynamicArguments(fn.parameters, values),
+                    ].join(", ")})`;
+                    return {
+                        cpp: this.immediate(
+                            this.heldType(result),
+                            `bbl::js::Array<bbl::ir::Value> ${values} = ${array(operands.map((operand) => operand.cpp))}; ${result === "void" ? `${invoke};` : `return ${invoke};`}`,
+                        ),
+                        held: result,
+                    };
+                }
                 const { operands, spell } = this.callArguments(
                     fn.parameters,
                     expression.arguments,
                     scope,
                     node,
                 );
-                const result = held(this.resultRepresentation(fn));
                 return this.sequenced(operands, (values) => ({
                     cpp: `${this.functionNames.get(fn)!}(${[...environment, ...receiver, ...spell(values)].join(", ")})`,
                     held: result,
@@ -3059,11 +3124,16 @@ class ProgramEmitter {
                         node,
                         "An error's options (its cause) are not spelled yet.",
                     );
+                if (expression.arguments.some((argument) => argument.spread))
+                    return refuse(
+                        node,
+                        "A spread argument of super() of a library error is not spelled.",
+                    );
                 const [message] = this.dynamicCallArguments(
                     expression.arguments,
                     scope,
                     node,
-                );
+                ).operands;
                 return {
                     cpp: `bbl::ir::construct_error(self, ${message?.cpp ?? "bbl::ir::Value()"})`,
                     held: "void",
@@ -3139,7 +3209,11 @@ class ProgramEmitter {
                 node,
                 `The library method ${receiverKind === "array" ? "Array" : "String"}.prototype.${name} is not spelled yet.`,
             );
-        const operands = this.dynamicCallArguments(args, scope, node);
+        const { operands, array } = this.dynamicCallArguments(
+            args,
+            scope,
+            node,
+        );
         const cache = this.cache("MethodCache");
         return this.sequenced(
             [
@@ -3151,7 +3225,7 @@ class ProgramEmitter {
                 ...operands,
             ],
             ([object, ...values]) => ({
-                cpp: `bbl::ir::call_method(${object!}, ${stringLiteral(name)}, ${cache}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                cpp: `bbl::ir::call_method(${object!}, ${stringLiteral(name)}, ${cache}, ${array(values)})`,
                 held: "value",
             }),
         );
@@ -3219,7 +3293,11 @@ class ProgramEmitter {
         node: ts.Node,
     ): Spelled {
         const name = this.operand(key, scope);
-        const operands = this.dynamicCallArguments(args, scope, node);
+        const { operands, array } = this.dynamicCallArguments(
+            args,
+            scope,
+            node,
+        );
         return this.sequenced(
             [
                 { ...receiver, cpp: this.boxed(receiver, node), held: "value" },
@@ -3227,7 +3305,7 @@ class ProgramEmitter {
                 ...operands,
             ],
             ([object, value, ...values]) => ({
-                cpp: `bbl::ir::call_keyed(${object!}, ${value!}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                cpp: `bbl::ir::call_keyed(${object!}, ${value!}, ${array(values)})`,
                 held: "value",
             }),
         );
@@ -3240,14 +3318,18 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): Spelled {
-        const operands = this.dynamicCallArguments(args, scope, node);
+        const { operands, array } = this.dynamicCallArguments(
+            args,
+            scope,
+            node,
+        );
         return this.sequenced(
             [
                 { ...callee, cpp: this.boxed(callee, node), held: "value" },
                 ...operands,
             ],
             ([function_, ...values]) => ({
-                cpp: `bbl::ir::call(${function_!}, bbl::ir::Value(), bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                cpp: `bbl::ir::call(${function_!}, bbl::ir::Value(), ${array(values)})`,
                 held: "value",
             }),
         );
@@ -3357,9 +3439,13 @@ class ProgramEmitter {
                 node,
                 "A call of the function a private getter returns is not spelled yet.",
             );
-        const operands = this.dynamicCallArguments(args, scope, node);
+        const { operands, array } = this.dynamicCallArguments(
+            args,
+            scope,
+            node,
+        );
         return this.sequenced([boxed, ...operands], ([self, ...values]) => ({
-            cpp: `bbl::ir::private_call(${self!}, ${this.privateNames.get(callee.name)!}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+            cpp: `bbl::ir::private_call(${self!}, ${this.privateNames.get(callee.name)!}, ${array(values)})`,
             held: "value",
         }));
     }
@@ -3479,13 +3565,13 @@ class ProgramEmitter {
                             this.propertyRead(receiver, callee.name, node),
                         );
                         stopsAt(method);
-                        const operands = this.dynamicCallArguments(
+                        const { operands, array } = this.dynamicCallArguments(
                             link.arguments,
                             scope,
                             node,
                         );
                         return as({
-                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${this.boxed(receiver, node)}, bbl::js::Array<bbl::ir::Value>{${operands.map((operand) => operand.cpp).join(", ")}})`,
+                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
                             held: "value",
                         });
                     }
@@ -3540,6 +3626,18 @@ class ProgramEmitter {
     /** What an intrinsic's row spells with: conversions and refusals at `node`. */
     private intrinsicSpelling(node: ts.Node): IntrinsicSpelling {
         return {
+            array: (operands) =>
+                this.argumentArray(
+                    operands.map((operand) => ({
+                        cpp: this.convert(
+                            operand.cpp,
+                            operand.held,
+                            "value",
+                            node,
+                        ),
+                        spread: operand.spread,
+                    })),
+                ),
             convert: (operand, target) =>
                 this.convert(operand.cpp, operand.held, target, node),
             string: (operand) => this.stringOf(operand, node),
@@ -3562,9 +3660,17 @@ class ProgramEmitter {
                 node,
                 `The library operation ${name} is not spelled yet.`,
             );
-        const operands = args.map((argument) =>
-            this.operand(argument.value, scope),
-        );
+        const operands = args.map((argument): Operand => {
+            const spelled = this.operand(argument.value, scope);
+            return argument.spread
+                ? {
+                      ...spelled,
+                      cpp: this.spreadSnapshot(this.boxed(spelled, node)),
+                      held: "value",
+                      effects: true,
+                  }
+                : spelled;
+        });
         const spelling = this.intrinsicSpelling(node);
         const intrinsic = (
             operand: Operand,
@@ -3607,6 +3713,18 @@ class ProgramEmitter {
     ): Spelled {
         const node = expression.node;
         const cls = expression.class;
+        // Spread arguments construct through the class's dynamic construction.
+        if (expression.arguments.some((argument) => argument.spread)) {
+            const { operands, array } = this.dynamicCallArguments(
+                expression.arguments,
+                scope,
+                node,
+            );
+            return {
+                cpp: `${this.constructorNames.get(cls)!}_new(${array(operands.map((operand) => operand.cpp))})`,
+                held: "value",
+            };
+        }
         const { operands, spell } = this.callArguments(
             this.constructorParameters(cls),
             expression.arguments,

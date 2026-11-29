@@ -2449,7 +2449,7 @@ inline void append_spread(Array<Value>& target, const Value& spread) {
 }
 
 /** `Array.prototype.push`: the new length. */
-inline double array_push(const Value& array, std::initializer_list<Value> items) {
+inline double array_push(const Value& array, const Array<Value>& items) {
     auto values = array_of(array);
     for (const auto& item : items)
         values.push_back(item);
@@ -2532,6 +2532,24 @@ inline void array_for_each(const Value array, const Value callback) {
 
 [[nodiscard]] inline Value array_slice(const Value& array, double begin, double end) {
     return Value(js::array_slice(array_of(array), begin, end));
+}
+
+/** `Math.max(...values)` (`Math.min` without `max`): each ToNumber, NaN for any NaN, +0 above -0. */
+[[nodiscard]] inline double math_extremum(const Array<Value>& values, bool max) {
+    double result =
+        max ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
+    bool nan = false;
+    for (const auto& value : values) {
+        const double number = to_number(value);
+        if (std::isnan(number))
+            nan = true;
+        else if (max ? (number > result ||
+                        (number == 0.0 && result == 0.0 && !std::signbit(number)))
+                     : (number < result ||
+                        (number == 0.0 && result == 0.0 && std::signbit(number))))
+            result = number;
+    }
+    return nan ? std::numeric_limits<double>::quiet_NaN() : result;
 }
 
 namespace detail {
@@ -2684,10 +2702,9 @@ array_last_index_of(const Value& array, const Value& search,
         js::array_splice(values, start, std::numeric_limits<double>::infinity(), Array<Value>{}));
 }
 [[nodiscard]] inline Value array_splice(const Value& array, double start, double count,
-                                        std::initializer_list<Value> items = {}) {
+                                        const Array<Value>& items = {}) {
     auto values = array_of(array);
-    return Value(
-        js::array_splice(values, start, std::isnan(count) ? 0.0 : count, Array<Value>(items)));
+    return Value(js::array_splice(values, start, std::isnan(count) ? 0.0 : count, items));
 }
 
 /** `shift`: the first element (undefined for an empty array or a hole). */
@@ -2697,9 +2714,10 @@ array_last_index_of(const Value& array, const Value& search,
 }
 
 /** `unshift(...items)`: the new length. */
-inline double array_unshift(const Value& array, std::initializer_list<Value> items) {
+inline double array_unshift(const Value& array, const Array<Value>& items) {
     auto values = array_of(array);
-    return js::array_unshift(values, items);
+    static_cast<void>(js::array_splice(values, 0.0, 0.0, items));
+    return js::array_length(values);
 }
 
 /** `reverse`: in place, holes mirrored. */
@@ -2762,7 +2780,7 @@ inline void flatten_into(Array<Value>& target, const Value& value, double depth)
 }
 
 /** `concat(...items)`: a new array; an array item's elements (holes kept), another item itself. */
-[[nodiscard]] inline Value array_concat(const Value& array, std::initializer_list<Value> items) {
+[[nodiscard]] inline Value array_concat(const Value& array, const Array<Value>& items) {
     Array<Value> result(array_of(array).begin(), array_of(array).end());
     for (const auto& item : items) {
         if (const auto* values = item.get_if<Array<Value>>())
@@ -2879,7 +2897,7 @@ own_keys(const Object& object) {
 }
 
 /** `Object.assign(target, ...sources)`: each source's enumerable own properties, read and set. */
-inline Value object_assign(const Value target, std::initializer_list<Value> sources) {
+inline Value object_assign(const Value target, const Array<Value>& sources) {
     if (is_nullish(target))
         js::throw_nullish_access("Cannot convert undefined or null to object");
     for (const auto& source : sources) {
