@@ -724,10 +724,17 @@ export function engineReach(
             refuse(node, "A mesh material the engine reach does not know.");
     };
 
-    const expression = (value: IrExpression): Reached | undefined => {
+    const expression = (
+        value: IrExpression,
+        awaited = false,
+    ): Reached | undefined => {
         switch (value.kind) {
             case "view":
-                return expression(value.value);
+                return expression(value.value, awaited);
+            // An await a realm program keeps: the function goes on, in
+            // order, once what it awaits settles.
+            case "await":
+                return expression(value.value, true);
             case "local":
                 return values.get(value.local);
             case "property": {
@@ -739,13 +746,37 @@ export function engineReach(
             case "call": {
                 const name = engineCallName(value);
                 if (name === undefined) {
+                    // The entry wrapper a realm program keeps asynchronous,
+                    // `main().catch(handler)`: `main` runs in order, the
+                    // handler out of order.
+                    const caught =
+                        value.callee.kind === "intrinsic" &&
+                        value.callee.name === "Promise.prototype.catch"
+                            ? value.callee.receiver
+                            : undefined;
+                    const wrapper = caught ?? value;
                     if (
-                        value.callee.kind === "function" &&
-                        value.callee.function === facts.entryWrapper
+                        wrapper.kind === "call" &&
+                        wrapper.callee.kind === "function" &&
+                        wrapper.callee.function === facts.entryWrapper
                     ) {
-                        body(value.callee.function);
+                        body(wrapper.callee.function);
+                        for (const argument of caught ? value.arguments : [])
+                            reachUnordered(argument.value);
                         return undefined;
                     }
+                    // An asynchronous function running engine operations
+                    // goes on after its first await kept; called without
+                    // awaiting it, its caller's operations interleave.
+                    const pending =
+                        value.callee.kind === "function"
+                            ? engineFunctions.pending.get(value.callee.function)
+                            : undefined;
+                    if (pending && !awaited)
+                        refuse(
+                            value.node,
+                            "An asynchronous function running engine operations, called without awaiting it, is not reached yet.",
+                        );
                     // A program function running engine operations, called
                     // here in the order the program runs: followed, its
                     // parameters bound to what its arguments reached.
