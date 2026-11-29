@@ -761,9 +761,13 @@ export function analyzeStorage(
      * value is never held unboxed.
      */
     const mayBeUnchecked = (value: IrExpression): boolean => {
+        // What a part passes on: a null or undefined constant, or a value
+        // held dynamic though its checked type is unboxed.
         const forced = (part: IrExpression): boolean =>
-            representation(part).kind === "dynamic" &&
-            unboxed(representationOf(checker, part.type));
+            (part.kind === "constant" &&
+                (part.value === null || part.value === undefined)) ||
+            (representation(part).kind === "dynamic" &&
+                unboxed(representationOf(checker, part.type)));
         switch (value.kind) {
             // A constant null or undefined (a declared field's first value)
             // holds no number, whatever the type it is given.

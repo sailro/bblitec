@@ -944,12 +944,16 @@ class Frontend {
         const held = this.temporary(part, out);
         return this.at(slot.element, {
             kind: "conditional",
-            test: this.at(slot.element, {
-                kind: "binary",
-                operator: "===",
-                left: this.read(held, slot.element),
-                right: this.constant(slot.element, undefined),
-            }),
+            test: this.at(
+                slot.element,
+                {
+                    kind: "binary",
+                    operator: "===",
+                    left: this.read(held, slot.element),
+                    right: this.constant(slot.element, undefined),
+                },
+                this.checker.getBooleanType(),
+            ),
             then: this.expression(slot.fallback),
             otherwise: this.read(held, slot.element),
         });
@@ -1948,11 +1952,29 @@ class Frontend {
         return { node, type, ...body };
     }
 
+    /**
+     * A constant at `node`, typed as its value is: `node` may be what it
+     * stands in for (a destructuring's element, an enum member's reverse
+     * mapping), whose type is not the constant's.
+     */
     private constant(
         node: ts.Node,
         value: number | string | boolean | bigint | null | undefined,
     ): IrExpression {
-        return this.at(node, { kind: "constant", value });
+        const checker = this.checker;
+        const type =
+            value === undefined
+                ? checker.getUndefinedType()
+                : value === null
+                  ? checker.getNullType()
+                  : typeof value === "number"
+                    ? checker.getNumberType()
+                    : typeof value === "string"
+                      ? checker.getStringType()
+                      : typeof value === "boolean"
+                        ? checker.getBooleanType()
+                        : checker.getBigIntType();
+        return this.at(node, { kind: "constant", value }, type);
     }
 
     private expression(node: ts.Expression): IrExpression {

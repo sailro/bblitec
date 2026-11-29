@@ -10,7 +10,9 @@ import type {
     IrLocal,
     IrStatement,
 } from "../src/ir/model.js";
+import { lowerProgram } from "../src/ir/frontend.js";
 import { analyzeStorage, representationOf } from "../src/ir/storage.js";
+import { walkFunction } from "../src/ir/walk.js";
 
 /** A checked program, and the type of the first node its text names. */
 function checked(source: string) {
@@ -268,4 +270,30 @@ test("a value whose type mixes kinds is dynamic; a nullable object keeps its abs
         result: { kind: "string" },
         absent: "none",
     });
+});
+test("a store of an undefined constant is held dynamic, whatever its place's type", () => {
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `class Counter {
+    readonly id: number;
+    constructor() { this.id = 1; }
+}
+new Counter();
+`,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const stores: string[] = [];
+    for (const fn of ir.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "assign" &&
+                expression.value.kind === "constant" &&
+                expression.value.value === undefined
+            )
+                stores.push(storage.representation(expression).kind);
+        });
+    // The declared field's first value, before the constructor stores 1.
+    assert.deepEqual(stores, ["dynamic"]);
 });

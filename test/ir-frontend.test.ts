@@ -6,6 +6,7 @@ import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerProgram } from "../src/ir/frontend.js";
 import { IrRefusal } from "../src/ir/refusal.js";
 import { printProgram } from "../src/ir/print.js";
+import { walkFunction } from "../src/ir/walk.js";
 import { irCorpusPrograms } from "./language-construct-programs.js";
 
 function lowered(source: string, fileName = "ir-frontend.ts"): string {
@@ -537,6 +538,45 @@ const result = await load();
             "  declare value#1 = await(call(intrinsic(Promise.resolve), constant(1)))",
         ],
     );
+});
+
+test("types each constant as its value, not as the node it stands in for", () => {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `function show([name, size = 2]: [string, number?]): string { return name + size; }
+enum Shape { Box }
+show(["a", 1]);
+`,
+        "ir-frontend.ts",
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const typed = new Set<string>();
+    for (const fn of ir.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "constant")
+                typed.add(
+                    `${String(expression.value)}: ${checker.typeToString(expression.type)}`,
+                );
+            if (
+                expression.kind === "binary" &&
+                expression.right.kind === "constant" &&
+                expression.right.value === undefined
+            )
+                typed.add(
+                    `=== undefined: ${checker.typeToString(expression.type)}`,
+                );
+        });
+    // A destructuring's indices, its default's test, an enum's reverse mapping.
+    for (const expected of [
+        "0: number",
+        "1: number",
+        "undefined: undefined",
+        "=== undefined: boolean",
+        "Box: string",
+    ])
+        assert.ok(
+            typed.has(expected),
+            `${expected} in ${[...typed].join(", ")}`,
+        );
 });
 
 test("runs imported program modules' top levels first, in import order", () => {
