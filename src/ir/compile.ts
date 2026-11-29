@@ -34,9 +34,10 @@ export interface IrCompilation {
 
 /**
  * The compile options the IR pipeline takes: those it follows (the entry's
- * name, its window), and the deployment's public URL, which only asset
- * URLs resolve against and the IR pipeline reaches no asset yet (an asset
- * operation refuses at its site). Any other option refuses.
+ * name, its window), and those only a construct it does not lower yet
+ * reads, which refuses at its site: the deployment's public URL and
+ * public directory (asset URLs and files), the page's search (reads of
+ * `location.search`). Any other option refuses.
  */
 const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
     "fileName",
@@ -44,6 +45,9 @@ const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
     "width",
     "height",
     "publicUrl",
+    "publicDir",
+    "search",
+    "initialSearch",
 ]);
 
 /**

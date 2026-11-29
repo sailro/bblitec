@@ -11,6 +11,7 @@ import {
 } from "../engine-operations.js";
 import { engineCallName, type EngineFacts } from "./engine.js";
 import type {
+    IrBlock,
     IrExpression,
     IrFunction,
     IrLocal,
@@ -94,11 +95,7 @@ export function engineReach(
         args: readonly (Reached | undefined)[],
     ): Reached | undefined => {
         const reached = engineOperation(name);
-        if (!reached)
-            return refuse(
-                call.node,
-                `The engine operation ${name} is not reached by the IR pipeline yet.`,
-            );
+        if (!reached) return refuseUnknownOperation(name, call);
         for (const feature of reached.features)
             reachFeature(feature, call.node);
         if (reached.sceneMesh !== undefined)
@@ -240,7 +237,7 @@ export function engineReach(
         else if (each.kind === "declare") {
             const reached = each.initializer && expression(each.initializer);
             if (reached) values.set(each.local, reached);
-        } else refuseNestedEngine(each);
+        } else refuseNestedEngine({ statements: [each] });
     };
     const body = (fn: IrFunction): void => {
         for (const each of fn.body.statements) statement(each);
@@ -249,7 +246,7 @@ export function engineReach(
     // An engine operation anywhere else runs at a time and a count generation does not follow here.
     for (const fn of program.functions)
         if (fn !== program.entry && fn !== facts.entryWrapper)
-            for (const each of fn.body.statements) refuseNestedEngine(each);
+            refuseNestedEngine(fn.body);
 
     sceneManifest.settle();
 
@@ -286,15 +283,33 @@ export function engineReach(
     };
 }
 
-/** Refuses an engine operation in a place the reach does not follow in order (a loop, a callback, an operand). */
-function refuseNestedEngine(at: IrExpression | IrStatement): void {
+/**
+ * Refuses an engine operation in a place the reach does not follow in
+ * order (a loop, a callback, an operand, an entry wrapper the engine stage
+ * left async); an operation the engine operations lack refuses first, by
+ * its name, since it is what keeps a wrapper async.
+ */
+function refuseNestedEngine(at: IrExpression | IrBlock): void {
+    const calls: { name: string; call: IrExpression }[] = [];
     const visit = (value: IrExpression): void => {
-        if (engineCallName(value) !== undefined)
-            refuse(
-                value.node,
-                "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
-            );
+        const name = engineCallName(value);
+        if (name !== undefined) calls.push({ name, call: value });
     };
     if ("node" in at) walker(visit).expression(at);
-    else walker(visit).block({ statements: [at] });
+    else walker(visit).block(at);
+    for (const { name, call } of calls)
+        if (!engineOperation(name)) refuseUnknownOperation(name, call);
+    const [first] = calls;
+    if (first)
+        refuse(
+            first.call.node,
+            "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
+        );
+}
+
+function refuseUnknownOperation(name: string, call: IrExpression): never {
+    return refuse(
+        call.node,
+        `The engine operation ${name} is not reached by the IR pipeline yet.`,
+    );
 }
