@@ -507,6 +507,45 @@ export function isAbsentTypeofIdentifier(
     );
 }
 
+/** One parsed node's last type answer, and whether a repeated call settled it. */
+interface TypeAnswer {
+    type: ts.Type;
+    settled: boolean;
+}
+
+/** @unjournaled Checkers whose type answers are kept (`programChecker`). */
+const settledCheckers = new WeakSet<ts.TypeChecker>();
+
+/**
+ * The checker of a program the compiler reads: its `getTypeAtLocation`
+ * keeps a parsed node's answer once two calls returned the same type. The
+ * checker then answers from its own caches (flow types, node and symbol
+ * links, interned types), which only grow, so every later call returns that
+ * type too. A node whose answer the checker builds anew on each call (an
+ * object literal's type) keeps being asked, and keeps answering with a new
+ * type. The checker is changed in place, once: every reader of the
+ * program's checker reads the same answers.
+ */
+export function programChecker(program: ts.Program): ts.TypeChecker {
+    const checker = program.getTypeChecker();
+    if (settledCheckers.has(checker)) return checker;
+    settledCheckers.add(checker);
+    const ask = checker.getTypeAtLocation.bind(checker);
+    /** @unjournaled Parsed source is immutable for a checker: settled answers hold for every replay. */
+    const answers = new WeakMap<ts.Node, TypeAnswer>();
+    checker.getTypeAtLocation = (node: ts.Node): ts.Type => {
+        if (!isParsedSource(node)) return ask(node);
+        const known = answers.get(node);
+        if (known?.settled) return known.type;
+        const type = ask(node);
+        if (!known) answers.set(node, { type, settled: false });
+        else if (known.type === type) known.settled = true;
+        else known.type = type;
+        return type;
+    };
+    return checker;
+}
+
 const declaredSymbols = new WeakMap<
     ts.TypeChecker,
     WeakMap<ts.Node, ts.Symbol | undefined>

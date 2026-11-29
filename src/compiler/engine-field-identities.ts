@@ -11,7 +11,12 @@
 import ts from "typescript";
 import { identifiersByName, sourceFileNodes } from "./analysis-walk.js";
 import { pinnedHandleKind } from "./data-types.js";
-import { namedMember, resolvedSymbol, valueSymbolOf } from "./symbols.js";
+import {
+    namedMember,
+    programChecker,
+    resolvedSymbol,
+    valueSymbolOf,
+} from "./symbols.js";
 import {
     isValueReference,
     unwrapExpression,
@@ -35,7 +40,7 @@ export function engineFieldIdentities(
     if (!found)
         identities.set(
             program,
-            (found = new EngineFieldIdentities(program.getTypeChecker(), [
+            (found = new EngineFieldIdentities(programChecker(program), [
                 ...program.getSourceFiles(),
             ])),
         );

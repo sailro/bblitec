@@ -6,6 +6,7 @@ import {
     compilerPackageTypings,
     isBabylonModule,
     pinnedModuleTypingsPath,
+    programChecker,
     pinnedTypingsModule,
 } from "./symbols.js";
 import type { HostPage } from "./types.js";
@@ -21,7 +22,7 @@ import {
 } from "../upstream-source.js";
 import { pinnedModuleTypings } from "../pinned-module-typings.js";
 import { isRelativeSpecifier } from "../typescript-module-specifiers.js";
-import { isParsedSource, specifierSourceName } from "./syntax.js";
+import { specifierSourceName } from "./syntax.js";
 import {
     pinnedProgramExportNames,
     pinnedProgramSources,
@@ -295,38 +296,6 @@ function importedNames(
         return names;
     }
     return bindings.elements.map(specifierSourceName);
-}
-
-/** One parsed node's last type answer, and whether a repeated call settled it. */
-interface TypeAnswer {
-    type: ts.Type;
-    settled: boolean;
-}
-
-/**
- * Keeps `checker`'s `getTypeAtLocation` answer for a parsed node once two
- * calls returned the same type: the checker then answers from its own
- * caches (flow types, node and symbol links, interned types), which only
- * grow, so every later call returns that type too. A node whose answer the
- * checker builds anew on each call (an object literal's type) keeps being
- * asked, and keeps answering with a new type. The checker is changed in
- * place: every reader of the program's checker reads the same answers.
- */
-function keepSettledTypeAnswers(checker: ts.TypeChecker): ts.TypeChecker {
-    const ask = checker.getTypeAtLocation.bind(checker);
-    /** @unjournaled Parsed source is immutable for a checker: settled answers hold for every replay. */
-    const answers = new WeakMap<ts.Node, TypeAnswer>();
-    checker.getTypeAtLocation = (node: ts.Node): ts.Type => {
-        if (!isParsedSource(node)) return ask(node);
-        const known = answers.get(node);
-        if (known?.settled) return known.type;
-        const type = ask(node);
-        if (!known) answers.set(node, { type, settled: false });
-        else if (known.type === type) known.settled = true;
-        else known.type = type;
-        return type;
-    };
-    return checker;
 }
 
 export function createCompilerProgram(
@@ -668,7 +637,7 @@ export function createCompilerProgram(
     const loaderFile = loaderName && program.getSourceFile(loaderName);
     return {
         program,
-        checker: keepSettledTypeAnswers(program.getTypeChecker()),
+        checker: programChecker(program),
         sourceFile,
         localFiles,
         ...(loaderFile ? { loaderFile } : {}),
