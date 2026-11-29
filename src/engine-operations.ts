@@ -206,6 +206,54 @@ export const ENGINE_OPERATIONS = operations({
         result: "light",
         synchronous: true,
     },
+    createHemisphericLight: {
+        lightKind: "hemispheric",
+        features: [lightKindFacts.hemispheric.feature],
+        parameters: [
+            { kind: "vec3", precision: "float" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 0,
+        spell: (engine, [direction, intensity]) =>
+            `bbl::create_hemispheric_light(${engine}, ${direction ?? "bbl::Vec3{0.0f, 1.0f, 0.0f}"}, ${intensity ?? LIGHT_INTENSITY_DEFAULT})`,
+        result: "light",
+        synchronous: true,
+    },
+    createPointLight: {
+        lightKind: "point",
+        features: [lightKindFacts.point.feature],
+        parameters: [
+            { kind: "vec3", precision: "float" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 1,
+        spell: (engine, [position, intensity]) =>
+            `bbl::create_point_light(${engine}, ${position}, ${intensity ?? LIGHT_INTENSITY_DEFAULT})`,
+        result: "light",
+        synchronous: true,
+    },
+    /**
+     * The pinned factory evaluates `Math.cos(angle * 0.5)` while the angle
+     * is still a JavaScript number, then rounds once at its Float32Array
+     * UBO store: the angle crosses the native boundary as a double, since
+     * rounding it first can move the hard cone test by one ULP.
+     */
+    createSpotLight: {
+        lightKind: "spot",
+        features: [lightKindFacts.spot.feature],
+        parameters: [
+            { kind: "vec3", precision: "float" },
+            { kind: "vec3", precision: "float" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "float" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 4,
+        spell: (engine, [position, direction, angle, exponent, intensity]) =>
+            `bbl::create_spot_light(${engine}, ${position}, ${direction}, ${angle}, ${exponent}, ${intensity ?? LIGHT_INTENSITY_DEFAULT})`,
+        result: "light",
+        synchronous: true,
+    },
     addToScene: {
         features: [],
         parameters: [handle("scene"), handle("scene-node")],

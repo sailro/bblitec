@@ -60,20 +60,17 @@ export function compileLightIntrinsic(
             const engine = context.requireDefaultEngine(call);
             const direction = call.arguments[0]
                 ? context.compileVec3(call.arguments[0], "float")
-                : "bbl::Vec3{0.0f, 1.0f, 0.0f}";
+                : undefined;
             const intensity = call.arguments[1]
                 ? context.compileNumber(call.arguments[1], "double")
-                : "1.0f";
-            context.reachFeature(lightKindFacts.hemispheric.feature, call);
-            return {
-                kind: "light",
-                cpp:
-                    `bbl::create_hemispheric_light(` +
-                    `${engine}, ${direction}, ${intensity})`,
-                engineCpp: engine,
-                lightKind: "hemispheric",
-                lightIdentity: {},
-            };
+                : undefined;
+            return createdLight(
+                context,
+                call,
+                "createHemisphericLight",
+                engine,
+                [direction, intensity],
+            );
         }
 
         case "createDirectionalLight": {
@@ -83,19 +80,13 @@ export function compileLightIntrinsic(
             const intensity = call.arguments[1]
                 ? context.compileNumber(call.arguments[1], "double")
                 : undefined;
-            for (const feature of ENGINE_OPERATIONS.createDirectionalLight
-                .features)
-                context.reachFeature(feature, call);
-            return {
-                kind: "light",
-                cpp: ENGINE_OPERATIONS.createDirectionalLight.spell(engine, [
-                    direction,
-                    intensity,
-                ]),
-                engineCpp: engine,
-                lightKind: ENGINE_OPERATIONS.createDirectionalLight.lightKind,
-                lightIdentity: {},
-            };
+            return createdLight(
+                context,
+                call,
+                "createDirectionalLight",
+                engine,
+                [direction, intensity],
+            );
         }
 
         case "createPointLight": {
@@ -104,17 +95,11 @@ export function compileLightIntrinsic(
             const position = context.compileVec3(argumentAt(call, 0), "float");
             const intensity = call.arguments[1]
                 ? context.compileNumber(call.arguments[1], "double")
-                : "1.0f";
-            context.reachFeature(lightKindFacts.point.feature, call);
-            return {
-                kind: "light",
-                cpp:
-                    `bbl::create_point_light(` +
-                    `${engine}, ${position}, ${intensity})`,
-                engineCpp: engine,
-                lightKind: "point",
-                lightIdentity: {},
-            };
+                : undefined;
+            return createdLight(context, call, "createPointLight", engine, [
+                position,
+                intensity,
+            ]);
         }
 
         case "createSpotLight": {
@@ -122,11 +107,6 @@ export function compileLightIntrinsic(
             const engine = context.requireDefaultEngine(call);
             const position = context.compileVec3(argumentAt(call, 0), "float");
             const direction = context.compileVec3(argumentAt(call, 1), "float");
-            // The pinned factory evaluates Math.cos(angle * 0.5) while angle
-            // is still a JavaScript number, then rounds once at its
-            // Float32Array UBO store. Preserve that double through the native
-            // factory boundary; rounding it here can move the hard cone test
-            // by one ULP.
             const angle = context.compileNumber(argumentAt(call, 2), "double");
             const exponent = context.compileNumber(
                 argumentAt(call, 3),
@@ -134,18 +114,14 @@ export function compileLightIntrinsic(
             );
             const intensity = call.arguments[4]
                 ? context.compileNumber(call.arguments[4], "double")
-                : "1.0f";
-            context.reachFeature(lightKindFacts.spot.feature, call);
-            return {
-                kind: "light",
-                cpp:
-                    `bbl::create_spot_light(` +
-                    `${engine}, ${position}, ${direction}, ` +
-                    `${angle}, ${exponent}, ${intensity})`,
-                engineCpp: engine,
-                lightKind: "spot",
-                lightIdentity: {},
-            };
+                : undefined;
+            return createdLight(context, call, "createSpotLight", engine, [
+                position,
+                direction,
+                angle,
+                exponent,
+                intensity,
+            ]);
         }
 
         case "createRectAreaLight": {
@@ -246,4 +222,28 @@ export function compileLightIntrinsic(
         default:
             return undefined;
     }
+}
+
+/** A light an engine operation makes: its spelling, its features, its kind and a fresh identity. */
+function createdLight(
+    context: LightIntrinsicContext,
+    call: ts.CallExpression,
+    name:
+        | "createHemisphericLight"
+        | "createDirectionalLight"
+        | "createPointLight"
+        | "createSpotLight",
+    engine: string,
+    args: readonly (string | undefined)[],
+): Value {
+    const operation = ENGINE_OPERATIONS[name];
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
+    return {
+        kind: "light",
+        cpp: operation.spell(engine, args),
+        engineCpp: engine,
+        lightKind: operation.lightKind,
+        lightIdentity: {},
+    };
 }
