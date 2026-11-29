@@ -841,13 +841,28 @@ test("stored unknown rest callbacks refuse unresolved element storage", () => {
     );
 });
 
+check(
+    "stored-generic-recursion-at-one-instantiation",
+    `
+    interface State{read<T>(value:T,depth:number):T;left<T>(value:T,n:number):T;right<T>(value:T,n:number):T;ready():boolean;}
+    function make():State{return{
+        ready:()=>true,
+        read<T>(value:T,depth:number):T{return depth>0?state.read(value,depth-1):value;},
+        left<T>(value:T,n:number):T{return n>0?state.right(value,n-1):value;},
+        right<T>(value:T,n:number):T{return n>0?state.left(value,n-1):value;},
+    };}
+    const saved:Array<()=>boolean>=[];saved.push(()=>state.ready());const state=make();
+    if(state.read(3,2)!==3||state.left(4,3)!==4||!saved[0]!())throw new Error('recursion at one instantiation');
+`,
+);
+
 test("stored polymorphic recursion and detached receivers refuse", () => {
     const setup = `const saved:Array<()=>boolean>=[];saved.push(()=>state.ready());const state=make();`;
     assert.throws(
         () =>
             compileSource(`
         interface State{read<T>(value:T,depth:number):T;ready():boolean;}
-        function make():State{return{ready:()=>true,read<T>(value:T,depth:number):T{return depth>0?state.read(value,depth-1):value;}};}
+        function make():State{return{ready:()=>true,read<T>(value:T,depth:number):T{return depth>0?state.read([value],depth-1)[0]!:value;}};}
         ${setup}state.read(3,2);
     `),
         /Recursive stored generic functions require an already represented signature/,
@@ -865,7 +880,7 @@ test("stored polymorphic recursion and detached receivers refuse", () => {
         () =>
             compileSource(`
         interface State{left<T>(value:T,n:number):T;right<T>(value:T,n:number):T;ready():boolean;}
-        function make():State{return{ready:()=>true,left<T>(value:T,n:number):T{return n>0?state.right(value,n-1):value;},right<T>(value:T,n:number):T{return n>0?state.left(value,n-1):value;}};}
+        function make():State{return{ready:()=>true,left<T>(value:T,n:number):T{return n>0?state.right([value],n-1)[0]!:value;},right<T>(value:T,n:number):T{return n>0?state.left(value,n-1):value;}};}
         ${setup}state.left(3,2);
     `),
         /Recursive stored generic functions require an already represented signature/,
@@ -947,6 +962,54 @@ test("a stored generic call keeps one signature across replays and refuses one t
         replay(diverging),
         /Stored generic function instantiation does not converge: this call's argument types change identity at every emission\./,
     );
+});
+
+test("a stored generic function's one call under instantiations it does not read is one signature", (t) => {
+    // `move` runs under `P = Mesh` and `P = unknown`; `admit` reads no
+    // `P`, so both calls are one family field.
+    const source = `
+    interface Seat { x: number }
+    interface Preview<P = unknown> {
+        admit?(surface: unknown): Seat | null;
+        show(seat: Seat): void;
+        ignore?(): readonly P[];
+    }
+    interface Controller<P = unknown> {
+        arm(preview: Preview<P>): void;
+        move(x: number): void;
+    }
+    function createController<P = unknown>(): Controller<P> {
+        let current: Preview<P> | null = null;
+        return {
+            arm(preview) { current = preview; },
+            move(x) { const seat = current?.admit?.(x); if (seat) current!.show(seat); },
+        };
+    }
+    interface Mesh { id: number }
+    const log: number[] = [];
+    const meshes = createController<Mesh>();
+    const any = createController();
+    meshes.arm({ admit: (surface) => ({ x: Number(surface) }), show: (seat) => { log.push(seat.x); } });
+    any.arm({ admit: (surface) => ({ x: Number(surface) + 1 }), show: (seat) => { log.push(seat.x); } });
+    meshes.move(3);
+    any.move(3);
+    if (log.join() !== "3,4") throw new Error("two controllers " + log.join());`;
+    runInNewContext(
+        ts.transpileModule(source, {
+            compilerOptions: { target: ts.ScriptTarget.ES2022 },
+        }).outputText,
+    );
+    const { cpp } = compileSource(source, {
+        fileName: "one-generic-call-signature.ts",
+    });
+    const table = /struct GenericFunction\w*Data \{([^}]*)\}/.exec(cpp)?.[1];
+    assert.deepEqual(table?.match(/ call_\d+;/g), [" call_0;"]);
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
+    }
+    runGeneratedProgram(tools, "generic-function-storage/one-call", cpp);
 });
 
 test("generic callback tables trace cycles and retain selected invocations", (t) => {

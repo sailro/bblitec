@@ -7736,9 +7736,10 @@ export class DataTypeRegistry {
      * The substitutions in force that `signatures` and `types` read: each
      * frame keeps the type parameters they mention
      * (`substitutionsMentioned`), and those the arguments bound to them
-     * mention in turn. A stored generic function's family takes its frames
-     * here: instantiations that differ only elsewhere are one family, so
-     * records holding the function under either keep one layout.
+     * mention in turn. A stored generic function's family and each call in
+     * it take their frames here: instantiations that differ only elsewhere
+     * are one family and one call, so records holding the function under
+     * either keep one layout.
      */
     private typeArgumentFramesRead(
         signatures: readonly ts.Signature[],
@@ -8089,7 +8090,19 @@ export class DataTypeRegistry {
             arguments: arguments_,
             parameters,
             ...(restArguments ? { restArguments } : {}),
-            frames: this.typeArgumentFrames(),
+            frames: this.typeArgumentFramesRead(
+                callSignatures(
+                    this.checker,
+                    this.checker.getTypeAtLocation(call.expression),
+                    "exact",
+                ),
+                [
+                    this.checker.getTypeAtLocation(declaration),
+                    ...arguments_,
+                    ...parameters,
+                    ...(restArguments ?? []),
+                ],
+            ),
             ancestors: this.genericFunctionAncestors,
             site: call,
         };
@@ -8135,7 +8148,13 @@ export class DataTypeRegistry {
             family: generic.family,
             arguments: [],
             parameters,
-            frames: this.typeArgumentFrames(),
+            frames: this.typeArgumentFramesRead(
+                [generic.signature],
+                [
+                    this.checker.getTypeAtLocation(generic.declaration),
+                    ...parameters,
+                ],
+            ),
             ancestors: this.genericFunctionAncestors,
             site: node,
         };
