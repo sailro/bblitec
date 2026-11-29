@@ -496,6 +496,26 @@ export function fieldLocation(
 }
 
 /**
+ * The value kind a field rule stores for `owner.property` (`number`,
+ * `color4`, ...), where one claims it; IR engine emission spells a store's
+ * value by it.
+ */
+export function fieldValueKind(
+    owner: string,
+    property: string,
+): string | undefined {
+    for (const rule of propertyRules)
+        if (
+            rule.owner === owner &&
+            rule.property === property &&
+            ("record" in rule || "field" in rule) &&
+            "value" in rule
+        )
+            return rule.value;
+    return undefined;
+}
+
+/**
  * The collection an expression names, or undefined when it names none — so
  * the caller can fall through to the plain-data and static-literal paths.
  */

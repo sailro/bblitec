@@ -1,13 +1,25 @@
 import type ts from "typescript";
 import type { HandleKind } from "../compiler/data-types/model.js";
 import { handleCppType } from "../compiler/data-types/handles.js";
-import { fieldLocation } from "../compiler/properties.js";
-import { lightProperties } from "../compiler/assignments.js";
+import { fieldLocation, fieldValueKind } from "../compiler/properties.js";
+import {
+    directPropertyPrecision,
+    lightProperties,
+    lightSetter,
+    lightSetterCpp,
+    materialColorArray,
+    materialColorArrayCpp,
+} from "../compiler/assignments.js";
+import {
+    meshTransformSetCpp,
+    sceneNodeTransformDescriptor,
+} from "../scene-node-transform-descriptor.js";
 import { recordAt } from "../compiler/record-access.js";
 import {
     lightKindFacts,
     lightKinds,
     type LightKind,
+    type Value,
 } from "../compiler/types.js";
 import { doubleLiteral, floatLiteral } from "../cpp-literals.js";
 import {
@@ -54,6 +66,13 @@ export interface EngineEmission {
         value: EngineOperand,
         node: ts.Node,
     ): string;
+    /** `object.<vector>.set(...)` on a handle-held object, as statements. */
+    vectorSet(
+        object: EngineOperand,
+        vector: string,
+        args: readonly EngineOperand[],
+        node: ts.Node,
+    ): readonly string[];
 }
 
 /** An operand as emission holds it: its C++, its IR expression, its handle kind when it holds one. */
@@ -137,25 +156,123 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
             if (object.handle === "light") {
                 const kind = lightKind(object.expression);
+                const light: Value | undefined = kind && {
+                    kind: "light",
+                    cpp: object.cpp,
+                    lightKind: kind,
+                };
+                // An accessor the pin installs (a spot's `angle`): its setter.
+                const setter = light && lightSetter(light, name, "scalar");
+                if (setter)
+                    return lightSetterCpp(
+                        setter,
+                        options.engine,
+                        object.cpp,
+                        spellArgument(
+                            { kind: "number", precision: "double" },
+                            value,
+                            name,
+                        ),
+                    );
                 const assignment = kind && lightProperties[kind][name];
-                if (assignment && assignment.valueKind === "color3")
-                    return `${recordAt(`${options.engine}.${assignment.collection}`, object.cpp)}.${assignment.nativeProperty} = ${spellArgument({ kind: "color3" }, value, name)};`;
+                if (assignment) {
+                    const place = `${recordAt(`${options.engine}.${assignment.collection}`, object.cpp)}.${assignment.nativeProperty}`;
+                    return `${place} = ${spellArgument(
+                        assignment.valueKind === "color3"
+                            ? { kind: "color3" }
+                            : {
+                                  kind: "number",
+                                  precision:
+                                      directPropertyPrecision(assignment),
+                              },
+                        value,
+                        name,
+                    )};`;
+                }
             }
+            const colorArray =
+                object.handle === "material"
+                    ? materialColorArray(name)
+                    : undefined;
+            if (colorArray)
+                return materialColorArrayCpp(
+                    colorArray,
+                    options.engine,
+                    object.cpp,
+                    `bbl::js::Array<double>{${knownNumbers(
+                        value,
+                        colorArray.channels,
+                        name,
+                    )
+                        .map(doubleLiteral)
+                        .join(", ")}}`,
+                );
             const location =
                 object.handle &&
-                fieldLocation(
-                    object.handle,
-                    name,
-                    object.cpp,
-                    options.engine,
-                    true,
-                );
-            if (!location)
+                fieldLocation(object.handle, name, object.cpp, options.engine);
+            const valueKind =
+                object.handle && fieldValueKind(object.handle, name);
+            const parameter: EngineArgument | undefined =
+                valueKind === "number"
+                    ? { kind: "number", precision: "double" }
+                    : valueKind === "color3"
+                      ? { kind: "color3" }
+                      : valueKind === "color4"
+                        ? { kind: "color4" }
+                        : undefined;
+            if (!location || !parameter)
                 return refuse(
                     node,
                     `A store to the engine property ${name} of a ${object.handle ?? "value"} is not spelled yet.`,
                 );
-            return `${location} = ${spellArgument({ kind: "number", precision: "double" }, value, name)};`;
+            return `${location} = ${spellArgument(parameter, value, name)};`;
+        },
+        vectorSet: (object, vector, args, node) => {
+            const transform = sceneNodeTransformDescriptor(vector);
+            const components = (
+                count: number,
+                precision: "float" | "double",
+            ): string[] => {
+                if (args.length !== count)
+                    refuse(node, `${vector}.set takes ${count} numbers.`);
+                return args.map((arg) =>
+                    spellArgument({ kind: "number", precision }, arg, vector),
+                );
+            };
+            if (object.handle === "mesh" && transform)
+                return meshTransformSetCpp(
+                    transform,
+                    options.engine,
+                    object.cpp,
+                    components(
+                        transform.components.length,
+                        transform.precision,
+                    ),
+                );
+            const kind =
+                object.handle === "light"
+                    ? lightKind(object.expression)
+                    : undefined;
+            const setter =
+                kind &&
+                lightSetter(
+                    { kind: "light", cpp: object.cpp, lightKind: kind },
+                    vector,
+                    "vector",
+                );
+            if (setter)
+                return [
+                    lightSetterCpp(
+                        setter,
+                        options.engine,
+                        object.cpp,
+                        `bbl::Vec3{${components(3, "float").join(", ")}}`,
+                    ),
+                ];
+            return refuse(
+                node,
+                `${vector}.set on a ${object.handle ?? "value"} is not spelled yet.`,
+            );
         },
     };
 }
@@ -189,6 +306,15 @@ function spellArgument(
             return parameter.precision === "float"
                 ? `static_cast<float>(${operand.cpp})`
                 : operand.cpp;
+        }
+        case "color4": {
+            const lanes = colorLanes(generationValue(operand.expression));
+            if (!lanes)
+                return refuse(
+                    node,
+                    `${operation} takes an { r, g, b, a } colour generation knows here.`,
+                );
+            return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;
         }
         case "vec3":
         case "color3": {
@@ -277,6 +403,44 @@ function optionSpellings(
         );
     }
     return (name) => spelled.get(name);
+}
+
+/** An `{ r, g, b, a }` colour's lanes, or a four-number list's. */
+function colorLanes(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+): readonly number[] | undefined {
+    if (value === UNKNOWN_AT_GENERATION || value === null) return undefined;
+    if (typeof value !== "object") return undefined;
+    const lanes: readonly GenerationValue[] = isLaneList(value)
+        ? value
+        : [value.r, value.g, value.b, value.a];
+    const numbers = lanes.filter((lane) => typeof lane === "number");
+    return lanes.length === 4 && numbers.length === 4 ? numbers : undefined;
+}
+
+/** A list of `count` numbers generation knows; refuses another value. */
+function knownNumbers(
+    operand: EngineOperand,
+    count: number,
+    property: string,
+): readonly number[] {
+    const value = generationValue(operand.expression);
+    if (
+        value !== UNKNOWN_AT_GENERATION &&
+        value !== null &&
+        typeof value === "object" &&
+        isLaneList(value) &&
+        value.length === count
+    ) {
+        const numbers = value.filter(
+            (lane): lane is number => typeof lane === "number",
+        );
+        if (numbers.length === count) return numbers;
+    }
+    return refuse(
+        operand.expression.node,
+        `${property} takes a list of ${count} numbers generation knows here.`,
+    );
 }
 
 /** A two-lane value's lanes. */

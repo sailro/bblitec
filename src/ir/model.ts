@@ -14,8 +14,12 @@ import type { HandleKind } from "../compiler/data-types/model.js";
 export interface IrProgram {
     /** The entry module's top level, run once, as a function with no parameters. */
     readonly entry: IrFunction;
-    /** Every function and method the program defines, the entry included. */
-    readonly functions: readonly IrFunction[];
+    /**
+     * Every function and method the program defines, the entry included.
+     * The engine stage removes those only a browser handler it erased
+     * reached (`src/ir/engine.ts`).
+     */
+    functions: readonly IrFunction[];
     readonly classes: readonly IrClass[];
     /** Every object layout a creation site defines: literals, classes, closures' environments. */
     readonly layouts: readonly IrLayout[];

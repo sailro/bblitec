@@ -30,6 +30,7 @@ export type EngineArgument =
     | { readonly kind: "number"; readonly precision: "float" | "double" }
     | { readonly kind: "vec3"; readonly precision: "float" | "double" }
     | { readonly kind: "color3" }
+    | { readonly kind: "color4" }
     | {
           readonly kind: "options";
           readonly options: SpelledOptions;

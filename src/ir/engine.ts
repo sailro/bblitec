@@ -248,9 +248,65 @@ function settleEntryWrapper(
             );
         fn.returnType = awaited;
         statements[index] = { kind: "expression", value: call };
+        // The handler reported the wrapper's rejection in the browser; the
+        // native uncaught-error report stands in, so its functions go.
+        if (value !== call) dropUnreachedFunctions(program, value);
         return { function: fn, settled };
     }
     return undefined;
+}
+
+/**
+ * Removes the functions `dropped` (an expression the stage took out of
+ * the program) referenced that the entry no longer reaches.
+ */
+function dropUnreachedFunctions(
+    program: IrProgram,
+    dropped: IrExpression,
+): void {
+    const referenced =
+        (visit: (each: IrExpression) => void) => (expression: IrExpression) => {
+            if (expression.kind === "closure") visit(expression);
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function"
+            )
+                visit(expression);
+        };
+    const functionOf = (expression: IrExpression): IrFunction | undefined =>
+        expression.kind === "closure"
+            ? expression.function
+            : expression.kind === "call" &&
+                expression.callee.kind === "function"
+              ? expression.callee.function
+              : undefined;
+    const reach = (from: IrFunction[], seen: Set<IrFunction>): void => {
+        for (let fn = from.pop(); fn; fn = from.pop()) {
+            if (seen.has(fn)) continue;
+            seen.add(fn);
+            walkFunction(
+                fn,
+                referenced((expression) => {
+                    const target = functionOf(expression);
+                    if (target) from.push(target);
+                }),
+            );
+        }
+    };
+    const kept = new Set<IrFunction>();
+    reach([program.entry], kept);
+    const handlers: IrFunction[] = [];
+    walker(
+        referenced((expression) => {
+            const target = functionOf(expression);
+            if (target) handlers.push(target);
+        }),
+    ).expression(dropped);
+    const gone = new Set<IrFunction>();
+    reach(handlers, gone);
+    program.functions = program.functions.filter(
+        (fn) => kept.has(fn) || !gone.has(fn),
+    );
 }
 
 /** Whether anything but `call` reaches `fn`: another call, a closure of it. */

@@ -1,3 +1,5 @@
+import { recordAt } from "./compiler/record-access.js";
+
 /**
  * One public SceneNode transform lane and all native spellings derived from it.
  *
@@ -98,6 +100,28 @@ export function sceneNodeTransformDescriptor(
     return SCENE_NODE_TRANSFORMS.find(
         (descriptor) => descriptor.sourceProperty === sourceProperty,
     );
+}
+
+/**
+ * `mesh.<lane>.set(...)`: the native statements writing a mesh's lane,
+ * its components spelled at the lane's precision. A lane with a mesh
+ * setter goes through it; another is a record store and the world-matrix
+ * state's `markLocalDirty`, pushed through the subtree the parent setter
+ * registered.
+ */
+export function meshTransformSetCpp(
+    transform: SceneNodeTransformDescriptor,
+    engine: string,
+    mesh: string,
+    components: readonly string[],
+): string[] {
+    const vector = `${transform.cppType}{${components.join(", ")}}`;
+    if (transform.meshSetter)
+        return [`bbl::${transform.meshSetter}(${engine}, ${mesh}, ${vector});`];
+    return [
+        `${recordAt(`${engine}.meshes`, mesh)}.${transform.nativeField} = ${vector};`,
+        `bbl::mark_mesh_dirty(${engine}, ${mesh});`,
+    ];
 }
 
 export function isTrsVectorName(
