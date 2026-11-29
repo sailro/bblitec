@@ -761,6 +761,41 @@ test("a shared body's returned record demands every field's engine owner in one 
     assert.equal(report.passes, 2);
 });
 
+test("a shared body's returned record demands its nested records' engine owners in one replay", () => {
+    // `makeSection` returns records whose fields are records of elements:
+    // the return check takes every level's owners at once, not one level
+    // per pass.
+    const source = `
+        type Section = ReturnType<typeof makeSection>;
+        let shown = 0;
+        export function show(section: Section): void { if (section.head.root.isConnected) shown++; }
+        export function makeSection(key: string): { head: { root: HTMLElement; label: HTMLElement }; body: { content: HTMLElement; actions: HTMLElement } } {
+            const root = document.createElement("section");
+            const label = document.createElement("h3");
+            const content = document.createElement("div");
+            const actions = document.createElement("div");
+            content.appendChild(actions);
+            root.append(label, content);
+            label.textContent = key;
+            return { head: { root, label }, body: { content, actions } };
+        }
+        export function mount(host: HTMLElement): void {
+            const video = makeSection("video");
+            const path = makeSection("path");
+            host.append(video.head.root, path.head.root);
+            show(video);
+        }
+        mount(document.body);
+        console.log(shown);
+    `;
+    const { report } = surveySource(source, {
+        fileName: resolve("survey-returned-nested-owners.ts"),
+    });
+    assert.deepEqual(report.refusals, [], listed(report));
+    assert.equal(report.complete, true);
+    assert.equal(report.passes, 2);
+});
+
 test("a refused value return is the calling statement's refusal", () => {
     // `pick` refuses inside its return; the survey must not hand `chosen` a
     // hole, so its declaration refuses at the one site inside `pick`. Its

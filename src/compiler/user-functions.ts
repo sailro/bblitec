@@ -309,14 +309,46 @@ function carriesCapturedEngineOwner(
     return result;
 }
 
-/** Every returned engine-scoped handle must have a matching owned storage lane. */
+/**
+ * Every returned engine-scoped handle must have a matching owned storage
+ * lane. One replay takes the engine owner of every field carrying one, at
+ * every level of the returned value (`requireEngineFieldsStorage`), before
+ * any is checked.
+ */
 function storesReturnedOwners(
     context: UserFunctionContext,
     value: Value,
     type: DataType,
     node: ts.Node,
-    seen = new Map<Value, Set<string>>(),
-    owners = new Map<Value, boolean>(),
+): boolean {
+    const fields: DataStructField[] = [];
+    const stored = returnedOwnersStored(
+        context,
+        value,
+        type,
+        node,
+        fields,
+        new Map(),
+        new Map(),
+    );
+    context.dataTypes.requireEngineFieldsStorage(fields, () => node);
+    return stored;
+}
+
+/**
+ * Whether the returned `value` stores each engine-scoped handle it carries
+ * in an owned lane of `type`, adding to `fields` every struct field
+ * carrying one: a level whose members are all stored walks each of them,
+ * so the fields of every level are found in one walk.
+ */
+function returnedOwnersStored(
+    context: UserFunctionContext,
+    value: Value,
+    type: DataType,
+    node: ts.Node,
+    fields: DataStructField[],
+    seen: Map<Value, Set<string>>,
+    owners: Map<Value, boolean>,
 ): boolean {
     if (!carriesCapturedEngineOwner(value, owners)) return true;
     const key = dataTypeKey(type);
@@ -324,105 +356,78 @@ function storesReturnedOwners(
     if (types.has(key)) return true;
     types.add(key);
     seen.set(value, types);
+    const stores = (member: Value, memberType: DataType): boolean =>
+        returnedOwnersStored(
+            context,
+            member,
+            memberType,
+            node,
+            fields,
+            seen,
+            owners,
+        );
+    // Each member is walked, one not stored included, for its fields.
+    const all = (answers: readonly boolean[]): boolean =>
+        answers.every(Boolean);
     switch (type.kind) {
         case "handle":
             return type.ownedEngine === true && type.handle === value.kind;
         case "optional":
         case "tagged":
-            return storesReturnedOwners(
-                context,
-                value,
-                type.inner,
-                node,
-                seen,
-                owners,
-            );
+            return stores(value, type.inner);
         case "union":
             return (
                 isHandleKind(value.kind) &&
-                type.members.some((member) =>
-                    storesReturnedOwners(
-                        context,
-                        value,
-                        member,
-                        node,
-                        seen,
-                        owners,
-                    ),
-                )
+                type.members.some((member) => stores(value, member))
             );
         case "struct": {
             if (!value.recordProperties) return false;
-            const fields = context.dataTypes.structFields(
+            const declared = context.dataTypes.structFields(
                 type.name,
                 node,
                 "accessors",
             );
-            // The fields of the members carrying an owner, up to the first
-            // without a stored one: one replay takes each field's engine
-            // owner (`requireEngineFieldsStorage`) before any is checked.
+            // The members carrying an owner, up to the first without a
+            // stored field.
             const stored: [Value, DataStructField][] = [];
             let unstored = false;
             for (const [name, member] of Object.entries(
                 value.recordProperties,
             )) {
                 if (!carriesCapturedEngineOwner(member, owners)) continue;
-                const field = fields.find((field) => field.sourceName === name);
+                const field = declared.find(
+                    (field) => field.sourceName === name,
+                );
                 if (!field || field.accessor) {
                     unstored = true;
                     break;
                 }
                 stored.push([member, field]);
             }
-            context.dataTypes.requireEngineFieldsStorage(
-                stored.map(([, field]) => field),
-                () => node,
-            );
+            fields.push(...stored.map(([, field]) => field));
             return (
                 !unstored &&
-                stored.every(([member, field]) =>
-                    storesReturnedOwners(
-                        context,
-                        member,
-                        field.type,
-                        node,
-                        seen,
-                        owners,
-                    ),
-                )
+                all(stored.map(([member, field]) => stores(member, field.type)))
             );
         }
         case "product":
             return (
-                value.tupleElements?.every((member, index) => {
-                    const field = type.elements[index];
-                    return (
-                        field !== undefined &&
-                        storesReturnedOwners(
-                            context,
-                            member,
-                            field,
-                            node,
-                            seen,
-                            owners,
-                        )
-                    );
-                }) ?? false
+                value.tupleElements !== undefined &&
+                all(
+                    value.tupleElements.map((member, index) => {
+                        const element = type.elements[index];
+                        return element !== undefined && stores(member, element);
+                    }),
+                )
             );
         case "vector":
-        case "span":
+        case "span": {
+            const elements = value.tupleElements ?? value.staticElements;
             return (
-                (value.tupleElements ?? value.staticElements)?.every((member) =>
-                    storesReturnedOwners(
-                        context,
-                        member,
-                        type.element,
-                        node,
-                        seen,
-                        owners,
-                    ),
-                ) ?? false
+                elements !== undefined &&
+                all(elements.map((member) => stores(member, type.element)))
             );
+        }
         default:
             return false;
     }
