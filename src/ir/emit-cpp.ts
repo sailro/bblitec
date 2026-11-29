@@ -40,6 +40,7 @@ import type {
     IrLogicalOperator,
     IrParameter,
     IrPlace,
+    IrPrivateName,
     IrProgram,
     IrRepresentation,
     IrStatement,
@@ -296,6 +297,11 @@ class ProgramEmitter {
     private readonly caches: string[] = [];
     /** The library globals read as values, each one namespace-scope function. */
     private readonly globalValues = new Map<string, string>();
+    /** The classes' private names, each a `bbl::ir::PrivateName`; a method read as a value has a `bbl::ir::Method` too. */
+    private readonly privateNames = new Map<IrPrivateName, string>();
+    private readonly privateMethodValues = new Set<IrPrivateName>();
+    /** The stores that define a private field: its class's constructor's (a static one's declaration's) first. */
+    private readonly privateDefinitions = new Set<IrPlace>();
     private readonly globalDefinitions: string[] = [];
     /** Whether the program defines accessors: a property read may then run a getter. */
     private readonly accessorsDefined: boolean;
@@ -331,6 +337,7 @@ class ProgramEmitter {
         for (const statement of program.entry.body.statements)
             if (statement.kind === "declare") this.globals.add(statement.local);
         this.findReceivers();
+        this.findPrivateNames();
         let literalAccessors = false;
         for (const fn of program.functions)
             walkFunction(fn, (expression) => {
@@ -398,6 +405,7 @@ class ProgramEmitter {
             ),
             "",
             ...classes.flatMap((cls) => this.classDefinition(cls)),
+            ...classes.flatMap((cls) => this.privateDefinitionsOf(cls)),
             ...definitions.flat(),
             "} // namespace bbl_program",
             "",
@@ -722,6 +730,100 @@ class ProgramEmitter {
                 this.program.entry.declaration,
                 "`this` at a module's top level is undefined; it is not spelled.",
             );
+    }
+
+    /**
+     * Names each private name, finds the methods read as values, and the
+     * store defining each field: the first in its class's constructor
+     * (`this.#x`), or in the function declaring the class (`C.#x`, static).
+     */
+    private findPrivateNames(): void {
+        const byDeclaration = new Map<ts.Node, IrFunction>(
+            this.program.functions.map((fn) => [fn.declaration, fn]),
+        );
+        const declaring = (cls: IrClass): IrFunction | undefined => {
+            for (let at = cls.declaration.parent; at; at = at.parent) {
+                const fn = byDeclaration.get(at);
+                if (fn) return fn;
+            }
+            return undefined;
+        };
+        for (const cls of this.program.classes) {
+            for (const name of cls.privates)
+                this.privateNames.set(
+                    name,
+                    `private_${cls.id}_${name.static ? "static_" : ""}${identifier(name.name.slice(1))}`,
+                );
+            const fields = cls.privates.filter(
+                (name) => name.member.kind === "field",
+            );
+            if (fields.length === 0) continue;
+            const defined = new Set<IrPrivateName>();
+            const define = (fn: IrFunction | undefined, statics: boolean) => {
+                if (!fn) return;
+                walkFunction(fn, (expression) => {
+                    if (
+                        expression.kind !== "assign" ||
+                        expression.target.kind !== "private"
+                    )
+                        return;
+                    const target = expression.target;
+                    const name = target.name;
+                    if (
+                        name.class !== cls ||
+                        name.static !== statics ||
+                        name.member.kind !== "field" ||
+                        defined.has(name) ||
+                        target.object.kind !== (statics ? "class" : "this")
+                    )
+                        return;
+                    defined.add(name);
+                    this.privateDefinitions.add(target);
+                });
+            };
+            define(cls.construct, false);
+            define(declaring(cls), true);
+            for (const name of fields)
+                if (!defined.has(name))
+                    refuse(
+                        cls.declaration,
+                        `The store defining ${cls.name}'s ${name.name} is not found.`,
+                    );
+        }
+        for (const fn of this.program.functions)
+            walkFunction(fn, (expression) => {
+                if (
+                    expression.kind === "private" &&
+                    expression.name.member.kind === "method"
+                )
+                    this.privateMethodValues.add(expression.name);
+            });
+    }
+
+    /** A class's private names, and the method value of each private method read as one. */
+    private privateDefinitionsOf(cls: IrClass): string[] {
+        return cls.privates.flatMap((name) => {
+            const spelled = this.privateNames.get(name)!;
+            const lines = [
+                `inline const bbl::ir::PrivateName ${spelled}{${stringLiteral(name.name)}, &${this.classNames.get(cls)!}, ${name.static}, bbl::ir::PrivateName::Member::${name.member.kind}};`,
+            ];
+            if (
+                name.member.kind !== "method" ||
+                !this.privateMethodValues.has(name)
+            )
+                return lines;
+            const fn = name.member.function;
+            if (this.cellCaptures(fn).length > 0 || !this.withSelf.has(fn))
+                refuse(
+                    fn.declaration,
+                    "A private method read as a value that captures a local or takes no receiver is not spelled yet.",
+                );
+            return [
+                ...lines,
+                ...this.methodThunk(fn),
+                `inline const bbl::ir::Method ${spelled}_method{${stringLiteral(name.name)}, &${this.functionNames.get(fn)!}_thunk};`,
+            ];
+        });
     }
 
     /** Whether the function's `this` is its creator's (an arrow function's). */
@@ -1435,11 +1537,21 @@ class ProgramEmitter {
                     held: "value",
                 };
             case "has-private":
-                return refuse(node, "A private name check is not spelled yet.");
+                return {
+                    cpp: `bbl::ir::has_private(${this.expression(expression.object, "value", scope)}, ${this.privateNames.get(expression.name)!})`,
+                    held: "boolean",
+                };
             case "private":
-                return refuse(
+                if (expression.optional)
+                    return refuse(
+                        node,
+                        "An optional link outside its optional chain is not spelled.",
+                    );
+                return this.privateRead(
+                    this.expression(expression.object, "value", scope),
+                    expression.name,
+                    scope,
                     node,
-                    "A private member read is not spelled yet.",
                 );
             case "regexp":
                 return refuse(node, "A regular expression is not spelled yet.");
@@ -1635,7 +1747,6 @@ class ProgramEmitter {
         name: string,
         node: ts.Node,
     ): Spelled {
-        this.publicName(name, node);
         if (object.held === "string" && name === "length")
             return {
                 cpp: `bbl::js::string_length(${object.cpp})`,
@@ -1648,28 +1759,8 @@ class ProgramEmitter {
     }
 
     /** `object.name = value` (the one owner of property writes), as `propertyRead`. */
-    private propertyWrite(
-        object: string,
-        name: string,
-        value: string,
-        node: ts.Node,
-    ): string {
-        this.publicName(name, node);
+    private propertyWrite(object: string, name: string, value: string): string {
         return `bbl::ir::set(${object}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")});`;
-    }
-
-    /**
-     * Refuses a private name (`#x`): the IR names it as it names a string
-     * key (`o["#x"]`), so a private read that must throw where the object
-     * lacks the field, and that keys and JSON must not see, cannot be told
-     * from a public one.
-     */
-    private publicName(name: string, node: ts.Node): void {
-        if (name.startsWith("#"))
-            refuse(
-                node,
-                "A private field (#name) is not spelled yet: the IR does not tell it from a string key.",
-            );
     }
 
     /** `object[index]`: an array's element directly for a number index. */
@@ -1735,15 +1826,45 @@ class ProgramEmitter {
                         node,
                     ).cpp,
                     write: (value) =>
-                        this.propertyWrite(holder, target.name, value, node),
+                        this.propertyWrite(holder, target.name, value),
                     held: "value",
                 };
             }
-            case "private":
-                return refuse(
-                    node,
-                    "A private member store is not spelled yet.",
-                );
+            case "private": {
+                const holder = this.temporary();
+                const name = target.name;
+                const spelled = this.privateNames.get(name)!;
+                const member = name.member;
+                const write = (value: string): string => {
+                    if (member.kind === "field")
+                        return this.privateDefinitions.has(target)
+                            ? `bbl::ir::private_define(${holder}, ${spelled}, ${value});`
+                            : `bbl::ir::private_set(${holder}, ${spelled}, ${value});`;
+                    if (member.kind === "accessor" && member.set) {
+                        const parameter = member.set.parameters[0];
+                        const argument = parameter
+                            ? [
+                                  this.convert(
+                                      value,
+                                      "value",
+                                      this.localHeld(parameter.local),
+                                      node,
+                                  ),
+                              ]
+                            : [];
+                        return `${this.privateMemberCall(member.set, holder, name, argument, scope, node).cpp};`;
+                    }
+                    return `static_cast<void>(${value}); bbl::ir::private_unusable(${holder}, ${spelled}, true);`;
+                };
+                return {
+                    prelude: [
+                        `const bbl::ir::Value ${holder} = ${this.expression(target.object, "value", scope)};`,
+                    ],
+                    read: this.privateRead(holder, name, scope, node).cpp,
+                    write,
+                    held: "value",
+                };
+            }
             case "element": {
                 const index = this.spell(target.index, scope);
                 const holder = this.temporary();
@@ -2553,7 +2674,8 @@ class ProgramEmitter {
             expression.optional ||
             ((callee.kind === "method" ||
                 callee.kind === "intrinsic" ||
-                callee.kind === "keyed-method") &&
+                callee.kind === "keyed-method" ||
+                callee.kind === "private") &&
                 callee.optional)
         )
             return refuse(
@@ -2640,9 +2762,11 @@ class ProgramEmitter {
                 };
             }
             case "private":
-                return refuse(
+                return this.privateMethodCall(
+                    callee,
+                    expression.arguments,
+                    scope,
                     node,
-                    "A private method call is not spelled yet.",
                 );
             case "keyed-method":
                 return this.keyedCall(
@@ -2818,6 +2942,117 @@ class ProgramEmitter {
     }
 
     /**
+     * `object.#x` (`object` a value's C++, evaluated once): a field's
+     * value, a method's function, a getter's result run on the object.
+     */
+    private privateRead(
+        object: string,
+        name: IrPrivateName,
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const spelled = this.privateNames.get(name)!;
+        const member = name.member;
+        if (member.kind === "field")
+            return {
+                cpp: `bbl::ir::private_get(${object}, ${spelled})`,
+                held: "value",
+            };
+        if (member.kind === "method")
+            return {
+                cpp: `bbl::ir::private_method(${object}, ${spelled}, ${spelled}_method)`,
+                held: "value",
+            };
+        if (!member.get)
+            return {
+                cpp: `bbl::ir::private_unusable(${object}, ${spelled}, false)`,
+                held: "value",
+            };
+        const got = this.privateMemberCall(
+            member.get,
+            object,
+            name,
+            [],
+            scope,
+            node,
+        );
+        return {
+            cpp: this.convert(got.cpp, got.held, "value", node),
+            held: "value",
+        };
+    }
+
+    /**
+     * A private method's or accessor's function run on `object` (a value's
+     * C++, evaluated once), its class checked first.
+     */
+    private privateMemberCall(
+        fn: IrFunction,
+        object: string,
+        name: IrPrivateName,
+        args: readonly string[],
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const branded = `bbl::ir::private_brand(${object}, ${this.privateNames.get(name)!})`;
+        const takesSelf = this.withSelf.has(fn) && !this.lexicalThis(fn);
+        const call = `${this.functionNames.get(fn)!}(${[
+            ...this.environment(fn, scope, node),
+            ...(takesSelf ? [branded] : []),
+            ...args,
+        ].join(", ")})`;
+        return {
+            cpp: takesSelf ? call : `(static_cast<void>(${branded}), ${call})`,
+            held: held(this.resultRepresentation(fn)),
+        };
+    }
+
+    /** `receiver.#m(...)`: a private method called directly, or a field's function called on the receiver. */
+    private privateMethodCall(
+        callee: IrCallee & { kind: "private" },
+        args: readonly IrArgument[],
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const receiver = this.operand(callee.receiver, scope);
+        const boxed: Operand = {
+            ...receiver,
+            cpp: this.boxed(receiver, node),
+            held: "value",
+        };
+        const member = callee.name.member;
+        if (member.kind === "method") {
+            const fn = member.function;
+            const { operands, spell } = this.callArguments(
+                fn.parameters,
+                args,
+                scope,
+                node,
+            );
+            return this.sequenced([boxed, ...operands], ([self, ...values]) =>
+                this.privateMemberCall(
+                    fn,
+                    self!,
+                    callee.name,
+                    spell(values),
+                    scope,
+                    node,
+                ),
+            );
+        }
+        if (member.kind === "accessor")
+            return refuse(
+                node,
+                "A call of the function a private getter returns is not spelled yet.",
+            );
+        const operands = this.dynamicCallArguments(args, scope, node);
+        return this.sequenced([boxed, ...operands], ([self, ...values]) => ({
+            cpp: `bbl::ir::private_call(${self!}, ${this.privateNames.get(callee.name)!}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+            held: "value",
+        }));
+    }
+
+    /**
      * An optional chain (`a?.b.c`, `o?.m()`, `f?.()`): one lambda evaluating
      * the chain's links in order into temporaries; where an optional link
      * finds what it tests null or undefined, the chain is undefined and the
@@ -2883,6 +3118,15 @@ class ProgramEmitter {
                     this.propertyRead(
                         object(link.object, link.optional),
                         link.name,
+                        node,
+                    ),
+                );
+            case "private":
+                return as(
+                    this.privateRead(
+                        this.boxed(object(link.object, link.optional), node),
+                        link.name,
+                        scope,
                         node,
                     ),
                 );

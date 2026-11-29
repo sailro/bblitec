@@ -462,6 +462,10 @@ struct TypedArrayState {
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(buffer); }
 };
 
+struct PrivateName;
+/** An object's private fields: each private name it has, with its value. */
+using PrivateSlots = std::vector<std::pair<const PrivateName*, Value>>;
+
 /** What an object holds besides its properties (JavaScript's internal slots). */
 using Internal =
     std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer, IteratorState>;
@@ -489,9 +493,15 @@ struct Object {
     /** The object's own shape once it is in dictionary mode; `shape` points to it. */
     std::unique_ptr<Shape> dictionary;
     Internal internal;
+    /** Its private fields, which no key, `in`, spread or JSON sees. */
+    PrivateSlots privates;
     void gc_trace(const js::TraceVisitor& visitor) const {
         visitor(slots);
         visitor(internal);
+        for (const auto& [name, value] : privates) {
+            static_cast<void>(name);
+            visitor(value);
+        }
     }
 
     /** The object's properties, in its own shape from now on. */
@@ -2177,13 +2187,129 @@ inline std::map<std::size_t, const Class*>& class_values() {
     return Value();
 }
 
-/** `#name in object`: whether the object was constructed with the private field. */
-[[nodiscard]] inline bool has_private(const Value& object, std::string_view key) {
+// ── private names ─────────────────────────────────────────────────────
+
+/**
+ * A class's private name (`#x`): an identity of its own (its address),
+ * never a string key; two classes' `#x` are two names. A field is each
+ * object's own, defined by its class's constructor (a static one by the
+ * class's declaration, on the class itself); a method or an accessor is
+ * the class's, reached through any of its instances (the class itself for
+ * a static one).
+ */
+struct PrivateName {
+    enum class Member : std::uint8_t { field, method, accessor };
+    std::string_view name;
+    const Class* owner;
+    bool is_static;
+    Member member;
+};
+
+namespace detail {
+/** The static private fields of the classes, by class. */
+inline std::map<const Class*, PrivateSlots>& class_privates() {
+    static std::map<const Class*, PrivateSlots> table;
+    return table;
+}
+
+/** The private fields `object` holds: an object's, or a class value's statics; none for another value. */
+[[nodiscard]] inline PrivateSlots* private_slots(const Value& object) {
+    if (const auto* reference = object.get_if<ObjectRef>())
+        return &(*reference)->privates;
+    if (const auto* function = object.get_if<Function>())
+        if (const Class* cls = class_of(*function))
+            return &class_privates()[cls];
+    return nullptr;
+}
+
+[[nodiscard]] inline Value* find_private(const Value& object, const PrivateName& name) {
+    if (auto* slots = private_slots(object))
+        for (auto& [held, value] : *slots)
+            if (held == &name)
+                return &value;
+    return nullptr;
+}
+
+/** Whether `object` has a private method's or accessor's class: an instance of it, or (static) the class. */
+[[nodiscard]] inline bool private_branded(const Value& object, const PrivateName& name) {
+    if (name.is_static) {
+        const auto* function = object.get_if<Function>();
+        return function && class_of(*function) == name.owner;
+    }
     const auto* reference = object.get_if<ObjectRef>();
-    if (!reference)
+    return reference && (*reference)->shape->owner() &&
+           derives((*reference)->shape->owner(), *name.owner);
+}
+} // namespace detail
+
+/** `object.#x` of a field: a TypeError where the object lacks it. */
+[[nodiscard]] inline Value private_get(const Value& object, const PrivateName& name) {
+    if (const Value* value = detail::find_private(object, name))
+        return *value;
+    throw js::NamedError("TypeError", "Cannot read private member " + std::string(name.name) +
+                                          " from an object whose class did not declare it");
+}
+
+/** `object.#x = value` of a field the object has: a TypeError where it lacks it. */
+inline void private_set(const Value& object, const PrivateName& name, const Value& value) {
+    Value* held = detail::find_private(object, name);
+    if (!held)
+        throw js::NamedError("TypeError", "Cannot write private member " + std::string(name.name) +
+                                              " to an object whose class did not declare it");
+    *held = value;
+}
+
+/** A field's definition, where its class defines it: a second one is a TypeError. */
+inline void private_define(const Value& object, const PrivateName& name, const Value& value) {
+    PrivateSlots* slots = detail::private_slots(object);
+    if (!slots)
+        throw std::logic_error("A private field is defined on a value that is no object.");
+    if (detail::find_private(object, name))
+        throw js::NamedError("TypeError", "Cannot initialize " + std::string(name.name) +
+                                              " twice on the same object");
+    slots->emplace_back(&name, value);
+}
+
+/** A private method's or accessor's receiver, checked: its class's instance (the class, static). */
+inline const Value& private_brand(const Value& object, const PrivateName& name) {
+    if (!detail::private_branded(object, name))
+        throw js::NamedError("TypeError", std::string(name.is_static ? "Receiver must be class "
+                                                                     : "Receiver must be an "
+                                                                       "instance of class ") +
+                                              std::string(name.owner->name));
+    return object;
+}
+
+/** `object.#m` of a method: its function, one per method. */
+[[nodiscard]] inline Value private_method(const Value& object, const PrivateName& name,
+                                          const Method& method) {
+    static_cast<void>(private_brand(object, name));
+    return method_value(method);
+}
+
+/** `object.#f(...arguments)` of a field holding a function: called with the object as `this`. */
+inline Value private_call(const Value& object, const PrivateName& name, Array<Value> arguments) {
+    return call(private_get(object, name), object, std::move(arguments));
+}
+
+/** A read of a private accessor without a getter, or a store to one without a setter or to a method. */
+[[noreturn]] inline Value private_unusable(const Value& object, const PrivateName& name,
+                                           bool store) {
+    static_cast<void>(private_brand(object, name));
+    throw js::NamedError("TypeError", name.member == PrivateName::Member::method
+                                          ? "Private method is not writable"
+                                          : "'" + std::string(name.name) +
+                                                "' was defined without a " +
+                                                (store ? "setter" : "getter"));
+}
+
+/** `#x in object`: whether the object has the field, or is its method's class's (no TypeError). */
+[[nodiscard]] inline bool has_private(const Value& object, const PrivateName& name) {
+    if (!object.is<ObjectRef>() && !object.is<Function>() && !object.is<Array<Value>>())
         throw js::NamedError("TypeError", "Cannot use 'in' operator to search for '" +
-                                              std::string(key) + "' in " + to_string(object));
-    return (*reference)->shape->find(key).has_value();
+                                              std::string(name.name) + "' in " + to_string(object));
+    return name.member == PrivateName::Member::field ? detail::find_private(object, name) != nullptr
+                                                     : detail::private_branded(object, name);
 }
 
 /**
