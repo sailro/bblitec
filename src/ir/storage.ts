@@ -21,7 +21,7 @@ import type {
     IrStorage,
     IrStored,
 } from "./model.js";
-import { walkFunction } from "./walk.js";
+import { walker, walkFunction } from "./walk.js";
 import {
     pinnedHandleKind,
     pinnedResourceValueKind,
@@ -738,15 +738,21 @@ export function analyzeStorage(
               : nodes.get(value);
 
     const representation = (value: IrStored): IrRepresentation => {
-        if ("body" in value)
+        if ("body" in value) {
+            const result = representationOf(checker, value.returnType);
             return {
                 kind: "function",
                 parameters: value.parameters.map((parameter) =>
                     representationOf(checker, parameter.local.type),
                 ),
-                result: representationOf(checker, value.returnType),
+                // A result that may be an unchecked undefined is never unboxed.
+                result:
+                    unboxed(result) && returnsUnchecked(value)
+                        ? { kind: "dynamic" }
+                        : result,
                 absent: "none",
             };
+        }
         if ("layout" in value && "field" in value)
             return representationOf(checker, value.field.type);
         if (!("kind" in value))
@@ -762,6 +768,34 @@ export function analyzeStorage(
     };
 
     /**
+     * Whether a function may return an unchecked undefined (`row =>
+     * row.code?.startsWith("n")`, typed boolean): a return whose value
+     * `mayBeUnchecked`. A function in the middle of its own question
+     * (recursion) answers no for that call.
+     */
+    const resultUnchecked = new Map<IrFunction, boolean>();
+    const returnsUnchecked = (fn: IrFunction): boolean => {
+        const known = resultUnchecked.get(fn);
+        if (known !== undefined) return known;
+        resultUnchecked.set(fn, false);
+        let found = false;
+        walker(
+            () => undefined,
+            (statement) => {
+                if (
+                    !found &&
+                    statement.kind === "return" &&
+                    statement.value &&
+                    mayBeUnchecked(statement.value)
+                )
+                    found = true;
+            },
+        ).block(fn.body);
+        resultUnchecked.set(fn, found);
+        return found;
+    };
+
+    /**
      * Whether an expression may be the undefined of an unchecked read
      * whatever its checked type says: an element read past the end, an
      * optional chain that stops, an index signature's missing key, a
@@ -771,11 +805,11 @@ export function analyzeStorage(
      * value is never held unboxed.
      */
     const mayBeUnchecked = (value: IrExpression): boolean => {
-        // What a part passes on: a null or undefined constant, or a value
-        // held dynamic though its checked type is unboxed.
+        // What a part passes on: a value that may be unchecked, whatever its
+        // type (`last && same(last)` returns an absent `last`), or one held
+        // dynamic though its checked type is unboxed.
         const forced = (part: IrExpression): boolean =>
-            (part.kind === "constant" &&
-                (part.value === null || part.value === undefined)) ||
+            mayBeUnchecked(part) ||
             (representation(part).kind === "dynamic" &&
                 unboxed(representationOf(checker, part.type)));
         switch (value.kind) {
@@ -798,7 +832,11 @@ export function analyzeStorage(
                 );
             }
             case "call":
-                return value.optional;
+                return (
+                    value.optional ||
+                    (value.callee.kind === "function" &&
+                        returnsUnchecked(value.callee.function))
+                );
             case "local":
                 return unchecked.has(value.local);
             case "logical":
@@ -841,16 +879,22 @@ export function analyzeStorage(
         );
     for (let changed = true; changed;) {
         changed = false;
-        for (const [local, value] of stores)
+        for (const [local, value] of stores) {
+            if (unchecked.has(local)) continue;
+            const held = representationOf(checker, local.type).kind;
+            // An unboxed local holds an unchecked value dynamic; any other but
+            // an engine handle (a Value either way) passes its absence on
+            // (`last && same(last)` with `last = data[data.length - 1]`).
             if (
-                !unchecked.has(local) &&
-                unboxed(representationOf(checker, local.type)) &&
-                representation(value).kind === "dynamic" &&
-                unboxed(representationOf(checker, value.type))
+                unboxed(representationOf(checker, local.type))
+                    ? representation(value).kind === "dynamic" &&
+                      unboxed(representationOf(checker, value.type))
+                    : held !== "handle" && mayBeUnchecked(value)
             ) {
                 unchecked.add(local);
                 changed = true;
             }
+        }
     }
     return {
         representation,

@@ -1209,3 +1209,45 @@ checkInRealm(
     }, 0);
 `,
 );
+
+check(
+    "an-async-return-break-or-continue-goes-through-finally-blocks",
+    `
+    const order: string[] = [];
+    async function later(n: number): Promise<number> {
+        try {
+            if (n > 0) return await Promise.resolve(n);
+            for (let i = 0; i < 3; i++) {
+                try {
+                    if (i === 1) continue;
+                    if (i === 2) break;
+                    order.push("loop " + i);
+                } finally {
+                    order.push("inner " + i);
+                }
+            }
+        } finally {
+            order.push("finally " + n);
+        }
+        return -1;
+    }
+    async function nested(): Promise<string> {
+        try {
+            try {
+                return "inner";
+            } finally {
+                order.push("inner finally");
+            }
+        } finally {
+            order.push("outer finally");
+        }
+    }
+    async function main(): Promise<void> {
+        const values = [await later(5), await later(0), await nested()];
+        if (values.join() !== "5,-1,inner") throw new Error("returned " + values.join());
+        const expected = "finally 5,loop 0,inner 0,inner 1,inner 2,finally 0,inner finally,outer finally";
+        if (order.join() !== expected) throw new Error("order " + order.join());
+    }
+    void main();
+`,
+);

@@ -632,6 +632,8 @@ function nodeRun(source: string): {
                 compilerOptions: {
                     target: ts.ScriptTarget.ESNext,
                     module: ts.ModuleKind.None,
+                    // As the compiler compiles it: strict (`strict` implies it).
+                    alwaysStrict: true,
                 },
             }).outputText,
             {
@@ -1370,6 +1372,180 @@ try {
         { skip: !native },
         () => {
             runGeneratedProgram(native!, "ir-emit/private-names", cpp, {
+                expectedOutput: expected.stdout,
+            });
+        },
+    );
+});
+
+test("a frozen object or array refuses every write path with a TypeError, as the compiled (strict) code runs", (t) => {
+    const source = `
+const object = Object.freeze({ a: 1 });
+const array = Object.freeze([3, 1, 2]);
+function attempt(label: string, run: () => unknown): void {
+    try {
+        console.log(label, "returned", String(run()));
+    } catch (error) {
+        console.log(label, "threw", (error as Error).name);
+    }
+}
+// The compiler's code is strict: an assignment or a delete that fails throws.
+attempt("object store", () => {
+    (object as { a: number }).a = 2;
+    return object.a;
+});
+attempt("object add", () => {
+    (object as unknown as Record<string, number>).b = 3;
+    return Object.keys(object).join();
+});
+attempt("object delete", () => delete (object as { a?: number }).a);
+attempt("element store", () => {
+    (array as number[])[0] = 9;
+    return array.join();
+});
+attempt("length store", () => {
+    (array as number[]).length = 0;
+    return array.length;
+});
+// The array methods throw in any mode.
+attempt("push", () => (array as number[]).push(4));
+attempt("push spread", () => (array as number[]).push(...[4, 5]));
+attempt("pop", () => (array as number[]).pop());
+attempt("shift", () => (array as number[]).shift());
+attempt("unshift", () => (array as number[]).unshift(0));
+attempt("splice", () => (array as number[]).splice(0, 1));
+attempt("sort", () => (array as number[]).sort().join());
+attempt("reverse", () => (array as number[]).reverse().join());
+attempt("fill", () => (array as number[]).fill(0).join());
+attempt("frozen", () => Object.isFrozen(array) && Object.isFrozen(object) && !Object.isFrozen({}));
+// One store site writes a plain object, then its frozen twin of one shape.
+const plain = { a: 1 };
+const twin = Object.freeze({ a: 1 });
+for (const each of [plain, twin, plain])
+    attempt("cached store", () => {
+        (each as { a: number }).a = 5;
+        return each.a;
+    });
+// A class body, a "use strict" function: strict in any file.
+class Writer {
+    static write(target: { a: number }): number {
+        target.a = 7;
+        return target.a;
+    }
+}
+attempt("class store", () => Writer.write(object as { a: number }));
+function strictStore(target: number[]): number {
+    "use strict";
+    target[0] = 1;
+    return target[0]!;
+}
+attempt("strict element", () => strictStore(array as number[]));
+function strictDelete(target: { a?: number }): boolean {
+    "use strict";
+    return delete target.a;
+}
+attempt("strict delete", () => strictDelete(object as { a?: number }));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "frozen.ts" });
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/frozen", cpp, {
+                expectedOutput: expected.stdout,
+            });
+        },
+    );
+});
+
+test("a return, break or continue goes through the finally blocks it leaves, which can override it", async (t) => {
+    const source = `
+const order: string[] = [];
+function value(n: number): number {
+    try {
+        if (n > 0) return n * 10;
+        order.push("no return");
+    } finally {
+        order.push("finally " + n);
+    }
+    return -1;
+}
+function nested(): string {
+    try {
+        try {
+            return "inner";
+        } finally {
+            order.push("inner finally");
+        }
+    } finally {
+        order.push("outer finally");
+    }
+}
+function overridden(): number {
+    try {
+        return 1;
+    } finally {
+        return 2;
+    }
+}
+function swallowed(): string {
+    for (;;) {
+        try {
+            throw new Error("lost");
+        } finally {
+                break;
+        }
+    }
+    return "after break";
+}
+function caught(): number {
+    try {
+        throw new Error("x");
+    } catch {
+        return 3;
+    } finally {
+        order.push("after catch");
+    }
+}
+function sideEffect(): void {
+    try {
+        return;
+    } finally {
+        order.push("void finally");
+    }
+}
+let walk = "";
+outer: for (let i = 0; i < 3; i++) {
+    try {
+        for (let j = 0; j < 3; j++) {
+            try {
+                if (j === 1) continue;
+                if (i === 1) continue outer;
+                if (i === 2) break outer;
+                walk += i + "" + j + " ";
+            } finally {
+                walk += "f" + j + " ";
+            }
+        }
+    } finally {
+        walk += "F" + i + " ";
+    }
+}
+console.log(value(2), value(0), nested(), overridden(), swallowed(), caught());
+sideEffect();
+console.log(walk);
+console.log(order.join(", "));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "completions.ts" });
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/completions", cpp, {
                 expectedOutput: expected.stdout,
             });
         },

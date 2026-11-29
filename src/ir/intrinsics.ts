@@ -46,6 +46,8 @@ export interface IntrinsicCall {
 
 /** What spelling an intrinsic takes from emission. */
 export interface IntrinsicSpelling {
+    /** The operands as a `bbl::js::Array` of values, a spread operand's iteration appended. */
+    array(operands: readonly IntrinsicOperand[]): string;
     /** The operand held as `held`: boxed or unboxed; refuses another conversion. */
     convert(operand: IntrinsicOperand, held: Held): string;
     /** The operand's ToString. */
@@ -84,6 +86,39 @@ function plainArguments(
     return call.arguments;
 }
 
+/**
+ * The arguments of a variadic operation, spreads allowed (`push(...xs)`):
+ * at least `min` of them unless one spreads.
+ */
+function spreadableArguments(
+    call: IntrinsicCall,
+    spelling: IntrinsicSpelling,
+    min: number,
+): readonly IntrinsicOperand[] {
+    if (
+        !call.arguments.some((argument) => argument.spread) &&
+        call.arguments.length < min
+    )
+        spelling.refuse(
+            `${call.name} takes at least ${min} argument(s), not ${call.arguments.length}.`,
+        );
+    return call.arguments;
+}
+
+/** A `Number.prototype` method's receiver as a number: one held as a value is checked to be one. */
+function numberReceiver(
+    call: IntrinsicCall,
+    spelling: IntrinsicSpelling,
+    method: string,
+): string {
+    const operand =
+        call.receiver ??
+        spelling.refuse(`${call.name} is called without its receiver.`);
+    return operand.held === "number"
+        ? operand.cpp
+        : `bbl::ir::number_receiver(${spelling.convert(operand, "value")}, ${JSON.stringify(method)})`;
+}
+
 /** The receiver held as `held`. */
 function receiver(
     call: IntrinsicCall,
@@ -100,6 +135,15 @@ function mathRows(): [string, Speller][] {
     return [...MATH_MEMBERS].map(([member, row]): [string, Speller] => [
         `Math.${member}`,
         (call, spelling) => {
+            // `Math.max(...xs)` and `Math.min(...xs)`: over the values the spread gives.
+            if (
+                (member === "max" || member === "min") &&
+                call.arguments.some((argument) => argument.spread)
+            )
+                return {
+                    cpp: `bbl::ir::math_extremum(${spelling.array(call.arguments)}, ${member === "max"})`,
+                    held: "number",
+                };
             const values = plainArguments(
                 call,
                 spelling,
@@ -203,6 +247,16 @@ function valueFunction(helper: string, result: Held): Speller {
         const [value] = plainArguments(call, spelling, 0, 1);
         return {
             cpp: `bbl::ir::${helper}(${value ? spelling.convert(value, "value") : "bbl::ir::Value()"})`,
+            held: result,
+        };
+    };
+}
+
+/** An `Array.prototype` method of the receiver and any number of dynamic items (`unshift`, `concat`). */
+function variadicArrayMethod(helper: string, result: Held): Speller {
+    return (call, spelling) => {
+        return {
+            cpp: `bbl::ir::${helper}(${receiver(call, spelling, "value")}, ${spelling.array(spreadableArguments(call, spelling, 0))})`,
             held: result,
         };
     };
@@ -488,18 +542,291 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     [
         "Array.prototype.push",
         (call, spelling) => ({
-            cpp: `bbl::ir::array_push(${receiver(call, spelling, "value")}, {${plainArguments(
+            cpp: `bbl::ir::array_push(${receiver(call, spelling, "value")}, ${spelling.array(spreadableArguments(call, spelling, 0))})`,
+            held: "number",
+        }),
+    ],
+    ["Array.prototype.pop", arrayMethod("array_pop", [], 0, "value")],
+    [
+        "Array.prototype.toSorted",
+        arrayMethod("array_to_sorted", ["value"], 0, "value"),
+    ],
+    [
+        "Array",
+        (call, spelling) => ({
+            cpp: `bbl::ir::array_construct(${spelling.array(spreadableArguments(call, spelling, 0))})`,
+            held: "value",
+        }),
+    ],
+    ...["CallableFunction", "NewableFunction", "Function"].flatMap(
+        (owner): [string, Speller][] => [
+            [
+                `${owner}.prototype.call`,
+                (call, spelling) => {
+                    const [self, ...values] = spreadableArguments(
+                        call,
+                        spelling,
+                        0,
+                    );
+                    if (self?.spread)
+                        spelling.refuse(
+                            "call with a spread receiver is not spelled.",
+                        );
+                    return {
+                        cpp: `bbl::ir::function_call(${receiver(call, spelling, "value")}, ${self ? spelling.convert(self, "value") : "bbl::ir::Value()"}, ${spelling.array(values)})`,
+                        held: "value",
+                    };
+                },
+            ],
+            [
+                `${owner}.prototype.apply`,
+                (call, spelling) => {
+                    const [self, values] = plainArguments(call, spelling, 0, 2);
+                    return {
+                        cpp: `bbl::ir::function_apply(${receiver(call, spelling, "value")}, ${self ? spelling.convert(self, "value") : "bbl::ir::Value()"}, ${values ? spelling.convert(values, "value") : "bbl::ir::Value()"})`,
+                        held: "value",
+                    };
+                },
+            ],
+            [
+                `${owner}.prototype.bind`,
+                (call, spelling) => {
+                    const [self, ...values] = spreadableArguments(
+                        call,
+                        spelling,
+                        0,
+                    );
+                    if (self?.spread)
+                        spelling.refuse(
+                            "bind with a spread receiver is not spelled.",
+                        );
+                    return {
+                        cpp: `bbl::ir::function_bind(${receiver(call, spelling, "value")}, ${self ? spelling.convert(self, "value") : "bbl::ir::Value()"}, ${spelling.array(values)})`,
+                        held: "value",
+                    };
+                },
+            ],
+        ],
+    ),
+    [
+        "Number.prototype.toFixed",
+        (call, spelling) => {
+            const [digits] = plainArguments(call, spelling, 0, 1);
+            return {
+                cpp: `bbl::js::number_to_fixed(${numberReceiver(call, spelling, "toFixed")}, ${digits ? spelling.number(digits) : "0.0"})`,
+                held: "string",
+            };
+        },
+    ],
+    [
+        "Number.prototype.toString",
+        (call, spelling) => {
+            const [radix] = plainArguments(call, spelling, 0, 1);
+            const value = numberReceiver(call, spelling, "toString");
+            return {
+                cpp: radix
+                    ? `bbl::js::number_to_string_radix(${value}, ${spelling.number(radix)})`
+                    : `bbl::js::number_to_string(${value})`,
+                held: "string",
+            };
+        },
+    ],
+    [
+        "Date.now",
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return { cpp: "bbl::js::epoch_milliseconds()", held: "number" };
+        },
+    ],
+    ...(
+        [
+            ["String.fromCharCode", "string_from_char_codes"],
+            ["String.fromCodePoint", "string_from_code_points"],
+        ] as const
+    ).map(([name, helper]): [string, Speller] => [
+        name,
+        (call, spelling) => ({
+            cpp: `bbl::js::${helper}({${plainArguments(
                 call,
                 spelling,
                 0,
                 Number.POSITIVE_INFINITY,
             )
-                .map((argument) => spelling.convert(argument, "value"))
+                .map((value) => spelling.number(value))
                 .join(", ")}})`,
-            held: "number",
+            held: "string",
         }),
+    ]),
+    [
+        "String.prototype.substr",
+        (call, spelling) => {
+            const [start, length] = plainArguments(call, spelling, 0, 2);
+            return {
+                cpp: `bbl::js::string_substr(${receiver(call, spelling, "string")}, ${start ? spelling.number(start) : "0.0"}, ${length ? parameter(spelling, length, "end") : infinity})`,
+                held: "string",
+            };
+        },
     ],
-    ["Array.prototype.pop", arrayMethod("array_pop", [], 0, "value")],
+    [
+        "String.prototype.at",
+        (call, spelling) => {
+            const [index] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::string_at(${receiver(call, spelling, "string")}, ${spelling.number(index!)})`,
+                held: "value",
+            };
+        },
+    ],
+    ...["parseInt", "Number.parseInt", "globalThis.parseInt"].map(
+        (name): [string, Speller] => [
+            name,
+            dynamicFunction("parse_int", 1, 2, "number"),
+        ],
+    ),
+    ["Array.prototype.sort", arrayMethod("array_sort", ["value"], 0, "value")],
+    ...(
+        [
+            ["find", false, false],
+            ["findIndex", false, true],
+            ["findLast", true, false],
+            ["findLastIndex", true, true],
+        ] as const
+    ).map(([name, last, index]): [string, Speller] => [
+        `Array.prototype.${name}`,
+        (call, spelling) => {
+            const [callback] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::array_find(${receiver(call, spelling, "value")}, ${spelling.convert(callback!, "value")}, ${last}, ${index})`,
+                held: "value",
+            };
+        },
+    ]),
+    ...(["some", "every"] as const).map((name): [string, Speller] => [
+        `Array.prototype.${name}`,
+        (call, spelling) => {
+            const [callback] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::array_some(${receiver(call, spelling, "value")}, ${spelling.convert(callback!, "value")}, ${name === "every"})`,
+                held: "boolean",
+            };
+        },
+    ]),
+    ...(["reduce", "reduceRight"] as const).map((name): [string, Speller] => [
+        `Array.prototype.${name}`,
+        (call, spelling) => {
+            const [callback, initial] = plainArguments(call, spelling, 1, 2);
+            return {
+                cpp: `bbl::ir::array_reduce(${receiver(call, spelling, "value")}, ${spelling.convert(callback!, "value")}, ${name === "reduceRight"}, ${initial ? `std::optional<bbl::ir::Value>(${spelling.convert(initial, "value")})` : "std::nullopt"})`,
+                held: "value",
+            };
+        },
+    ]),
+    [
+        "Array.prototype.includes",
+        arrayMethod("array_includes", ["value", "number"], 1, "boolean"),
+    ],
+    [
+        "Array.prototype.lastIndexOf",
+        arrayMethod("array_last_index_of", ["value", "number"], 1, "number"),
+    ],
+    [
+        "Array.prototype.splice",
+        (call, spelling) => {
+            const [start, count, ...items] = spreadableArguments(
+                call,
+                spelling,
+                1,
+            );
+            if (start?.spread || count?.spread)
+                spelling.refuse(
+                    "Array.prototype.splice with a spread start or count is not spelled.",
+                );
+            const tail = count
+                ? `, ${spelling.number(count)}, ${spelling.array(items)}`
+                : "";
+            return {
+                cpp: `bbl::ir::array_splice(${receiver(call, spelling, "value")}, ${spelling.number(start!)}${tail})`,
+                held: "value",
+            };
+        },
+    ],
+    ["Array.prototype.shift", arrayMethod("array_shift", [], 0, "value")],
+    ["Array.prototype.unshift", variadicArrayMethod("array_unshift", "number")],
+    ["Array.prototype.concat", variadicArrayMethod("array_concat", "value")],
+    ["Array.prototype.reverse", arrayMethod("array_reverse", [], 0, "value")],
+    [
+        "Array.prototype.fill",
+        arrayMethod("array_fill", ["value", "number", "end"], 1, "value"),
+    ],
+    ["Array.prototype.at", arrayMethod("array_at", ["number"], 1, "value")],
+    ["Array.prototype.flat", arrayMethod("array_flat", ["number"], 0, "value")],
+    [
+        "Array.prototype.flatMap",
+        arrayMethod("array_flat_map", ["value"], 1, "value"),
+    ],
+    ...(["keys", "values", "entries"] as const).map(
+        (kind): [string, Speller] => [
+            `Array.prototype.${kind}`,
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `bbl::ir::array_iterator(${receiver(call, spelling, "value")}, bbl::ir::IteratorState::Kind::${kind})`,
+                    held: "value",
+                };
+            },
+        ],
+    ),
+    [
+        "Object.entries",
+        (call, spelling) => {
+            const [value] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::object_entries(${spelling.convert(value!, "value")})`,
+                held: "value",
+            };
+        },
+    ],
+    [
+        "Object.values",
+        (call, spelling) => {
+            const [value] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::object_entries(${spelling.convert(value!, "value")}, true)`,
+                held: "value",
+            };
+        },
+    ],
+    [
+        "Object.fromEntries",
+        dynamicFunction("object_from_entries", 1, 1, "value"),
+    ],
+    [
+        "Object.assign",
+        (call, spelling) => {
+            const [target, ...sources] = spreadableArguments(call, spelling, 1);
+            if (target!.spread)
+                spelling.refuse(
+                    "Object.assign with a spread target is not spelled.",
+                );
+            return {
+                cpp: `bbl::ir::object_assign(${spelling.convert(target!, "value")}, ${spelling.array(sources)})`,
+                held: "value",
+            };
+        },
+    ],
+    [
+        "Object.hasOwn",
+        (call, spelling) => {
+            const [object, key] = plainArguments(call, spelling, 2, 2);
+            return {
+                cpp: `bbl::ir::has_own(${spelling.convert(object!, "value")}, bbl::ir::property_key(${spelling.convert(key!, "value")}))`,
+                held: "boolean",
+            };
+        },
+    ],
+    ["Object.is", dynamicFunction("object_is", 2, 2, "boolean")],
+    ["Object.freeze", dynamicFunction("object_freeze", 1, 1, "value")],
+    ["Object.isFrozen", dynamicFunction("object_is_frozen", 1, 1, "boolean")],
     ["Array.prototype.map", arrayMethod("array_map", ["value"], 1, "value")],
     [
         "Array.prototype.filter",

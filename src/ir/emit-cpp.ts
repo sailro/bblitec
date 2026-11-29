@@ -109,6 +109,39 @@ function held(representation: Representation): Held {
     }
 }
 
+/**
+ * Whether a function's code is strict: a module's, a class body's, or under
+ * a "use strict" directive of its own or of an enclosing function's or the
+ * file's (JavaScript's rule).
+ */
+function strictCode(declaration: ts.Node): boolean {
+    const directive = (statements: ts.NodeArray<ts.Statement>): boolean => {
+        for (const statement of statements) {
+            if (
+                !ts.isExpressionStatement(statement) ||
+                !ts.isStringLiteral(statement.expression)
+            )
+                return false;
+            if (statement.expression.text === "use strict") return true;
+        }
+        return false;
+    };
+    for (let at: ts.Node | undefined = declaration; at; at = at.parent) {
+        if (ts.isClassLike(at)) return true;
+        if (ts.isSourceFile(at))
+            return ts.isExternalModule(at) || directive(at.statements);
+        if (
+            ts.isFunctionLike(at) &&
+            "body" in at &&
+            at.body !== undefined &&
+            ts.isBlock(at.body) &&
+            directive(at.body.statements)
+        )
+            return true;
+    }
+    return false;
+}
+
 /** The engine object a value held as `kind` is the handle of, if it is one. */
 function handleOf(kind: Held): EngineObjectKind | undefined {
     const handle = kind.startsWith("handle:") ? kind.slice(7) : undefined;
@@ -205,7 +238,27 @@ interface JumpTarget {
     readonly continueName: string;
     breakUsed: boolean;
     continueUsed: boolean;
+    /** The finally frames around the target: a jump leaves those pushed after it through their blocks. */
     readonly finallyDepth: number;
+}
+
+/**
+ * A `try` with a `finally` block whose guarded part is being spelled: as a
+ * JavaScript completion record, it holds how the guarded part ended. A return,
+ * a break or a continue that leaves it sets `completion` (0 normal, 1 return,
+ * 2 + the index of a jump in `jumps`) and jumps to `label`, before the block;
+ * after the block, the completion goes on to its target.
+ */
+interface FinallyFrame {
+    readonly label: string;
+    readonly completion: string;
+    /** The `std::optional` that holds the pending return's value. */
+    readonly returned: string;
+    returns: boolean;
+    readonly jumps: {
+        readonly target: JumpTarget;
+        readonly kind: "break" | "continue";
+    }[];
 }
 
 /** The function whose body is being spelled. */
@@ -217,9 +270,16 @@ interface Scope {
     /** The locals the body may name: its own, its parameters' and its captures. */
     readonly visible: ReadonlySet<IrLocal>;
     readonly targets: JumpTarget[];
-    finallyDepth: number;
+    /** The finally frames around the statement being spelled, innermost last. */
+    readonly finallies: FinallyFrame[];
     /** Whether the body is an async function's coroutine: it returns with `co_return`. */
     readonly async: boolean;
+    /**
+     * The trailing argument a write or a delete takes: none in strict code
+     * (the runtime's default), `Strictness::sloppy` in sloppy code, where a
+     * failed one is ignored.
+     */
+    readonly strictness: string;
 }
 
 /** A place an assignment stores to: its operands evaluated once, then a read and a write. */
@@ -231,6 +291,9 @@ interface SpelledPlace {
 }
 
 const indentUnit = "    ";
+
+/** The program's `bbl::StoredEngine`, through which a function not owning the engine reaches it (`engineReference`). */
+const storedEngine = "stored_engine";
 
 /** A C++ condition: an operand's outer parentheses removed (`if ((a == b))` warns). */
 function condition(cpp: string): string {
@@ -340,7 +403,7 @@ class ProgramEmitter {
     private lastAwait: ts.Node | undefined;
 
     /** The engine spelling of an engine program, over its engine's local. */
-    private engineSpelling: EngineEmission | undefined;
+    private readonly engineSpellings = new Map<string, EngineEmission>();
 
     public constructor(
         private readonly program: IrProgram,
@@ -370,7 +433,11 @@ class ProgramEmitter {
         for (const fn of program.functions)
             this.functionNames.set(fn, `f${fn.id}_${identifier(fn.name)}`);
         for (const statement of program.entry.body.statements)
-            if (statement.kind === "declare") this.globals.add(statement.local);
+            if (
+                statement.kind === "declare" &&
+                statement.local !== engineProgram?.facts.engineLocal
+            )
+                this.globals.add(statement.local);
         this.findReceivers();
         this.findPrivateNames();
         let literalAccessors = false;
@@ -441,6 +508,9 @@ class ProgramEmitter {
                     ? `${this.storedType(this.storage.representation(local))} ${this.localName(local)}{};`
                     : `bbl::ir::Binding<${this.storedType(this.storage.representation(local))}> ${this.localName(local)};`,
             ),
+            ...(this.engineProgram?.facts.engineLocal
+                ? [`bbl::StoredEngine ${storedEngine};`]
+                : []),
             ...this.caches,
             ...this.globalDefinitions,
             "",
@@ -611,9 +681,13 @@ class ProgramEmitter {
 
     // ── engine ────────────────────────────────────────────────────────
 
-    /** The engine spelling; a program the engine stage found no engine in has none. */
-    private engine(node: ts.Node): EngineEmission {
-        if (this.engineSpelling) return this.engineSpelling;
+    /**
+     * The engine spelling in `scope`, over the engine's C++ there
+     * (`engineReference`); without a scope, over the stored engine, for
+     * what names no engine (handle types). A program the engine stage
+     * found no engine in has none.
+     */
+    private engine(node: ts.Node, scope?: Scope): EngineEmission {
         const program = this.engineProgram;
         if (!program?.facts.engine)
             return refuse(
@@ -623,8 +697,25 @@ class ProgramEmitter {
         const local = program.facts.engineLocal;
         if (!local)
             return refuse(node, "An engine program without createEngine.");
-        this.engineSpelling = program.emission(this.localName(local));
-        return this.engineSpelling;
+        const engine = this.engineReference(local, scope);
+        let spelling = this.engineSpellings.get(engine);
+        if (!spelling) {
+            spelling = program.emission(engine);
+            this.engineSpellings.set(engine, spelling);
+        }
+        return spelling;
+    }
+
+    /**
+     * The program's one engine (`EngineFacts.engineLocal`) is a `bbl::Engine`
+     * local of the function creating it, which owns it; any other function
+     * (a closure, a frame callback) reaches it through the program's
+     * `bbl::StoredEngine`, which throws once the engine is gone.
+     */
+    private engineReference(engine: IrLocal, scope: Scope | undefined): string {
+        return scope?.function.locals.includes(engine)
+            ? this.localName(engine)
+            : `(*${storedEngine})`;
     }
 
     /**
@@ -700,14 +791,7 @@ class ProgramEmitter {
                 );
             return this.engineOperand(argument.value, scope);
         });
-        const engine = this.engine(node);
-        const local = this.engineProgram?.facts.engineLocal;
-        if (name !== "createEngine" && local && !scope.visible.has(local))
-            refuse(
-                node,
-                "An engine operation outside the function holding the engine is not spelled yet.",
-            );
-        const call = engine.call(name, args, node);
+        const call = this.engine(node, scope).call(name, args, node);
         if (!call)
             return refuse(
                 node,
@@ -725,7 +809,7 @@ class ProgramEmitter {
         )
             return undefined;
         const object = this.engineOperand(value.target.object, scope);
-        return this.engine(value.node).write(
+        return this.engine(value.node, scope).write(
             object,
             value.target.name,
             this.engineOperand(value.value, scope),
@@ -750,7 +834,7 @@ class ProgramEmitter {
         )
             return undefined;
         const vector = value.callee.receiver;
-        return this.engine(value.node).vectorSet(
+        return this.engine(value.node, scope).vectorSet(
             this.engineOperand(vector.object, scope),
             vector.name,
             value.arguments.map((argument) => {
@@ -882,7 +966,11 @@ class ProgramEmitter {
 
     /** Whether the local lives in a shared cell (`bbl::js::Ref`) its closures reach. */
     private celled(local: IrLocal): boolean {
-        return local.captured && !this.globals.has(local);
+        return (
+            local.captured &&
+            !this.globals.has(local) &&
+            local !== this.engineProgram?.facts.engineLocal
+        );
     }
 
     private localHeld(local: IrLocal): Held {
@@ -895,6 +983,8 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): string {
+        if (local === this.engineProgram?.facts.engineLocal)
+            return this.engineReference(local, scope);
         const name = this.localName(local);
         if (this.globals.has(local))
             return this.statics.has(local)
@@ -1067,7 +1157,7 @@ class ProgramEmitter {
 
     /** The captured locals a function receives as cells (the top level's are globals). */
     private cellCaptures(fn: IrFunction): IrLocal[] {
-        return fn.captures.filter((local) => !this.globals.has(local));
+        return fn.captures.filter((local) => this.celled(local));
     }
 
     private resultRepresentation(fn: IrFunction): Representation {
@@ -1129,8 +1219,11 @@ class ProgramEmitter {
                 ...fn.captures,
             ]),
             targets: [],
-            finallyDepth: 0,
+            finallies: [],
             async: fn.async,
+            strictness: strictCode(fn.declaration)
+                ? ""
+                : ", bbl::ir::Strictness::sloppy",
         };
     }
 
@@ -1158,14 +1251,14 @@ class ProgramEmitter {
     private declaration(local: IrLocal, value: string | undefined): string {
         const name = this.localName(local);
         // The program's engine is the `bbl::Engine` its creation returns, which
-        // the engine's operations take by reference.
+        // the engine's operations take by reference (`engineReference`).
         if (local === this.engineProgram?.facts.engineLocal) {
-            if (this.globals.has(local) || this.celled(local) || !value)
+            if (!value)
                 refuse(
                     local.declaration,
-                    "The engine held in a global, a captured local or a local declared without createEngine's result is not spelled yet.",
+                    "The engine held in a local declared without createEngine's result is not spelled yet.",
                 );
-            return `auto ${name} = ${value};`;
+            return `auto ${name} = ${value}; ${storedEngine} = bbl::StoredEngine(${name});`;
         }
         const type = this.heldType(this.localHeld(local));
         if (this.globals.has(local))
@@ -1342,7 +1435,7 @@ class ProgramEmitter {
                 );
             case "break":
             case "continue":
-                return [this.jump(statement.kind, statement.label, scope)];
+                return this.jump(statement.kind, statement.label, scope);
             case "return":
                 return this.returnStatement(statement.value, scope);
             case "throw":
@@ -1359,13 +1452,28 @@ class ProgramEmitter {
         scope: Scope,
     ): string[] {
         const node = value?.node ?? scope.function.declaration;
-        if (scope.finallyDepth > 0)
-            refuse(
-                node,
-                "A return out of a try with a finally block is not spelled yet.",
-            );
         if (scope.function === this.program.entry)
             refuse(node, "A return at a module's top level is not JavaScript.");
+        const frame = scope.finallies.at(-1);
+        if (frame) {
+            const kind = this.returnedHeld(scope);
+            const result =
+                kind === "void"
+                    ? value
+                        ? [
+                              `static_cast<void>(${this.expression(value, undefined, scope)});`,
+                          ]
+                        : []
+                    : [
+                          `${frame.returned} = ${value ? this.expression(value, kind, scope) : this.convert("bbl::ir::Value()", "value", kind, node)};`,
+                      ];
+            frame.returns = true;
+            return [
+                ...result,
+                `${frame.completion} = 1;`,
+                `goto ${frame.label};`,
+            ];
+        }
         if (scope.async) return this.asyncReturn(value, scope);
         if (scope.result === "void")
             return value
@@ -1379,6 +1487,11 @@ class ProgramEmitter {
                 ? `return ${this.expression(value, scope.result, scope)};`
                 : this.returnUndefined(scope.result, node),
         ];
+    }
+
+    /** What a pending return holds: an async function's settles its promise after the finally blocks. */
+    private returnedHeld(scope: Scope): Held {
+        return scope.async ? "value" : scope.result;
     }
 
     /** An async function's return settles its promise: a returned promise is adopted. */
@@ -1407,7 +1520,7 @@ class ProgramEmitter {
             continueName: `continue_${index}`,
             breakUsed: false,
             continueUsed: false,
-            finallyDepth: scope.finallyDepth,
+            finallyDepth: scope.finallies.length,
         };
         scope.targets.push(target);
         try {
@@ -1417,12 +1530,15 @@ class ProgramEmitter {
         }
     }
 
-    /** `break` and `continue` jump to labels after a body and after a loop: C++ has no labeled break. */
+    /**
+     * `break` and `continue` jump to labels after a body and after a loop: C++
+     * has no labeled break. A jump out of finally frames goes through their blocks.
+     */
     private jump(
         kind: "break" | "continue",
         label: string | undefined,
         scope: Scope,
-    ): string {
+    ): string[] {
         const node = scope.function.declaration;
         const target = [...scope.targets]
             .reverse()
@@ -1438,19 +1554,35 @@ class ProgramEmitter {
                 node,
                 `A ${kind}${label ? ` ${label}` : ""} without its target.`,
             );
-        if (target.finallyDepth !== scope.finallyDepth)
-            refuse(
-                node,
-                `A ${kind} out of a try with a finally block is not spelled yet.`,
+        if (kind === "continue" && target.kind !== "loop")
+            return refuse(node, `A continue whose label names no loop.`);
+        return this.jumpThrough(scope.finallies.length, target, kind, scope);
+    }
+
+    /** A jump to `target` from inside the innermost `depth` finally frames of the scope. */
+    private jumpThrough(
+        depth: number,
+        target: JumpTarget,
+        kind: "break" | "continue",
+        scope: Scope,
+    ): string[] {
+        if (depth > target.finallyDepth) {
+            const frame = scope.finallies[depth - 1]!;
+            let index = frame.jumps.findIndex(
+                (jump) => jump.target === target && jump.kind === kind,
             );
+            if (index < 0) index = frame.jumps.push({ target, kind }) - 1;
+            return [
+                `${frame.completion} = ${2 + index};`,
+                `goto ${frame.label};`,
+            ];
+        }
         if (kind === "continue") {
-            if (target.kind !== "loop")
-                return refuse(node, `A continue whose label names no loop.`);
             target.continueUsed = true;
-            return `goto ${target.continueName};`;
+            return [`goto ${target.continueName};`];
         }
         target.breakUsed = true;
-        return `goto ${target.breakName};`;
+        return [`goto ${target.breakName};`];
     }
 
     /** A loop body with its `continue` label after it, where a continue jumps there. */
@@ -1615,7 +1747,8 @@ class ProgramEmitter {
     /**
      * `try`: a source `catch` binds `bbl::ir::caught`, which lets what is no
      * JavaScript exception through; a `finally` block runs after the guarded
-     * part however it ends, then rethrows what it caught.
+     * part however it ends, then rethrows what it caught or goes on with the
+     * return, break or continue its frame holds.
      */
     private tryStatement(
         statement: IrStatement & { kind: "try" },
@@ -1654,24 +1787,84 @@ class ProgramEmitter {
             ];
         };
         if (!statement.finalizer) return guarded();
-        scope.finallyDepth++;
+        const index = ++this.labels;
+        const frame: FinallyFrame = {
+            label: `finally_${index}`,
+            completion: `completion_${index}`,
+            returned: `returned_${index}`,
+            returns: false,
+            jumps: [],
+        };
+        scope.finallies.push(frame);
         let inner: string[];
         try {
             inner = guarded();
         } finally {
-            scope.finallyDepth--;
+            scope.finallies.pop();
         }
         const pending = this.temporary();
+        const kind = this.returnedHeld(scope);
+        const completes = frame.returns || frame.jumps.length > 0;
+        const finalizer = this.block(statement.finalizer, scope);
+        const goesOn = (code: number, lines: readonly string[]): string[] => [
+            `if (${frame.completion} == ${code}) {`,
+            ...indent(lines),
+            "}",
+        ];
         return this.braced([
             `std::exception_ptr ${pending};`,
+            ...(completes ? [`int ${frame.completion} = 0;`] : []),
+            ...(frame.returns && kind !== "void"
+                ? [`std::optional<${this.heldType(kind)}> ${frame.returned};`]
+                : []),
             "try {",
             ...indent(inner),
             "} catch (...) {",
             `${indentUnit}${pending} = std::current_exception();`,
             "}",
-            ...this.block(statement.finalizer, scope),
+            ...(completes ? [`${frame.label}:;`] : []),
+            ...finalizer,
             `if (${pending}) std::rethrow_exception(${pending});`,
+            ...(frame.returns
+                ? goesOn(1, this.returnThrough(frame, scope))
+                : []),
+            ...frame.jumps.flatMap((jump, code) =>
+                goesOn(
+                    2 + code,
+                    this.jumpThrough(
+                        scope.finallies.length,
+                        jump.target,
+                        jump.kind,
+                        scope,
+                    ),
+                ),
+            ),
         ]);
+    }
+
+    /** A pending return after its finally block: through the enclosing frame, else out of the function. */
+    private returnThrough(frame: FinallyFrame, scope: Scope): string[] {
+        const kind = this.returnedHeld(scope);
+        const outer = scope.finallies.at(-1);
+        if (outer) {
+            outer.returns = true;
+            return [
+                ...(kind === "void"
+                    ? []
+                    : [`${outer.returned} = std::move(${frame.returned});`]),
+                `${outer.completion} = 1;`,
+                `goto ${outer.label};`,
+            ];
+        }
+        if (scope.async)
+            return [
+                `co_return bbl::ir::settlement(std::move(*${frame.returned}));`,
+            ];
+        return [
+            kind === "void"
+                ? "return;"
+                : `return std::move(*${frame.returned});`,
+        ];
     }
 
     // ── expressions ───────────────────────────────────────────────────
@@ -1833,7 +2026,7 @@ class ProgramEmitter {
                 return this.deletion(expression.target, scope, node);
             case "construct": {
                 const target = this.operand(expression.target, scope);
-                const operands = this.dynamicCallArguments(
+                const { operands, array } = this.dynamicCallArguments(
                     expression.arguments,
                     scope,
                     node,
@@ -1848,7 +2041,7 @@ class ProgramEmitter {
                         ...operands,
                     ],
                     ([constructor, ...values]) => ({
-                        cpp: `bbl::ir::construct(${constructor!}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                        cpp: `bbl::ir::construct(${constructor!}, ${array(values)})`,
                         held: "value",
                     }),
                 );
@@ -1904,7 +2097,7 @@ class ProgramEmitter {
                 // A handle-held object's property is the engine's.
                 if (handle)
                     return this.engineResult(
-                        this.engine(node).read(
+                        this.engine(node, scope).read(
                             {
                                 cpp: object.cpp,
                                 expression: expression.object,
@@ -2099,8 +2292,13 @@ class ProgramEmitter {
     }
 
     /** `object.name = value` (the one owner of property writes), as `propertyRead`. */
-    private propertyWrite(object: string, name: string, value: string): string {
-        return `bbl::ir::set(${object}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")});`;
+    private propertyWrite(
+        object: string,
+        name: string,
+        value: string,
+        scope: Scope,
+    ): string {
+        return `bbl::ir::set(${object}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")}${scope.strictness});`;
     }
 
     /** `object[index]`: an array's element directly for a number index. */
@@ -2166,7 +2364,7 @@ class ProgramEmitter {
                         node,
                     ).cpp,
                     write: (value) =>
-                        this.propertyWrite(holder, target.name, value),
+                        this.propertyWrite(holder, target.name, value, scope),
                     held: "value",
                 };
             }
@@ -2218,7 +2416,7 @@ class ProgramEmitter {
                     ],
                     read: `bbl::ir::element(${holder}, ${key})`,
                     write: (value) =>
-                        `bbl::ir::set_element(${holder}, ${key}, ${value});`,
+                        `bbl::ir::set_element(${holder}, ${key}, ${value}${scope.strictness});`,
                     held: "value",
                 };
             }
@@ -2767,14 +2965,14 @@ class ProgramEmitter {
         };
         if (target.kind === "property")
             return {
-                cpp: `bbl::ir::remove(${boxed.cpp}, ${stringLiteral(target.name)})`,
+                cpp: `bbl::ir::remove(${boxed.cpp}, ${stringLiteral(target.name)}${scope.strictness})`,
                 held: "boolean",
             };
         const key = this.operand(target.index, scope);
         return this.sequenced(
             [boxed, { ...key, cpp: this.boxed(key, node), held: "value" }],
             ([held, value]) => ({
-                cpp: `bbl::ir::remove_element(${held!}, ${value!})`,
+                cpp: `bbl::ir::remove_element(${held!}, ${value!}${scope.strictness})`,
                 held: "boolean",
             }),
         );
@@ -2998,22 +3196,66 @@ class ProgramEmitter {
         };
     }
 
-    /** Arguments of a dynamic call, boxed in a `bbl::js::Array`. */
+    /**
+     * Arguments of a dynamic call, each boxed, and the `bbl::js::Array`
+     * they make (their values as `sequenced` gives them): a spread
+     * argument's iteration appended in its place.
+     */
     private dynamicCallArguments(
         args: readonly IrArgument[],
         scope: Scope,
         node: ts.Node,
-    ): Operand[] {
-        if (args.some((argument) => argument.spread))
-            return refuse(node, "A spread argument is not spelled yet.");
-        return args.map((argument) => {
+    ): {
+        readonly operands: Operand[];
+        readonly array: (values: readonly string[]) => string;
+    } {
+        const operands = args.map((argument): Operand => {
             const spelled = this.operand(argument.value, scope);
+            const boxed = this.boxed(spelled, node);
             return {
                 ...spelled,
-                cpp: this.boxed(spelled, node),
+                cpp: argument.spread ? this.spreadSnapshot(boxed) : boxed,
                 held: "value",
+                effects: spelled.effects || argument.spread,
             };
         });
+        return {
+            operands,
+            array: (values) =>
+                this.argumentArray(
+                    values.map((cpp, index) => ({
+                        cpp,
+                        spread: args[index]!.spread,
+                    })),
+                ),
+        };
+    }
+
+    /**
+     * A spread argument's values, iterated where it stands: the arguments
+     * after it run after its iteration, as JavaScript evaluates them.
+     */
+    private spreadSnapshot(value: string): string {
+        return `bbl::ir::Value(bbl::ir::collect(${value}))`;
+    }
+
+    /** A call's arguments (each a value's C++) as a `bbl::js::Array`, a spread's iteration appended. */
+    private argumentArray(
+        values: readonly { readonly cpp: string; readonly spread: boolean }[],
+    ): string {
+        if (!values.some((value) => value.spread))
+            return `bbl::js::Array<bbl::ir::Value>{${values.map((value) => value.cpp).join(", ")}}`;
+        const array = this.temporary();
+        return this.immediate(
+            "bbl::js::Array<bbl::ir::Value>",
+            `bbl::js::Array<bbl::ir::Value> ${array}; ${values
+                .map((value) =>
+                    value.spread
+                        ? `bbl::ir::append_spread(${array}, ${value.cpp});`
+                        : `${array}.push_back(${value.cpp});`,
+                )
+                .join(" ")} return ${array};`,
+        );
     }
 
     private call(
@@ -3057,13 +3299,34 @@ class ProgramEmitter {
                           ]
                         : [];
                 const environment = this.environment(fn, scope, node);
+                const result = held(this.resultRepresentation(fn));
+                // Spread arguments bind the parameters from their array, as a dynamic call does.
+                if (expression.arguments.some((argument) => argument.spread)) {
+                    const { operands, array } = this.dynamicCallArguments(
+                        expression.arguments,
+                        scope,
+                        node,
+                    );
+                    const values = this.temporary();
+                    const invoke = `${this.functionNames.get(fn)!}(${[
+                        ...environment,
+                        ...receiver,
+                        ...this.dynamicArguments(fn.parameters, values),
+                    ].join(", ")})`;
+                    return {
+                        cpp: this.immediate(
+                            this.heldType(result),
+                            `bbl::js::Array<bbl::ir::Value> ${values} = ${array(operands.map((operand) => operand.cpp))}; ${result === "void" ? `${invoke};` : `return ${invoke};`}`,
+                        ),
+                        held: result,
+                    };
+                }
                 const { operands, spell } = this.callArguments(
                     fn.parameters,
                     expression.arguments,
                     scope,
                     node,
                 );
-                const result = held(this.resultRepresentation(fn));
                 return this.sequenced(operands, (values) => ({
                     cpp: `${this.functionNames.get(fn)!}(${[...environment, ...receiver, ...spell(values)].join(", ")})`,
                     held: result,
@@ -3103,11 +3366,16 @@ class ProgramEmitter {
                         node,
                         "An error's options (its cause) are not spelled yet.",
                     );
+                if (expression.arguments.some((argument) => argument.spread))
+                    return refuse(
+                        node,
+                        "A spread argument of super() of a library error is not spelled.",
+                    );
                 const [message] = this.dynamicCallArguments(
                     expression.arguments,
                     scope,
                     node,
-                );
+                ).operands;
                 return {
                     cpp: `bbl::ir::construct_error(self, ${message?.cpp ?? "bbl::ir::Value()"})`,
                     held: "void",
@@ -3183,7 +3451,20 @@ class ProgramEmitter {
                 node,
                 `The library method ${receiverKind === "array" ? "Array" : "String"}.prototype.${name} is not spelled yet.`,
             );
-        const operands = this.dynamicCallArguments(args, scope, node);
+        const { operands, array } = this.dynamicCallArguments(
+            args,
+            scope,
+            node,
+        );
+        // Arguments that run code may replace the method: it is read first.
+        if (operands.some((operand) => operand.effects))
+            return this.callReadFirst(
+                this.boxed(receiver, node),
+                (object) =>
+                    `bbl::ir::keyed_method(${object}, bbl::ir::Value(std::string(${stringLiteral(name)})))`,
+                operands,
+                array,
+            );
         const cache = this.cache("MethodCache");
         return this.sequenced(
             [
@@ -3195,7 +3476,7 @@ class ProgramEmitter {
                 ...operands,
             ],
             ([object, ...values]) => ({
-                cpp: `bbl::ir::call_method(${object!}, ${stringLiteral(name)}, ${cache}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                cpp: `bbl::ir::call_method(${object!}, ${stringLiteral(name)}, ${cache}, ${array(values)})`,
                 held: "value",
             }),
         );
@@ -3254,7 +3535,7 @@ class ProgramEmitter {
         );
     }
 
-    /** `receiver[key](...)`: the receiver, the key, the arguments, then the call on the receiver. */
+    /** `receiver[key](...)`: the receiver, the key, then the call reading the function first. */
     private keyedCall(
         receiver: Operand,
         key: IrExpression,
@@ -3263,18 +3544,52 @@ class ProgramEmitter {
         node: ts.Node,
     ): Spelled {
         const name = this.operand(key, scope);
-        const operands = this.dynamicCallArguments(args, scope, node);
-        return this.sequenced(
-            [
-                { ...receiver, cpp: this.boxed(receiver, node), held: "value" },
-                { ...name, cpp: this.boxed(name, node), held: "value" },
-                ...operands,
-            ],
-            ([object, value, ...values]) => ({
-                cpp: `bbl::ir::call_keyed(${object!}, ${value!}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
-                held: "value",
-            }),
+        const value = this.temporary();
+        const { operands, array } = this.dynamicCallArguments(
+            args,
+            scope,
+            node,
         );
+        return this.callReadFirst(
+            this.boxed(receiver, node),
+            (object) => `bbl::ir::keyed_method(${object}, ${value})`,
+            operands,
+            array,
+            [`const bbl::ir::Value ${value} = ${this.boxed(name, node)};`],
+        );
+    }
+
+    /**
+     * A call on `receiver` of the function `read` takes off it, read before
+     * the arguments run, as JavaScript reads it: the receiver, `prelude`
+     * (a key), the function, the arguments in order, then the call.
+     */
+    private callReadFirst(
+        receiver: string,
+        read: (object: string) => string,
+        operands: readonly Operand[],
+        array: (values: readonly string[]) => string,
+        prelude: readonly string[] = [],
+    ): Spelled {
+        const object = this.temporary();
+        const method = this.temporary();
+        const values = operands.map(() => this.temporary());
+        return {
+            cpp: this.immediate(
+                "bbl::ir::Value",
+                [
+                    `const bbl::ir::Value ${object} = ${receiver};`,
+                    ...prelude,
+                    `const bbl::ir::Value ${method} = ${read(object)};`,
+                    ...operands.map(
+                        (operand, index) =>
+                            `const bbl::ir::Value ${values[index]!} = ${operand.cpp};`,
+                    ),
+                    `return bbl::ir::call(${method}, ${object}, ${array(values)});`,
+                ].join(" "),
+            ),
+            held: "value",
+        };
     }
 
     /** A call of a function value, with undefined as its receiver. */
@@ -3284,14 +3599,18 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): Spelled {
-        const operands = this.dynamicCallArguments(args, scope, node);
+        const { operands, array } = this.dynamicCallArguments(
+            args,
+            scope,
+            node,
+        );
         return this.sequenced(
             [
                 { ...callee, cpp: this.boxed(callee, node), held: "value" },
                 ...operands,
             ],
             ([function_, ...values]) => ({
-                cpp: `bbl::ir::call(${function_!}, bbl::ir::Value(), bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                cpp: `bbl::ir::call(${function_!}, bbl::ir::Value(), ${array(values)})`,
                 held: "value",
             }),
         );
@@ -3401,9 +3720,13 @@ class ProgramEmitter {
                 node,
                 "A call of the function a private getter returns is not spelled yet.",
             );
-        const operands = this.dynamicCallArguments(args, scope, node);
+        const { operands, array } = this.dynamicCallArguments(
+            args,
+            scope,
+            node,
+        );
         return this.sequenced([boxed, ...operands], ([self, ...values]) => ({
-            cpp: `bbl::ir::private_call(${self!}, ${this.privateNames.get(callee.name)!}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+            cpp: `bbl::ir::private_call(${self!}, ${this.privateNames.get(callee.name)!}, ${array(values)})`,
             held: "value",
         }));
     }
@@ -3523,13 +3846,13 @@ class ProgramEmitter {
                             this.propertyRead(receiver, callee.name, node),
                         );
                         stopsAt(method);
-                        const operands = this.dynamicCallArguments(
+                        const { operands, array } = this.dynamicCallArguments(
                             link.arguments,
                             scope,
                             node,
                         );
                         return as({
-                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${this.boxed(receiver, node)}, bbl::js::Array<bbl::ir::Value>{${operands.map((operand) => operand.cpp).join(", ")}})`,
+                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
                             held: "value",
                         });
                     }
@@ -3584,6 +3907,18 @@ class ProgramEmitter {
     /** What an intrinsic's row spells with: conversions and refusals at `node`. */
     private intrinsicSpelling(node: ts.Node): IntrinsicSpelling {
         return {
+            array: (operands) =>
+                this.argumentArray(
+                    operands.map((operand) => ({
+                        cpp: this.convert(
+                            operand.cpp,
+                            operand.held,
+                            "value",
+                            node,
+                        ),
+                        spread: operand.spread,
+                    })),
+                ),
             convert: (operand, target) =>
                 this.convert(operand.cpp, operand.held, target, node),
             string: (operand) => this.stringOf(operand, node),
@@ -3606,9 +3941,17 @@ class ProgramEmitter {
                 node,
                 `The library operation ${name} is not spelled yet.`,
             );
-        const operands = args.map((argument) =>
-            this.operand(argument.value, scope),
-        );
+        const operands = args.map((argument): Operand => {
+            const spelled = this.operand(argument.value, scope);
+            return argument.spread
+                ? {
+                      ...spelled,
+                      cpp: this.spreadSnapshot(this.boxed(spelled, node)),
+                      held: "value",
+                      effects: true,
+                  }
+                : spelled;
+        });
         const spelling = this.intrinsicSpelling(node);
         const intrinsic = (
             operand: Operand,
@@ -3651,6 +3994,18 @@ class ProgramEmitter {
     ): Spelled {
         const node = expression.node;
         const cls = expression.class;
+        // Spread arguments construct through the class's dynamic construction.
+        if (expression.arguments.some((argument) => argument.spread)) {
+            const { operands, array } = this.dynamicCallArguments(
+                expression.arguments,
+                scope,
+                node,
+            );
+            return {
+                cpp: `${this.constructorNames.get(cls)!}_new(${array(operands.map((operand) => operand.cpp))})`,
+                held: "value",
+            };
+        }
         const { operands, spell } = this.callArguments(
             this.constructorParameters(cls),
             expression.arguments,
