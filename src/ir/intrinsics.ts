@@ -197,6 +197,198 @@ function valueFunction(helper: string, result: Held): Speller {
     };
 }
 
+/** A runtime function of its dynamic arguments, between `min` and `max` of them. */
+function dynamicFunction(
+    helper: string,
+    min: number,
+    max: number,
+    result: Held,
+    receiverHeld?: Held,
+): Speller {
+    return (call, spelling) => {
+        const values = plainArguments(call, spelling, min, max).map(
+            (argument) => spelling.convert(argument, "value"),
+        );
+        return {
+            cpp: `bbl::ir::${helper}(${[...(receiverHeld ? [receiver(call, spelling, receiverHeld)] : []), ...values].join(", ")})`,
+            held: result,
+        };
+    };
+}
+
+/** Map, Set, WeakMap and WeakSet: their constructions and methods. */
+function collectionRows(): [string, Speller][] {
+    const iterator =
+        (kind: "keys" | "values" | "entries"): Speller =>
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return {
+                cpp: `bbl::ir::collection_iterator(${receiver(call, spelling, "value")}, bbl::ir::IteratorState::Kind::${kind})`,
+                held: "value",
+            };
+        };
+    const rows: [string, Speller][] = [
+        ["Map", dynamicFunction("make_map", 0, 1, "value")],
+        ["Set", dynamicFunction("make_set", 0, 1, "value")],
+        ["WeakMap", dynamicFunction("make_weak_map", 0, 0, "value")],
+        ["WeakSet", dynamicFunction("make_weak_set", 0, 0, "value")],
+        [
+            "Map.prototype.get",
+            dynamicFunction("map_get", 1, 1, "value", "value"),
+        ],
+        [
+            "Map.prototype.set",
+            dynamicFunction("map_set", 2, 2, "value", "value"),
+        ],
+        [
+            "WeakMap.prototype.get",
+            dynamicFunction("map_get", 1, 1, "value", "value"),
+        ],
+        [
+            "WeakMap.prototype.set",
+            dynamicFunction("map_set", 2, 2, "value", "value"),
+        ],
+        [
+            "Set.prototype.add",
+            dynamicFunction("set_add", 1, 1, "value", "value"),
+        ],
+        [
+            "WeakSet.prototype.add",
+            dynamicFunction("set_add", 1, 1, "value", "value"),
+        ],
+    ];
+    for (const owner of ["Map", "Set", "WeakMap", "WeakSet"]) {
+        rows.push(
+            [
+                `${owner}.prototype.has`,
+                dynamicFunction("collection_has", 1, 1, "boolean", "value"),
+            ],
+            [
+                `${owner}.prototype.delete`,
+                dynamicFunction("collection_delete", 1, 1, "boolean", "value"),
+            ],
+        );
+        if (owner.startsWith("Weak")) continue;
+        rows.push(
+            [
+                `${owner}.prototype.clear`,
+                dynamicFunction("collection_clear", 0, 0, "void", "value"),
+            ],
+            [
+                `${owner}.prototype.forEach`,
+                dynamicFunction("collection_for_each", 1, 1, "void", "value"),
+            ],
+            [`${owner}.prototype.keys`, iterator("keys")],
+            [`${owner}.prototype.values`, iterator("values")],
+            [`${owner}.prototype.entries`, iterator("entries")],
+        );
+    }
+    return rows;
+}
+
+/** The typed array classes, each with its element type in `bbl::js::TypedArray`. */
+export const IR_TYPED_ARRAYS: ReadonlyMap<string, string> = new Map([
+    ["Int8Array", "std::int8_t"],
+    ["Uint8Array", "std::uint8_t"],
+    ["Uint8ClampedArray", "bbl::js::ClampedByte"],
+    ["Int16Array", "std::int16_t"],
+    ["Uint16Array", "std::uint16_t"],
+    ["Int32Array", "std::int32_t"],
+    ["Uint32Array", "std::uint32_t"],
+    ["Float32Array", "float"],
+    ["Float64Array", "double"],
+]);
+
+/** Each typed array class: its construction, `from`, `of` and its methods. */
+function typedArrayRows(): [string, Speller][] {
+    const infinity = "std::numeric_limits<double>::infinity()";
+    return [...IR_TYPED_ARRAYS].flatMap(
+        ([name, element]): [string, Speller][] => [
+            [name, dynamicFunction(`make_typed<${element}>`, 0, 3, "value")],
+            [
+                `${name}.from`,
+                (call, spelling) => {
+                    const [source, map] = plainArguments(call, spelling, 1, 2);
+                    const values = map
+                        ? `bbl::ir::array_from(${spelling.convert(source!, "value")}, ${spelling.convert(map, "value")})`
+                        : spelling.convert(source!, "value");
+                    return {
+                        cpp: `bbl::ir::make_typed<${element}>(${values})`,
+                        held: "value",
+                    };
+                },
+            ],
+            [
+                `${name}.of`,
+                (call, spelling) => ({
+                    cpp: `bbl::ir::typed_of<${element}>({${plainArguments(
+                        call,
+                        spelling,
+                        0,
+                        Number.POSITIVE_INFINITY,
+                    )
+                        .map((argument) => spelling.convert(argument, "value"))
+                        .join(", ")}})`,
+                    held: "value",
+                }),
+            ],
+            [
+                `${name}.prototype.join`,
+                arrayMethod("typed_join", ["string"], 0, "string"),
+            ],
+            [
+                `${name}.prototype.set`,
+                arrayMethod("typed_set", ["value", "number"], 1, "void"),
+            ],
+            [
+                `${name}.prototype.indexOf`,
+                arrayMethod("typed_index_of", ["value", "number"], 1, "number"),
+            ],
+            [
+                `${name}.prototype.includes`,
+                arrayMethod(
+                    "typed_includes",
+                    ["value", "number"],
+                    1,
+                    "boolean",
+                ),
+            ],
+            ...(["subarray", "slice"] as const).map(
+                (method): [string, Speller] => [
+                    `${name}.prototype.${method}`,
+                    (call, spelling) => {
+                        const [start, end] = plainArguments(
+                            call,
+                            spelling,
+                            0,
+                            2,
+                        );
+                        return {
+                            cpp: `bbl::ir::typed_${method}(${receiver(call, spelling, "value")}, ${start ? spelling.number(start) : "0.0"}, ${end ? parameter(spelling, end, "end") : infinity})`,
+                            held: "value",
+                        };
+                    },
+                ],
+            ),
+            [
+                `${name}.prototype.fill`,
+                (call, spelling) => {
+                    const [value, start, end] = plainArguments(
+                        call,
+                        spelling,
+                        1,
+                        3,
+                    );
+                    return {
+                        cpp: `bbl::ir::typed_fill(${receiver(call, spelling, "value")}, ${spelling.number(value!)}, ${start ? spelling.number(start) : "0.0"}, ${end ? parameter(spelling, end, "end") : infinity})`,
+                        held: "value",
+                    };
+                },
+            ],
+        ],
+    );
+}
+
 /** `Error`, `TypeError` and `RangeError` called as constructors. */
 function errorConstructor(name: string): Speller {
     return (call, spelling) => {
@@ -452,6 +644,31 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ["isFinite", valueFunction("is_finite", "boolean")],
     ["isNaN", valueFunction("is_nan", "boolean")],
     ["Array.isArray", valueFunction("is_array", "boolean")],
+    ...collectionRows(),
+    ...typedArrayRows(),
+    [
+        "ArrayBuffer",
+        (call, spelling) => {
+            const [length] = plainArguments(call, spelling, 0, 1);
+            return {
+                cpp: `bbl::ir::make_array_buffer(${length ? spelling.number(length) : "0.0"})`,
+                held: "value",
+            };
+        },
+    ],
+    ["ArrayBuffer.isView", valueFunction("is_view", "boolean")],
+    [
+        "Array.from",
+        (call, spelling) => {
+            const values = plainArguments(call, spelling, 1, 2).map(
+                (argument) => spelling.convert(argument, "value"),
+            );
+            return {
+                cpp: `bbl::ir::array_from(${values.join(", ")})`,
+                held: "value",
+            };
+        },
+    ],
     ["Error", errorConstructor("Error")],
     ["TypeError", errorConstructor("TypeError")],
     ["RangeError", errorConstructor("RangeError")],
@@ -497,4 +714,18 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
             ],
         ),
         ["Array", (value) => `bbl::ir::is_array(${value})`],
+        ...[
+            ["Map", "bbl::ir::map_class"],
+            ["Set", "bbl::ir::set_class"],
+            ["WeakMap", "bbl::ir::weak_map_class"],
+            ["WeakSet", "bbl::ir::weak_set_class"],
+            ["ArrayBuffer", "bbl::ir::array_buffer_class"],
+            ...[...IR_TYPED_ARRAYS].map(([name, element]) => [
+                name,
+                `bbl::ir::detail::TypedClass<${element}>::table`,
+            ]),
+        ].map(([name, table]): [string, (value: string) => string] => [
+            name!,
+            (value) => `bbl::ir::instance_of(${value}, ${table!})`,
+        ]),
     ]);

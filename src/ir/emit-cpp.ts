@@ -494,7 +494,7 @@ class ProgramEmitter {
                     ([name, accessor]) =>
                         `{${stringLiteral(name)}, ${thunk(accessor.get)}, ${thunk(accessor.set)}}`,
                 )
-                .join(", ")}}};`,
+                .join(", ")}}, &${this.constructorNames.get(cls)!}_new, {}};`,
             "",
         ];
     }
@@ -1077,8 +1077,9 @@ class ProgramEmitter {
     }
 
     /**
-     * A loop over the elements of an array (`source`, a `bbl::js::Array` of
-     * values), reading its length each time, each bound to `local`.
+     * A loop over what an iteration gives (`bbl::ir::Iteration` of
+     * `source`, a value), each bound to `local`; `skip` tests a value the
+     * loop passes over.
      */
     private elementLoop(
         source: string,
@@ -1087,22 +1088,22 @@ class ProgramEmitter {
         label: string | undefined,
         scope: Scope,
         prelude: readonly string[] = [],
-        skip?: (values: string, index: string) => string,
+        skip?: (value: string) => string,
     ): string[] {
-        const values = this.temporary();
-        const index = this.temporary();
+        const iteration = this.temporary();
+        const next = this.temporary();
         return this.withTarget(scope, "loop", label, (target) => [
             "{",
             ...prelude.map((line) => `${indentUnit}${line}`),
-            `${indentUnit}auto ${values} = ${source};`,
-            `${indentUnit}for (std::size_t ${index} = 0; ${index} < ${values}.size(); ++${index}) {`,
+            `${indentUnit}bbl::ir::Iteration ${iteration}(${source});`,
+            `${indentUnit}while (auto ${next} = ${iteration}.next()) {`,
             ...indent(
                 indent([
-                    ...(skip ? [`if (${skip(values, index)}) continue;`] : []),
+                    ...(skip ? [`if (${skip(`*${next}`)}) continue;`] : []),
                     this.declaration(
                         local,
                         this.convert(
-                            `bbl::ir::read_element(${values}, ${index})`,
+                            `*${next}`,
                             "value",
                             this.localHeld(local),
                             local.declaration,
@@ -1117,13 +1118,13 @@ class ProgramEmitter {
         ]);
     }
 
-    /** `for...of` over an array (its live length), a string's code points. */
+    /** `for...of` over an iterable: an array (its live length), a string's code points, a Map, a Set, a typed array, an iterator. */
     private forOfStatement(
         statement: IrStatement & { kind: "for-of" },
         scope: Scope,
     ): string[] {
         return this.elementLoop(
-            `bbl::ir::iteration(${this.expression(statement.iterable, "value", scope)})`,
+            this.expression(statement.iterable, "value", scope),
             statement.local,
             statement.body,
             statement.label,
@@ -1138,7 +1139,7 @@ class ProgramEmitter {
     ): string[] {
         const object = this.temporary();
         return this.elementLoop(
-            `bbl::ir::for_in_keys(${object})`,
+            `bbl::ir::Value(bbl::ir::for_in_keys(${object}))`,
             statement.local,
             statement.body,
             statement.label,
@@ -1146,8 +1147,7 @@ class ProgramEmitter {
             [
                 `const bbl::ir::Value ${object} = ${this.expression(statement.object, "value", scope)};`,
             ],
-            (values, index) =>
-                `!bbl::ir::still_enumerable(${object}, ${values}[${index}])`,
+            (value) => `!bbl::ir::still_enumerable(${object}, ${value})`,
         );
     }
 
@@ -1381,7 +1381,7 @@ class ProgramEmitter {
                 return this.globalValue(expression.name, node);
             case "class":
                 return {
-                    cpp: `bbl::ir::class_value(${this.classNames.get(expression.class)!}, &${this.constructorNames.get(expression.class)!}_new)`,
+                    cpp: `bbl::ir::class_value(${this.classNames.get(expression.class)!})`,
                     held: "value",
                 };
             case "object-members":

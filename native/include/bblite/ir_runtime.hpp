@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -177,12 +178,21 @@ struct Accessor {
     MethodThunk set;
 };
 
-/** A class: its instances' prototype chain, as the methods and accessors each class defines. */
+/** A class's construction from dynamic arguments: its instance, constructed. */
+using ConstructThunk = Value (*)(Array<Value> arguments);
+
+/**
+ * A class: its instances' prototype chain, as the methods and accessors
+ * each class defines; its construction (none for a class `new` cannot
+ * create) and the static methods its value answers.
+ */
 struct Class {
     std::string_view name;
     const Class* base;
     std::vector<Method> methods;
     std::vector<Accessor> accessors;
+    ConstructThunk construct;
+    std::vector<Method> statics;
 };
 
 /** The accessor `key` an instance of `cls` runs: its class's or the nearest base's. */
@@ -298,15 +308,191 @@ private:
     bool dictionary_ = false;
 };
 
+// ── internal slots: collections, typed arrays, buffers, iterators ─────
+
+namespace detail {
+/** SameValueZero's hash: a number by its value (-0 as 0, every NaN one), an object by its identity. */
+struct KeyHash {
+    std::size_t operator()(const Value& key) const noexcept {
+        return std::visit(
+            [&](const auto& held) -> std::size_t {
+                using Held = std::decay_t<decltype(held)>;
+                if constexpr (std::is_same_v<Held, double>)
+                    return held == 0.0 ? 0u : std::isnan(held) ? 1u : std::hash<double>{}(held);
+                else if constexpr (std::is_same_v<Held, std::string>)
+                    return std::hash<std::string>{}(held);
+                else if constexpr (std::is_same_v<Held, bool>)
+                    return held ? 3u : 2u;
+                else if constexpr (std::is_same_v<Held, BigInt>)
+                    return held.hash();
+                else if constexpr (std::is_same_v<Held, ObjectRef>)
+                    return std::hash<const void*>{}(held.get());
+                else if constexpr (std::is_same_v<Held, Array<Value>>)
+                    return std::hash<const void*>{}(held.identity());
+                else if constexpr (std::is_same_v<Held, Function>)
+                    return std::hash<std::size_t>{}(held.identity());
+                else
+                    return 4u + key.storage().index();
+            },
+            key.storage());
+    }
+};
+
+/** SameValueZero: strict equality, except that NaN equals NaN. */
+struct KeyEqual {
+    bool operator()(const Value& left, const Value& right) const {
+        const auto* a = left.get_if<double>();
+        const auto* b = right.get_if<double>();
+        if (a && b && std::isnan(*a) && std::isnan(*b))
+            return true;
+        return left == right;
+    }
+};
+} // namespace detail
+
+/**
+ * A Map's, a Set's, a WeakMap's or a WeakSet's entries, in insertion order,
+ * indexed by SameValueZero. A deleted entry leaves a hole that iteration
+ * skips; the entries are compacted only while no iteration runs, so an
+ * iteration sees what is added after it started and not what is deleted.
+ */
+struct Collection {
+    enum class Kind : std::uint8_t { map, set, weak_map, weak_set };
+    explicit Collection(Kind collection_kind) : kind(collection_kind) {}
+
+    Kind kind;
+    std::vector<std::pair<Value, Value>> entries;
+    std::unordered_map<Value, std::size_t, detail::KeyHash, detail::KeyEqual> index;
+    /** The iterations running over the entries, which compaction waits for. */
+    std::size_t iterations = 0;
+
+    [[nodiscard]] bool weak() const { return kind == Kind::weak_map || kind == Kind::weak_set; }
+    [[nodiscard]] bool keyed() const { return kind == Kind::map || kind == Kind::weak_map; }
+    [[nodiscard]] std::optional<std::size_t> find(const Value& key) const {
+        const auto found = index.find(key);
+        return found == index.end() ? std::nullopt : std::optional<std::size_t>(found->second);
+    }
+    void put(const Value& key, Value value) {
+        if (weak() && !(key.is<ObjectRef>() || key.is<Array<Value>>() || key.is<Function>()))
+            throw js::NamedError("TypeError", kind == Kind::weak_map
+                                                  ? "Invalid value used as weak map key"
+                                                  : "Invalid value used in weak set");
+        // -0 is stored as +0, as SameValueZero keys are.
+        const auto* number = key.get_if<double>();
+        const Value stored = number && *number == 0.0 ? Value(0.0) : key;
+        if (const auto at = find(stored)) {
+            entries[*at].second = std::move(value);
+            return;
+        }
+        index.emplace(stored, entries.size());
+        entries.emplace_back(stored, std::move(value));
+    }
+    bool remove(const Value& key) {
+        const auto found = index.find(key);
+        if (found == index.end())
+            return false;
+        entries[found->second] = {Value(Hole{}), Value()};
+        index.erase(found);
+        compact();
+        return true;
+    }
+    void clear() {
+        for (auto& entry : entries)
+            entry = {Value(Hole{}), Value()};
+        index.clear();
+        compact();
+    }
+    /** Drops the holes once they outnumber the entries and no iteration runs. */
+    void compact() {
+        if (iterations > 0 || entries.size() < 32 || index.size() * 2 > entries.size())
+            return;
+        std::vector<std::pair<Value, Value>> kept;
+        kept.reserve(index.size());
+        for (auto& entry : entries)
+            if (!entry.first.is<Hole>()) {
+                index[entry.first] = kept.size();
+                kept.push_back(std::move(entry));
+            }
+        entries = std::move(kept);
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(entries);
+        // The index holds the keys too: each copy is one owner.
+        for (const auto& entry : index)
+            visitor(entry.first);
+    }
+};
+
+/** A typed array's elements: a `bbl::js::TypedArray` of its element type. */
+using TypedNumbers =
+    std::variant<js::TypedArray<std::int8_t>, js::TypedArray<std::uint8_t>,
+                 js::TypedArray<js::ClampedByte>, js::TypedArray<std::int16_t>,
+                 js::TypedArray<std::uint16_t>, js::TypedArray<std::int32_t>,
+                 js::TypedArray<std::uint32_t>, js::TypedArray<float>, js::TypedArray<double>>;
+
+/**
+ * A running iteration over an array, a typed array, a Map or a Set (its
+ * keys, its values or its entries): the state an iterator object and a
+ * `for...of` share. While it runs, its collection is not compacted.
+ */
+struct IteratorState {
+    enum class Kind : std::uint8_t { keys, values, entries };
+    IteratorState(Value iterated, Kind iteration_kind);
+    IteratorState(IteratorState&& other) noexcept
+        : source(std::move(other.source)), kind(other.kind), position(other.position),
+          pinned(std::exchange(other.pinned, false)) {}
+    IteratorState& operator=(IteratorState&&) = delete;
+    IteratorState(const IteratorState&) = delete;
+    ~IteratorState();
+
+    Value source;
+    Kind kind;
+    std::size_t position = 0;
+    /** Whether it holds its collection's iteration count (until it is done). */
+    bool pinned = false;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(source); }
+    /** Ends the iteration: the collection may compact again. */
+    void finish();
+};
+
+/** A typed array: its elements, and its buffer's object once it is read or given. */
+struct TypedArrayState {
+    TypedNumbers numbers;
+    mutable Value buffer;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(buffer); }
+};
+
+/** What an object holds besides its properties (JavaScript's internal slots). */
+using Internal =
+    std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer, IteratorState>;
+
+namespace detail {
+/** A typed array's elements, where `internal` holds a typed array. */
+[[nodiscard]] inline const TypedNumbers* typed_numbers_of(const Internal& internal) {
+    const auto* typed = std::get_if<TypedArrayState>(&internal);
+    return typed ? &typed->numbers : nullptr;
+}
+[[nodiscard]] inline TypedNumbers* typed_numbers_of(Internal& internal) {
+    auto* typed = std::get_if<TypedArrayState>(&internal);
+    return typed ? &typed->numbers : nullptr;
+}
+} // namespace detail
+
 /** An object: its shape and a slot per property the shape names. */
 struct Object {
     Object(const Shape& object_shape, std::vector<Value> values)
         : shape(&object_shape), slots(std::move(values)) {}
+    Object(const Shape& object_shape, std::vector<Value> values, Internal held)
+        : shape(&object_shape), slots(std::move(values)), internal(std::move(held)) {}
     const Shape* shape;
     std::vector<Value> slots;
     /** The object's own shape once it is in dictionary mode; `shape` points to it. */
     std::unique_ptr<Shape> dictionary;
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(slots); }
+    Internal internal;
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(slots);
+        visitor(internal);
+    }
 
     /** The object's properties, in its own shape from now on. */
     std::vector<Shape::Property>& own_properties() {
@@ -359,9 +545,9 @@ struct MethodCache {
 
 // ── builtin errors ────────────────────────────────────────────────────
 
-inline const Class error_class{"Error", nullptr, {}, {}};
-inline const Class type_error_class{"TypeError", &error_class, {}, {}};
-inline const Class range_error_class{"RangeError", &error_class, {}, {}};
+inline const Class error_class{"Error", nullptr, {}, {}, nullptr, {}};
+inline const Class type_error_class{"TypeError", &error_class, {}, {}, nullptr, {}};
+inline const Class range_error_class{"RangeError", &error_class, {}, {}, nullptr, {}};
 
 /** `new Error(message)` and its subclasses: own `message` and `name`, neither enumerable. */
 [[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
@@ -824,6 +1010,19 @@ inline void write_class_accessor(const Value& object, const Accessor& accessor,
                : target.slots[slot];
 }
 
+namespace detail {
+/** A property an object's internal slot answers: a typed array's elements and length, a Map's size. */
+[[nodiscard]] inline std::optional<Value> internal_get(const Object& target, std::string_view key);
+/** A write an object's internal slot takes (a typed array's element); false where it takes none. */
+inline bool internal_set(Object& target, std::string_view key, const Value& value);
+/** A typed array's element count. */
+[[nodiscard]] inline std::size_t typed_length(const TypedNumbers& numbers);
+/** The class a function value is, if it is one. */
+[[nodiscard]] inline const Class* class_of(const Function& function);
+} // namespace detail
+
+[[nodiscard]] inline Value class_value(const Class& cls);
+
 /**
  * `object.key`, the cached shape's data slot first; then the class chain's
  * accessors, as the prototype chain holds them; then the object's own
@@ -835,6 +1034,9 @@ inline void write_class_accessor(const Value& object, const Accessor& accessor,
         const Object& target = **reference;
         if (target.shape == cache.shape && cache.next == nullptr)
             return target.slots[cache.slot];
+        if (target.internal.index() != 0)
+            if (auto answered = detail::internal_get(target, key))
+                return *answered;
         if (const auto* accessor = find_accessor(target.shape->owner(), key))
             return detail::read_class_accessor(object, *accessor);
         if (const auto slot = target.shape->find(key)) {
@@ -846,6 +1048,9 @@ inline void write_class_accessor(const Value& object, const Accessor& accessor,
         }
         if (const auto* method = find_method(target.shape->owner(), key))
             return method_value(*method);
+        // An instance's constructor is its class.
+        if (key == "constructor" && target.shape->owner())
+            return class_value(*target.shape->owner());
         if (js::object_prototype_has_property(key))
             return detail::object_prototype_member(key);
         return Value();
@@ -914,11 +1119,17 @@ inline void write_class_accessor(const Value& object, const Accessor& accessor,
                                        "constructor"},
                                       key);
     }
-    if (object.is<Function>())
+    if (const auto* function = object.get_if<Function>()) {
+        // A class's value answers its static methods.
+        if (const Class* cls = detail::class_of(*function))
+            for (const auto& method : cls->statics)
+                if (method.name == key)
+                    return method_value(method);
         return detail::prototype_read(
             "a function",
             {"name", "length", "call", "apply", "bind", "toString", "prototype", "constructor"},
             key);
+    }
     if (object.is<BigInt>())
         return detail::prototype_read(
             "a bigint", {"toString", "toLocaleString", "valueOf", "constructor"}, key);
@@ -963,6 +1174,8 @@ inline void set(const Value& object, std::string_view key, const Value& value,
             }
             return;
         }
+        if (target.internal.index() != 0 && detail::internal_set(target, key, value))
+            return;
         if (const auto* accessor = find_accessor(target.shape->owner(), key)) {
             detail::write_class_accessor(object, *accessor, value);
             return;
@@ -1048,6 +1261,11 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
     const std::string name = property_key(key);
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
+        if (const auto* numbers = detail::typed_numbers_of(target.internal))
+            if (const auto index = detail::index_key(name))
+                return *index < detail::typed_length(*numbers);
+        if (target.internal.index() != 0 && detail::internal_get(target, name))
+            return true;
         return target.shape->find(name).has_value() || find_method(target.shape->owner(), name) ||
                find_accessor(target.shape->owner(), name) ||
                js::object_prototype_has_property(name);
@@ -1197,6 +1415,561 @@ namespace detail {
 }
 } // namespace detail
 
+// ── builtin objects: Map, Set, WeakMap, WeakSet, typed arrays, buffers ─
+
+namespace detail {
+// The builtins' constructions from dynamic arguments (`new` of their class's value).
+[[nodiscard]] inline Value construct_map(Array<Value> arguments);
+[[nodiscard]] inline Value construct_set(Array<Value> arguments);
+[[nodiscard]] inline Value construct_weak_map(Array<Value> arguments);
+[[nodiscard]] inline Value construct_weak_set(Array<Value> arguments);
+[[nodiscard]] inline Value construct_array_buffer(Array<Value> arguments);
+template <typename T> [[nodiscard]] Value construct_typed(Array<Value> arguments);
+/** `Float32Array.from(values, map)` and `Float32Array.of(...values)` on the class's value. */
+template <typename T>
+[[nodiscard]] Value typed_from_static(const Value& self, Array<Value> arguments);
+template <typename T>
+[[nodiscard]] Value typed_of_static(const Value& self, Array<Value> arguments);
+} // namespace detail
+
+inline const Class map_class{"Map", nullptr, {}, {}, &detail::construct_map, {}};
+inline const Class set_class{"Set", nullptr, {}, {}, &detail::construct_set, {}};
+inline const Class weak_map_class{"WeakMap", nullptr, {}, {}, &detail::construct_weak_map, {}};
+inline const Class weak_set_class{"WeakSet", nullptr, {}, {}, &detail::construct_weak_set, {}};
+inline const Class array_buffer_class{
+    "ArrayBuffer", nullptr, {}, {}, &detail::construct_array_buffer, {}};
+
+namespace detail {
+/** A typed array class's table, by its element type. */
+template <typename T> struct TypedClass;
+#define BBL_IR_TYPED_CLASS(TYPE, NAME)                                                             \
+    template <> struct TypedClass<TYPE> {                                                          \
+        static inline const Class table{                                                           \
+            NAME,                                                                                  \
+            nullptr,                                                                               \
+            {},                                                                                    \
+            {},                                                                                    \
+            &construct_typed<TYPE>,                                                                \
+            {{"from", &typed_from_static<TYPE>}, {"of", &typed_of_static<TYPE>}}};                 \
+    };
+BBL_IR_TYPED_CLASS(std::int8_t, "Int8Array")
+BBL_IR_TYPED_CLASS(std::uint8_t, "Uint8Array")
+BBL_IR_TYPED_CLASS(js::ClampedByte, "Uint8ClampedArray")
+BBL_IR_TYPED_CLASS(std::int16_t, "Int16Array")
+BBL_IR_TYPED_CLASS(std::uint16_t, "Uint16Array")
+BBL_IR_TYPED_CLASS(std::int32_t, "Int32Array")
+BBL_IR_TYPED_CLASS(std::uint32_t, "Uint32Array")
+BBL_IR_TYPED_CLASS(float, "Float32Array")
+BBL_IR_TYPED_CLASS(double, "Float64Array")
+#undef BBL_IR_TYPED_CLASS
+
+/** An object of a builtin class holding `internal`. */
+[[nodiscard]] inline Value make_builtin(const Class& cls, Internal internal) {
+    return Value(
+        js::make_gc_shared<Object>(Shape::root(&cls), std::vector<Value>{}, std::move(internal)));
+}
+
+template <typename T> [[nodiscard]] T* internal_of(const Value& value) {
+    const auto* reference = value.get_if<ObjectRef>();
+    return reference ? std::get_if<T>(&(*reference)->internal) : nullptr;
+}
+
+[[nodiscard]] inline TypedNumbers* typed_values(const Value& value) {
+    auto* typed = internal_of<TypedArrayState>(value);
+    return typed ? &typed->numbers : nullptr;
+}
+
+/** A typed array of `cls` over `numbers`; `buffer` is its buffer's object when it has one. */
+[[nodiscard]] inline Value make_typed_object(const Class& cls, TypedNumbers numbers,
+                                             Value buffer = Value()) {
+    return make_builtin(cls, TypedArrayState{std::move(numbers), std::move(buffer)});
+}
+
+/** The internal slot `T` of a builtin's receiver; another value is a TypeError. */
+template <typename T> [[nodiscard]] T& receiver_of(const Value& value, const char* method) {
+    if (auto* held = internal_of<T>(value))
+        return *held;
+    throw js::NamedError("TypeError",
+                         std::string("Method ") + method + " called on an incompatible receiver");
+}
+
+/** A typed array's element `index` as a number; out of range, undefined. */
+[[nodiscard]] inline Value typed_element(const TypedNumbers& numbers, double index) {
+    return std::visit(
+        [&](const auto& values) -> Value {
+            if (!js::array_has_index(values, index))
+                return Value();
+            return Value(static_cast<double>(values.load(js::array_index(index))));
+        },
+        numbers);
+}
+
+[[nodiscard]] inline std::size_t typed_length(const TypedNumbers& numbers) {
+    return std::visit([](const auto& values) { return values.size(); }, numbers);
+}
+
+[[nodiscard]] inline std::optional<Value> internal_get(const Object& target, std::string_view key) {
+    if (const auto* numbers = detail::typed_numbers_of(target.internal)) {
+        if (const auto index = index_key(key))
+            return typed_element(*numbers, static_cast<double>(*index));
+        if (key == "length")
+            return Value(static_cast<double>(typed_length(*numbers)));
+        if (key == "byteLength")
+            return Value(std::visit(
+                [](const auto& values) { return static_cast<double>(values.byte_length()); },
+                *numbers));
+        if (key == "byteOffset")
+            return Value(std::visit(
+                [](const auto& values) { return static_cast<double>(values.byte_offset()); },
+                *numbers));
+        if (key == "buffer") {
+            // One ArrayBuffer object per buffer: the views of a buffer share its object.
+            const auto& typed = std::get<TypedArrayState>(target.internal);
+            if (typed.buffer.is<Undefined>())
+                typed.buffer = make_builtin(
+                    array_buffer_class,
+                    std::visit([](const auto& values) { return js::ArrayBuffer(values); },
+                               *numbers));
+            return typed.buffer;
+        }
+        return std::nullopt;
+    }
+    if (const auto* collection = std::get_if<Collection>(&target.internal)) {
+        if (key == "size" && !collection->weak())
+            return Value(static_cast<double>(collection->index.size()));
+        return std::nullopt;
+    }
+    if (const auto* buffer = std::get_if<js::ArrayBuffer>(&target.internal))
+        if (key == "byteLength")
+            return Value(static_cast<double>(buffer->byte_length()));
+    return std::nullopt;
+}
+
+inline bool internal_set(Object& target, std::string_view key, const Value& value) {
+    auto* numbers = detail::typed_numbers_of(target.internal);
+    if (!numbers)
+        return false;
+    const auto index = index_key(key);
+    if (!index)
+        return key == "length" || key == "byteLength" || key == "byteOffset";
+    std::visit(
+        [&](auto& values) {
+            js::typed_array_write(values, static_cast<double>(*index), to_number(value));
+        },
+        *numbers);
+    return true;
+}
+} // namespace detail
+
+// ── iteration ─────────────────────────────────────────────────────────
+
+inline IteratorState::IteratorState(Value iterated, Kind iteration_kind)
+    : source(std::move(iterated)), kind(iteration_kind) {
+    if (auto* collection = detail::internal_of<Collection>(source)) {
+        ++collection->iterations;
+        pinned = true;
+    }
+}
+
+inline void IteratorState::finish() {
+    if (!std::exchange(pinned, false))
+        return;
+    if (auto* collection = detail::internal_of<Collection>(source)) {
+        --collection->iterations;
+        collection->compact();
+    }
+}
+
+inline IteratorState::~IteratorState() { finish(); }
+
+/** The next value of an iteration (a key, a value, or a [key, value] array); none at its end. */
+[[nodiscard]] inline std::optional<Value> advance(IteratorState& state) {
+    const auto pair = [](Value key, Value value) {
+        return Value(Array<Value>{std::move(key), std::move(value)});
+    };
+    if (const auto* values = state.source.get_if<Array<Value>>()) {
+        if (state.position >= values->size()) {
+            state.finish();
+            return std::nullopt;
+        }
+        const std::size_t index = state.position++;
+        Value element = detail::read_slot((*values)[index]);
+        const Value key(static_cast<double>(index));
+        return state.kind == IteratorState::Kind::keys      ? key
+               : state.kind == IteratorState::Kind::entries ? pair(key, std::move(element))
+                                                            : element;
+    }
+    if (const auto* numbers = detail::typed_values(state.source)) {
+        if (state.position >= detail::typed_length(*numbers)) {
+            state.finish();
+            return std::nullopt;
+        }
+        const std::size_t index = state.position++;
+        Value element = detail::typed_element(*numbers, static_cast<double>(index));
+        const Value key(static_cast<double>(index));
+        return state.kind == IteratorState::Kind::keys      ? key
+               : state.kind == IteratorState::Kind::entries ? pair(key, std::move(element))
+                                                            : element;
+    }
+    if (auto* collection = detail::internal_of<Collection>(state.source)) {
+        while (state.position < collection->entries.size()) {
+            const auto& [key, value] = collection->entries[state.position++];
+            if (key.is<Hole>())
+                continue;
+            const Value& second = collection->keyed() ? value : key;
+            return state.kind == IteratorState::Kind::keys     ? key
+                   : state.kind == IteratorState::Kind::values ? second
+                                                               : pair(key, second);
+        }
+        state.finish();
+        return std::nullopt;
+    }
+    throw std::logic_error("An iteration over a value that is no iterable.");
+}
+
+namespace detail {
+/** `iterator.next()`: `{ value, done }`. */
+inline Value iterator_next(const Value& self, Array<Value>) {
+    auto& state = receiver_of<IteratorState>(self, "Iterator.prototype.next");
+    const auto next = advance(state);
+    static const Shape& result = Shape::literal({"value", "done"});
+    return make_object(result, {next ? *next : Value(), Value(!next.has_value())});
+}
+} // namespace detail
+
+inline const Class iterator_class{"Iterator", nullptr, {{"next", &detail::iterator_next}},
+                                  {},         nullptr, {}};
+
+/** An iterator object over `source`: `map.keys()`, `set.entries()`, `array.values()`. */
+[[nodiscard]] inline Value make_iterator(const Value& source, IteratorState::Kind kind) {
+    return detail::make_builtin(iterator_class, IteratorState(source, kind));
+}
+
+/**
+ * A `for...of`, a spread, `Array.from`: the values of an array (its live
+ * length), a string's code points, a typed array's numbers, a Map's
+ * entries, a Set's values, or what an iterator object has left.
+ */
+class Iteration {
+public:
+    explicit Iteration(const Value& iterable) {
+        if (iterable.is<Array<Value>>() || detail::typed_values(iterable)) {
+            state_.emplace(iterable, IteratorState::Kind::values);
+        } else if (const auto* text = iterable.get_if<std::string>()) {
+            Array<Value> points;
+            for (const auto& point : js::string_characters(*text))
+                points.push_back(Value(point));
+            state_.emplace(Value(std::move(points)), IteratorState::Kind::values);
+        } else if (const auto* collection = detail::internal_of<Collection>(iterable)) {
+            if (collection->weak())
+                throw js::NamedError("TypeError", "object is not iterable");
+            state_.emplace(iterable, collection->keyed() ? IteratorState::Kind::entries
+                                                         : IteratorState::Kind::values);
+        } else if (detail::internal_of<IteratorState>(iterable)) {
+            iterator_ = iterable;
+        } else {
+            throw js::NamedError("TypeError", type_of(iterable) + " is not iterable");
+        }
+    }
+    [[nodiscard]] std::optional<Value> next() {
+        if (state_)
+            return advance(*state_);
+        return advance(*detail::internal_of<IteratorState>(iterator_));
+    }
+
+private:
+    std::optional<IteratorState> state_;
+    Value iterator_;
+};
+
+/** Every value an iteration gives, in an array. */
+[[nodiscard]] inline Array<Value> collect(const Value& iterable) {
+    Array<Value> values;
+    Iteration iteration(iterable);
+    while (auto next = iteration.next())
+        values.push_back(std::move(*next));
+    return values;
+}
+
+// ── Map, Set, WeakMap, WeakSet ───────────────────────────────────────
+
+/** `new Map(entries)`: each entry an array of a key and a value. */
+[[nodiscard]] inline Value make_map(const Value& entries = Value()) {
+    Value map = detail::make_builtin(map_class, Collection(Collection::Kind::map));
+    if (!is_nullish(entries)) {
+        auto& collection = *detail::internal_of<Collection>(map);
+        Iteration iteration(entries);
+        while (auto entry = iteration.next()) {
+            PropertyCache cache;
+            collection.put(get(*entry, "0", cache), get(*entry, "1", cache));
+        }
+    }
+    return map;
+}
+
+/** `new Set(values)`. */
+[[nodiscard]] inline Value make_set(const Value& values = Value()) {
+    Value set = detail::make_builtin(set_class, Collection(Collection::Kind::set));
+    if (!is_nullish(values)) {
+        auto& collection = *detail::internal_of<Collection>(set);
+        Iteration iteration(values);
+        while (auto value = iteration.next())
+            collection.put(*value, Value());
+    }
+    return set;
+}
+
+[[nodiscard]] inline Value make_weak_map() {
+    return detail::make_builtin(weak_map_class, Collection(Collection::Kind::weak_map));
+}
+[[nodiscard]] inline Value make_weak_set() {
+    return detail::make_builtin(weak_set_class, Collection(Collection::Kind::weak_set));
+}
+
+/** `map.get(key)`. */
+[[nodiscard]] inline Value map_get(const Value& map, const Value& key) {
+    const auto& collection = detail::receiver_of<Collection>(map, "Map.prototype.get");
+    const auto at = collection.find(key);
+    return at ? collection.entries[*at].second : Value();
+}
+
+/** `map.set(key, value)`: the map. */
+inline Value map_set(const Value& map, const Value& key, const Value& value) {
+    detail::receiver_of<Collection>(map, "Map.prototype.set").put(key, value);
+    return map;
+}
+
+/** `set.add(value)`: the set. */
+inline Value set_add(const Value& set, const Value& value) {
+    detail::receiver_of<Collection>(set, "Set.prototype.add").put(value, Value());
+    return set;
+}
+
+[[nodiscard]] inline bool collection_has(const Value& collection, const Value& key) {
+    return detail::receiver_of<Collection>(collection, "has").find(key).has_value();
+}
+inline bool collection_delete(const Value& collection, const Value& key) {
+    return detail::receiver_of<Collection>(collection, "delete").remove(key);
+}
+inline void collection_clear(const Value& collection) {
+    detail::receiver_of<Collection>(collection, "clear").clear();
+}
+
+/** `map.forEach(callback)` (value, key, map) and `set.forEach(callback)` (value, value, set). */
+inline void collection_for_each(const Value collection, const Value callback) {
+    IteratorState state(collection, IteratorState::Kind::entries);
+    static_cast<void>(detail::receiver_of<Collection>(collection, "forEach"));
+    while (auto entry = advance(state)) {
+        const auto& pair = *entry->get_if<Array<Value>>();
+        static_cast<void>(call(callback, Value(), Array<Value>{pair[1], pair[0], collection}));
+    }
+}
+
+[[nodiscard]] inline Value collection_iterator(const Value& collection, IteratorState::Kind kind) {
+    static_cast<void>(detail::receiver_of<Collection>(collection, "iterator"));
+    return make_iterator(collection, kind);
+}
+
+// ── typed arrays and buffers ──────────────────────────────────────────
+
+/** `new ArrayBuffer(length)`. */
+[[nodiscard]] inline Value make_array_buffer(double length) {
+    const auto size = js::to_index(length);
+    if (!size)
+        throw js::NamedError("RangeError", "Invalid array buffer length");
+    return detail::make_builtin(array_buffer_class,
+                                js::ArrayBuffer(std::vector<std::uint8_t>(*size)));
+}
+
+/**
+ * `new Float32Array(...)` and its kin: a length, the numbers of an array
+ * or of any iterable (each ToNumber), or a view of an ArrayBuffer.
+ */
+template <typename T>
+[[nodiscard]] Value make_typed(const Value& source = Value(), const Value& offset = Value(),
+                               const Value& length = Value()) {
+    const Class& cls = detail::TypedClass<T>::table;
+    if (source.is<Undefined>())
+        return detail::make_typed_object(cls, js::TypedArray<T>());
+    if (const auto* count = source.get_if<double>()) {
+        const auto size = js::to_index(*count);
+        if (!size)
+            throw js::NamedError("RangeError",
+                                 "Invalid typed array length: " + js::number_to_string(*count));
+        return detail::make_typed_object(cls, js::TypedArray<T>(*size));
+    }
+    if (const auto* buffer = detail::internal_of<js::ArrayBuffer>(source))
+        return detail::make_typed_object(
+            cls,
+            js::TypedArray<T>(*buffer, is_nullish(offset) ? 0.0 : to_number(offset),
+                              length.is<Undefined>() ? std::nullopt
+                                                     : std::optional<double>(to_number(length))),
+            source);
+    const auto values = collect(source);
+    js::TypedArray<T> numbers(values.size());
+    for (std::size_t index = 0; index < values.size(); ++index)
+        js::typed_array_write(numbers, static_cast<double>(index), to_number(values[index]));
+    return detail::make_typed_object(cls, std::move(numbers));
+}
+
+/** `Float32Array.of(...values)`. */
+template <typename T> [[nodiscard]] Value typed_of(std::initializer_list<Value> values) {
+    return make_typed<T>(Value(Array<Value>(values)));
+}
+
+[[nodiscard]] inline TypedNumbers& typed_numbers(const Value& value, const char* method) {
+    return detail::receiver_of<TypedArrayState>(value, method).numbers;
+}
+
+/** `typed.join(separator)`. */
+[[nodiscard]] inline std::string typed_join(const Value& typed,
+                                            const std::string& separator = ",") {
+    return std::visit(
+        [&](const auto& values) {
+            std::string text;
+            for (std::size_t index = 0; index < values.size(); ++index) {
+                if (index > 0)
+                    js::concat_append(text, separator);
+                js::concat_append(text,
+                                  js::number_to_string(static_cast<double>(values.load(index))));
+            }
+            return text;
+        },
+        typed_numbers(typed, "join"));
+}
+
+/** `typed.set(source, offset)`: the source's numbers written from `offset`. */
+inline void typed_set(const Value& typed, const Value& source, double offset = 0.0) {
+    auto& numbers = typed_numbers(typed, "set");
+    const auto values = collect(source);
+    const auto start = js::to_index(offset);
+    if (!start || *start + values.size() > detail::typed_length(numbers))
+        throw js::NamedError("RangeError", "offset is out of bounds");
+    std::visit(
+        [&](auto& target) {
+            for (std::size_t index = 0; index < values.size(); ++index)
+                js::typed_array_write(target, static_cast<double>(*start + index),
+                                      to_number(values[index]));
+        },
+        numbers);
+}
+
+/** `typed.subarray(begin, end)`: a view of the same elements, and of the same buffer object. */
+[[nodiscard]] inline Value typed_subarray(const Value& typed, double begin, double end) {
+    const auto& numbers = typed_numbers(typed, "subarray");
+    PropertyCache cache;
+    const Value buffer = get(typed, "buffer", cache);
+    return std::visit(
+        [&](const auto& values) {
+            return detail::make_typed_object(*(*typed.get_if<ObjectRef>())->shape->owner(),
+                                             js::typed_array_subarray(values, begin, end), buffer);
+        },
+        numbers);
+}
+
+/** `typed.slice(begin, end)`: a copy. */
+[[nodiscard]] inline Value typed_slice(const Value& typed, double begin, double end) {
+    const auto& reference = *typed.get_if<ObjectRef>();
+    return std::visit(
+        [&](const auto& values) {
+            return detail::make_typed_object(*reference->shape->owner(),
+                                             js::typed_array_slice(values, begin, end));
+        },
+        typed_numbers(typed, "slice"));
+}
+
+/** `typed.fill(value, begin, end)`: the typed array. */
+inline Value typed_fill(const Value& typed, double value, double begin, double end) {
+    std::visit(
+        [&](auto& values) {
+            const auto [first, last] = js::relative_slice_bounds(values.size(), begin, end);
+            for (std::size_t index = first; index < last; ++index)
+                js::typed_array_write(values, static_cast<double>(index), value);
+        },
+        typed_numbers(typed, "fill"));
+    return typed;
+}
+
+/** `typed.indexOf(value, from)`: strict equality, NaN found nowhere. */
+[[nodiscard]] inline double typed_index_of(const Value& typed, const Value& search,
+                                           double from = 0.0) {
+    const auto* number = search.get_if<double>();
+    if (!number)
+        return -1.0;
+    return std::visit(
+        [&](const auto& values) {
+            for (std::size_t index = js::relative_index(values.size(), from); index < values.size();
+                 ++index)
+                if (static_cast<double>(values.load(index)) == *number)
+                    return static_cast<double>(index);
+            return -1.0;
+        },
+        typed_numbers(typed, "indexOf"));
+}
+
+/** `typed.includes(value, from)`: SameValueZero, NaN found. */
+[[nodiscard]] inline bool typed_includes(const Value& typed, const Value& search,
+                                         double from = 0.0) {
+    const auto* number = search.get_if<double>();
+    if (!number)
+        return false;
+    return std::visit(
+        [&](const auto& values) {
+            for (std::size_t index = js::relative_index(values.size(), from); index < values.size();
+                 ++index) {
+                const double element = static_cast<double>(values.load(index));
+                if (element == *number || (std::isnan(element) && std::isnan(*number)))
+                    return true;
+            }
+            return false;
+        },
+        typed_numbers(typed, "includes"));
+}
+
+/** `ArrayBuffer.isView(value)`. */
+[[nodiscard]] inline bool is_view(const Value& value) {
+    return detail::typed_values(value) != nullptr;
+}
+
+/** `Array.from(iterable, map)`. */
+[[nodiscard]] inline Value array_from(const Value& iterable, const Value& map = Value()) {
+    // An array-like object with a length (`{ length: 3 }`) reads its indices.
+    Array<Value> values;
+    if (detail::internal_of<Collection>(iterable) || detail::internal_of<IteratorState>(iterable) ||
+        detail::typed_values(iterable) || iterable.is<Array<Value>>() ||
+        iterable.is<std::string>()) {
+        values = collect(iterable);
+    } else {
+        PropertyCache cache;
+        const auto length = js::to_index(to_number(get(iterable, "length", cache)));
+        for (std::size_t index = 0; length && index < *length; ++index)
+            values.push_back(element(iterable, static_cast<double>(index)));
+    }
+    if (!map.is<Undefined>())
+        for (std::size_t index = 0; index < values.size(); ++index)
+            values[index] =
+                call(map, Value(), Array<Value>{values[index], Value(static_cast<double>(index))});
+    return Value(std::move(values));
+}
+namespace detail {
+inline Value construct_map(Array<Value> arguments) { return make_map(argument(arguments, 0)); }
+inline Value construct_set(Array<Value> arguments) { return make_set(argument(arguments, 0)); }
+inline Value construct_weak_map(Array<Value>) { return make_weak_map(); }
+inline Value construct_weak_set(Array<Value>) { return make_weak_set(); }
+inline Value construct_array_buffer(Array<Value> arguments) {
+    return make_array_buffer(to_number(argument(arguments, 0)));
+}
+template <typename T> Value construct_typed(Array<Value> arguments) {
+    return make_typed<T>(argument(arguments, 0), argument(arguments, 1), argument(arguments, 2));
+}
+template <typename T> Value typed_from_static(const Value&, Array<Value> arguments) {
+    return make_typed<T>(array_from(argument(arguments, 0), argument(arguments, 1)));
+}
+template <typename T> Value typed_of_static(const Value&, Array<Value> arguments) {
+    return make_typed<T>(Value(std::move(arguments)));
+}
+} // namespace detail
+
 // ── object literals, rest, delete, classes as values ────────────────
 
 /**
@@ -1339,23 +2112,25 @@ inline bool remove_element(const Value& object, const Value& key) {
     return remove(object, property_key(key));
 }
 
-/** A class's construction from dynamic arguments: its instance, constructed. */
-using ConstructThunk = Value (*)(Array<Value> arguments);
-
 namespace detail {
-/** The constructions of the classes read as values, by their function's identity. */
-inline std::map<std::size_t, ConstructThunk>& constructors() {
-    static std::map<std::size_t, ConstructThunk> table;
+/** The classes read as values, by their function's identity. */
+inline std::map<std::size_t, const Class*>& class_values() {
+    static std::map<std::size_t, const Class*> table;
     return table;
+}
+
+[[nodiscard]] inline const Class* class_of(const Function& function) {
+    const auto found = class_values().find(function.identity());
+    return found == class_values().end() ? nullptr : found->second;
 }
 } // namespace detail
 
 /**
- * A program class read as a value: one function per class, so it keeps one
+ * A class read as a value: one function per class, so it keeps one
  * identity; called without `new` it is JavaScript's TypeError, constructed
  * by `construct`.
  */
-[[nodiscard]] inline Value class_value(const Class& cls, ConstructThunk construction) {
+[[nodiscard]] inline Value class_value(const Class& cls) {
     static std::map<const Class*, Value> made;
     auto found = made.find(&cls);
     if (found == made.end()) {
@@ -1369,7 +2144,7 @@ inline std::map<std::size_t, ConstructThunk>& constructors() {
                                                    " cannot be invoked without 'new'");
                                        }))))
                     .first;
-        detail::constructors()[found->second.get_if<Function>()->identity()] = construction;
+        detail::class_values()[found->second.get_if<Function>()->identity()] = &cls;
     }
     return found->second;
 }
@@ -1377,10 +2152,13 @@ inline std::map<std::size_t, ConstructThunk>& constructors() {
 /** `new target(...arguments)` where `target` is a constructor held in a value. */
 [[nodiscard]] inline Value construct(const Value& target, Array<Value> arguments) {
     if (const auto* function = target.get_if<Function>()) {
-        const auto found = detail::constructors().find(function->identity());
-        if (found != detail::constructors().end())
-            return found->second(std::move(arguments));
-        throw Unsupported("new of a function that is no program class is not represented.");
+        const Class* cls = detail::class_of(*function);
+        if (!cls)
+            throw Unsupported("new of a function that is no class is not represented.");
+        if (!cls->construct)
+            throw Unsupported("new of " + std::string(cls->name) +
+                              " read as a value is not represented.");
+        return cls->construct(std::move(arguments));
     }
     throw js::NamedError("TypeError", type_of(target) + " is not a constructor");
 }
@@ -1448,17 +2226,9 @@ inline void construct_error(const Value& self, std::string_view name, const Valu
     throw js::NamedError("TypeError", type_of(value) + " is not an array");
 }
 
-[[nodiscard]] inline Array<Value> iteration(const Value& value);
-
-/** An element `for...of` reads: a hole reads undefined. */
-[[nodiscard]] inline Value read_element(const Array<Value>& values, std::size_t index) {
-    return detail::read_slot(values[index]);
-}
-
 /** `[...values, ...]`: appends a spread value's elements, a hole as undefined. */
 inline void append_spread(Array<Value>& target, const Value& spread) {
-    for (const auto& element : iteration(spread))
-        target.push_back(detail::read_slot(element));
+    js::array_append(target, collect(spread));
 }
 
 /** `Array.prototype.push`: the new length. */
@@ -1546,19 +2316,6 @@ inline void array_for_each(const Value array, const Value callback) {
     return Value(js::array_slice(array_of(array), begin, end));
 }
 
-/** What `for...of` walks: an array (live), a string's code points. */
-[[nodiscard]] inline Array<Value> iteration(const Value& value) {
-    if (const auto* values = value.get_if<Array<Value>>())
-        return *values;
-    if (const auto* text = value.get_if<std::string>()) {
-        Array<Value> points;
-        for (const auto& point : js::string_characters(*text))
-            points.push_back(Value(point));
-        return points;
-    }
-    throw js::NamedError("TypeError", type_of(value) + " is not iterable");
-}
-
 // ── keys ──────────────────────────────────────────────────────────────
 
 /** An object's enumerable own keys, in JavaScript's order: array indices ascending, then insertion order. */
@@ -1579,6 +2336,10 @@ own_keys(const Object& object) {
 [[nodiscard]] inline Value object_keys(const Value& value) {
     Array<Value> keys;
     if (const auto* reference = value.get_if<ObjectRef>()) {
+        // A typed array's elements are its own index keys, before its properties.
+        if (const auto* numbers = detail::typed_numbers_of((*reference)->internal))
+            for (std::size_t index = 0; index < detail::typed_length(*numbers); ++index)
+                keys.push_back(Value(std::to_string(index)));
         for (auto& [key, slot] : own_keys(**reference))
             keys.push_back(Value(std::move(key)));
     } else if (const auto* values = value.get_if<Array<Value>>()) {
@@ -1613,8 +2374,12 @@ own_keys(const Object& object) {
  */
 [[nodiscard]] inline bool still_enumerable(const Value& object, const Value& key) {
     const std::string name = to_string(key);
-    if (const auto* reference = object.get_if<ObjectRef>())
+    if (const auto* reference = object.get_if<ObjectRef>()) {
+        if (const auto* numbers = detail::typed_numbers_of((*reference)->internal))
+            if (const auto index = detail::index_key(name))
+                return *index < detail::typed_length(*numbers);
         return (*reference)->shape->find(name).has_value();
+    }
     if (const auto* values = object.get_if<Array<Value>>()) {
         const auto index = detail::index_key(name);
         return index && *index < values->size() && !(*values)[*index].is<Hole>();
@@ -1653,6 +2418,12 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                 open.push_back(identity);
                 if constexpr (std::is_same_v<Held, ObjectRef>) {
                     writer.begin_object();
+                    if (const auto* numbers = detail::typed_numbers_of(held->internal))
+                        for (std::size_t index = 0; index < typed_length(*numbers); ++index) {
+                            writer.key(std::to_string(index));
+                            json_value(writer, typed_element(*numbers, static_cast<double>(index)),
+                                       open);
+                        }
                     for (const auto& [key, slot] : own_keys(*held)) {
                         const Value member = own_value(value, *held, slot);
                         if (member.is<Undefined>() || member.is<Function>())
@@ -1913,6 +2684,13 @@ group_array_elements(const Inspection& context, std::vector<std::string> output,
 [[nodiscard]] inline std::string format_value(Inspection& context, const Value& value,
                                               std::size_t recurse_times);
 
+/**
+ * A Map, a Set or a typed array as Node prints it (`Map(1) { 'a' => 1 }`,
+ * `Float32Array(2) [ 1, 2 ]`); a weak collection's items are unknown.
+ */
+[[nodiscard]] inline std::string format_builtin(Inspection& context, const Object& object,
+                                                std::size_t recurse_times);
+
 /** A property value, two columns deeper (`formatProperty`). */
 [[nodiscard]] inline std::string format_member(Inspection& context, const Value& value,
                                                std::size_t recurse_times) {
@@ -1944,6 +2722,8 @@ group_array_elements(const Inspection& context, std::vector<std::string> output,
             "console.log of an Error prints its stack, which this runtime does not keep.");
     const auto* values = value.get_if<Array<Value>>();
     const auto* object = value.get_if<ObjectRef>();
+    if (object && (*object)->internal.index() != 0)
+        return format_builtin(context, **object, recurse_times);
     const void* identity = values ? values->identity() : static_cast<const void*>(object->get());
     if (std::find(context.seen.begin(), context.seen.end(), identity) != context.seen.end())
         throw Unsupported("console.log of a circular structure is not represented.");
@@ -2002,6 +2782,54 @@ group_array_elements(const Inspection& context, std::vector<std::string> output,
     context.seen.pop_back();
     return reduce_to_single_string(context, std::move(output), open, values ? ']' : '}',
                                    values != nullptr, numbers, recurse_times);
+}
+} // namespace detail
+
+namespace detail {
+[[nodiscard]] inline std::string format_builtin(Inspection& context, const Object& object,
+                                                std::size_t recurse_times) {
+    const std::string name(object.shape->owner()->name);
+    const auto* collection = std::get_if<Collection>(&object.internal);
+    const auto* numbers = detail::typed_numbers_of(object.internal);
+    if (!collection && !numbers)
+        throw Unsupported("console.log of a " + name + " is not represented.");
+    if (collection && collection->weak())
+        return name + " { <items unknown> }";
+    if (!own_keys(object).empty())
+        throw Unsupported("console.log of a " + name + " with own properties is not represented.");
+    const std::size_t size = collection ? collection->index.size() : typed_length(*numbers);
+    const std::string open = name + "(" + std::to_string(size) + ") " + (numbers ? "[" : "{");
+    if (size == 0)
+        return open + (numbers ? "]" : "}");
+    if (recurse_times > inspect_depth)
+        return "[" + name + "]";
+    ++recurse_times;
+    context.seen.push_back(&object);
+    context.current_depth = recurse_times;
+    std::vector<std::string> output;
+    if (numbers) {
+        const std::size_t shown = std::min(size, max_array_length);
+        for (std::size_t index = 0; index < shown; ++index)
+            output.push_back(format_number(
+                *typed_element(*numbers, static_cast<double>(index)).get_if<double>()));
+        if (size > shown)
+            output.push_back("... " + std::to_string(size - shown) + " more item" +
+                             (size - shown > 1 ? "s" : ""));
+    } else {
+        context.indentation += 2;
+        for (const auto& [key, value] : collection->entries) {
+            if (key.is<Hole>())
+                continue;
+            output.push_back(collection->keyed()
+                                 ? format_value(context, key, recurse_times) + " => " +
+                                       format_value(context, value, recurse_times)
+                                 : format_value(context, key, recurse_times));
+        }
+        context.indentation -= 2;
+    }
+    context.seen.pop_back();
+    return reduce_to_single_string(context, std::move(output), open, numbers ? ']' : '}',
+                                   numbers != nullptr, true, recurse_times);
 }
 } // namespace detail
 
