@@ -12,6 +12,7 @@ import {
     BOX_OPTIONS,
     GROUND_OPTIONS,
     SPHERE_OPTIONS,
+    TORUS_OPTIONS,
 } from "../../engine-operations.js";
 import { doubleLiteral } from "../../cpp-literals.js";
 import {
@@ -302,15 +303,19 @@ export function compileTorusOptions(
     validateObjectProperties(
         context,
         object,
-        ["diameter", "thickness", "tessellation"],
+        TORUS_OPTIONS.names,
         "Torus options support diameter, thickness, and tessellation.",
     );
-    const diameter = context.objectProperty(object, "diameter");
-    const thickness = context.objectProperty(object, "thickness");
-    const tessellation = context.objectProperty(object, "tessellation");
-    return [
-        diameter ? context.compileNumber(diameter, "double") : "1.0",
-        thickness ? context.compileNumber(thickness, "double") : "0.5",
-        tessellation ? compilePositiveInteger(context, tessellation) : "16u",
-    ];
+    const compiled = new EmissionMap<string, string>();
+    for (const name of TORUS_OPTIONS.names) {
+        const option = context.objectProperty(object, name);
+        if (!option) continue;
+        compiled.set(
+            name,
+            TORUS_OPTIONS.forms[name] === "count"
+                ? compilePositiveInteger(context, option)
+                : context.compileNumber(option, "double"),
+        );
+    }
+    return TORUS_OPTIONS.fields((name) => compiled.get(name), "double");
 }

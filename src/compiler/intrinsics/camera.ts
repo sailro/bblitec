@@ -201,14 +201,14 @@ export function compileCameraIntrinsic(
         case "createFreeCamera": {
             context.expectArgumentCount(call, 2, 2);
             const engine = context.requireDefaultEngine(call);
-            context.reachFeature("camera:free", call);
+            for (const feature of ENGINE_OPERATIONS.createFreeCamera.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "camera",
-                cpp:
-                    `bbl::create_free_camera(` +
-                    `${engine}, ` +
-                    `${context.compileVec3(argumentAt(call, 0), "double")}, ` +
-                    `${context.compileVec3(argumentAt(call, 1), "double")})`,
+                cpp: ENGINE_OPERATIONS.createFreeCamera.spell(engine, [
+                    context.compileVec3(argumentAt(call, 0), "double"),
+                    context.compileVec3(argumentAt(call, 1), "double"),
+                ]),
                 engineCpp: engine,
                 cameraKind: "free",
             };

@@ -76,11 +76,11 @@ export interface EngineOperation {
 
 /**
  * An option's native form: a number at the call's precision, a float or
- * a double, a 32-bit count, or two float lanes (read as `name.0`,
- * `name.1`).
+ * a double, a 32-bit count, two float lanes (read as `name.0`,
+ * `name.1`), or a three-number colour (`bbl::Color3`).
  */
 export type EngineOptionForm =
-    "number" | "float" | "double" | "count" | "float2";
+    "number" | "float" | "double" | "count" | "float2" | "color3";
 
 /**
  * A builder's options: the names a call may pass, in the order the entry
@@ -94,6 +94,10 @@ export interface EngineOptions<Fields extends readonly string[]> {
     readonly forms: Readonly<Record<string, EngineOptionForm>>;
     /** The option a number passed in place of the options object is. */
     readonly scalar?: string;
+    /** The options a call must pass. */
+    readonly required?: readonly string[];
+    /** The values an option takes, where it takes only some. */
+    readonly choices?: Readonly<Record<string, readonly number[]>>;
     readonly fields: (
         option: (name: string) => string | undefined,
         precision: "float" | "double",
@@ -109,6 +113,8 @@ export interface SpelledOptions {
     readonly names: readonly string[];
     readonly forms: Readonly<Record<string, EngineOptionForm>>;
     readonly scalar?: string;
+    readonly required?: readonly string[];
+    readonly choices?: Readonly<Record<string, readonly number[]>>;
     /** The initializer from the supplied options' spellings. */
     spell(
         option: (name: string) => string | undefined,
@@ -124,6 +130,8 @@ export function spelledOptions<Fields extends readonly string[]>(
         names: options.names,
         forms: options.forms,
         ...(options.scalar !== undefined ? { scalar: options.scalar } : {}),
+        ...(options.required ? { required: options.required } : {}),
+        ...(options.choices ? { choices: options.choices } : {}),
         spell: (option, precision) =>
             options.initializer(options.fields(option, precision)),
     };
@@ -197,6 +205,45 @@ export const GROUND_OPTIONS: EngineOptions<
     // The UV scale's lanes are a `bbl::Vec2`.
     initializer: ([width, height, subdivisions, u, v]) =>
         `${width}, ${height}, ${subdivisions}, bbl::Vec2{${u}, ${v}}`,
+};
+
+/** `TorusOptions`: diameter 1, thickness 0.5, 16 segments; lengths are doubles. */
+export const TORUS_OPTIONS: EngineOptions<[string, string, string]> = {
+    names: ["diameter", "thickness", "tessellation"],
+    forms: { diameter: "double", thickness: "double", tessellation: "count" },
+    fields: (option) => [
+        option("diameter") ?? "1.0",
+        option("thickness") ?? "0.5",
+        option("tessellation") ?? "16u",
+    ],
+    initializer: joinedFields,
+};
+
+/**
+ * `setFog`'s config: every field required; `mode` is 0 (none), 1 (exp),
+ * 2 (exp2) or 3 (linear), which the native setter takes as a float.
+ */
+export const FOG_OPTIONS: EngineOptions<
+    [string, string, string, string, string]
+> = {
+    names: ["mode", "density", "start", "end", "color"],
+    forms: {
+        mode: "float",
+        density: "float",
+        start: "float",
+        end: "float",
+        color: "color3",
+    },
+    required: ["mode", "density", "start", "end", "color"],
+    choices: { mode: [0, 1, 2, 3] },
+    fields: (option) => [
+        option("mode") ?? "",
+        option("density") ?? "",
+        option("start") ?? "",
+        option("end") ?? "",
+        option("color") ?? "",
+    ],
+    initializer: joinedFields,
 };
 
 /** A builder's native struct's initializer with no options passed. */
@@ -281,6 +328,8 @@ export function sceneRegistrationDefinition(task?: {
 const sphereOptions = spelledOptions(SPHERE_OPTIONS);
 const boxOptions = spelledOptions(BOX_OPTIONS);
 const groundOptions = spelledOptions(GROUND_OPTIONS);
+const torusOptions = spelledOptions(TORUS_OPTIONS);
+const fogOptions = spelledOptions(FOG_OPTIONS);
 
 const handle = (kind: HandleKind): EngineArgument => ({
     kind: "handle",
@@ -452,6 +501,58 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, options]) =>
             `bbl::create_ground(${engine}, bbl::GroundOptions{${options ?? defaultOptionFields(GROUND_OPTIONS, "double")}})`,
         result: "mesh",
+        synchronous: true,
+    },
+    createTorus: {
+        sceneMesh: "torus",
+        features: ["mesh:torus"],
+        parameters: [
+            handle("engine"),
+            { kind: "options", options: torusOptions, precision: "double" },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_torus(${engine}, bbl::TorusOptions{${options ?? defaultOptionFields(TORUS_OPTIONS, "double")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    createFreeCamera: {
+        features: ["camera:free"],
+        parameters: [
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [position, target]) =>
+            `bbl::create_free_camera(${engine}, ${position}, ${target})`,
+        result: "camera",
+        synchronous: true,
+    },
+    /** An opaque colour when the alpha is omitted. */
+    createSolidTexture2D: {
+        features: ["texture:file"],
+        parameters: [
+            handle("engine"),
+            { kind: "number", precision: "float" },
+            { kind: "number", precision: "float" },
+            { kind: "number", precision: "float" },
+            { kind: "number", precision: "float" },
+        ],
+        required: 4,
+        spell: (_engine, [engine, r, g, b, a]) =>
+            `bbl::create_solid_texture(${engine}, ${r}, ${g}, ${b}, ${a ?? "1.0f"})`,
+        result: "texture",
+        synchronous: true,
+    },
+    setFog: {
+        features: ["renderer:fog"],
+        parameters: [
+            handle("scene"),
+            { kind: "options", options: fogOptions, precision: "float" },
+        ],
+        required: 2,
+        spell: (_engine, [scene, options]) =>
+            `bbl::set_scene_fog(${scene}, ${options})`,
         synchronous: true,
     },
     createStandardMaterial: {

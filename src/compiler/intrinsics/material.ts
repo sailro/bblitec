@@ -694,16 +694,15 @@ function compileCreateSolidTexture2D(
     const channels = call.arguments
         .slice(1)
         .map((argument) => context.compileNumber(argument, "float"));
-    if (channels.length === 3) {
-        channels.push("1.0f");
-    }
-    context.reachFeature("texture:file", call);
+    for (const feature of ENGINE_OPERATIONS.createSolidTexture2D.features)
+        context.reachFeature(feature, call);
     return {
         kind: "texture",
         textureStorage: "solid",
-        cpp:
-            `bbl::create_solid_texture(` +
-            `${engine.cpp}, ${channels.join(", ")})`,
+        cpp: ENGINE_OPERATIONS.createSolidTexture2D.spell(engine.cpp, [
+            engine.cpp,
+            ...channels,
+        ]),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
 }

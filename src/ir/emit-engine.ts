@@ -370,6 +370,19 @@ function optionSpellings(
     for (const [name, field] of Object.entries(supplied)) {
         const form = options.forms[name];
         if (!form) refuse(node, `${operation} has no option ${name}.`);
+        if (form === "color3") {
+            const color = vectorLanes(field);
+            if (!color)
+                refuse(
+                    node,
+                    `${operation}'s ${name} takes three numbers generation knows.`,
+                );
+            spelled.set(
+                name,
+                `bbl::Color3{${color.map(floatLiteral).join(", ")}}`,
+            );
+            continue;
+        }
         const lanes = form === "float2" ? vectorLanes2(field) : undefined;
         if (form === "float2") {
             if (!lanes)
@@ -387,6 +400,12 @@ function optionSpellings(
                 node,
                 `${operation}'s ${name} takes a number generation knows.`,
             );
+        const choices = options.choices?.[name];
+        if (choices && !choices.includes(field))
+            refuse(
+                node,
+                `${operation}'s ${name} takes one of ${choices.join(", ")}.`,
+            );
         if (form === "count") {
             if (!Number.isInteger(field) || field <= 0 || field > 0xffff_ffff)
                 refuse(
@@ -402,6 +421,9 @@ function optionSpellings(
             precision === "float" ? floatLiteral(field) : doubleLiteral(field),
         );
     }
+    for (const name of options.required ?? [])
+        if (!spelled.has(name))
+            refuse(node, `${operation} requires a '${name}' option.`);
     return (name) => spelled.get(name);
 }
 

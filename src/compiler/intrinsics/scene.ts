@@ -2,6 +2,7 @@ import {
     attachControlCpp,
     cameraControlOptionsCpp,
     ENGINE_OPERATIONS,
+    FOG_OPTIONS,
     recordSceneLight,
 } from "../../engine-operations.js";
 import { EmissionSet, writable } from "../emission-transaction.js";
@@ -510,23 +511,33 @@ export function compileSceneIntrinsic(
             if (
                 mode.kind !== "number" ||
                 mode.staticNumber === undefined ||
-                ![0, 1, 2, 3].includes(mode.staticNumber)
+                !FOG_OPTIONS.choices?.mode?.includes(mode.staticNumber)
             ) {
                 context.fail(
                     modeExpression,
                     "setFog mode must be a static 0 (none), 1 (exp), 2 (exp2), or 3 (linear) literal.",
                 );
             }
-            context.reachFeature("renderer:fog", call);
+            for (const feature of ENGINE_OPERATIONS.setFog.features)
+                context.reachFeature(feature, call);
+            const fields = new Map<string, string>([
+                ["mode", `${mode.staticNumber}.0f`],
+                [
+                    "density",
+                    context.compileNumber(property("density"), "float"),
+                ],
+                ["start", context.compileNumber(property("start"), "float")],
+                ["end", context.compileNumber(property("end"), "float")],
+                ["color", context.compileColor3(property("color"))],
+            ]);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::set_scene_fog(${scene.cpp}, ` +
-                    `${mode.staticNumber}.0f, ` +
-                    `${context.compileNumber(property("density"), "float")}, ` +
-                    `${context.compileNumber(property("start"), "float")}, ` +
-                    `${context.compileNumber(property("end"), "float")}, ` +
-                    `${context.compileColor3(property("color"))})`,
+                cpp: ENGINE_OPERATIONS.setFog.spell(scene.cpp, [
+                    scene.cpp,
+                    FOG_OPTIONS.initializer(
+                        FOG_OPTIONS.fields((name) => fields.get(name), "float"),
+                    ),
+                ]),
             };
         }
 

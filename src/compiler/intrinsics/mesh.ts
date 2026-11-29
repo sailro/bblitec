@@ -3,6 +3,7 @@ import {
     ENGINE_OPERATIONS,
     GROUND_OPTIONS,
     SPHERE_OPTIONS,
+    TORUS_OPTIONS,
 } from "../../engine-operations.js";
 import {
     EmissionSet,
@@ -2546,7 +2547,7 @@ function compileCreateSphere(
 function createdMesh(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
-    name: "createBox" | "createGround" | "createSphere",
+    name: "createBox" | "createGround" | "createSphere" | "createTorus",
     options: (argument: ts.Expression) => string,
 ): Value {
     const operation = ENGINE_OPERATIONS[name];
@@ -3437,23 +3438,11 @@ function compileCreateTorus(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    const sceneMeshIndex = context.sceneManifest.recordSceneMesh("torus");
-    context.expectArgumentCount(call, 1, 2);
-    const engine = context.compileValue(argumentAt(call, 0));
-    context.expectKind(engine, "engine", argumentAt(call, 0));
-    const options = call.arguments[1]
-        ? context.intrinsicOptions.compileTorusOptions(call.arguments[1])
-        : ["1.0f", "0.5f", "16u"];
-    context.reachFeature("mesh:torus", call);
-    return {
-        kind: "mesh",
-        sceneMeshIndex,
-        cpp:
-            `bbl::create_torus(${engine.cpp}, ` +
-            `bbl::TorusOptions{${options.join(", ")}})`,
-        engineCpp: engine.engineCpp ?? engine.cpp,
-        directMorphCompatible: true,
-    };
+    return createdMesh(context, call, "createTorus", (options) =>
+        TORUS_OPTIONS.initializer(
+            context.intrinsicOptions.compileTorusOptions(options),
+        ),
+    );
 }
 
 const meshIntrinsicHandlers = new EmissionMap<
