@@ -796,6 +796,31 @@ class ProgramEmitter {
         );
     }
 
+    /** `object.<vector>.<component> op= value` on a handle-held object, as statements; undefined for another store. */
+    private engineVectorComponentStore(
+        value: IrExpression,
+        scope: Scope,
+    ): readonly string[] | undefined {
+        if (
+            value.kind !== "assign" ||
+            value.target.kind !== "property" ||
+            value.target.object.kind !== "property" ||
+            !handleOf(
+                held(this.storage.representation(value.target.object.object)),
+            )
+        )
+            return undefined;
+        const vector = value.target.object;
+        return this.engine(value.node, scope).vectorComponentWrite(
+            this.engineOperand(vector.object, scope),
+            vector.name,
+            value.target.name,
+            this.engineOperand(value.value, scope),
+            value.node,
+            value.operator,
+        );
+    }
+
     /** `object.<vector>.set(...)` on a handle-held object, as statements; undefined for another call. */
     private engineVectorSet(
         value: IrExpression,
@@ -1356,6 +1381,11 @@ class ProgramEmitter {
             case "expression": {
                 const store = this.engineStore(statement.value, scope);
                 if (store !== undefined) return [store];
+                const component = this.engineVectorComponentStore(
+                    statement.value,
+                    scope,
+                );
+                if (component) return [...component];
                 const set = this.engineVectorSet(statement.value, scope);
                 if (set) return [...set];
                 // Its value is discarded: spelled as it is naturally held.
