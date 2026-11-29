@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import type ts from "typescript";
 import type {
+    IrAccessor,
     IrArgument,
     IrBlock,
     IrCallee,
@@ -42,6 +43,8 @@ export function printProgram(
         );
         for (const [name, method] of irClass.methods)
             lines.push(`  method ${name} = ${functionName(method)}`);
+        for (const [name, accessor] of irClass.accessors)
+            lines.push(`  accessor ${name} = ${accessorText(accessor)}`);
         for (const [name, local] of irClass.statics)
             lines.push(`  static ${name} = ${localName(local)}`);
     }
@@ -209,6 +212,8 @@ function expression(value: IrExpression): string {
                 .join("")})`;
         case "object-rest":
             return `object-rest(${layoutName(value.layout)}, ${expression(value.value)}${value.excluded.map((key) => `, -${key}`).join("")})`;
+        case "delete":
+            return `delete(${place(value.target)})`;
         case "array":
             return `array(${value.elements.map(argument).join(", ")})`;
         case "closure":
@@ -248,13 +253,17 @@ function objectMember(member: IrObjectMember, layout: IrLayout): string {
         case "spread":
             return `...${expression(member.value)}`;
         case "accessor":
-            return `${layout.fields[member.field]?.name}: accessor(${[
-                member.get ? `get ${functionName(member.get)}` : "",
-                member.set ? `set ${functionName(member.set)}` : "",
-            ]
-                .filter(Boolean)
-                .join(", ")})`;
+            return `${layout.fields[member.field]?.name}: ${accessorText(member)}`;
     }
+}
+
+function accessorText(accessor: IrAccessor): string {
+    return `accessor(${[
+        accessor.get ? `get ${functionName(accessor.get)}` : "",
+        accessor.set ? `set ${functionName(accessor.set)}` : "",
+    ]
+        .filter(Boolean)
+        .join(", ")})`;
 }
 
 function callee(target: IrCallee): string {

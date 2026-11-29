@@ -45,12 +45,14 @@ import {
     sourceFunctionName,
     thisMember,
     unwrapExpression,
+    writeSites,
     updateStep,
     type ObjectMember,
     type PatternSlot,
 } from "../compiler/syntax.js";
 import { isRuntimeImport } from "../module-imports.js";
 import type {
+    IrAccessor,
     IrArgument,
     IrBinaryOperator,
     IrBlock,
@@ -1098,6 +1100,7 @@ class Frontend {
         };
         this.layouts.push(layout);
         const methods = new Map<string, IrFunction>();
+        const accessors = new Map<string, Mutable<IrAccessor>>();
         const statics = new Map<string, IrLocal>();
         const irClass: Mutable<IrClass> = {
             id: this.classes.length,
@@ -1106,6 +1109,7 @@ class Frontend {
             ...(base ? { base } : {}),
             layout,
             methods,
+            accessors,
             statics,
         };
         layout.class = irClass;
@@ -1149,7 +1153,14 @@ class Frontend {
                 ts.isGetAccessorDeclaration(member) ||
                 ts.isSetAccessorDeclaration(member)
             ) {
-                this.fail(member, "a class accessor");
+                if (isStaticMember(member))
+                    this.fail(member, "a static class accessor");
+                if (!member.body) continue;
+                const key = this.memberName(member.name, member);
+                const accessor = accessors.get(key) ?? {};
+                accessor[ts.isGetAccessorDeclaration(member) ? "get" : "set"] =
+                    this.functionOf(member, irClass);
+                accessors.set(key, accessor);
             } else if (ts.isClassStaticBlockDeclaration(member)) {
                 this.fail(member, "a class static block");
             }
@@ -1501,6 +1512,13 @@ class Frontend {
             this.fail(node, "a regular expression");
         if (ts.isTaggedTemplateExpression(node))
             this.fail(node, "a tagged template");
+        const removed = writeSites(node).find((site) => site.kind === "delete");
+        if (removed) {
+            const target = this.place(removed.target);
+            if (target.kind !== "property" && target.kind !== "element")
+                this.fail(node, "a delete of what is no object property");
+            return this.at(node, { kind: "delete", target });
+        }
         return this.fail(node, syntaxName(node));
     }
 

@@ -48,7 +48,19 @@ export interface IrClass {
     readonly layout: IrLayout;
     readonly construct?: IrFunction;
     readonly methods: ReadonlyMap<string, IrFunction>;
+    /**
+     * The instance accessors the class declares, by key: a read of the
+     * property on an instance runs `get` and a store runs `set`, its
+     * `this` the instance (a base class's accessors are the base's).
+     */
+    readonly accessors: ReadonlyMap<string, IrAccessor>;
     readonly statics: ReadonlyMap<string, IrLocal>;
+}
+
+/** The getter and setter of one accessor property; either may be absent. */
+export interface IrAccessor {
+    readonly get?: IrFunction;
+    readonly set?: IrFunction;
 }
 
 export interface IrFunction {
@@ -308,6 +320,17 @@ export type IrExpression = IrNode &
               readonly value: IrExpression;
               readonly excluded: readonly string[];
           }
+        /**
+         * `delete o.k`, `delete o[k]`: removes the object's own property
+         * (a TypeError where it cannot, in strict code); its value is true.
+         */
+        | {
+              readonly kind: "delete";
+              readonly target: Extract<
+                  IrPlace,
+                  { kind: "property" | "element" }
+              >;
+          }
         | {
               readonly kind: "array";
               readonly elements: readonly IrArgument[];
@@ -428,12 +451,7 @@ export type IrObjectMember =
      * field at index `field`, defined where the first of its halves is.
      * Each function's `this` is the object read or written through.
      */
-    | {
-          readonly kind: "accessor";
-          readonly field: number;
-          readonly get?: IrFunction;
-          readonly set?: IrFunction;
-      };
+    | ({ readonly kind: "accessor"; readonly field: number } & IrAccessor);
 
 /** An argument or array element, spread or not. */
 export interface IrArgument {

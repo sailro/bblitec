@@ -324,6 +324,27 @@ counter.double = 4;
     );
 });
 
+test("lowers class accessors and delete", () => {
+    assertLines(
+        lowered(`class Temperature {
+    private celsius = 0;
+    get fahrenheit(): number { return this.celsius * 1.8 + 32; }
+    set fahrenheit(value: number) { this.celsius = (value - 32) / 1.8; }
+}
+const t = new Temperature();
+t.fahrenheit = 212;
+const record: { a?: number; b: number } = { a: 1, b: 2 };
+const removed = delete record.a;
+`),
+        [
+            "  accessor fahrenheit = accessor(get Temperature.fahrenheit@2, set Temperature.fahrenheit@3)",
+            "  assign(property(local(t#0), fahrenheit), constant(212))",
+            "  declare removed#2 = delete(property(local(record#1), a))",
+            "function Temperature.fahrenheit@2() -> number owner Temperature:c0",
+        ],
+    );
+});
+
 test("lowers async functions and awaits, the entry's top-level await included", () => {
     assertLines(
         lowered(`async function load(): Promise<number> {
@@ -430,8 +451,8 @@ test("refuses what it does not lower, at the construct's site", () => {
             13,
         ],
         [
-            "class A { get x(): number { return 1; } }",
-            "a class accessor",
+            "class A { static get x(): number { return 1; } }",
+            "a static class accessor",
             1,
             11,
         ],
@@ -455,12 +476,6 @@ test("refuses what it does not lower, at the construct's site", () => {
             "a closure capturing a per-iteration `for` binding",
             2,
             6,
-        ],
-        [
-            "const o: { a?: number } = { a: 1 };\ndelete o.a;",
-            "syntax DeleteExpression",
-            2,
-            1,
         ],
         [
             "class A {\n    static n = 1;\n    static m(): number { return this.n; }\n}",

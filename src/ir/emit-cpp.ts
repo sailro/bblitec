@@ -261,6 +261,9 @@ function walker(visit: (expression: IrExpression) => void): {
             case "object-rest":
                 expression(value.value);
                 break;
+            case "delete":
+                place(value.target);
+                break;
             case "unary":
                 expression(value.operand);
                 break;
@@ -438,6 +441,8 @@ class ProgramEmitter {
                 `construct_${cls.id}_${identifier(cls.name)}`,
             );
             if (cls.construct) this.constructors.add(cls.construct);
+            if (cls.accessors.size > 0)
+                refuse(cls.declaration, "A class accessor is not spelled yet.");
             for (const local of cls.statics.values()) this.globals.add(local);
         }
         for (const fn of program.functions)
@@ -1362,6 +1367,8 @@ class ProgramEmitter {
                     node,
                     "An object rest element is not spelled yet.",
                 );
+            case "delete":
+                return refuse(node, "delete is not spelled yet.");
             case "property":
                 return this.optional(
                     expression.optional,

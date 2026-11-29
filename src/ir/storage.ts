@@ -302,6 +302,9 @@ export function analyzeStorage(
                         call(member.set, [slot], new FlowNode(), result);
                 }
                 break;
+            case "delete":
+                place(value.target, fn);
+                break;
             case "object-rest":
                 add(result, value.layout);
                 copyFields(
@@ -582,6 +585,19 @@ export function analyzeStorage(
         }
     }
 
+    // An accessor runs on the instances of its class and of the classes
+    // extending it: its getter's result is the property's value, its
+    // setter's parameter what is stored.
+    for (const layout of program.layouts)
+        for (let owner = layout.class; owner; owner = owner.base)
+            for (const [name, accessor] of owner.accessors) {
+                const slot = field(layout, name);
+                const self = new FlowNode();
+                add(self, layout);
+                if (accessor.get) call(accessor.get, [], slot, self);
+                if (accessor.set)
+                    call(accessor.set, [slot], new FlowNode(), self);
+            }
     for (const fn of program.functions) {
         current = fn;
         for (const parameter of fn.parameters)
