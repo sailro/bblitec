@@ -102,7 +102,7 @@ test("unrelated live value subgraphs are not revisited by repeated alias lookups
     assert.equal(reads, baseline);
 });
 
-test("collection answers follow record writes, cycles and rollback", () => {
+test("held collections follow record writes, cycles and rollback", () => {
     const fields: Record<string, Value> = {};
     const record: Value = { kind: "record", cpp: "", recordProperties: fields };
     fields.self = record;
@@ -116,29 +116,52 @@ test("collection answers follow record writes, cycles and rollback", () => {
             tupleElements: [array("held")],
         },
     };
+    const first = array("first"),
+        nested = array("nested");
+    const ordered: VariableBinding = {
+        name: "ordered",
+        value: {
+            kind: "record",
+            cpp: "",
+            recordProperties: {
+                a: first,
+                b: {
+                    kind: "record",
+                    cpp: "",
+                    recordProperties: { c: nested, again: first },
+                },
+            },
+        },
+    };
     const scope = new EmissionMap<string, VariableBinding>([
         ["plain", plain],
         ["elements", elements],
+        ["ordered", ordered],
     ]);
     const index = new ScopedValueIndex(emissionArray([scope]));
-    // A cyclic record answers conservatively; tuple elements are no record property.
-    assert.equal(index.mayHoldCollections(plain), true);
-    assert.equal(index.mayHoldCollections(elements), false);
+    // A cycle ends at a value met before; tuple elements are no record property.
+    assert.deepEqual(index.heldCollections(plain), []);
+    assert.deepEqual(index.heldCollections(elements), []);
+    assert.deepEqual(index.heldCollections(ordered), [first, nested]);
     const flat: VariableBinding = {
         name: "flat",
         value: { kind: "record", cpp: "", recordProperties: { n: number() } },
     };
     scope.set("flat", flat);
-    assert.equal(index.mayHoldCollections(flat), false);
+    assert.deepEqual(index.heldCollections(flat), []);
     const member = flat.value.recordProperties!.n!;
     new EmissionTransaction().run(() => {
         writable(member).staticElements = [number()];
-        assert.equal(index.mayHoldCollections(flat), true);
+        const held = index.heldCollections(flat);
+        assert.deepEqual(held, [member]);
+        // A write that leaves the collection facts keeps the answer.
+        writable(member).cpp = "1";
+        assert.equal(index.heldCollections(flat), held);
         return false;
     }, Boolean);
-    assert.equal(index.mayHoldCollections(flat), false);
+    assert.deepEqual(index.heldCollections(flat), []);
     assert.throws(
-        () => index.mayHoldCollections({ name: "unbound", value: number() }),
+        () => index.heldCollections({ name: "unbound", value: number() }),
         /outside the scoped value index/,
     );
 });

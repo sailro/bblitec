@@ -21,16 +21,19 @@ interface Node {
     children: Set<Node>;
     parents: Set<Node>;
     keys: object[];
+    /** A binding's held collections (`heldCollections`), kept until a node they were read from changes. */
+    held: readonly Value[] | undefined;
     /**
-     * Whether a value this node holds through record properties may be a
-     * collection (`holdsCollection`); unknown after it or a node it holds
-     * changed.
+     * What a kept answer read of this node: a value's own collection fact
+     * and record properties; any change of another node read.
      */
-    collections: boolean | undefined;
+    read: { holds: boolean; properties: object | undefined } | undefined;
 }
 
+const NO_COLLECTIONS: readonly Value[] = [];
+
 /** Whether a value is a collection: it carries a cardinality or its elements. */
-export function holdsCollection(value: Value): boolean {
+function holdsCollection(value: Value): boolean {
     return Boolean(
         value.collectionCardinality ||
         value.staticElements ||
@@ -53,56 +56,51 @@ export class ScopedValueIndex {
     }
 
     /**
-     * Whether a scope binding's value, or a value it holds through record
-     * properties, may be a collection: false only when none is.
+     * The collections a scope binding's value holds: the value itself, then
+     * through its record properties in key order, each value once; a
+     * collection's elements are its own. Kept until a node read changes.
      */
-    public mayHoldCollections(binding: VariableBinding): boolean {
-        if (this.observer.hasChanges()) this.refresh();
-        const node = this.nodes.get(emissionTarget(binding));
+    public heldCollections(binding: VariableBinding): readonly Value[] {
+        this.refresh();
+        const node = this.indexed(binding);
+        if (node.held) return node.held;
+        const collections: Value[] = [];
+        const seen = new Set<Value>();
+        const visit = (value: Value): void => {
+            if (seen.has(value)) return;
+            seen.add(value);
+            const holds = holdsCollection(value);
+            const properties = value.recordProperties;
+            this.indexed(value).read = { holds, properties };
+            if (holds) collections.push(value);
+            if (!properties) return;
+            this.indexed(properties).read = { holds: false, properties };
+            for (const key in properties)
+                if (Object.hasOwn(properties, key)) visit(properties[key]!);
+        };
+        visit(binding.value);
+        node.read = { holds: false, properties: undefined };
+        return (node.held = collections.length ? collections : NO_COLLECTIONS);
+    }
+
+    private indexed(value: object): Node {
+        const node = this.nodes.get(emissionTarget(value));
         if (!node)
-            throw new Error(
-                "A scope binding is outside the scoped value index.",
-            );
-        return node.collections ?? this.reachesCollection(node, new Set());
+            throw new Error("A scope value is outside the scoped value index.");
+        return node;
     }
 
     /**
-     * Each answer is kept until the node or one it holds changes. A node
-     * met again on its own path (a cyclic record) answers true: a false
-     * answer never rests on one still being decided.
+     * Forget the answers read from `node` and from every node holding it,
+     * up to the nodes no answer read.
      */
-    private reachesCollection(node: Node, deciding: Set<Node>): boolean {
-        if (node.collections !== undefined) return node.collections;
-        if (deciding.has(node)) return true;
-        deciding.add(node);
-        let found =
-            node.input.kind === "value" && holdsCollection(node.input.value);
-        // Record properties hold values; elements are a collection's own.
-        if (!found)
-            for (const child of node.children)
-                if (
-                    child.input.kind !== "elements" &&
-                    this.reachesCollection(child, deciding)
-                ) {
-                    found = true;
-                    break;
-                }
-        deciding.delete(node);
-        node.collections = found;
-        return found;
-    }
-
-    /** Forget the collection answers of `node` and of every node holding it. */
     private unsettle(node: Node): void {
         const pending = [node];
-        const seen = new Set<Node>(pending);
         for (let current = pending.pop(); current; current = pending.pop()) {
-            current.collections = undefined;
-            for (const parent of current.parents)
-                if (!seen.has(parent)) {
-                    seen.add(parent);
-                    pending.push(parent);
-                }
+            if (!current.read) continue;
+            current.read = undefined;
+            current.held = undefined;
+            pending.push(...current.parents);
         }
     }
 
@@ -126,7 +124,8 @@ export class ScopedValueIndex {
                 children: new Set(),
                 parents: new Set(),
                 keys: [],
-                collections: undefined,
+                held: undefined,
+                read: undefined,
             };
             this.nodes.set(target, node);
             this.update(node, new Set());
@@ -226,10 +225,22 @@ export class ScopedValueIndex {
             }
         for (const child of next) child.parents.add(node);
         node.children = next;
-        this.unsettle(node);
+        // A value write that leaves its collection fact and record
+        // properties as an answer read them changes no answer.
+        const { read } = node;
+        if (
+            read &&
+            !(
+                node.input.kind === "value" &&
+                read.holds === holdsCollection(node.input.value) &&
+                read.properties === node.input.value.recordProperties
+            )
+        )
+            this.unsettle(node);
     }
 
     private refresh(): void {
+        if (!this.observer.hasChanges()) return;
         const removed = new Set<Node>();
         for (const target of this.observer.takeChanges()) {
             const node = this.nodes.get(target);
