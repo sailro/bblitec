@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type ts from "typescript";
+import { createCompilerProgram } from "../src/compiler/program.js";
+import { engineCallName, engineStage } from "../src/ir/engine.js";
+import {
+    engineEmission,
+    type EngineEmission,
+    type EngineOperand,
+} from "../src/ir/emit-engine.js";
+import { lowerProgram } from "../src/ir/frontend.js";
+import type { IrExpression, IrProgram, IrStatement } from "../src/ir/model.js";
+import { printProgram } from "../src/ir/print.js";
+import { representationOf } from "../src/ir/storage.js";
+
+/** Scene 2 of the registry (Directional Light Sphere), as the lab writes it. */
+const scene2 = `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createDirectionalLight, createSphere, createStandardMaterial, attachControl, registerScene,
+} from "babylon-lite";
+import type { ArcRotateCamera } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const __initStart = performance.now();
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+
+    scene.camera = createArcRotateCamera(-Math.PI / 2, Math.PI / 2, 5, { x: 0, y: 0, z: 0 });
+    scene.camera.nearPlane = 1;
+    scene.camera.farPlane = 10000;
+    attachControl(scene.camera as ArcRotateCamera, canvas, scene);
+
+    const light = createDirectionalLight([0, -1, 0]);
+    light.diffuse = [1, 0, 0];
+    light.specular = [0, 1, 0];
+    addToScene(scene, light);
+
+    const sphere = createSphere(engine);
+    sphere.material = createStandardMaterial();
+    addToScene(scene, sphere);
+
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.drawCalls = String(engine.drawCallCount);
+    canvas.dataset.initMs = String(performance.now() - __initStart);
+    canvas.dataset.ready = "true";
+}
+
+main().catch(console.error);
+`;
+
+function staged(source: string): {
+    ir: IrProgram;
+    checker: ts.TypeChecker;
+    facts: ReturnType<typeof engineStage>;
+    dump: string;
+} {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        "ir-engine.ts",
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const facts = engineStage(ir);
+    return { ir, checker, facts, dump: printProgram(ir, checker) };
+}
+
+function assertLines(dump: string, expected: readonly string[]): void {
+    const lines = new Set(dump.split("\n"));
+    for (const line of expected)
+        assert.ok(lines.has(line), `missing line:\n${line}\nin:\n${dump}`);
+}
+
+test("lowers pinned package calls to engine intrinsics named by their pinned declaration", () => {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        scene2,
+        "ir-engine.ts",
+    );
+    assertLines(
+        printProgram(lowerProgram(program, checker, sourceFile), checker),
+        [
+            "  declare engine#2 = await(call(intrinsic(babylon-lite#createEngine), local(canvas#1)))",
+            "  declare sphere#5 = call(intrinsic(babylon-lite#createSphere), local(engine#2))",
+            "  assign(property(local(light#4), diffuse), array(constant(1), constant(0), constant(0)))",
+            "  call(intrinsic(Promise.prototype.catch, call(function(main@1))), global(console.error))",
+        ],
+    );
+});
+
+test("settles the entry wrapper's engine awaits and erases the canvas and its instrumentation", () => {
+    const { facts, dump } = staged(scene2);
+    assert.equal(facts.engine, true);
+    assert.equal(facts.entryWrapper?.name, "main");
+    assert.equal(facts.settledAwaits, 3);
+    assert.equal(facts.erasedBrowser, 7);
+    assert.equal(facts.engineLocal?.name, "engine");
+    assertLines(dump, [
+        "  call(function(main@1))",
+        "function main@1() -> Promise<void>",
+        "  declare engine#2 = call(intrinsic(babylon-lite#createEngine), constant(undefined))",
+        "  call(intrinsic(babylon-lite#attachControl), view(property(local(scene#3), camera)), constant(undefined), local(scene#3))",
+        "  call(intrinsic(babylon-lite#startEngine), local(engine#2))",
+    ]);
+    assert.doesNotMatch(
+        dump,
+        /dataset|performance\.now|getElementById|await\(/,
+    );
+});
+
+test("keeps an entry wrapper async where an await does not settle at generation", () => {
+    const { facts, dump } = staged(`import { createEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    void engine;
+}
+main().catch(console.error);
+`);
+    assert.equal(facts.entryWrapper, undefined);
+    assertLines(dump, ["function main@1() -> Promise<void> async"]);
+});
+
+test("leaves a program that reaches no engine as it is", () => {
+    const { facts } =
+        staged(`async function main(): Promise<number> { return await Promise.resolve(1); }
+void main();
+`);
+    assert.equal(facts.engine, false);
+    assert.equal(facts.entryWrapper, undefined);
+});
+
+/**
+ * The engine statements of a staged program spelled through engine
+ * emission, operands named `v_<local>` as the entry compiler names them:
+ * what the C++ emitter's hook will produce for them.
+ */
+function spelledStatements(
+    ir: IrProgram,
+    checker: ts.TypeChecker,
+    emission: EngineEmission,
+): string[] {
+    const operand = (expression: IrExpression): EngineOperand => {
+        const representation = representationOf(checker, expression.type);
+        const handle =
+            representation.kind === "handle"
+                ? representation.handle
+                : undefined;
+        const held = (cpp: string): EngineOperand => ({
+            cpp,
+            expression,
+            ...(handle ? { handle } : {}),
+        });
+        switch (expression.kind) {
+            case "local":
+                return held(`v_${expression.local.name}`);
+            case "view":
+                return { ...operand(expression.value), expression };
+            case "property": {
+                const read = emission.read(
+                    operand(expression.object),
+                    expression.name,
+                    expression.node,
+                );
+                return {
+                    cpp: read.cpp,
+                    expression,
+                    ...(read.handle ? { handle: read.handle } : {}),
+                };
+            }
+            case "call": {
+                const name = engineCallName(expression);
+                const call =
+                    name === undefined
+                        ? undefined
+                        : emission.call(
+                              name,
+                              expression.arguments.map((argument) =>
+                                  operand(argument.value),
+                              ),
+                              expression.node,
+                          );
+                assert.ok(call, `no engine call: ${name}`);
+                return {
+                    cpp: call.cpp,
+                    expression,
+                    ...(call.handle ? { handle: call.handle } : {}),
+                };
+            }
+            default:
+                return { cpp: "", expression };
+        }
+    };
+    const statement = (each: IrStatement): string => {
+        if (each.kind === "declare" && each.initializer)
+            return `auto v_${each.local.name} = ${operand(each.initializer).cpp};`;
+        assert.equal(each.kind, "expression");
+        if (each.kind !== "expression") return "";
+        const value = each.value;
+        if (value.kind === "assign" && value.target.kind === "property")
+            return emission.write(
+                operand(value.target.object),
+                value.target.name,
+                operand(value.value),
+                value.node,
+            );
+        return `${operand(value).cpp};`;
+    };
+    const main = ir.functions.find((fn) => fn.name === "main");
+    assert.ok(main);
+    return main.body.statements.map(statement);
+}
+
+test("spells scene 2's engine statements as the entry compiler's main.cpp does", () => {
+    const { ir, checker } = staged(scene2);
+    const emission = engineEmission({
+        title: '"Babylon Lite Native - Directional Light Sphere"',
+        width: 1280,
+        height: 720,
+        engine: "v_engine",
+    });
+    // The entry compiler's main.cpp for scene2, but the camera's two angles,
+    // which generation folds (`-Math.PI / 2` is exactly -1.5707963267948966)
+    // where the entry compiler spells the division, and `-1` as `-1.0f`.
+    assert.deepEqual(spelledStatements(ir, checker, emission), [
+        'auto v_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native - Directional Light Sphere", 1280, 720});',
+        "auto v_scene = bbl::create_scene_context(v_engine);",
+        "v_scene.camera = bbl::create_arc_rotate_camera(v_engine, -1.5707963267948966, 1.5707963267948966, 5.0, bbl::Vec3d{0.0, 0.0, 0.0});",
+        "bbl::handle_at(v_engine.cameras, v_scene.camera).near_plane = 1.0;",
+        "bbl::handle_at(v_engine.cameras, v_scene.camera).far_plane = 10000.0;",
+        "bbl::attach_control(v_engine, v_scene.camera, v_scene, bbl::CameraControlOptions{{}, {}, {}});",
+        "auto v_light = bbl::create_directional_light(v_engine, bbl::Vec3{0.0f, -1.0f, 0.0f}, 1.0f);",
+        "bbl::handle_at(v_engine.lights, v_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
+        "bbl::handle_at(v_engine.lights, v_light).specular_color = bbl::Color3{0.0f, 1.0f, 0.0f};",
+        "bbl::add_to_scene(v_scene, v_light);",
+        "auto v_sphere = bbl::create_sphere(v_engine, bbl::SphereOptions{32u, 1.0, 1.0, 1.0});",
+        "bbl::set_mesh_material(v_engine, v_sphere, bbl::create_standard_material(v_engine));",
+        "bbl::add_to_scene(v_scene, v_sphere);",
+        "bblscene::bbl_register_scene(v_scene);",
+        "bbl::start_engine(v_engine);",
+    ]);
+});

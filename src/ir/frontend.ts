@@ -12,6 +12,8 @@ import { arrayElementType } from "../compiler/type-facts.js";
 import {
     absentLiteral,
     computedEnumMember,
+    declarationOrigin,
+    pinnedTypingsModule,
     isAbsentTypeofIdentifier,
     enumMemberConstant,
     staticPropertyKey,
@@ -186,6 +188,9 @@ const COMPOUND_OPERATORS: ReadonlyMap<
 
 const UNARY_OPERATORS: readonly IrUnaryOperator[] = ["-", "+", "!", "~"];
 
+/** The pinned package, as engine intrinsics name it (`babylon-lite#createEngine`). */
+export const PINNED_PACKAGE = "babylon-lite";
+
 /** The library's global numbers (`NaN`, `Infinity`), read as constants. */
 const GLOBAL_NUMBERS: ReadonlyMap<string, number> = new Map([
     ["NaN", NaN],
@@ -308,21 +313,33 @@ class Frontend {
                         ts.isExportDeclaration(statement)) &&
                     statement.moduleSpecifier !== undefined &&
                     isRuntimeImport(this.checker, statement)
-                )
-                    visit(this.importedModule(statement.moduleSpecifier));
+                ) {
+                    const module = this.importedModule(
+                        statement.moduleSpecifier,
+                    );
+                    if (module) visit(module);
+                }
             order.push(file);
         };
         visit(entry);
         return order;
     }
 
-    private importedModule(specifier: ts.Expression): ts.SourceFile {
+    /**
+     * The program module an import runs, or undefined for the pinned
+     * package: the engine runs natively, nothing of it initializes in the
+     * program, and its exports are engine intrinsics.
+     */
+    private importedModule(
+        specifier: ts.Expression,
+    ): ts.SourceFile | undefined {
         const module = declaredSymbol(
             this.checker,
             specifier,
         )?.valueDeclaration;
         if (!module || !ts.isSourceFile(module))
             this.fail(specifier, "an import of an unresolved module");
+        if (declarationOrigin(module) === "babylon") return undefined;
         if (
             !isProgramSourceFile(module) ||
             !this.program.getSourceFile(module.fileName)
@@ -2146,6 +2163,10 @@ class Frontend {
             this.capture(local);
             return this.at(node, { kind: "local", local });
         }
+        // A pinned engine export read as a value (a function passed on, a constant table).
+        const engine = symbol && pinnedApiName(symbol);
+        if (engine !== undefined)
+            return this.at(node, { kind: "global", name: engine });
         if (declaredInDefaultLibrary(symbol)) {
             const number = GLOBAL_NUMBERS.get(
                 libraryGlobal(this.checker, node) ?? "",
@@ -2618,6 +2639,16 @@ class Frontend {
         const optional = call.questionDotToken !== undefined;
         if (ts.isIdentifier(callee)) {
             const symbol = resolvedSymbol(this.checker, callee);
+            const engine = symbol && pinnedApiName(symbol);
+            if (engine !== undefined)
+                return {
+                    callee: {
+                        kind: "intrinsic",
+                        name: engine,
+                        optional: false,
+                    },
+                    optional,
+                };
             if (declaredInDefaultLibrary(symbol))
                 return {
                     callee: {
@@ -2960,6 +2991,20 @@ function readsOwnThis(declaration: ts.Node): boolean {
             node.kind === ts.SyntaxKind.ThisKeyword &&
             thisMember(node) === declaration,
     );
+}
+
+/**
+ * The engine API a symbol of the pinned package names, by its pinned
+ * declaration: `babylon-lite#createSphere` for the package entry's
+ * exports, `<module>#<name>` for a subpath module's. Undefined for any
+ * other symbol: a program's own `createSphere` is a program function.
+ */
+function pinnedApiName(symbol: ts.Symbol): string | undefined {
+    const declaration = symbol.declarations?.[0];
+    if (!declaration || declarationOrigin(declaration) !== "babylon")
+        return undefined;
+    const module = pinnedTypingsModule(declaration.getSourceFile().fileName);
+    return `${module ?? PINNED_PACKAGE}#${symbol.name}`;
 }
 
 function syntaxName(node: ts.Node): string {

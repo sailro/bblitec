@@ -471,6 +471,31 @@ export function nativeLocation(
 }
 
 /**
+ * The native field `owner.property` names where a field rule claims it
+ * (a record field or a struct field), for an owner held as `ownerCpp` in
+ * the engine `engineCpp`; undefined where none does, or, with `number`,
+ * where the field holds no number. IR engine emission reads and writes
+ * engine object fields through it.
+ */
+export function fieldLocation(
+    owner: string,
+    property: string,
+    ownerCpp: string,
+    engineCpp: string,
+    number = false,
+): string | undefined {
+    for (const rule of propertyRules)
+        if (
+            rule.owner === owner &&
+            rule.property === property &&
+            ("record" in rule || "field" in rule) &&
+            (!number || ("value" in rule && rule.value === "number"))
+        )
+            return nativeLocation(rule, ownerCpp, engineCpp);
+    return undefined;
+}
+
+/**
  * The collection an expression names, or undefined when it names none — so
  * the caller can fall through to the plain-data and static-literal paths.
  */

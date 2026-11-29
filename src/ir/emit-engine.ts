@@ -1,0 +1,235 @@
+import type ts from "typescript";
+import type { HandleKind } from "../compiler/data-types/model.js";
+import { handleCppType } from "../compiler/data-types/handles.js";
+import { fieldLocation } from "../compiler/properties.js";
+import { lightProperties } from "../compiler/assignments.js";
+import { recordAt } from "../compiler/record-access.js";
+import {
+    lightKindFacts,
+    lightKinds,
+    type LightKind,
+} from "../compiler/types.js";
+import { doubleLiteral, floatLiteral } from "../cpp-literals.js";
+import {
+    engineCreationCpp,
+    engineOperation,
+    meshMaterialAssignmentCpp,
+    sceneCameraAssignmentCpp,
+    type EngineArgument,
+} from "../engine-operations.js";
+import {
+    generationValue,
+    UNKNOWN_AT_GENERATION,
+    type GenerationValue,
+} from "./engine.js";
+import type { IrExpression } from "./model.js";
+import { refuse } from "./refusal.js";
+
+/**
+ * Engine emission: how the IR's engine operations, engine object
+ * properties and handles spell over the native runtime, through the
+ * shared engine operations (`src/engine-operations.ts`) and the entry
+ * compiler's own tables (`propertyRules`, the light assignments). The C++
+ * emitter calls it through `EngineEmission` for an intrinsic of the
+ * pinned package and for a property of a handle-held object.
+ */
+export interface EngineEmission {
+    /** The native type of a handle representation (`bbl::MeshHandle`). */
+    handleType(handle: HandleKind): string;
+    /**
+     * An engine operation's call, its operands spelled; undefined when
+     * `name` (`createSphere`) is no engine operation the IR spells.
+     */
+    call(
+        name: string,
+        args: readonly EngineOperand[],
+        node: ts.Node,
+    ): EngineSpelled | undefined;
+    /** A property read on a handle-held object. */
+    read(object: EngineOperand, name: string, node: ts.Node): EngineSpelled;
+    /** A property store on a handle-held object, as a statement. */
+    write(
+        object: EngineOperand,
+        name: string,
+        value: EngineOperand,
+        node: ts.Node,
+    ): string;
+}
+
+/** An operand as emission holds it: its C++, its IR expression, its handle kind when it holds one. */
+export interface EngineOperand {
+    readonly cpp: string;
+    readonly expression: IrExpression;
+    readonly handle?: HandleKind;
+}
+
+/** What an engine operation or read yields: its C++ and its handle kind, if it yields a handle. */
+export interface EngineSpelled {
+    readonly cpp: string;
+    readonly handle?: HandleKind;
+}
+
+/** What engine emission knows of the program: its window and the engine its operations run on. */
+export interface EngineEmissionOptions {
+    /** The window title, as a C++ string literal. */
+    readonly title: string;
+    readonly width: number;
+    readonly height: number;
+    /** The C++ naming the program's engine (the local its `createEngine` result is held in). */
+    readonly engine: string;
+}
+
+export function engineEmission(options: EngineEmissionOptions): EngineEmission {
+    return {
+        handleType: handleCppType,
+        call: (name, args, node) => {
+            const operation = engineOperation(name);
+            if (!operation) return undefined;
+            if (args.length < operation.required)
+                refuse(
+                    node,
+                    `${name} takes at least ${operation.required} argument(s).`,
+                );
+            if (args.length > operation.parameters.length)
+                refuse(
+                    node,
+                    `${name} takes at most ${operation.parameters.length} argument(s).`,
+                );
+            const engine =
+                name === "createEngine"
+                    ? engineCreationCpp(
+                          options.title,
+                          options.width,
+                          options.height,
+                      )
+                    : options.engine;
+            const spelled = operation.parameters.map((parameter, index) => {
+                const operand = args[index];
+                return operand && spellArgument(parameter, operand, name);
+            });
+            return {
+                cpp: operation.spell(engine, spelled),
+                ...(operation.result ? { handle: operation.result } : {}),
+            };
+        },
+        read: (object, name, node) => {
+            // `scene.camera`: the scene keeps the camera's handle.
+            if (object.handle === "scene" && name === "camera")
+                return { cpp: `${object.cpp}.camera`, handle: "camera" };
+            const location =
+                object.handle &&
+                fieldLocation(object.handle, name, object.cpp, options.engine);
+            if (!location)
+                return refuse(
+                    node,
+                    `The engine property ${name} of a ${object.handle ?? "value"} is not spelled yet.`,
+                );
+            return { cpp: location };
+        },
+        write: (object, name, value, node) => {
+            if (object.handle === "scene" && name === "camera")
+                return sceneCameraAssignmentCpp(object.cpp, value.cpp);
+            if (object.handle === "mesh" && name === "material")
+                return meshMaterialAssignmentCpp(
+                    options.engine,
+                    object.cpp,
+                    value.cpp,
+                );
+            if (object.handle === "light") {
+                const kind = lightKind(object.expression);
+                const assignment = kind && lightProperties[kind][name];
+                if (assignment && assignment.valueKind === "color3")
+                    return `${recordAt(`${options.engine}.${assignment.collection}`, object.cpp)}.${assignment.nativeProperty} = ${spellArgument({ kind: "color3" }, value, name)};`;
+            }
+            const location =
+                object.handle &&
+                fieldLocation(
+                    object.handle,
+                    name,
+                    object.cpp,
+                    options.engine,
+                    true,
+                );
+            if (!location)
+                return refuse(
+                    node,
+                    `A store to the engine property ${name} of a ${object.handle ?? "value"} is not spelled yet.`,
+                );
+            return `${location} = ${spellArgument({ kind: "number", precision: "double" }, value, name)};`;
+        },
+    };
+}
+
+/** The light kind a light's static type names (`DirectionalLight`). */
+function lightKind(expression: IrExpression): LightKind | undefined {
+    const name = expression.type.getSymbol()?.getName();
+    return lightKinds.find(
+        (kind) => lightKindFacts[kind].interfaceName === name,
+    );
+}
+
+/** An argument in its parameter's native form. */
+function spellArgument(
+    parameter: EngineArgument,
+    operand: EngineOperand,
+    operation: string,
+): string {
+    const node = operand.expression.node;
+    switch (parameter.kind) {
+        case "surface":
+            return "";
+        case "handle":
+            return operand.cpp;
+        case "number": {
+            const value = generationValue(operand.expression);
+            if (typeof value === "number")
+                return parameter.precision === "float"
+                    ? floatLiteral(value)
+                    : doubleLiteral(value);
+            return parameter.precision === "float"
+                ? `static_cast<float>(${operand.cpp})`
+                : operand.cpp;
+        }
+        case "vec3":
+        case "color3": {
+            const lanes = vectorLanes(generationValue(operand.expression));
+            if (!lanes)
+                return refuse(
+                    node,
+                    `${operation} takes a three-lane value generation knows here.`,
+                );
+            const float =
+                parameter.kind === "color3" || parameter.precision === "float";
+            const type =
+                parameter.kind === "color3"
+                    ? "bbl::Color3"
+                    : float
+                      ? "bbl::Vec3"
+                      : "bbl::Vec3d";
+            return `${type}{${lanes.map((lane) => (float ? floatLiteral(lane) : doubleLiteral(lane))).join(", ")}}`;
+        }
+        case "options":
+            return refuse(node, `${operation}'s options are not spelled yet.`);
+    }
+}
+
+/** A three-lane value's lanes: `[x, y, z]` or `{ x, y, z }`. */
+function vectorLanes(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+): readonly number[] | undefined {
+    if (value === UNKNOWN_AT_GENERATION || value === null) return undefined;
+    if (typeof value !== "object") return undefined;
+    const lanes: readonly GenerationValue[] = isLaneList(value)
+        ? value
+        : [value.x, value.y, value.z];
+    const numbers = lanes.filter((lane) => typeof lane === "number");
+    return lanes.length === 3 && numbers.length === 3 ? numbers : undefined;
+}
+
+function isLaneList(
+    value:
+        | readonly GenerationValue[]
+        | { readonly [key: string]: GenerationValue },
+): value is readonly GenerationValue[] {
+    return Array.isArray(value);
+}

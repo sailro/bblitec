@@ -1,0 +1,491 @@
+import { engineOperation } from "../engine-operations.js";
+import { libraryName } from "../compiler/symbols.js";
+import { PINNED_PACKAGE } from "./frontend.js";
+import type {
+    IrBlock,
+    IrExpression,
+    IrFunction,
+    IrLocal,
+    IrProgram,
+    IrStatement,
+} from "./model.js";
+import { walkFunction, walker } from "./walk.js";
+import { refuse } from "./refusal.js";
+
+/**
+ * The generation stage of an engine program, between the frontend and
+ * storage (`artifacts/refonte/engine-design.md`): what generation knows
+ * of the browser host and of the engine, folded into the IR in place.
+ *
+ * - The entry wrapper: `main().catch(handler)` at the top level, `main`
+ *   an async function nothing else calls, each of whose awaits awaits an
+ *   engine operation the native runtime completes before it returns,
+ *   becomes a synchronous `main()`; its exceptions reach the native
+ *   uncaught-error report, the handler's job in the browser.
+ * - The canvas a program finds is the PAL surface: an engine operation's
+ *   canvas argument becomes `undefined`, its `dataset` instrumentation
+ *   writes are erased, and so is the canvas itself, and the timings
+ *   (`performance.now()`), once nothing else reads them.
+ *
+ * Anything else of the browser stays, and emission refuses it. A program
+ * that reaches no engine operation is left as it is.
+ */
+export interface EngineFacts {
+    /** Whether the program calls the pinned package's engine. */
+    readonly engine: boolean;
+    /** The browser entry wrapper the entry now calls synchronously, when there was one. */
+    readonly entryWrapper: IrFunction | undefined;
+    /** The awaits of engine operations the stage settled. */
+    readonly settledAwaits: number;
+    /** The browser statements and declarations the stage erased. */
+    readonly erasedBrowser: number;
+    /**
+     * The local holding the program's engine (`createEngine`'s result):
+     * the engine every operation runs on. A program creating several
+     * refuses.
+     */
+    readonly engineLocal: IrLocal | undefined;
+}
+
+export function engineStage(program: IrProgram): EngineFacts {
+    let engine = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (engineCallName(expression) !== undefined) engine = true;
+        });
+    if (!engine)
+        return {
+            engine,
+            entryWrapper: undefined,
+            settledAwaits: 0,
+            erasedBrowser: 0,
+            engineLocal: undefined,
+        };
+    const wrapper = settleEntryWrapper(program);
+    return {
+        engine,
+        entryWrapper: wrapper?.function,
+        settledAwaits: wrapper?.settled ?? 0,
+        erasedBrowser: eraseBrowserHost(program),
+        engineLocal: engineLocal(program),
+    };
+}
+
+/** A value generation knows: a constant, or an array or object literal of known values. */
+export type GenerationValue =
+    | number
+    | string
+    | boolean
+    | bigint
+    | null
+    | undefined
+    | readonly GenerationValue[]
+    | { readonly [key: string]: GenerationValue };
+
+/** What `generationValue` answers for a value only the run time knows. */
+export const UNKNOWN_AT_GENERATION = Symbol("unknown at generation");
+
+/**
+ * The value an expression has at generation: the partial evaluator's
+ * answer over constants, arithmetic of them, and array and object
+ * literals of them; `UNKNOWN_AT_GENERATION` for anything else.
+ */
+export function generationValue(
+    expression: IrExpression,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    switch (expression.kind) {
+        case "constant":
+            return expression.value;
+        case "view":
+            return generationValue(expression.value);
+        case "unary": {
+            const operand = generationValue(expression.operand);
+            if (typeof operand !== "number") return UNKNOWN_AT_GENERATION;
+            return expression.operator === "-"
+                ? -operand
+                : expression.operator === "+"
+                  ? operand
+                  : UNKNOWN_AT_GENERATION;
+        }
+        case "binary": {
+            const left = generationValue(expression.left);
+            const right = generationValue(expression.right);
+            if (typeof left !== "number" || typeof right !== "number")
+                return UNKNOWN_AT_GENERATION;
+            switch (expression.operator) {
+                case "+":
+                    return left + right;
+                case "-":
+                    return left - right;
+                case "*":
+                    return left * right;
+                case "/":
+                    return left / right;
+                default:
+                    return UNKNOWN_AT_GENERATION;
+            }
+        }
+        case "array": {
+            const elements: GenerationValue[] = [];
+            for (const element of expression.elements) {
+                const value = element.spread
+                    ? UNKNOWN_AT_GENERATION
+                    : generationValue(element.value);
+                if (value === UNKNOWN_AT_GENERATION) return value;
+                elements.push(value);
+            }
+            return elements;
+        }
+        case "object": {
+            const fields: Record<string, GenerationValue> = {};
+            for (const [index, field] of expression.layout.fields.entries()) {
+                const part = expression.fields[index];
+                const value = part
+                    ? generationValue(part)
+                    : UNKNOWN_AT_GENERATION;
+                if (value === UNKNOWN_AT_GENERATION) return value;
+                fields[field.name] = value;
+            }
+            return fields;
+        }
+        default:
+            return UNKNOWN_AT_GENERATION;
+    }
+}
+
+/** The pinned export an engine call calls (`createSphere`), or undefined for any other expression. */
+export function engineCallName(expression: IrExpression): string | undefined {
+    if (expression.kind !== "call" || expression.callee.kind !== "intrinsic")
+        return undefined;
+    const [module, name] = expression.callee.name.split("#");
+    return module === PINNED_PACKAGE ? name : undefined;
+}
+
+/** The local `createEngine`'s result is declared in; refuses a second engine. */
+function engineLocal(program: IrProgram): IrLocal | undefined {
+    let found: IrLocal | undefined;
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind !== "declare" ||
+                    !statement.initializer ||
+                    engineCallName(unview(statement.initializer)) !==
+                        "createEngine"
+                )
+                    return;
+                if (found)
+                    refuse(
+                        statement.initializer.node,
+                        "A program creating a second engine is not spelled yet.",
+                    );
+                found = statement.local;
+            },
+        );
+    return found;
+}
+
+/** Whether an expression awaits an engine operation the runtime completes before it returns. */
+function settledAwait(expression: IrExpression): IrExpression | undefined {
+    if (expression.kind !== "await") return undefined;
+    const name = engineCallName(expression.value);
+    return name !== undefined && engineOperation(name)?.synchronous
+        ? expression.value
+        : undefined;
+}
+
+/** `main().catch(handler)` (or `main();`) at the top level, made synchronous when its awaits all settle. */
+function settleEntryWrapper(
+    program: IrProgram,
+): { function: IrFunction; settled: number } | undefined {
+    const statements = program.entry.body.statements;
+    for (const [index, statement] of statements.entries()) {
+        if (statement.kind !== "expression") continue;
+        const value = statement.value;
+        const call =
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name === "Promise.prototype.catch"
+                ? value.callee.receiver
+                : value;
+        if (
+            !call ||
+            call.kind !== "call" ||
+            call.callee.kind !== "function" ||
+            call.arguments.length > 0
+        )
+            continue;
+        const fn = call.callee.function;
+        if (!fn.async || fn.generator || calledElsewhere(program, fn, call))
+            continue;
+        let awaits = 0;
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "await") awaits++;
+        });
+        // Every await must settle, or none is: the function stays async.
+        if (countBlocks(fn.body, settleStatement) !== awaits) return undefined;
+        const settled = rewriteBlocks(fn.body, settleStatement);
+        fn.async = false;
+        statements[index] = { kind: "expression", value: call };
+        return { function: fn, settled };
+    }
+    return undefined;
+}
+
+/** Whether anything but `call` reaches `fn`: another call, a closure of it. */
+function calledElsewhere(
+    program: IrProgram,
+    fn: IrFunction,
+    call: IrExpression,
+): boolean {
+    let elsewhere = false;
+    for (const each of program.functions)
+        walkFunction(each, (expression) => {
+            if (
+                expression !== call &&
+                ((expression.kind === "closure" &&
+                    expression.function === fn) ||
+                    (expression.kind === "call" &&
+                        expression.callee.kind === "function" &&
+                        expression.callee.function === fn))
+            )
+                elsewhere = true;
+        });
+    return elsewhere;
+}
+
+/** A statement whose whole value awaits a settled engine operation, its await dropped. */
+function settleStatement(statement: IrStatement): IrStatement | undefined {
+    if (statement.kind === "expression") {
+        const value = settledAwait(statement.value);
+        return value && { kind: "expression", value };
+    }
+    if (statement.kind === "declare" && statement.initializer) {
+        const initializer = settledAwait(statement.initializer);
+        return initializer && { ...statement, initializer };
+    }
+    return undefined;
+}
+
+/**
+ * Rewrites every statement `rewrite` answers for, in `block` and the
+ * blocks nested in it, in place; the count of rewritten statements.
+ * `null` erases a statement.
+ */
+function rewriteBlocks(
+    block: IrBlock,
+    rewrite: (statement: IrStatement) => IrStatement | null | undefined,
+): number {
+    let count = 0;
+    const statements = block.statements;
+    for (let index = 0; index < statements.length;) {
+        const statement = statements[index]!;
+        const rewritten = rewrite(statement);
+        if (rewritten !== undefined) count++;
+        if (rewritten === null) {
+            statements.splice(index, 1);
+            continue;
+        }
+        const current = rewritten ?? statement;
+        statements[index] = current;
+        for (const nested of nestedBlocks(current))
+            count += rewriteBlocks(nested, rewrite);
+        index++;
+    }
+    return count;
+}
+
+/** How many statements `rewrite` would rewrite, in `block` and the blocks nested in it. */
+function countBlocks(
+    block: IrBlock,
+    rewrite: (statement: IrStatement) => IrStatement | null | undefined,
+): number {
+    let count = 0;
+    for (const statement of block.statements) {
+        if (rewrite(statement) !== undefined) count++;
+        for (const nested of nestedBlocks(statement))
+            count += countBlocks(nested, rewrite);
+    }
+    return count;
+}
+
+function nestedBlocks(statement: IrStatement): IrBlock[] {
+    switch (statement.kind) {
+        case "block":
+        case "labeled":
+        case "loop":
+        case "for-of":
+        case "for-in":
+            return [statement.body];
+        case "if":
+            return statement.otherwise
+                ? [statement.then, statement.otherwise]
+                : [statement.then];
+        case "switch":
+            return statement.cases.map((each) => each.body);
+        case "try":
+            return [
+                statement.body,
+                ...(statement.handler ? [statement.handler] : []),
+                ...(statement.finalizer ? [statement.finalizer] : []),
+            ];
+        case "expression":
+        case "declare":
+        case "break":
+        case "continue":
+        case "return":
+        case "throw":
+            return [];
+    }
+}
+
+/** The library calls browser instrumentation makes, which run nothing of the program's. */
+const INSTRUMENTATION_CALLS: ReadonlySet<string> = new Set([
+    "performance.now",
+    "String",
+]);
+
+/**
+ * The canvas and the instrumentation around it: the canvas's place in an
+ * engine operation becomes `undefined` (the PAL surface stands in), its
+ * `dataset` writes are erased, and so are the canvas and the timings once
+ * nothing reads them. Returns how many statements it erased.
+ */
+function eraseBrowserHost(program: IrProgram): number {
+    const canvases = new Set<IrLocal>();
+    for (const fn of program.functions)
+        for (const local of fn.locals)
+            if (libraryName(local.type) === "HTMLCanvasElement")
+                canvases.add(local);
+    if (canvases.size === 0) return 0;
+    let erased = 0;
+    for (const fn of program.functions)
+        erased += rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind === "expression") {
+                if (isInstrumentationWrite(statement.value, canvases))
+                    return null;
+                const value = withoutSurface(statement.value, canvases);
+                return value && { kind: "expression", value };
+            }
+            if (statement.kind === "declare" && statement.initializer) {
+                const initializer = withoutSurface(
+                    statement.initializer,
+                    canvases,
+                );
+                return initializer && { ...statement, initializer };
+            }
+            return undefined;
+        });
+    // The canvas and the timings, once nothing reads them.
+    const reads = localReads(program);
+    for (const fn of program.functions)
+        erased += rewriteBlocks(fn.body, (statement) =>
+            statement.kind === "declare" &&
+            !reads.has(statement.local) &&
+            (canvases.has(statement.local) ||
+                (statement.initializer !== undefined &&
+                    isInstrumentation(statement.initializer)))
+                ? null
+                : undefined,
+        );
+    return erased;
+}
+
+/** `canvas.dataset.key = value`, its value instrumentation: erased. */
+function isInstrumentationWrite(
+    value: IrExpression,
+    canvases: ReadonlySet<IrLocal>,
+): boolean {
+    if (value.kind !== "assign" || value.operator !== undefined) return false;
+    const target = value.target;
+    if (target.kind !== "property") return false;
+    const dataset = unview(target.object);
+    if (dataset.kind !== "property" || dataset.name !== "dataset") return false;
+    const owner = unview(dataset.object);
+    return (
+        owner.kind === "local" &&
+        canvases.has(owner.local) &&
+        isInstrumentation(value.value)
+    );
+}
+
+/** Whether an expression only reads values and runs instrumentation calls: erasing it changes nothing else. */
+function isInstrumentation(expression: IrExpression): boolean {
+    let pure = true;
+    walker((part) => {
+        switch (part.kind) {
+            case "call":
+                if (
+                    part.callee.kind !== "intrinsic" ||
+                    part.callee.receiver !== undefined ||
+                    !INSTRUMENTATION_CALLS.has(part.callee.name)
+                )
+                    pure = false;
+                return;
+            case "constant":
+            case "local":
+            case "property":
+            case "binary":
+            case "unary":
+            case "template":
+            case "view":
+                return;
+            default:
+                pure = false;
+        }
+    }).expression(expression);
+    return pure;
+}
+
+/** An engine operation whose canvas argument becomes `undefined`; undefined when `value` is none. */
+function withoutSurface(
+    value: IrExpression,
+    canvases: ReadonlySet<IrLocal>,
+): IrExpression | undefined {
+    const call = unview(value);
+    const name = engineCallName(call);
+    const operation = name === undefined ? undefined : engineOperation(name);
+    if (!operation || call.kind !== "call") return undefined;
+    let replaced = false;
+    const args = call.arguments.map((argument, index) => {
+        const read = unview(argument.value);
+        if (
+            operation.parameters[index]?.kind !== "surface" ||
+            argument.spread ||
+            read.kind !== "local" ||
+            !canvases.has(read.local)
+        )
+            return argument;
+        replaced = true;
+        return {
+            spread: false,
+            value: {
+                node: argument.value.node,
+                type: argument.value.type,
+                kind: "constant" as const,
+                value: undefined,
+            },
+        };
+    });
+    if (!replaced) return undefined;
+    const rebuilt: IrExpression = { ...call, arguments: args };
+    return call === value
+        ? rebuilt
+        : { ...value, kind: "view", value: rebuilt };
+}
+
+function unview(expression: IrExpression): IrExpression {
+    return expression.kind === "view" ? unview(expression.value) : expression;
+}
+
+/** Every local some expression of the program reads. */
+function localReads(program: IrProgram): Set<IrLocal> {
+    const reads = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local") reads.add(expression.local);
+        });
+    return reads;
+}

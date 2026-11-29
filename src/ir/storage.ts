@@ -21,6 +21,7 @@ import type {
     IrStored,
 } from "./model.js";
 import { walkFunction } from "./walk.js";
+import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 
 /** Whether a representation holds its value unboxed. */
 function unboxed(representation: IrRepresentation): boolean {
@@ -881,6 +882,11 @@ export function representationOf(
                 ? "undefined"
                 : "none";
     if (present.length === 0) return { kind: "dynamic" };
+    // An engine object is its native handle, whatever its members.
+    const handles = new Set(present.map((member) => pinnedHandleKind(member)));
+    const handle = [...handles][0];
+    if (handles.size === 1 && handle !== undefined)
+        return { kind: "handle", handle, absent };
     const kinds = new Set(present.map((member) => heldKind(checker, member)));
     if (kinds.size !== 1) return { kind: "dynamic" };
     const kind = [...kinds][0]!;
