@@ -3,6 +3,7 @@ import { engineOperation } from "../engine-operations.js";
 import { libraryName } from "../compiler/symbols.js";
 import { PINNED_PACKAGE } from "./frontend.js";
 import type {
+    IrArgument,
     IrBlock,
     IrExpression,
     IrFunction,
@@ -67,7 +68,7 @@ export function engineStage(
         };
     // A top-level await settles in the entry itself.
     const topLevel = program.entry.async
-        ? (settleAwaits(program.entry) ?? [])
+        ? (settleAwaits(program.entry, checker) ?? [])
         : [];
     const wrapper = settleEntryWrapper(program, checker);
     recordLocalInitializers(program);
@@ -246,10 +247,17 @@ function engineLocal(program: IrProgram): IrLocal | undefined {
  * an engine operation the runtime completes before it returns), which
  * keeps `fn` asynchronous; undefined when `fn` has none.
  */
-export function unsettledAwait(fn: IrFunction): IrExpression | undefined {
+export function unsettledAwait(
+    fn: IrFunction,
+    checker: ts.TypeChecker,
+): IrExpression | undefined {
     let found: IrExpression | undefined;
     walkFunction(fn, (expression) => {
-        if (!found && expression.kind === "await" && !settledAwait(expression))
+        if (
+            !found &&
+            expression.kind === "await" &&
+            !settledAwait(expression, checker)
+        )
             found = expression;
     });
     return found;
@@ -260,12 +268,46 @@ export function unsettledAwait(fn: IrFunction): IrExpression | undefined {
  * runtime completes before it returns: settled, it has the await's type
  * (the operation's result, not its promise).
  */
-function settledAwait(expression: IrExpression): IrExpression | undefined {
+function settledAwait(
+    expression: IrExpression,
+    checker: ts.TypeChecker,
+): IrExpression | undefined {
     if (expression.kind !== "await") return undefined;
-    const name = engineCallName(expression.value);
-    return name !== undefined && engineOperation(name)?.synchronous
-        ? { ...expression.value, type: expression.type }
-        : undefined;
+    const settled = (value: IrExpression, type: ts.Type | undefined) => {
+        const name = engineCallName(value);
+        return name !== undefined &&
+            type !== undefined &&
+            engineOperation(name)?.synchronous
+            ? { ...value, type }
+            : undefined;
+    };
+    // `await Promise.all([op, ...])` over operations the runtime completes
+    // before they return: the array of their results, in order.
+    const all = expression.value;
+    if (
+        all.kind === "call" &&
+        all.callee.kind === "intrinsic" &&
+        all.callee.name === "Promise.all" &&
+        all.callee.receiver === undefined &&
+        all.arguments.length === 1 &&
+        !all.arguments[0]!.spread
+    ) {
+        const list = all.arguments[0]!.value;
+        if (list.kind !== "array") return undefined;
+        const elements: IrArgument[] = [];
+        for (const element of list.elements) {
+            const value = element.spread
+                ? undefined
+                : settled(
+                      element.value,
+                      checker.getAwaitedType(element.value.type),
+                  );
+            if (!value) return undefined;
+            elements.push({ spread: false, value });
+        }
+        return { ...list, type: expression.type, elements };
+    }
+    return settled(expression.value, expression.type);
 }
 
 /**
@@ -274,17 +316,22 @@ function settledAwait(expression: IrExpression): IrExpression | undefined {
  * awaits it settled, or undefined when one does not settle (it stays
  * async).
  */
-function settleAwaits(fn: IrFunction): readonly ts.Node[] | undefined {
+function settleAwaits(
+    fn: IrFunction,
+    checker: ts.TypeChecker,
+): readonly ts.Node[] | undefined {
     let awaits = 0;
     walkFunction(fn, (expression) => {
         if (expression.kind === "await") awaits++;
     });
     const settleable: IrExpression[] = [];
-    countBlocks(fn.body, (statement) => settleStatement(statement, settleable));
+    countBlocks(fn.body, (statement) =>
+        settleStatement(statement, settleable, checker),
+    );
     if (settleable.length !== awaits) return undefined;
     const settledAwaits: IrExpression[] = [];
     rewriteBlocks(fn.body, (statement) =>
-        settleStatement(statement, settledAwaits),
+        settleStatement(statement, settledAwaits, checker),
     );
     fn.async = false;
     return settledAwaits.map((expression) => expression.node);
@@ -323,7 +370,7 @@ function settleEntryWrapper(
         if (!fn.async || fn.generator || calledElsewhere(program, fn, call))
             continue;
         // Every await must settle, or none is: the function stays async.
-        const settled = settleAwaits(fn);
+        const settled = settleAwaits(fn, checker);
         if (!settled) return undefined;
         // Its call yields what its promise held (`Promise<void>` is `void`).
         const awaited = checker.getAwaitedType(fn.returnType);
@@ -424,15 +471,16 @@ function calledElsewhere(
 function settleStatement(
     statement: IrStatement,
     settled: IrExpression[],
+    checker: ts.TypeChecker,
 ): IrStatement | undefined {
     if (statement.kind === "expression") {
-        const value = settleIn(statement.value, settled);
+        const value = settleIn(statement.value, settled, checker);
         return value === statement.value
             ? undefined
             : { kind: "expression", value };
     }
     if (statement.kind === "declare" && statement.initializer) {
-        const initializer = settleIn(statement.initializer, settled);
+        const initializer = settleIn(statement.initializer, settled, checker);
         return initializer === statement.initializer
             ? undefined
             : { ...statement, initializer };
@@ -449,21 +497,22 @@ function settleStatement(
 function settleIn(
     expression: IrExpression,
     settled: IrExpression[],
+    checker: ts.TypeChecker,
 ): IrExpression {
-    const operation = settledAwait(expression);
+    const operation = settledAwait(expression, checker);
     if (operation) {
         settled.push(expression);
-        return settleIn(operation, settled);
+        return settleIn(operation, settled, checker);
     }
     switch (expression.kind) {
         case "view": {
-            const value = settleIn(expression.value, settled);
+            const value = settleIn(expression.value, settled, checker);
             return value === expression.value
                 ? expression
                 : { ...expression, value };
         }
         case "assign": {
-            const value = settleIn(expression.value, settled);
+            const value = settleIn(expression.value, settled, checker);
             return value === expression.value
                 ? expression
                 : { ...expression, value };
@@ -471,7 +520,7 @@ function settleIn(
         case "call": {
             let changed = false;
             const args = expression.arguments.map((argument) => {
-                const value = settleIn(argument.value, settled);
+                const value = settleIn(argument.value, settled, checker);
                 if (value === argument.value) return argument;
                 changed = true;
                 return { ...argument, value };
