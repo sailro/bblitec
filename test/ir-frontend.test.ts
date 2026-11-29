@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
-import ts from "typescript";
 import { createCompilerProgram } from "../src/compiler/program.js";
-import { IrRefusal, lowerProgram } from "../src/ir/frontend.js";
+import { lowerProgram } from "../src/ir/frontend.js";
+import { IrRefusal } from "../src/ir/refusal.js";
 import { printProgram } from "../src/ir/print.js";
+import { languageConstructPrograms } from "./language-construct-programs.js";
 
 function lowered(source: string, fileName = "ir-frontend.ts"): string {
     const { program, checker, sourceFile } = createCompilerProgram(
@@ -336,41 +337,6 @@ const shape: Shape = { sides: scale(bump()) + count };
     ]);
     assert.doesNotMatch(dump, /typesRan/);
 });
-
-/** Every `check(...)` / `checkInRealm(...)` program of the language-constructs tests whose source is a literal. */
-function languageConstructPrograms(): { name: string; source: string }[] {
-    const programs: { name: string; source: string }[] = [];
-    for (const file of readdirSync("test")
-        .filter((name) => /^language-constructs-.+\.test\.ts$/.test(name))
-        .sort()) {
-        const parsed = ts.createSourceFile(
-            file,
-            readFileSync(join("test", file), "utf8"),
-            ts.ScriptTarget.Latest,
-            true,
-        );
-        const visit = (node: ts.Node): void => {
-            if (
-                ts.isCallExpression(node) &&
-                ts.isIdentifier(node.expression) &&
-                (node.expression.text === "check" ||
-                    node.expression.text === "checkInRealm")
-            ) {
-                const [name, source] = node.arguments;
-                if (
-                    name &&
-                    source &&
-                    ts.isStringLiteralLike(name) &&
-                    ts.isStringLiteralLike(source)
-                )
-                    programs.push({ name: name.text, source: source.text });
-            }
-            ts.forEachChild(node, visit);
-        };
-        visit(parsed);
-    }
-    return programs;
-}
 
 test("lowers the language-constructs programs or refuses them explicitly", (t) => {
     const programs = languageConstructPrograms();

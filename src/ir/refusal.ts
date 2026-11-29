@@ -3,17 +3,22 @@ import { CompileError } from "../compiler/compile-error.js";
 import { sourceLocation } from "../source-location.js";
 
 /**
- * Throws the refusal of an IR construct the pipeline does not spell,
- * located at the source the IR node lowers.
+ * A construct the IR pipeline does not lower or spell, refused at the
+ * source it comes from. `construct` is its class of refusals (`an object
+ * spread`), which coverage reports group by.
  */
+export class IrRefusal extends CompileError {
+    public constructor(
+        node: ts.Node,
+        public readonly construct: string,
+        message: string,
+    ) {
+        const { file, line, character } = sourceLocation(node);
+        super(file.fileName, line, character, message, "unsupported", node);
+    }
+}
+
+/** Refuses an IR construct emission does not spell yet. */
 export function refuse(node: ts.Node, message: string): never {
-    const { file, line, character } = sourceLocation(node);
-    throw new CompileError(
-        file.fileName,
-        line,
-        character,
-        message,
-        "unsupported",
-        node,
-    );
+    throw new IrRefusal(node, message, message);
 }

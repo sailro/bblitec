@@ -1,7 +1,7 @@
 import ts from "typescript";
 import { sourceFileNodes } from "../compiler/analysis-walk.js";
 import { isStaticMember } from "../compiler/class-members.js";
-import { CompileError } from "../compiler/compile-error.js";
+import { IrRefusal } from "./refusal.js";
 import { mathConstantAccess } from "../compiler/math-intrinsics.js";
 import { numberConstant } from "../compiler/number-intrinsics.js";
 import { isProgramSourceFile } from "../compiler/program.js";
@@ -87,29 +87,6 @@ export function lowerProgram(
     entry: ts.SourceFile,
 ): IrProgram {
     return new Frontend(program, checker).lower(entry);
-}
-
-/** A construct the IR frontend does not lower, refused at its site. */
-export class IrRefusal extends CompileError {
-    public constructor(
-        node: ts.Node,
-        /** The refused construct, one class of refusals (`object spread`). */
-        public readonly construct: string,
-        detail?: string,
-    ) {
-        const file = node.getSourceFile();
-        const { line, character } = file.getLineAndCharacterOfPosition(
-            node.getStart(file),
-        );
-        super(
-            file.fileName,
-            line + 1,
-            character + 1,
-            `${construct}${detail === undefined ? "" : ` (${detail})`} is outside the IR frontend's supported subset.`,
-            "unsupported",
-            node,
-        );
-    }
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
@@ -276,7 +253,11 @@ class Frontend {
     // ---- refusals --------------------------------------------------------
 
     private fail(node: ts.Node, construct: string, detail?: string): never {
-        throw new IrRefusal(node, construct, detail);
+        throw new IrRefusal(
+            node,
+            construct,
+            `${construct}${detail === undefined ? "" : ` (${detail})`} is outside the IR frontend's supported subset.`,
+        );
     }
 
     // ---- modules ----------------------------------------------------------
