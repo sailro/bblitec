@@ -26,6 +26,7 @@ import {
 import {
     isMemberAccess,
     plainDataMembers,
+    preorder,
     rootExpression,
     unwrapExpression,
     variableKind,
@@ -158,9 +159,9 @@ function moduleContainerOccurrences(
     if (!byFile) containerOccurrences.set(checker, (byFile = new WeakMap()));
     let occurrences = byFile.get(file);
     if (occurrences) return occurrences;
-    const found = new Map<ts.Symbol, ts.Node[]>();
-    for (const [symbol, names] of symbols.valueSymbolNames(file))
-        found.set(symbol, [...names]);
+    // A namespace member is found by its namespace's type, which no name
+    // index holds: one walk finds them.
+    const members = new Map<ts.Symbol, ts.Node[]>();
     forEachAnalysisNode(file, (node) => {
         if (
             !(
@@ -172,14 +173,16 @@ function moduleContainerOccurrences(
             return;
         const symbol = namespaceExport(checker, node);
         if (!symbol) return;
-        const nodes = found.get(symbol);
+        const nodes = members.get(symbol);
         if (nodes) nodes.push(node);
-        else found.set(symbol, [node]);
+        else members.set(symbol, [node]);
     });
-    // Walk order: by position, an enclosing node before the names it holds.
-    for (const nodes of found.values())
-        nodes.sort(
-            (left, right) => left.pos - right.pos || right.end - left.end,
+    const names = symbols.valueSymbolNames(file);
+    const found = new Map<ts.Symbol, readonly ts.Node[]>(names);
+    for (const [symbol, nodes] of members)
+        found.set(
+            symbol,
+            [...(names.get(symbol) ?? []), ...nodes].sort(preorder),
         );
     byFile.set(file, (occurrences = found));
     return occurrences;

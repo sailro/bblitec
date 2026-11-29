@@ -237,6 +237,21 @@ export function sourceOrder(
     return left.pos - right.pos || left.end - right.end;
 }
 
+/**
+ * Orders two nodes of one file as a preorder walk visits them: by position,
+ * an enclosing node before the nodes it holds.
+ */
+export function preorder(left: ts.Node, right: ts.Node): number {
+    return left.pos - right.pos || right.end - left.end;
+}
+
+/** Whether `outer` lexically contains `inner`. */
+export function encloses(outer: ts.Node, inner: ts.Node): boolean {
+    for (let current = inner.parent; current; current = current.parent)
+        if (current === outer) return true;
+    return false;
+}
+
 /** Strip the type-only and grouping wrappers around an expression. */
 export function unwrapExpression(
     expression: ts.Expression,

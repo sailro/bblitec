@@ -22,6 +22,7 @@ import {
     isConstDeclaration,
     isMemberAccess,
     writeSiteOf,
+    preorder,
 } from "./syntax.js";
 import { identifiersByName, someAnalysisNode } from "./analysis-walk.js";
 import { undeclaredMembersObservable } from "./record-observations.js";
@@ -1709,9 +1710,7 @@ function writtenDeclarationKeys(
     }
     const keys: CreatedKeys[] = [];
     // In preorder, as JavaScript runs them: an enclosing write first.
-    const ordered = [...writes].sort(
-        (first, second) => first.pos - second.pos || second.end - first.end,
-    );
+    const ordered = [...writes].sort(preorder);
     for (const node of ordered) {
         const written = outermostWrapper(node);
         const runs =

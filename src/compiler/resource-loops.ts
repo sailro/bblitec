@@ -1,5 +1,9 @@
 import { EmissionSet, EmissionMap } from "./emission-transaction.js";
-import { someAnalysisNode, sourceFileNodes } from "./analysis-walk.js";
+import {
+    firstNodeFrom,
+    someAnalysisNode,
+    sourceFileNodes,
+} from "./analysis-walk.js";
 import type { LoweringServices } from "./lowering-services.js";
 import ts from "typescript";
 import { countedLoopShape, stepsUpByOne } from "./counted-loops.js";
@@ -915,18 +919,6 @@ export function sharedFunctionHasCallEffects(
             constructs = true;
     });
     return constructs || reachesOpaqueCallee(context, body);
-}
-
-/** The index of the first of position-ordered `nodes` starting at or after `pos`. */
-function firstNodeFrom(nodes: readonly ts.Node[], pos: number): number {
-    let low = 0;
-    let high = nodes.length;
-    while (low < high) {
-        const middle = (low + high) >>> 1;
-        if (nodes[middle]!.pos < pos) low = middle + 1;
-        else high = middle;
-    }
-    return low;
 }
 
 /** @unjournaled Syntax answers: the nodes that can run once a statement begins, by statement (by file for a whole file). */

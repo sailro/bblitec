@@ -5511,13 +5511,13 @@ export class DeclarationLowerer {
                             : (member.value ?? member.node),
                     )
                   : undefined;
-            return parts
-                ? parts.some(
-                      (part) =>
-                          !ts.isOmittedExpression(part) &&
-                          storesAlias(scan, part),
-                  )
-                : scan.containsAlias(node);
+            return (
+                parts?.some(
+                    (part) =>
+                        !ts.isOmittedExpression(part) &&
+                        storesAlias(scan, part),
+                ) ?? true
+            );
         };
         return aliasedMutationScan(identifier, this.context.symbols, {
             candidates: objectMutationCandidate,

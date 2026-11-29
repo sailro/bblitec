@@ -19,8 +19,13 @@ import {
     type MemberAccess,
     isConstDeclaration,
     isParsedSource,
+    encloses,
 } from "./syntax.js";
-import { someAnalysisNode } from "./analysis-walk.js";
+import {
+    firstNodeFrom,
+    forEachAnalysisNode,
+    someAnalysisNode,
+} from "./analysis-walk.js";
 import {
     admitsUndefined,
     boundedTupleElements,
@@ -606,65 +611,92 @@ export function valueSymbolOf(
         : resolved;
 }
 
-/** @unjournaled Parsed source is immutable for a checker: each file's names by value symbol, kept. */
-const fileValueSymbolNames = new WeakMap<
-    ts.TypeChecker,
-    WeakMap<ts.SourceFile, ReadonlyMap<ts.Symbol, readonly ts.Identifier[]>>
+/**
+ * How a walk reads names: the symbol it compares a name by, and each
+ * parsed file's names by that same symbol.
+ */
+export interface SymbolNames {
+    valueSymbol(identifier: ts.Identifier): ts.Symbol | undefined;
+    valueSymbolNames(
+        file: ts.SourceFile,
+    ): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]>;
+}
+
+type NameResolver = (
+    checker: ts.TypeChecker,
+    identifier: ts.Identifier,
+) => ts.Symbol | undefined;
+
+/** @unjournaled Parsed source is immutable for a checker: each file's names by symbol, per resolver, kept. */
+const fileSymbolNames = new WeakMap<
+    NameResolver,
+    WeakMap<
+        ts.TypeChecker,
+        WeakMap<ts.SourceFile, ReadonlyMap<ts.Symbol, readonly ts.Identifier[]>>
+    >
 >();
 
 /**
- * Every identifier of `file`, types included, by the symbol
- * {@link valueSymbolOf} reads it as, in source order.
+ * Every identifier of `file`, types included, by the symbol `resolve` reads
+ * it as, in source order (a preorder walk's).
  */
-export function valueSymbolNames(
+function namesBySymbol(
     checker: ts.TypeChecker,
     file: ts.SourceFile,
+    resolve: NameResolver,
 ): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
-    let byFile = fileValueSymbolNames.get(checker);
-    if (!byFile) fileValueSymbolNames.set(checker, (byFile = new WeakMap()));
+    let byChecker = fileSymbolNames.get(resolve);
+    if (!byChecker) fileSymbolNames.set(resolve, (byChecker = new WeakMap()));
+    let byFile = byChecker.get(checker);
+    if (!byFile) byChecker.set(checker, (byFile = new WeakMap()));
     let names = byFile.get(file);
     if (names) return names;
     const found = new Map<ts.Symbol, ts.Identifier[]>();
-    someAnalysisNode(file, (node) => {
-        if (!ts.isIdentifier(node)) return false;
-        const symbol = valueSymbolOf(checker, node);
-        if (!symbol) return false;
+    forEachAnalysisNode(file, (node) => {
+        if (!ts.isIdentifier(node)) return;
+        const symbol = resolve(checker, node);
+        if (!symbol) return;
         const named = found.get(symbol);
         if (named) named.push(node);
         else found.set(symbol, [node]);
-        return false;
     });
-    for (const named of found.values())
-        named.sort((left, right) => left.pos - right.pos);
     byFile.set(file, (names = found));
     return names;
 }
 
+/** Every identifier of `file` by its {@link valueSymbolOf}, in source order. */
+export function valueSymbolNames(
+    checker: ts.TypeChecker,
+    file: ts.SourceFile,
+): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
+    return namesBySymbol(checker, file, valueSymbolOf);
+}
+
+/** Names compared by {@link declaredSymbol}: an import alias stays itself. */
+export function declaredSymbolNames(checker: ts.TypeChecker): SymbolNames {
+    return {
+        valueSymbol: (identifier) => declaredSymbol(checker, identifier),
+        valueSymbolNames: (file) =>
+            namesBySymbol(checker, file, declaredSymbol),
+    };
+}
+
 /**
- * Whether one of `names` (in source order, as {@link valueSymbolNames}
- * keeps them) sits in `node`'s subtree: one a walk of `node` visits.
+ * Whether one of `names` (in source order, as {@link SymbolNames} keeps
+ * them) sits in `node`'s subtree: one a walk of `node` visits.
  */
 export function namesWithin(
     names: readonly ts.Identifier[] | undefined,
     node: ts.Node,
 ): boolean {
     if (!names) return false;
-    let low = 0;
-    let high = names.length;
-    while (low < high) {
-        const middle = (low + high) >>> 1;
-        if (names[middle]!.pos < node.pos) low = middle + 1;
-        else high = middle;
-    }
-    for (let index = low; index < names.length; index++) {
+    for (
+        let index = firstNodeFrom(names, node.pos);
+        index < names.length && names[index]!.pos <= node.end;
+        index++
+    ) {
         const name = names[index]!;
-        if (name.pos > node.end) return false;
-        for (
-            let current: ts.Node | undefined = name;
-            current && current.pos >= node.pos;
-            current = current.parent
-        )
-            if (current === node) return true;
+        if (name === node || encloses(node, name)) return true;
     }
     return false;
 }
@@ -1516,7 +1548,7 @@ export function pinnedConstantProperty(
         : undefined;
 }
 
-export class CompilerSymbols {
+export class CompilerSymbols implements SymbolNames {
     public constructor(private readonly checker: ts.TypeChecker) {}
 
     /** See {@link libraryGlobal}. */

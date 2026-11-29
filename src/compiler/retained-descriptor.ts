@@ -93,21 +93,20 @@ export function requireStableRetainedDescriptor(
         typeCanCarryReference(checker.getTypeAtLocation(node));
     // Opaque native results cannot expose descriptor storage. Their supported
     // consumers own that boundary; property reads or structural erasure refuse.
-    const containsAlias = (
-        node: ts.Node,
-        scan: AliasedMutationScan,
-    ): boolean =>
-        result === "opaque"
-            ? someAnalysisNode(node, scan.namesAlias, {
-                  skip: (candidate) => candidate === consumer,
-              })
-            : scan.containsAlias(node);
+    // Leaving the consumer out of the walk only drops names the scan's own
+    // answer counted, so the walk runs only where that answer is yes.
+    const containsAlias = (node: ts.Node, scan: AliasedMutationScan): boolean =>
+        scan.containsAlias(node) &&
+        (result !== "opaque" ||
+            someAnalysisNode(node, scan.namesAlias, {
+                skip: (candidate) => candidate === consumer,
+            }));
     const stable = (identifier: ts.Identifier, symbol: ts.Symbol): boolean => {
         const previous = stability.get(symbol)?.[result];
         if (previous !== undefined) return previous;
         const stableResult = !aliasedMutationScan(identifier, symbols, {
             aliasingInitializer: (initializer, scan) =>
-                references(initializer) && containsAlias(initializer, scan),
+                containsAlias(initializer, scan) && references(initializer),
             mutates: (node, scan) => {
                 if (node === consumer) return false;
                 const namesRoot = (expression: ts.Expression): boolean => {
@@ -122,8 +121,8 @@ export function requireStableRetainedDescriptor(
                     return true;
                 if (
                     ts.isForOfStatement(node) &&
-                    references(node.expression) &&
-                    containsAlias(node.expression, scan)
+                    containsAlias(node.expression, scan) &&
+                    references(node.expression)
                 )
                     return true;
                 if (
@@ -136,8 +135,8 @@ export function requireStableRetainedDescriptor(
                 if (
                     ts.isVariableDeclaration(node) &&
                     node.initializer &&
-                    references(node.initializer) &&
                     containsAlias(node.initializer, scan) &&
+                    references(node.initializer) &&
                     (!ts.isIdentifier(node.name) ||
                         (ts.getCombinedModifierFlags(node) &
                             ts.ModifierFlags.Export) !==
@@ -149,23 +148,23 @@ export function requireStableRetainedDescriptor(
                         ({ target, from }) =>
                             !ts.isIdentifier(target) &&
                             from !== undefined &&
-                            references(from) &&
-                            containsAlias(from, scan),
+                            containsAlias(from, scan) &&
+                            references(from),
                     )
                 )
                     return true;
                 if (
                     (ts.isReturnStatement(node) || ts.isThrowStatement(node)) &&
                     node.expression &&
-                    references(node.expression) &&
-                    containsAlias(node.expression, scan)
+                    containsAlias(node.expression, scan) &&
+                    references(node.expression)
                 )
                     return true;
                 if (
                     ts.isArrowFunction(node) &&
                     !ts.isBlock(node.body) &&
-                    references(node.body) &&
-                    containsAlias(node.body, scan)
+                    containsAlias(node.body, scan) &&
+                    references(node.body)
                 )
                     return true;
                 if (
@@ -180,8 +179,8 @@ export function requireStableRetainedDescriptor(
                     return (
                         node.arguments?.some(
                             (argument) =>
-                                references(argument) &&
-                                containsAlias(argument, scan),
+                                containsAlias(argument, scan) &&
+                                references(argument),
                         ) ?? false
                     );
                 if (!ts.isCallExpression(node)) return false;

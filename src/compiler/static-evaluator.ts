@@ -70,7 +70,7 @@ import {
     numberFormatOf,
 } from "./number-intrinsics.js";
 import {
-    declaredSymbol,
+    declaredSymbolNames,
     isGlobalUndefined,
     libraryGlobal,
     type LibraryGlobal,
@@ -1944,10 +1944,7 @@ export class StaticEvaluator {
         ): boolean => argument !== undefined && holds(argument, scan);
         return aliasedMutationScan(
             declaration.name,
-            {
-                valueSymbol: (identifier) =>
-                    declaredSymbol(this.checker, identifier),
-            },
+            declaredSymbolNames(this.checker),
             {
                 aliasingInitializer: holds,
                 aliasingMember: (source, _leaf, scan) => holds(source, scan),

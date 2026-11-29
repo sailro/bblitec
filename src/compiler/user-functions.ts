@@ -141,6 +141,7 @@ import {
     namedMember,
     namesWithin,
     type MemberReader,
+    type SymbolNames,
 } from "./symbols.js";
 import {
     isDeclaredInside,
@@ -670,18 +671,6 @@ export interface AliasedMutationScan {
     readonly addAlias: (symbol: ts.Symbol | undefined) => void;
 }
 
-/**
- * How a mutation walk reads names: each name's symbol and, where it keeps
- * a file's names by that same symbol (`valueSymbolNames`), those names,
- * which answer `containsAlias` for parsed source without walking it.
- */
-export interface ScanSymbols {
-    valueSymbol(identifier: ts.Identifier): ts.Symbol | undefined;
-    valueSymbolNames?(
-        file: ts.SourceFile,
-    ): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]>;
-}
-
 /** The name of the function declaration a `return` leaves, if it has one. */
 export function returningFunctionName(
     statement: ts.ReturnStatement,
@@ -898,7 +887,7 @@ function visitEnclosing(
  */
 export function aliasedMutationScan(
     identifier: ts.Identifier,
-    symbols: ScanSymbols,
+    symbols: SymbolNames,
     walk: {
         readonly files?: {
             readonly initial: readonly ts.SourceFile[];
@@ -952,9 +941,7 @@ export function aliasedMutationScan(
         readonly candidates?: (node: ts.Node) => boolean;
     },
 ): boolean {
-    const valueSymbol = (name: ts.Identifier): ts.Symbol | undefined =>
-        symbols.valueSymbol(name);
-    const initial = valueSymbol(identifier);
+    const initial = symbols.valueSymbol(identifier);
     if (!initial) return false;
     let aliases: Set<ts.Symbol> = new EmissionSet<ts.Symbol>([initial]);
     const source = identifier.getSourceFile();
@@ -965,13 +952,14 @@ export function aliasedMutationScan(
     let settled = false;
     const scan: AliasedMutationScan = {
         namesAlias: (node) =>
-            ts.isIdentifier(node) && aliases.has(valueSymbol(node)!),
+            ts.isIdentifier(node) && aliases.has(symbols.valueSymbol(node)!),
+        // A name answers itself; parsed source answers from its file's
+        // names, and only a factory node, which no file holds, is walked.
         containsAlias: (node) => {
-            const file = isParsedSource(node)
-                ? node.getSourceFile()
-                : undefined;
-            const names = file && symbols.valueSymbolNames?.(file);
-            if (!names) return someAnalysisNode(node, scan.namesAlias);
+            if (ts.isIdentifier(node)) return scan.namesAlias(node);
+            if (!isParsedSource(node))
+                return someAnalysisNode(node, scan.namesAlias);
+            const names = symbols.valueSymbolNames(node.getSourceFile());
             for (const alias of aliases)
                 if (namesWithin(names.get(alias), node)) return true;
             return false;
@@ -999,7 +987,7 @@ export function aliasedMutationScan(
                       : holds === "element"
                         ? walk.aliasingIteration?.(source, name, scan)
                         : walk.aliasingReturn?.(source, scan);
-            if (aliasing) scan.addAlias(valueSymbol(name));
+            if (aliasing) scan.addAlias(symbols.valueSymbol(name));
         }
     };
     const { reached } = walk;
