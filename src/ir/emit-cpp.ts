@@ -210,6 +210,8 @@ interface Scope {
     readonly visible: ReadonlySet<IrLocal>;
     readonly targets: JumpTarget[];
     finallyDepth: number;
+    /** Whether the body is an async function's coroutine: it returns with `co_return`. */
+    readonly async: boolean;
 }
 
 /** A place an assignment stores to: its operands evaluated once, then a read and a write. */
@@ -326,6 +328,8 @@ class ProgramEmitter {
     private readonly accessorsDefined: boolean;
     private temporaries = 0;
     private labels = 0;
+    /** The last `await` spelled: the one an enclosing lambda refuses. */
+    private lastAwait: ts.Node | undefined;
 
     /** The engine spelling of an engine program, over its engine's local. */
     private engineSpelling: EngineEmission | undefined;
@@ -385,8 +389,12 @@ class ProgramEmitter {
             (fn) => fn !== entry && !this.constructors.has(fn),
         );
         for (const fn of [entry, ...functions, ...this.constructors]) {
-            if (fn.async)
-                refuse(fn.declaration, "An async function is not spelled yet.");
+            // The engine frame runs no event loop (`standaloneMainCpp`).
+            if (fn.async && this.engineProgram)
+                refuse(
+                    fn.declaration,
+                    "An async function in an engine program is not spelled yet.",
+                );
             if (fn.generator)
                 refuse(
                     fn.declaration,
@@ -1082,6 +1090,7 @@ class ProgramEmitter {
             ]),
             targets: [],
             finallyDepth: 0,
+            async: fn.async,
         };
     }
 
@@ -1131,35 +1140,79 @@ class ProgramEmitter {
     private functionBody(fn: IrFunction, scope: Scope): string[] {
         const body = this.block(fn.body, scope);
         // Running off the end returns undefined, which only a dynamic result holds.
-        const end =
-            scope.result === "void"
-                ? []
-                : scope.result === "value"
-                  ? ["return bbl::ir::Value();"]
-                  : [
-                        'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
-                    ];
+        const end = scope.async
+            ? ["co_return bbl::ir::Value();"]
+            : scope.result === "void"
+              ? []
+              : scope.result === "value"
+                ? ["return bbl::ir::Value();"]
+                : [
+                      'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
+                  ];
         return [...this.parameterPrologue(fn, scope), ...body, ...end];
     }
 
     private functionDefinition(fn: IrFunction): string[] {
-        const scope = this.scopeOf(fn, held(this.resultRepresentation(fn)));
+        const result = held(this.resultRepresentation(fn));
+        const scope = this.scopeOf(fn, result);
+        if (!fn.async)
+            return [
+                `${this.functionHead(fn)} {`,
+                ...indent(this.functionBody(fn, scope)),
+                "}",
+                "",
+            ];
+        // An async function: a coroutine settling its promise, which the
+        // function returns as an object. The coroutine takes its receiver
+        // by value: it outlives the call's argument.
+        if (result !== "value")
+            refuse(
+                fn.declaration,
+                `An async function's result is held as ${result}, not as its promise.`,
+            );
+        const coroutine = `${this.functionNames.get(fn)!}_async`;
+        const inputs = [
+            ...this.cellCaptures(fn).map((local) => this.localName(local)),
+            ...(this.withSelf.has(fn) ? ["self"] : []),
+            ...fn.parameters.map((parameter) => this.parameterName(parameter)),
+        ];
         return [
-            `${this.functionHead(fn)} {`,
+            `bbl::js::Promise<bbl::ir::Value> ${coroutine}(${this.parameterList(fn).replace("const bbl::ir::Value& self", "bbl::ir::Value self")}) {`,
             ...indent(this.functionBody(fn, scope)),
+            "}",
+            "",
+            `${this.functionHead(fn)} {`,
+            `${indentUnit}return bbl::ir::promise_object(${coroutine}(${inputs.map((input) => `std::move(${input})`).join(", ")}));`,
             "}",
             "",
         ];
     }
 
+    /** The entry; a module awaiting at its top level is a coroutine. */
     private entryDefinition(): string[] {
-        const scope = this.scopeOf(this.program.entry, "void");
+        const entry = this.program.entry;
+        const scope = this.scopeOf(entry, "void");
         return [
-            "void entry() {",
-            ...indent(this.functionBody(this.program.entry, scope)),
+            entry.async
+                ? "bbl::js::Promise<bbl::ir::Value> entry() {"
+                : "void entry() {",
+            ...indent(this.functionBody(entry, scope)),
             "}",
             "",
         ];
+    }
+
+    /**
+     * An expression made of statements: an immediately invoked lambda. A
+     * coroutine cannot suspend inside it, so an `await` in `body` refuses.
+     */
+    private immediate(type: string | undefined, body: string): string {
+        if (body.includes("co_await "))
+            refuse(
+                this.lastAwait!,
+                "An await inside an expression spelled as a lambda (a sequence of operands with effects, a compound assignment, `&&`/`||`/`??`, an optional chain, an object literal with members, an array spread, a construction) is not spelled yet.",
+            );
+        return `[&]()${type ? ` -> ${type}` : ""} { ${body} }()`;
     }
 
     // ── statements ────────────────────────────────────────────────────
@@ -1273,6 +1326,7 @@ class ProgramEmitter {
             );
         if (scope.function === this.program.entry)
             refuse(node, "A return at a module's top level is not JavaScript.");
+        if (scope.async) return this.asyncReturn(value, scope);
         if (scope.result === "void")
             return value
                 ? [
@@ -1284,6 +1338,18 @@ class ProgramEmitter {
             value
                 ? `return ${this.expression(value, scope.result, scope)};`
                 : this.returnUndefined(scope.result, node),
+        ];
+    }
+
+    /** An async function's return settles its promise: a returned promise is adopted. */
+    private asyncReturn(
+        value: IrExpression | undefined,
+        scope: Scope,
+    ): string[] {
+        return [
+            value
+                ? `co_return bbl::ir::settlement(${this.expression(value, "value", scope)});`
+                : "co_return bbl::ir::Value();",
         ];
     }
 
@@ -1515,15 +1581,21 @@ class ProgramEmitter {
         statement: IrStatement & { kind: "try" },
         scope: Scope,
     ): string[] {
+        // The handler runs after the C++ handler, where a coroutine can suspend.
         const guarded = (): string[] => {
             const body = this.block(statement.body, scope);
             if (!statement.handler) return body;
-            const caught = "bbl::ir::caught(std::current_exception())";
+            const thrown = this.temporary();
+            const caught = `bbl::ir::caught(${thrown})`;
             const local = statement.catchLocal;
             return [
+                `std::exception_ptr ${thrown};`,
                 "try {",
                 ...indent(body),
                 "} catch (...) {",
+                `${indentUnit}${thrown} = std::current_exception();`,
+                "}",
+                `if (${thrown}) {`,
                 ...indent([
                     local
                         ? this.declaration(
@@ -1661,7 +1733,10 @@ class ProgramEmitter {
         );
         const combined = combine(names);
         return {
-            cpp: `[&]() -> ${this.heldType(combined.held)} { ${declarations.join(" ")} return ${combined.cpp}; }()`,
+            cpp: this.immediate(
+                this.heldType(combined.held),
+                `${declarations.join(" ")} return ${combined.cpp};`,
+            ),
             held: combined.held,
         };
     }
@@ -1703,10 +1778,10 @@ class ProgramEmitter {
             case "object-members":
                 return this.objectMembers(expression, scope);
             case "iterated":
-                return refuse(
-                    expression.node,
-                    "An array pattern over an iterated value is not spelled yet.",
-                );
+                return {
+                    cpp: `bbl::ir::iterated(${this.expression(expression.value, "value", scope)}, ${numberLiteral(expression.count)}, ${expression.rest})`,
+                    held: "value",
+                };
             case "object-rest":
                 return {
                     cpp: `bbl::ir::object_rest(${this.expression(expression.value, "value", scope)}, {${expression.excluded
@@ -1880,7 +1955,13 @@ class ProgramEmitter {
             case "template":
                 return this.template(expression, scope);
             case "await":
-                return refuse(node, "await is not spelled yet.");
+                if (!scope.async)
+                    return refuse(node, "An await outside an async function.");
+                this.lastAwait = node;
+                return {
+                    cpp: `(co_await bbl::ir::awaited(${this.expression(expression.value, "value", scope)}))`,
+                    held: "value",
+                };
             case "view":
                 return this.spell(expression.value, scope);
             case "sequence": {
@@ -2106,7 +2187,10 @@ class ProgramEmitter {
 
     /** A place's operands, then `body`, as a lambda returning `kind`. */
     private placeLambda(place: SpelledPlace, kind: Held, body: string): string {
-        return `[&]() -> ${this.heldType(kind)} { ${[...place.prelude, body].join(" ")} }()`;
+        return this.immediate(
+            this.heldType(kind),
+            [...place.prelude, body].join(" "),
+        );
     }
 
     /**
@@ -2508,7 +2592,10 @@ class ProgramEmitter {
                   ? this.truthy(holder)
                   : `!(${this.nullish(holder, "nullish")})`;
         return {
-            cpp: `[&]() -> ${this.heldType(kind)} { auto ${name} = ${left.cpp}; if (${keep}) return ${this.convert(name, left.held, kind, node)}; return ${this.convert(right.cpp, right.held, kind, node)}; }()`,
+            cpp: this.immediate(
+                this.heldType(kind),
+                `auto ${name} = ${left.cpp}; if (${keep}) return ${this.convert(name, left.held, kind, node)}; return ${this.convert(right.cpp, right.held, kind, node)};`,
+            ),
             held: kind,
         };
     }
@@ -2618,7 +2705,10 @@ class ProgramEmitter {
             }
         });
         return {
-            cpp: `[&]() -> bbl::ir::Value { auto ${object} = bbl::ir::make_literal(); ${members.join(" ")} return ${object}; }()`,
+            cpp: this.immediate(
+                "bbl::ir::Value",
+                `auto ${object} = bbl::ir::make_literal(); ${members.join(" ")} return ${object};`,
+            ),
             held: "value",
         };
     }
@@ -2690,7 +2780,10 @@ class ProgramEmitter {
                 : `${result}.push_back(${elements[index]!});`,
         );
         return {
-            cpp: `[&]() { bbl::js::Array<bbl::ir::Value> ${result}; ${appends.join(" ")} return bbl::ir::Value(${result}); }()`,
+            cpp: this.immediate(
+                undefined,
+                `bbl::js::Array<bbl::ir::Value> ${result}; ${appends.join(" ")} return bbl::ir::Value(${result});`,
+            ),
             held: "value",
         };
     }
@@ -2976,7 +3069,7 @@ class ProgramEmitter {
                     node,
                 );
                 return {
-                    cpp: `bbl::ir::construct_error(self, ${stringLiteral(callee.name)}, ${message?.cpp ?? "bbl::ir::Value()"})`,
+                    cpp: `bbl::ir::construct_error(self, ${message?.cpp ?? "bbl::ir::Value()"})`,
                     held: "void",
                 };
             }
@@ -3290,7 +3383,10 @@ class ProgramEmitter {
         const statements: string[] = [];
         const result = this.chainLink(value, kind, scope, statements);
         return {
-            cpp: `[&]() -> ${this.heldType(kind)} { ${statements.join(" ")} return ${this.convert(result.cpp, result.held, kind, node)}; }()`,
+            cpp: this.immediate(
+                this.heldType(kind),
+                `${statements.join(" ")} return ${this.convert(result.cpp, result.held, kind, node)};`,
+            ),
             held: kind,
         };
     }
@@ -3524,17 +3620,20 @@ class ProgramEmitter {
         const names = operands.map(() => this.temporary());
         const object = this.temporary();
         return {
-            cpp: `[&]() -> bbl::ir::Value { ${operands
-                .map(
-                    (operand, index) =>
-                        `[[maybe_unused]] auto ${names[index]!} = ${operand.cpp};`,
-                )
-                .join(
-                    " ",
-                )} auto ${object} = bbl::ir::make_instance(${this.classNames.get(cls)!}); ${this.constructorNames.get(cls)!}(${[
-                object,
-                ...spell(names),
-            ].join(", ")}); return ${object}; }()`,
+            cpp: this.immediate(
+                "bbl::ir::Value",
+                `${operands
+                    .map(
+                        (operand, index) =>
+                            `[[maybe_unused]] auto ${names[index]!} = ${operand.cpp};`,
+                    )
+                    .join(
+                        " ",
+                    )} auto ${object} = bbl::ir::make_instance(${this.classNames.get(cls)!}); ${this.constructorNames.get(cls)!}(${[
+                    object,
+                    ...spell(names),
+                ].join(", ")}); return ${object};`,
+            ),
             held: "value",
         };
     }

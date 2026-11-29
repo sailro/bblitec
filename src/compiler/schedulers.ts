@@ -5,9 +5,11 @@ import { libraryGlobal } from "./symbols.js";
 import { unwrapExpression } from "./syntax.js";
 
 /** How a library scheduler runs the callback it is handed: never before it returns. */
-type SchedulerKind = "timeout" | "interval" | "microtask" | "frame" | "idle";
+export type SchedulerKind =
+    "timeout" | "interval" | "microtask" | "frame" | "idle";
 
-const SCHEDULERS: ReadonlyMap<string, SchedulerKind> = new Map([
+/** The library schedulers, by global name. */
+export const SCHEDULERS: ReadonlyMap<string, SchedulerKind> = new Map([
     ["queueMicrotask", "microtask"],
     ["requestAnimationFrame", "frame"],
     ["requestIdleCallback", "idle"],
@@ -15,7 +17,8 @@ const SCHEDULERS: ReadonlyMap<string, SchedulerKind> = new Map([
     ["setTimeout", "timeout"],
 ]);
 
-const CANCELS: ReadonlyMap<string, SchedulerKind> = new Map([
+/** The library cancel functions, by global name: the scheduler each undoes. */
+export const CANCELS: ReadonlyMap<string, SchedulerKind> = new Map([
     ["cancelAnimationFrame", "frame"],
     ["cancelIdleCallback", "idle"],
     ["clearInterval", "interval"],

@@ -5,6 +5,7 @@
  * refused at its call.
  */
 import type { HandleKind } from "../compiler/data-types/model.js";
+import { CANCELS, SCHEDULERS } from "../compiler/schedulers.js";
 import {
     MATH_MEMBERS,
     describeMathArity,
@@ -224,6 +225,61 @@ function dynamicFunction(
             held: result,
         };
     };
+}
+
+/** Promises, timers and the realm's end. */
+function promiseRows(): [string, Speller][] {
+    const timer =
+        (repeat: boolean): Speller =>
+        (call, spelling) => {
+            const [callback, delay, ...extra] = plainArguments(
+                call,
+                spelling,
+                1,
+                Number.POSITIVE_INFINITY,
+            );
+            return {
+                cpp: `bbl::ir::set_timer(${spelling.convert(callback!, "value")}, ${delay ? spelling.convert(delay, "value") : "bbl::ir::Value()"}, {${extra.map((argument) => spelling.convert(argument, "value")).join(", ")}}, ${repeat})`,
+                held: "number",
+            };
+        };
+    return [
+        ["Promise", dynamicFunction("construct_promise", 1, 1, "value")],
+        ["Promise.resolve", dynamicFunction("promise_resolve", 0, 1, "value")],
+        ["Promise.reject", dynamicFunction("promise_reject", 0, 1, "value")],
+        ["Promise.all", dynamicFunction("promise_all", 1, 1, "value")],
+        [
+            "Promise.allSettled",
+            dynamicFunction("promise_all_settled", 1, 1, "value"),
+        ],
+        ["Promise.race", dynamicFunction("promise_race", 1, 1, "value")],
+        [
+            "Promise.prototype.then",
+            dynamicFunction("promise_then", 0, 2, "value", "value"),
+        ],
+        [
+            "Promise.prototype.catch",
+            dynamicFunction("promise_catch", 0, 1, "value", "value"),
+        ],
+        [
+            "Promise.prototype.finally",
+            dynamicFunction("promise_finally", 0, 1, "value", "value"),
+        ],
+        // The schedulers and their cancels, by the names schedulers.ts owns.
+        ...[...SCHEDULERS].flatMap(([name, kind]): [string, Speller][] =>
+            kind === "timeout" || kind === "interval"
+                ? [[name, timer(kind === "interval")]]
+                : kind === "microtask"
+                  ? [[name, dynamicFunction("queue_microtask", 1, 1, "void")]]
+                  : [],
+        ),
+        ...[...CANCELS].flatMap(([name, kind]): [string, Speller][] =>
+            kind === "timeout" || kind === "interval"
+                ? [[name, dynamicFunction("clear_timer", 0, 1, "void")]]
+                : [],
+        ),
+        ["globalThis.close", dynamicFunction("close_realm", 0, 0, "void")],
+    ];
 }
 
 /** Map, Set, WeakMap and WeakSet: their constructions and methods. */
@@ -616,6 +672,17 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ],
     [
+        "JSON.parse",
+        (call, spelling) => {
+            // A reviver converts both ways; it is refused as an extra argument.
+            const [text] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::json_parse(${spelling.string(text!)})`,
+                held: "value",
+            };
+        },
+    ],
+    [
         "JSON.stringify",
         (call, spelling) => {
             const [value, replacer, space] = plainArguments(
@@ -654,6 +721,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ["isFinite", valueFunction("is_finite", "boolean")],
     ["isNaN", valueFunction("is_nan", "boolean")],
     ["Array.isArray", valueFunction("is_array", "boolean")],
+    ...promiseRows(),
     ...collectionRows(),
     ...typedArrayRows(),
     [
@@ -726,6 +794,7 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
         ["Array", (value) => `bbl::ir::is_array(${value})`],
         ...[
             ["Map", "bbl::ir::map_class"],
+            ["Promise", "bbl::ir::promise_class"],
             ["Set", "bbl::ir::set_class"],
             ["WeakMap", "bbl::ir::weak_map_class"],
             ["WeakSet", "bbl::ir::weak_set_class"],

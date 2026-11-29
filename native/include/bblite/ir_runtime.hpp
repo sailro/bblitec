@@ -13,6 +13,7 @@
 #include <bblite/js_bigint.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/js_json.hpp>
+#include <bblite/js_promise.hpp>
 #include <bblite/uncaught_error.hpp>
 
 #include <algorithm>
@@ -467,8 +468,8 @@ struct PrivateName;
 using PrivateSlots = std::vector<std::pair<const PrivateName*, Value>>;
 
 /** What an object holds besides its properties (JavaScript's internal slots). */
-using Internal =
-    std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer, IteratorState>;
+using Internal = std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer,
+                              IteratorState, js::Promise<Value>>;
 
 namespace detail {
 /** A typed array's elements, where `internal` holds a typed array. */
@@ -564,10 +565,22 @@ inline const Class range_error_class{"RangeError", &error_class, {}, {}, nullptr
     const Class& cls = name == "TypeError"    ? type_error_class
                        : name == "RangeError" ? range_error_class
                                               : error_class;
-    const Shape& shape = Shape::root(&cls).with("message", false).with("name", false);
-    return Value(js::make_gc_shared<Object>(
-        shape, std::vector<Value>{Value(std::move(message)), Value(std::string(name))}));
+    const Shape& shape = Shape::root(&cls).with("message", false);
+    return Value(js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
 }
+
+namespace detail {
+/**
+ * The library error class (Error, TypeError, RangeError) an object's class
+ * is or extends, the nearest: an error's `name` is its prototype's.
+ */
+[[nodiscard]] inline const Class* library_error_class(const Class* cls) {
+    for (; cls; cls = cls->base)
+        if (cls == &error_class || cls == &type_error_class || cls == &range_error_class)
+            return cls;
+    return nullptr;
+}
+} // namespace detail
 
 [[nodiscard]] inline bool is_error(const Value& value) { return instance_of(value, error_class); }
 
@@ -736,8 +749,10 @@ namespace detail {
                 if (is_error(value)) {
                     const auto message = detail::own_slot(*held, "message");
                     const auto name = detail::own_slot(*held, "name");
-                    return js::error_to_string(name ? to_string(held->slots[*name]) : "Error",
-                                               message ? to_string(held->slots[*message]) : "");
+                    return js::error_to_string(
+                        name ? to_string(held->slots[*name])
+                             : std::string(detail::library_error_class(held->shape->owner())->name),
+                        message ? to_string(held->slots[*message]) : "");
                 }
                 return "[object Object]";
             } else if constexpr (std::is_same_v<Held, Array<Value>>)
@@ -1058,6 +1073,10 @@ inline bool internal_set(Object& target, std::string_view key, const Value& valu
         }
         if (const auto* method = find_method(target.shape->owner(), key))
             return method_value(*method);
+        // An error's name, unless its own, is its library error class's prototype's.
+        if (key == "name")
+            if (const Class* library = detail::library_error_class(target.shape->owner()))
+                return Value(std::string(library->name));
         // An instance's constructor is its class.
         if (key == "constructor" && target.shape->owner())
             return class_value(*target.shape->owner());
@@ -1275,6 +1294,8 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
             if (const auto index = detail::index_key(name))
                 return *index < detail::typed_length(*numbers);
         if (target.internal.index() != 0 && detail::internal_get(target, name))
+            return true;
+        if (name == "name" && detail::library_error_class(target.shape->owner()))
             return true;
         return target.shape->find(name).has_value() || find_method(target.shape->owner(), name) ||
                find_accessor(target.shape->owner(), name) ||
@@ -1691,6 +1712,26 @@ private:
     std::optional<IteratorState> state_;
     Value iterator_;
 };
+
+/**
+ * What array destructuring takes off a value that is not statically an
+ * array (`iterated`): a new array of its iteration's first `count` values
+ * (fewer when it is done first; no step after it is), with `rest` all of
+ * them. Without `rest`, an iteration not done is closed: the runtime's
+ * iterators have no `return()`, so closing releases a collection's
+ * iteration (its compaction waits for none).
+ */
+[[nodiscard]] inline Value iterated(const Value& value, double count, bool rest) {
+    Array<Value> values;
+    Iteration iteration(value);
+    while (rest || static_cast<double>(values.size()) < count) {
+        auto next = iteration.next();
+        if (!next)
+            break;
+        values.push_back(std::move(*next));
+    }
+    return Value(std::move(values));
+}
 
 /** Every value an iteration gives, in an array. */
 [[nodiscard]] inline Array<Value> collect(const Value& iterable) {
@@ -2314,21 +2355,16 @@ inline Value private_call(const Value& object, const PrivateName& name, Array<Va
 
 /**
  * `super(message)` of a class extending a library error class: the
- * instance's own `message` and `name`, neither enumerable, as the error
- * constructor defines them.
+ * instance's own `message`, not enumerable, as the error constructor
+ * defines it; its `name` is the prototype's.
  */
-inline void construct_error(const Value& self, std::string_view name, const Value& message) {
+inline void construct_error(const Value& self, const Value& message) {
     Object& target = **self.get_if<ObjectRef>();
-    for (const auto& [key, value] :
-         {std::pair<std::string_view, Value>{
-              "message", is_nullish(message) ? Value(std::string()) : Value(to_string(message))},
-          std::pair<std::string_view, Value>{"name", Value(std::string(name))}}) {
-        if (target.dictionary)
-            target.own_properties().push_back({std::string(key), false, false});
-        else
-            target.shape = &target.shape->with(key, false);
-        target.slots.push_back(value);
-    }
+    if (target.dictionary)
+        target.own_properties().push_back({"message", false, false});
+    else
+        target.shape = &target.shape->with("message", false);
+    target.slots.push_back(is_nullish(message) ? Value(std::string()) : Value(to_string(message)));
 }
 
 /** `object[key](...arguments)` for a key only the run time knows. */
@@ -2570,6 +2606,40 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
         value.storage());
 }
 } // namespace detail
+
+namespace detail {
+/** A parsed JSON document as values: objects in their keys' order, arrays, primitives. */
+[[nodiscard]] inline Value from_json(const js::JsonValue& json) {
+    if (json.is_null())
+        return Value(Null{});
+    if (json.is_boolean())
+        return Value(json.truthy());
+    if (json.is_number())
+        return Value(json.to_number());
+    if (json.is_string())
+        return Value(json.string_value());
+    if (json.is_array()) {
+        Array<Value> values;
+        const auto count = static_cast<std::size_t>(json.length());
+        for (std::size_t index = 0; index < count; ++index)
+            values.push_back(from_json(json.at(static_cast<double>(index))));
+        return Value(std::move(values));
+    }
+    if (!json.is_object())
+        throw std::logic_error("A parsed JSON document holds only JSON values.");
+    Value object = make_literal();
+    for (const auto& key : json.own_keys()) {
+        PropertyCache cache;
+        set(object, key, from_json(json.get(key)), cache);
+    }
+    return object;
+}
+} // namespace detail
+
+/** `JSON.parse(text)`: bbl::js's parser (a malformed document is its SyntaxError), as values. */
+[[nodiscard]] inline Value json_parse(const std::string& text) {
+    return detail::from_json(js::json_parse(text));
+}
 
 /** `JSON.stringify(value, null, indent)` of plain data. */
 [[nodiscard]] inline std::string json_stringify(const Value& value, double indent = 0) {
@@ -3035,17 +3105,387 @@ private:
     }
 }
 
+// ── promises, async functions, timers ─────────────────────────────────
+
+namespace detail {
+/** `new` of the Promise class read as a value. */
+[[nodiscard]] inline Value promise_construction(Array<Value> arguments);
+} // namespace detail
+
+namespace detail {
+// The methods a promise answers as properties (`typeof promise.then`).
+[[nodiscard]] inline Value promise_then_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value promise_catch_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value promise_finally_method(const Value& self, Array<Value> arguments);
+} // namespace detail
+
+inline const Class promise_class{"Promise",
+                                 nullptr,
+                                 {{"then", &detail::promise_then_method},
+                                  {"catch", &detail::promise_catch_method},
+                                  {"finally", &detail::promise_finally_method}},
+                                 {},
+                                 &detail::promise_construction,
+                                 {}};
+
+/** A promise as a value: an object holding it, one identity per promise. */
+[[nodiscard]] inline Value promise_object(js::Promise<Value> promise) {
+    return detail::make_builtin(promise_class, std::move(promise));
+}
+
+namespace detail {
+/** A rejection's reason as the exception a promise holds. */
+[[nodiscard]] inline std::exception_ptr rejection(const Value& reason) {
+    return std::make_exception_ptr(Thrown(reason));
+}
+
+/** A thenable that is no promise is refused: its `then` would be called. */
+inline void refuse_thenable(const Value& value) {
+    if (!value.is<ObjectRef>())
+        return;
+    PropertyCache cache;
+    if (get(value, "then", cache).is<Function>())
+        throw Unsupported("A thenable that is no Promise is not adopted.");
+}
+
+/** Resolves `promise` with `value`: a promise is adopted, another value fulfills it. */
+inline void resolve_with(const js::Promise<Value>& promise, const Value& value) {
+    if (const auto* inner = internal_of<js::Promise<Value>>(value)) {
+        promise.resolve(*inner);
+        return;
+    }
+    refuse_thenable(value);
+    promise.resolve(value);
+}
+
 /**
- * Runs the program's entry; an uncaught exception is reported and fails the
- * process. Output is written as it is, as Node writes it: Windows' text mode
- * would turn each line break into CR LF.
+ * A function value running native code: `body(captured, arguments)`.
+ * `captured` is a tuple the function's environment holds (and traces).
+ */
+template <typename Captured, typename Body>
+[[nodiscard]] Value native_function(Captured captured, Body) {
+    static_assert(std::is_empty_v<Body>, "A native function's body captures nothing.");
+    return Value(Function(js::make_closure(
+        std::move(captured), [](auto& environment, Value, Array<Value> arguments) -> Value {
+            return Body{}(environment, arguments);
+        })));
+}
+
+/** A handler's call: its result resolves `next`, what it throws rejects it. */
+inline void run_reaction(const js::Promise<Value>& next, const Value& handler,
+                         const Value& argument) {
+    try {
+        resolve_with(next, call(handler, Value(), Array<Value>{argument}));
+    } catch (const std::logic_error&) {
+        throw;
+    } catch (const js::AbruptCompletion&) {
+        throw;
+    } catch (...) {
+        next.reject(std::current_exception());
+    }
+}
+
+/** The promise a value is or settles as (`Promise.resolve`'s). */
+[[nodiscard]] inline js::Promise<Value> promise_of(const Value& value) {
+    if (const auto* promise = internal_of<js::Promise<Value>>(value))
+        return *promise;
+    refuse_thenable(value);
+    return js::Promise<Value>::resolved(value);
+}
+} // namespace detail
+
+/** `Promise.resolve(value)`: a promise is itself. */
+[[nodiscard]] inline Value promise_resolve(const Value& value = Value()) {
+    if (detail::internal_of<js::Promise<Value>>(value))
+        return value;
+    return promise_object(detail::promise_of(value));
+}
+
+/** `Promise.reject(reason)`. */
+[[nodiscard]] inline Value promise_reject(const Value& reason = Value()) {
+    return promise_object(js::Promise<Value>::rejected(detail::rejection(reason)));
+}
+
+/** What `await value` waits for: the promise `value` is or settles as. */
+[[nodiscard]] inline js::Promise<Value> awaited(const Value& value) {
+    return detail::promise_of(value);
+}
+
+/** What an async function's `return value` settles its promise with: a promise is adopted. */
+[[nodiscard]] inline js::AsyncReturn<Value> settlement(const Value& value) {
+    if (const auto* promise = detail::internal_of<js::Promise<Value>>(value))
+        return js::AsyncReturn<Value>(*promise);
+    detail::refuse_thenable(value);
+    return js::AsyncReturn<Value>(value);
+}
+
+/** `promise.then(fulfilled, rejected)`: a handler that is no function passes the settlement on. */
+[[nodiscard]] inline Value promise_then(const Value& self, const Value& fulfilled = Value(),
+                                        const Value& rejected = Value()) {
+    const auto& promise = detail::receiver_of<js::Promise<Value>>(self, "Promise.prototype.then");
+    js::Promise<Value> next;
+    promise.observe(js::make_closure(std::tuple{next, fulfilled},
+                                     [](auto& environment, const Value& value) {
+                                         auto& [result, handler] = environment;
+                                         if (handler.template is<Function>())
+                                             detail::run_reaction(result, handler, value);
+                                         else
+                                             result.resolve(value);
+                                     }),
+                    js::make_closure(std::tuple{next, rejected},
+                                     [](auto& environment, std::exception_ptr error) {
+                                         auto& [result, handler] = environment;
+                                         if (handler.template is<Function>())
+                                             detail::run_reaction(result, handler, caught(error));
+                                         else
+                                             result.reject(error);
+                                     }));
+    return promise_object(next);
+}
+
+/** `promise.catch(rejected)`. */
+[[nodiscard]] inline Value promise_catch(const Value& self, const Value& rejected = Value()) {
+    return promise_then(self, Value(), rejected);
+}
+
+/**
+ * `promise.finally(callback)`: the callback runs on either settlement, and
+ * the promise it returns settles as this one did once the callback's
+ * result (awaited) settles.
+ */
+[[nodiscard]] inline Value promise_finally(const Value& self, const Value& callback = Value()) {
+    if (!callback.is<Function>())
+        return promise_then(self, callback, callback);
+    struct Fulfilled {
+        Value operator()(std::tuple<Value>& environment, const Array<Value>& arguments) const {
+            const Value result = call(std::get<0>(environment), Value(), {});
+            return promise_then(promise_resolve(result),
+                                detail::native_function(std::tuple{argument(arguments, 0)},
+                                                        [](auto& saved, const Array<Value>&) {
+                                                            return std::get<0>(saved);
+                                                        }));
+        }
+    };
+    struct Rejected {
+        Value operator()(std::tuple<Value>& environment, const Array<Value>& arguments) const {
+            const Value result = call(std::get<0>(environment), Value(), {});
+            return promise_then(
+                promise_resolve(result),
+                detail::native_function(std::tuple{argument(arguments, 0)},
+                                        [](auto& saved, const Array<Value>&) -> Value {
+                                            throw_value(std::get<0>(saved));
+                                        }));
+        }
+    };
+    return promise_then(self, detail::native_function(std::tuple{callback}, Fulfilled{}),
+                        detail::native_function(std::tuple{callback}, Rejected{}));
+}
+
+/**
+ * `new Promise(executor)`: the executor runs now with the resolving
+ * functions, which settle the promise once; an executor that throws
+ * rejects it.
+ */
+[[nodiscard]] inline Value construct_promise(const Value& executor) {
+    if (!executor.is<Function>())
+        throw js::NamedError("TypeError",
+                             "Promise resolver " + inspect(executor) + " is not a function");
+    js::Promise<Value> promise;
+    const Value resolve = detail::native_function(
+        std::tuple{promise}, [](auto& environment, const Array<Value>& arguments) {
+            detail::resolve_with(std::get<0>(environment), argument(arguments, 0));
+            return Value();
+        });
+    const Value reject = detail::native_function(
+        std::tuple{promise}, [](auto& environment, const Array<Value>& arguments) {
+            std::get<0>(environment).reject(detail::rejection(argument(arguments, 0)));
+            return Value();
+        });
+    try {
+        static_cast<void>(call(executor, Value(), Array<Value>{resolve, reject}));
+    } catch (const std::logic_error&) {
+        throw;
+    } catch (const js::AbruptCompletion&) {
+        throw;
+    } catch (...) {
+        promise.reject(std::current_exception());
+    }
+    return promise_object(promise);
+}
+
+namespace detail {
+/**
+ * `Promise.all` and its kin: each value of the iterable as a promise, with
+ * `settled(index, value, rejected)` for each settlement; `done(values)`
+ * settles the result once every one has (the count starts at one, for the
+ * iteration itself). An iteration that throws rejects the result.
+ */
+template <typename Each>
+[[nodiscard]] Value combine_promises(const Value& iterable, js::Promise<Value> result) {
+    Array<Value> values;
+    auto remaining = std::make_shared<std::size_t>(1);
+    try {
+        Iteration iteration(iterable);
+        std::size_t index = 0;
+        while (auto next = iteration.next()) {
+            values.push_back(Value());
+            ++*remaining;
+            promise_of(*next).observe(
+                js::make_closure(std::tuple{result, values, remaining, index},
+                                 [](auto& environment, const Value& value) {
+                                     auto& [promise, settled, count, at] = environment;
+                                     Each::fulfilled(promise, settled, at, value);
+                                     if (--*count == 0)
+                                         Each::done(promise, settled);
+                                 }),
+                js::make_closure(std::tuple{result, values, remaining, index},
+                                 [](auto& environment, std::exception_ptr error) {
+                                     auto& [promise, settled, count, at] = environment;
+                                     if (Each::rejected(promise, settled, at, error) &&
+                                         --*count == 0)
+                                         Each::done(promise, settled);
+                                 }));
+            ++index;
+        }
+    } catch (const std::logic_error&) {
+        throw;
+    } catch (...) {
+        result.reject(std::current_exception());
+        return promise_object(result);
+    }
+    if (--*remaining == 0)
+        Each::done(result, values);
+    return promise_object(result);
+}
+
+struct AllSettlements {
+    static void fulfilled(const js::Promise<Value>&, Array<Value>& values, std::size_t index,
+                          const Value& value) {
+        values[index] = value;
+    }
+    /** A rejection rejects the result; it is no settlement to count. */
+    static bool rejected(const js::Promise<Value>& result, Array<Value>&, std::size_t,
+                         std::exception_ptr error) {
+        result.reject(error);
+        return false;
+    }
+    static void done(const js::Promise<Value>& result, const Array<Value>& values) {
+        result.resolve(Value(values));
+    }
+};
+
+struct SettledSettlements {
+    static void fulfilled(const js::Promise<Value>&, Array<Value>& values, std::size_t index,
+                          const Value& value) {
+        static const Shape& shape = Shape::literal({"status", "value"});
+        values[index] = make_object(shape, {Value(std::string("fulfilled")), value});
+    }
+    static bool rejected(const js::Promise<Value>&, Array<Value>& values, std::size_t index,
+                         std::exception_ptr error) {
+        static const Shape& shape = Shape::literal({"status", "reason"});
+        values[index] = make_object(shape, {Value(std::string("rejected")), caught(error)});
+        return true;
+    }
+    static void done(const js::Promise<Value>& result, const Array<Value>& values) {
+        result.resolve(Value(values));
+    }
+};
+
+struct RaceSettlements {
+    static void fulfilled(const js::Promise<Value>& result, Array<Value>&, std::size_t,
+                          const Value& value) {
+        result.resolve(value);
+    }
+    static bool rejected(const js::Promise<Value>& result, Array<Value>&, std::size_t,
+                         std::exception_ptr error) {
+        result.reject(error);
+        return false;
+    }
+    /** A race settles with its first settlement; an empty one never does. */
+    static void done(const js::Promise<Value>&, const Array<Value>&) {}
+};
+} // namespace detail
+
+/** `Promise.all(values)`: their values, once every one fulfills; the first rejection. */
+[[nodiscard]] inline Value promise_all(const Value& iterable) {
+    return detail::combine_promises<detail::AllSettlements>(iterable, js::Promise<Value>());
+}
+
+/** `Promise.allSettled(values)`: each one's `{ status, value }` or `{ status, reason }`. */
+[[nodiscard]] inline Value promise_all_settled(const Value& iterable) {
+    return detail::combine_promises<detail::SettledSettlements>(iterable, js::Promise<Value>());
+}
+
+/** `Promise.race(values)`: the first settlement. */
+[[nodiscard]] inline Value promise_race(const Value& iterable) {
+    return detail::combine_promises<detail::RaceSettlements>(iterable, js::Promise<Value>());
+}
+
+/** `setTimeout(callback, delay, ...arguments)` (`setInterval` when `repeat`): the timer's id. */
+inline double set_timer(const Value& callback, const Value& delay,
+                        std::initializer_list<Value> extra, bool repeat) {
+    if (!callback.is<Function>())
+        throw Unsupported("A timer whose callback is no function is not represented.");
+    const double milliseconds = delay.is<Undefined>() ? 0.0 : to_number(delay);
+    return static_cast<double>(pal::EventLoop::current().set_timeout(
+        [callback, arguments = Array<Value>(extra)] {
+            static_cast<void>(call(callback, Value(), arguments));
+        },
+        std::isfinite(milliseconds) && milliseconds > 0.0 ? milliseconds : 0.0, repeat));
+}
+
+/** `clearTimeout(id)` and `clearInterval(id)`: an id that names no timer does nothing. */
+inline void clear_timer(const Value& id = Value()) {
+    const auto* number = id.get_if<double>();
+    if (number && *number >= 1.0 && std::trunc(*number) == *number)
+        pal::EventLoop::current().clear_timer(static_cast<pal::EventLoop::TimerId>(*number));
+}
+
+/** `queueMicrotask(callback)`. */
+inline void queue_microtask(const Value& callback) {
+    if (!callback.is<Function>())
+        throw js::NamedError("TypeError", "The \"callback\" argument must be of type function.");
+    pal::EventLoop::current().queue_microtask(
+        [callback] { static_cast<void>(call(callback, Value(), Array<Value>{})); });
+}
+
+/** `globalThis.close()`: the realm ends after this task and its microtasks. */
+inline void close_realm() { pal::EventLoop::current().close(); }
+namespace detail {
+inline Value promise_construction(Array<Value> arguments) {
+    return construct_promise(argument(arguments, 0));
+}
+inline Value promise_then_method(const Value& self, Array<Value> arguments) {
+    return promise_then(self, argument(arguments, 0), argument(arguments, 1));
+}
+inline Value promise_catch_method(const Value& self, Array<Value> arguments) {
+    return promise_catch(self, argument(arguments, 0));
+}
+inline Value promise_finally_method(const Value& self, Array<Value> arguments) {
+    return promise_finally(self, argument(arguments, 0));
+}
+} // namespace detail
+
+/**
+ * Runs the program's entry, then its event loop while a task or a timer is
+ * pending, as Node runs a module; an uncaught exception, an unhandled
+ * rejection or a top-level await's rejection is reported and fails the
+ * process. Output is written as it is, as Node writes it: Windows' text
+ * mode would turn each line break into CR LF.
  */
 template <typename Entry> [[nodiscard]] int run(Entry entry) {
 #if defined(_WIN32)
     static_cast<void>(_setmode(_fileno(stdout), _O_BINARY));
 #endif
     try {
-        entry();
+        pal::EventLoop loop;
+        loop.run_while_pending([&] {
+            if constexpr (std::is_same_v<std::invoke_result_t<Entry>, js::Promise<Value>>)
+                entry().observe([](const Value&) {},
+                                [](std::exception_ptr error) { std::rethrow_exception(error); });
+            else
+                entry();
+        });
     } catch (...) {
         std::fflush(stdout);
         return report_uncaught_error(std::current_exception());

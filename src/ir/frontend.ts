@@ -44,6 +44,7 @@ import {
     isMemberAccess,
     type MemberAccess,
     isSuspensionPoint,
+    isTypeAssertion,
     isTypeOnlyWrapper,
     isUpdateExpression,
     isValueReference,
@@ -907,8 +908,7 @@ class Frontend {
         )
             return false;
         const unwrapped = withoutParentheses(node);
-        return ts.isAsExpression(unwrapped) ||
-            ts.isTypeAssertionExpression(unwrapped)
+        return isTypeAssertion(unwrapped)
             ? this.staticallyArray(
                   this.checker.getTypeAtLocation(unwrapped.expression),
                   unwrapped.expression,
@@ -3065,7 +3065,7 @@ function labelled(label: string | undefined): { label?: string } {
 
 /** `node` without the parentheses around it. */
 function withoutParentheses(node: ts.Node): ts.Node {
-    return ts.isParenthesizedExpression(node)
+    return isGroupingParentheses(node)
         ? withoutParentheses(node.expression)
         : node;
 }
