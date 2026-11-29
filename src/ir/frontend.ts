@@ -2284,6 +2284,9 @@ class Frontend {
         // The checker's own `arguments` binding declares nothing.
         if (!symbol?.declarations?.length && node.text === "arguments")
             this.fail(node, "the arguments object");
+        // So does its `globalThis`: the global object.
+        if (!symbol?.declarations?.length && node.text === "globalThis")
+            return this.at(node, { kind: "global", name: "globalThis" });
         // An ambient declaration nothing provides: its read throws.
         if (isAbsentTypeofIdentifier(this.checker, node))
             return this.at(node, { kind: "unbound", name: node.text });
@@ -2627,13 +2630,13 @@ class Frontend {
             (global.text !== "window" && global.text !== "globalThis")
         )
             return false;
-        const declaration = declaredSymbol(
-            this.checker,
-            global,
-        )?.valueDeclaration;
+        // `globalThis` is the checker's own symbol, with no declaration;
+        // `window` the library's. Either is the program's when it declares it.
+        const declarations =
+            declaredSymbol(this.checker, global)?.declarations ?? [];
         return (
-            declaration !== undefined &&
-            declarationInDefaultLibrary(declaration) &&
+            (global.text === "globalThis" || declarations.length > 0) &&
+            declarations.every(declarationInDefaultLibrary) &&
             !this.checker.getPropertyOfType(
                 this.checker.getTypeAtLocation(global),
                 name,
