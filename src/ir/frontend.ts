@@ -12,6 +12,7 @@ import { arrayElementType } from "../compiler/type-facts.js";
 import {
     absentLiteral,
     computedEnumMember,
+    isAbsentTypeofIdentifier,
     enumMemberConstant,
     staticPropertyKey,
     symbolPropertyKey,
@@ -81,6 +82,7 @@ import type {
     IrObjectMember,
     IrParameter,
     IrPlace,
+    IrKeyedMethod,
     IrPrivateName,
     IrProgram,
     IrStatement,
@@ -219,6 +221,8 @@ class Frontend {
     private readonly functionsByDeclaration = new Map<ts.Node, IrFunction>();
     private readonly classesByDeclaration = new Map<ts.Node, IrClass>();
     private readonly privatesByDeclaration = new Map<ts.Node, IrPrivateName>();
+    /** The constructors whose parameters are lowered: a derived default constructor forwards them. */
+    private readonly loweredConstructors = new Set<IrFunction>();
     private readonly staticMethods = new Map<
         IrClass,
         Map<string, IrFunction>
@@ -408,8 +412,6 @@ class Frontend {
      * queued to lower once the enclosing body has.
      */
     private functionOf(declaration: FunctionLike, owner?: IrClass): IrFunction {
-        if (isGeneratorFunction(declaration) && isAsyncFunction(declaration))
-            this.fail(declaration, "an async generator function");
         const known = this.functionsByDeclaration.get(declaration);
         if (known) return known;
         const signature = this.checker.getSignatureFromDeclaration(declaration);
@@ -1196,8 +1198,6 @@ class Frontend {
         out: IrStatement[],
         label?: string,
     ): void {
-        if (isSuspensionPoint(statement))
-            this.fail(statement, "a `for await` loop");
         const collection = this.expression(statement.expression);
         const head = statement.initializer;
         const prologue: IrStatement[] = [];
@@ -1237,6 +1237,7 @@ class Frontend {
                   kind: "for-of",
                   local,
                   iterable: collection,
+                  await: isSuspensionPoint(statement),
                   body: { statements: [...prologue, ...body.statements] },
                   ...labelled(label),
               }
@@ -1359,6 +1360,7 @@ class Frontend {
         };
         this.layouts.push(layout);
         const methods = new Map<string, IrFunction>();
+        const keyedMethods: IrKeyedMethod[] = [];
         const accessors = new Map<string, Mutable<IrAccessor>>();
         const statics = new Map<string, IrLocal>();
         const irClass: Mutable<IrClass> = {
@@ -1372,6 +1374,7 @@ class Frontend {
             accessors,
             statics,
             privates: [],
+            keyedMethods,
         };
         layout.class = irClass;
         this.classes.push(irClass);
@@ -1395,6 +1398,25 @@ class Frontend {
                 continue;
             if (ts.isMethodDeclaration(member)) {
                 if (!member.body) continue;
+                // A key only the run time knows is computed where the class is declared.
+                if (
+                    ts.isComputedPropertyName(member.name) &&
+                    this.literalKey(member.name) === undefined
+                ) {
+                    const value = this.expression(member.name.expression);
+                    const local = this.newLocal("key", member.name, value.type);
+                    out.push({ kind: "declare", local, initializer: value });
+                    const isStatic = isStaticMember(member);
+                    keyedMethods.push({
+                        key: local,
+                        function: this.functionOf(
+                            member,
+                            isStatic ? undefined : irClass,
+                        ),
+                        static: isStatic,
+                    });
+                    continue;
+                }
                 const key = this.memberName(member.name, member);
                 if (!isStaticMember(member)) {
                     methods.set(key, this.functionOf(member, irClass));
@@ -1717,6 +1739,7 @@ class Frontend {
         parent.pending.push(() => {
             const state = this.state(ir, parent);
             this.thisStates.set(site, state);
+            this.loweredConstructors.add(ir);
             for (const field of instanceFields)
                 this.thisStates.set(field, state);
             this.within(state, () => {
@@ -1760,24 +1783,34 @@ class Frontend {
                 if (!constructor) {
                     const superCallee = this.superConstructor(irClass);
                     if (superCallee) {
-                        const args = this.newLocal(
-                            "args",
+                        // `constructor(...args) { super(...args); }`, with the
+                        // base constructor's own parameters: it observes no
+                        // argument past them.
+                        for (const forwarded of this.baseParameters(
+                            irClass,
                             declaration,
-                            this.checker.getAnyType(),
-                            true,
-                        );
-                        ir.parameters.push({ local: args, rest: true });
+                        ))
+                            ir.parameters.push({
+                                local: this.newLocal(
+                                    forwarded.name,
+                                    declaration,
+                                    forwarded.type,
+                                    true,
+                                ),
+                                rest: forwarded.rest,
+                            });
                         out.push({
                             kind: "expression",
                             value: this.at(declaration, {
                                 kind: "call",
                                 callee: superCallee,
-                                arguments: [
-                                    {
-                                        value: this.read(args, declaration),
-                                        spread: true,
-                                    },
-                                ],
+                                arguments: ir.parameters.map((parameter) => ({
+                                    value: this.read(
+                                        parameter.local,
+                                        declaration,
+                                    ),
+                                    spread: parameter.rest,
+                                })),
                                 optional: false,
                             }),
                         });
@@ -2009,6 +2042,15 @@ class Frontend {
                 operand: this.expression(node.operand),
             });
         }
+        // `typeof X` of a global nothing provides is "undefined", not a throw.
+        if (ts.isTypeOfExpression(node)) {
+            const operand = unwrapExpression(node.expression);
+            if (
+                ts.isIdentifier(operand) &&
+                isAbsentTypeofIdentifier(this.checker, operand)
+            )
+                return this.constant(node, "undefined");
+        }
         if (ts.isTypeOfExpression(node) || ts.isVoidExpression(node))
             return this.at(node, {
                 kind: "unary",
@@ -2097,6 +2139,12 @@ class Frontend {
                 "a named function expression read by its own name",
                 node.text,
             );
+        // The checker's own `arguments` binding declares nothing.
+        if (!symbol?.declarations?.length && node.text === "arguments")
+            this.fail(node, "the arguments object");
+        // An ambient declaration nothing provides: its read throws.
+        if (isAbsentTypeofIdentifier(this.checker, node))
+            return this.at(node, { kind: "unbound", name: node.text });
         return this.fail(
             node,
             "a read of a binding no program declaration lowers",
@@ -2160,7 +2208,12 @@ class Frontend {
                     this.fail(at, "a literal's prototype setter", message),
                 );
         const fieldType = (key: string, at: ts.Node): ts.Type => {
-            const property = this.checker.getPropertyOfType(literalType, key);
+            // A name the checker keys otherwise (`1n`) is its own symbol.
+            const property =
+                this.checker.getPropertyOfType(literalType, key) ??
+                (ts.isPropertyAssignment(at)
+                    ? declaredSymbol(this.checker, at.name)
+                    : undefined);
             if (!property)
                 this.fail(at, "a literal member its type does not name", key);
             return this.checker.getTypeOfSymbol(property);
@@ -2332,15 +2385,11 @@ class Frontend {
             });
         const member = members(node);
         const irClass = this.namedClass(node.expression);
-        if (irClass) {
-            const found = member && this.staticMember(irClass, member.name);
-            if (!found)
-                this.fail(
-                    node,
-                    "a class static member the frontend does not know",
-                );
-            return this.read(found.local, node);
-        }
+        // A static the class declares; any other member (`prototype`, `name`)
+        // is the class value's own.
+        const found =
+            irClass && member && this.staticMember(irClass, member.name);
+        if (found) return this.read(found.local, node);
         const object = this.expression(node.expression);
         const optional = node.questionDotToken !== undefined;
         if (member && keyIndex(member.name) === undefined)
@@ -2395,13 +2444,9 @@ class Frontend {
                 this.fail(node, "a `super` member access");
             const member = namedMember(this.checker, node);
             const irClass = this.namedClass(node.expression);
-            if (irClass) {
-                const found = member && this.staticMember(irClass, member.name);
-                if (!found)
-                    this.fail(
-                        node,
-                        "an assignment to a class static member the frontend does not know",
-                    );
+            const found =
+                irClass && member && this.staticMember(irClass, member.name);
+            if (found) {
                 if (found.method)
                     this.fail(node, "an assignment to a static method");
                 found.local.reassigned = true;
@@ -2639,14 +2684,8 @@ class Frontend {
             };
         }
         const irClass = this.namedClass(callee.expression);
-        if (irClass) {
-            const found = this.staticMember(irClass, member.name);
-            if (!found)
-                this.fail(
-                    callee,
-                    "a class static member the frontend does not know",
-                    member.name,
-                );
+        const found = irClass && this.staticMember(irClass, member.name);
+        if (irClass && found) {
             return found.method
                 ? {
                       callee: {
@@ -2718,6 +2757,56 @@ class Frontend {
                 "a `super` member read by a key only the run time knows",
             );
         return { owner, name };
+    }
+
+    /**
+     * The parameters of the constructor `super(...)` runs: a program base's
+     * (its own constructor, lowered before its derived classes'), or a
+     * library base's longest construct signature's.
+     */
+    private baseParameters(
+        irClass: IrClass,
+        declaration: ts.ClassLikeDeclaration,
+    ): { name: string; type: ts.Type; rest: boolean }[] {
+        if (irClass.base) {
+            const construct = irClass.base.construct;
+            if (!construct || !this.loweredConstructors.has(construct))
+                this.fail(
+                    declaration,
+                    "a base class whose constructor is not lowered before its derived class's",
+                );
+            return construct.parameters.map((parameter) => ({
+                name: parameter.local.name,
+                type: parameter.local.type,
+                rest: parameter.rest,
+            }));
+        }
+        const heritage = classBaseExpression(declaration);
+        if (!heritage)
+            this.fail(declaration, "a library base the class does not name");
+        const signatures = this.checker
+            .getTypeAtLocation(heritage.expression)
+            .getConstructSignatures();
+        const longest = signatures.reduce<ts.Signature | undefined>(
+            (best, signature) =>
+                !best || signature.parameters.length > best.parameters.length
+                    ? signature
+                    : best,
+            undefined,
+        );
+        if (!longest)
+            this.fail(heritage, "a library base without a construct signature");
+        return longest.parameters.map((parameter) => {
+            const declared = parameter.valueDeclaration;
+            return {
+                name: parameter.name,
+                type: this.checker.getTypeOfSymbol(parameter),
+                rest:
+                    declared !== undefined &&
+                    ts.isParameter(declared) &&
+                    declared.dotDotDotToken !== undefined,
+            };
+        });
     }
 
     /** What `super(...)` runs in a class's constructor: its program base's or its library base's. */

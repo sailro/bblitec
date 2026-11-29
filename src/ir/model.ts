@@ -63,6 +63,21 @@ export interface IrClass {
     readonly statics: ReadonlyMap<string, IrLocal>;
     /** The private names (`#x`) the class declares, in declaration order. */
     readonly privates: readonly IrPrivateName[];
+    /**
+     * The methods whose key the class's declaration computes
+     * (`[Symbol.iterator]() {}`, `[name]() {}`), in declaration order:
+     * `key` is a local the declaring function sets, where the class is
+     * declared, before any static initializer runs.
+     */
+    readonly keyedMethods: readonly IrKeyedMethod[];
+}
+
+/** A method of a key its class's declaration computes. */
+export interface IrKeyedMethod {
+    readonly key: IrLocal;
+    readonly function: IrFunction;
+    /** Whether the class itself holds it rather than its instances' prototype. */
+    readonly static: boolean;
 }
 
 /**
@@ -171,6 +186,11 @@ export type IrStatement =
           readonly iterable: IrExpression;
           readonly body: IrBlock;
           readonly label?: string;
+          /**
+           * `for await`: the iterable's async iterator (else its sync one,
+           * each value awaited), each step's result awaited.
+           */
+          readonly await: boolean;
       }
     | {
           readonly kind: "for-in";
@@ -391,6 +411,11 @@ export type IrExpression = IrNode &
          * `optional-chain` (a parenthesized chain) is a chain of its own.
          */
         | { readonly kind: "optional-chain"; readonly value: IrExpression }
+        /**
+         * A read of a global no realm provides (`declare const X` with
+         * nothing behind it): a ReferenceError.
+         */
+        | { readonly kind: "unbound"; readonly name: string }
         /** `/pattern/flags`: a new RegExp object each evaluation. */
         | {
               readonly kind: "regexp";

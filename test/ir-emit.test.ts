@@ -290,6 +290,7 @@ class IrBuilder {
             accessors: new Map(),
             statics: new Map(),
             privates: [],
+            keyedMethods: [],
             ...(base ? { base } : {}),
         };
         layout.class = cls;
@@ -726,6 +727,7 @@ console.log(a.size + b.id, all.length);
         ),
         {
             kind: "for-of",
+            await: false,
             local: n,
             iterable: b.get(all),
             body: b.block(b.log(b.callFunction(greet.fn, b.get(n)))),
@@ -915,6 +917,7 @@ console.log(adders.map((f) => f(10)));
         b.declare(adders, b.array(adders.type)),
         {
             kind: "for-of",
+            await: false,
             local: k,
             iterable: b.array(
                 numbers,
@@ -1057,6 +1060,7 @@ console.log(pets[1] instanceof Dog, pets[0] instanceof Dog, pets[1]);
         ),
         {
             kind: "for-of",
+            await: false,
             local: p,
             iterable: b.get(pets),
             body: b.block(b.log(b.callMethod(b.get(p), "describe"))),
@@ -1127,6 +1131,7 @@ check(-1);
     main.body.statements.push(
         {
             kind: "for-of",
+            await: false,
             local: v,
             iterable: b.array(
                 b.checker.getTypeAtLocation(

@@ -139,6 +139,7 @@ export function walker(
                 value.expressions.forEach(expression);
                 break;
             case "constant":
+            case "unbound":
             case "local":
             case "this":
             case "global":

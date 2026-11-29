@@ -46,6 +46,10 @@ export function printProgram(
             lines.push(`  method ${name} = ${functionName(method)}`);
         for (const [name, accessor] of irClass.accessors)
             lines.push(`  accessor ${name} = ${accessorText(accessor)}`);
+        for (const method of irClass.keyedMethods)
+            lines.push(
+                `  method${method.static ? " static" : ""} [${localName(method.key)}] = ${functionName(method.function)}`,
+            );
         for (const name of irClass.privates)
             lines.push(
                 `  private${name.static ? " static" : ""} ${name.name} = ${
@@ -131,7 +135,7 @@ function printStatement(
             return;
         case "for-of":
             lines.push(
-                `${indent}for-of${label(statement.label)} ${localName(statement.local)} of ${expression(statement.iterable)}`,
+                `${indent}for-${statement.await ? "await-" : ""}of${label(statement.label)} ${localName(statement.local)} of ${expression(statement.iterable)}`,
             );
             block(statement.body, inner, lines);
             return;
@@ -198,6 +202,8 @@ function expression(value: IrExpression): string {
             return "this";
         case "global":
             return `global(${value.name})`;
+        case "unbound":
+            return `unbound(${value.name})`;
         case "class":
             return `class(${className(value.class)})`;
         case "property":
