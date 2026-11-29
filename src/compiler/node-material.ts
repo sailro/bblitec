@@ -461,25 +461,32 @@ export function compileNodeMaterialOptions(
                   ...blockLoader,
                   ...(hasInstances === undefined ? {} : { hasInstances }),
               };
-    // Two calls naming the same document compose one module and one variant,
-    // so a repeat reach returns the first index. Linear over the reached
-    // list, which no scene grows past a handful — a keyed map would have to
-    // live on the compiler rather than here, and module-level state in a
-    // compiler outlives the compile.
-    const key = nodeMaterialKey(material);
-    const existing = context.sceneManifest.reachedNodeMaterials.findIndex(
-        (candidate) => nodeMaterialKey(candidate) === key,
-    );
-    if (existing >= 0) {
-        // Inputs belong to each material owner. The graph's shader can be
-        // shared even when callers initialize different subsets of its slots.
-        return { index: existing, textures };
-    }
-    context.sceneManifest.reachedNodeMaterials.push(material);
     return {
-        index: context.sceneManifest.reachedNodeMaterials.length - 1,
+        index: registerNodeMaterial(context.sceneManifest, material),
         textures,
     };
+}
+
+/**
+ * A reached node material's index in the composed variant table: the
+ * entry compiler's and the IR's engine reach alike. Two calls naming the
+ * same document compose one module and one variant, so a repeat reach
+ * returns the first index; inputs belong to each material owner, and the
+ * graph's shader can be shared even when callers initialize different
+ * subsets of its slots. Linear over the reached list, which no scene grows
+ * past a handful.
+ */
+export function registerNodeMaterial(
+    manifest: { readonly reachedNodeMaterials: CompiledNodeMaterial[] },
+    material: CompiledNodeMaterial,
+): number {
+    const key = nodeMaterialKey(material);
+    const existing = manifest.reachedNodeMaterials.findIndex(
+        (candidate) => nodeMaterialKey(candidate) === key,
+    );
+    if (existing >= 0) return existing;
+    manifest.reachedNodeMaterials.push(material);
+    return manifest.reachedNodeMaterials.length - 1;
 }
 
 /**

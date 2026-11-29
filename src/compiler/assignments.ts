@@ -4921,6 +4921,57 @@ function emitPbrTextureSlotAssignment(
     return true;
 }
 
+/**
+ * The setter a Standard material's diffuse slot takes a texture of
+ * `storage` through, and the features it reaches: a stored texture (a file
+ * or pixels one a collection holds) dispatches at run time.
+ */
+export function standardDiffuseTexture(
+    storage: "stored" | "pixels" | "file" | "solid",
+): { readonly setter: string; readonly features: readonly Feature[] } {
+    switch (storage) {
+        case "stored":
+            return {
+                setter: "set_standard_diffuse_texture",
+                features: [
+                    "material:standard-diffuse-file-texture",
+                    "material:standard-diffuse-pixels-texture",
+                ],
+            };
+        case "pixels":
+            return {
+                setter: "set_standard_diffuse_pixels_texture",
+                features: ["material:standard-diffuse-pixels-texture"],
+            };
+        case "file":
+            return {
+                setter: "set_standard_diffuse_file_texture",
+                features: ["material:standard-diffuse-file-texture"],
+            };
+        case "solid":
+            return {
+                setter: "set_standard_diffuse_solid_texture",
+                features: ["material:standard-diffuse-solid-texture"],
+            };
+    }
+}
+
+/** A Standard material diffuse slot's store of a texture of `storage`. */
+function emitStandardDiffuseTexture(
+    context: AssignmentContext,
+    expression: ts.BinaryExpression,
+    target: Value,
+    textureCpp: string,
+    storage: "stored" | "pixels" | "file" | "solid",
+): void {
+    const { setter, features } = standardDiffuseTexture(storage);
+    for (const feature of features) context.reachFeature(feature, expression);
+    context.emit({
+        kind: "expression",
+        code: `bbl::${setter}(${context.requireEngine(target, expression)}, ${target.cpp}, ${textureCpp});`,
+    });
+}
+
 function emitDiffuseTextureAssignment(
     context: AssignmentContext,
     state: TargetPropertyAssignment,
@@ -4945,18 +4996,13 @@ function emitDiffuseTextureAssignment(
         ) {
             if (texture.kind === "texture")
                 context.expectSameEngine(target, texture, expression);
-            context.reachFeature(
-                "material:standard-diffuse-file-texture",
+            emitStandardDiffuseTexture(
+                context,
                 expression,
+                target,
+                texture.cpp,
+                "stored",
             );
-            context.reachFeature(
-                "material:standard-diffuse-pixels-texture",
-                expression,
-            );
-            context.emit({
-                kind: "expression",
-                code: `bbl::set_standard_diffuse_texture(${context.requireEngine(target, expression)}, ${target.cpp}, ${texture.cpp});`,
-            });
             return true;
         }
         // A `createTexture2DFromPixels` texture is the second source
@@ -4965,18 +5011,14 @@ function emitDiffuseTextureAssignment(
         // a transform write afterwards would move the local where the
         // pin would have moved the material's own texture object.
         if (texture.kind === "texture" && texture.textureStorage === "pixels") {
-            context.reachFeature(
-                "material:standard-diffuse-pixels-texture",
-                expression,
-            );
             context.boundPixelsTextures.add(texture.cpp);
-            context.emit({
-                kind: "expression",
-                code:
-                    `bbl::set_standard_diffuse_pixels_texture(` +
-                    `${context.requireEngine(target, expression)}, ` +
-                    `${target.cpp}, ${texture.cpp});`,
-            });
+            emitStandardDiffuseTexture(
+                context,
+                expression,
+                target,
+                texture.cpp,
+                "pixels",
+            );
             return true;
         }
         // A loaded image is the third source, and the one the
@@ -4985,17 +5027,13 @@ function emitDiffuseTextureAssignment(
         // sampler, the upload flip and the texture-object `invertY`
         // the Standard UV block reads are all the texture's own.
         if (texture.kind === "texture" && texture.textureFile) {
-            context.reachFeature(
-                "material:standard-diffuse-file-texture",
+            emitStandardDiffuseTexture(
+                context,
                 expression,
+                target,
+                texture.cpp,
+                "file",
             );
-            context.emit({
-                kind: "expression",
-                code:
-                    `bbl::set_standard_diffuse_file_texture(` +
-                    `${context.requireEngine(target, expression)}, ` +
-                    `${target.cpp}, ${texture.cpp});`,
-            });
             return true;
         }
         // A `createSolidTexture2D` texture is the fourth source. It is one
@@ -5010,17 +5048,13 @@ function emitDiffuseTextureAssignment(
         // already refuses by name above.
         if (texture.kind === "texture" && texture.textureStorage === "solid") {
             context.expectSameEngine(target, texture, expression);
-            context.reachFeature(
-                "material:standard-diffuse-solid-texture",
+            emitStandardDiffuseTexture(
+                context,
                 expression,
+                target,
+                texture.cpp,
+                "solid",
             );
-            context.emit({
-                kind: "expression",
-                code:
-                    `bbl::set_standard_diffuse_solid_texture(` +
-                    `${context.requireEngine(target, expression)}, ` +
-                    `${target.cpp}, ${texture.cpp});`,
-            });
             return true;
         }
         // What this slot accepts, said the way every frame-graph slot

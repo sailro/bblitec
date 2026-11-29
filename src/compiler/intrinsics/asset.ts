@@ -65,20 +65,75 @@ import { valueKindOf } from "../type-facts.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 
 /** loadTexture2D's filters: the sampler rule reads them at generation. */
-const textureFilter: TableOption = {
+export const textureFilter: TableOption = {
     table: textureFilterByPin,
     refusal: "Reached texture filters support nearest and linear.",
     name: "texture filter",
     label: "texture_filter",
 };
 
-const textureAddressMode: TableOption = {
+export const textureAddressMode: TableOption = {
     table: addressModeCppByPin,
     refusal:
         "Reached texture address modes support clamp-to-edge, mirror-repeat, and repeat.",
     name: "texture address mode",
     label: "address_mode",
 };
+
+/**
+ * `loadTexture2D`'s settings, each the call's option or the pin's default
+ * (`loadTexture2DDefaults`): the filters as the pin names them, the
+ * address modes as native spellings.
+ */
+export interface Texture2DLoadSettings {
+    minFilter: string;
+    magFilter: string;
+    mipMaps: boolean;
+    invertY: boolean;
+    srgb: boolean;
+    premultiplyAlpha: boolean;
+    addressModeU: string;
+    addressModeV: string;
+}
+
+/** `loadTexture2D`'s settings with no options passed. */
+export function defaultTexture2DLoadSettings(): Texture2DLoadSettings {
+    return {
+        minFilter: loadTexture2DDefaults.minFilter,
+        magFilter: loadTexture2DDefaults.magFilter,
+        mipMaps: loadTexture2DDefaults.mipMaps,
+        invertY: loadTexture2DDefaults.invertY,
+        srgb: loadTexture2DDefaults.srgb,
+        premultiplyAlpha: loadTexture2DDefaults.premultiplyAlpha,
+        addressModeU: `bbl::${addressModeByPin[loadTexture2DDefaults.addressModeU]}`,
+        addressModeV: `bbl::${addressModeByPin[loadTexture2DDefaults.addressModeV]}`,
+    };
+}
+
+/**
+ * What `bbl::load_file_texture` takes after the engine: the file at
+ * `pathCpp`, the sampler the settings fold to (`maxAnisotropy: allLinear ?
+ * 4 : 1` and the mip filter, in `pinned-address-modes.ts` because the
+ * generation-time browser texture bake replays the same call) and the
+ * upload flags.
+ */
+export function texture2DLoadSpelling(
+    pathCpp: string,
+    settings: Texture2DLoadSettings,
+): string {
+    const sampler = loadTexture2DSamplerCpp({
+        minFilter: settings.minFilter,
+        magFilter: settings.magFilter,
+        mipMaps: settings.mipMaps,
+        addressModeUCpp: settings.addressModeU,
+        addressModeVCpp: settings.addressModeV,
+    });
+    return (
+        `${pathCpp}, ${sampler}, ${settings.invertY ? "true" : "false"}, ` +
+        `${settings.srgb ? "true" : "false"}, ` +
+        `${settings.premultiplyAlpha ? "true" : "false"}`
+    );
+}
 
 /**
  * `loadEnvironment`'s options as generation knows them: its URLs, the
@@ -957,14 +1012,7 @@ function compileLoadTexture2D(
     // `pinned-address-modes.ts`, beside the sampler rule the browser
     // texture bake shares. Mip sampling clamps to the base level
     // when mipMaps is false, matching the pinned nearest mip filter.
-    let minFilter: string = loadTexture2DDefaults.minFilter;
-    let magFilter: string = loadTexture2DDefaults.magFilter;
-    let mipMaps: boolean = loadTexture2DDefaults.mipMaps;
-    let invertY: boolean = loadTexture2DDefaults.invertY;
-    let srgb: boolean = loadTexture2DDefaults.srgb;
-    let premultiplyAlpha: boolean = loadTexture2DDefaults.premultiplyAlpha;
-    let addressModeU = `bbl::${addressModeByPin[loadTexture2DDefaults.addressModeU]}`;
-    let addressModeV = `bbl::${addressModeByPin[loadTexture2DDefaults.addressModeV]}`;
+    const settings = defaultTexture2DLoadSettings();
     // The options the call passed, as the pin's own `Texture2DOptions`, kept
     // when every one is known at generation, for a generation-time replay
     // of this load (`processAreaLightTexture`).
@@ -999,28 +1047,28 @@ function compileLoadTexture2D(
         }
         const minExpression = context.objectProperty(options, "minFilter");
         if (minExpression) {
-            minFilter = staticTableOption(
+            settings.minFilter = staticTableOption(
                 context,
                 textureFilter,
                 minExpression,
             );
-            recordOption("minFilter", pinnedTextureFilter(minFilter));
+            recordOption("minFilter", pinnedTextureFilter(settings.minFilter));
         }
         const magExpression = context.objectProperty(options, "magFilter");
         if (magExpression) {
-            magFilter = staticTableOption(
+            settings.magFilter = staticTableOption(
                 context,
                 textureFilter,
                 magExpression,
             );
-            recordOption("magFilter", pinnedTextureFilter(magFilter));
+            recordOption("magFilter", pinnedTextureFilter(settings.magFilter));
         }
         const addressUExpression = context.objectProperty(
             options,
             "addressModeU",
         );
         if (addressUExpression) {
-            addressModeU = compileTableOption(
+            settings.addressModeU = compileTableOption(
                 context,
                 textureAddressMode,
                 addressUExpression,
@@ -1032,7 +1080,7 @@ function compileLoadTexture2D(
             "addressModeV",
         );
         if (addressVExpression) {
-            addressModeV = compileTableOption(
+            settings.addressModeV = compileTableOption(
                 context,
                 textureAddressMode,
                 addressVExpression,
@@ -1048,30 +1096,15 @@ function compileLoadTexture2D(
             recordOption(name, known);
             return known === true;
         };
-        mipMaps = booleanOption("mipMaps") ?? mipMaps;
-        invertY = booleanOption("invertY") ?? invertY;
-        srgb = booleanOption("srgb") ?? srgb;
-        premultiplyAlpha =
-            booleanOption("premultiplyAlpha") ?? premultiplyAlpha;
+        settings.mipMaps = booleanOption("mipMaps") ?? settings.mipMaps;
+        settings.invertY = booleanOption("invertY") ?? settings.invertY;
+        settings.srgb = booleanOption("srgb") ?? settings.srgb;
+        settings.premultiplyAlpha =
+            booleanOption("premultiplyAlpha") ?? settings.premultiplyAlpha;
     }
-    // `maxAnisotropy: allLinear ? 4 : 1` — the rule, and the mip
-    // filter it folds in, live in `pinned-address-modes.ts` because
-    // the generation-time browser texture bake replays the same
-    // call. The glTF sampler path already carries the same rule for
-    // the same reason.
-    const sampler = loadTexture2DSamplerCpp({
-        minFilter,
-        magFilter,
-        mipMaps,
-        addressModeUCpp: addressModeU,
-        addressModeVCpp: addressModeV,
-    });
-    context.reachFeature("texture:file", call);
-    const loadArguments =
-        `${engine.cpp}, ${file.pathCpp}, ` +
-        `${sampler}, ${invertY ? "true" : "false"}, ` +
-        `${srgb ? "true" : "false"}, ` +
-        `${premultiplyAlpha ? "true" : "false"}`;
+    for (const feature of ENGINE_OPERATIONS.loadTexture2D.features)
+        context.reachFeature(feature, call);
+    const loadArguments = `${engine.cpp}, ${texture2DLoadSpelling(file.pathCpp, settings)}`;
     const texture: Value = {
         kind: "texture",
         textureStorage: "file",
@@ -1081,7 +1114,10 @@ function compileLoadTexture2D(
         // because composition reads it -- the PBR lightmap arm
         // folds it against `uAng`.
         textureObjectInvertY: false,
-        cpp: `bbl::load_file_texture(${loadArguments})`,
+        cpp: ENGINE_OPERATIONS.loadTexture2D.spell(engine.cpp, [
+            engine.cpp,
+            texture2DLoadSpelling(file.pathCpp, settings),
+        ]),
         textureFile: {
             ...(file.literal === undefined
                 ? {}
