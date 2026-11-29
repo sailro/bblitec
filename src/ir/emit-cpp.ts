@@ -316,6 +316,11 @@ class ProgramEmitter {
                 `construct_${cls.id}_${identifier(cls.name)}`,
             );
             if (cls.construct) this.constructors.add(cls.construct);
+            if (cls.keyedMethods.length > 0)
+                refuse(
+                    cls.declaration,
+                    "A method of a computed key is not spelled yet.",
+                );
             for (const local of cls.statics.values()) {
                 this.globals.add(local);
                 this.statics.add(local);
@@ -1123,6 +1128,8 @@ class ProgramEmitter {
         statement: IrStatement & { kind: "for-of" },
         scope: Scope,
     ): string[] {
+        if (statement.await)
+            refuse(statement.iterable.node, "for await is not spelled yet.");
         return this.elementLoop(
             this.expression(statement.iterable, "value", scope),
             statement.local,
@@ -1377,6 +1384,11 @@ class ProgramEmitter {
                         "`this` outside a method is not spelled.",
                     );
                 return { cpp: "self", held: "value" };
+            case "unbound":
+                return refuse(
+                    node,
+                    "A read of a global nothing provides is not spelled yet.",
+                );
             case "global":
                 return this.globalValue(expression.name, node);
             case "class":
@@ -1423,11 +1435,12 @@ class ProgramEmitter {
                     held: "value",
                 };
             case "has-private":
-                this.publicName(expression.name, node);
-                return {
-                    cpp: `bbl::ir::has_private(${this.expression(expression.object, "value", scope)}, ${stringLiteral(expression.name)})`,
-                    held: "boolean",
-                };
+                return refuse(node, "A private name check is not spelled yet.");
+            case "private":
+                return refuse(
+                    node,
+                    "A private member read is not spelled yet.",
+                );
             case "regexp":
                 return refuse(node, "A regular expression is not spelled yet.");
             case "tagged-template":
@@ -1726,6 +1739,11 @@ class ProgramEmitter {
                     held: "value",
                 };
             }
+            case "private":
+                return refuse(
+                    node,
+                    "A private member store is not spelled yet.",
+                );
             case "element": {
                 const index = this.spell(target.index, scope);
                 const holder = this.temporary();
@@ -2621,6 +2639,11 @@ class ProgramEmitter {
                     held: "void",
                 };
             }
+            case "private":
+                return refuse(
+                    node,
+                    "A private method call is not spelled yet.",
+                );
             case "keyed-method":
                 return this.keyedCall(
                     this.operand(callee.receiver, scope),

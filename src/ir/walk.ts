@@ -18,7 +18,8 @@ export function walker(
     readonly block: (value: IrBlock) => void;
 } {
     const place = (value: IrPlace): void => {
-        if (value.kind === "property") expression(value.object);
+        if (value.kind === "property" || value.kind === "private")
+            expression(value.object);
         else if (value.kind === "element") {
             expression(value.object);
             expression(value.index);
@@ -36,7 +37,11 @@ export function walker(
                 break;
             case "call": {
                 const callee = value.callee;
-                if (callee.kind === "method" || callee.kind === "super-method")
+                if (
+                    callee.kind === "method" ||
+                    callee.kind === "super-method" ||
+                    callee.kind === "private"
+                )
                     expression(callee.receiver);
                 else if (callee.kind === "keyed-method") {
                     expression(callee.receiver);
@@ -89,6 +94,7 @@ export function walker(
                 expression(value.receiver);
                 break;
             case "has-private":
+            case "private":
                 expression(value.object);
                 break;
             case "regexp":
@@ -133,6 +139,7 @@ export function walker(
                 value.expressions.forEach(expression);
                 break;
             case "constant":
+            case "unbound":
             case "local":
             case "this":
             case "global":

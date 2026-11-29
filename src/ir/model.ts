@@ -61,6 +61,48 @@ export interface IrClass {
      */
     readonly accessors: ReadonlyMap<string, IrAccessor>;
     readonly statics: ReadonlyMap<string, IrLocal>;
+    /** The private names (`#x`) the class declares, in declaration order. */
+    readonly privates: readonly IrPrivateName[];
+    /**
+     * The methods whose key the class's declaration computes
+     * (`[Symbol.iterator]() {}`, `[name]() {}`), in declaration order:
+     * `key` is a local the declaring function sets, where the class is
+     * declared, before any static initializer runs.
+     */
+    readonly keyedMethods: readonly IrKeyedMethod[];
+}
+
+/** A method of a key its class's declaration computes. */
+export interface IrKeyedMethod {
+    readonly key: IrLocal;
+    readonly function: IrFunction;
+    /** Whether the class itself holds it rather than its instances' prototype. */
+    readonly static: boolean;
+}
+
+/**
+ * A class's private name (`#x`): an identity of its own, never a string
+ * key (no key, `in`, spread or JSON sees it). An object has it once its
+ * class's constructor has defined it (a static one: the class itself);
+ * reading, writing or calling it on another value throws a TypeError.
+ */
+export interface IrPrivateName {
+    readonly class: IrClass;
+    /** The name as written (`#x`), for spelling only: two classes' `#x` are two names. */
+    readonly name: string;
+    /** Whether the class itself holds it rather than its instances. */
+    readonly static: boolean;
+    /**
+     * What it names: a field (an instance's is defined by the first store
+     * to it in the class's constructor, its initializer's place; a static
+     * one by its store where the class is declared), a method, or an
+     * accessor; a method or accessor's `this` is the object it is reached
+     * through.
+     */
+    readonly member:
+        | { readonly kind: "field" }
+        | { readonly kind: "method"; readonly function: IrFunction }
+        | ({ readonly kind: "accessor" } & IrAccessor);
 }
 
 /** The getter and setter of one accessor property; either may be absent. */
@@ -144,6 +186,11 @@ export type IrStatement =
           readonly iterable: IrExpression;
           readonly body: IrBlock;
           readonly label?: string;
+          /**
+           * `for await`: the iterable's async iterator (else its sync one,
+           * each value awaited), each step's result awaited.
+           */
+          readonly await: boolean;
       }
     | {
           readonly kind: "for-in";
@@ -191,7 +238,13 @@ export type IrPlace =
           readonly object: IrExpression;
           readonly index: IrExpression;
       }
-    | { readonly kind: "static"; readonly local: IrLocal };
+    | { readonly kind: "static"; readonly local: IrLocal }
+    /** `object.#x`: a private field's store, or a private accessor's setter run on `object`. */
+    | {
+          readonly kind: "private";
+          readonly object: IrExpression;
+          readonly name: IrPrivateName;
+      };
 
 export type IrUnaryOperator = "-" | "+" | "!" | "~" | "typeof" | "void";
 export type IrBinaryOperator =
@@ -239,6 +292,17 @@ export type IrCallee =
           readonly kind: "keyed-method";
           readonly receiver: IrExpression;
           readonly key: IrExpression;
+          /** Whether the receiver link is `?.`: see `optional-chain`. */
+          readonly optional: boolean;
+      }
+    /**
+     * `receiver.#m(...)`: the private method `name` (or the function a
+     * private field or getter holds) called on `receiver`.
+     */
+    | {
+          readonly kind: "private";
+          readonly receiver: IrExpression;
+          readonly name: IrPrivateName;
           /** Whether the receiver link is `?.`: see `optional-chain`. */
           readonly optional: boolean;
       }
@@ -347,6 +411,11 @@ export type IrExpression = IrNode &
          * `optional-chain` (a parenthesized chain) is a chain of its own.
          */
         | { readonly kind: "optional-chain"; readonly value: IrExpression }
+        /**
+         * A read of a global no realm provides (`declare const X` with
+         * nothing behind it): a ReferenceError.
+         */
+        | { readonly kind: "unbound"; readonly name: string }
         /** `/pattern/flags`: a new RegExp object each evaluation. */
         | {
               readonly kind: "regexp";
@@ -395,12 +464,22 @@ export type IrExpression = IrNode &
               readonly name: string;
               readonly receiver: IrExpression;
           }
-        /** `#name in object`: whether `object` was constructed with `class`'s private field `#name`. */
+        /** `#x in object`: whether `object` has the private name (no TypeError for another value). */
         | {
               readonly kind: "has-private";
-              readonly class: IrClass;
-              readonly name: string;
+              readonly name: IrPrivateName;
               readonly object: IrExpression;
+          }
+        /**
+         * `object.#x`: the private name's value on `object`: a field's, a
+         * method's function, a getter's result run on `object`.
+         */
+        | {
+              readonly kind: "private";
+              readonly object: IrExpression;
+              readonly name: IrPrivateName;
+              /** Whether the link is `object?.#x`: see `optional-chain`. */
+              readonly optional: boolean;
           }
         | {
               readonly kind: "new";

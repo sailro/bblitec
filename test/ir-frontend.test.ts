@@ -377,8 +377,8 @@ new Derived().describe();
         [
             "  block",
             "    assign(static(Derived.count#0), constant(2))",
-            "  return binary(+, call(value(local(inner#2))), call(super-method(Base:c0, describe, this)))",
-            "  return call(super-method(Base:c0, describe, local(this#3)))",
+            "  return binary(+, call(value(local(inner#1))), call(super-method(Base:c0, describe, this)))",
+            "  return call(super-method(Base:c0, describe, local(this#2)))",
         ],
     );
 });
@@ -457,10 +457,67 @@ const re = /a+b/gi;
             '  return binary(+, super-property(Base:c1, label, this), constant("!"))',
             "  call(function(Counter.bump@10, class(Counter:c3)))",
             "  return update(prefix ++, property(this, total))",
-            "  return has-private(Counter:c3, #secret, local(o#22))",
+            "  return has-private(#secret@Counter:c3, local(o#21))",
             "  declare Shape#11 = class(Shape:c4)",
             "  declare s#12 = new(Shape:c4)",
             "  declare re#13 = regexp(/a+b/gi)",
+        ],
+    );
+});
+
+test("names private members by their class's private names, never by string keys", () => {
+    const dump = lowered(`class Account {
+    #balance = 0;
+    static #count = 0;
+    get #label(): string { return "acct"; }
+    #log(amount: number): number { return amount; }
+    static create(): Account { Account.#count++; return new Account(); }
+    deposit(amount: number): number { this.#balance += this.#log(amount); return this.#balance; }
+    describe(): string { return this.#label + this.#balance; }
+    static isAccount(o: object): boolean { return #balance in o; }
+}
+Account.create().deposit(5);
+`);
+    assertLines(dump, [
+        "layout L0 class Account:c0 ir-frontend.ts:1:1 {  }",
+        "  private #balance = field",
+        "  private static #count = field",
+        "  private #label = accessor(get Account.#label@1)",
+        "  private #log = method Account.#log@2",
+        "  assign(private(class(Account:c0), #count@Account:c0), constant(0))",
+        "  assign(private(this, #balance@Account:c0), constant(0))",
+        "  update(postfix ++, private(class(Account:c0), #count@Account:c0))",
+        "  assign(private(this, #balance@Account:c0), +=, call(private(this, #log@Account:c0), local(amount#3)))",
+        "  return binary(+, private(this, #label@Account:c0), private(this, #balance@Account:c0))",
+        "  return has-private(#balance@Account:c0, local(o#4))",
+    ]);
+    assert.doesNotMatch(dump, /property\([^)]*#/);
+});
+
+test("lowers absent globals, bigint keys, class values' own members, computed method keys, async generators and for await", () => {
+    assertLines(
+        lowered(`declare const OPTIONAL_BUILD: boolean | undefined;
+const enabled = typeof OPTIONAL_BUILD !== "undefined" && OPTIONAL_BUILD === true;
+const o = { 1n: "one" };
+class Range {
+    constructor(private readonly end: number) {}
+    *[Symbol.iterator](): Generator<number> { for (let i = 0; i < this.end; i++) yield i; }
+}
+const proto = Object.getPrototypeOf(new Range(1)) === Range.prototype;
+async function* values(): AsyncGenerator<number> { yield 1; }
+async function run(): Promise<number> { let n = 0; for await (const v of values()) n += v; return n; }
+class Bag extends Range {}
+`),
+        [
+            '  declare enabled#0 = logical(&&, binary(!==, constant("undefined"), constant("undefined")), binary(===, unbound(OPTIONAL_BUILD), constant(true)))',
+            '  declare o#1 = object(L0, 1: constant("one"))',
+            "  method [key#2] = Range.[Symbol.iterator]@4",
+            "  declare key#2 = global(Symbol.iterator)",
+            "  declare proto#3 = binary(===, call(intrinsic(Object.getPrototypeOf), new(Range:c0, constant(1))), property(class(Range:c0), prototype))",
+            "function values@1() -> AsyncGenerator<number, any, any> async generator",
+            "  for-await-of v#5 of call(function(values@1))",
+            "function Bag.constructor@5(end#8: number) -> Bag owner Bag:c1",
+            "  call(super(Range:c0), local(end#8))",
         ],
     );
 });
@@ -565,7 +622,7 @@ test("refuses what it does not lower, at the construct's site", () => {
         column: number,
     ][] = [
         [
-            'let k = "a";\nclass A { [k](): number { return 1; } }',
+            'let k = "a";\nclass A { get [k](): number { return 1; } }',
             "a class member with a computed name",
             2,
             11,
@@ -589,12 +646,7 @@ test("refuses what it does not lower, at the construct's site", () => {
             11,
         ],
         ["namespace N { export const x = 1; }", "a namespace", 1, 1],
-        [
-            "async function* g(): AsyncGenerator<number> { yield 1; }",
-            "an async generator function",
-            1,
-            1,
-        ],
+        ["a: b: for (;;) break a;", "a statement with two labels", 1, 4],
         ["const t = this;", "`this` at a module's top level", 1, 11],
         [
             "const fs: (() => number)[] = [];\nfor (let [i] = [0]; i < 2; i++) fs.push(() => i);",
