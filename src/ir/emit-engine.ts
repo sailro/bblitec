@@ -46,6 +46,7 @@ import type {
     IrLogicalOperator,
 } from "./model.js";
 import { refuse } from "./refusal.js";
+import { pbrMaterialSettings } from "../compiler/intrinsics/material-options.js";
 
 /**
  * Engine emission: how the IR's engine operations, engine object
@@ -94,6 +95,8 @@ export interface EngineOperand {
     readonly cpp: string;
     readonly expression: IrExpression;
     readonly handle?: HandleKind;
+    /** An object literal operand's field, spelled when asked. */
+    readonly field?: (name: string) => EngineOperand | undefined;
 }
 
 /** What an engine operation or read yields: its C++ and its handle kind, if it yields a handle. */
@@ -154,8 +157,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     );
                 return prepared;
             });
+            const cpp = operation.spell(engine, spelled);
+            const finished =
+                name === "createPbrMaterial"
+                    ? finishedPbrMaterial(cpp, args[0], engine)
+                    : cpp;
             return {
-                cpp: operation.spell(engine, spelled),
+                cpp: operation.held ? operation.held(finished) : finished,
                 ...(operation.result ? { handle: operation.result } : {}),
             };
         },
@@ -435,6 +443,32 @@ function spellArgument(
                 `${operation}'s argument is spelled by its call alone.`,
             );
     }
+}
+
+/**
+ * A created PBR material with its props' textures attached through their
+ * slots (`pbrMaterialSettings`): the IR holds a texture as a
+ * `bbl::StoredTexture`, which attaches after creation. The engine reach
+ * refuses the props whose settings need more (an environment intensity read
+ * back, a normal texture).
+ */
+function finishedPbrMaterial(
+    creation: string,
+    props: EngineOperand | undefined,
+    engine: string,
+): string {
+    const texture = (name: string) => props?.field?.(name)?.cpp;
+    const settings = pbrMaterialSettings(
+        {},
+        {
+            baseColor: texture("baseColorTexture"),
+            orm: texture("ormTexture"),
+            normal: texture("normalTexture"),
+        },
+    );
+    if (settings.length === 0) return creation;
+    const material = "created_pbr_material";
+    return `[&] { auto ${material} = ${creation}; ${settings.map((setting) => setting(engine, material)).join(" ")} return ${material}; }()`;
 }
 
 /**

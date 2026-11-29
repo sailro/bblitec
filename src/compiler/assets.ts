@@ -468,7 +468,7 @@ export function assetRecord(
  * expression is not a module binding at all, which each caller reads as "not
  * my shape" rather than as an error.
  */
-function executedModuleReference(
+export function executedModuleReference(
     context: ExecutedModuleReferenceContext,
     identifier: ts.Expression,
 ): { module: string; exportName: string } | undefined {

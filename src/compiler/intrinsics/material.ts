@@ -1,4 +1,7 @@
-import { ENGINE_OPERATIONS } from "../../engine-operations.js";
+import {
+    ENGINE_OPERATIONS,
+    nodeMaterialCreation,
+} from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 import { creationSideTables } from "../shader-side-tables.js";
 import { isPbrMaterialValue } from "../values/model.js";
@@ -63,12 +66,15 @@ import type {
     ScenePbrLightmapManifest,
 } from "../types.js";
 import { recordAt } from "../record-access.js";
+import {
+    pbrMaterialOptionsCpp,
+    pbrMaterialSettings,
+    type PbrSlotTextures,
+} from "./material-options.js";
 import { compileSetParallaxOcclusion } from "./material-parallax.js";
 import {
     isStoredTextureHandle,
-    setPbrTextureCpp,
     storedTextureCpp,
-    type PbrTextureSlot,
 } from "../pbr-texture-slots.js";
 import { shaderUniformSlots } from "../../shader-material-programs.js";
 import { shadowCasterMaterialWrite } from "../shadow-caster-material.js";
@@ -733,43 +739,13 @@ function compileCreatePbrMaterial(
             );
         }
     }
-    const {
-        baseColor,
-        baseColorFactor,
-        hasBaseColorTexture,
-        sourceBaseColorFactor,
-        orm,
-        normal,
-        metallicFactor,
-        roughnessFactor,
-        directIntensity,
-        environmentIntensity,
-        environmentIntensityProperty,
-        alpha,
-        alphaBlend,
-        reflectance,
-        unlit,
-        doubleSided,
-        doubleSidedProperty,
-        enableSpecularAA,
-        skyboxMode,
-        transmission,
-        indexOfRefraction,
-        thickness,
-        useThicknessAsDepth,
-        hasVolume,
-        attenuationColor,
-        attenuationDistance,
-        occlusionStrength,
-        metallicF0Factor,
-        usePhysicalLightFalloff,
-        scenePbrMaterialIndex,
-        plugins,
-    } = context.intrinsicOptions.compilePbrMaterialOptions(props);
+    const options = context.intrinsicOptions.compilePbrMaterialOptions(props);
+    const { baseColor, orm, normalTexture, plugins, scenePbrMaterialIndex } =
+        options;
     context.expectSameEngine(baseColor, orm, call);
-    if (normal) context.expectSameEngine(baseColor, normal.texture, call);
-    context.reachFeature("material:pbr", call);
-    context.reachFeature("renderer:scene", call);
+    if (normalTexture) context.expectSameEngine(baseColor, normalTexture, call);
+    for (const feature of ENGINE_OPERATIONS.createPbrMaterial.features)
+        context.reachFeature(feature, call);
     // A solid texel is a creation option; any other texture attaches after
     // creation through its slot, whatever its storage, and the creation
     // takes the neutral white fallback the pinned fragment samples without
@@ -779,68 +755,22 @@ function compileCreatePbrMaterial(
         texture.textureStorage === "solid" && !isStoredTextureHandle(texture)
             ? undefined
             : storedTextureCpp(context, texture, call, property);
-    const slotTextures: [PbrTextureSlot, string | undefined][] = [
-        ["base_color", attached(baseColor, "baseColorTexture")],
-        ["orm", attached(orm, "ormTexture")],
-        [
-            "normal",
-            normal &&
-                storedTextureCpp(
-                    context,
-                    normal.texture,
-                    call,
-                    "normalTexture",
-                ),
-        ],
-    ];
-    const white = "bbl::SolidTexture{bbl::Color4{1.0f, 1.0f, 1.0f, 1.0f}}";
-    const baseColorCpp = slotTextures[0]![1] ? white : baseColor.cpp;
-    const ormCpp = slotTextures[1]![1] ? white : orm.cpp;
-    // Designated rather than positional: the option list is long
-    // enough that a member emitted at the wrong index would compile
-    // and shade wrong, which is the hazard `CompiledPbrMaterialOptions`
-    // stopped being a tuple to avoid. C++20 requires them in
-    // declaration order, so a reordered `PbrMaterialOptions` is a
-    // compile error here rather than a silent remap.
-    const creation =
-        `bbl::create_pbr_material(${engine}, ` +
-        `bbl::PbrMaterialOptions{` +
-        `.base_color = ${baseColorCpp}, ` +
-        `.base_color_factor = ${baseColorFactor}, ` +
-        `.has_base_color_texture = ${hasBaseColorTexture}, ` +
-        `.source_base_color_factor = ${sourceBaseColorFactor}, ` +
-        `.orm = ${ormCpp}, ` +
-        `.metallic_factor = ${metallicFactor}, ` +
-        `.roughness_factor = ${roughnessFactor}, ` +
-        `.direct_intensity = ${directIntensity}, ` +
-        `.environment_intensity = ${environmentIntensity}, ` +
-        `.alpha = ${alpha}, ` +
-        `.alpha_blend = ${alphaBlend}, ` +
-        `.reflectance = ${reflectance}, ` +
-        `.unlit = ${unlit}, ` +
-        `.double_sided = ${doubleSided}, ` +
-        (doubleSidedProperty === undefined
-            ? ""
-            : `.source_double_sided = ${doubleSidedProperty}, `) +
-        `.specular_aa = ${enableSpecularAA}, ` +
-        `.skybox_mode = ${skyboxMode}, ` +
-        `.transmission_factor = ${transmission}, ` +
-        `.index_of_refraction = ${indexOfRefraction}, ` +
-        `.thickness = ${thickness}, ` +
-        `.use_thickness_as_depth = ${useThicknessAsDepth}, ` +
-        `.has_volume = ${hasVolume}, ` +
-        `.attenuation_color = ${attenuationColor}, ` +
-        `.attenuation_distance = ${attenuationDistance}, ` +
-        `.occlusion_strength = ${occlusionStrength}, ` +
-        `.metallic_f0_factor = ${metallicF0Factor}, ` +
-        `.use_physical_light_falloff = ` +
-        `${usePhysicalLightFalloff}, ` +
-        `.composition_profile = ${scenePbrMaterialIndex}u})`;
-    if (
-        slotTextures.some(([, texture]) => texture) ||
-        plugins ||
-        environmentIntensityProperty !== undefined
-    ) {
+    const slotTextures: PbrSlotTextures = {
+        baseColor: attached(baseColor, "baseColorTexture"),
+        orm: attached(orm, "ormTexture"),
+        normal:
+            normalTexture &&
+            storedTextureCpp(context, normalTexture, call, "normalTexture"),
+    };
+    const creation = ENGINE_OPERATIONS.createPbrMaterial.spell(engine, [
+        pbrMaterialOptionsCpp(
+            options,
+            slotTextures.baseColor ? undefined : baseColor.cpp,
+            slotTextures.orm ? undefined : orm.cpp,
+        ),
+    ]);
+    const settings = pbrMaterialSettings(options, slotTextures);
+    if (settings.length > 0 || plugins) {
         const temporary = context.allocateTemporaryCppName("material");
         context.emit({
             kind: "declaration",
@@ -848,25 +778,11 @@ function compileCreatePbrMaterial(
             name: temporary,
             initializer: creation,
         });
-        if (environmentIntensityProperty !== undefined)
+        for (const setting of settings)
             context.emit({
                 kind: "expression",
-                code: `${recordAt(`${engine}.materials`, temporary)}.source_environment_intensity = ${environmentIntensityProperty};`,
+                code: setting(engine, temporary),
             });
-        for (const [slot, texture] of slotTextures) {
-            if (!texture) continue;
-            context.emit({
-                kind: "expression",
-                code: setPbrTextureCpp(engine, temporary, slot, texture),
-            });
-        }
-        // The pin's UBO writer reads the scale for the normal-map arm.
-        if (normal) {
-            context.emit({
-                kind: "expression",
-                code: `${recordAt(`${engine}.materials`, temporary)}.normal_texture_scale = ${normal.scale};`,
-            });
-        }
         if (plugins) {
             const folded = foldMaterialPluginList(context, plugins, "pbr");
             context.sceneManifest.recordScenePbrPlugins(
@@ -2478,8 +2394,9 @@ function compileParseNodeMaterialFromSnippet(
         argumentAt(call, 1),
         call.arguments[2],
     );
-    context.reachFeature("material:node", call);
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS.parseNodeMaterialFromSnippet
+        .features)
+        context.reachFeature(feature, call);
     // The textures travel under the names the call keyed them by,
     // because that is the join the pin performs: a declared binding
     // reads `options.textures?.[tb._name]`, and which pair a name
@@ -2496,9 +2413,11 @@ function compileParseNodeMaterialFromSnippet(
         .join(", ");
     return {
         kind: "material",
-        cpp:
-            `bbl::create_node_material(${engine}, ` +
-            `${graph.index}u, {${textures}})`,
+        cpp: ENGINE_OPERATIONS.parseNodeMaterialFromSnippet.spell(engine, [
+            engine,
+            undefined,
+            nodeMaterialCreation(graph.index, textures),
+        ]),
         engineCpp: engine,
         nodeMaterialIndex: graph.index,
     };

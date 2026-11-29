@@ -19,6 +19,8 @@ import type { LoweringServices } from "../lowering-services.js";
 // in material.ts calls these through its context.
 import ts from "typescript";
 import { knownCondition, staticBooleanOf } from "../values/model.js";
+import { recordAt } from "../record-access.js";
+import { setPbrTextureCpp, type PbrTextureSlot } from "../pbr-texture-slots.js";
 import type {
     ScenePbrAnisotropyManifest,
     ScenePbrClearCoatManifest,
@@ -119,8 +121,10 @@ export interface CompiledPbrMaterialOptions {
     hasBaseColorTexture: boolean;
     sourceBaseColorFactor: string;
     orm: Value;
-    /** The authored `normalTexture` and its scale; absent composes no normal-map arm. */
-    normal?: { texture: Value; scale: string };
+    /** The authored `normalTexture`; absent composes no normal-map arm. */
+    normalTexture?: Value;
+    /** The normal texture's UBO scale, with a normal texture. */
+    normalTextureScale?: string;
     metallicFactor: string;
     roughnessFactor: string;
     directIntensity: string;
@@ -308,24 +312,6 @@ function requiredStaticFiniteNumber(
 }
 
 /**
- * A scalar `_writeMaterialData` copies into its lane whatever it holds
- * (the intensities, reflectance, metallic and roughness factors): no
- * composition reads it, so a run-time value has no static one.
- */
-function pbrUniformNumber(
-    context: MaterialOptionContext,
-    expression: ts.Expression | undefined,
-    fallback: number,
-): { cpp: string; value: number | undefined } {
-    return expression
-        ? {
-              cpp: context.compileNumber(expression, "float"),
-              value: selectedStaticNumberValue(context, expression),
-          }
-        : { cpp: floatLiteral(fallback), value: fallback };
-}
-
-/**
  * Scene 26's public subsurface setter: thin-surface translucency plus one
  * thickness texture. The pin's color/intensity texture arms and their live UV
  * transforms remain explicit refusals until a reached scene measures them.
@@ -452,6 +438,28 @@ export function compileSubsurfaceOptions(
     };
 }
 
+/** The `createPbrMaterial` props generation reaches. */
+export const PBR_MATERIAL_OPTION_NAMES = [
+    "baseColorTexture",
+    "baseColorFactor",
+    "ormTexture",
+    "normalTexture",
+    "normalTextureScale",
+    "metallicFactor",
+    "roughnessFactor",
+    "directIntensity",
+    "environmentIntensity",
+    "alpha",
+    "alphaBlend",
+    "reflectance",
+    "occlusionStrength",
+    "_metallicF0Factor",
+    "enableSpecularAA",
+    "doubleSided",
+    "usePhysicalLightFalloff",
+    "plugins",
+] as const;
+
 export function compilePbrMaterialOptions(
     context: MaterialOptionContext,
     expression: ts.Expression,
@@ -460,26 +468,7 @@ export function compilePbrMaterialOptions(
     validateObjectProperties(
         context,
         object,
-        [
-            "baseColorTexture",
-            "baseColorFactor",
-            "ormTexture",
-            "normalTexture",
-            "normalTextureScale",
-            "metallicFactor",
-            "roughnessFactor",
-            "directIntensity",
-            "environmentIntensity",
-            "alpha",
-            "alphaBlend",
-            "reflectance",
-            "occlusionStrength",
-            "_metallicF0Factor",
-            "enableSpecularAA",
-            "doubleSided",
-            "usePhysicalLightFalloff",
-            "plugins",
-        ],
+        PBR_MATERIAL_OPTION_NAMES,
         "Reached PBR lowering supports base/ORM/normal textures, the normal texture scale, the base color factor, metallic/roughness factors, alpha and alpha blending, reflectance, occlusion strength, specular AA, the internal metallic F0 factor, lighting intensities, the light falloff mode, and skybox mode.",
     );
     const baseColorExpression = context.objectProperty(
@@ -497,10 +486,7 @@ export function compilePbrMaterialOptions(
     const whiteFallback: Value = {
         kind: "texture",
         textureStorage: "solid",
-        cpp:
-            "bbl::SolidTexture{" +
-            "bbl::Color4{1.0f, 1.0f, 1.0f, 1.0f}, " +
-            "std::array<std::uint8_t, 4>{255u, 255u, 255u, 255u}}",
+        cpp: PBR_WHITE_FALLBACK_CPP,
     };
     const baseColor = baseColorExpression
         ? context.compileValue(baseColorExpression)
@@ -528,15 +514,11 @@ export function compilePbrMaterialOptions(
         object,
         "normalTextureScale",
     );
-    const normal = normalTexture && {
-        texture: normalTexture,
-        scale: pbrUniformNumber(
-            context,
-            normalScaleExpression,
-            pinnedDefaultNumber("pbrNormalTextureScale"),
-        ).cpp,
-    };
-    if (!normal && normalScaleExpression) {
+    const normalScale =
+        normalTexture && normalScaleExpression
+            ? context.compileNumber(normalScaleExpression, "float")
+            : undefined;
+    if (!normalTexture && normalScaleExpression) {
         discardOption(context, object, normalScaleExpression);
     }
     const baseColorFactor = baseColorFactorExpression
@@ -563,49 +545,6 @@ export function compilePbrMaterialOptions(
         object,
         "usePhysicalLightFalloff",
     );
-    // Refraction is not a creation option: the pin writes `_transmissive`
-    // and `_subsurface` only through `setPbrTransmission`, and
-    // `compileCreatePbrMaterial` refuses both names. A created material
-    // therefore carries the refraction writer's absent-subsurface ground
-    // state: the pinned intensity and IOR defaults, and a zero thickness
-    // (the pin's `thick?.max ?? 1` applies only under a refraction object).
-    const transmission = requiredStaticFiniteNumber(
-        context,
-        undefined,
-        pinnedDefaultNumber("transmissionIntensity"),
-        "PBR transmission intensity",
-    );
-    const ior = requiredStaticFiniteNumber(
-        context,
-        undefined,
-        pinnedDefaultNumber("transmissionIndexOfRefraction"),
-        "PBR index of refraction",
-    );
-    const thickness = requiredStaticFiniteNumber(
-        context,
-        undefined,
-        0,
-        "PBR thickness",
-    );
-    const useThicknessAsDepth = "false";
-    const hasVolume = "false";
-    const attenuationColor = pinnedDefaultColor3Cpp("attenuationColor");
-    const attenuationDistance = pinnedDefaultFloatCpp("attenuationDistance");
-    const metallicOption = pbrUniformNumber(
-        context,
-        metallic,
-        pinnedDefaultNumber("pbrMetallicFactor"),
-    );
-    const roughnessOption = pbrUniformNumber(
-        context,
-        roughness,
-        pinnedDefaultNumber("pbrRoughnessFactor"),
-    );
-    const directOption = pbrUniformNumber(
-        context,
-        direct,
-        pinnedDefaultNumber("pbrDirectIntensity"),
-    );
     // The props' own number is the material's property where the program
     // can read it back; one generation does not know is read once, for it
     // and for the writer's lane.
@@ -630,103 +569,324 @@ export function compilePbrMaterialOptions(
             name: environmentHeld,
             initializer: context.compileNumber(environment, "double"),
         });
-    const environmentOption = environmentHeld
-        ? {
-              cpp: `static_cast<float>(${environmentHeld})`,
-              value: undefined,
-          }
-        : pbrUniformNumber(
-              context,
-              environment,
-              pinnedDefaultNumber("pbrEnvironmentIntensity"),
-          );
     const environmentIntensityProperty =
         environmentHeld ??
         (environmentValue === undefined
             ? undefined
             : doubleLiteral(environmentValue));
-    const alphaOption = requiredStaticFiniteNumber(
-        context,
-        alpha,
-        pinnedDefaultNumber("pbrAlpha"),
-        "PBR alpha",
-    );
-    const staticAlphaBlend = compileOptionalStaticBoolean(
-        context,
-        alphaBlend,
-        false,
-        "PBR alphaBlend",
-    );
-    const alphaBlendCpp = staticAlphaBlend ? "true" : "false";
-    const reflectanceOption = pbrUniformNumber(
-        context,
-        reflectance,
-        pinnedDefaultNumber("pbrReflectance"),
-    );
-    const staticOcclusionStrength = occlusionStrength
+    const occlusionValue = occlusionStrength
         ? staticNumberValue(context, occlusionStrength)
-        : pinnedDefaultNumber("occlusionStrength");
+        : undefined;
     if (
-        staticOcclusionStrength === undefined ||
-        !Number.isFinite(staticOcclusionStrength)
+        occlusionStrength &&
+        (occlusionValue === undefined || !Number.isFinite(occlusionValue))
     ) {
         context.fail(
-            occlusionStrength!,
+            occlusionStrength,
             "PBR occlusionStrength must be a finite static number: generation composes the occlusion shader arm from it.",
         );
     }
-    const occlusionStrengthCpp = occlusionStrength
-        ? context.compileNumber(occlusionStrength, "float")
-        : pinnedDefaultFloatCpp("occlusionStrength");
-    const staticMetallicF0Factor = metallicF0Factor
+    const metallicF0Value = metallicF0Factor
         ? staticNumberValue(context, metallicF0Factor)
-        : pinnedDefaultNumber("metallicF0Factor");
+        : undefined;
     if (
-        staticMetallicF0Factor === undefined ||
-        !Number.isFinite(staticMetallicF0Factor)
+        metallicF0Factor &&
+        (metallicF0Value === undefined || !Number.isFinite(metallicF0Value))
     ) {
         context.fail(
-            metallicF0Factor!,
+            metallicF0Factor,
             "PBR _metallicF0Factor must be a finite static number: generation composes the reflectance-factor shader arm from it when the pinned extension is registered.",
         );
     }
-    const metallicF0FactorCpp = metallicF0Factor
-        ? context.compileNumber(metallicF0Factor, "float")
-        : pinnedDefaultFloatCpp("metallicF0Factor");
-    const doubleSidedCpp = doubleSided
-        ? context.compileBoolean(doubleSided)
-        : "false";
-    const staticEnableSpecularAA = compileOptionalStaticBoolean(
-        context,
-        enableSpecularAA,
-        false,
-        "PBR enableSpecularAA",
+    const uniform = (option: ts.Expression | undefined) =>
+        option && {
+            cpp: context.compileNumber(option, "float"),
+            value: selectedStaticNumberValue(context, option),
+        };
+    const decided = decidePbrMaterialOptions(context.sceneManifest, {
+        hasBaseColorTexture: baseColorExpression !== undefined,
+        ...(normalTexture
+            ? {
+                  normalTexture: {
+                      ...(normalScale === undefined
+                          ? {}
+                          : { scale: normalScale }),
+                  },
+              }
+            : {}),
+        ...(baseColorFactor ? { baseColorFactor } : {}),
+        metallicFactor: uniform(metallic),
+        roughnessFactor: uniform(roughness),
+        directIntensity: uniform(direct),
+        environmentIntensity: environmentHeld
+            ? {
+                  cpp: `static_cast<float>(${environmentHeld})`,
+                  value: undefined,
+              }
+            : uniform(environment),
+        environmentIntensityProperty,
+        alpha:
+            alpha &&
+            requiredStaticFiniteNumber(
+                context,
+                alpha,
+                pinnedDefaultNumber("pbrAlpha"),
+                "PBR alpha",
+            ),
+        alphaBlend: compileOptionalStaticBoolean(
+            context,
+            alphaBlend,
+            false,
+            "PBR alphaBlend",
+        ),
+        reflectance: uniform(reflectance),
+        occlusionStrength: occlusionStrength && {
+            cpp: context.compileNumber(occlusionStrength, "float"),
+            value: occlusionValue!,
+        },
+        metallicF0Factor: metallicF0Factor && {
+            cpp: context.compileNumber(metallicF0Factor, "float"),
+            value: metallicF0Value!,
+        },
+        doubleSided: doubleSided && context.compileBoolean(doubleSided),
+        enableSpecularAA: compileOptionalStaticBoolean(
+            context,
+            enableSpecularAA,
+            false,
+            "PBR enableSpecularAA",
+        ),
+        usePhysicalLightFalloff: compileOptionalStaticBoolean(
+            context,
+            physicalLightFalloff,
+            true,
+            "PBR usePhysicalLightFalloff",
+        ),
+    });
+    return {
+        ...decided,
+        baseColor,
+        orm,
+        ...(normalTexture ? { normalTexture } : {}),
+        plugins: context.objectProperty(object, "plugins"),
+    };
+}
+
+/** The textures a created PBR material attaches through its slots, as `bbl::StoredTexture`s. */
+export interface PbrSlotTextures {
+    baseColor: string | undefined;
+    orm: string | undefined;
+    normal: string | undefined;
+}
+
+/**
+ * The 1x1 white rgba8unorm texel createPbrMaterial's fallback resolver
+ * samples for an absent base colour or ORM texture, carried as the exact
+ * quantized texel.
+ */
+export const PBR_WHITE_FALLBACK_CPP =
+    "bbl::SolidTexture{" +
+    "bbl::Color4{1.0f, 1.0f, 1.0f, 1.0f}, " +
+    "std::array<std::uint8_t, 4>{255u, 255u, 255u, 255u}}";
+
+/**
+ * `bbl::create_pbr_material`'s options struct for decided options, the
+ * base colour and ORM creation textures given: a slot without one (its
+ * texture attaches after creation) takes the neutral white the pinned
+ * fragment samples.
+ *
+ * Designated rather than positional: the option list is long enough that a
+ * member emitted at the wrong index would compile and shade wrong. C++20
+ * requires them in declaration order, so a reordered `PbrMaterialOptions`
+ * is a compile error here rather than a silent remap.
+ */
+export function pbrMaterialOptionsCpp(
+    options: DecidedPbrMaterialOptions,
+    baseColor: string | undefined,
+    orm: string | undefined,
+): string {
+    const white = "bbl::SolidTexture{bbl::Color4{1.0f, 1.0f, 1.0f, 1.0f}}";
+    return (
+        `bbl::PbrMaterialOptions{` +
+        `.base_color = ${baseColor ?? white}, ` +
+        `.base_color_factor = ${options.baseColorFactor}, ` +
+        `.has_base_color_texture = ${options.hasBaseColorTexture}, ` +
+        `.source_base_color_factor = ${options.sourceBaseColorFactor}, ` +
+        `.orm = ${orm ?? white}, ` +
+        `.metallic_factor = ${options.metallicFactor}, ` +
+        `.roughness_factor = ${options.roughnessFactor}, ` +
+        `.direct_intensity = ${options.directIntensity}, ` +
+        `.environment_intensity = ${options.environmentIntensity}, ` +
+        `.alpha = ${options.alpha}, ` +
+        `.alpha_blend = ${options.alphaBlend}, ` +
+        `.reflectance = ${options.reflectance}, ` +
+        `.unlit = ${options.unlit}, ` +
+        `.double_sided = ${options.doubleSided}, ` +
+        (options.doubleSidedProperty === undefined
+            ? ""
+            : `.source_double_sided = ${options.doubleSidedProperty}, `) +
+        `.specular_aa = ${options.enableSpecularAA}, ` +
+        `.skybox_mode = ${options.skyboxMode}, ` +
+        `.transmission_factor = ${options.transmission}, ` +
+        `.index_of_refraction = ${options.indexOfRefraction}, ` +
+        `.thickness = ${options.thickness}, ` +
+        `.use_thickness_as_depth = ${options.useThicknessAsDepth}, ` +
+        `.has_volume = ${options.hasVolume}, ` +
+        `.attenuation_color = ${options.attenuationColor}, ` +
+        `.attenuation_distance = ${options.attenuationDistance}, ` +
+        `.occlusion_strength = ${options.occlusionStrength}, ` +
+        `.metallic_f0_factor = ${options.metallicF0Factor}, ` +
+        `.use_physical_light_falloff = ` +
+        `${options.usePhysicalLightFalloff}, ` +
+        `.composition_profile = ${options.scenePbrMaterialIndex}u}`
     );
-    const enableSpecularAACpp = staticEnableSpecularAA ? "true" : "false";
-    // The pin's own default is true (`usePhysicalLightFalloff === false ? 0
-    // : 1` in `_writeMaterialData`), so an absent option and an explicit
-    // `true` are one value. It is a uniform lane rather than a composition
-    // key: every punctual arm carries both falloffs and selects on it.
-    const staticPhysicalLightFalloff = compileOptionalStaticBoolean(
-        context,
-        physicalLightFalloff,
-        true,
-        "PBR usePhysicalLightFalloff",
+}
+
+/**
+ * The statements that finish a created PBR material, in order, each given
+ * the engine and the material: the props' own environment intensity, the
+ * slot textures, and the normal scale the pin's UBO writer reads for the
+ * normal-map arm.
+ */
+export function pbrMaterialSettings(
+    options: Pick<
+        DecidedPbrMaterialOptions,
+        "environmentIntensityProperty" | "normalTextureScale"
+    >,
+    textures: PbrSlotTextures,
+): ((engine: string, material: string) => string)[] {
+    const settings: ((engine: string, material: string) => string)[] = [];
+    const { environmentIntensityProperty, normalTextureScale } = options;
+    if (environmentIntensityProperty !== undefined)
+        settings.push(
+            (engine, material) =>
+                `${recordAt(`${engine}.materials`, material)}.source_environment_intensity = ${environmentIntensityProperty};`,
+        );
+    const slots: [PbrTextureSlot, string | undefined][] = [
+        ["base_color", textures.baseColor],
+        ["orm", textures.orm],
+        ["normal", textures.normal],
+    ];
+    for (const [slot, texture] of slots)
+        if (texture !== undefined)
+            settings.push((engine, material) =>
+                setPbrTextureCpp(engine, material, slot, texture),
+            );
+    if (textures.normal !== undefined && normalTextureScale !== undefined)
+        settings.push(
+            (engine, material) =>
+                `${recordAt(`${engine}.materials`, material)}.normal_texture_scale = ${normalTextureScale};`,
+        );
+    return settings;
+}
+
+/**
+ * One PBR uniform option as a pipeline compiled it: its C++, and its number
+ * when generation knows it. `_writeMaterialData` copies the scalar into its
+ * lane whatever it holds (the intensities, reflectance, metallic and
+ * roughness factors, the normal scale): no composition reads it, so a
+ * run-time value has no static one.
+ */
+export interface PbrNumberOption {
+    readonly cpp: string;
+    readonly value: number | undefined;
+}
+
+/**
+ * `createPbrMaterial`'s options as one pipeline compiled them, before
+ * `decidePbrMaterialOptions` settles the defaults and the composition row.
+ * An absent option takes the pin's default there.
+ */
+export interface PbrMaterialOptionValues {
+    hasBaseColorTexture: boolean;
+    /** Present when the props name a normal texture, with the scale they name. */
+    normalTexture?: { scale?: string };
+    baseColorFactor?: {
+        cpp: string;
+        storageCpp: string;
+        value?: readonly [number, number, number, number];
+    };
+    metallicFactor: PbrNumberOption | undefined;
+    roughnessFactor: PbrNumberOption | undefined;
+    directIntensity: PbrNumberOption | undefined;
+    environmentIntensity: PbrNumberOption | undefined;
+    /** The props' own `environmentIntensity` as a number, where the program reads it back. */
+    environmentIntensityProperty: string | undefined;
+    /** Static: the pinned material block is composed at generation. */
+    alpha: { cpp: string; value: number } | undefined;
+    alphaBlend: boolean;
+    reflectance: PbrNumberOption | undefined;
+    occlusionStrength: { cpp: string; value: number } | undefined;
+    metallicF0Factor: { cpp: string; value: number } | undefined;
+    doubleSided: string | undefined;
+    enableSpecularAA: boolean;
+    usePhysicalLightFalloff: boolean;
+}
+
+/** What `decidePbrMaterialOptions` settled: the creation's C++ and the composition row. */
+export type DecidedPbrMaterialOptions = Omit<
+    CompiledPbrMaterialOptions,
+    "plugins" | "baseColor" | "orm" | "normalTexture"
+>;
+
+/**
+ * `createPbrMaterial`'s decision, the entry compiler's and the IR's engine
+ * reach alike: the pin's defaults for absent options, the native option
+ * literals, and the `scenePbrMaterials` row the pinned composer reads (the
+ * pin's `createPbrMaterial` is `{...props}`, so the resolved values ARE
+ * the material record its feature derivation reads).
+ */
+export function decidePbrMaterialOptions(
+    manifest: MaterialOptionContext["sceneManifest"],
+    values: PbrMaterialOptionValues,
+): DecidedPbrMaterialOptions {
+    const uniform = (
+        option: PbrNumberOption | undefined,
+        fallback: number,
+    ): PbrNumberOption =>
+        option ?? { cpp: floatLiteral(fallback), value: fallback };
+    const metallicOption = uniform(
+        values.metallicFactor,
+        pinnedDefaultNumber("pbrMetallicFactor"),
     );
-    const physicalLightFalloffCpp = staticPhysicalLightFalloff
-        ? "true"
-        : "false";
-    // The resolved option values, in creation order, for the pinned
-    // composer: the pin's `createPbrMaterial` is `{...props}`, so these
-    // ARE the material record its feature derivation reads. Composition
-    // options are static; uniform-only values may remain runtime expressions.
+    const roughnessOption = uniform(
+        values.roughnessFactor,
+        pinnedDefaultNumber("pbrRoughnessFactor"),
+    );
+    const directOption = uniform(
+        values.directIntensity,
+        pinnedDefaultNumber("pbrDirectIntensity"),
+    );
+    const environmentOption = uniform(
+        values.environmentIntensity,
+        pinnedDefaultNumber("pbrEnvironmentIntensity"),
+    );
+    const alphaOption = values.alpha ?? {
+        cpp: floatLiteral(pinnedDefaultNumber("pbrAlpha")),
+        value: pinnedDefaultNumber("pbrAlpha"),
+    };
+    const reflectanceOption = uniform(
+        values.reflectance,
+        pinnedDefaultNumber("pbrReflectance"),
+    );
+    const occlusionStrength = values.occlusionStrength ?? {
+        cpp: pinnedDefaultFloatCpp("occlusionStrength"),
+        value: pinnedDefaultNumber("occlusionStrength"),
+    };
+    const metallicF0Factor = values.metallicF0Factor ?? {
+        cpp: pinnedDefaultFloatCpp("metallicF0Factor"),
+        value: pinnedDefaultNumber("metallicF0Factor"),
+    };
+    const doubleSidedCpp = values.doubleSided ?? "false";
+    const { baseColorFactor } = values;
     const sceneMaterialIndex =
-        context.sceneManifest.scenePbrMaterials.push({
-            materialsBefore: context.sceneManifest.recordSceneMaterialSlot(),
-            gltfAssetsBefore: context.sceneManifest.currentGltfAssetCount(),
+        manifest.scenePbrMaterials.push({
+            materialsBefore: manifest.recordSceneMaterialSlot(),
+            gltfAssetsBefore: manifest.currentGltfAssetCount(),
             hasBaseColorTexture: true,
             hasOrmTexture: true,
-            ...(normal ? { hasNormalTexture: true as const } : {}),
+            ...(values.normalTexture
+                ? { hasNormalTexture: true as const }
+                : {}),
             ...(baseColorFactor?.value
                 ? { baseColorFactor: baseColorFactor.value }
                 : baseColorFactor
@@ -745,61 +905,83 @@ export function compilePbrMaterialOptions(
                 ? {}
                 : { environmentIntensity: environmentOption.value }),
             alpha: alphaOption.value,
-            ...(staticAlphaBlend ? { alphaBlend: true } : {}),
+            ...(values.alphaBlend ? { alphaBlend: true } : {}),
             ...(reflectanceOption.value === undefined
                 ? {}
                 : { reflectance: reflectanceOption.value }),
-            ...(staticOcclusionStrength ===
+            ...(occlusionStrength.value ===
             pinnedDefaultNumber("occlusionStrength")
                 ? {}
-                : { occlusionStrength: staticOcclusionStrength }),
-            ...(staticMetallicF0Factor ===
+                : { occlusionStrength: occlusionStrength.value }),
+            ...(metallicF0Factor.value ===
             pinnedDefaultNumber("metallicF0Factor")
                 ? {}
-                : { metallicF0Factor: staticMetallicF0Factor }),
-            ...(staticEnableSpecularAA ? { enableSpecularAA: true } : {}),
+                : { metallicF0Factor: metallicF0Factor.value }),
+            ...(values.enableSpecularAA ? { enableSpecularAA: true } : {}),
             doubleSided: knownCondition(doubleSidedCpp) === true,
-            ...(staticPhysicalLightFalloff
+            ...(values.usePhysicalLightFalloff
                 ? {}
                 : { usePhysicalLightFalloff: false }),
         }) - 1;
+    // Refraction is not a creation option: the pin writes `_transmissive`
+    // and `_subsurface` only through `setPbrTransmission`, and
+    // `createPbrMaterial` refuses both names. A created material therefore
+    // carries the refraction writer's absent-subsurface ground state: the
+    // pinned intensity and IOR defaults, and a zero thickness (the pin's
+    // `thick?.max ?? 1` applies only under a refraction object).
     return {
-        baseColor,
-        hasBaseColorTexture: baseColorExpression !== undefined,
+        hasBaseColorTexture: values.hasBaseColorTexture,
         sourceBaseColorFactor: baseColorFactor?.storageCpp ?? "{}",
         baseColorFactor:
             baseColorFactor?.cpp ?? "bbl::Color4{1.0f, 1.0f, 1.0f, 1.0f}",
-        orm,
-        ...(normal ? { normal } : {}),
+        ...(values.normalTexture
+            ? {
+                  normalTextureScale:
+                      values.normalTexture.scale ??
+                      floatLiteral(
+                          pinnedDefaultNumber("pbrNormalTextureScale"),
+                      ),
+              }
+            : {}),
         metallicFactor: metallicOption.cpp,
         roughnessFactor: roughnessOption.cpp,
         directIntensity: directOption.cpp,
         environmentIntensity: environmentOption.cpp,
-        ...(environmentIntensityProperty === undefined
+        ...(values.environmentIntensityProperty === undefined
             ? {}
-            : { environmentIntensityProperty }),
+            : {
+                  environmentIntensityProperty:
+                      values.environmentIntensityProperty,
+              }),
         alpha: alphaOption.cpp,
-        alphaBlend: alphaBlendCpp,
+        alphaBlend: values.alphaBlend ? "true" : "false",
         reflectance: reflectanceOption.cpp,
         // `setPbrUnlit` and `setPbrSkybox` are the opt-ins that raise these;
         // the creation options carry neither.
         unlit: "false",
         doubleSided: doubleSidedCpp,
-        ...(doubleSided ? { doubleSidedProperty: doubleSidedCpp } : {}),
-        enableSpecularAA: enableSpecularAACpp,
+        ...(values.doubleSided === undefined
+            ? {}
+            : { doubleSidedProperty: values.doubleSided }),
+        enableSpecularAA: values.enableSpecularAA ? "true" : "false",
         skyboxMode: "false",
-        transmission: transmission.cpp,
-        indexOfRefraction: ior.cpp,
-        thickness: thickness.cpp,
-        useThicknessAsDepth,
-        hasVolume,
-        attenuationColor,
-        attenuationDistance,
-        occlusionStrength: occlusionStrengthCpp,
-        metallicF0Factor: metallicF0FactorCpp,
-        usePhysicalLightFalloff: physicalLightFalloffCpp,
+        transmission: floatLiteral(
+            pinnedDefaultNumber("transmissionIntensity"),
+        ),
+        indexOfRefraction: floatLiteral(
+            pinnedDefaultNumber("transmissionIndexOfRefraction"),
+        ),
+        thickness: floatLiteral(0),
+        useThicknessAsDepth: "false",
+        hasVolume: "false",
+        attenuationColor: pinnedDefaultColor3Cpp("attenuationColor"),
+        attenuationDistance: pinnedDefaultFloatCpp("attenuationDistance"),
+        occlusionStrength: occlusionStrength.cpp,
+        metallicF0Factor: metallicF0Factor.cpp,
+        usePhysicalLightFalloff: values.usePhysicalLightFalloff
+            ? "true"
+            : "false",
         scenePbrMaterialIndex: sceneMaterialIndex,
-        plugins: context.objectProperty(object, "plugins"),
     };
 }
 

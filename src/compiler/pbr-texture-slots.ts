@@ -24,6 +24,11 @@ export function isStoredTextureHandle(texture: Value): boolean {
     );
 }
 
+/** The file texture a `bbl::SolidTexture` uploads as, to be held where a `bbl::StoredTexture` is. */
+export function solidTextureFileCpp(solid: string): string {
+    return `bbl::solid_texture_file(${solid})`;
+}
+
 /** The `bbl::StoredTexture` a texture of any storage is. */
 export function storedTextureCpp(
     context: SlotTextureContext,
@@ -33,7 +38,7 @@ export function storedTextureCpp(
 ): string {
     if (isStoredTextureHandle(texture)) return texture.cpp;
     if (texture.textureStorage === "solid")
-        return `bbl::solid_texture_file(${texture.cpp})`;
+        return solidTextureFileCpp(texture.cpp);
     if (texture.textureStorage === "pixels") {
         context.boundPixelsTextures.add(texture.cpp);
         return texture.cpp;

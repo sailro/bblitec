@@ -1,18 +1,30 @@
-import type ts from "typescript";
+import ts from "typescript";
+import { CompilerSymbols } from "../compiler/symbols.js";
+import { executedModuleReference } from "../compiler/assets.js";
+import { unwrapExpression } from "../compiler/syntax.js";
+import { registerNodeMaterial } from "../compiler/node-material.js";
 import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
-import type { CompileAsset, Feature, Value } from "../compiler/types.js";
+import type {
+    CompileAsset,
+    CompiledNodeMaterial,
+    Feature,
+    Value,
+} from "../compiler/types.js";
 import {
     engineOperation,
+    nodeMaterialCreation,
     recordMeshMaterial,
     recordSceneLight,
 } from "../engine-operations.js";
 import {
     engineCallName,
     generationValue,
+    generationDocument,
     unsettledAwait,
+    unview,
     UNKNOWN_AT_GENERATION,
     type EngineFacts,
     type GenerationValue,
@@ -34,6 +46,14 @@ import {
 } from "../compiler/intrinsics/asset.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import { standardDiffuseTexture } from "../compiler/assignments.js";
+import {
+    decidePbrMaterialOptions,
+    PBR_MATERIAL_OPTION_NAMES,
+    PBR_WHITE_FALLBACK_CPP,
+    pbrMaterialOptionsCpp,
+    type PbrMaterialOptionValues,
+} from "../compiler/intrinsics/material-options.js";
+import { floatLiteral } from "../cpp-literals.js";
 import { tableEntry } from "../compiler/table-options.js";
 import { loadTexture2DOptionFields } from "../pinned-address-modes.js";
 import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
@@ -152,6 +172,172 @@ export function engineReach(
     };
     const values = new Map<IrLocal, Reached>();
     let scenes = 0;
+    const symbols = new CompilerSymbols(checker);
+    /**
+     * `createPbrMaterial`'s props as values generation knows: its textures
+     * the program's own, attached after creation; the props whose settings
+     * the emission does not finish yet refuse.
+     */
+    const pbrMaterialValues = (
+        props: IrExpression,
+    ): PbrMaterialOptionValues => {
+        const object = unview(props);
+        if (object.kind !== "object")
+            return refuse(
+                props.node,
+                "createPbrMaterial's props are not an object literal here.",
+            );
+        const field = (name: string) => objectField(props, name);
+        for (const option of object.layout.fields) {
+            if (
+                !(PBR_MATERIAL_OPTION_NAMES as readonly string[]).includes(
+                    option.name,
+                )
+            )
+                refuse(
+                    props.node,
+                    `createPbrMaterial has no reached option '${option.name}'.`,
+                );
+            if (PBR_OPTIONS_NOT_REACHED.includes(option.name))
+                refuse(
+                    props.node,
+                    `createPbrMaterial's '${option.name}' is not reached by the IR pipeline yet.`,
+                );
+        }
+        for (const name of ["baseColorTexture", "ormTexture"]) {
+            const texture = field(name);
+            // Held in a local, the texture is made before the material, as
+            // the props evaluate before the call.
+            if (
+                texture &&
+                (unview(texture).kind !== "local" ||
+                    expression(texture)?.kind !== "texture")
+            )
+                refuse(
+                    texture.node,
+                    `createPbrMaterial's ${name} is a texture the engine reach does not know.`,
+                );
+        }
+        const number = (name: string) => {
+            const value = field(name);
+            if (!value) return undefined;
+            const known = generationValue(value);
+            if (typeof known !== "number" || !Number.isFinite(known))
+                return refuse(
+                    value.node,
+                    `createPbrMaterial's ${name} is a finite number generation knows here.`,
+                );
+            return { cpp: floatLiteral(known), value: known };
+        };
+        const flag = (name: string) => {
+            const value = field(name);
+            if (!value) return undefined;
+            const known = generationValue(value);
+            if (typeof known !== "boolean")
+                return refuse(
+                    value.node,
+                    `createPbrMaterial's ${name} is a boolean generation knows here.`,
+                );
+            return known;
+        };
+        const doubleSided = flag("doubleSided");
+        return {
+            hasBaseColorTexture: field("baseColorTexture") !== undefined,
+            metallicFactor: number("metallicFactor"),
+            roughnessFactor: number("roughnessFactor"),
+            directIntensity: number("directIntensity"),
+            environmentIntensity: undefined,
+            environmentIntensityProperty: undefined,
+            alpha: number("alpha"),
+            alphaBlend: flag("alphaBlend") ?? false,
+            reflectance: number("reflectance"),
+            occlusionStrength: number("occlusionStrength"),
+            metallicF0Factor: number("_metallicF0Factor"),
+            doubleSided:
+                doubleSided === undefined
+                    ? undefined
+                    : doubleSided
+                      ? "true"
+                      : "false",
+            enableSpecularAA: flag("enableSpecularAA") ?? false,
+            usePhysicalLightFalloff: flag("usePhysicalLightFalloff") ?? true,
+        };
+    };
+    /**
+     * A node material's graph from its options: an inline JSON string, or
+     * the module export generation runs (`executedModuleReference`). The
+     * options the reach does not follow yet (textures, shadow generators,
+     * a block loader) refuse.
+     */
+    const nodeMaterialDocument = (
+        bag: IrExpression | undefined,
+        site: ts.Node,
+    ): CompiledNodeMaterial => {
+        const object = bag && unview(bag);
+        if (object?.kind !== "object")
+            return refuse(
+                bag?.node ?? site,
+                "A node material requires its graph through an inline 'json' option.",
+            );
+        let json: IrExpression | undefined;
+        let hasInstances: boolean | undefined;
+        for (const [index, field] of object.layout.fields.entries()) {
+            const value = object.fields[index];
+            if (!value) continue;
+            if (field.name === "json") json = value;
+            else if (field.name === "hasInstances") {
+                const known = generationValue(value);
+                if (typeof known !== "boolean")
+                    refuse(
+                        value.node,
+                        "A node material's hasInstances flag is a static boolean.",
+                    );
+                hasInstances = known;
+            } else
+                refuse(
+                    value.node,
+                    `A node material's '${field.name}' option is not reached yet.`,
+                );
+        }
+        if (!json)
+            return refuse(
+                object.node,
+                "A node material requires its graph through 'json'.",
+            );
+        const common = {
+            textureNames: [],
+            shadowLights: [],
+            ...(hasInstances === undefined ? {} : { hasInstances }),
+        };
+        const document = generationDocument(json);
+        const graph: unknown =
+            typeof document === "string" ? JSON.parse(document) : document;
+        if (graph !== UNKNOWN_AT_GENERATION) {
+            if (!isPlainRecord(graph))
+                refuse(
+                    json.node,
+                    "A node material JSON document must be an object.",
+                );
+            return { kind: "literal", graph, ...common };
+        }
+        const reference = ts.isExpression(json.node)
+            ? executedModuleReference(
+                  {
+                      symbols,
+                      options,
+                      unwrap: (expression) => unwrapExpression(expression),
+                      fail: (node, message) => refuse(node, message),
+                  },
+                  json.node,
+              )
+            : undefined;
+        if (!reference)
+            return refuse(
+                json.node,
+                "A node material graph must be a static JSON string or a module export this compiler can run at generation.",
+            );
+        return { kind: "module", ...reference, ...common };
+    };
 
     /** The argument at `index` of an engine call, when it is passed. */
     const argument = (
@@ -231,6 +417,63 @@ export function engineReach(
                 const { asset } = registerGltfContainer(gltf, call.node, url);
                 prepared.set(value, assetPathCpp(asset.output));
                 return { kind: "asset" };
+            }
+            case "createSolidTexture2D":
+                return { kind: "texture", storage: "file" };
+            case "createPbrMaterial": {
+                const props = argument(call, 0);
+                if (!props)
+                    return refuse(
+                        call.node,
+                        "createPbrMaterial takes its props.",
+                    );
+                const decided = decidePbrMaterialOptions(
+                    sceneManifest,
+                    pbrMaterialValues(props),
+                );
+                const texture = (name: string) =>
+                    objectField(props, name) === undefined
+                        ? PBR_WHITE_FALLBACK_CPP
+                        : undefined;
+                prepared.set(
+                    props,
+                    pbrMaterialOptionsCpp(
+                        decided,
+                        texture("baseColorTexture"),
+                        texture("ormTexture"),
+                    ),
+                );
+                return {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        scenePbrMaterialIndex: decided.scenePbrMaterialIndex,
+                    },
+                };
+            }
+            case "parseNodeMaterialFromSnippet": {
+                sceneManifest.recordSceneMaterialSlot();
+                if (generationValue(argument(call, 1) ?? call) !== "")
+                    refuse(
+                        call.node,
+                        "A node material snippet id fetches the graph from the snippet server at load; pass the graph through 'json' instead.",
+                    );
+                const options = argument(call, 2);
+                const index = registerNodeMaterial(
+                    sceneManifest,
+                    nodeMaterialDocument(options, call.node),
+                );
+                if (options)
+                    prepared.set(options, nodeMaterialCreation(index, ""));
+                return {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        nodeMaterialIndex: index,
+                    },
+                };
             }
             case "loadTexture2D": {
                 const { value, url } = knownString(call, 1, name);
@@ -556,6 +799,37 @@ function texture2DSettings(
         settings[name] = field;
     }
     return settings;
+}
+
+/**
+ * The `createPbrMaterial` props the IR's engine reach does not follow yet:
+ * a run-time base colour factor's storage, the normal-map arm, the
+ * environment intensity the program may read back, and plugins.
+ */
+const PBR_OPTIONS_NOT_REACHED: readonly string[] = [
+    "baseColorFactor",
+    "normalTexture",
+    "normalTextureScale",
+    "environmentIntensity",
+    "plugins",
+];
+
+/** An object literal's field `name`, through views; undefined when it has none. */
+function objectField(
+    expression: IrExpression,
+    name: string,
+): IrExpression | undefined {
+    const object = unview(expression);
+    if (object.kind !== "object") return undefined;
+    const index = object.layout.fields.findIndex(
+        (field) => field.name === name,
+    );
+    return object.fields[index];
+}
+
+/** A parsed JSON object. */
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** An object literal's value generation knows. */

@@ -124,6 +124,22 @@ function recordLocalInitializers(program: IrProgram): void {
 }
 
 /**
+ * The document a value is at generation when it is a literal the program
+ * reads as data (a node material's graph): its own value, or that of the
+ * object or array literal a local never reassigned was declared with,
+ * which generation folds as the entry compiler's `staticGraphDocument`
+ * does; `UNKNOWN_AT_GENERATION` for anything computed.
+ */
+export function generationDocument(
+    expression: IrExpression,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    const read = unview(expression);
+    const initializer =
+        read.kind === "local" ? localInitializers.get(read.local) : undefined;
+    return generationValue(initializer ?? expression);
+}
+
+/**
  * The value an expression has at generation: the partial evaluator's
  * answer over constants, arithmetic of them, array and object literals of
  * them, and reads of primitive locals never reassigned (`localInitializers`);
@@ -818,7 +834,8 @@ function withoutSurface(
         : { ...value, kind: "view", value: rebuilt };
 }
 
-function unview(expression: IrExpression): IrExpression {
+/** `expression` through its views. */
+export function unview(expression: IrExpression): IrExpression {
     return expression.kind === "view" ? unview(expression.value) : expression;
 }
 
