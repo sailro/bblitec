@@ -1,0 +1,480 @@
+import assert from "node:assert/strict";
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import ts from "typescript";
+import { createCompilerProgram } from "../src/compiler/program.js";
+import { IrRefusal, lowerProgram } from "../src/ir/frontend.js";
+import { printProgram } from "../src/ir/print.js";
+
+function lowered(source: string, fileName = "ir-frontend.ts"): string {
+    const { program, checker, sourceFile } = createCompilerProgram(
+        source,
+        fileName,
+    );
+    return printProgram(lowerProgram(program, checker, sourceFile), checker);
+}
+
+/** Every expected line is a whole line of the dump. */
+function assertLines(dump: string, expected: readonly string[]): void {
+    const lines = new Set(dump.split("\n"));
+    for (const line of expected)
+        assert.ok(lines.has(line), `missing line:\n${line}\nin:\n${dump}`);
+}
+
+test("lowers literals, locals and operators", () => {
+    assertLines(
+        lowered(`const n = 1, s = "a", b = true, z = null, u = undefined, big = 12n;
+let x = n;
+x += 2;
+x++;
+const t = \`n=\${x}\`;
+const neg = -x, not = !b, kind = typeof s;
+const pick = b ? s : t;
+const either = z ?? u ?? "none";
+const ok = x > 1 && s !== "b";
+const v = x as number;
+const w = (s satisfies string)!;
+`),
+        [
+            "function entry@0() -> void",
+            "  local x#6: number reassigned",
+            "  declare z#3 = constant(null)",
+            "  declare u#4 = constant(undefined)",
+            "  declare big#5 = constant(12n)",
+            "  declare x#6 = local(n#0)",
+            "  assign(local(x#6), +=, constant(2))",
+            "  update(postfix ++, local(x#6))",
+            '  declare t#7 = template("n=", local(x#6), "")',
+            "  declare neg#8 = unary(-, local(x#6))",
+            "  declare kind#10 = unary(typeof, local(s#1))",
+            "  declare pick#11 = conditional(local(b#2), local(s#1), local(t#7))",
+            '  declare either#12 = logical(??, logical(??, local(z#3), local(u#4)), constant("none"))',
+            '  declare ok#13 = logical(&&, binary(>, local(x#6), constant(1)), binary(!==, local(s#1), constant("b")))',
+            "  declare v#14 = view(local(x#6))",
+            "  declare w#15 = view(view(local(s#1)))",
+        ],
+    );
+});
+
+test("lowers object literals to one layout per site and destructuring to declares", () => {
+    assertLines(
+        lowered(`const point = { x: 1, y: 2 };
+const other = { x: 3, y: 4 };
+const label = "p";
+const tagged = { label, ["k"]: point, run() { return 1; } };
+const { x, y: why = 5 } = point;
+const [a, , c = 9, ...rest] = [1, 2, 3, 4, 5];
+let p = 0, q = 1;
+[p, q] = [q, p];
+const read = tagged.k.x + tagged["label"].length + other?.y;
+const items = [1, ...rest];
+`),
+        [
+            "layout L0 literal ir-frontend.ts:1:15 { x: number, y: number }",
+            "layout L1 literal ir-frontend.ts:2:15 { x: number, y: number }",
+            "layout L2 literal ir-frontend.ts:4:16 { label: string, k: { x: number; y: number; }, run: () => number }",
+            "  declare tagged#3 = object(L2, label: local(label#2), k: local(point#0), run: closure(run@1))",
+            "  declare tmp#4 = local(point#0)",
+            "  declare x#5 = property(local(tmp#4), x)",
+            "  declare tmp#6 = property(local(tmp#4), y)",
+            "  declare why#7 = conditional(binary(===, local(tmp#6), constant(undefined)), constant(5), local(tmp#6))",
+            "  declare a#9 = element(local(tmp#8), constant(0))",
+            "  local tmp#10: 3",
+            "  declare c#11 = conditional(binary(===, local(tmp#10), constant(undefined)), constant(9), local(tmp#10))",
+            "  declare rest#12 = call(intrinsic(Array.prototype.slice, local(tmp#8)), constant(3))",
+            "  declare tmp#15 = array(local(q#14), local(p#13))",
+            "  assign(local(p#13), element(local(tmp#15), constant(0)))",
+            "  assign(local(q#14), element(local(tmp#15), constant(1)))",
+            "  declare read#16 = binary(+, binary(+, property(property(local(tagged#3), k), x), property(property(local(tagged#3), label), length)), property?(local(other#1), y))",
+            "  declare items#17 = array(constant(1), ...local(rest#12))",
+        ],
+    );
+});
+
+test("lowers calls of program functions, function values, methods and library intrinsics", () => {
+    assertLines(
+        lowered(`function add(a: number, b = 1, ...more: number[]): number { return a + b + more.length; }
+const twice = (v: number) => v * 2;
+const xs = [1, 2, 3];
+xs.push(add(1));
+const doubled = xs.map(twice).filter((v) => v > 2);
+console.log(doubled.join(","), Math.floor(1.5), Math.PI, "a".toUpperCase(), JSON.stringify(xs), Object.keys({ a: 1 }));
+const holder = { run: (v: number) => v };
+holder.run(1);
+const maybe: { run?: () => void } = {};
+maybe.run?.();
+twice(3);
+const error = new Error("e");
+`),
+        [
+            "  call(intrinsic(Array.prototype.push, local(xs#1)), call(function(add@1), constant(1)))",
+            "  declare doubled#2 = call(intrinsic(Array.prototype.filter, call(intrinsic(Array.prototype.map, local(xs#1)), local(twice#0))), closure(anonymous@3))",
+            '  call(intrinsic(console.log), call(intrinsic(Array.prototype.join, local(doubled#2)), constant(",")), call(intrinsic(Math.floor), constant(1.5)), constant(3.141592653589793), call(intrinsic(String.prototype.toUpperCase, constant("a"))), call(intrinsic(JSON.stringify), local(xs#1)), call(intrinsic(Object.keys), object(L0, a: constant(1))))',
+            "  call(method(local(holder#3), run), constant(1))",
+            "  call?(value(property(local(maybe#4), run)))",
+            "  call(value(local(twice#0)), constant(3))",
+            '  declare error#5 = new-intrinsic(Error, constant("e"))',
+            "function add@1(a#6: number, b#7: number = constant(1), ...more#8: number[]) -> number",
+            "  return binary(+, binary(+, local(a#6), local(b#7)), property(local(more#8), length))",
+        ],
+    );
+});
+
+test("a library intrinsic is the library's declaration, not its spelling", () => {
+    const dump = lowered(`const Math = { floor: (v: number) => v };
+class List { push(v: number): number { return v; } }
+Math.floor(1.5);
+new List().push(1);
+`);
+    assertLines(dump, [
+        "  call(method(local(Math#0), floor), constant(1.5))",
+        "  call(method(new(List:c0), push), constant(1))",
+    ]);
+    assert.doesNotMatch(dump, /intrinsic/);
+});
+
+test("records the locals closures capture on each function they cross", () => {
+    assertLines(
+        lowered(`function counter(): () => number {
+    let count = 0;
+    return () => {
+        const step = () => count++;
+        return step();
+    };
+}
+const next = counter();
+let total = 0;
+function bump(): void { total += next(); }
+bump();
+`),
+        [
+            "  local next#0: () => number captured",
+            "  local total#1: number captured reassigned",
+            "  local count#2: number captured reassigned",
+            "function anonymous@3() -> number",
+            "  captures count#2",
+            "function step@4() -> number",
+            "function bump@2() -> void",
+            "  captures total#1, next#0",
+        ],
+    );
+});
+
+test("lowers classes: fields, constructors, methods, extends, super and statics", () => {
+    assertLines(
+        lowered(`class Shape {
+    sides = 0;
+    constructor(public readonly name: string) {}
+    describe(): string { return this.name + this.sides; }
+}
+class Square extends Shape {
+    static count = 0;
+    size: number;
+    constructor(size: number) {
+        super("square");
+        this.size = size;
+        Square.count++;
+    }
+    area(): number { const scale = () => this.size; return scale() * this.size; }
+    static unit(): Square { return new Square(1); }
+}
+const square = Square.unit();
+square.describe();
+`),
+        [
+            "layout L0 class Shape:c0 ir-frontend.ts:1:1 { sides: number, name: string }",
+            "layout L1 class Square:c1 ir-frontend.ts:6:1 { sides: number, name: string, size: number }",
+            "class Square:c1 layout L1 extends Shape:c0 construct Square.constructor@3",
+            "  method area = Square.area@4",
+            "  static unit = Square.unit#0",
+            "  static count = Square.count#1",
+            "  declare Square.unit#0 = closure(Square.unit@5)",
+            "  declare square#2 = call(function(Square.unit@5))",
+            "  call(method(local(square#2), describe))",
+            "function Shape.constructor@1(name#3: string) -> Shape owner Shape:c0",
+            "  assign(property(this, sides), constant(0))",
+            "  assign(property(this, name), local(name#3))",
+            "function Square.constructor@3(size#4: number) -> Square owner Square:c1",
+            '  call(super(Shape:c0), constant("square"))',
+            "  assign(property(this, size), constant(undefined))",
+            "  update(postfix ++, static(Square.count#1))",
+            "  local this#6: this captured",
+            "  declare this#6 = this",
+            "function scale@6() -> number",
+            "  captures this#6",
+            "  return property(local(this#6), size)",
+            "function Square.unit@5() -> Square",
+            "  return new(Square:c1, constant(1))",
+        ],
+    );
+});
+
+test("lowers control flow, labels and exceptions as structured statements", () => {
+    assertLines(
+        lowered(`let total = 0;
+outer: for (let i = 0; i < 3; i++) {
+    for (const j of [1, 2]) {
+        if (j > i) continue outer;
+        total += j;
+    }
+}
+for (const key in { a: 1 }) total += key.length;
+while (total > 10) total--;
+do total++; while (total < 0);
+switch (total) {
+    case 1:
+        total = 2;
+        break;
+    default:
+        total = 3;
+}
+try {
+    throw new Error("x");
+} catch (error) {
+    total = -1;
+} finally {
+    total ??= 0;
+}
+block: {
+    if (total > 0) break block;
+}
+`),
+        [
+            "  block",
+            "    declare i#1 = constant(0)",
+            "    loop outer: while binary(<, local(i#1), constant(3)) update update(postfix ++, local(i#1))",
+            "      for-of j#2 of array(constant(1), constant(2))",
+            "          continue outer",
+            "  for-in key#3 in object(L0, a: constant(1))",
+            "  loop while binary(>, local(total#0), constant(10))",
+            "  loop until-not binary(<, local(total#0), constant(0))",
+            "  switch local(total#0)",
+            "    case constant(1)",
+            "      break",
+            "    default",
+            '    throw new-intrinsic(Error, constant("x"))',
+            "  catch error#4",
+            "  finally",
+            "    assign(local(total#0), ??=, constant(0))",
+            "  labeled block:",
+            "      break block",
+        ],
+    );
+});
+
+test("hoists var bindings and function declarations read as values", () => {
+    assertLines(
+        lowered(`later = 2;
+var later = 1;
+const run = [1].map(id);
+function id(v: number): number { return v; }
+`),
+        [
+            "  declare later#0",
+            "  declare id#1 = closure(id@1)",
+            "  assign(local(later#0), constant(2))",
+            "  assign(local(later#0), constant(1))",
+            "  declare run#2 = call(intrinsic(Array.prototype.map, array(constant(1))), local(id#1))",
+        ],
+    );
+});
+
+test("lowers async functions and awaits, the entry's top-level await included", () => {
+    assertLines(
+        lowered(`async function load(): Promise<number> {
+    const value = await Promise.resolve(1);
+    return value + 1;
+}
+const result = await load();
+`),
+        [
+            "function entry@0() -> void async",
+            "  declare result#0 = await(call(function(load@1)))",
+            "function load@1() -> Promise<number> async",
+            "  declare value#1 = await(call(intrinsic(Promise.resolve), constant(1)))",
+        ],
+    );
+});
+
+test("runs imported program modules' top levels first, in import order", () => {
+    const directory = resolve("artifacts/ir-frontend-modules");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+        join(directory, "shared.ts"),
+        "export const base = 10;\nexport function scale(v: number): number { return v * base; }\n",
+    );
+    writeFileSync(
+        join(directory, "counter.ts"),
+        'import { base } from "./shared.js";\nexport let count = base;\nexport function bump(): number { return ++count; }\n',
+    );
+    writeFileSync(
+        join(directory, "types.ts"),
+        "export interface Shape { readonly sides: number }\nexport const typesRan = true;\n",
+    );
+    const entry = `import { bump, count } from "./counter.js";
+import { scale } from "./shared.js";
+import type { Shape } from "./types.js";
+const shape: Shape = { sides: scale(bump()) + count };
+`;
+    const dump = lowered(entry, join(directory, "entry.ts"));
+    const body = dump
+        .split("\n")
+        .filter(
+            (line) => line.startsWith("  declare") || line.startsWith("  call"),
+        );
+    assert.deepEqual(body, [
+        "  declare base#0 = constant(10)",
+        "  declare count#1 = local(base#0)",
+        "  declare shape#2 = object(L0, sides: binary(+, call(function(scale@1), call(function(bump@2))), local(count#1)))",
+    ]);
+    assertLines(dump, [
+        "function scale@1(v#3: number) -> number",
+        "  captures base#0",
+        "function bump@2() -> number",
+        "  return update(prefix ++, local(count#1))",
+    ]);
+    assert.doesNotMatch(dump, /typesRan/);
+});
+
+/** Every `check(...)` / `checkInRealm(...)` program of the language-constructs tests whose source is a literal. */
+function languageConstructPrograms(): { name: string; source: string }[] {
+    const programs: { name: string; source: string }[] = [];
+    for (const file of readdirSync("test")
+        .filter((name) => /^language-constructs-.+\.test\.ts$/.test(name))
+        .sort()) {
+        const parsed = ts.createSourceFile(
+            file,
+            readFileSync(join("test", file), "utf8"),
+            ts.ScriptTarget.Latest,
+            true,
+        );
+        const visit = (node: ts.Node): void => {
+            if (
+                ts.isCallExpression(node) &&
+                ts.isIdentifier(node.expression) &&
+                (node.expression.text === "check" ||
+                    node.expression.text === "checkInRealm")
+            ) {
+                const [name, source] = node.arguments;
+                if (
+                    name &&
+                    source &&
+                    ts.isStringLiteralLike(name) &&
+                    ts.isStringLiteralLike(source)
+                )
+                    programs.push({ name: name.text, source: source.text });
+            }
+            ts.forEachChild(node, visit);
+        };
+        visit(parsed);
+    }
+    return programs;
+}
+
+test("lowers the language-constructs programs or refuses them explicitly", (t) => {
+    const programs = languageConstructPrograms();
+    assert.ok(programs.length > 0);
+    const refused = new Map<string, string[]>();
+    let lowers = 0;
+    for (const { name, source } of programs) {
+        const { program, checker, sourceFile } = createCompilerProgram(
+            source,
+            `${name}.ts`,
+        );
+        try {
+            lowerProgram(program, checker, sourceFile);
+            lowers++;
+        } catch (error) {
+            // Anything but a refusal is a frontend fault, and fails the test.
+            if (!(error instanceof IrRefusal)) throw error;
+            refused.set(error.construct, [
+                ...(refused.get(error.construct) ?? []),
+                name,
+            ]);
+        }
+    }
+    t.diagnostic(
+        `${lowers} of ${programs.length} language-constructs programs lower to IR`,
+    );
+    for (const [construct, names] of [...refused].sort(
+        (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
+    ))
+        t.diagnostic(
+            `${names.length} refused: ${construct} (e.g. ${names[0]})`,
+        );
+});
+
+// Last: once a program imports the pinned package, creating each later
+// program costs several times more, which the corpus above would pay.
+test("refuses what it does not lower, at the construct's site", () => {
+    const refusals: readonly [
+        source: string,
+        construct: string,
+        line: number,
+        column: number,
+    ][] = [
+        ["const o = { ...{ a: 1 } };", "an object spread", 1, 13],
+        [
+            'const k = "a";\nconst o = { [k]: 1 };',
+            "a computed key that is no literal",
+            2,
+            13,
+        ],
+        [
+            "class A { get x(): number { return 1; } }",
+            "a class accessor",
+            1,
+            11,
+        ],
+        [
+            "class A { m(): number { return 1; } }\nclass B extends A { m(): number { return super.m(); } }",
+            "a `super` method call",
+            2,
+            42,
+        ],
+        ["enum E { A }", "an enum", 1, 1],
+        ["const r = /a/;", "a regular expression", 1, 11],
+        [
+            "function* g(): Generator<number> { yield 1; }",
+            "a generator function",
+            1,
+            1,
+        ],
+        ["const t = this;", "`this` outside a class instance member", 1, 11],
+        [
+            "const fs: (() => number)[] = [];\nfor (let i = 0; i < 2; i++) fs.push(() => i);",
+            "a closure capturing a per-iteration `for` binding",
+            2,
+            6,
+        ],
+        [
+            "const o: { a?: number } = { a: 1 };\ndelete o.a;",
+            "syntax DeleteExpression",
+            2,
+            1,
+        ],
+        [
+            "const e: unknown = 1;\nconst b = e instanceof Error;",
+            "a library global read as a value",
+            2,
+            24,
+        ],
+        [
+            'import { createEngine } from "@babylonjs/lite";\nvoid createEngine;',
+            "an import of a package module",
+            1,
+            30,
+        ],
+    ];
+    for (const [source, construct, line, column] of refusals)
+        assert.throws(
+            () => lowered(source),
+            (error: unknown) =>
+                error instanceof IrRefusal &&
+                error.construct === construct &&
+                error.line === line &&
+                error.column === column,
+            source,
+        );
+});
