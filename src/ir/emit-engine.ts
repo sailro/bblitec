@@ -209,8 +209,86 @@ function spellArgument(
             return `${type}{${lanes.map((lane) => (float ? floatLiteral(lane) : doubleLiteral(lane))).join(", ")}}`;
         }
         case "options":
+            return parameter.options.spell(
+                optionSpellings(parameter, operand, operation),
+                parameter.precision,
+            );
+        case "unspelled":
             return refuse(node, `${operation}'s options are not spelled yet.`);
     }
+}
+
+/**
+ * The supplied options of a builder's options argument, spelled in their
+ * native forms (a two-lane option by lane, `name.0`); refuses options
+ * generation does not know or the builder lacks.
+ */
+function optionSpellings(
+    parameter: Extract<EngineArgument, { kind: "options" }>,
+    operand: EngineOperand,
+    operation: string,
+): (name: string) => string | undefined {
+    const node = operand.expression.node;
+    const value = generationValue(operand.expression);
+    const options = parameter.options;
+    const supplied =
+        typeof value === "number" && options.scalar !== undefined
+            ? { [options.scalar]: value }
+            : value !== null && typeof value === "object" && !isLaneList(value)
+              ? value
+              : refuse(
+                    node,
+                    `${operation}'s options are not an object generation knows here.`,
+                );
+    const spelled = new Map<string, string>();
+    for (const [name, field] of Object.entries(supplied)) {
+        const form = options.forms[name];
+        if (!form) refuse(node, `${operation} has no option ${name}.`);
+        const lanes = form === "float2" ? vectorLanes2(field) : undefined;
+        if (form === "float2") {
+            if (!lanes)
+                refuse(
+                    node,
+                    `${operation}'s ${name} takes two numbers generation knows.`,
+                );
+            lanes.forEach((lane, index) =>
+                spelled.set(`${name}.${index}`, floatLiteral(lane)),
+            );
+            continue;
+        }
+        if (typeof field !== "number")
+            refuse(
+                node,
+                `${operation}'s ${name} takes a number generation knows.`,
+            );
+        if (form === "count") {
+            if (!Number.isInteger(field) || field <= 0 || field > 0xffff_ffff)
+                refuse(
+                    node,
+                    `${operation}'s ${name} takes a positive 32-bit count.`,
+                );
+            spelled.set(name, `${field}u`);
+            continue;
+        }
+        const precision = form === "number" ? parameter.precision : form;
+        spelled.set(
+            name,
+            precision === "float" ? floatLiteral(field) : doubleLiteral(field),
+        );
+    }
+    return (name) => spelled.get(name);
+}
+
+/** A two-lane value's lanes. */
+function vectorLanes2(
+    value: GenerationValue,
+): readonly [number, number] | undefined {
+    if (value === null || typeof value !== "object" || !isLaneList(value))
+        return undefined;
+    const [u, v] = value;
+    return value.length === 2 && typeof u === "number" && typeof v === "number"
+        ? [u, v]
+        : undefined;
 }
 
 /** A three-lane value's lanes: `[x, y, z]` or `{ x, y, z }`. */

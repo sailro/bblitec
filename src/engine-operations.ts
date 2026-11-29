@@ -21,16 +21,22 @@ import {
 /**
  * The native form an argument takes: a handle, a number at a precision, a
  * three-lane vector (`bbl::Vec3`, `bbl::Vec3d`), a colour (`bbl::Color3`),
- * an options struct the operation spells, or the canvas, which the PAL
- * surface replaces and which spells nothing.
+ * a builder's options struct at a precision, the canvas, which the PAL
+ * surface replaces and which spells nothing, or an argument no spelling
+ * takes yet (`createEngine`'s options), which refuses when passed.
  */
 export type EngineArgument =
     | { readonly kind: "handle"; readonly handle: HandleKind }
     | { readonly kind: "number"; readonly precision: "float" | "double" }
     | { readonly kind: "vec3"; readonly precision: "float" | "double" }
     | { readonly kind: "color3" }
-    | { readonly kind: "options" }
-    | { readonly kind: "surface" };
+    | {
+          readonly kind: "options";
+          readonly options: SpelledOptions;
+          readonly precision: "float" | "double";
+      }
+    | { readonly kind: "surface" }
+    | { readonly kind: "unspelled" };
 
 export interface EngineOperation {
     /** Its parameters' native forms, in order. */
@@ -67,8 +73,138 @@ export interface EngineOperation {
     readonly synchronous: boolean;
 }
 
-/** `SphereOptions`'s defaults: `{ segments: 32, diameter: 1, ... }`. */
-export const SPHERE_OPTION_DEFAULTS = ["32u", "1.0", "1.0", "1.0"] as const;
+/**
+ * An option's native form: a number at the call's precision, a float or
+ * a double, a 32-bit count, or two float lanes (read as `name.0`,
+ * `name.1`).
+ */
+export type EngineOptionForm =
+    "number" | "float" | "double" | "count" | "float2";
+
+/**
+ * A builder's options: the names a call may pass, in the order the entry
+ * compiler compiles them, each one's native form, and the native struct's
+ * fields from the supplied options' spellings and the pinned defaults.
+ * Every reader of a builder's options (validation, the CSG source, the
+ * IR) reads this one list, so an option none ignores reaches the geometry.
+ */
+export interface EngineOptions<Fields extends readonly string[]> {
+    readonly names: readonly string[];
+    readonly forms: Readonly<Record<string, EngineOptionForm>>;
+    /** The option a number passed in place of the options object is. */
+    readonly scalar?: string;
+    readonly fields: (
+        option: (name: string) => string | undefined,
+        precision: "float" | "double",
+    ) => Fields;
+    /** The native struct's initializer from its fields. */
+    readonly initializer: (fields: Fields) => string;
+}
+
+const joinedFields = (fields: readonly string[]): string => fields.join(", ");
+
+/** What spells an options argument the IR passes: its names and forms, and its initializer from supplied spellings. */
+export interface SpelledOptions {
+    readonly names: readonly string[];
+    readonly forms: Readonly<Record<string, EngineOptionForm>>;
+    readonly scalar?: string;
+    /** The initializer from the supplied options' spellings. */
+    spell(
+        option: (name: string) => string | undefined,
+        precision: "float" | "double",
+    ): string;
+}
+
+/** A builder's options as an options argument spells them. */
+export function spelledOptions<Fields extends readonly string[]>(
+    options: EngineOptions<Fields>,
+): SpelledOptions {
+    return {
+        names: options.names,
+        forms: options.forms,
+        ...(options.scalar !== undefined ? { scalar: options.scalar } : {}),
+        spell: (option, precision) =>
+            options.initializer(options.fields(option, precision)),
+    };
+}
+
+/** `BoxOptions`: a side defaults to `size`, which defaults to 1. */
+export const BOX_OPTIONS: EngineOptions<[string, string, string]> = {
+    names: ["size", "width", "height", "depth"],
+    forms: {
+        size: "number",
+        width: "number",
+        height: "number",
+        depth: "number",
+    },
+    scalar: "size",
+    fields: (option, precision) => {
+        const size = option("size") ?? (precision === "float" ? "1.0f" : "1.0");
+        return [
+            option("width") ?? size,
+            option("height") ?? size,
+            option("depth") ?? size,
+        ];
+    },
+    initializer: joinedFields,
+};
+
+/**
+ * `SphereOptions`: 32 segments, each axis's diameter defaulting to
+ * `diameter`, which defaults to 1. Diameters are doubles: the pin halves
+ * them as JavaScript numbers before the vertex chain rounds.
+ */
+export const SPHERE_OPTIONS: EngineOptions<[string, string, string, string]> = {
+    names: ["segments", "diameter", "diameterX", "diameterY", "diameterZ"],
+    forms: {
+        segments: "count",
+        diameter: "double",
+        diameterX: "double",
+        diameterY: "double",
+        diameterZ: "double",
+    },
+    fields: (option) => {
+        const diameter = option("diameter") ?? "1.0";
+        return [
+            option("segments") ?? "32u",
+            option("diameterX") ?? diameter,
+            option("diameterY") ?? diameter,
+            option("diameterZ") ?? diameter,
+        ];
+    },
+    initializer: joinedFields,
+};
+
+/** `createFlatGroundData`'s options, in the order the native record takes them. */
+export const GROUND_OPTIONS: EngineOptions<
+    [string, string, string, string, string]
+> = {
+    names: ["width", "height", "subdivisions", "uvScale"],
+    forms: {
+        width: "double",
+        height: "double",
+        subdivisions: "count",
+        uvScale: "float2",
+    },
+    fields: (option) => [
+        option("width") ?? "1.0",
+        option("height") ?? "1.0",
+        option("subdivisions") ?? "1u",
+        option("uvScale.0") ?? "1.0f",
+        option("uvScale.1") ?? "1.0f",
+    ],
+    // The UV scale's lanes are a `bbl::Vec2`.
+    initializer: ([width, height, subdivisions, u, v]) =>
+        `${width}, ${height}, ${subdivisions}, bbl::Vec2{${u}, ${v}}`,
+};
+
+/** A builder's native struct's initializer with no options passed. */
+export function defaultOptionFields<Fields extends readonly string[]>(
+    options: EngineOptions<Fields>,
+    precision: "float" | "double",
+): string {
+    return options.initializer(options.fields(() => undefined, precision));
+}
 
 /** `createDirectionalLight`'s and the other positional lights' default intensity. */
 export const LIGHT_INTENSITY_DEFAULT = "1.0f";
@@ -141,6 +277,10 @@ export function sceneRegistrationDefinition(task?: {
     };
 }
 
+const sphereOptions = spelledOptions(SPHERE_OPTIONS);
+const boxOptions = spelledOptions(BOX_OPTIONS);
+const groundOptions = spelledOptions(GROUND_OPTIONS);
+
 const handle = (kind: HandleKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
@@ -155,7 +295,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     createEngine: {
         features: [],
-        parameters: [{ kind: "surface" }, { kind: "options" }],
+        parameters: [{ kind: "surface" }, { kind: "unspelled" }],
         required: 1,
         spell: (engine) => engine,
         result: "engine",
@@ -265,10 +405,51 @@ export const ENGINE_OPERATIONS = operations({
     createSphere: {
         sceneMesh: "sphere",
         features: ["mesh:sphere"],
-        parameters: [handle("engine"), { kind: "options" }],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "options",
+                options: sphereOptions,
+                precision: "double",
+            },
+        ],
         required: 1,
         spell: (_engine, [engine, options]) =>
-            `bbl::create_sphere(${engine}, bbl::SphereOptions{${options ?? SPHERE_OPTION_DEFAULTS.join(", ")}})`,
+            `bbl::create_sphere(${engine}, bbl::SphereOptions{${options ?? defaultOptionFields(SPHERE_OPTIONS, "double")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    createBox: {
+        sceneMesh: "box",
+        features: ["mesh:box"],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "options",
+                options: boxOptions,
+                precision: "float",
+            },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_box(${engine}, bbl::BoxOptions{${options ?? defaultOptionFields(BOX_OPTIONS, "float")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    createGround: {
+        sceneMesh: "ground",
+        features: ["mesh:ground"],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "options",
+                options: groundOptions,
+                precision: "double",
+            },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_ground(${engine}, bbl::GroundOptions{${options ?? defaultOptionFields(GROUND_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
     },
