@@ -672,6 +672,17 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ],
     [
+        "JSON.parse",
+        (call, spelling) => {
+            // A reviver converts both ways; it is refused as an extra argument.
+            const [text] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::json_parse(${spelling.string(text!)})`,
+                held: "value",
+            };
+        },
+    ],
+    [
         "JSON.stringify",
         (call, spelling) => {
             const [value, replacer, space] = plainArguments(

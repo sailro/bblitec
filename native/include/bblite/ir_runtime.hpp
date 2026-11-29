@@ -2587,6 +2587,40 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
 }
 } // namespace detail
 
+namespace detail {
+/** A parsed JSON document as values: objects in their keys' order, arrays, primitives. */
+[[nodiscard]] inline Value from_json(const js::JsonValue& json) {
+    if (json.is_null())
+        return Value(Null{});
+    if (json.is_boolean())
+        return Value(json.truthy());
+    if (json.is_number())
+        return Value(json.to_number());
+    if (json.is_string())
+        return Value(json.string_value());
+    if (json.is_array()) {
+        Array<Value> values;
+        const auto count = static_cast<std::size_t>(json.length());
+        for (std::size_t index = 0; index < count; ++index)
+            values.push_back(from_json(json.at(static_cast<double>(index))));
+        return Value(std::move(values));
+    }
+    if (!json.is_object())
+        throw std::logic_error("A parsed JSON document holds only JSON values.");
+    Value object = make_literal();
+    for (const auto& key : json.own_keys()) {
+        PropertyCache cache;
+        set(object, key, from_json(json.get(key)), cache);
+    }
+    return object;
+}
+} // namespace detail
+
+/** `JSON.parse(text)`: bbl::js's parser (a malformed document is its SyntaxError), as values. */
+[[nodiscard]] inline Value json_parse(const std::string& text) {
+    return detail::from_json(js::json_parse(text));
+}
+
 /** `JSON.stringify(value, null, indent)` of plain data. */
 [[nodiscard]] inline std::string json_stringify(const Value& value, double indent = 0) {
     if (value.is<Undefined>() || value.is<Function>())

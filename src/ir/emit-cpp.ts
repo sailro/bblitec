@@ -13,6 +13,7 @@
 import ts from "typescript";
 import type { HandleKind } from "../compiler/data-types/model.js";
 import { isHandleKind } from "../compiler/data-types/handles.js";
+import { isDestructuringPattern } from "../compiler/syntax.js";
 import {
     exponentiationCall,
     jsBitwiseCall,
@@ -101,6 +102,21 @@ function held(representation: Representation): Held {
         default:
             return "value";
     }
+}
+
+/**
+ * Whether `node` is an element of an array destructuring pattern
+ * (`const [a, ...rest] = value`, `[a, b] = value`), whose reads the
+ * frontend lowers as element reads and a rest slice.
+ */
+function inArrayPattern(node: ts.Node): boolean {
+    const parent = node.parent;
+    return (
+        parent !== undefined &&
+        (ts.isArrayBindingPattern(parent) ||
+            (ts.isArrayLiteralExpression(parent) &&
+                isDestructuringPattern(parent)))
+    );
 }
 
 /** The engine object a value held as `kind` is the handle of, if it is one. */
@@ -321,6 +337,8 @@ class ProgramEmitter {
     /** The classes' private names, each a `bbl::ir::PrivateName`; a method read as a value has a `bbl::ir::Method` too. */
     private readonly privateNames = new Map<IrPrivateName, string>();
     private readonly privateMethodValues = new Set<IrPrivateName>();
+    /** The initializer of each local assigned only where it is declared. */
+    private readonly initializers = new Map<IrLocal, IrExpression>();
     /** The stores that define a private field: its class's constructor's (a static one's declaration's) first. */
     private readonly privateDefinitions = new Set<IrPlace>();
     private readonly globalDefinitions: string[] = [];
@@ -365,6 +383,21 @@ class ProgramEmitter {
             if (statement.kind === "declare") this.globals.add(statement.local);
         this.findReceivers();
         this.findPrivateNames();
+        for (const fn of program.functions)
+            walker(
+                () => undefined,
+                (statement) => {
+                    if (
+                        statement.kind === "declare" &&
+                        statement.initializer &&
+                        !statement.local.reassigned
+                    )
+                        this.initializers.set(
+                            statement.local,
+                            statement.initializer,
+                        );
+                },
+            ).block(fn.body);
         let literalAccessors = false;
         for (const fn of program.functions)
             walkFunction(fn, (expression) => {
@@ -596,6 +629,28 @@ class ProgramEmitter {
             "}",
             "",
         ];
+    }
+
+    /**
+     * Refuses an array pattern's read (`node` its element) of a value that
+     * is not statically an array: JavaScript destructures any iterable by
+     * iterating it (a string's code points, a TypeError for an object),
+     * which its element reads do not. The value is followed through the
+     * local the frontend holds it in; a cast is no array.
+     */
+    private patternSource(value: IrExpression, node: ts.Node): void {
+        if (!inArrayPattern(node)) return;
+        let source = value;
+        while (source.kind === "local") {
+            const initializer = this.initializers.get(source.local);
+            if (!initializer) break;
+            source = initializer;
+        }
+        if (this.storage.representation(source).kind !== "array")
+            refuse(
+                node,
+                "Array destructuring of a value that is not statically an array (an iterable it would iterate) is not spelled yet.",
+            );
     }
 
     // ── engine ────────────────────────────────────────────────────────
@@ -1845,6 +1900,7 @@ class ProgramEmitter {
                         node,
                         "An optional link outside its optional chain is not spelled.",
                     );
+                this.patternSource(expression.object, node);
                 const object = this.operand(expression.object, scope);
                 const key = this.operand(expression.index, scope);
                 return this.sequenced([object, key], ([held, value]) =>
@@ -3070,6 +3126,9 @@ class ProgramEmitter {
                 const engineName = engineCallName(expression);
                 if (engineName !== undefined)
                     return this.engineCall(engineName, expression, scope);
+                // An array pattern's rest is a slice of the value it destructures.
+                if (callee.name === "Array.prototype.slice" && callee.receiver)
+                    this.patternSource(callee.receiver, node);
                 return this.intrinsicCall(
                     callee.name,
                     callee.receiver && this.operand(callee.receiver, scope),
