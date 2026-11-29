@@ -256,6 +256,12 @@ export type IrExpression = IrNode &
               readonly class: IrClass;
               readonly arguments: readonly IrArgument[];
           }
+        /** A library or platform construction (`new Map()`, `new Error(m)`), by its constructor's name. */
+        | {
+              readonly kind: "new-intrinsic";
+              readonly name: string;
+              readonly arguments: readonly IrArgument[];
+          }
         | {
               readonly kind: "object";
               readonly layout: IrLayout;
