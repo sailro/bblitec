@@ -186,6 +186,18 @@ export function analyzeStorage(
                 });
                 return into;
             }
+            case "private": {
+                const object = expression(target.object, fn);
+                const member = target.name.member;
+                if (member.kind === "accessor" && member.set)
+                    call(
+                        member.set,
+                        [node(target.name)],
+                        new FlowNode(),
+                        object,
+                    );
+                return node(target.name);
+            }
             case "element": {
                 const into = new FlowNode();
                 expression(target.index, fn);
@@ -352,6 +364,16 @@ export function analyzeStorage(
             case "has-private":
                 expression(value.object, fn);
                 break;
+            // A private name's values are one node for every object holding it.
+            case "private": {
+                const object = expression(value.object, fn);
+                const member = value.name.member;
+                if (member.kind === "method") add(result, member.function);
+                else if (member.kind === "accessor") {
+                    if (member.get) call(member.get, [], result, object);
+                } else flow(node(value.name), result);
+                break;
+            }
             case "object-rest":
                 add(result, value.layout);
                 copyFields(
@@ -434,6 +456,23 @@ export function analyzeStorage(
                 expression(target.receiver, fn);
                 expression(target.key, fn);
                 return;
+            case "private": {
+                const self = expression(target.receiver, fn);
+                const member = target.name.member;
+                if (member.kind === "method") {
+                    call(member.function, args, result, self);
+                    return;
+                }
+                const held = new FlowNode();
+                if (member.kind === "accessor") {
+                    if (member.get) call(member.get, [], held, self);
+                } else flow(node(target.name), held);
+                rule(held, (allocation) => {
+                    if (isFunction(allocation))
+                        call(allocation, args, result, self);
+                });
+                return;
+            }
             case "super-library":
                 return;
             case "super":

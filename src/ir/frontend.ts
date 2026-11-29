@@ -81,6 +81,7 @@ import type {
     IrObjectMember,
     IrParameter,
     IrPlace,
+    IrPrivateName,
     IrProgram,
     IrStatement,
     IrUnaryOperator,
@@ -217,6 +218,7 @@ class Frontend {
     private readonly locals = new Map<ts.Node, IrLocal>();
     private readonly functionsByDeclaration = new Map<ts.Node, IrFunction>();
     private readonly classesByDeclaration = new Map<ts.Node, IrClass>();
+    private readonly privatesByDeclaration = new Map<ts.Node, IrPrivateName>();
     private readonly staticMethods = new Map<
         IrClass,
         Map<string, IrFunction>
@@ -1339,7 +1341,10 @@ class Frontend {
                 !isStaticMember(member) &&
                 !hasDeclareModifier(member),
         );
-        for (const field of instanceFields) addField(field.name, field);
+        // A private field is no property: the layout holds the public ones.
+        for (const field of instanceFields)
+            if (!ts.isPrivateIdentifier(field.name))
+                addField(field.name, field);
         const parameterFields = (constructor?.parameters ?? []).filter(
             (parameter) =>
                 ts.isParameterPropertyDeclaration(parameter, parameter.parent),
@@ -1366,10 +1371,12 @@ class Frontend {
             methods,
             accessors,
             statics,
+            privates: [],
         };
         layout.class = irClass;
         this.classes.push(irClass);
         this.classesByDeclaration.set(declaration, irClass);
+        irClass.privates = this.privateNames(declaration, irClass);
         const staticMethods = new Map<string, IrFunction>();
         this.staticMethods.set(irClass, staticMethods);
         irClass.construct = this.constructorOf(
@@ -1380,6 +1387,12 @@ class Frontend {
             parameterFields,
         );
         for (const member of declaration.members) {
+            if (
+                ts.isClassElement(member) &&
+                member.name &&
+                ts.isPrivateIdentifier(member.name)
+            )
+                continue;
             if (ts.isMethodDeclaration(member)) {
                 if (!member.body) continue;
                 const key = this.memberName(member.name, member);
@@ -1432,6 +1445,17 @@ class Frontend {
                 hasDeclareModifier(member)
             )
                 continue;
+            if (ts.isPrivateIdentifier(member.name)) {
+                out.push({
+                    kind: "expression",
+                    value: this.storePrivate(
+                        member,
+                        this.at(member, { kind: "class", class: irClass }),
+                        member.name,
+                    ),
+                });
+                continue;
+            }
             const key = this.memberName(member.name, member);
             const local = this.newLocal(
                 `${name}.${key}`,
@@ -1448,6 +1472,95 @@ class Frontend {
             });
         }
         return irClass;
+    }
+
+    /**
+     * A class's private names, in declaration order: a getter and a setter
+     * of one name are one accessor, a static and an instance name two.
+     */
+    private privateNames(
+        declaration: ts.ClassLikeDeclaration,
+        irClass: IrClass,
+    ): IrPrivateName[] {
+        const names: Mutable<IrPrivateName>[] = [];
+        for (const member of declaration.members) {
+            if (
+                !(
+                    ts.isPropertyDeclaration(member) ||
+                    ts.isMethodDeclaration(member) ||
+                    ts.isGetAccessorDeclaration(member) ||
+                    ts.isSetAccessorDeclaration(member)
+                ) ||
+                !ts.isPrivateIdentifier(member.name) ||
+                hasDeclareModifier(member)
+            )
+                continue;
+            const isStatic = isStaticMember(member);
+            const owner = isStatic ? undefined : irClass;
+            const text = member.name.text;
+            let name = names.find(
+                (known) => known.name === text && known.static === isStatic,
+            );
+            if (!name) {
+                name = {
+                    class: irClass,
+                    name: text,
+                    static: isStatic,
+                    member: { kind: "field" },
+                };
+                names.push(name);
+            }
+            this.privatesByDeclaration.set(member, name);
+            if (ts.isMethodDeclaration(member)) {
+                if (!member.body) continue;
+                name.member = {
+                    kind: "method",
+                    function: this.functionOf(member, owner),
+                };
+            } else if (!ts.isPropertyDeclaration(member)) {
+                if (!member.body) continue;
+                const accessor: Mutable<IrAccessor> =
+                    name.member.kind === "accessor" ? { ...name.member } : {};
+                accessor[ts.isGetAccessorDeclaration(member) ? "get" : "set"] =
+                    this.functionOf(member, owner);
+                name.member = { kind: "accessor", ...accessor };
+            }
+        }
+        return names;
+    }
+
+    /** The private name an identifier (`#x`) names: its declaring class's. */
+    private privateName(identifier: ts.PrivateIdentifier): IrPrivateName {
+        const declarations =
+            declaredSymbol(this.checker, identifier)?.declarations ?? [];
+        for (const declaration of declarations) {
+            const name = this.privatesByDeclaration.get(declaration);
+            if (name) return name;
+        }
+        return this.fail(
+            identifier,
+            "a private name of a class the frontend has not declared",
+            identifier.text,
+        );
+    }
+
+    /** `object.#x = value` (a field's initializer, where its class defines it). */
+    private storePrivate(
+        node: ts.PropertyDeclaration,
+        object: IrExpression,
+        identifier: ts.PrivateIdentifier,
+    ): IrExpression {
+        return this.at(node, {
+            kind: "assign",
+            target: {
+                kind: "private",
+                object,
+                name: this.privateName(identifier),
+            },
+            value: node.initializer
+                ? this.expression(node.initializer)
+                : this.constant(node, undefined),
+        });
     }
 
     private memberName(
@@ -1612,13 +1725,19 @@ class Frontend {
                     for (const field of instanceFields)
                         out.push({
                             kind: "expression",
-                            value: this.storeThis(
-                                field,
-                                this.memberName(field.name, field),
-                                field.initializer
-                                    ? this.expression(field.initializer)
-                                    : this.constant(field, undefined),
-                            ),
+                            value: ts.isPrivateIdentifier(field.name)
+                                ? this.storePrivate(
+                                      field,
+                                      this.at(field, { kind: "this" }),
+                                      field.name,
+                                  )
+                                : this.storeThis(
+                                      field,
+                                      this.memberName(field.name, field),
+                                      field.initializer
+                                          ? this.expression(field.initializer)
+                                          : this.constant(field, undefined),
+                                  ),
                         });
                     for (const parameter of parameterFields)
                         if (ts.isIdentifier(parameter.name))
@@ -2177,6 +2296,16 @@ class Frontend {
     private access(
         node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
     ): IrExpression {
+        if (
+            ts.isPropertyAccessExpression(node) &&
+            ts.isPrivateIdentifier(node.name)
+        )
+            return this.at(node, {
+                kind: "private",
+                object: this.expression(node.expression),
+                name: this.privateName(node.name),
+                optional: node.questionDotToken !== undefined,
+            });
         if (node.expression.kind === ts.SyntaxKind.SuperKeyword) {
             const { owner, name } = this.superMember(node);
             return this.at(node, {
@@ -2236,6 +2365,15 @@ class Frontend {
         const node = unwrapExpression(target);
         if (ts.isOptionalChain(node))
             this.fail(node, "an optional chain as a target");
+        if (
+            ts.isPropertyAccessExpression(node) &&
+            ts.isPrivateIdentifier(node.name)
+        )
+            return {
+                kind: "private",
+                object: this.expression(node.expression),
+                name: this.privateName(node.name),
+            };
         if (ts.isIdentifier(node)) {
             const declaration = valueSymbolOf(
                 this.checker,
@@ -2324,25 +2462,12 @@ class Frontend {
             });
         }
         // `#x in o`: a brand check, not a property key.
-        if (text === "in" && ts.isPrivateIdentifier(node.left)) {
-            const declaration = declaredSymbol(this.checker, node.left)
-                ?.valueDeclaration?.parent;
-            const owner =
-                declaration && ts.isClassLike(declaration)
-                    ? this.classesByDeclaration.get(declaration)
-                    : undefined;
-            if (!owner)
-                this.fail(
-                    node,
-                    "a private name check of a class it cannot find",
-                );
+        if (text === "in" && ts.isPrivateIdentifier(node.left))
             return this.at(node, {
                 kind: "has-private",
-                class: owner,
-                name: node.left.text,
+                name: this.privateName(node.left),
                 object: this.expression(node.right),
             });
-        }
         if (text === ",")
             return this.at(node, {
                 kind: "sequence",
@@ -2449,6 +2574,19 @@ class Frontend {
         if (callee.expression.kind === ts.SyntaxKind.SuperKeyword)
             return { callee: this.superMethod(callee), optional };
         const receiverOptional = callee.questionDotToken !== undefined;
+        if (
+            ts.isPropertyAccessExpression(callee) &&
+            ts.isPrivateIdentifier(callee.name)
+        )
+            return {
+                callee: {
+                    kind: "private",
+                    receiver: this.expression(callee.expression),
+                    name: this.privateName(callee.name),
+                    optional: receiverOptional,
+                },
+                optional,
+            };
         const statics = libraryStaticMember(this.checker, callee);
         if (statics)
             return {

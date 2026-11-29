@@ -289,6 +289,7 @@ class IrBuilder {
             methods: new Map(),
             accessors: new Map(),
             statics: new Map(),
+            privates: [],
             ...(base ? { base } : {}),
         };
         layout.class = cls;

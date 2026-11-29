@@ -457,12 +457,41 @@ const re = /a+b/gi;
             '  return binary(+, super-property(Base:c1, label, this), constant("!"))',
             "  call(function(Counter.bump@10, class(Counter:c3)))",
             "  return update(prefix ++, property(this, total))",
-            "  return has-private(Counter:c3, #secret, local(o#22))",
+            "  return has-private(#secret@Counter:c3, local(o#22))",
             "  declare Shape#11 = class(Shape:c4)",
             "  declare s#12 = new(Shape:c4)",
             "  declare re#13 = regexp(/a+b/gi)",
         ],
     );
+});
+
+test("names private members by their class's private names, never by string keys", () => {
+    const dump = lowered(`class Account {
+    #balance = 0;
+    static #count = 0;
+    get #label(): string { return "acct"; }
+    #log(amount: number): number { return amount; }
+    static create(): Account { Account.#count++; return new Account(); }
+    deposit(amount: number): number { this.#balance += this.#log(amount); return this.#balance; }
+    describe(): string { return this.#label + this.#balance; }
+    static isAccount(o: object): boolean { return #balance in o; }
+}
+Account.create().deposit(5);
+`);
+    assertLines(dump, [
+        "layout L0 class Account:c0 ir-frontend.ts:1:1 {  }",
+        "  private #balance = field",
+        "  private static #count = field",
+        "  private #label = accessor(get Account.#label@1)",
+        "  private #log = method Account.#log@2",
+        "  assign(private(class(Account:c0), #count@Account:c0), constant(0))",
+        "  assign(private(this, #balance@Account:c0), constant(0))",
+        "  update(postfix ++, private(class(Account:c0), #count@Account:c0))",
+        "  assign(private(this, #balance@Account:c0), +=, call(private(this, #log@Account:c0), local(amount#3)))",
+        "  return binary(+, private(this, #label@Account:c0), private(this, #balance@Account:c0))",
+        "  return has-private(#balance@Account:c0, local(o#4))",
+    ]);
+    assert.doesNotMatch(dump, /property\([^)]*#/);
 });
 
 test("lowers async functions and awaits, the entry's top-level await included", () => {

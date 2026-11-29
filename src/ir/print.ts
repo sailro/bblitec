@@ -12,6 +12,7 @@ import type {
     IrLocal,
     IrObjectMember,
     IrPlace,
+    IrPrivateName,
     IrProgram,
     IrStatement,
 } from "./model.js";
@@ -45,6 +46,16 @@ export function printProgram(
             lines.push(`  method ${name} = ${functionName(method)}`);
         for (const [name, accessor] of irClass.accessors)
             lines.push(`  accessor ${name} = ${accessorText(accessor)}`);
+        for (const name of irClass.privates)
+            lines.push(
+                `  private${name.static ? " static" : ""} ${name.name} = ${
+                    name.member.kind === "field"
+                        ? "field"
+                        : name.member.kind === "method"
+                          ? `method ${functionName(name.member.function)}`
+                          : accessorText(name.member)
+                }`,
+            );
         for (const [name, local] of irClass.statics)
             lines.push(`  static ${name} = ${localName(local)}`);
     }
@@ -227,7 +238,9 @@ function expression(value: IrExpression): string {
         case "super-property":
             return `super-property(${className(value.class)}, ${value.name}, ${expression(value.receiver)})`;
         case "has-private":
-            return `has-private(${className(value.class)}, ${value.name}, ${expression(value.object)})`;
+            return `has-private(${privateName(value.name)}, ${expression(value.object)})`;
+        case "private":
+            return `private${value.optional ? "?" : ""}(${expression(value.object)}, ${privateName(value.name)})`;
         case "array":
             return `array(${value.elements.map(argument).join(", ")})`;
         case "closure":
@@ -286,6 +299,8 @@ function callee(target: IrCallee): string {
     switch (target.kind) {
         case "function":
             return `function(${functionName(target.function)}${target.receiver ? `, ${expression(target.receiver)}` : ""})`;
+        case "private":
+            return `private${target.optional ? "?" : ""}(${expression(target.receiver)}, ${privateName(target.name)})`;
         case "keyed-method":
             return `keyed-method${target.optional ? "?" : ""}(${expression(target.receiver)}, ${expression(target.key)})`;
         case "super-library":
@@ -313,6 +328,8 @@ function place(target: IrPlace): string {
             return `property(${expression(target.object)}, ${target.name})`;
         case "element":
             return `element(${expression(target.object)}, ${expression(target.index)})`;
+        case "private":
+            return `private(${expression(target.object)}, ${privateName(target.name)})`;
     }
 }
 
@@ -331,6 +348,11 @@ function constant(
     if (typeof value === "bigint") return `${value}n`;
     if (typeof value === "number" && Object.is(value, -0)) return "-0";
     return String(value);
+}
+
+/** A private name, `#x@Class:c0`: two classes' `#x` are two names. */
+function privateName(name: IrPrivateName): string {
+    return `${name.name}@${className(name.class)}`;
 }
 
 function localName(local: IrLocal): string {
