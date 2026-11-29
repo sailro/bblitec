@@ -542,11 +542,15 @@ function eraseBrowserHost(program: IrProgram): ts.Node[] {
             if (libraryName(local.type) === "HTMLCanvasElement")
                 canvases.add(local);
     if (canvases.size === 0) return [];
+    const expandoReads = globalExpandoReads(program);
     const erased: ts.Node[] = [];
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind === "expression") {
-                if (isInstrumentationWrite(statement.value, canvases)) {
+                if (
+                    isInstrumentationWrite(statement.value, canvases) ||
+                    isUnreadGlobalExpando(statement.value, expandoReads)
+                ) {
                     erased.push(statement.value.node);
                     return null;
                 }
@@ -611,6 +615,46 @@ function isInstrumentationWrite(
         target.kind === "property" &&
         isCanvasDataset(target.object, canvases) &&
         isInstrumentation(value.value)
+    );
+}
+
+/** The global object (`window`, `globalThis`) read as a value, through views. */
+function isGlobalObject(expression: IrExpression): boolean {
+    const global = unview(expression);
+    return (
+        global.kind === "global" &&
+        (global.name === "window" || global.name === "globalThis")
+    );
+}
+
+/** The names of the global object's members the program reads (the frontend lowers only expandos). */
+function globalExpandoReads(program: IrProgram): Set<string> {
+    const reads = new Set<string>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "property" &&
+                isGlobalObject(expression.object)
+            )
+                reads.add(expression.name);
+        });
+    return reads;
+}
+
+/**
+ * `(window as any).__scene = scene`: a handle the browser exposes to its
+ * test harness, which nothing in the program reads back: erased.
+ */
+function isUnreadGlobalExpando(
+    value: IrExpression,
+    reads: ReadonlySet<string>,
+): boolean {
+    return (
+        value.kind === "assign" &&
+        value.operator === undefined &&
+        value.target.kind === "property" &&
+        isGlobalObject(value.target.object) &&
+        !reads.has(value.target.name)
     );
 }
 

@@ -2595,7 +2595,10 @@ class Frontend {
                 this.capture(found.local);
                 return { kind: "static", local: found.local };
             }
-            if (libraryStaticMember(this.checker, node))
+            if (
+                libraryStaticMember(this.checker, node) &&
+                !(member && this.globalExpando(node.expression, member.name))
+            )
                 this.fail(node, "an assignment to a library static member");
             const object = this.expression(node.expression);
             if (member && keyIndex(member.name) === undefined)
@@ -2609,6 +2612,33 @@ class Frontend {
             };
         }
         return this.fail(node, "an assignment target", syntaxName(node));
+    }
+
+    /**
+     * Whether `object` is the global object (`window`, `globalThis`, through
+     * a cast) and `name` a member the library does not declare on it: an
+     * expando the program stores (`(window as any).__scene = scene`), which
+     * lowers as a property store on the global.
+     */
+    private globalExpando(object: ts.Expression, name: string): boolean {
+        const global = unwrapExpression(object);
+        if (
+            !ts.isIdentifier(global) ||
+            (global.text !== "window" && global.text !== "globalThis")
+        )
+            return false;
+        const declaration = declaredSymbol(
+            this.checker,
+            global,
+        )?.valueDeclaration;
+        return (
+            declaration !== undefined &&
+            declarationInDefaultLibrary(declaration) &&
+            !this.checker.getPropertyOfType(
+                this.checker.getTypeAtLocation(global),
+                name,
+            )
+        );
     }
 
     private assignLocal(
@@ -2815,7 +2845,15 @@ class Frontend {
             accessedPropertySymbol(this.checker, callee)?.declarations ?? [];
         const library = declarations.filter(declarationInDefaultLibrary);
         if (library.length > 0) {
-            if (library.length !== declarations.length)
+            // A declaration file beside the library's only types more of its
+            // calls (`@webgpu/types`' `getContext("webgpu")` overload): the
+            // member the call runs is still the library's.
+            const typings = declarations.filter(
+                (declaration) =>
+                    !declarationInDefaultLibrary(declaration) &&
+                    declaration.getSourceFile().isDeclarationFile,
+            );
+            if (library.length + typings.length !== declarations.length)
                 this.fail(
                     callee,
                     "a call of a member both the library and the program declare",
