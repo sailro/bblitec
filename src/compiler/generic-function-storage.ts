@@ -287,7 +287,7 @@ export class GenericFunctionStorage {
 
     /**
      * The family of `signature` under `frames`, the substitutions it reads;
-     * a new family keeps `frames` as they are given.
+     * a new family keeps a copy of `frames`, which the caller may change.
      */
     public family(
         checker: ts.TypeChecker,
@@ -309,7 +309,7 @@ export class GenericFunctionStorage {
         );
         if (found) return found.key;
         const key = String(this.nextFamily++);
-        families.push({ key, frames });
+        families.push({ key, frames: frames.map((frame) => new Map(frame)) });
         return key;
     }
 
