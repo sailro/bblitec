@@ -294,15 +294,18 @@ function lines(
 }
 
 /**
- * A refusal's group, from what its site names: the declaration of the
- * outermost name of its access or call chain declared outside the program
- * (`canvas.getContext` is the DOM's, `new Map` the default library's).
+ * A refusal's group: its origin's (`IrRefusal.origin`), the engine's
+ * reach, facts and spelling; else what its site names, the declaration of
+ * the outermost name of its access or call chain declared outside the
+ * program (`canvas.getContext` is the DOM's, `new Map` the default
+ * library's).
  */
 function refusalGroup(
     checker: ts.TypeChecker,
     refusal: IrRefusal,
 ): RefusalGroup {
     if (refusal.cascadeOf) return "cascade";
+    if (refusal.origin === "engine") return "engine/platform";
     const origin = siteOrigin(checker, refusal.site);
     return origin === "dom"
         ? "browser/DOM"

@@ -49,7 +49,7 @@ import type {
     IrStorage,
     IrUnaryOperator,
 } from "./model.js";
-import { refuse, refusalUnit, statementUnit } from "./refusal.js";
+import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import { engineCallName, unview, type EngineFacts } from "./engine.js";
 import type { EngineEmission, EngineOperand } from "./emit-engine.js";
 import { walker, walkFunction } from "./walk.js";
@@ -473,7 +473,7 @@ class ProgramEmitter {
             this.lines(fn, () => {
                 // The engine frame runs no event loop (`standaloneMainCpp`).
                 if (fn.async && this.engineProgram)
-                    refuse(
+                    refuseEngine(
                         fn.declaration,
                         "An async function in an engine program is not spelled yet.",
                     );
@@ -725,13 +725,16 @@ class ProgramEmitter {
     private engine(node: ts.Node, scope?: Scope): EngineEmission {
         const program = this.engineProgram;
         if (!program?.facts.engine)
-            return refuse(
+            return refuseEngine(
                 node,
                 "An engine object in a program that reaches no engine operation is not spelled.",
             );
         const local = program.facts.engineLocal;
         if (!local)
-            return refuse(node, "An engine program without createEngine.");
+            return refuseEngine(
+                node,
+                "An engine program without createEngine.",
+            );
         const engine = this.engineReference(local, scope);
         let spelling = this.engineSpellings.get(engine);
         if (!spelling) {
@@ -809,7 +812,7 @@ class ProgramEmitter {
         const node = expression.node;
         const args = expression.arguments.map((argument) => {
             if (argument.spread)
-                refuse(
+                refuseEngine(
                     argument.value.node,
                     "A spread argument of an engine operation is not spelled.",
                 );
@@ -817,7 +820,7 @@ class ProgramEmitter {
         });
         const call = this.engine(node, scope).call(name, args, node);
         if (!call)
-            return refuse(
+            return refuseEngine(
                 node,
                 `The engine operation ${name} is not spelled yet.`,
             );
@@ -863,7 +866,7 @@ class ProgramEmitter {
             vector.name,
             value.arguments.map((argument) => {
                 if (argument.spread)
-                    refuse(
+                    refuseEngine(
                         argument.value.node,
                         "A spread argument of an engine vector's set is not spelled.",
                     );
@@ -884,7 +887,7 @@ class ProgramEmitter {
         const handle = handleOf(kind);
         // The engine lives in the local its creation is declared in (`declaration`).
         if (handle === "engine")
-            return refuse(
+            return refuseEngine(
                 site,
                 "An engine held outside the local createEngine's result is declared in is not spelled yet.",
             );
@@ -910,7 +913,7 @@ class ProgramEmitter {
         }
         // An engine object is its native handle: it never boxes.
         if (handleOf(from) || handleOf(to))
-            return refuse(
+            return refuseEngine(
                 node,
                 `An engine object (${from}) is used as a ${to}; it does not box into a dynamic place.`,
             );
@@ -1282,7 +1285,7 @@ class ProgramEmitter {
         // the engine's operations take by reference (`engineReference`).
         if (local === this.engineProgram?.facts.engineLocal) {
             if (!value)
-                refuse(
+                refuseEngine(
                     local.declaration,
                     "The engine held in a local declared without createEngine's result is not spelled yet.",
                 );

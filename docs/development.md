@@ -162,7 +162,8 @@ refusals collected (`compileIrSource(..., "collect")`, which never yields output
 refusal skips the smallest unit holding it (statement, function body or declaration) and the stages go on. It
 writes `inventory.json` (every refusal, its unit and cascade cause; per-module lines) and `inventory.md`: classes
 ranked by weight (the lines of their skipped units, each line counted once, a cascade's for its cause), grouped as
-language, engine/platform or browser/DOM by the declaration of the site's outermost library name.
+engine/platform when the engine stage, reach or spelling refused (`IrRefusal.origin`), else as language,
+engine/platform or browser/DOM by the declaration of the site's outermost library name.
 
 ### Required files
 
