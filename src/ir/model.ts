@@ -1,0 +1,368 @@
+import type ts from "typescript";
+
+/**
+ * The typed IR the redesigned compiler lowers a program to
+ * (`.alta/plans/2026-11-29-compiler-redesign.md`). It records what the
+ * program does, never how a value is stored: storage is decided for the
+ * whole program afterwards (`src/ir/storage.ts`) and spelled by emission.
+ *
+ * The IR is structured, as the source is: statements nest in blocks, and
+ * loops, labels, `switch`, `try`/`finally` keep their JavaScript meaning,
+ * so emission spells them as structured C++.
+ */
+export interface IrProgram {
+    /** The entry module's top level, run once, as a function with no parameters. */
+    readonly entry: IrFunction;
+    /** Every function and method the program defines, the entry included. */
+    readonly functions: readonly IrFunction[];
+    readonly classes: readonly IrClass[];
+    /** Every object layout a creation site defines: literals, classes, closures' environments. */
+    readonly layouts: readonly IrLayout[];
+}
+
+/**
+ * The fields an object created at one site holds, in creation order. An
+ * object keeps its creation site's layout for its whole life: a static type
+ * is a view of the layouts that reach it, never a layout of its own.
+ */
+export interface IrLayout {
+    readonly id: number;
+    readonly site: ts.Node;
+    readonly kind: "literal" | "class";
+    readonly fields: IrField[];
+    /** The class whose instances take this layout. */
+    readonly class?: IrClass;
+}
+
+export interface IrField {
+    readonly name: string;
+    /** The type the program declares or infers for the field at its creation site. */
+    readonly type: ts.Type;
+}
+
+export interface IrClass {
+    readonly id: number;
+    readonly name: string;
+    readonly declaration: ts.ClassLikeDeclaration;
+    readonly base?: IrClass;
+    readonly layout: IrLayout;
+    readonly construct?: IrFunction;
+    readonly methods: ReadonlyMap<string, IrFunction>;
+    readonly statics: ReadonlyMap<string, IrLocal>;
+}
+
+export interface IrFunction {
+    readonly id: number;
+    /** The source name, for spelling; unique names are emission's. */
+    readonly name: string;
+    readonly declaration: ts.Node;
+    readonly parameters: IrParameter[];
+    /** Every local the body declares, parameters excluded. */
+    readonly locals: IrLocal[];
+    /** The enclosing functions' locals the body reads or writes. */
+    readonly captures: IrLocal[];
+    readonly body: IrBlock;
+    readonly returnType: ts.Type;
+    readonly async: boolean;
+    /** The class whose method or constructor this is: `this` is its instance. */
+    readonly owner?: IrClass;
+}
+
+export interface IrParameter {
+    readonly local: IrLocal;
+    readonly initializer?: IrExpression;
+    readonly rest: boolean;
+}
+
+/** A named storage location: a parameter, a variable, a catch binding, a loop variable. */
+export interface IrLocal {
+    readonly id: number;
+    readonly name: string;
+    readonly type: ts.Type;
+    readonly declaration: ts.Node;
+    /** The function that declares it. */
+    readonly function: IrFunction;
+    /** Whether a function other than its declaring one reads or writes it. */
+    captured: boolean;
+    /** Whether anything assigns it after its declaration. */
+    reassigned: boolean;
+}
+
+export interface IrBlock {
+    readonly statements: IrStatement[];
+}
+
+export type IrStatement =
+    | { readonly kind: "expression"; readonly value: IrExpression }
+    | {
+          readonly kind: "declare";
+          readonly local: IrLocal;
+          readonly initializer?: IrExpression;
+      }
+    | { readonly kind: "block"; readonly body: IrBlock }
+    | {
+          readonly kind: "if";
+          readonly test: IrExpression;
+          readonly then: IrBlock;
+          readonly otherwise?: IrBlock;
+      }
+    | {
+          readonly kind: "loop";
+          /** Evaluated before each iteration (`while`, `for`), or after it (`do`). */
+          readonly test?: IrExpression;
+          readonly testAfter: boolean;
+          readonly update?: IrExpression;
+          readonly body: IrBlock;
+          readonly label?: string;
+      }
+    | {
+          readonly kind: "for-of";
+          readonly local: IrLocal;
+          readonly iterable: IrExpression;
+          readonly body: IrBlock;
+          readonly label?: string;
+      }
+    | {
+          readonly kind: "for-in";
+          readonly local: IrLocal;
+          readonly object: IrExpression;
+          readonly body: IrBlock;
+          readonly label?: string;
+      }
+    | {
+          readonly kind: "switch";
+          readonly discriminant: IrExpression;
+          readonly cases: readonly {
+              /** Undefined for `default`. */
+              readonly test?: IrExpression;
+              readonly body: IrBlock;
+          }[];
+          readonly label?: string;
+      }
+    | {
+          readonly kind: "labeled";
+          readonly label: string;
+          readonly body: IrBlock;
+      }
+    | { readonly kind: "break" | "continue"; readonly label?: string }
+    | { readonly kind: "return"; readonly value?: IrExpression }
+    | { readonly kind: "throw"; readonly value: IrExpression }
+    | {
+          readonly kind: "try";
+          readonly body: IrBlock;
+          readonly catchLocal?: IrLocal;
+          readonly handler?: IrBlock;
+          readonly finalizer?: IrBlock;
+      };
+
+/** Where an assignment stores. */
+export type IrPlace =
+    | { readonly kind: "local"; readonly local: IrLocal }
+    | {
+          readonly kind: "property";
+          readonly object: IrExpression;
+          readonly name: string;
+      }
+    | {
+          readonly kind: "element";
+          readonly object: IrExpression;
+          readonly index: IrExpression;
+      }
+    | { readonly kind: "static"; readonly local: IrLocal };
+
+export type IrUnaryOperator = "-" | "+" | "!" | "~" | "typeof" | "void";
+export type IrBinaryOperator =
+    | "+"
+    | "-"
+    | "*"
+    | "/"
+    | "%"
+    | "**"
+    | "<<"
+    | ">>"
+    | ">>>"
+    | "&"
+    | "|"
+    | "^"
+    | "=="
+    | "!="
+    | "==="
+    | "!=="
+    | "<"
+    | "<="
+    | ">"
+    | ">="
+    | "in"
+    | "instanceof";
+export type IrLogicalOperator = "&&" | "||" | "??";
+
+/** What a call calls. */
+export type IrCallee =
+    /** A function the program defines, called by name. */
+    | { readonly kind: "function"; readonly function: IrFunction }
+    /** A method of a value: the receiver's own or its class's. */
+    | {
+          readonly kind: "method";
+          readonly receiver: IrExpression;
+          readonly name: string;
+      }
+    /** A function value. */
+    | { readonly kind: "value"; readonly value: IrExpression }
+    /** A library or platform operation (`Math.floor`, `console.log`, `Array.prototype.push`), by its qualified name. */
+    | {
+          readonly kind: "intrinsic";
+          readonly name: string;
+          readonly receiver?: IrExpression;
+      }
+    /** The base class's constructor, from a derived constructor. */
+    | { readonly kind: "super"; readonly class: IrClass };
+
+interface IrNode {
+    /** The source this expression lowers. */
+    readonly node: ts.Node;
+    /** The checker's type of the expression's value. */
+    readonly type: ts.Type;
+}
+
+export type IrExpression = IrNode &
+    (
+        | {
+              readonly kind: "constant";
+              readonly value:
+                  number | string | boolean | bigint | null | undefined;
+          }
+        | { readonly kind: "local"; readonly local: IrLocal }
+        | { readonly kind: "this" }
+        | {
+              readonly kind: "property";
+              readonly object: IrExpression;
+              readonly name: string;
+              readonly optional: boolean;
+          }
+        | {
+              readonly kind: "element";
+              readonly object: IrExpression;
+              readonly index: IrExpression;
+              readonly optional: boolean;
+          }
+        | {
+              readonly kind: "call";
+              readonly callee: IrCallee;
+              readonly arguments: readonly IrArgument[];
+              readonly optional: boolean;
+          }
+        | {
+              readonly kind: "new";
+              readonly class: IrClass;
+              readonly arguments: readonly IrArgument[];
+          }
+        | {
+              readonly kind: "object";
+              readonly layout: IrLayout;
+              /** One value per layout field, in the layout's order. */
+              readonly fields: readonly IrExpression[];
+          }
+        | {
+              readonly kind: "array";
+              readonly elements: readonly IrArgument[];
+          }
+        | { readonly kind: "closure"; readonly function: IrFunction }
+        | {
+              readonly kind: "unary";
+              readonly operator: IrUnaryOperator;
+              readonly operand: IrExpression;
+          }
+        | {
+              readonly kind: "binary";
+              readonly operator: IrBinaryOperator;
+              readonly left: IrExpression;
+              readonly right: IrExpression;
+          }
+        | {
+              readonly kind: "logical";
+              readonly operator: IrLogicalOperator;
+              readonly left: IrExpression;
+              readonly right: IrExpression;
+          }
+        | {
+              readonly kind: "conditional";
+              readonly test: IrExpression;
+              readonly then: IrExpression;
+              readonly otherwise: IrExpression;
+          }
+        | {
+              readonly kind: "assign";
+              readonly target: IrPlace;
+              /** A compound assignment's operator (`+=` is `+`). */
+              readonly operator?: IrBinaryOperator | IrLogicalOperator;
+              readonly value: IrExpression;
+          }
+        | {
+              readonly kind: "update";
+              readonly target: IrPlace;
+              readonly operator: "++" | "--";
+              readonly prefix: boolean;
+          }
+        | {
+              readonly kind: "template";
+              /** `strings.length === values.length + 1`. */
+              readonly strings: readonly string[];
+              readonly values: readonly IrExpression[];
+          }
+        | { readonly kind: "await"; readonly value: IrExpression }
+        /** A static type the program asserts (`as`, `!`): no run-time effect, a different view. */
+        | { readonly kind: "view"; readonly value: IrExpression }
+        | {
+              readonly kind: "sequence";
+              readonly expressions: readonly IrExpression[];
+          }
+    );
+
+/**
+ * How emission holds a value, decided for the whole program
+ * (`src/ir/storage.ts`). `object` holds a reference to one object, of
+ * the layouts `IrStorage.layouts` names; `dynamic` holds any JavaScript
+ * value, where the analysis cannot decide one representation.
+ */
+export type IrRepresentation =
+    | { readonly kind: "number" | "string" | "boolean" | "bigint" | "void" }
+    | {
+          readonly kind: "object";
+          /** Whether the value may also be `null` or `undefined`. */
+          readonly absent: "none" | "null" | "undefined" | "both";
+      }
+    | {
+          readonly kind: "array";
+          readonly element: IrRepresentation;
+          readonly absent: "none" | "null" | "undefined" | "both";
+      }
+    | {
+          readonly kind: "function";
+          readonly parameters: readonly IrRepresentation[];
+          readonly result: IrRepresentation;
+          readonly absent: "none" | "null" | "undefined" | "both";
+      }
+    | { readonly kind: "dynamic" };
+
+/** A value whose storage the analysis decides. */
+export type IrStored =
+    | IrExpression
+    | IrLocal
+    | { readonly layout: IrLayout; readonly field: IrField };
+
+/** What the whole-program storage analysis decided, which emission spells. */
+export interface IrStorage {
+    representation(value: IrStored): IrRepresentation;
+    /**
+     * The layouts whose objects can be the value of an `object`
+     * representation, in id order: one layout is a direct field access,
+     * several a switch on the object's layout id.
+     */
+    layouts(value: IrStored): readonly IrLayout[];
+}
+
+/** An argument or array element, spread or not. */
+export interface IrArgument {
+    readonly value: IrExpression;
+    readonly spread: boolean;
+}
