@@ -161,10 +161,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             operand.expression.node,
                             `${name}'s frame callback is not one the engine reach walked.`,
                         );
-                    return refuse(
-                        operand.expression.node,
-                        "A frame callback is not spelled yet.",
-                    );
+                    // The function value the runtime calls each frame with its delta.
+                    return `bbl::ir::frame_callback(${operand.cpp})`;
                 }
                 if (parameter.kind !== "prepared")
                     return spellArgument(parameter, operand, name);

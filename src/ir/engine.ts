@@ -728,6 +728,7 @@ function eraseBrowserHost(program: IrProgram): ts.Node[] {
                 return null;
             }
             return statement.initializer !== undefined &&
+                !statement.local.reassigned &&
                 isInstrumentation(statement.initializer)
                 ? null
                 : undefined;

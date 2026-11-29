@@ -914,6 +914,23 @@ template <typename Numbers, typename BigInts>
     return (*function)(self, std::move(arguments));
 }
 
+/**
+ * A frame callback the engine runs each frame (`onBeforeRender`'s): the
+ * program's function value, called with the frame's delta in milliseconds.
+ * It traces the function, so the callbacks holding it keep its closure alive.
+ */
+struct FrameCallback {
+    Value function;
+    void operator()(double delta_ms) const {
+        static_cast<void>(call(function, Value(), Array<Value>{Value(delta_ms)}));
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
+};
+
+[[nodiscard]] inline js::Callback<void(double)> frame_callback(Value function) {
+    return js::Callback<void(double)>(FrameCallback{std::move(function)});
+}
+
 /** The function value a read of a class method yields: one per method, so it keeps one identity. */
 [[nodiscard]] inline Value method_value(const Method& method) {
     static std::map<const Method*, Value> made;

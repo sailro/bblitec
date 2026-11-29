@@ -344,3 +344,51 @@ main().catch(console.error);
             `missing line:\n${expected}\nin:\n${cpp}`,
         );
 });
+
+test("spells a frame callback over on_before_render, keeping the locals only it writes", () => {
+    const { cpp } = compileIrSource(
+        `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createDirectionalLight, onBeforeRender, registerScene,
+} from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([0, -1, 0]);
+    addToScene(scene, light);
+    let elapsed = 0;
+    onBeforeRender(scene, (deltaMs) => {
+        elapsed += deltaMs;
+        light.diffuse = [1, 0, 0];
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "frame-callback.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        // The local only the callback writes is declared: a cell the callback shares.
+        "l4_elapsed->init(0.0);",
+        // The callback reaches the engine through the program's stored engine.
+        'bbl::handle_at((*stored_engine).lights, l3_light->ref("light")).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};',
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
+    assert.ok(
+        lines.some((line) =>
+            line.startsWith(
+                "static_cast<void>(bbl::on_before_render(l2_scene, bbl::ir::frame_callback(bbl::ir::Value(bbl::ir::Function(",
+            ),
+        ),
+        `missing the callback's registration in:\n${cpp}`,
+    );
+});
