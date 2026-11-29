@@ -37,7 +37,15 @@ export type EngineArgument =
           readonly precision: "float" | "double";
       }
     | { readonly kind: "surface" }
-    | { readonly kind: "unspelled" };
+    | { readonly kind: "unspelled" }
+    /**
+     * What generation prepared of the argument when it reached the call
+     * (a packaged asset's path, the options struct of the assets it
+     * registered): the engine reach's spelling.
+     */
+    | { readonly kind: "prepared" }
+    /** An argument another one's preparation spells: nothing of its own. */
+    | { readonly kind: "absorbed" };
 
 export interface EngineOperation {
     /** Its parameters' native forms, in order. */
@@ -300,6 +308,15 @@ export function meshMaterialAssignmentCpp(
     return `bbl::set_mesh_material(${engine}, ${mesh}, ${material});`;
 }
 
+/** `loadGltf(engine, url)`: the container at the packaged `path`, with its cameras when the program enabled them. */
+export function gltfLoadCpp(
+    engine: string,
+    path: string,
+    cameras: boolean,
+): string {
+    return `bbl::load_gltf(${engine}, ${path}${cameras ? ", true" : ""})`;
+}
+
 /** `registerScene(scene)`: the program's registration wrapper, which the entry defines. */
 export function sceneRegistrationCpp(scene: string): string {
     return `bblscene::bbl_register_scene(${scene})`;
@@ -553,6 +570,41 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [scene, options]) =>
             `bbl::set_scene_fog(${scene}, ${options})`,
+        synchronous: true,
+    },
+    /**
+     * A glTF container whose cameras the program does not enable: the
+     * engine reach refuses the cameras' activation.
+     */
+    loadGltf: {
+        features: ["loader:gltf", "renderer:scene"],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [engine, path]) =>
+            gltfLoadCpp(engine ?? "", path ?? "", false),
+        result: "asset",
+        synchronous: true,
+    },
+    /** Its features and the options struct are `environmentLoad`'s. */
+    loadEnvironment: {
+        features: [],
+        parameters: [
+            handle("scene"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: (_engine, [scene, options]) =>
+            `bbl::load_environment(${scene}, bbl::EnvironmentOptions{${options}})`,
+        synchronous: true,
+    },
+    createDefaultCamera: {
+        features: ["camera:arc-rotate", "camera:default"],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (engine, [scene]) =>
+            `bbl::create_default_camera(${engine}, ${scene})`,
+        result: "camera",
         synchronous: true,
     },
     createStandardMaterial: {

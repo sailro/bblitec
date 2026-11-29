@@ -234,10 +234,16 @@ function settleEntryWrapper(
             if (expression.kind === "await") awaits++;
         });
         // Every await must settle, or none is: the function stays async.
-        if (countBlocks(fn.body, settleStatement) !== awaits) return undefined;
-        const settled = rewriteBlocks(fn.body, settleStatement).map(
-            statementNode,
+        const settleable: IrExpression[] = [];
+        countBlocks(fn.body, (statement) =>
+            settleStatement(statement, settleable),
         );
+        if (settleable.length !== awaits) return undefined;
+        const settledAwaits: IrExpression[] = [];
+        rewriteBlocks(fn.body, (statement) =>
+            settleStatement(statement, settledAwaits),
+        );
+        const settled = settledAwaits.map((expression) => expression.node);
         fn.async = false;
         // Its call yields what its promise held (`Promise<void>` is `void`).
         const awaited = checker.getAwaitedType(fn.returnType);
@@ -331,17 +337,70 @@ function calledElsewhere(
     return elsewhere;
 }
 
-/** A statement whose whole value awaits a settled engine operation, its await dropped. */
-function settleStatement(statement: IrStatement): IrStatement | undefined {
+/**
+ * A statement with the awaits of settled engine operations its value holds
+ * dropped, each await recorded in `settled`; undefined when it holds none.
+ */
+function settleStatement(
+    statement: IrStatement,
+    settled: IrExpression[],
+): IrStatement | undefined {
     if (statement.kind === "expression") {
-        const value = settledAwait(statement.value);
-        return value && { kind: "expression", value };
+        const value = settleIn(statement.value, settled);
+        return value === statement.value
+            ? undefined
+            : { kind: "expression", value };
     }
     if (statement.kind === "declare" && statement.initializer) {
-        const initializer = settledAwait(statement.initializer);
-        return initializer && { ...statement, initializer };
+        const initializer = settleIn(statement.initializer, settled);
+        return initializer === statement.initializer
+            ? undefined
+            : { ...statement, initializer };
     }
     return undefined;
+}
+
+/**
+ * `expression` with the awaits of settled engine operations dropped, where
+ * it is one, or one is an argument of the calls, a stored value or a view
+ * it is (`addToScene(scene, await loadGltf(engine, url))`); the same
+ * expression when it holds none there.
+ */
+function settleIn(
+    expression: IrExpression,
+    settled: IrExpression[],
+): IrExpression {
+    const operation = settledAwait(expression);
+    if (operation) {
+        settled.push(expression);
+        return settleIn(operation, settled);
+    }
+    switch (expression.kind) {
+        case "view": {
+            const value = settleIn(expression.value, settled);
+            return value === expression.value
+                ? expression
+                : { ...expression, value };
+        }
+        case "assign": {
+            const value = settleIn(expression.value, settled);
+            return value === expression.value
+                ? expression
+                : { ...expression, value };
+        }
+        case "call": {
+            let changed = false;
+            const args = expression.arguments.map((argument) => {
+                const value = settleIn(argument.value, settled);
+                if (value === argument.value) return argument;
+                changed = true;
+                return { ...argument, value };
+            });
+            return changed ? { ...expression, arguments: args } : expression;
+        }
+        default:
+            return expression;
+    }
 }
 
 /**
@@ -370,14 +429,6 @@ function rewriteBlocks(
         index++;
     }
     return rewrote;
-}
-
-/** The source of a statement `rewriteBlocks` rewrote: its value, or its declaration's initializer. */
-function statementNode(statement: IrStatement): ts.Node {
-    if (statement.kind === "expression") return statement.value.node;
-    if (statement.kind === "declare" && statement.initializer)
-        return statement.initializer.node;
-    throw new Error(`A rewritten ${statement.kind} statement has no source.`);
 }
 
 /** How many statements `rewrite` would rewrite, in `block` and the blocks nested in it. */

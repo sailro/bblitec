@@ -222,6 +222,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         width: 1280,
         height: 720,
         engine: "v_engine",
+        prepared: new Map(),
     });
     // The entry compiler's main.cpp for scene2, but the camera's two angles,
     // which generation folds (`-Math.PI / 2` is exactly -1.5707963267948966)

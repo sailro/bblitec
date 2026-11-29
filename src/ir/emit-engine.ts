@@ -96,6 +96,11 @@ export interface EngineEmissionOptions {
     readonly height: number;
     /** The C++ naming the program's engine (the local its `createEngine` result is held in). */
     readonly engine: string;
+    /**
+     * The spellings the engine reach prepared for `prepared` arguments
+     * (`src/ir/engine-reach.ts`), by argument.
+     */
+    readonly prepared: ReadonlyMap<IrExpression, string>;
 }
 
 export function engineEmission(options: EngineEmissionOptions): EngineEmission {
@@ -124,7 +129,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     : options.engine;
             const spelled = operation.parameters.map((parameter, index) => {
                 const operand = args[index];
-                return operand && spellArgument(parameter, operand, name);
+                if (!operand || parameter.kind === "absorbed") return undefined;
+                if (parameter.kind !== "prepared")
+                    return spellArgument(parameter, operand, name);
+                const prepared = options.prepared.get(operand.expression);
+                if (prepared === undefined)
+                    refuse(
+                        operand.expression.node,
+                        `${name}'s argument has no spelling the engine reach prepared.`,
+                    );
+                return prepared;
             });
             return {
                 cpp: operation.spell(engine, spelled),
@@ -341,6 +355,12 @@ function spellArgument(
             );
         case "unspelled":
             return refuse(node, `${operation}'s options are not spelled yet.`);
+        case "prepared":
+        case "absorbed":
+            return refuse(
+                node,
+                `${operation}'s argument is spelled by its call alone.`,
+            );
     }
 }
 

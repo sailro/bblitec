@@ -11,7 +11,16 @@ import ts from "typescript";
 import { absenceOf, knownCondition } from "../values/model.js";
 import { argumentAt, propertyKey } from "../syntax.js";
 import { objectUrlMethod } from "../browser-file.js";
-import type { CompileAsset, SplatFragmentManifest, Value } from "../types.js";
+import type {
+    CompileAsset,
+    Feature,
+    SplatFragmentManifest,
+    Value,
+} from "../types.js";
+import type { AssetRegistry } from "../asset-registry.js";
+import type { EntryOptions } from "../entry-options.js";
+import { ENGINE_OPERATIONS, gltfLoadCpp } from "../../engine-operations.js";
+import { stringLiteral } from "../../cpp-literals.js";
 import type { IntrinsicCallContext } from "./context.js";
 import { assetPathCpp, splatContainerByLoader } from "../assets.js";
 import { compressedTextureUrls } from "../compressed-texture.js";
@@ -71,14 +80,104 @@ const textureAddressMode: TableOption = {
     label: "address_mode",
 };
 
-interface CompiledEnvironmentOptions {
-    groundTextureUrl: string;
-    skyboxUrl: string;
-    skyboxSize: string;
-    brdfUrl: string;
-    brdfPathCpp?: string;
-    skipSkybox: boolean;
-    skipGround: boolean;
+/**
+ * `loadEnvironment`'s options as generation knows them: its URLs, the
+ * skybox size's spelling (`std::nullopt` for the default), a run-time
+ * BRDF path's spelling, its two skip flags.
+ */
+export interface EnvironmentLoadOptions {
+    readonly groundTextureUrl: string;
+    readonly skyboxUrl: string;
+    readonly skyboxSize: string;
+    readonly brdfUrl: string;
+    readonly brdfPathCpp?: string;
+    readonly skipSkybox: boolean;
+    readonly skipGround: boolean;
+}
+
+/** `loadEnvironment` with no options. */
+export const NO_ENVIRONMENT_OPTIONS: EnvironmentLoadOptions = {
+    groundTextureUrl: "",
+    skyboxUrl: "",
+    skyboxSize: "std::nullopt",
+    brdfUrl: "",
+    skipSkybox: false,
+    skipGround: false,
+};
+
+/**
+ * What `loadEnvironment(scene, url, options)` packages, reaches and
+ * calls, decided by its URLs and flags alone: the one owner of its rules,
+ * for the entry compiler and the IR's engine reach.
+ */
+export function environmentLoad(
+    registry: Pick<AssetRegistry, "registerAsset" | "resolveBundledAsset">,
+    environmentUrl: string,
+    options: EnvironmentLoadOptions,
+): {
+    readonly environmentAsset: CompileAsset;
+    readonly features: readonly Feature[];
+    /** Whether a DDS or `.env` skybox is visible. */
+    readonly hasEnvironmentSkybox: boolean;
+    /** The `bbl::EnvironmentOptions` initializer. */
+    readonly initializer: string;
+} {
+    const environmentAsset = registry.registerAsset(
+        environmentUrl,
+        "environment",
+    );
+    const groundAsset = options.groundTextureUrl
+        ? registry.registerAsset(options.groundTextureUrl, "texture")
+        : undefined;
+    // src/loader-env/load-env.ts treats the skybox as .env when its
+    // URL matches the lighting URL or carries the .env extension,
+    // and reuses the cubemap it just parsed instead of fetching a
+    // DDS. That is decided by the two URLs alone, so it is decided
+    // here.
+    const skyboxUsesEnvironment =
+        options.skyboxUrl !== "" &&
+        (options.skyboxUrl === environmentUrl ||
+            options.skyboxUrl.toLowerCase().endsWith(".env"));
+    const skyboxAsset =
+        options.skyboxUrl && !skyboxUsesEnvironment
+            ? registry.registerAsset(options.skyboxUrl, "texture")
+            : undefined;
+    const brdfAsset = options.brdfUrl
+        ? registry.registerAsset(
+              registry.resolveBundledAsset(options.brdfUrl),
+              "texture",
+          )
+        : undefined;
+    const features: Feature[] = ["environment:ibl", "environment:env"];
+    // The deferred builder's ground arm is `!bgOptions.skipGround`
+    // alone: `buildGroundRenderable` takes the texture URL as
+    // optional and falls back to a 1x1 white texel, so a scene that
+    // names no ground texture and skips no ground still gets a
+    // ground.
+    if (!options.skipGround) features.push("background:ground");
+    const hasEnvironmentSkybox = Boolean(skyboxAsset || skyboxUsesEnvironment);
+    if (hasEnvironmentSkybox) features.push("background:skybox");
+    // The deferred builder's own condition: a scene that names no DDS
+    // or .env skybox and does not skip one gets the solid-colour cube
+    // shaded from the clear colour.
+    const solidSkybox = !hasEnvironmentSkybox && !options.skipSkybox;
+    if (solidSkybox) features.push("background:solid-skybox");
+    const path = (asset: CompileAsset | undefined): string =>
+        asset ? assetPathCpp(asset.output) : stringLiteral("");
+    return {
+        environmentAsset,
+        features,
+        hasEnvironmentSkybox,
+        initializer:
+            `${assetPathCpp(environmentAsset.output)}, ` +
+            `${path(groundAsset)}, ` +
+            `${path(skyboxAsset)}, ` +
+            `${options.skyboxSize}, ` +
+            `${options.brdfPathCpp ?? path(brdfAsset)}, ` +
+            `${skyboxUsesEnvironment ? "true" : "false"}, ` +
+            `${solidSkybox ? "true" : "false"}, ` +
+            `${options.skipGround ? "false" : "true"}`,
+    };
 }
 
 export interface AssetIntrinsicContext
@@ -414,10 +513,22 @@ function gltfResourcesReadable(source: string, entryFileName: string): boolean {
 
 const gltfThinInstanceSelections = new EmissionWeakMap<CompileAsset, boolean>();
 
+/** What a glTF container load reads of its compilation: the entry compiler's, or the IR's engine reach. */
+export interface GltfContainerContext {
+    readonly assetRegistry: Pick<
+        AssetRegistry,
+        "registerAsset" | "recordGltfContainerLoad"
+    >;
+    readonly assetPayloads: ReadonlyMap<string, string>;
+    readonly options: Pick<EntryOptions, "readAssetBytes" | "fileName">;
+    fail(node: ts.Node, message: string): never;
+    reachFeature(feature: Feature, site: ts.Node): void;
+}
+
 /** Registers one container load of `source` and reaches what its document needs. */
-function registerGltfContainer(
-    context: AssetIntrinsicContext,
-    call: ts.CallExpression,
+export function registerGltfContainer(
+    context: GltfContainerContext,
+    call: ts.Node,
     source: string,
 ): Pick<Value, "asset" | "assetContainer"> & { asset: CompileAsset } {
     const asset = context.assetRegistry.registerAsset(source, "gltf");
@@ -455,12 +566,12 @@ function gltfLoadValue(
     pathCpp: string,
     identity: Pick<Value, "asset" | "assetContainer" | "assetKind">,
 ): Value {
-    context.reachFeature("loader:gltf", call);
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS.loadGltf.features)
+        context.reachFeature(feature, call);
     const cameras = context.hasFeature("loader:gltf-cameras");
     const result: Value = {
         kind: "asset",
-        cpp: `bbl::load_gltf(${engine.cpp}, ${pathCpp}${cameras ? ", true" : ""})`,
+        cpp: gltfLoadCpp(engine.cpp, pathCpp, cameras),
         engineCpp: engine.engineCpp ?? engine.cpp,
         ...identity,
         assetRootState: { reparented: false },
@@ -1152,65 +1263,17 @@ function compileLoadEnvironment(
     context.expectArgumentCount(call, 2, 3);
     const scene = context.compileValue(argumentAt(call, 0));
     context.expectKind(scene, "scene", argumentAt(call, 0));
-    const environmentUrl = context.compileStringLiteral(argumentAt(call, 1));
-    const environmentAsset = context.assetRegistry.registerAsset(
-        environmentUrl,
-        "environment",
+    const load = environmentLoad(
+        context.assetRegistry,
+        context.compileStringLiteral(argumentAt(call, 1)),
+        call.arguments[2]
+            ? context.intrinsicOptions.compileEnvironmentOptions(
+                  call.arguments[2],
+              )
+            : NO_ENVIRONMENT_OPTIONS,
     );
-    const options: CompiledEnvironmentOptions = call.arguments[2]
-        ? context.intrinsicOptions.compileEnvironmentOptions(call.arguments[2])
-        : {
-              groundTextureUrl: "",
-              skyboxUrl: "",
-              skyboxSize: "std::nullopt",
-              brdfUrl: "",
-              skipSkybox: false,
-              skipGround: false,
-          };
-    const groundAsset = options.groundTextureUrl
-        ? context.assetRegistry.registerAsset(
-              options.groundTextureUrl,
-              "texture",
-          )
-        : undefined;
-    // src/loader-env/load-env.ts treats the skybox as .env when its
-    // URL matches the lighting URL or carries the .env extension,
-    // and reuses the cubemap it just parsed instead of fetching a
-    // DDS. That is decided by the two URLs alone, so it is decided
-    // here.
-    const skyboxUsesEnvironment =
-        options.skyboxUrl !== "" &&
-        (options.skyboxUrl === environmentUrl ||
-            options.skyboxUrl.toLowerCase().endsWith(".env"));
-    const skyboxAsset =
-        options.skyboxUrl && !skyboxUsesEnvironment
-            ? context.assetRegistry.registerAsset(options.skyboxUrl, "texture")
-            : undefined;
-    const brdfAsset = options.brdfUrl
-        ? context.assetRegistry.registerAsset(
-              context.assetRegistry.resolveBundledAsset(options.brdfUrl),
-              "texture",
-          )
-        : undefined;
-    context.reachFeature("environment:ibl", call);
-    context.reachFeature("environment:env", call);
-    // The deferred builder's ground arm is `!bgOptions.skipGround`
-    // alone: `buildGroundRenderable` takes the texture URL as
-    // optional and falls back to a 1x1 white texel, so a scene that
-    // names no ground texture and skips no ground still gets a
-    // ground.
-    if (!options.skipGround) {
-        context.reachFeature("background:ground", call);
-    }
-    if (skyboxAsset || skyboxUsesEnvironment) {
-        context.reachFeature("background:skybox", call);
-    }
-    // The deferred builder's own condition: a scene that names no DDS
-    // or .env skybox and does not skip one gets the solid-colour cube
-    // shaded from the clear colour.
-    const solidSkybox =
-        !skyboxAsset && !skyboxUsesEnvironment && !options.skipSkybox;
-    const hasEnvironmentSkybox = Boolean(skyboxAsset || skyboxUsesEnvironment);
+    for (const feature of load.features) context.reachFeature(feature, call);
+    const { environmentAsset, hasEnvironmentSkybox } = load;
     if (hasEnvironmentSkybox && scene.sceneEnvironmentState!.rotationSet) {
         context.fail(
             call,
@@ -1219,24 +1282,14 @@ function compileLoadEnvironment(
     }
     writable(scene.sceneEnvironmentState!).hasTexturedSkybox ||=
         hasEnvironmentSkybox;
-    if (solidSkybox) {
-        context.reachFeature("background:solid-skybox", call);
-    }
     return {
         kind: "environment-textures",
         engineCpp: scene.engineCpp!,
         environmentAsset,
-        cpp:
-            `bbl::load_environment(${scene.cpp}, ` +
-            `bbl::EnvironmentOptions{` +
-            `${assetPathCpp(environmentAsset.output)}, ` +
-            `${groundAsset ? `${assetPathCpp(groundAsset.output)}` : context.cppString("")}, ` +
-            `${skyboxAsset ? `${assetPathCpp(skyboxAsset.output)}` : context.cppString("")}, ` +
-            `${options.skyboxSize}, ` +
-            `${options.brdfPathCpp ?? (brdfAsset ? `${assetPathCpp(brdfAsset.output)}` : context.cppString(""))}, ` +
-            `${skyboxUsesEnvironment ? "true" : "false"}, ` +
-            `${solidSkybox ? "true" : "false"}, ` +
-            `${options.skipGround ? "false" : "true"}})`,
+        cpp: ENGINE_OPERATIONS.loadEnvironment.spell(scene.cpp, [
+            scene.cpp,
+            load.initializer,
+        ]),
     };
 }
 
