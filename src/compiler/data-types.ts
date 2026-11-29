@@ -7694,7 +7694,7 @@ export class DataTypeRegistry {
         const family = this.storage.genericFunctions.family(
             this.checker,
             signature,
-            this.typeArgumentFrames(),
+            this.signatureTypeArgumentFrames(signature),
         );
         const existing = this.genericFunctionNames.get(family);
         if (existing)
@@ -7732,6 +7732,41 @@ export class DataTypeRegistry {
             })),
         });
         return { kind: "function", parameters: [], generic: name };
+    }
+
+    /**
+     * The substitutions in force a signature reads: each frame keeps the
+     * type parameters its own type parameters, parameters and result
+     * mention, and those their arguments mention in turn. One signature
+     * under instantiations that differ only elsewhere is one family, so
+     * records holding it under either keep one layout.
+     */
+    private signatureTypeArgumentFrames(
+        signature: ts.Signature,
+    ): readonly ReadonlyMap<ts.Symbol, ts.Type>[] {
+        const frames = this.typeArgumentFrames();
+        const read = new Set<ts.Type>();
+        const visit = (type: ts.Type | undefined): void => {
+            if (type) this.mentionsSubstitution(type, new EmissionSet(), read);
+        };
+        for (const parameter of signature.typeParameters ?? []) {
+            visit(parameter);
+            visit(parameter.getConstraint());
+            visit(parameter.getDefault());
+        }
+        for (const parameter of signature.getParameters())
+            visit(this.checker.getTypeOfSymbol(parameter));
+        visit(signature.getReturnType());
+        // A set visits what is added while it is iterated.
+        const symbols = new Set<ts.Symbol>();
+        for (const parameter of read) {
+            symbols.add(parameter.symbol);
+            for (const frame of frames) visit(frame.get(parameter.symbol));
+        }
+        return frames.map(
+            (frame) =>
+                new Map([...frame].filter(([symbol]) => symbols.has(symbol))),
+        );
     }
 
     /** The native signature `demand` instantiates a stored generic function at. */

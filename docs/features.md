@@ -85,7 +85,8 @@ Rules:
 - A generic record instantiated at a type and stored as its `unknown` instantiation where a copy is observable shares
   one layout with it: records the one holds where the other holds a dynamic value (fields, function fields' parameters
   and results) are documents; a method one stores as a generic function's table is that table in both, a stored
-  function filling each of its signatures.
+  function filling each of its signatures. A method's table is one table under every instantiation that binds the type
+  parameters its signature mentions alike.
 - A record holding a class instance where a record type it is stored as holds a dynamic value shares that type's
   layout where a copy is observable: the field is a document holding the instance.
 - A record stored as a record type whose field is a `readonly` field typed `object` shares that type's layout where a

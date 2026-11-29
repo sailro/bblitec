@@ -884,6 +884,42 @@ check(
 `,
 );
 
+check(
+    "one-generic-record-under-two-instantiations-keeps-one-layout",
+    `
+    interface Seat { x: number }
+    interface Preview<P = unknown> {
+        admit?(surface: unknown): Seat | null;
+        show(seat: Seat): void;
+        ignore?(): readonly P[];
+    }
+    interface Controller<P = unknown> {
+        arm(preview: Preview<P>): void;
+        move(x: number): void;
+        armed(preview: Preview<P>): boolean;
+    }
+    function createController<P = unknown>(): Controller<P> {
+        let current: Preview<P> | null = null;
+        return {
+            arm(preview) { current = preview; },
+            move(x) { const seat = current?.admit?.(x); if (seat) current!.show(seat); },
+            armed: (preview) => current === preview,
+        };
+    }
+    function start<P>(controller: Controller<P>, log: number[]): Preview<P> {
+        const preview: Preview<P> = { admit: (surface) => ({ x: Number(surface) }), show: (seat) => { log.push(seat.x); } };
+        controller.arm(preview);
+        return preview;
+    }
+    interface Mesh { id: number }
+    const controller = createController<Mesh>();
+    const log: number[] = [];
+    const preview = start<Mesh>(controller, log);
+    controller.move(3);
+    if (!controller.armed(preview) || log.join() !== "3") throw new Error("one armed object");
+`,
+);
+
 test("records of one array refuse a widened field written through the wider type", () => {
     assert.throws(
         () =>
