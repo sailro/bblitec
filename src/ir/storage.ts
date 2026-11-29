@@ -1,5 +1,10 @@
 import ts from "typescript";
-import { arrayElementType } from "../compiler/type-facts.js";
+import {
+    arrayElementType,
+    callSignatures,
+    unionMembers,
+    valueKindOf,
+} from "../compiler/type-facts.js";
 import type {
     IrArgument,
     IrBlock,
@@ -545,15 +550,32 @@ export function analyzeStorage(
         for (const fire of at.rules) fire(value);
     }
 
+    // A function's layouts are those its calls return.
     const storedNode = (value: IrStored): FlowNode | undefined =>
-        "layout" in value && "field" in value
-            ? fields.get(`${value.layout.id}.${value.field.name}`)
-            : nodes.get(value);
-    const storedType = (value: IrStored): ts.Type =>
-        "layout" in value && "field" in value ? value.field.type : value.type;
+        "body" in value
+            ? returns.get(value)
+            : "layout" in value && "field" in value
+              ? fields.get(`${value.layout.id}.${value.field.name}`)
+              : nodes.get(value);
 
     return {
-        representation: (value) => representationOf(checker, storedType(value)),
+        representation: (value) => {
+            if ("body" in value)
+                return {
+                    kind: "function",
+                    parameters: value.parameters.map((parameter) =>
+                        representationOf(checker, parameter.local.type),
+                    ),
+                    result: representationOf(checker, value.returnType),
+                    absent: "none",
+                };
+            return representationOf(
+                checker,
+                "layout" in value && "field" in value
+                    ? value.field.type
+                    : value.type,
+            );
+        },
         layouts: (value) =>
             [...(storedNode(value)?.values ?? [])]
                 .filter(isLayout)
@@ -566,23 +588,20 @@ type Absent = "none" | "null" | "undefined" | "both";
 /**
  * How a value of `type` is held: a primitive kind, an object, an array of
  * a held element, a function, or `dynamic` where the type mixes kinds a
- * native value cannot hold together (`string | number`, `unknown`, `any`).
+ * native value cannot hold together (`string | number`, `unknown`,
+ * `any`, a nullable primitive), or holds only `null` or `undefined`.
  */
 export function representationOf(
     checker: ts.TypeChecker,
     type: ts.Type,
 ): IrRepresentation {
-    const members = type.isUnion() ? type.types : [type];
     let hasNull = false;
     let hasUndefined = false;
     const present: ts.Type[] = [];
-    for (const member of members) {
-        if ((member.flags & ts.TypeFlags.Null) !== 0) hasNull = true;
-        else if (
-            (member.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !==
-            0
-        )
-            hasUndefined = true;
+    for (const member of unionMembers(type)) {
+        const kind = valueKindOf(member);
+        if (kind === "null") hasNull = true;
+        else if (kind === "undefined" || kind === "void") hasUndefined = true;
         else present.push(member);
     }
     const absent: Absent =
@@ -593,8 +612,8 @@ export function representationOf(
               : hasUndefined
                 ? "undefined"
                 : "none";
-    if (present.length === 0) return { kind: "void" };
-    const kinds = new Set(present.map((member) => kindOf(checker, member)));
+    if (present.length === 0) return { kind: "dynamic" };
+    const kinds = new Set(present.map((member) => heldKind(checker, member)));
     if (kinds.size !== 1) return { kind: "dynamic" };
     const kind = [...kinds][0]!;
     switch (kind) {
@@ -615,9 +634,7 @@ export function representationOf(
             return { kind: "array", element, absent };
         }
         case "function": {
-            const signatures = present.flatMap((member) =>
-                member.getCallSignatures(),
-            );
+            const signatures = callSignatures(checker, type, "present");
             if (signatures.length !== 1) return { kind: "dynamic" };
             const signature = signatures[0]!;
             return {
@@ -641,9 +658,10 @@ export function representationOf(
     }
 }
 
-function kindOf(
+/** How one present member of a type is held (`representationOf`). */
+function heldKind(
     checker: ts.TypeChecker,
-    type: ts.Type,
+    member: ts.Type,
 ):
     | "number"
     | "string"
@@ -653,17 +671,21 @@ function kindOf(
     | "function"
     | "object"
     | "dynamic" {
-    const flags = type.flags;
-    if ((flags & ts.TypeFlags.NumberLike) !== 0) return "number";
-    if ((flags & ts.TypeFlags.StringLike) !== 0) return "string";
-    if ((flags & ts.TypeFlags.BooleanLike) !== 0) return "boolean";
-    if ((flags & ts.TypeFlags.BigIntLike) !== 0) return "bigint";
-    if ((flags & ts.TypeFlags.Object) === 0) return "dynamic";
-    if (checker.isArrayType(type) || checker.isTupleType(type)) return "array";
-    if (
-        type.getCallSignatures().length > 0 &&
-        type.getProperties().length === 0
-    )
-        return "function";
-    return "object";
+    const kind = valueKindOf(member);
+    switch (kind) {
+        case "number":
+        case "string":
+        case "boolean":
+        case "bigint":
+            return kind;
+        case "object":
+            if (checker.isArrayType(member) || checker.isTupleType(member))
+                return "array";
+            return callSignatures(checker, member, "exact").length > 0 &&
+                member.getProperties().length === 0
+                ? "function"
+                : "object";
+        default:
+            return "dynamic";
+    }
 }

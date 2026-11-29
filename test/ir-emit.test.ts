@@ -1,0 +1,1359 @@
+/**
+ * C++ emission of the IR (src/ir/emit-cpp.ts) over the bbl::ir runtime.
+ * Until the frontend lands, each program's IR is built here by hand from
+ * its TypeScript source, whose checker types a storage answers from; the
+ * same source runs in Node, and the generated C++ must print the same.
+ */
+import assert from "node:assert/strict";
+import test, { type TestContext } from "node:test";
+import { format } from "node:util";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
+import { CompileError } from "../src/compiler/compile-error.js";
+import { createCompilerProgram } from "../src/compiler/program.js";
+import { emitProgram } from "../src/ir/emit-cpp.js";
+import { analyzeStorage } from "../src/ir/storage.js";
+import type {
+    IrArgument,
+    IrBinaryOperator,
+    IrBlock,
+    IrCallee,
+    IrClass,
+    IrExpression,
+    IrFunction,
+    IrLayout,
+    IrLocal,
+    IrPlace,
+    IrProgram,
+    IrStatement,
+} from "../src/ir/model.js";
+import {
+    optionalNativeFixtureTools,
+    runGeneratedProgram,
+} from "./native-fixture.js";
+
+const native = optionalNativeFixtureTools(false);
+
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+
+/** Builds a program's IR from its source's declarations and checker types. */
+class IrBuilder {
+    public readonly checker: ts.TypeChecker;
+    public readonly file: ts.SourceFile;
+    public readonly functions: IrFunction[] = [];
+    public readonly classes: IrClass[] = [];
+    public readonly layouts: IrLayout[] = [];
+    public readonly entry: IrFunction;
+    private ids = 0;
+
+    public constructor(
+        name: string,
+        public readonly source: string,
+    ) {
+        const compiled = createCompilerProgram(
+            source,
+            `artifacts/ir-emit/${name}.ts`,
+        );
+        this.checker = compiled.checker;
+        this.file = compiled.sourceFile;
+        this.entry = this.function(
+            "entry",
+            this.file,
+            this.checker.getVoidType(),
+        );
+    }
+
+    public get number(): ts.Type {
+        return this.checker.getNumberType();
+    }
+    public get string(): ts.Type {
+        return this.checker.getStringType();
+    }
+    public get boolean(): ts.Type {
+        return this.checker.getBooleanType();
+    }
+    public get void(): ts.Type {
+        return this.checker.getVoidType();
+    }
+    public get any(): ts.Type {
+        return this.checker.getAnyType();
+    }
+
+    /** The source nodes of a kind, in source order. */
+    public nodes<T extends ts.Node>(guard: (node: ts.Node) => node is T): T[] {
+        const found: T[] = [];
+        const visit = (node: ts.Node): void => {
+            if (guard(node)) found.push(node);
+            ts.forEachChild(node, visit);
+        };
+        visit(this.file);
+        return found;
+    }
+
+    /** The `occurrence`th declaration named `name`. */
+    public declaration(
+        name: string,
+        occurrence = 0,
+    ): ts.NamedDeclaration & { name: ts.Identifier } {
+        const found = this.nodes(
+            (node): node is ts.NamedDeclaration & { name: ts.Identifier } =>
+                (ts.isVariableDeclaration(node) ||
+                    ts.isParameter(node) ||
+                    ts.isFunctionDeclaration(node) ||
+                    ts.isClassDeclaration(node) ||
+                    ts.isMethodDeclaration(node)) &&
+                node.name !== undefined &&
+                ts.isIdentifier(node.name) &&
+                node.name.text === name,
+        )[occurrence];
+        assert.ok(found, `declaration ${name}#${occurrence}`);
+        return found;
+    }
+
+    public typeOf(name: string, occurrence = 0): ts.Type {
+        return this.checker.getTypeAtLocation(
+            this.declaration(name, occurrence).name,
+        );
+    }
+
+    public function(
+        name: string,
+        declaration: ts.Node,
+        returnType: ts.Type,
+        owner?: IrClass,
+        async = false,
+    ): IrFunction {
+        const fn: IrFunction = {
+            id: this.ids++,
+            name,
+            declaration,
+            parameters: [],
+            locals: [],
+            captures: [],
+            body: { statements: [] },
+            returnType,
+            async,
+            ...(owner ? { owner } : {}),
+        };
+        this.functions.push(fn);
+        return fn;
+    }
+
+    /** A function declared in the source (a function, a method, an arrow), its parameters created. */
+    public declared(
+        declaration: ts.SignatureDeclaration,
+        name: string,
+        owner?: IrClass,
+    ): { readonly fn: IrFunction; readonly parameters: IrLocal[] } {
+        const signature =
+            this.checker.getSignatureFromDeclaration(declaration)!;
+        const async =
+            (ts.getCombinedModifierFlags(declaration) &
+                ts.ModifierFlags.Async) !==
+            0;
+        const fn = this.function(
+            name,
+            declaration,
+            signature.getReturnType(),
+            owner,
+            async,
+        );
+        const parameters = declaration.parameters.map((parameter) => {
+            const local = this.local(
+                fn,
+                parameter.name.getText(),
+                this.checker.getTypeAtLocation(parameter),
+                parameter,
+            );
+            fn.locals.pop();
+            fn.parameters.push({
+                local,
+                rest: parameter.dotDotDotToken !== undefined,
+            });
+            return local;
+        });
+        return { fn, parameters };
+    }
+
+    /** A function declaration of the source, by name. */
+    public named(name: string): {
+        readonly fn: IrFunction;
+        readonly parameters: IrLocal[];
+    } {
+        const declaration = this.nodes(ts.isFunctionDeclaration).find(
+            (node) => node.name?.text === name,
+        )!;
+        return this.declared(declaration, name);
+    }
+
+    public arrow(index: number): {
+        readonly fn: IrFunction;
+        readonly parameters: IrLocal[];
+    } {
+        const arrow = this.nodes(ts.isArrowFunction)[index]!;
+        return this.declared(arrow, `arrow${index}`);
+    }
+
+    public local(
+        fn: IrFunction,
+        name: string,
+        type?: ts.Type,
+        declaration?: ts.Node,
+        occurrence = 0,
+    ): IrLocal {
+        const node = declaration ?? this.declaration(name, occurrence);
+        const local: IrLocal = {
+            id: this.ids++,
+            name,
+            type:
+                type ??
+                this.checker.getTypeAtLocation(
+                    ts.isVariableDeclaration(node) ? node.name : node,
+                ),
+            declaration: node,
+            function: fn,
+            captured: false,
+            reassigned: true,
+        };
+        fn.locals.push(local);
+        return local;
+    }
+
+    /** `fn` reads or writes `local`, which another function declares. */
+    public capture(fn: IrFunction, local: IrLocal): void {
+        fn.captures.push(local);
+        local.captured = true;
+    }
+
+    /** The layout an object literal (the `index`th of the source) creates, its fields in order. */
+    public literalLayout(index: number): IrLayout {
+        const literal = this.nodes(ts.isObjectLiteralExpression)[index]!;
+        const type = this.checker.getTypeAtLocation(literal);
+        const layout: IrLayout = {
+            id: this.layouts.length,
+            site: literal,
+            kind: "literal",
+            fields: this.checker.getPropertiesOfType(type).map((property) => ({
+                name: property.name,
+                type: this.checker.getTypeOfSymbolAtLocation(property, literal),
+            })),
+        };
+        this.layouts.push(layout);
+        return layout;
+    }
+
+    /** A class, its layout holding its instances' fields, base fields first. */
+    public class(
+        name: string,
+        base?: IrClass,
+    ): Mutable<IrClass> & { methods: Map<string, IrFunction> } {
+        const declaration = this.nodes(ts.isClassDeclaration).find(
+            (node) => node.name?.text === name,
+        )!;
+        const instance = this.checker.getTypeAtLocation(declaration);
+        const fields = this.checker
+            .getPropertiesOfType(instance)
+            .filter(
+                (property) =>
+                    !(property.getDeclarations() ?? []).some(
+                        ts.isMethodDeclaration,
+                    ),
+            )
+            .map((property) => ({
+                name: property.name,
+                type: this.checker.getTypeOfSymbolAtLocation(
+                    property,
+                    declaration,
+                ),
+            }));
+        const inherited = base
+            ? base.layout.fields.map((field) => field.name)
+            : [];
+        fields.sort(
+            (left, right) =>
+                Number(!inherited.includes(left.name)) -
+                Number(!inherited.includes(right.name)),
+        );
+        const layout: Mutable<IrLayout> = {
+            id: this.layouts.length,
+            site: declaration,
+            kind: "class",
+            fields,
+        };
+        const cls: Mutable<IrClass> & { methods: Map<string, IrFunction> } = {
+            id: this.classes.length,
+            name,
+            declaration,
+            layout,
+            methods: new Map(),
+            statics: new Map(),
+            ...(base ? { base } : {}),
+        };
+        layout.class = cls;
+        this.layouts.push(layout);
+        this.classes.push(cls);
+        return cls;
+    }
+
+    public method(
+        cls: Mutable<IrClass> & { methods: Map<string, IrFunction> },
+        name: string,
+    ): { readonly fn: IrFunction; readonly parameters: IrLocal[] } {
+        const declaration = this.nodes(ts.isMethodDeclaration).find(
+            (method) =>
+                method.parent === cls.declaration &&
+                method.name.getText() === name,
+        )!;
+        const method = this.declared(declaration, name, cls);
+        cls.methods.set(name, method.fn);
+        return method;
+    }
+
+    public constructorOf(cls: Mutable<IrClass>): {
+        readonly fn: IrFunction;
+        readonly parameters: IrLocal[];
+    } {
+        const declaration = this.nodes(ts.isConstructorDeclaration).find(
+            (node) => node.parent === cls.declaration,
+        )!;
+        const construct = this.declared(declaration, "constructor", cls);
+        cls.construct = construct.fn;
+        return construct;
+    }
+
+    public program(): IrProgram {
+        return {
+            entry: this.entry,
+            functions: this.functions,
+            classes: this.classes,
+            layouts: this.layouts,
+        };
+    }
+
+    // ── expressions ───────────────────────────────────────────────────
+
+    public constant(
+        value: number | string | boolean | null | undefined,
+    ): IrExpression {
+        const type =
+            typeof value === "number"
+                ? this.number
+                : typeof value === "string"
+                  ? this.string
+                  : typeof value === "boolean"
+                    ? this.boolean
+                    : value === null
+                      ? this.checker.getNullType()
+                      : this.checker.getUndefinedType();
+        return { kind: "constant", value, node: this.file, type };
+    }
+
+    public get(local: IrLocal): IrExpression {
+        return {
+            kind: "local",
+            local,
+            node: local.declaration,
+            type: local.type,
+        };
+    }
+
+    public self(type: ts.Type): IrExpression {
+        return { kind: "this", node: this.file, type };
+    }
+
+    public property(
+        object: IrExpression,
+        name: string,
+        optional = false,
+    ): IrExpression {
+        const type = this.checker.getTypeOfSymbolAtLocation(
+            this.checker.getPropertyOfType(
+                this.checker.getNonNullableType(object.type),
+                name,
+            )!,
+            this.file,
+        );
+        return {
+            kind: "property",
+            object,
+            name,
+            optional,
+            node: object.node,
+            type,
+        };
+    }
+
+    public element(object: IrExpression, index: IrExpression): IrExpression {
+        const type =
+            this.checker.getIndexTypeOfType(object.type, ts.IndexKind.Number) ??
+            this.any;
+        return {
+            kind: "element",
+            object,
+            index,
+            optional: false,
+            node: object.node,
+            type,
+        };
+    }
+
+    private argumentsOf(values: readonly IrExpression[]): IrArgument[] {
+        return values.map((value) => ({ value, spread: false }));
+    }
+
+    public call(
+        callee: IrCallee,
+        values: readonly IrExpression[],
+        type: ts.Type,
+    ): IrExpression {
+        return {
+            kind: "call",
+            callee,
+            arguments: this.argumentsOf(values),
+            optional: false,
+            node: this.file,
+            type,
+        };
+    }
+
+    public callFunction(
+        fn: IrFunction,
+        ...values: IrExpression[]
+    ): IrExpression {
+        return this.call(
+            { kind: "function", function: fn },
+            values,
+            fn.returnType,
+        );
+    }
+
+    public callMethod(
+        receiver: IrExpression,
+        name: string,
+        ...values: IrExpression[]
+    ): IrExpression {
+        const method = this.checker.getTypeOfSymbolAtLocation(
+            this.checker.getPropertyOfType(receiver.type, name)!,
+            this.file,
+        );
+        const [signature] = method.getCallSignatures();
+        return this.call(
+            { kind: "method", receiver, name },
+            values,
+            signature!.getReturnType(),
+        );
+    }
+
+    public callValue(
+        value: IrExpression,
+        ...values: IrExpression[]
+    ): IrExpression {
+        const [signature] = value.type.getCallSignatures();
+        return this.call(
+            { kind: "value", value },
+            values,
+            signature!.getReturnType(),
+        );
+    }
+
+    public intrinsic(
+        name: string,
+        type: ts.Type,
+        receiver: IrExpression | undefined,
+        ...values: IrExpression[]
+    ): IrExpression {
+        return this.call(
+            { kind: "intrinsic", name, ...(receiver ? { receiver } : {}) },
+            values,
+            type,
+        );
+    }
+
+    public log(...values: IrExpression[]): IrStatement {
+        return this.statement(
+            this.intrinsic("console.log", this.void, undefined, ...values),
+        );
+    }
+
+    public construct(cls: IrClass, ...values: IrExpression[]): IrExpression {
+        return {
+            kind: "new",
+            class: cls,
+            arguments: this.argumentsOf(values),
+            node: this.file,
+            type: this.checker.getTypeAtLocation(cls.declaration),
+        };
+    }
+
+    public object(layout: IrLayout, ...fields: IrExpression[]): IrExpression {
+        return {
+            kind: "object",
+            layout,
+            fields,
+            node: layout.site,
+            type: this.checker.getTypeAtLocation(layout.site),
+        };
+    }
+
+    public array(type: ts.Type, ...values: IrExpression[]): IrExpression {
+        return {
+            kind: "array",
+            elements: this.argumentsOf(values),
+            node: this.file,
+            type,
+        };
+    }
+
+    public closure(fn: IrFunction): IrExpression {
+        return {
+            kind: "closure",
+            function: fn,
+            node: fn.declaration,
+            type: this.checker.getTypeAtLocation(fn.declaration),
+        };
+    }
+
+    public binary(
+        operator: IrBinaryOperator,
+        left: IrExpression,
+        right: IrExpression,
+    ): IrExpression {
+        const comparison = [
+            "<",
+            "<=",
+            ">",
+            ">=",
+            "==",
+            "!=",
+            "===",
+            "!==",
+            "in",
+            "instanceof",
+        ].includes(operator);
+        const stringy = [left, right].some(
+            (side) => side.type.flags & ts.TypeFlags.StringLike,
+        );
+        const type = comparison
+            ? this.boolean
+            : operator === "+" && stringy
+              ? this.string
+              : this.number;
+        return { kind: "binary", operator, left, right, node: this.file, type };
+    }
+
+    public assign(
+        target: IrPlace,
+        value: IrExpression,
+        operator?: IrBinaryOperator,
+    ): IrExpression {
+        return {
+            kind: "assign",
+            target,
+            value,
+            ...(operator ? { operator } : {}),
+            node: this.file,
+            type: value.type,
+        };
+    }
+
+    public increment(
+        local: IrLocal,
+        operator: "++" | "--" = "++",
+    ): IrExpression {
+        return {
+            kind: "update",
+            target: { kind: "local", local },
+            operator,
+            prefix: false,
+            node: this.file,
+            type: this.number,
+        };
+    }
+
+    public template(
+        strings: readonly string[],
+        ...values: IrExpression[]
+    ): IrExpression {
+        return {
+            kind: "template",
+            strings,
+            values,
+            node: this.file,
+            type: this.string,
+        };
+    }
+
+    public view(value: IrExpression, type: ts.Type): IrExpression {
+        return { kind: "view", value, node: value.node, type };
+    }
+
+    // ── statements ────────────────────────────────────────────────────
+
+    public statement(value: IrExpression): IrStatement {
+        return { kind: "expression", value };
+    }
+
+    public declare(local: IrLocal, initializer?: IrExpression): IrStatement {
+        return {
+            kind: "declare",
+            local,
+            ...(initializer ? { initializer } : {}),
+        };
+    }
+
+    public block(...statements: IrStatement[]): IrBlock {
+        return { statements };
+    }
+}
+
+/** What the source prints in Node, and the uncaught error that ends it, if any. */
+function nodeRun(source: string): {
+    readonly stdout: string;
+    readonly uncaught: string | undefined;
+} {
+    const lines: string[] = [];
+    let uncaught: string | undefined;
+    try {
+        runInNewContext(
+            ts.transpileModule(source, {
+                compilerOptions: {
+                    target: ts.ScriptTarget.ESNext,
+                    module: ts.ModuleKind.None,
+                },
+            }).outputText,
+            {
+                console: {
+                    log: (...values: unknown[]) =>
+                        lines.push(format(...values)),
+                },
+                exports: {},
+            },
+        );
+    } catch (error) {
+        uncaught =
+            error instanceof Error
+                ? `${error.name}: ${error.message}`
+                : String(error);
+    }
+    return { stdout: lines.map((line) => `${line}\n`).join(""), uncaught };
+}
+
+/** Emits the IR, compiles and runs it natively, and checks it prints what Node printed. */
+function check(
+    t: TestContext,
+    name: string,
+    builder: IrBuilder,
+): Promise<void> {
+    const program = builder.program();
+    const cpp = emitProgram(program, analyzeStorage(program, builder.checker));
+    const expected = nodeRun(builder.source);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            if (expected.uncaught === undefined) {
+                runGeneratedProgram(native!, `ir-emit/${name}`, cpp, {
+                    expectedOutput: expected.stdout,
+                });
+                return;
+            }
+            assert.throws(
+                () => runGeneratedProgram(native!, `ir-emit/${name}`, cpp),
+                (error: Error) => {
+                    assert.match(error.message, /exit 1 \(0x1\)/);
+                    assert.ok(
+                        error.message.includes(
+                            `Uncaught application error: ${expected.uncaught}`,
+                        ),
+                        error.message,
+                    );
+                    assert.ok(
+                        error.message.includes(`stdout:\n${expected.stdout}`),
+                        error.message,
+                    );
+                    return true;
+                },
+            );
+        },
+    );
+}
+
+test("records of two layouts are read through one view", async (t) => {
+    const source = `
+interface Named { name: string }
+const a = { name: "box", size: 3 };
+const b = { id: 7, name: "ball" };
+function greet(n: Named): string { return "hi " + n.name; }
+const all: Named[] = [a, b];
+for (const n of all) console.log(greet(n));
+console.log(a.size + b.id, all.length);
+`;
+    const b = new IrBuilder("records", source);
+    const main = b.entry;
+    const box = b.literalLayout(0);
+    const ball = b.literalLayout(1);
+    const greet = b.named("greet");
+    greet.fn.body.statements.push({
+        kind: "return",
+        value: b.binary(
+            "+",
+            b.constant("hi "),
+            b.property(b.get(greet.parameters[0]!), "name"),
+        ),
+    });
+    const a = b.local(main, "a");
+    const ballLocal = b.local(main, "b");
+    const all = b.local(main, "all");
+    const n = b.local(main, "n");
+    main.body.statements.push(
+        b.declare(a, b.object(box, b.constant("box"), b.constant(3))),
+        b.declare(ballLocal, b.object(ball, b.constant(7), b.constant("ball"))),
+        b.declare(
+            all,
+            b.array(
+                all.type,
+                b.view(b.get(a), b.typeOf("n", 1)),
+                b.view(b.get(ballLocal), b.typeOf("n", 1)),
+            ),
+        ),
+        {
+            kind: "for-of",
+            local: n,
+            iterable: b.get(all),
+            body: b.block(b.log(b.callFunction(greet.fn, b.get(n)))),
+        },
+        b.log(
+            b.binary(
+                "+",
+                b.property(b.get(a), "size"),
+                b.property(b.get(ballLocal), "id"),
+            ),
+            b.property(b.get(all), "length"),
+        ),
+    );
+    const program = b.program();
+    const cpp = emitProgram(program, analyzeStorage(program, b.checker));
+    // Objects are shaped at run time: each property site reads through its inline cache.
+    assert.match(cpp, /bbl::ir::get\(g\d+_a, "size", cache_\d+\)/);
+    assert.match(cpp, /bbl::ir::get\(l\d+_n, "name", cache_\d+\)/);
+    await check(t, "records", b);
+});
+
+test("arrays push, index, iterate and map", async (t) => {
+    const source = `
+const xs: number[] = [3, 1, 4];
+xs.push(1, 5);
+let sum = 0;
+for (let i = 0; i < xs.length; i++) sum += xs[i];
+console.log(xs.length, sum);
+const doubled = xs.map((x) => x * 2);
+console.log(doubled.join("-"), xs.indexOf(4), xs.slice(1, 3));
+const words: string[] = ["a", "b"];
+words[2] = "c";
+console.log(words, words.length, \`\${words[0]}\${sum}!\`);
+`;
+    const b = new IrBuilder("arrays", source);
+    const main = b.entry;
+    const xs = b.local(main, "xs");
+    const sum = b.local(main, "sum");
+    const i = b.local(main, "i");
+    const doubled = b.local(main, "doubled");
+    const words = b.local(main, "words");
+    const twice = b.arrow(0);
+    twice.fn.body.statements.push({
+        kind: "return",
+        value: b.binary("*", b.get(twice.parameters[0]!), b.constant(2)),
+    });
+    const numbers = b.typeOf("xs");
+    main.body.statements.push(
+        b.declare(
+            xs,
+            b.array(numbers, b.constant(3), b.constant(1), b.constant(4)),
+        ),
+        b.statement(
+            b.intrinsic(
+                "Array.prototype.push",
+                b.number,
+                b.get(xs),
+                b.constant(1),
+                b.constant(5),
+            ),
+        ),
+        b.declare(sum, b.constant(0)),
+        {
+            kind: "block",
+            body: b.block(b.declare(i, b.constant(0)), {
+                kind: "loop",
+                test: b.binary("<", b.get(i), b.property(b.get(xs), "length")),
+                testAfter: false,
+                update: b.increment(i),
+                body: b.block(
+                    b.statement(
+                        b.assign(
+                            { kind: "local", local: sum },
+                            b.element(b.get(xs), b.get(i)),
+                            "+",
+                        ),
+                    ),
+                ),
+            }),
+        },
+        b.log(b.property(b.get(xs), "length"), b.get(sum)),
+        b.declare(
+            doubled,
+            b.intrinsic(
+                "Array.prototype.map",
+                numbers,
+                b.get(xs),
+                b.closure(twice.fn),
+            ),
+        ),
+        b.log(
+            b.intrinsic(
+                "Array.prototype.join",
+                b.string,
+                b.get(doubled),
+                b.constant("-"),
+            ),
+            b.intrinsic(
+                "Array.prototype.indexOf",
+                b.number,
+                b.get(xs),
+                b.constant(4),
+            ),
+            b.intrinsic(
+                "Array.prototype.slice",
+                numbers,
+                b.get(xs),
+                b.constant(1),
+                b.constant(3),
+            ),
+        ),
+        b.declare(
+            words,
+            b.array(b.typeOf("words"), b.constant("a"), b.constant("b")),
+        ),
+        b.statement(
+            b.assign(
+                { kind: "element", object: b.get(words), index: b.constant(2) },
+                b.constant("c"),
+            ),
+        ),
+        b.log(
+            b.get(words),
+            b.property(b.get(words), "length"),
+            b.template(
+                ["", "", "!"],
+                b.element(b.get(words), b.constant(0)),
+                b.get(sum),
+            ),
+        ),
+    );
+    await check(t, "arrays", b);
+});
+
+test("closures share captured locals", async (t) => {
+    const source = `
+function counter(): () => number {
+    let count = 0;
+    return () => { count += 1; return count; };
+}
+const next = counter();
+next();
+next();
+console.log(next());
+const adders: ((x: number) => number)[] = [];
+for (const k of [1, 2, 3]) adders.push((x) => x + k);
+console.log(adders.map((f) => f(10)));
+`;
+    const b = new IrBuilder("closures", source);
+    const main = b.entry;
+    const counter = b.named("counter");
+    const count = b.local(counter.fn, "count");
+    const increment = b.arrow(0);
+    b.capture(increment.fn, count);
+    increment.fn.body.statements.push(
+        b.statement(
+            b.assign({ kind: "local", local: count }, b.constant(1), "+"),
+        ),
+        { kind: "return", value: b.get(count) },
+    );
+    counter.fn.body.statements.push(b.declare(count, b.constant(0)), {
+        kind: "return",
+        value: b.closure(increment.fn),
+    });
+    const next = b.local(main, "next");
+    const adders = b.local(main, "adders");
+    const k = b.local(main, "k");
+    const add = b.arrow(1);
+    b.capture(add.fn, k);
+    add.fn.body.statements.push({
+        kind: "return",
+        value: b.binary("+", b.get(add.parameters[0]!), b.get(k)),
+    });
+    const apply = b.arrow(2);
+    apply.fn.body.statements.push({
+        kind: "return",
+        value: b.callValue(b.get(apply.parameters[0]!), b.constant(10)),
+    });
+    const numbers = b.checker.getTypeAtLocation(
+        b.nodes(ts.isArrayLiteralExpression)[1]!,
+    );
+    main.body.statements.push(
+        b.declare(next, b.callFunction(counter.fn)),
+        b.statement(b.callValue(b.get(next))),
+        b.statement(b.callValue(b.get(next))),
+        b.log(b.callValue(b.get(next))),
+        b.declare(adders, b.array(adders.type)),
+        {
+            kind: "for-of",
+            local: k,
+            iterable: b.array(
+                numbers,
+                b.constant(1),
+                b.constant(2),
+                b.constant(3),
+            ),
+            body: b.block(
+                b.statement(
+                    b.intrinsic(
+                        "Array.prototype.push",
+                        b.number,
+                        b.get(adders),
+                        b.closure(add.fn),
+                    ),
+                ),
+            ),
+        },
+        b.log(
+            b.intrinsic(
+                "Array.prototype.map",
+                numbers,
+                b.get(adders),
+                b.closure(apply.fn),
+            ),
+        ),
+    );
+    await check(t, "closures", b);
+});
+
+test("classes inherit fields and dispatch overridden methods", async (t) => {
+    const source = `
+class Animal {
+    name: string;
+    constructor(name: string) { this.name = name; }
+    speak(): string { return this.name + " makes a sound"; }
+    describe(): string { return "[" + this.speak() + "]"; }
+}
+class Dog extends Animal {
+    tricks: number;
+    constructor(name: string, tricks: number) { super(name); this.tricks = tricks; }
+    speak(): string { return this.name + " barks " + this.tricks; }
+}
+const pets: Animal[] = [new Animal("cat"), new Dog("rex", 2)];
+for (const p of pets) console.log(p.describe());
+console.log(pets[1] instanceof Dog, pets[0] instanceof Dog, pets[1]);
+`;
+    const b = new IrBuilder("classes", source);
+    const main = b.entry;
+    const animal = b.class("Animal");
+    const dog = b.class("Dog", animal);
+    const animalType = b.checker.getTypeAtLocation(animal.declaration);
+    const dogType = b.checker.getTypeAtLocation(dog.declaration);
+    const animalConstructor = b.constructorOf(animal);
+    animalConstructor.fn.body.statements.push(
+        b.statement(
+            b.assign(
+                { kind: "property", object: b.self(animalType), name: "name" },
+                b.get(animalConstructor.parameters[0]!),
+            ),
+        ),
+    );
+    const speak = b.method(animal, "speak");
+    speak.fn.body.statements.push({
+        kind: "return",
+        value: b.binary(
+            "+",
+            b.property(b.self(animalType), "name"),
+            b.constant(" makes a sound"),
+        ),
+    });
+    const describe = b.method(animal, "describe");
+    describe.fn.body.statements.push({
+        kind: "return",
+        value: b.binary(
+            "+",
+            b.binary(
+                "+",
+                b.constant("["),
+                b.callMethod(b.self(animalType), "speak"),
+            ),
+            b.constant("]"),
+        ),
+    });
+    const dogConstructor = b.constructorOf(dog);
+    dogConstructor.fn.body.statements.push(
+        b.statement(
+            b.call(
+                { kind: "super", class: animal },
+                [b.get(dogConstructor.parameters[0]!)],
+                b.void,
+            ),
+        ),
+        b.statement(
+            b.assign(
+                { kind: "property", object: b.self(dogType), name: "tricks" },
+                b.get(dogConstructor.parameters[1]!),
+            ),
+        ),
+    );
+    const bark = b.method(dog, "speak");
+    bark.fn.body.statements.push({
+        kind: "return",
+        value: b.binary(
+            "+",
+            b.binary(
+                "+",
+                b.property(b.self(dogType), "name"),
+                b.constant(" barks "),
+            ),
+            b.property(b.self(dogType), "tricks"),
+        ),
+    });
+    const pets = b.local(main, "pets");
+    const p = b.local(main, "p");
+    // The class's binding, which the class declaration declares.
+    const dogBinding = b.local(
+        main,
+        "Dog",
+        b.checker.getTypeAtLocation(dog.declaration.name!),
+        dog.declaration,
+    );
+    const isDog = (index: number): IrExpression =>
+        b.binary(
+            "instanceof",
+            b.element(b.get(pets), b.constant(index)),
+            b.get(dogBinding),
+        );
+    main.body.statements.push(
+        b.declare(
+            pets,
+            b.array(
+                pets.type,
+                b.view(b.construct(animal, b.constant("cat")), animalType),
+                b.view(
+                    b.construct(dog, b.constant("rex"), b.constant(2)),
+                    animalType,
+                ),
+            ),
+        ),
+        {
+            kind: "for-of",
+            local: p,
+            iterable: b.get(pets),
+            body: b.block(b.log(b.callMethod(b.get(p), "describe"))),
+        },
+        b.log(isDog(1), isDog(0), b.element(b.get(pets), b.constant(1))),
+    );
+    await check(t, "classes", b);
+});
+
+test("exceptions throw any value and run finally blocks", async (t) => {
+    const source = `
+function check(n: number): number {
+    if (n < 0) throw new Error("negative: " + n);
+    return n * 2;
+}
+for (const v of [1, -2]) {
+    try {
+        console.log(check(v));
+    } catch (e) {
+        console.log("caught", (e as Error).message);
+    } finally {
+        console.log("done", v);
+    }
+}
+try {
+    throw "plain";
+} catch (e) {
+    console.log(typeof e, e);
+}
+check(-1);
+`;
+    const b = new IrBuilder("exceptions", source);
+    const main = b.entry;
+    const check_ = b.named("check");
+    const n = check_.parameters[0]!;
+    const errorType = b.checker.getTypeAtLocation(
+        b.nodes(ts.isNewExpression)[0]!,
+    );
+    check_.fn.body.statements.push(
+        {
+            kind: "if",
+            test: b.binary("<", b.get(n), b.constant(0)),
+            then: b.block({
+                kind: "throw",
+                value: b.intrinsic(
+                    "Error",
+                    errorType,
+                    undefined,
+                    b.binary("+", b.constant("negative: "), b.get(n)),
+                ),
+            }),
+        },
+        { kind: "return", value: b.binary("*", b.get(n), b.constant(2)) },
+    );
+    const v = b.local(main, "v");
+    const first = b.local(
+        main,
+        "e",
+        b.checker.getUnknownType(),
+        b.declaration("e", 0),
+    );
+    const second = b.local(
+        main,
+        "e",
+        b.checker.getUnknownType(),
+        b.declaration("e", 1),
+    );
+    main.body.statements.push(
+        {
+            kind: "for-of",
+            local: v,
+            iterable: b.array(
+                b.checker.getTypeAtLocation(
+                    b.nodes(ts.isArrayLiteralExpression)[0]!,
+                ),
+                b.constant(1),
+                b.constant(-2),
+            ),
+            body: b.block({
+                kind: "try",
+                body: b.block(b.log(b.callFunction(check_.fn, b.get(v)))),
+                catchLocal: first,
+                handler: b.block(
+                    b.log(
+                        b.constant("caught"),
+                        b.property(b.view(b.get(first), errorType), "message"),
+                    ),
+                ),
+                finalizer: b.block(b.log(b.constant("done"), b.get(v))),
+            }),
+        },
+        {
+            kind: "try",
+            body: b.block({ kind: "throw", value: b.constant("plain") }),
+            catchLocal: second,
+            handler: b.block(
+                b.log(
+                    {
+                        kind: "unary",
+                        operator: "typeof",
+                        operand: b.get(second),
+                        node: b.file,
+                        type: b.string,
+                    },
+                    b.get(second),
+                ),
+            ),
+        },
+        b.statement(b.callFunction(check_.fn, b.constant(-1))),
+    );
+    await check(t, "exceptions", b);
+});
+
+test("loops break and continue, labeled or not, and switch falls through", async (t) => {
+    const source = `
+let out = "";
+outer: for (let i = 0; i < 4; i++) {
+    for (let j = 0; j < 4; j++) {
+        if (j === 2) continue;
+        if (i === 2) continue outer;
+        if (i === 3 && j === 1) break outer;
+        out += \`\${i}\${j} \`;
+    }
+}
+console.log(out);
+let n = 0;
+while (true) {
+    n++;
+    if (n > 5) break;
+}
+do {
+    n--;
+} while (n > 3);
+switch (n) {
+    case 1:
+        console.log("one");
+    case 3:
+        console.log("three");
+    case 4:
+        console.log("four");
+        break;
+    default:
+        console.log("other");
+}
+console.log(n);
+`;
+    const b = new IrBuilder("loops", source);
+    const main = b.entry;
+    const out = b.local(main, "out");
+    const i = b.local(main, "i");
+    const j = b.local(main, "j");
+    const n = b.local(main, "n");
+    const equals = (local: IrLocal, value: number): IrExpression =>
+        b.binary("===", b.get(local), b.constant(value));
+    const inner: IrStatement = {
+        kind: "block",
+        body: b.block(b.declare(j, b.constant(0)), {
+            kind: "loop",
+            test: b.binary("<", b.get(j), b.constant(4)),
+            testAfter: false,
+            update: b.increment(j),
+            body: b.block(
+                {
+                    kind: "if",
+                    test: equals(j, 2),
+                    then: b.block({ kind: "continue" }),
+                },
+                {
+                    kind: "if",
+                    test: equals(i, 2),
+                    then: b.block({ kind: "continue", label: "outer" }),
+                },
+                {
+                    kind: "if",
+                    test: {
+                        kind: "logical",
+                        operator: "&&",
+                        left: equals(i, 3),
+                        right: equals(j, 1),
+                        node: b.file,
+                        type: b.boolean,
+                    },
+                    then: b.block({ kind: "break", label: "outer" }),
+                },
+                b.statement(
+                    b.assign(
+                        { kind: "local", local: out },
+                        b.template(["", "", " "], b.get(i), b.get(j)),
+                        "+",
+                    ),
+                ),
+            ),
+        }),
+    };
+    main.body.statements.push(
+        b.declare(out, b.constant("")),
+        {
+            kind: "block",
+            body: b.block(b.declare(i, b.constant(0)), {
+                kind: "loop",
+                test: b.binary("<", b.get(i), b.constant(4)),
+                testAfter: false,
+                update: b.increment(i),
+                body: b.block(inner),
+                label: "outer",
+            }),
+        },
+        b.log(b.get(out)),
+        b.declare(n, b.constant(0)),
+        {
+            kind: "loop",
+            test: b.constant(true),
+            testAfter: false,
+            body: b.block(b.statement(b.increment(n)), {
+                kind: "if",
+                test: b.binary(">", b.get(n), b.constant(5)),
+                then: b.block({ kind: "break" }),
+            }),
+        },
+        {
+            kind: "loop",
+            test: b.binary(">", b.get(n), b.constant(3)),
+            testAfter: true,
+            body: b.block(b.statement(b.increment(n, "--"))),
+        },
+        {
+            kind: "switch",
+            discriminant: b.get(n),
+            cases: [
+                {
+                    test: b.constant(1),
+                    body: b.block(b.log(b.constant("one"))),
+                },
+                {
+                    test: b.constant(3),
+                    body: b.block(b.log(b.constant("three"))),
+                },
+                {
+                    test: b.constant(4),
+                    body: b.block(b.log(b.constant("four")), { kind: "break" }),
+                },
+                { body: b.block(b.log(b.constant("other"))) },
+            ],
+        },
+        b.log(b.get(n)),
+    );
+    await check(t, "loops", b);
+});
+
+test("emission refuses what it does not spell at the IR node's site", () => {
+    const source = `
+async function wait(): Promise<number> { return 1; }
+const value = Math.cbrt(8);
+const later = new Date();
+`;
+    const b = new IrBuilder("refusals", source);
+    const later = b.local(b.entry, "later");
+    const date = b.nodes(ts.isNewExpression)[0]!;
+    b.entry.body.statements.push(
+        b.declare(later, {
+            ...b.intrinsic("Date", later.type, undefined),
+            node: date,
+        }),
+    );
+    const storage = analyzeStorage(b.program(), b.checker);
+    assert.throws(
+        () => emitProgram(b.program(), storage),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail === "The library operation Date is not spelled yet." &&
+            error.line === 4 &&
+            error.column === 15,
+    );
+    b.entry.body.statements.length = 0;
+    b.named("wait");
+    assert.throws(
+        () => emitProgram(b.program(), storage),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail === "An async function is not spelled yet." &&
+            error.line === 2,
+    );
+});
+
+test("an unreachable object cycle is collected", { skip: !native }, () => {
+    const output = runGeneratedProgram(
+        native!,
+        "ir-emit/cycles",
+        `#include <bblite/ir_runtime.hpp>
+
+int main() {
+    {
+        bbl::ir::PropertyCache cache;
+        const auto a = bbl::ir::make_object(bbl::ir::Shape::literal({}), {});
+        const auto b = bbl::ir::make_object(bbl::ir::Shape::literal({}), {});
+        bbl::ir::set(a, "next", b, cache);
+        bbl::ir::set(b, "next", a, cache);
+        // Objects adding the same properties in the same order share their shapes.
+        const bool shared = (*a.get_if<bbl::ir::ObjectRef>())->shape == (*b.get_if<bbl::ir::ObjectRef>())->shape;
+        std::printf("%d %zu ", shared ? 1 : 0, bbl::js::managed_node_count());
+    }
+    bbl::js::collect_cycles();
+    std::printf("%zu\\n", bbl::js::managed_node_count());
+}
+`,
+    );
+    assert.equal(output.replaceAll("\r\n", "\n"), "1 2 0\n");
+});

@@ -326,9 +326,9 @@ export type IrExpression = IrNode &
 
 /**
  * How emission holds a value, decided for the whole program
- * (`src/ir/storage.ts`). `object` holds a reference to one object, of
- * the layouts `IrStorage.layouts` names; `dynamic` holds any JavaScript
- * value, where the analysis cannot decide one representation.
+ * (`src/ir/storage.ts`). `object` holds a reference to one shaped
+ * object; `dynamic` holds any JavaScript value, where the type mixes
+ * kinds one native value cannot hold.
  */
 export type IrRepresentation =
     | { readonly kind: "number" | "string" | "boolean" | "bigint" | "void" }
@@ -350,19 +350,25 @@ export type IrRepresentation =
       }
     | { readonly kind: "dynamic" };
 
-/** A value whose storage the analysis decides. */
+/**
+ * A value whose storage the analysis decides. A function stands for itself
+ * as a value: its `function` representation gives its parameters and the
+ * result its definition returns.
+ */
 export type IrStored =
     | IrExpression
     | IrLocal
+    | IrFunction
     | { readonly layout: IrLayout; readonly field: IrField };
 
 /** What the whole-program storage analysis decided, which emission spells. */
 export interface IrStorage {
     representation(value: IrStored): IrRepresentation;
     /**
-     * The layouts whose objects can be the value of an `object`
-     * representation, in id order: one layout is a direct field access,
-     * several a switch on the object's layout id.
+     * The creation-site layouts whose objects can be the value, in id
+     * order. Objects are shaped at run time and read through their shape;
+     * one layout lets emission read a field directly where the object is
+     * never reshaped.
      */
     layouts(value: IrStored): readonly IrLayout[];
 }
