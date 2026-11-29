@@ -43,6 +43,7 @@ import type {
     IrUnaryOperator,
 } from "./model.js";
 import { refuse } from "./refusal.js";
+import { walker, walkFunction } from "./walk.js";
 
 /** The C++ translation unit that runs `program.entry`, as `storage` decided. */
 export function emitProgram(program: IrProgram, storage: IrStorage): string {
@@ -209,154 +210,6 @@ function indent(lines: readonly string[]): string[] {
     return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
 }
 
-/** Visits every expression of an IR tree; a closure's body is its own function's. */
-function walker(visit: (expression: IrExpression) => void): {
-    readonly expression: (value: IrExpression) => void;
-    readonly block: (value: IrBlock) => void;
-} {
-    const place = (value: IrPlace): void => {
-        if (value.kind === "property") expression(value.object);
-        else if (value.kind === "element") {
-            expression(value.object);
-            expression(value.index);
-        }
-    };
-    const expression = (value: IrExpression): void => {
-        visit(value);
-        switch (value.kind) {
-            case "property":
-                expression(value.object);
-                break;
-            case "element":
-                expression(value.object);
-                expression(value.index);
-                break;
-            case "call": {
-                const callee = value.callee;
-                if (callee.kind === "method") expression(callee.receiver);
-                else if (callee.kind === "value") expression(callee.value);
-                else if (callee.kind === "intrinsic" && callee.receiver)
-                    expression(callee.receiver);
-                value.arguments.forEach((argument) =>
-                    expression(argument.value),
-                );
-                break;
-            }
-            case "new":
-            case "new-intrinsic":
-                value.arguments.forEach((argument) =>
-                    expression(argument.value),
-                );
-                break;
-            case "array":
-                value.elements.forEach((element) => expression(element.value));
-                break;
-            case "object":
-                value.fields.forEach(expression);
-                break;
-            case "unary":
-                expression(value.operand);
-                break;
-            case "binary":
-            case "logical":
-                expression(value.left);
-                expression(value.right);
-                break;
-            case "conditional":
-                expression(value.test);
-                expression(value.then);
-                expression(value.otherwise);
-                break;
-            case "assign":
-                place(value.target);
-                expression(value.value);
-                break;
-            case "update":
-                place(value.target);
-                break;
-            case "template":
-                value.values.forEach(expression);
-                break;
-            case "await":
-            case "view":
-                expression(value.value);
-                break;
-            case "sequence":
-                value.expressions.forEach(expression);
-                break;
-            case "constant":
-            case "local":
-            case "this":
-            case "closure":
-                break;
-        }
-    };
-    const statement = (value: IrStatement): void => {
-        switch (value.kind) {
-            case "expression":
-            case "throw":
-                expression(value.value);
-                break;
-            case "declare":
-                if (value.initializer) expression(value.initializer);
-                break;
-            case "block":
-            case "labeled":
-                block(value.body);
-                break;
-            case "if":
-                expression(value.test);
-                block(value.then);
-                if (value.otherwise) block(value.otherwise);
-                break;
-            case "loop":
-                if (value.test) expression(value.test);
-                if (value.update) expression(value.update);
-                block(value.body);
-                break;
-            case "for-of":
-                expression(value.iterable);
-                block(value.body);
-                break;
-            case "for-in":
-                expression(value.object);
-                block(value.body);
-                break;
-            case "switch":
-                expression(value.discriminant);
-                value.cases.forEach((clause) => {
-                    if (clause.test) expression(clause.test);
-                    block(clause.body);
-                });
-                break;
-            case "return":
-                if (value.value) expression(value.value);
-                break;
-            case "try":
-                block(value.body);
-                if (value.handler) block(value.handler);
-                if (value.finalizer) block(value.finalizer);
-                break;
-            case "break":
-            case "continue":
-                break;
-        }
-    };
-    const block = (value: IrBlock): void => value.statements.forEach(statement);
-    return { expression, block };
-}
-
-/** Visits a function's own expressions: its parameters' defaults and its body. */
-function walkFunction(
-    fn: IrFunction,
-    visit: (expression: IrExpression) => void,
-): void {
-    const walk = walker(visit);
-    for (const parameter of fn.parameters)
-        if (parameter.initializer) walk.expression(parameter.initializer);
-    walk.block(fn.body);
-}
-
 /** Whether evaluating the expression may write state (a call, an assignment). */
 function hasEffects(expression: IrExpression): boolean {
     let effects = false;
@@ -408,6 +261,8 @@ class ProgramEmitter {
     private readonly constructors = new Set<IrFunction>();
     /** The top level's own locals and the classes' statics, at namespace scope. */
     private readonly globals = new Set<IrLocal>();
+    /** The classes' statics: globals no declaration initializes. */
+    private readonly statics = new Set<IrLocal>();
     /** The functions taking a receiver: methods, functions reading `this`, and those passing it on. */
     private readonly withSelf = new Set<IrFunction>();
     /** The inline caches of the property and method access sites. */
@@ -429,7 +284,10 @@ class ProgramEmitter {
                 `construct_${cls.id}_${identifier(cls.name)}`,
             );
             if (cls.construct) this.constructors.add(cls.construct);
-            for (const local of cls.statics.values()) this.globals.add(local);
+            for (const local of cls.statics.values()) {
+                this.globals.add(local);
+                this.statics.add(local);
+            }
         }
         for (const fn of program.functions)
             this.functionNames.set(fn, `f${fn.id}_${identifier(fn.name)}`);
@@ -462,13 +320,14 @@ class ProgramEmitter {
             "",
             ...[...this.shapeNames].map(
                 ([layout, name]) =>
-                    `const bbl::ir::Shape& ${name} = bbl::ir::Shape::literal({${layout.fields
+                    `inline const bbl::ir::Shape& ${name} = bbl::ir::Shape::literal({${layout.fields
                         .map((field) => stringLiteral(field.name))
                         .join(", ")}});`,
             ),
-            ...[...this.globals].map(
-                (local) =>
-                    `${storedType(this.storage.representation(local))} ${this.localName(local)}{};`,
+            ...[...this.globals].map((local) =>
+                this.statics.has(local)
+                    ? `${storedType(this.storage.representation(local))} ${this.localName(local)}{};`
+                    : `bbl::ir::Binding<${storedType(this.storage.representation(local))}> ${this.localName(local)};`,
             ),
             ...this.caches,
             "",
@@ -524,7 +383,7 @@ class ProgramEmitter {
         const methods = [...cls.methods];
         return [
             ...methods.flatMap(([, method]) => this.methodThunk(method)),
-            `const bbl::ir::Class ${this.classNames.get(cls)!}{${stringLiteral(cls.name)}, ${
+            `inline const bbl::ir::Class ${this.classNames.get(cls)!}{${stringLiteral(cls.name)}, ${
                 cls.base ? `&${this.classNames.get(cls.base)!}` : "nullptr"
             }, {${methods
                 .map(
@@ -685,15 +544,19 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): string {
-        if (this.globals.has(local)) return this.localName(local);
+        const name = this.localName(local);
+        if (this.globals.has(local))
+            return this.statics.has(local)
+                ? name
+                : `${name}.ref(${stringLiteral(local.name)})`;
         if (!scope.visible.has(local))
             refuse(
                 node,
                 `'${local.name}' is read outside the functions that declare or capture it.`,
             );
         return this.celled(local)
-            ? `(*${this.localName(local)})`
-            : this.localName(local);
+            ? `${name}->ref(${stringLiteral(local.name)})`
+            : name;
     }
 
     private temporary(): string {
@@ -787,7 +650,7 @@ class ProgramEmitter {
     }
 
     private cellType(local: IrLocal): string {
-        return `bbl::js::Ref<${heldType(this.localHeld(local))}>`;
+        return `bbl::js::Ref<bbl::ir::Binding<${heldType(this.localHeld(local))}>>`;
     }
 
     /** A function's parameter list: its cells, its receiver, its parameters. */
@@ -839,14 +702,22 @@ class ProgramEmitter {
         });
     }
 
-    /** A local's declaration: an assignment for a global, a cell for a captured local. */
+    /**
+     * A local's declaration. A top-level binding (a global) and a captured
+     * local (a cell) are `bbl::ir::Binding`s, which a read before the
+     * declaration runs refuses: the global is initialized here, the cell
+     * created here, uninitialized where `value` is undefined (its block
+     * creates it, `block`).
+     */
     private declaration(local: IrLocal, value: string | undefined): string {
         const type = heldType(this.localHeld(local));
         const name = this.localName(local);
         if (this.globals.has(local))
-            return `${name} = ${value ?? `${type}{}`};`;
+            return this.statics.has(local)
+                ? `${name} = ${value ?? `${type}{}`};`
+                : `${name}.init(${value ?? `${type}{}`});`;
         if (this.celled(local))
-            return `auto ${name} = bbl::js::make_ref<${type}>(${value ?? `${type}{}`});`;
+            return `auto ${name} = bbl::js::make_ref<bbl::ir::Binding<${type}>>(${value ?? ""});`;
         return `[[maybe_unused]] ${type} ${name}${value === undefined ? "{}" : ` = ${value}`};`;
     }
 
@@ -886,10 +757,23 @@ class ProgramEmitter {
 
     // ── statements ────────────────────────────────────────────────────
 
+    /**
+     * A block's statements, the cells of the captured locals it declares
+     * created first: a closure may name a binding its block declares later,
+     * or its own (a recursive arrow), and a loop body's are fresh each turn.
+     */
     private block(block: IrBlock, scope: Scope): string[] {
-        return block.statements.flatMap((statement) =>
-            this.statement(statement, scope),
+        const cells = block.statements.flatMap((statement) =>
+            statement.kind === "declare" && this.celled(statement.local)
+                ? [this.declaration(statement.local, undefined)]
+                : [],
         );
+        return [
+            ...cells,
+            ...block.statements.flatMap((statement) =>
+                this.statement(statement, scope),
+            ),
+        ];
     }
 
     private braced(lines: readonly string[]): string[] {
@@ -902,19 +786,22 @@ class ProgramEmitter {
                 return [
                     `static_cast<void>(${this.expression(statement.value, undefined, scope)});`,
                 ];
-            case "declare":
-                return [
-                    this.declaration(
-                        statement.local,
-                        statement.initializer
-                            ? this.expression(
-                                  statement.initializer,
-                                  this.localHeld(statement.local),
-                                  scope,
-                              )
-                            : undefined,
-                    ),
-                ];
+            case "declare": {
+                const local = statement.local;
+                const value =
+                    statement.initializer &&
+                    this.expression(
+                        statement.initializer,
+                        this.localHeld(local),
+                        scope,
+                    );
+                // A captured local's cell is its block's (`block`).
+                if (this.celled(local))
+                    return [
+                        `${this.localName(local)}->init(${value ?? `${heldType(this.localHeld(local))}{}`});`,
+                    ];
+                return [this.declaration(local, value)];
+            }
             case "block":
                 return this.braced(this.block(statement.body, scope));
             case "if":
@@ -1274,6 +1161,24 @@ class ProgramEmitter {
         };
     }
 
+    /**
+     * The expression as it is naturally held, without the conversion to the
+     * representation its checked type gives: `typeof` inspects what the
+     * value is, which a narrowed type may not say.
+     */
+    private unconverted(expression: IrExpression, scope: Scope): Operand {
+        return {
+            ...this.natural(
+                expression,
+                held(this.storage.representation(expression)),
+                scope,
+            ),
+            node: expression.node,
+            effects: hasEffects(expression),
+            constant: isConstant(expression),
+        };
+    }
+
     private operand(expression: IrExpression, scope: Scope): Operand {
         return {
             ...this.spell(expression, scope),
@@ -1389,7 +1294,9 @@ class ProgramEmitter {
             case "unary":
                 return this.unary(
                     expression.operator,
-                    this.operand(expression.operand, scope),
+                    expression.operator === "typeof"
+                        ? this.unconverted(expression.operand, scope)
+                        : this.operand(expression.operand, scope),
                     node,
                 );
             case "binary":
@@ -2091,15 +1998,14 @@ class ProgramEmitter {
                 return `bbl::ir::Value(bbl::js::Array<bbl::ir::Value>(${values}.begin() + std::min<std::ptrdiff_t>(${index}, std::ssize(${values})), ${values}.end()))`;
             const kind = this.localHeld(parameter.local);
             const value = `bbl::ir::argument(${values}, ${index})`;
-            const unboxed = this.convert(
-                value,
-                "value",
-                kind,
-                parameter.local.declaration,
-            );
             return parameter.initializer
-                ? `(${value}.is<bbl::js::Undefined>() ? std::optional<${heldType(kind)}>() : std::optional<${heldType(kind)}>(${unboxed}))`
-                : unboxed;
+                ? `bbl::ir::present<${heldType(kind)}>(${value})`
+                : this.convert(
+                      value,
+                      "value",
+                      kind,
+                      parameter.local.declaration,
+                  );
         });
     }
 
@@ -2204,11 +2110,17 @@ class ProgramEmitter {
                 );
                 continue;
             }
-            const index = take(argument, kind);
+            // A defaulted parameter given a dynamic value takes its default where it is undefined.
+            const dynamic =
+                parameter.initializer !== undefined &&
+                held(this.storage.representation(argument.value)) === "value";
+            const index = take(argument, dynamic ? "value" : kind);
             slots.push((values) =>
-                parameter.initializer
-                    ? `std::optional<${type}>(${values[index]!})`
-                    : values[index]!,
+                !parameter.initializer
+                    ? values[index]!
+                    : dynamic
+                      ? `bbl::ir::present<${type}>(${values[index]!})`
+                      : `std::optional<${type}>(${values[index]!})`,
             );
         }
         for (const extra of args.slice(next)) {
@@ -2250,10 +2162,14 @@ class ProgramEmitter {
     ): Spelled {
         const node = expression.node;
         const callee = expression.callee;
-        if (expression.optional && callee.kind !== "value")
+        if (
+            expression.optional &&
+            callee.kind !== "value" &&
+            callee.kind !== "method"
+        )
             return refuse(
                 node,
-                "An optional call of a method or function is not spelled yet.",
+                "An optional call of a function or an intrinsic is not spelled yet.",
             );
         switch (callee.kind) {
             case "function": {
@@ -2296,12 +2212,43 @@ class ProgramEmitter {
                 }));
             }
             case "method": {
+                const receiverKind = this.storage.representation(
+                    callee.receiver,
+                ).kind;
+                // An array's or a string's own callable property is an element; any
+                // other member is the library's, which the frontend names as an intrinsic.
+                if (
+                    (receiverKind === "array" || receiverKind === "string") &&
+                    !/^(?:0|[1-9]\d*)$/.test(callee.name)
+                )
+                    return refuse(
+                        node,
+                        `The library method ${receiverKind === "array" ? "Array" : "String"}.prototype.${callee.name} is not spelled yet.`,
+                    );
                 const receiver = this.operand(callee.receiver, scope);
                 const operands = this.dynamicCallArguments(
                     expression.arguments,
                     scope,
                     node,
                 );
+                if (expression.optional) {
+                    // `o?.m()` and `o.m?.()`: undefined, the arguments unevaluated,
+                    // where the receiver or the method is null or undefined.
+                    const object = this.temporary();
+                    const method = this.temporary();
+                    const names = operands.map(() => this.temporary());
+                    return {
+                        cpp: `[&]() -> bbl::ir::Value { auto ${object} = ${this.boxed(receiver, node)}; if (bbl::ir::is_nullish(${object})) return bbl::ir::Value(); auto ${method} = bbl::ir::get(${object}, ${stringLiteral(callee.name)}, ${this.cache("PropertyCache")}); if (bbl::ir::is_nullish(${method})) return bbl::ir::Value(); ${operands
+                            .map(
+                                (operand, index) =>
+                                    `auto ${names[index]!} = ${operand.cpp};`,
+                            )
+                            .join(
+                                " ",
+                            )} return bbl::ir::call(${method}, ${object}, bbl::js::Array<bbl::ir::Value>{${names.join(", ")}}); }()`,
+                        held: "value",
+                    };
+                }
                 const cache = this.cache("MethodCache");
                 return this.sequenced(
                     [
@@ -2401,6 +2348,7 @@ class ProgramEmitter {
             convert: (operand, target) =>
                 this.convert(operand.cpp, operand.held, target, node),
             string: (operand) => this.stringOf(operand, node),
+            number: (operand) => this.numeric(operand, node),
             refuse: (message) => refuse(node, message),
         };
         const intrinsic = (

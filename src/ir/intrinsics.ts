@@ -39,6 +39,8 @@ export interface IntrinsicSpelling {
     convert(operand: IntrinsicOperand, held: Held): string;
     /** The operand's ToString. */
     string(operand: IntrinsicOperand): string;
+    /** The operand's ToNumber, as a library operation reads a number argument. */
+    number(operand: IntrinsicOperand): string;
     refuse(message: string): never;
 }
 
@@ -104,9 +106,7 @@ function mathRows(): [string, Speller][] {
             );
             return {
                 cpp: `static_cast<double>(${row.cpp(
-                    values.map((argument) =>
-                        spelling.convert(argument, "number"),
-                    ),
+                    values.map((argument) => spelling.number(argument)),
                     statics,
                 )})`,
                 held: "number",
@@ -115,10 +115,32 @@ function mathRows(): [string, Speller][] {
     ]);
 }
 
+/**
+ * How a library operation reads an argument: held as it is, or, for
+ * `"end"`, as a position whose undefined is the end (`endsWith`,
+ * `slice`'s end), which ToNumber's NaN is not.
+ */
+type Parameter = Held | "end";
+
+/** An argument as a library parameter takes it: a number by ToNumber. */
+function parameter(
+    spelling: IntrinsicSpelling,
+    argument: IntrinsicOperand,
+    held: Parameter,
+): string {
+    if (held === "end")
+        return argument.held === "value"
+            ? `bbl::ir::end_position(${spelling.convert(argument, "value")})`
+            : spelling.number(argument);
+    return held === "number"
+        ? spelling.number(argument)
+        : spelling.convert(argument, held);
+}
+
 /** A `String.prototype` method of the receiver, its arguments held as `parameters`. */
 function stringMethod(
     helper: string,
-    parameters: readonly Held[],
+    parameters: readonly Parameter[],
     required: number,
     result: Held,
 ): Speller {
@@ -129,7 +151,7 @@ function stringMethod(
             required,
             parameters.length,
         ).map((argument, index) =>
-            spelling.convert(argument, parameters[index]!),
+            parameter(spelling, argument, parameters[index]!),
         );
         return {
             cpp: `bbl::js::${helper}(${[receiver(call, spelling, "string"), ...values].join(", ")})`,
@@ -141,7 +163,7 @@ function stringMethod(
 /** An `Array.prototype` method over the receiver and dynamic arguments. */
 function arrayMethod(
     helper: string,
-    parameters: readonly Held[],
+    parameters: readonly Parameter[],
     required: number,
     result: Held,
 ): Speller {
@@ -152,7 +174,7 @@ function arrayMethod(
             required,
             parameters.length,
         ).map((argument, index) =>
-            spelling.convert(argument, parameters[index]!),
+            parameter(spelling, argument, parameters[index]!),
         );
         return {
             cpp: `bbl::ir::${helper}(${[receiver(call, spelling, "value"), ...values].join(", ")})`,
@@ -228,7 +250,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const [start, end] = plainArguments(call, spelling, 0, 2);
             return {
-                cpp: `bbl::ir::array_slice(${receiver(call, spelling, "value")}, ${start ? spelling.convert(start, "number") : "0.0"}, ${end ? spelling.convert(end, "number") : infinity})`,
+                cpp: `bbl::ir::array_slice(${receiver(call, spelling, "value")}, ${start ? spelling.number(start) : "0.0"}, ${end ? parameter(spelling, end, "end") : infinity})`,
                 held: "value",
             };
         },
@@ -247,7 +269,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ],
     [
         "String.prototype.lastIndexOf",
-        stringMethod("string_last_index_of", ["string", "number"], 1, "number"),
+        stringMethod("string_last_index_of", ["string", "end"], 1, "number"),
     ],
     [
         "String.prototype.includes",
@@ -259,7 +281,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ],
     [
         "String.prototype.endsWith",
-        stringMethod("string_ends_with", ["string", "number"], 1, "boolean"),
+        stringMethod("string_ends_with", ["string", "end"], 1, "boolean"),
     ],
     [
         "String.prototype.repeat",
@@ -297,7 +319,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const [start, end] = plainArguments(call, spelling, 0, 2);
             return {
-                cpp: `bbl::js::string_slice(${receiver(call, spelling, "string")}, ${start ? spelling.convert(start, "number") : "0.0"}, ${end ? spelling.convert(end, "number") : infinity})`,
+                cpp: `bbl::js::string_slice(${receiver(call, spelling, "string")}, ${start ? spelling.number(start) : "0.0"}, ${end ? parameter(spelling, end, "end") : infinity})`,
                 held: "string",
             };
         },
@@ -307,7 +329,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const [start, end] = plainArguments(call, spelling, 1, 2);
             return {
-                cpp: `bbl::js::string_substring(${receiver(call, spelling, "string")}, ${spelling.convert(start!, "number")}, ${end ? spelling.convert(end, "number") : infinity})`,
+                cpp: `bbl::js::string_substring(${receiver(call, spelling, "string")}, ${spelling.number(start!)}, ${end ? parameter(spelling, end, "end") : infinity})`,
                 held: "string",
             };
         },
@@ -317,7 +339,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const [length, fill] = plainArguments(call, spelling, 1, 2);
             return {
-                cpp: `bbl::js::string_${method === "padStart" ? "pad_start" : "pad_end"}(${receiver(call, spelling, "string")}, ${spelling.convert(length!, "number")}, ${fill ? spelling.convert(fill, "string") : 'std::string(" ")'})`,
+                cpp: `bbl::js::string_${method === "padStart" ? "pad_start" : "pad_end"}(${receiver(call, spelling, "string")}, ${spelling.number(length!)}, ${fill ? spelling.convert(fill, "string") : 'std::string(" ")'})`,
                 held: "string",
             };
         },
@@ -392,7 +414,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             return {
                 cpp: `bbl::ir::json_stringify(${[
                     spelling.convert(value!, "value"),
-                    ...(space ? [spelling.convert(space, "number")] : []),
+                    ...(space ? [spelling.number(space)] : []),
                 ].join(", ")})`,
                 held: "string",
             };

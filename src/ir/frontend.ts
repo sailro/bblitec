@@ -1307,7 +1307,15 @@ class Frontend {
     ): IrExpression {
         const target: IrPlace = {
             kind: "property",
-            object: this.at(node, { kind: "this" }),
+            // The receiver is the class's instance, whatever value `node` (a
+            // field's initializer, a parameter property) has.
+            object: this.at(
+                node,
+                { kind: "this" },
+                this.checker.getTypeAtLocation(
+                    ts.findAncestor(node, ts.isClassLike) ?? node,
+                ),
+            ),
             name,
         };
         return this.at(node, { kind: "assign", target, value });
@@ -1895,14 +1903,7 @@ class Frontend {
                       optional,
                   };
         }
-        if (optionalCall) {
-            if (declarations.some(ts.isMethodDeclaration))
-                this.fail(call, "an optional call of a method", member.name);
-            return {
-                callee: { kind: "value", value: this.expression(callee) },
-                optional: true,
-            };
-        }
+        // `o.m?.()` keeps `o` as the receiver, as `o.m()` does.
         return {
             callee: {
                 kind: "method",

@@ -12,6 +12,7 @@ import type {
     IrExpression,
     IrFunction,
     IrLayout,
+    IrLocal,
     IrPlace,
     IrProgram,
     IrRepresentation,
@@ -19,6 +20,14 @@ import type {
     IrStorage,
     IrStored,
 } from "./model.js";
+import { walkFunction } from "./walk.js";
+
+/** Whether a representation holds its value unboxed. */
+function unboxed(representation: IrRepresentation): boolean {
+    return ["number", "string", "boolean", "bigint"].includes(
+        representation.kind,
+    );
+}
 
 /**
  * What a value can be, as the analysis tracks it: an object of a layout, a
@@ -558,24 +567,103 @@ export function analyzeStorage(
               ? fields.get(`${value.layout.id}.${value.field.name}`)
               : nodes.get(value);
 
+    const representation = (value: IrStored): IrRepresentation => {
+        if ("body" in value)
+            return {
+                kind: "function",
+                parameters: value.parameters.map((parameter) =>
+                    representationOf(checker, parameter.local.type),
+                ),
+                result: representationOf(checker, value.returnType),
+                absent: "none",
+            };
+        if ("layout" in value && "field" in value)
+            return representationOf(checker, value.field.type);
+        if (!("kind" in value))
+            return unchecked.has(value)
+                ? { kind: "dynamic" }
+                : representationOf(checker, value.type);
+        // A view (`!`, `as`) has no run-time effect: it holds its value as the value is held.
+        if (value.kind === "view") return representation(value.value);
+        const checked = representationOf(checker, value.type);
+        return unboxed(checked) && mayBeUnchecked(value)
+            ? { kind: "dynamic" }
+            : checked;
+    };
+
+    /**
+     * Whether an expression may be the undefined of an unchecked read
+     * whatever its checked type says: an element read past the end, an
+     * optional chain that stops, an index signature's missing key, and
+     * what passes them on (`??`'s and `||`'s right side, `&&`, a
+     * conditional's arms, an assignment, a local holding one). Such a
+     * value is never held unboxed.
+     */
+    const mayBeUnchecked = (value: IrExpression): boolean => {
+        const forced = (part: IrExpression): boolean =>
+            representation(part).kind === "dynamic" &&
+            unboxed(representationOf(checker, part.type));
+        switch (value.kind) {
+            case "element":
+                return true;
+            case "property":
+            case "call":
+                return value.optional;
+            case "local":
+                return unchecked.has(value.local);
+            case "logical":
+                return (
+                    forced(value.right) ||
+                    (value.operator === "&&" && forced(value.left))
+                );
+            case "conditional":
+                return forced(value.then) || forced(value.otherwise);
+            case "assign":
+                return value.operator === undefined && forced(value.value);
+            case "sequence": {
+                const last = value.expressions.at(-1);
+                return last !== undefined && forced(last);
+            }
+            default:
+                return false;
+        }
+    };
+
+    // The locals an unchecked value may be stored in, to a fixed point.
+    const unchecked = new Set<IrLocal>();
+    const stores: [IrLocal, IrExpression][] = [];
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (
+                    expression.kind === "assign" &&
+                    expression.operator === undefined &&
+                    (expression.target.kind === "local" ||
+                        expression.target.kind === "static")
+                )
+                    stores.push([expression.target.local, expression.value]);
+            },
+            (statement) => {
+                if (statement.kind === "declare" && statement.initializer)
+                    stores.push([statement.local, statement.initializer]);
+            },
+        );
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const [local, value] of stores)
+            if (
+                !unchecked.has(local) &&
+                unboxed(representationOf(checker, local.type)) &&
+                representation(value).kind === "dynamic" &&
+                unboxed(representationOf(checker, value.type))
+            ) {
+                unchecked.add(local);
+                changed = true;
+            }
+    }
     return {
-        representation: (value) => {
-            if ("body" in value)
-                return {
-                    kind: "function",
-                    parameters: value.parameters.map((parameter) =>
-                        representationOf(checker, parameter.local.type),
-                    ),
-                    result: representationOf(checker, value.returnType),
-                    absent: "none",
-                };
-            return representationOf(
-                checker,
-                "layout" in value && "field" in value
-                    ? value.field.type
-                    : value.type,
-            );
-        },
+        representation,
         layouts: (value) =>
             [...(storedNode(value)?.values ?? [])]
                 .filter(isLayout)

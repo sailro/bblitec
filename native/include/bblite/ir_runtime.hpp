@@ -120,6 +120,34 @@ private:
     Storage storage_;
 };
 
+/**
+ * A `let`, `const` or class binding a closure or a function may read before
+ * its declaration runs: reading or writing it then is JavaScript's
+ * ReferenceError (its temporal dead zone).
+ */
+template <typename T> class Binding {
+public:
+    Binding() = default;
+    explicit Binding(T value) : value_(std::move(value)), initialized_(true) {}
+    /** The bound value, to read or to write. */
+    [[nodiscard]] T& ref(const char* name) {
+        if (!initialized_)
+            throw js::NamedError("ReferenceError",
+                                 std::string("Cannot access '") + name + "' before initialization");
+        return value_;
+    }
+    /** The declaration's run: the binding's first value. */
+    void init(T value) {
+        value_ = std::move(value);
+        initialized_ = true;
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(value_); }
+
+private:
+    T value_{};
+    bool initialized_ = false;
+};
+
 // ── shapes, classes, objects ─────────────────────────────────────────
 
 /** A method of a class, called with the receiver and the arguments as dynamic values. */
@@ -335,6 +363,19 @@ template <typename T> [[nodiscard]] T unbox(const Value& value) {
                            " holds a " + type_name(value) + ".");
 }
 
+/** A defaulted parameter's argument: absent where it is undefined, else held as `T`. */
+template <typename T> [[nodiscard]] std::optional<T> present(const Value& value) {
+    if (value.is<Undefined>())
+        return std::nullopt;
+    if constexpr (std::is_same_v<T, Value>)
+        return value;
+    else
+        return unbox<T>(value);
+}
+
+/** A library position argument whose undefined is the end (`endsWith`, `slice`'s end). */
+[[nodiscard]] inline double end_position(const Value& value);
+
 /** The argument at `index` of a dynamic call; undefined past the given ones. */
 [[nodiscard]] inline Value argument(const Array<Value>& arguments, std::size_t index) {
     return index < arguments.size() ? arguments[index] : Value();
@@ -449,6 +490,10 @@ namespace detail {
 [[nodiscard]] inline std::string to_string(double value) { return js::number_to_string(value); }
 [[nodiscard]] inline std::string to_string(bool value) { return value ? "true" : "false"; }
 [[nodiscard]] inline std::string to_string(const BigInt& value) { return value.to_string(); }
+
+[[nodiscard]] inline double end_position(const Value& value) {
+    return value.is<Undefined>() ? std::numeric_limits<double>::infinity() : to_number(value);
+}
 
 namespace detail {
 /** A ToPrimitive operand of `+` and the relational operators: objects read as strings. */
@@ -701,6 +746,17 @@ inline void set(const Value& object, std::string_view key, const Value& value,
             detail::store_element(*values, static_cast<double>(*index), value);
             return;
         }
+        if (key == "length") {
+            // Shrinking drops the tail; growing would leave holes.
+            const auto length = js::array_length_value(to_number(value));
+            if (length > values->size())
+                throw Unsupported(
+                    "Growing an array through its length leaves holes, which its storage does not "
+                    "represent.");
+            auto storage = *values;
+            storage.resize(length);
+            return;
+        }
         throw Unsupported("Setting '" + std::string(key) + "' on an array is not represented.");
     }
     throw js::NamedError("TypeError", "Cannot create property '" + std::string(key) + "' on " +
@@ -783,10 +839,9 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
             return cache.thunk(object, std::move(arguments));
         return call(target.slots[cache.slot], object, std::move(arguments));
     }
-    if (is_nullish(object))
-        detail::nullish_property(object, key, "read");
-    throw Unsupported("A method call of '" + std::string(key) + "' on a " + type_name(object) +
-                      " is an intrinsic, not a property.");
+    // Another receiver's property (an array's element) is read, then called with it as `this`.
+    PropertyCache property;
+    return call(get(object, key, property), object, std::move(arguments));
 }
 
 // ── arrays ────────────────────────────────────────────────────────────
@@ -839,7 +894,9 @@ template <typename Visit> void each_element(const Value& array, Visit visit) {
 }
 } // namespace detail
 
-[[nodiscard]] inline Value array_map(const Value& array, const Value& callback) {
+// The array and the callback are the call's arguments, held as they were passed:
+// the callback may reassign the bindings they were read from.
+[[nodiscard]] inline Value array_map(const Value array, const Value callback) {
     Array<Value> result;
     detail::each_element(array, [&](const Value&, Array<Value> arguments) {
         result.push_back(call(callback, Value(), std::move(arguments)));
@@ -847,7 +904,7 @@ template <typename Visit> void each_element(const Value& array, Visit visit) {
     return Value(std::move(result));
 }
 
-[[nodiscard]] inline Value array_filter(const Value& array, const Value& callback) {
+[[nodiscard]] inline Value array_filter(const Value array, const Value callback) {
     Array<Value> result;
     detail::each_element(array, [&](const Value& element, Array<Value> arguments) {
         if (truthy(call(callback, Value(), std::move(arguments))))
@@ -856,7 +913,7 @@ template <typename Visit> void each_element(const Value& array, Visit visit) {
     return Value(std::move(result));
 }
 
-inline void array_for_each(const Value& array, const Value& callback) {
+inline void array_for_each(const Value array, const Value callback) {
     detail::each_element(array, [&](const Value&, Array<Value> arguments) {
         static_cast<void>(call(callback, Value(), std::move(arguments)));
     });
@@ -1404,3 +1461,7 @@ template <typename Entry> [[nodiscard]] int run(Entry entry) {
 }
 
 } // namespace bbl::ir
+namespace bbl::js::gc {
+/** A binding owns an edge exactly when its value can. */
+template <typename T> struct Traceable<ir::Binding<T>> : Traceable<T> {};
+} // namespace bbl::js::gc

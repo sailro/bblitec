@@ -113,7 +113,7 @@ const error = new Error("e");
             "  declare doubled#2 = call(intrinsic(Array.prototype.filter, call(intrinsic(Array.prototype.map, local(xs#1)), local(twice#0))), closure(anonymous@3))",
             '  call(intrinsic(console.log), call(intrinsic(Array.prototype.join, local(doubled#2)), constant(",")), call(intrinsic(Math.floor), constant(1.5)), constant(3.141592653589793), call(intrinsic(String.prototype.toUpperCase, constant("a"))), call(intrinsic(JSON.stringify), local(xs#1)), call(intrinsic(Object.keys), object(L0, a: constant(1))))',
             "  call(method(local(holder#3), run), constant(1))",
-            "  call?(value(property(local(maybe#4), run)))",
+            "  call?(method(local(maybe#4), run))",
             "  call(value(local(twice#0)), constant(3))",
             '  declare error#5 = new-intrinsic(Error, constant("e"))',
             "function add@1(a#6: number, b#7: number = constant(1), ...more#8: number[]) -> number",
