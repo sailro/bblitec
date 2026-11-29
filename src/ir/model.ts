@@ -231,7 +231,18 @@ export type IrCallee =
           readonly optional: boolean;
       }
     /** The base class's constructor, from a derived constructor. */
-    | { readonly kind: "super"; readonly class: IrClass };
+    | { readonly kind: "super"; readonly class: IrClass }
+    /**
+     * `super.name(...)` in a method or constructor: the method `name` of
+     * `class` (the calling member's class's base) or of the nearest class
+     * it extends that has one, called on `receiver`, the caller's `this`.
+     */
+    | {
+          readonly kind: "super-method";
+          readonly class: IrClass;
+          readonly name: string;
+          readonly receiver: IrExpression;
+      };
 
 interface IrNode {
     /** The source this expression lowers. */

@@ -280,6 +280,8 @@ function callee(target: IrCallee): string {
             return `intrinsic${target.optional ? "?" : ""}(${target.name}${target.receiver ? `, ${expression(target.receiver)}` : ""})`;
         case "super":
             return `super(${className(target.class)})`;
+        case "super-method":
+            return `super-method(${className(target.class)}, ${target.name}, ${expression(target.receiver)})`;
     }
 }
 

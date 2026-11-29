@@ -364,6 +364,25 @@ const e = (maybe?.n)?.toString();
     );
 });
 
+test("lowers static blocks and super method calls", () => {
+    assertLines(
+        lowered(`class Base { describe(): string { return "base"; } }
+class Derived extends Base {
+    static count = 0;
+    static { this.count = 2; }
+    describe(): string { const inner = () => super.describe(); return inner() + super.describe(); }
+}
+new Derived().describe();
+`),
+        [
+            "  block",
+            "    assign(static(Derived.count#0), constant(2))",
+            "  return binary(+, call(value(local(inner#2))), call(super-method(Base:c0, describe, this)))",
+            "  return call(super-method(Base:c0, describe, local(this#3)))",
+        ],
+    );
+});
+
 test("lowers async functions and awaits, the entry's top-level await included", () => {
     assertLines(
         lowered(`async function load(): Promise<number> {
@@ -476,8 +495,8 @@ test("refuses what it does not lower, at the construct's site", () => {
             11,
         ],
         [
-            "class A { m(): number { return 1; } }\nclass B extends A { m(): number { return super.m(); } }",
-            "a `super` method call",
+            "class A { m(): number { return 1; } }\nclass B extends A { m(): number { return super.m.length; } }",
+            "a `super` member access",
             2,
             42,
         ],

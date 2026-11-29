@@ -31,6 +31,7 @@ import {
     isGeneratorFunction,
     isGroupingParentheses,
     isMemberAccess,
+    type MemberAccess,
     isSuspensionPoint,
     isTypeOnlyWrapper,
     isUpdateExpression,
@@ -1162,11 +1163,16 @@ class Frontend {
                 accessor[ts.isGetAccessorDeclaration(member) ? "get" : "set"] =
                     this.functionOf(member, irClass);
                 accessors.set(key, accessor);
-            } else if (ts.isClassStaticBlockDeclaration(member)) {
-                this.fail(member, "a class static block");
             }
         }
+        // Static fields and blocks run in declaration order, `this` the class.
         for (const member of declaration.members) {
+            if (ts.isClassStaticBlockDeclaration(member)) {
+                const statements: IrStatement[] = [];
+                this.statementList(member.body.statements, statements, true);
+                out.push({ kind: "block", body: { statements } });
+                continue;
+            }
             if (
                 !ts.isPropertyDeclaration(member) ||
                 !isStaticMember(member) ||
@@ -1356,18 +1362,28 @@ class Frontend {
         return this.at(node, { kind: "assign", target, value });
     }
 
+    /** The class a static initializer's or static block's `this` (or `super`) is, if it is in one. */
+    private staticThisClass(node: ts.Node): IrClass | undefined {
+        const member = thisMember(node);
+        if (
+            !member ||
+            !ts.isClassLike(member.parent) ||
+            !(
+                ts.isClassStaticBlockDeclaration(member) ||
+                (ts.isPropertyDeclaration(member) && isStaticMember(member))
+            )
+        )
+            return undefined;
+        const irClass = this.classesByDeclaration.get(member.parent);
+        if (!irClass) this.fail(node, "a class used before its declaration");
+        return irClass;
+    }
+
     /** The program class an expression names (`Point` in `Point.origin`), if it names one. */
     private namedClass(expression: ts.Expression): IrClass | undefined {
         const node = unwrapExpression(expression);
-        if (node.kind === ts.SyntaxKind.ThisKeyword) {
-            const member = thisMember(node);
-            return member &&
-                ts.isPropertyDeclaration(member) &&
-                isStaticMember(member) &&
-                ts.isClassLike(member.parent)
-                ? this.classesByDeclaration.get(member.parent)
-                : undefined;
-        }
+        if (node.kind === ts.SyntaxKind.ThisKeyword)
+            return this.staticThisClass(node);
         if (!ts.isIdentifier(node)) return undefined;
         const declaration = resolvedSymbol(
             this.checker,
@@ -1587,17 +1603,8 @@ class Frontend {
     private thisExpression(node: ts.Node): IrExpression {
         const member = thisMember(node);
         if (!member) this.fail(node, "`this` at a module's top level");
-        // A static initializer's `this` is its class.
-        if (
-            ts.isPropertyDeclaration(member) &&
-            isStaticMember(member) &&
-            ts.isClassLike(member.parent)
-        ) {
-            const irClass = this.classesByDeclaration.get(member.parent);
-            if (!irClass)
-                this.fail(node, "a class used before its declaration");
-            return this.at(node, { kind: "class", class: irClass });
-        }
+        const irClass = this.staticThisClass(node);
+        if (irClass) return this.at(node, { kind: "class", class: irClass });
         const owner = this.thisStates.get(member);
         if (!owner) this.fail(node, "`this` in a static method");
         if (owner === this.current) return this.at(node, { kind: "this" });
@@ -2008,7 +2015,7 @@ class Frontend {
                 optional,
             };
         if (callee.expression.kind === ts.SyntaxKind.SuperKeyword)
-            this.fail(callee, "a `super` method call");
+            return { callee: this.superMethod(callee), optional };
         const receiverOptional = callee.questionDotToken !== undefined;
         const statics = libraryStaticMember(this.checker, callee);
         if (statics)
@@ -2077,6 +2084,34 @@ class Frontend {
                 optional: receiverOptional,
             },
             optional,
+        };
+    }
+
+    /** `super.m` called in an instance member: its class's base's `m`, on `this`. */
+    private superMethod(callee: MemberAccess): IrCallee {
+        const member = thisMember(callee);
+        const owner =
+            member &&
+            ts.isClassLike(member.parent) &&
+            !(ts.isClassElement(member) && isStaticMember(member))
+                ? this.classesByDeclaration.get(member.parent)?.base
+                : undefined;
+        if (!owner)
+            this.fail(
+                callee,
+                "a `super` method call outside an instance member",
+            );
+        const name = namedMember(this.checker, callee)?.name;
+        if (name === undefined)
+            this.fail(
+                callee,
+                "a `super` method call through a key only the run time knows",
+            );
+        return {
+            kind: "super-method",
+            class: owner,
+            name,
+            receiver: this.thisExpression(callee.expression),
         };
     }
 
