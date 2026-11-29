@@ -1,0 +1,664 @@
+import ts from "typescript";
+import { arrayElementType } from "../compiler/type-facts.js";
+import type {
+    IrArgument,
+    IrBlock,
+    IrCallee,
+    IrExpression,
+    IrFunction,
+    IrLayout,
+    IrPlace,
+    IrProgram,
+    IrRepresentation,
+    IrStatement,
+    IrStorage,
+    IrStored,
+} from "./model.js";
+
+/**
+ * What a value can be, as the analysis tracks it: an object of a layout, a
+ * function the program defines, or an array created at a site.
+ */
+type Allocation = IrLayout | IrFunction | ArraySite;
+
+/** An array the program creates: a literal, or an intrinsic's result. */
+interface ArraySite {
+    readonly kind: "array-site";
+    readonly node: ts.Node;
+    readonly element: FlowNode;
+}
+
+/**
+ * A set of allocations that flow into one place, and the constraints that
+ * fire when it grows: copies into other nodes, and the property, element and
+ * call rules that read what the set holds.
+ */
+class FlowNode {
+    readonly values = new Set<Allocation>();
+    readonly targets = new Set<FlowNode>();
+    readonly rules: ((value: Allocation) => void)[] = [];
+}
+
+/**
+ * Decides, for the whole program, which allocations each value, local,
+ * field, return and array element can hold (an inclusion-based flow
+ * analysis over the IR, to a fixed point), and how emission holds each
+ * value (`IrRepresentation`, from its checked type). The analysis only
+ * narrows: a view several layouts reach is spelled with a switch on the
+ * layout id, one it cannot follow (an intrinsic's object result, `any`)
+ * is `dynamic`.
+ */
+export function analyzeStorage(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): IrStorage {
+    const nodes = new Map<object, FlowNode>();
+    const fields = new Map<string, FlowNode>();
+    const returns = new Map<IrFunction, FlowNode>();
+    const receivers = new Map<IrFunction, FlowNode>();
+    const sites = new Map<ts.Node, ArraySite>();
+    const pending: [FlowNode, Allocation][] = [];
+
+    const node = (key: object): FlowNode => {
+        let found = nodes.get(key);
+        if (!found) nodes.set(key, (found = new FlowNode()));
+        return found;
+    };
+    const field = (layout: IrLayout, name: string): FlowNode => {
+        const key = `${layout.id}.${name}`;
+        let found = fields.get(key);
+        if (!found) fields.set(key, (found = new FlowNode()));
+        return found;
+    };
+    const returned = (fn: IrFunction): FlowNode => {
+        let found = returns.get(fn);
+        if (!found) returns.set(fn, (found = new FlowNode()));
+        return found;
+    };
+    const receiver = (fn: IrFunction): FlowNode => {
+        let found = receivers.get(fn);
+        if (!found) receivers.set(fn, (found = new FlowNode()));
+        return found;
+    };
+    const arraySite = (at: ts.Node): ArraySite => {
+        let found = sites.get(at);
+        if (!found)
+            sites.set(
+                at,
+                (found = {
+                    kind: "array-site",
+                    node: at,
+                    element: new FlowNode(),
+                }),
+            );
+        return found;
+    };
+    const add = (into: FlowNode, value: Allocation): void => {
+        if (into.values.has(value)) return;
+        into.values.add(value);
+        pending.push([into, value]);
+    };
+    const flow = (from: FlowNode, into: FlowNode): void => {
+        if (from === into || from.targets.has(into)) return;
+        from.targets.add(into);
+        for (const value of from.values) add(into, value);
+    };
+    const rule = (on: FlowNode, fire: (value: Allocation) => void): void => {
+        on.rules.push(fire);
+        for (const value of [...on.values]) fire(value);
+    };
+    const isLayout = (value: Allocation): value is IrLayout =>
+        "fields" in value;
+    const isFunction = (value: Allocation): value is IrFunction =>
+        "body" in value;
+    const isArraySite = (value: Allocation): value is ArraySite =>
+        "kind" in value && value.kind === "array-site";
+
+    /** The method `name` objects of `layout` call: their class's, or a base class's. */
+    const method = (layout: IrLayout, name: string): IrFunction | undefined => {
+        for (let owner = layout.class; owner; owner = owner.base) {
+            const found = owner.methods.get(name);
+            if (found) return found;
+        }
+        return undefined;
+    };
+
+    /** Binds a call's arguments to `fn`'s parameters and its result to `result`. */
+    const call = (
+        fn: IrFunction,
+        args: readonly FlowNode[],
+        result: FlowNode,
+        self?: FlowNode,
+    ): void => {
+        fn.parameters.forEach((parameter, index) => {
+            const into = node(parameter.local);
+            if (parameter.rest) {
+                const rest = arraySite(parameter.local.declaration);
+                add(into, rest);
+                for (const arg of args.slice(index)) flow(arg, rest.element);
+            } else if (args[index]) flow(args[index], into);
+        });
+        flow(returned(fn), result);
+        if (self) flow(self, receiver(fn));
+    };
+
+    const argumentNodes = (args: readonly IrArgument[]): FlowNode[] =>
+        args.map((arg) => {
+            const value = expression(arg.value);
+            if (!arg.spread) return value;
+            // A spread hands on its array's elements.
+            const elements = new FlowNode();
+            rule(value, (allocation) => {
+                if (isArraySite(allocation)) flow(allocation.element, elements);
+            });
+            return elements;
+        });
+
+    /** The node of a place's current value, and how to store into it. */
+    const place = (target: IrPlace, fn: IrFunction): FlowNode => {
+        switch (target.kind) {
+            case "local":
+            case "static":
+                return node(target.local);
+            case "property": {
+                const into = new FlowNode();
+                const object = expression(target.object, fn);
+                rule(object, (allocation) => {
+                    if (isLayout(allocation)) {
+                        const slot = field(allocation, target.name);
+                        flow(into, slot);
+                        flow(slot, into);
+                    }
+                });
+                return into;
+            }
+            case "element": {
+                const into = new FlowNode();
+                expression(target.index, fn);
+                const object = expression(target.object, fn);
+                rule(object, (allocation) => {
+                    if (isArraySite(allocation)) {
+                        flow(into, allocation.element);
+                        flow(allocation.element, into);
+                    }
+                });
+                return into;
+            }
+        }
+    };
+
+    let current: IrFunction = program.entry;
+
+    function expression(
+        value: IrExpression,
+        fn: IrFunction = current,
+    ): FlowNode {
+        const result = node(value);
+        switch (value.kind) {
+            case "constant":
+                break;
+            case "local":
+                flow(node(value.local), result);
+                break;
+            case "this":
+                flow(receiver(fn), result);
+                break;
+            case "property": {
+                const object = expression(value.object, fn);
+                rule(object, (allocation) => {
+                    if (isLayout(allocation))
+                        flow(field(allocation, value.name), result);
+                });
+                break;
+            }
+            case "element": {
+                expression(value.index, fn);
+                const object = expression(value.object, fn);
+                rule(object, (allocation) => {
+                    if (isArraySite(allocation))
+                        flow(allocation.element, result);
+                });
+                break;
+            }
+            case "call":
+                callee(
+                    value.callee,
+                    argumentNodes(value.arguments),
+                    result,
+                    value,
+                    fn,
+                );
+                break;
+            case "new": {
+                add(result, value.class.layout);
+                const construct = value.class.construct;
+                if (construct)
+                    call(
+                        construct,
+                        argumentNodes(value.arguments),
+                        new FlowNode(),
+                        result,
+                    );
+                break;
+            }
+            case "object":
+                add(result, value.layout);
+                value.layout.fields.forEach((slot, index) =>
+                    flow(
+                        expression(value.fields[index]!, fn),
+                        field(value.layout, slot.name),
+                    ),
+                );
+                break;
+            case "array": {
+                const site = arraySite(value.node);
+                add(result, site);
+                for (const element of argumentNodes(value.elements))
+                    flow(element, site.element);
+                break;
+            }
+            case "closure":
+                add(result, value.function);
+                break;
+            case "unary":
+                expression(value.operand, fn);
+                break;
+            case "binary":
+                expression(value.left, fn);
+                expression(value.right, fn);
+                break;
+            case "logical":
+                flow(expression(value.left, fn), result);
+                flow(expression(value.right, fn), result);
+                break;
+            case "conditional":
+                expression(value.test, fn);
+                flow(expression(value.then, fn), result);
+                flow(expression(value.otherwise, fn), result);
+                break;
+            case "assign": {
+                const into = place(value.target, fn);
+                const stored = expression(value.value, fn);
+                flow(stored, into);
+                flow(into, result);
+                break;
+            }
+            case "update":
+                place(value.target, fn);
+                break;
+            case "template":
+                for (const part of value.values) expression(part, fn);
+                break;
+            case "await":
+            case "view":
+                flow(expression(value.value, fn), result);
+                break;
+            case "sequence": {
+                let last: FlowNode | undefined;
+                for (const part of value.expressions)
+                    last = expression(part, fn);
+                if (last) flow(last, result);
+                break;
+            }
+        }
+        return result;
+    }
+
+    function callee(
+        target: IrCallee,
+        args: readonly FlowNode[],
+        result: FlowNode,
+        at: IrExpression,
+        fn: IrFunction,
+    ): void {
+        switch (target.kind) {
+            case "function":
+                call(target.function, args, result);
+                return;
+            case "super":
+                if (target.class.construct)
+                    call(
+                        target.class.construct,
+                        args,
+                        new FlowNode(),
+                        receiver(fn),
+                    );
+                return;
+            case "value": {
+                const value = expression(target.value, fn);
+                rule(value, (allocation) => {
+                    if (isFunction(allocation)) call(allocation, args, result);
+                });
+                return;
+            }
+            case "method": {
+                const object = expression(target.receiver, fn);
+                rule(object, (allocation) => {
+                    if (!isLayout(allocation)) return;
+                    const found = method(allocation, target.name);
+                    if (found) {
+                        call(found, args, result, object);
+                        return;
+                    }
+                    // A field holding a function, called as a method.
+                    rule(field(allocation, target.name), (held) => {
+                        if (isFunction(held)) call(held, args, result, object);
+                    });
+                });
+                return;
+            }
+            case "intrinsic":
+                intrinsic(target.name, target.receiver, args, result, at, fn);
+                return;
+        }
+    }
+
+    /**
+     * The flows of the library operations the frontend names: an array's
+     * elements through its methods and their callbacks. Every other
+     * intrinsic's result holds no program allocation.
+     */
+    function intrinsic(
+        name: string,
+        receiverValue: IrExpression | undefined,
+        args: readonly FlowNode[],
+        result: FlowNode,
+        at: IrExpression,
+        fn: IrFunction,
+    ): void {
+        const self = receiverValue && expression(receiverValue, fn);
+        const elements = (each: (element: FlowNode) => void): void => {
+            if (self)
+                rule(self, (allocation) => {
+                    if (isArraySite(allocation)) each(allocation.element);
+                });
+        };
+        const callback = (
+            index: number,
+            parameters: readonly FlowNode[],
+            callbackResult: FlowNode,
+        ): void => {
+            const value = args[index];
+            if (value)
+                rule(value, (allocation) => {
+                    if (isFunction(allocation))
+                        call(allocation, parameters, callbackResult);
+                });
+        };
+        switch (name) {
+            case "Array.prototype.push":
+            case "Array.prototype.unshift":
+                elements((element) => {
+                    for (const arg of args) flow(arg, element);
+                });
+                return;
+            case "Array.prototype.pop":
+            case "Array.prototype.shift":
+            case "Array.prototype.at":
+            case "Array.prototype.find":
+            case "Array.prototype.findLast":
+                elements((element) => flow(element, result));
+                if (name.startsWith("Array.prototype.find"))
+                    elements((element) =>
+                        callback(0, [element], new FlowNode()),
+                    );
+                return;
+            case "Array.prototype.forEach":
+            case "Array.prototype.some":
+            case "Array.prototype.every":
+            case "Array.prototype.findIndex":
+                elements((element) => callback(0, [element], new FlowNode()));
+                return;
+            case "Array.prototype.filter":
+            case "Array.prototype.slice":
+            case "Array.prototype.concat":
+            case "Array.prototype.reverse":
+            case "Array.prototype.sort": {
+                const site = arraySite(at.node);
+                add(result, site);
+                elements((element) => {
+                    flow(element, site.element);
+                    if (
+                        name === "Array.prototype.filter" ||
+                        name === "Array.prototype.sort"
+                    )
+                        callback(0, [element, element], new FlowNode());
+                });
+                if (name === "Array.prototype.concat")
+                    for (const arg of args)
+                        rule(arg, (allocation) => {
+                            if (isArraySite(allocation))
+                                flow(allocation.element, site.element);
+                        });
+                return;
+            }
+            case "Array.prototype.map": {
+                const site = arraySite(at.node);
+                add(result, site);
+                elements((element) => callback(0, [element], site.element));
+                return;
+            }
+            case "Array.prototype.reduce": {
+                const accumulator = new FlowNode();
+                if (args[1]) flow(args[1], accumulator);
+                elements((element) => {
+                    flow(element, accumulator);
+                    callback(0, [accumulator, element], accumulator);
+                });
+                flow(accumulator, result);
+                return;
+            }
+            default:
+                return;
+        }
+    }
+
+    function block(body: IrBlock, fn: IrFunction): void {
+        for (const statement of body.statements) statementFlows(statement, fn);
+    }
+
+    function statementFlows(statement: IrStatement, fn: IrFunction): void {
+        switch (statement.kind) {
+            case "expression":
+                expression(statement.value, fn);
+                return;
+            case "declare":
+                if (statement.initializer)
+                    flow(
+                        expression(statement.initializer, fn),
+                        node(statement.local),
+                    );
+                return;
+            case "block":
+            case "labeled":
+                block(statement.body, fn);
+                return;
+            case "if":
+                expression(statement.test, fn);
+                block(statement.then, fn);
+                if (statement.otherwise) block(statement.otherwise, fn);
+                return;
+            case "loop":
+                if (statement.test) expression(statement.test, fn);
+                if (statement.update) expression(statement.update, fn);
+                block(statement.body, fn);
+                return;
+            case "for-of": {
+                const iterable = expression(statement.iterable, fn);
+                const local = node(statement.local);
+                rule(iterable, (allocation) => {
+                    if (isArraySite(allocation))
+                        flow(allocation.element, local);
+                });
+                block(statement.body, fn);
+                return;
+            }
+            case "for-in":
+                expression(statement.object, fn);
+                block(statement.body, fn);
+                return;
+            case "switch":
+                expression(statement.discriminant, fn);
+                for (const each of statement.cases) {
+                    if (each.test) expression(each.test, fn);
+                    block(each.body, fn);
+                }
+                return;
+            case "break":
+            case "continue":
+                return;
+            case "return":
+                if (statement.value)
+                    flow(expression(statement.value, fn), returned(fn));
+                return;
+            case "throw":
+                expression(statement.value, fn);
+                return;
+            case "try":
+                block(statement.body, fn);
+                if (statement.handler) block(statement.handler, fn);
+                if (statement.finalizer) block(statement.finalizer, fn);
+                return;
+        }
+    }
+
+    for (const fn of program.functions) {
+        current = fn;
+        for (const parameter of fn.parameters)
+            if (parameter.initializer)
+                flow(
+                    expression(parameter.initializer, fn),
+                    node(parameter.local),
+                );
+        block(fn.body, fn);
+    }
+    // To the fixed point: each allocation a node gains fires its rules and
+    // reaches its targets once.
+    for (let next = pending.pop(); next; next = pending.pop()) {
+        const [at, value] = next;
+        for (const target of at.targets) add(target, value);
+        for (const fire of at.rules) fire(value);
+    }
+
+    const storedNode = (value: IrStored): FlowNode | undefined =>
+        "layout" in value && "field" in value
+            ? fields.get(`${value.layout.id}.${value.field.name}`)
+            : nodes.get(value);
+    const storedType = (value: IrStored): ts.Type =>
+        "layout" in value && "field" in value ? value.field.type : value.type;
+
+    return {
+        representation: (value) => representationOf(checker, storedType(value)),
+        layouts: (value) =>
+            [...(storedNode(value)?.values ?? [])]
+                .filter(isLayout)
+                .sort((left, right) => left.id - right.id),
+    };
+}
+
+type Absent = "none" | "null" | "undefined" | "both";
+
+/**
+ * How a value of `type` is held: a primitive kind, an object, an array of
+ * a held element, a function, or `dynamic` where the type mixes kinds a
+ * native value cannot hold together (`string | number`, `unknown`, `any`).
+ */
+export function representationOf(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): IrRepresentation {
+    const members = type.isUnion() ? type.types : [type];
+    let hasNull = false;
+    let hasUndefined = false;
+    const present: ts.Type[] = [];
+    for (const member of members) {
+        if ((member.flags & ts.TypeFlags.Null) !== 0) hasNull = true;
+        else if (
+            (member.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !==
+            0
+        )
+            hasUndefined = true;
+        else present.push(member);
+    }
+    const absent: Absent =
+        hasNull && hasUndefined
+            ? "both"
+            : hasNull
+              ? "null"
+              : hasUndefined
+                ? "undefined"
+                : "none";
+    if (present.length === 0) return { kind: "void" };
+    const kinds = new Set(present.map((member) => kindOf(checker, member)));
+    if (kinds.size !== 1) return { kind: "dynamic" };
+    const kind = [...kinds][0]!;
+    switch (kind) {
+        case "number":
+        case "string":
+        case "boolean":
+        case "bigint":
+            return absent === "none" ? { kind } : { kind: "dynamic" };
+        case "array": {
+            const elements = present.map(
+                (member) =>
+                    arrayElementType(checker, member) ?? checker.getAnyType(),
+            );
+            const element =
+                elements.length === 1
+                    ? representationOf(checker, elements[0]!)
+                    : { kind: "dynamic" as const };
+            return { kind: "array", element, absent };
+        }
+        case "function": {
+            const signatures = present.flatMap((member) =>
+                member.getCallSignatures(),
+            );
+            if (signatures.length !== 1) return { kind: "dynamic" };
+            const signature = signatures[0]!;
+            return {
+                kind: "function",
+                parameters: signature
+                    .getParameters()
+                    .map((parameter) =>
+                        representationOf(
+                            checker,
+                            checker.getTypeOfSymbol(parameter),
+                        ),
+                    ),
+                result: representationOf(checker, signature.getReturnType()),
+                absent,
+            };
+        }
+        case "object":
+            return { kind: "object", absent };
+        case "dynamic":
+            return { kind: "dynamic" };
+    }
+}
+
+function kindOf(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+):
+    | "number"
+    | "string"
+    | "boolean"
+    | "bigint"
+    | "array"
+    | "function"
+    | "object"
+    | "dynamic" {
+    const flags = type.flags;
+    if ((flags & ts.TypeFlags.NumberLike) !== 0) return "number";
+    if ((flags & ts.TypeFlags.StringLike) !== 0) return "string";
+    if ((flags & ts.TypeFlags.BooleanLike) !== 0) return "boolean";
+    if ((flags & ts.TypeFlags.BigIntLike) !== 0) return "bigint";
+    if ((flags & ts.TypeFlags.Object) === 0) return "dynamic";
+    if (checker.isArrayType(type) || checker.isTupleType(type)) return "array";
+    if (
+        type.getCallSignatures().length > 0 &&
+        type.getProperties().length === 0
+    )
+        return "function";
+    return "object";
+}
