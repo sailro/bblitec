@@ -305,6 +305,9 @@ export function analyzeStorage(
             case "delete":
                 place(value.target, fn);
                 break;
+            case "optional-chain":
+                flow(expression(value.value, fn), result);
+                break;
             case "object-rest":
                 add(result, value.layout);
                 copyFields(

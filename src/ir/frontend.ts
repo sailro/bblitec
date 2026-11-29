@@ -866,6 +866,7 @@ class Frontend {
                     kind: "intrinsic",
                     name: "Array.prototype.slice",
                     receiver: object,
+                    optional: false,
                 },
                 arguments: [
                     {
@@ -1413,6 +1414,23 @@ class Frontend {
     }
 
     private expression(node: ts.Expression): IrExpression {
+        // The outermost link of an optional chain ends it: `(a?.b).c` ends at `a?.b`.
+        if (
+            ts.isOptionalChain(node) &&
+            !(
+                ts.isOptionalChain(node.parent) &&
+                node.parent.expression === node
+            )
+        )
+            return this.at(node, {
+                kind: "optional-chain",
+                value: this.link(node),
+            });
+        return this.link(node);
+    }
+
+    /** An expression, an optional chain's link included. */
+    private link(node: ts.Expression): IrExpression {
         if (isGroupingParentheses(node))
             return this.expression(node.expression);
         if (isTypeOnlyWrapper(node))
@@ -1798,6 +1816,8 @@ class Frontend {
     /** Where an assignment, a compound assignment or an update stores. */
     private place(target: ts.Expression): IrPlace {
         const node = unwrapExpression(target);
+        if (ts.isOptionalChain(node))
+            this.fail(node, "an optional chain as a target");
         if (ts.isIdentifier(node)) {
             const declaration = valueSymbolOf(
                 this.checker,
@@ -1942,17 +1962,28 @@ class Frontend {
         });
     }
 
+    /**
+     * What a call calls, and whether the call is `?.()`: skipped where the
+     * function it calls is null or undefined. A method's or a library
+     * method's own `optional` is its receiver link's `?.` (`o?.m()`). A
+     * function the program declares, a static method and a library static
+     * are never absent.
+     */
     private callee(
         call: ts.CallExpression,
         callee: ts.Expression,
     ): { callee: IrCallee; optional: boolean } {
-        const optionalCall = call.questionDotToken !== undefined;
+        const optional = call.questionDotToken !== undefined;
         if (ts.isIdentifier(callee)) {
             const symbol = resolvedSymbol(this.checker, callee);
             if (declaredInDefaultLibrary(symbol))
                 return {
-                    callee: { kind: "intrinsic", name: callee.text },
-                    optional: optionalCall,
+                    callee: {
+                        kind: "intrinsic",
+                        name: callee.text,
+                        optional: false,
+                    },
+                    optional: false,
                 };
             const declaration = symbol?.declarations?.find(
                 (candidate) =>
@@ -1965,7 +1996,7 @@ class Frontend {
             if (fn)
                 return {
                     callee: { kind: "function", function: fn },
-                    optional: optionalCall,
+                    optional: false,
                 };
         }
         if (!isMemberAccess(callee))
@@ -1974,19 +2005,20 @@ class Frontend {
                     kind: "value",
                     value: this.expression(call.expression),
                 },
-                optional: optionalCall,
+                optional,
             };
         if (callee.expression.kind === ts.SyntaxKind.SuperKeyword)
             this.fail(callee, "a `super` method call");
-        const optional = optionalCall || callee.questionDotToken !== undefined;
+        const receiverOptional = callee.questionDotToken !== undefined;
         const statics = libraryStaticMember(this.checker, callee);
         if (statics)
             return {
                 callee: {
                     kind: "intrinsic",
                     name: `${statics.owner}.${statics.name}`,
+                    optional: false,
                 },
-                optional,
+                optional: false,
             };
         const member = namedMember(this.checker, callee);
         if (!member)
@@ -2010,6 +2042,7 @@ class Frontend {
                         member.name,
                     ),
                     receiver: this.expression(callee.expression),
+                    optional: receiverOptional,
                 },
                 optional,
             };
@@ -2026,7 +2059,7 @@ class Frontend {
             return found.method
                 ? {
                       callee: { kind: "function", function: found.method },
-                      optional,
+                      optional: false,
                   }
                 : {
                       callee: {
@@ -2036,19 +2069,12 @@ class Frontend {
                       optional,
                   };
         }
-        if (optionalCall) {
-            if (declarations.some(ts.isMethodDeclaration))
-                this.fail(call, "an optional call of a method", member.name);
-            return {
-                callee: { kind: "value", value: this.expression(callee) },
-                optional: true,
-            };
-        }
         return {
             callee: {
                 kind: "method",
                 receiver: this.expression(callee.expression),
                 name: member.name,
+                optional: receiverOptional,
             },
             optional,
         };

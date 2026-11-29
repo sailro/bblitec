@@ -87,7 +87,7 @@ const items = [1, ...rest];
             "  declare tmp#15 = array(local(q#14), local(p#13))",
             "  assign(local(p#13), element(local(tmp#15), constant(0)))",
             "  assign(local(q#14), element(local(tmp#15), constant(1)))",
-            "  declare read#16 = binary(+, binary(+, property(property(local(tagged#3), k), x), property(property(local(tagged#3), label), length)), property?(local(other#1), y))",
+            "  declare read#16 = binary(+, binary(+, property(property(local(tagged#3), k), x), property(property(local(tagged#3), label), length)), optional-chain(property?(local(other#1), y)))",
             "  declare items#17 = array(constant(1), ...local(rest#12))",
         ],
     );
@@ -113,7 +113,7 @@ const error = new Error("e");
             "  declare doubled#2 = call(intrinsic(Array.prototype.filter, call(intrinsic(Array.prototype.map, local(xs#1)), local(twice#0))), closure(anonymous@3))",
             '  call(intrinsic(console.log), call(intrinsic(Array.prototype.join, local(doubled#2)), constant(",")), call(intrinsic(Math.floor), constant(1.5)), constant(3.141592653589793), call(intrinsic(String.prototype.toUpperCase, constant("a"))), call(intrinsic(JSON.stringify), local(xs#1)), call(intrinsic(Object.keys), object(L0, a: constant(1))))',
             "  call(method(local(holder#3), run), constant(1))",
-            "  call?(value(property(local(maybe#4), run)))",
+            "  optional-chain(call?(method(local(maybe#4), run)))",
             "  call(value(local(twice#0)), constant(3))",
             '  declare error#5 = new-intrinsic(Error, constant("e"))',
             "function add@1(a#6: number, b#7: number = constant(1), ...more#8: number[]) -> number",
@@ -341,6 +341,25 @@ const removed = delete record.a;
             "  assign(property(local(t#0), fahrenheit), constant(212))",
             "  declare removed#2 = delete(property(local(record#1), a))",
             "function Temperature.fahrenheit@2() -> number owner Temperature:c0",
+        ],
+    );
+});
+
+test("ends each optional chain where its links stop", () => {
+    assertLines(
+        lowered(`class Box { constructor(public n: number) {} get(): number { return this.n; } }
+const maybe: Box | undefined = new Box(1) as Box | undefined;
+const hooks: { done?: (v: number) => void; box?: Box } = {};
+const a = maybe?.get();
+const b = hooks.done?.(1);
+const c = hooks.box?.n.toFixed(1);
+const e = (maybe?.n)?.toString();
+`),
+        [
+            "  declare a#2 = optional-chain(call(method?(local(maybe#0), get)))",
+            "  declare b#3 = optional-chain(call?(method(local(hooks#1), done), constant(1)))",
+            "  declare c#4 = optional-chain(call(intrinsic(Number.prototype.toFixed, property?(property(local(hooks#1), box), n)), constant(1)))",
+            "  declare e#5 = optional-chain(call(intrinsic?(Number.prototype.toString, optional-chain(property?(local(maybe#0), n)))))",
         ],
     );
 });

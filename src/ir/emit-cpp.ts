@@ -26,6 +26,7 @@ import {
 } from "./intrinsics.js";
 import type {
     IrArgument,
+    IrCallee,
     IrBinaryOperator,
     IrBlock,
     IrClass,
@@ -264,6 +265,9 @@ function walker(visit: (expression: IrExpression) => void): {
             case "delete":
                 place(value.target);
                 break;
+            case "optional-chain":
+                expression(value.value);
+                break;
             case "unary":
                 expression(value.operand);
                 break;
@@ -356,6 +360,53 @@ function walker(visit: (expression: IrExpression) => void): {
     };
     const block = (value: IrBlock): void => value.statements.forEach(statement);
     return { expression, block };
+}
+
+/** Whether a link under an optional chain's last link is optional. */
+function optionalBelow(last: IrExpression): boolean {
+    const below = (link: IrExpression): boolean => {
+        switch (link.kind) {
+            case "view":
+                return below(link.value);
+            case "property":
+            case "element":
+                return link.optional || below(link.object);
+            case "call": {
+                const callee = link.callee;
+                if (link.optional) return true;
+                if (callee.kind === "method" || callee.kind === "intrinsic")
+                    return (
+                        callee.optional ||
+                        (callee.receiver !== undefined &&
+                            below(callee.receiver))
+                    );
+                return callee.kind === "value" && below(callee.value);
+            }
+            default:
+                return false;
+        }
+    };
+    const spine = (link: IrExpression): IrExpression | undefined => {
+        switch (link.kind) {
+            case "view":
+                return spine(link.value);
+            case "property":
+            case "element":
+                return link.object;
+            case "call":
+                return link.callee.kind === "method"
+                    ? link.callee.receiver
+                    : link.callee.kind === "value"
+                      ? link.callee.value
+                      : link.callee.kind === "intrinsic"
+                        ? link.callee.receiver
+                        : undefined;
+            default:
+                return undefined;
+        }
+    };
+    const next = spine(last);
+    return next !== undefined && below(next);
 }
 
 /** Visits a function's own expressions: its parameters' defaults and its body. */
@@ -1369,6 +1420,15 @@ class ProgramEmitter {
                 );
             case "delete":
                 return refuse(node, "delete is not spelled yet.");
+            // Each optional link tests its own object; a chain is spelled
+            // where no link but its last is optional.
+            case "optional-chain":
+                if (optionalBelow(expression.value))
+                    return refuse(
+                        node,
+                        "An optional chain whose later links an earlier `?.` skips is not spelled yet.",
+                    );
+                return this.spell(expression.value, scope);
             case "property":
                 return this.optional(
                     expression.optional,
@@ -2286,6 +2346,22 @@ class ProgramEmitter {
     ): Spelled {
         const node = expression.node;
         const callee = expression.callee;
+        if (
+            (callee.kind === "method" || callee.kind === "intrinsic") &&
+            callee.optional
+        )
+            return refuse(
+                node,
+                "A call on an optional receiver is not spelled yet.",
+            );
+        if (expression.optional && callee.kind === "method")
+            return this.optionalMethodCall(
+                callee,
+                expression.arguments,
+                kind,
+                scope,
+                node,
+            );
         if (expression.optional && callee.kind !== "value")
             return refuse(
                 node,
@@ -2372,6 +2448,37 @@ class ProgramEmitter {
                     node,
                 );
         }
+    }
+
+    /** `o.m?.()`: undefined where the method value is null or undefined, else its call on `o`. */
+    private optionalMethodCall(
+        callee: IrCallee & { kind: "method" },
+        args: readonly IrArgument[],
+        kind: Held,
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const receiver = this.operand(callee.receiver, scope);
+        const operands = this.dynamicCallArguments(args, scope, node);
+        const self = this.temporary();
+        const target = this.temporary();
+        const names = operands.map(() => this.temporary());
+        const method = this.propertyRead(
+            { cpp: self, held: "value" },
+            callee.name,
+            node,
+        );
+        return {
+            cpp: `[&]() -> ${heldType(kind)} { auto ${self} = ${this.boxed(receiver, node)}; auto ${target} = ${method.cpp}; if (bbl::ir::is_nullish(${target})) ${this.returnUndefined(kind, node)} ${operands
+                .map(
+                    (operand, index) =>
+                        `auto ${names[index]!} = ${operand.cpp};`,
+                )
+                .join(
+                    " ",
+                )} return ${this.convert(`bbl::ir::call(${target}, ${self}, bbl::js::Array<bbl::ir::Value>{${names.join(", ")}})`, "value", kind, node)}; }()`,
+            held: kind,
+        };
     }
 
     /** A call of a function value, with undefined as its receiver. */

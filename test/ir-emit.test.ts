@@ -439,7 +439,7 @@ class IrBuilder {
         );
         const [signature] = method.getCallSignatures();
         return this.call(
-            { kind: "method", receiver, name },
+            { kind: "method", receiver, name, optional: false },
             values,
             signature!.getReturnType(),
         );
@@ -464,7 +464,12 @@ class IrBuilder {
         ...values: IrExpression[]
     ): IrExpression {
         return this.call(
-            { kind: "intrinsic", name, ...(receiver ? { receiver } : {}) },
+            {
+                kind: "intrinsic",
+                name,
+                ...(receiver ? { receiver } : {}),
+                optional: false,
+            },
             values,
             type,
         );
