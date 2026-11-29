@@ -1,6 +1,8 @@
 import type ts from "typescript";
-import type { HandleKind } from "../compiler/data-types/model.js";
-import { handleCppType } from "../compiler/data-types/handles.js";
+import {
+    engineObjectCppType,
+    type EngineObjectKind,
+} from "../compiler/data-types/handles.js";
 import {
     cameraRecordField,
     fieldLocation,
@@ -34,6 +36,7 @@ import {
     meshMaterialAssignmentCpp,
     sceneCameraAssignmentCpp,
     type EngineArgument,
+    type SpelledField,
 } from "../engine-operations.js";
 import {
     generationValue,
@@ -60,7 +63,7 @@ import { pbrMaterialSettings } from "../compiler/intrinsics/material-options.js"
  */
 export interface EngineEmission {
     /** The native type of a handle representation (`bbl::MeshHandle`). */
-    handleType(handle: HandleKind): string;
+    handleType(handle: EngineObjectKind): string;
     /**
      * An engine operation's call, its operands spelled; undefined when
      * `name` (`createSphere`) is no engine operation the IR spells.
@@ -96,15 +99,23 @@ export interface EngineEmission {
 export interface EngineOperand {
     readonly cpp: string;
     readonly expression: IrExpression;
-    readonly handle?: HandleKind;
+    readonly handle?: EngineObjectKind;
     /** An object literal operand's field, spelled when asked. */
     readonly field?: (name: string) => EngineOperand | undefined;
+    /** An array literal operand's elements, spelled when asked. */
+    readonly elements?: () => readonly EngineOperand[];
+    /**
+     * The first `count` elements of an array-valued operand as native
+     * doubles, the operand evaluated once; undefined when it is not
+     * array-valued.
+     */
+    readonly lanes?: (count: number) => readonly string[] | undefined;
 }
 
 /** What an engine operation or read yields: its C++ and its handle kind, if it yields a handle. */
 export interface EngineSpelled {
     readonly cpp: string;
-    readonly handle?: HandleKind;
+    readonly handle?: EngineObjectKind;
 }
 
 /** What engine emission knows of the program: its window and the engine its operations run on. */
@@ -126,7 +137,7 @@ export interface EngineEmissionOptions {
 
 export function engineEmission(options: EngineEmissionOptions): EngineEmission {
     return {
-        handleType: handleCppType,
+        handleType: engineObjectCppType,
         call: (name, args, node) => {
             const operation = engineOperation(name);
             if (!operation) return undefined;
@@ -448,6 +459,8 @@ function spellArgument(
                       : "bbl::Vec3d";
             return `${type}{${lanes.map((lane) => (float ? floatLiteral(lane) : doubleLiteral(lane))).join(", ")}}`;
         }
+        case "bag":
+            return parameter.spell(spelledField(operand, operation));
         case "options":
             return parameter.options.spell(
                 optionSpellings(parameter, operand, operation),
@@ -463,6 +476,45 @@ function spellArgument(
                 `${operation}'s argument is spelled by its call alone.`,
             );
     }
+}
+
+/**
+ * An operand as an options bag spelled at run time sees it; a field the
+ * program writes as `undefined` is unnamed.
+ */
+function spelledField(operand: EngineOperand, operation: string): SpelledField {
+    const { field, elements, lanes } = operand;
+    const object = unview(operand.expression);
+    return {
+        ...(object.kind === "object"
+            ? { names: object.layout.fields.map((each) => each.name) }
+            : {}),
+        get cpp() {
+            return operand.cpp;
+        },
+        ...(elements
+            ? {
+                  elements: () =>
+                      elements().map((element) =>
+                          spelledField(element, operation),
+                      ),
+              }
+            : {}),
+        ...(lanes ? { lanes } : {}),
+        ...(field
+            ? {
+                  field: (name: string) => {
+                      const named = field(name);
+                      return named &&
+                          generationValue(named.expression) !== undefined
+                          ? spelledField(named, operation)
+                          : undefined;
+                  },
+              }
+            : {}),
+        fail: (message) =>
+            refuse(operand.expression.node, `${operation}: ${message}`),
+    };
 }
 
 /**

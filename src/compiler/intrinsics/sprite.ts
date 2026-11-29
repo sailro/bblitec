@@ -14,7 +14,16 @@ import {
     type DataType,
 } from "../data-types.js";
 import { handleCppType } from "../data-types/handles.js";
-import { ENGINE_OPERATIONS } from "../../engine-operations.js";
+import {
+    ENGINE_OPERATIONS,
+    sprite2DLayerOptionsCpp,
+    sprite2DPropsStructCpp,
+    SPRITE_CLEAR_COLOR_DEFAULT,
+    spriteClearColorCpp,
+    spriteRendererOptionsCpp,
+    type Sprite2DLayerSpelling,
+    type Sprite2DPropsSpelling,
+} from "../../engine-operations.js";
 import { retainedOptions, emitPresentOption } from "./retained-options.js";
 import {
     addressModeCppByPin,
@@ -98,7 +107,7 @@ export function compileSpriteConstant(importedName: string): Value | undefined {
     }
     return {
         kind: "sprite-blend",
-        cpp: `bbl::${blend.symbol}()`,
+        cpp: blendDescriptorFactoryCpp(blend.symbol),
         // The export the scene named. Every question a call site asks about
         // the descriptor -- which family, which mode -- comes from parsing
         // this once, so none of them is spelled twice.
@@ -114,6 +123,39 @@ export function compileSpriteConstant(importedName: string): Value | undefined {
  * descriptor at a billboard system would otherwise compile straight through
  * to a `sprite_blend_*` factory the billboard pipeline cannot mean.
  */
+/** The native factory of a pinned blend descriptor's symbol. */
+function blendDescriptorFactoryCpp(symbol: string): string {
+    return `bbl::${symbol}()`;
+}
+
+/** The blend descriptor a pinned sprite or billboard factory defaults to. */
+export function pinnedDefaultBlendCpp(
+    family: "sprite" | "billboard",
+    fallbackExport: string,
+    fail: (message: string) => never,
+): string {
+    const fallback = parseBlendExport(fallbackExport);
+    if (fallback?.family !== family)
+        fail(
+            `The pinned ${family} factory defaults its blend to '${fallbackExport}', which is not a ${family} descriptor.`,
+        );
+    return blendDescriptorFactoryCpp(fallback.symbol);
+}
+
+/** A pinned blend descriptor export a `family` factory's `blendMode` names. */
+export function blendModeCpp(
+    family: "sprite" | "billboard",
+    exportName: string,
+    fail: (message: string) => never,
+): string {
+    const named = parseBlendExport(exportName);
+    if (named?.family !== family)
+        fail(
+            `blendMode must be one of the pinned ${family}Blend* descriptors.`,
+        );
+    return blendDescriptorFactoryCpp(named.symbol);
+}
+
 function blendOption(
     context: SpriteIntrinsicContext,
     options: Value | undefined,
@@ -122,16 +164,10 @@ function blendOption(
     fallbackExport: string,
 ): string {
     const blendMode = property(options, "blendMode");
-    if (!blendMode) {
-        const fallback = parseBlendExport(fallbackExport);
-        if (fallback?.family !== family) {
-            context.fail(
-                node,
-                `The pinned ${family} factory defaults its blend to '${fallbackExport}', which is not a ${family} descriptor.`,
-            );
-        }
-        return `bbl::${fallback.symbol}()`;
-    }
+    if (!blendMode)
+        return pinnedDefaultBlendCpp(family, fallbackExport, (message) =>
+            context.fail(node, message),
+        );
     const named =
         blendMode.kind === "sprite-blend" && blendMode.staticString
             ? parseBlendExport(blendMode.staticString)
@@ -297,7 +333,7 @@ function property(options: Value | undefined, name: string): Value | undefined {
     return options?.recordProperties?.[name];
 }
 
-const spriteDepthMode: TableOption = {
+export const spriteDepthMode: TableOption = {
     table: {
         none: "bbl::Sprite2DDepthMode::none",
         test: "bbl::Sprite2DDepthMode::test",
@@ -426,36 +462,35 @@ function sprite2DPropsCpp(
         context.fail(call, `${importedName}: positionPx required.`);
     }
     const scalar = (
-        name: string,
+        name: keyof Sprite2DPropsSpelling,
         kind: "number" | "boolean",
-        fallback: string,
-    ): string => {
+    ): Partial<Sprite2DPropsSpelling> => {
         const value = property(props, name);
-        if (!value) return `${fallback}, false`;
+        if (!value) return {};
         if (value.kind !== kind && value.dataType?.kind !== kind)
             context.fail(call, `Sprite option '${name}' requires ${kind}.`);
-        return `${kind === "number" ? `static_cast<double>(${value.cpp})` : value.cpp}, true`;
+        return {
+            [name]:
+                kind === "number"
+                    ? `static_cast<double>(${value.cpp})`
+                    : value.cpp,
+        };
     };
     const sizePx = tupleOption(context, props, "sizePx", call, 2, "double");
     const color = tupleOption(context, props, "color", call, 4, "double");
-    return (
-        `bbl::Sprite2DProps{` +
-        `bbl::Vec2d{${
-            positionPx ? `${positionPx[0]!}, ${positionPx[1]!}` : "0.0, 0.0"
-        }}, ${positionPx ? "true" : "false"}, ` +
-        `bbl::Vec2d{${
-            sizePx ? `${sizePx[0]!}, ${sizePx[1]!}` : "0.0, 0.0"
-        }}, ${sizePx ? "true" : "false"}, ` +
-        `${scalar("frame", "number", "0.0")}, ` +
-        `${scalar("rotation", "number", "0.0")}, ` +
-        `bbl::Vec4d{${
-            color ? color.join(", ") : "1.0, 1.0, 1.0, 1.0"
-        }}, ${color ? "true" : "false"}, ` +
-        `${scalar("flipX", "boolean", "false")}, ` +
-        `${scalar("flipY", "boolean", "false")}, ` +
-        `${scalar("visible", "boolean", "true")}, ` +
-        `${scalar("z", "number", "0.0")}}`
-    );
+    const frame = scalar("frame", "number");
+    const rotation = scalar("rotation", "number");
+    return sprite2DPropsStructCpp({
+        ...(positionPx ? { positionPx } : {}),
+        ...(sizePx ? { sizePx } : {}),
+        ...frame,
+        ...rotation,
+        ...(color ? { color } : {}),
+        ...scalar("flipX", "boolean"),
+        ...scalar("flipY", "boolean"),
+        ...scalar("visible", "boolean"),
+        ...scalar("z", "number"),
+    });
 }
 
 /**
@@ -765,7 +800,7 @@ function spriteClearValue(
 ): { color: string; reader: string } {
     const value = options?.recordProperties?.clearValue;
     if (!value) {
-        return { color: "bbl::Color4{0.0f, 0.0f, 0.0f, 1.0f}", reader: "{}" };
+        return { color: SPRITE_CLEAR_COLOR_DEFAULT, reader: "{}" };
     }
     const reader = (
         color: string,
@@ -847,25 +882,17 @@ function spriteClearValue(
         ? context.bindings.materializeEscapingValue(value, "sprite_clear")
         : value;
     const owners: Value[] = [];
-    const channel = (name: string, fallback: string): string => {
+    const color = spriteClearColorCpp((name) => {
         const component = retained.recordProperties?.[name];
-        if (component) {
-            if (
-                component.kind !== "number" &&
-                component.dataType?.kind !== "number"
-            )
-                context.fail(
-                    call,
-                    "Sprite clear colors require numeric channels.",
-                );
-            owners.push(component);
-        }
-        return component ? `static_cast<float>(${component.cpp})` : fallback;
-    };
-    const color =
-        `bbl::Color4{${channel("r", "0.0f")}, ` +
-        `${channel("g", "0.0f")}, ${channel("b", "0.0f")}, ` +
-        `${channel("a", "1.0f")}}`;
+        if (!component) return undefined;
+        if (
+            component.kind !== "number" &&
+            component.dataType?.kind !== "number"
+        )
+            context.fail(call, "Sprite clear colors require numeric channels.");
+        owners.push(component);
+        return component.cpp;
+    });
     return dynamic ? reader(color, owners) : { color, reader: "{}" };
 }
 
@@ -1356,25 +1383,35 @@ function compileCreateSprite2DLayer(
         );
     const depthCpp = tableEntry(context, spriteDepthMode, depthMode, call);
     context.reachFeature("sprite:2d", call);
+    const present = (
+        name: "capacity" | "opacity" | "order" | "layerZ",
+        precision: "float" | "double",
+    ): Partial<Sprite2DLayerSpelling> => {
+        const value = property(options, name);
+        return value
+            ? { [name]: `static_cast<${precision}>(${value.cpp})` }
+            : {};
+    };
+    const visible = property(options, "visible");
+    const layerOptions = sprite2DLayerOptionsCpp({
+        ...present("capacity", "double"),
+        blend: blendCpp,
+        ...present("opacity", "float"),
+        ...(visible ? { visible: visible.cpp } : {}),
+        ...present("order", "float"),
+        depth: depthCpp,
+        ...present("layerZ", "double"),
+        ...(pivot ? { pivot } : {}),
+        program: custom.program,
+        textures: custom.textures,
+        textureNames: custom.textureNames,
+    });
     return {
         kind: "sprite-layer",
-        cpp:
-            `bbl::create_sprite_2d_layer(${engineCpp}, ` +
-            `${atlas.cpp}, bbl::Sprite2DLayerOptions{` +
-            `${numberOption(options, "capacity", doubleLiteral(defaults.capacity), "double")}, ` +
-            `${blendCpp}, ` +
-            `${numberOption(options, "opacity", floatLiteral(defaults.opacity), "float")}, ` +
-            `${property(options, "visible")?.cpp ?? String(defaults.visible)}, ` +
-            `${numberOption(options, "order", floatLiteral(defaults.order), "float")}, ` +
-            `${depthCpp}, ` +
-            `${numberOption(options, "layerZ", doubleLiteral(defaults.layerZ), "double")}, ` +
-            `bbl::Vec2d{${
-                pivot
-                    ? `${pivot[0]!}, ${pivot[1]!}`
-                    : defaults.pivot.map(doubleLiteral).join(", ")
-            }}, ` +
-            `${custom.program}, ${custom.textures}, ` +
-            `${custom.textureNames}})`,
+        cpp: ENGINE_OPERATIONS.createSprite2DLayer.spell(engineCpp, [
+            atlas.cpp,
+            layerOptions,
+        ]),
         engineCpp,
         spriteDepthMode: depthMode,
     };
@@ -1392,9 +1429,10 @@ function compileAddSprite2DIndex(
     context.reachFeature("sprite:2d", call);
     return {
         kind: "number",
-        cpp:
-            `bbl::add_sprite_2d_index(${engineCpp}, ` +
-            `${layer.cpp}, ${sprite2DPropsCpp(context, props, call, "addSprite2DIndex")})`,
+        cpp: ENGINE_OPERATIONS.addSprite2DIndex.spell(engineCpp, [
+            layer.cpp,
+            sprite2DPropsCpp(context, props, call, "addSprite2DIndex"),
+        ]),
         engineCpp,
     };
 }
@@ -2395,16 +2433,21 @@ function compileCreateSpriteRenderer(
         rejectDepthHostedStandaloneLayer(context, layer, argumentAt(call, 1));
     }
     const clearValue = spriteClearValue(context, options, call);
-    context.reachFeature("sprite:2d", call);
-    context.reachFeature("renderer:sprite", call);
+    for (const feature of ENGINE_OPERATIONS.createSpriteRenderer.features)
+        context.reachFeature(feature, call);
     context.sceneManifest.recordPureSpriteVertex();
     return {
         kind: "sprite-renderer",
-        cpp:
-            `bbl::create_sprite_renderer(${surface.cpp}, ` +
-            `bbl::SpriteRendererOptions{${dataLayers ? spriteLayerVectorCpp(layers) : `{${(tupleLayers ?? []).map((layer) => layer.cpp).join(", ")}}`}, ` +
-            `${property(options, "clear")?.cpp ?? "true"}, ` +
-            `${clearValue.color}${clearValue.reader === "{}" ? "" : `, ${clearValue.reader}`}})`,
+        cpp: ENGINE_OPERATIONS.createSpriteRenderer.spell(surface.cpp, [
+            surface.cpp,
+            spriteRendererOptionsCpp(
+                dataLayers
+                    ? spriteLayerVectorCpp(layers)
+                    : `{${(tupleLayers ?? []).map((layer) => layer.cpp).join(", ")}}`,
+                property(options, "clear")?.cpp ?? "true",
+                clearValue,
+            ),
+        ]),
         engineCpp: surface.engineCpp ?? surface.cpp,
     };
 }
@@ -2416,10 +2459,14 @@ function compileRegisterSpriteRenderer(
     context.expectArgumentCount(call, 1, 1);
     const renderer = context.compileValue(argumentAt(call, 0));
     context.expectKind(renderer, "sprite-renderer", argumentAt(call, 0));
-    context.reachFeature("renderer:sprite", call);
+    for (const feature of ENGINE_OPERATIONS.registerSpriteRenderer.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp: `bbl::register_sprite_renderer(${context.engineFor(renderer, call)}, ${renderer.cpp})`,
+        cpp: ENGINE_OPERATIONS.registerSpriteRenderer.spell(
+            context.engineFor(renderer, call),
+            [renderer.cpp],
+        ),
     };
 }
 

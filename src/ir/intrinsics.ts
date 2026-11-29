@@ -4,7 +4,7 @@
  * `bbl::ir` runtime: the one table emission reads. A name absent here is
  * refused at its call.
  */
-import type { HandleKind } from "../compiler/data-types/model.js";
+import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import { CANCELS, SCHEDULERS } from "../compiler/schedulers.js";
 import {
     MATH_MEMBERS,
@@ -23,7 +23,7 @@ export type Held =
     | "bigint"
     | "value"
     | "void"
-    | `handle:${HandleKind}`;
+    | `handle:${EngineObjectKind}`;
 
 /** A constant operand's value. */
 export type IntrinsicConstant =

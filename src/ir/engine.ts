@@ -283,6 +283,16 @@ export function engineCallName(expression: IrExpression): string | undefined {
     return module === PINNED_PACKAGE ? name : undefined;
 }
 
+/** The pinned export an engine constant reads (`spriteBlendAlpha`), or undefined for any other expression. */
+export function engineConstantName(
+    expression: IrExpression,
+): string | undefined {
+    const read = unview(expression);
+    if (read.kind !== "global") return undefined;
+    const [module, name] = read.name.split("#");
+    return module === PINNED_PACKAGE ? name : undefined;
+}
+
 /** The local `createEngine`'s result is declared in; refuses a second engine. */
 function engineLocal(program: IrProgram): IrLocal | undefined {
     let found: IrLocal | undefined;

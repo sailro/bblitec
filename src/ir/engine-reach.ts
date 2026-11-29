@@ -21,11 +21,13 @@ import {
     type EngineOperation,
     nodeMaterialCreation,
     recordMeshMaterial,
+    sprite2DLayerOptionsCpp,
     recordSceneLight,
 } from "../engine-operations.js";
 import {
     engineCallName,
     generationValue,
+    engineConstantName,
     generationDocument,
     unsettledAwait,
     unview,
@@ -51,13 +53,19 @@ import {
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import { standardDiffuseTexture } from "../compiler/assignments.js";
 import {
+    blendModeCpp,
+    pinnedDefaultBlendCpp,
+    spriteDepthMode,
     spriteAtlasAddressMode,
     spriteAtlasLoadOptionsCpp,
     spriteAtlasSampling,
     type SpriteAtlasLoadOptions,
 } from "../compiler/intrinsics/sprite.js";
 import { spriteAtlasAssetSource } from "../executed-module-assets.js";
-import { loadSpriteAtlasDefaults } from "../lowering/pinned-factory-defaults.js";
+import {
+    loadSpriteAtlasDefaults,
+    sprite2DLayerDefaults,
+} from "../lowering/pinned-factory-defaults.js";
 import {
     decidePbrMaterialOptions,
     PBR_MATERIAL_OPTION_NAMES,
@@ -65,10 +73,9 @@ import {
     pbrMaterialOptionsCpp,
     type PbrMaterialOptionValues,
 } from "../compiler/intrinsics/material-options.js";
-import { floatLiteral } from "../cpp-literals.js";
 import { tableEntry } from "../compiler/table-options.js";
 import { loadTexture2DOptionFields } from "../pinned-address-modes.js";
-import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
+import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import type {
     IrBlock,
     IrExpression,
@@ -106,6 +113,8 @@ export interface EngineReach {
      * (`recordsNothingPerCall`): emission spells no other as one.
      */
     readonly frameCallbacks: ReadonlySet<IrFunction>;
+    /** The functions only prepared arguments reach (`absorbedFunctions`), which emission spells none of. */
+    readonly absorbed: ReadonlySet<IrFunction>;
     /** The program's adaptations for its ordered features. */
     adaptations(features: readonly Feature[]): CompileAdaptation[];
 }
@@ -119,7 +128,8 @@ type Reached =
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     | { readonly kind: "material"; readonly value: Value }
     | { readonly kind: "asset" }
-    | { readonly kind: "texture"; readonly storage: "file" };
+    | { readonly kind: "texture"; readonly storage: "file" }
+    | { readonly kind: "sprite-layer"; readonly depth: string };
 
 export function engineReach(
     program: IrProgram,
@@ -534,6 +544,61 @@ export function engineReach(
                     },
                 };
             }
+            case "createSprite2DLayer": {
+                const options = argument(call, 1);
+                if (!options)
+                    return refuse(
+                        call.node,
+                        "createSprite2DLayer without options is not reached yet.",
+                    );
+                const layer = sprite2DLayerOptions(options);
+                prepared.set(options, layer.cpp);
+                sceneManifest.recordPlainSpriteProgram("sprite");
+                return { kind: "sprite-layer", depth: layer.depth };
+            }
+            case "createSpriteRenderer": {
+                const options = argument(call, 1);
+                if (!options) return undefined;
+                // A depth-enabled layer draws inside a scene pass, never in
+                // the standalone renderer pass, which has no depth attachment.
+                const layers = objectField(options, "layers");
+                const listed = layers && unview(layers);
+                if (listed?.kind !== "array")
+                    return refuse(
+                        options.node,
+                        "createSpriteRenderer's layers are an array literal here.",
+                    );
+                for (const element of listed.elements) {
+                    const layer = element.spread
+                        ? undefined
+                        : expression(element.value);
+                    if (layer?.kind !== "sprite-layer")
+                        refuse(
+                            element.value.node,
+                            "A sprite renderer layer the engine reach does not know.",
+                        );
+                    if (layer.depth !== "none")
+                        refuse(
+                            element.value.node,
+                            'SpriteRenderer layers require depth: "none"; attach depth-enabled layers to a scene.',
+                        );
+                }
+                const clearValue = objectField(options, "clearValue");
+                const color = clearValue && generationValue(clearValue);
+                if (
+                    clearValue &&
+                    (!isKnownRecord(color) ||
+                        !Object.values(color).every(
+                            (channel) => typeof channel === "number",
+                        ))
+                )
+                    refuse(
+                        clearValue.node,
+                        "A sprite clear colour generation does not know is not reached yet.",
+                    );
+                sceneManifest.recordPureSpriteVertex();
+                return undefined;
+            }
             case "loadSpriteAtlas": {
                 const source = argument(call, 1);
                 const options = argument(call, 2);
@@ -871,6 +936,7 @@ export function engineReach(
         assetPayloads,
         prepared,
         frameCallbacks,
+        absorbed: absorbedFunctions(program, prepared),
         adaptations: (ordered) =>
             compileAdaptations(
                 {
@@ -898,6 +964,108 @@ export function engineReach(
     };
 }
 
+/**
+ * `createSprite2DLayer`'s options struct from options generation knows,
+ * over the pin's defaults; a blend mode, a custom shader or a view refuses.
+ */
+function sprite2DLayerOptions(value: IrExpression): {
+    readonly cpp: string;
+    readonly depth: string;
+} {
+    const site = value.node;
+    const object = unview(value);
+    if (object.kind !== "object")
+        return refuse(
+            site,
+            "createSprite2DLayer's options are an object literal here.",
+        );
+    const fail = (message: string): never => refuse(site, message);
+    // The blend mode names one of the pin's descriptor exports; every other
+    // option is a value generation knows.
+    let blend: string | undefined;
+    const known: Record<string, GenerationValue> = {};
+    for (const [index, field] of object.layout.fields.entries()) {
+        const part = object.fields[index];
+        if (!part) continue;
+        if (field.name === "blendMode") {
+            const name = engineConstantName(part);
+            blend =
+                name === undefined
+                    ? fail(
+                          "createSprite2DLayer's blendMode names a pinned descriptor here.",
+                      )
+                    : blendModeCpp("sprite", name, fail);
+            continue;
+        }
+        const knownPart = generationValue(part);
+        if (knownPart === UNKNOWN_AT_GENERATION)
+            return fail(
+                `createSprite2DLayer's ${field.name} is not a value generation knows here.`,
+            );
+        known[field.name] = knownPart;
+    }
+    const number = (
+        name: "capacity" | "opacity" | "order" | "layerZ",
+        precision: "float" | "double",
+    ) => {
+        const field = known[name];
+        if (field === undefined) return {};
+        if (typeof field !== "number")
+            return fail(`createSprite2DLayer's ${name} takes a number.`);
+        return {
+            [name]:
+                precision === "float"
+                    ? floatLiteral(field)
+                    : doubleLiteral(field),
+        };
+    };
+    for (const name of Object.keys(known))
+        if (
+            ![
+                "capacity",
+                "opacity",
+                "visible",
+                "order",
+                "depth",
+                "layerZ",
+                "pivot",
+                "blendMode",
+            ].includes(name)
+        )
+            fail(`createSprite2DLayer's '${name}' is not reached yet.`);
+    const visible = known.visible;
+    if (visible !== undefined && typeof visible !== "boolean")
+        fail("createSprite2DLayer's visible takes a boolean.");
+    const pivot =
+        known.pivot === undefined ? undefined : numberLanes(known.pivot, 2);
+    if (known.pivot !== undefined && !pivot)
+        fail("createSprite2DLayer's pivot takes two numbers.");
+    const defaults = sprite2DLayerDefaults();
+    const depth = known.depth ?? defaults.depth;
+    if (typeof depth !== "string")
+        return fail("createSprite2DLayer's depth takes a string.");
+    const cpp = sprite2DLayerOptionsCpp({
+        ...number("capacity", "double"),
+        blend:
+            blend ?? pinnedDefaultBlendCpp("sprite", defaults.blendMode, fail),
+        ...number("opacity", "float"),
+        ...(typeof visible === "boolean" ? { visible: String(visible) } : {}),
+        ...number("order", "float"),
+        depth: tableEntry(
+            { fail: (_node, message) => fail(message) },
+            spriteDepthMode,
+            depth,
+            site,
+        ),
+        ...number("layerZ", "double"),
+        ...(pivot ? { pivot: pivot.map(doubleLiteral) } : {}),
+        program: "0u",
+        textures: "{}",
+        textureNames: "{}",
+    });
+    return { cpp, depth };
+}
+
 /** `loadSpriteAtlas`'s options, as generation knows them; refuses others. */
 function spriteAtlasOptions(
     value: IrExpression,
@@ -922,12 +1090,8 @@ function spriteAtlasOptions(
             ].includes(name)
         )
             refuse(site, `loadSpriteAtlas's '${name}' is not reached yet.`);
-    const grid = known.gridSize;
-    if (
-        !Array.isArray(grid) ||
-        grid.length !== 2 ||
-        !grid.every((lane) => typeof lane === "number")
-    )
+    const grid = numberLanes(known.gridSize, 2);
+    if (!grid)
         return refuse(
             site,
             "loadSpriteAtlas takes a [width, height] gridSize generation knows.",
@@ -958,8 +1122,8 @@ function spriteAtlasOptions(
     if (sampling !== undefined && typeof sampling !== "string")
         refuse(site, "loadSpriteAtlas's sampling takes a string.");
     return {
-        cellWidth: floatLiteral(grid[0] as number),
-        cellHeight: floatLiteral(grid[1] as number),
+        cellWidth: floatLiteral(grid[0]!),
+        cellHeight: floatLiteral(grid[1]!),
         ...(typeof sampling === "string"
             ? {
                   sampling: tableEntry(
@@ -1053,6 +1217,56 @@ function objectField(
         (field) => field.name === name,
     );
     return object.fields[index];
+}
+
+/**
+ * The program functions no run of the program reaches: only through a
+ * prepared argument (a drawn sprite atlas's factory, which generation runs
+ * and bakes) or not at all. The program runs its entry, the methods and
+ * constructors of its classes, and whatever those reference outside the
+ * prepared arguments.
+ */
+function absorbedFunctions(
+    program: IrProgram,
+    prepared: ReadonlyMap<IrExpression, string>,
+): Set<IrFunction> {
+    const inPrepared = new Set<IrExpression>();
+    for (const argument of prepared.keys())
+        walker((expression) => {
+            inPrepared.add(expression);
+        }).expression(argument);
+    const live = new Set<IrFunction>();
+    const pending = program.functions.filter(
+        (fn) => fn === program.entry || fn.owner !== undefined,
+    );
+    for (let fn = pending.pop(); fn; fn = pending.pop()) {
+        if (live.has(fn)) continue;
+        live.add(fn);
+        walkFunction(fn, (expression) => {
+            if (inPrepared.has(expression)) return;
+            const referenced =
+                expression.kind === "closure"
+                    ? expression.function
+                    : expression.kind === "call" &&
+                        expression.callee.kind === "function"
+                      ? expression.callee.function
+                      : undefined;
+            if (referenced && !live.has(referenced)) pending.push(referenced);
+        });
+    }
+    return new Set(program.functions.filter((fn) => !live.has(fn)));
+}
+
+/** A list of `count` numbers generation knows, or undefined. */
+function numberLanes(
+    value: GenerationValue | undefined,
+    count: number,
+): number[] | undefined {
+    if (!Array.isArray(value) || value.length !== count) return undefined;
+    const lanes = value.filter(
+        (lane): lane is number => typeof lane === "number",
+    );
+    return lanes.length === count ? lanes : undefined;
 }
 
 /** A parsed JSON object. */

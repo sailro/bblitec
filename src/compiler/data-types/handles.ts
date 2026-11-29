@@ -276,27 +276,100 @@ export function convertsToSceneNode(kind: string): boolean {
  * `bbl::create_surface`, `bbl::create_gpu_picker`, each gizmo factory and a
  * composite gizmo's parts), and an asset's root is its `bbl::AssetHandle`.
  * A local holding one declares that type, so a closure capturing it has a
- * concrete environment.
+ * concrete environment. Each names the pinned type its values are declared
+ * as, where the package declares one.
  */
-const resourceValueCppTypes: ReadonlyMap<string, string> = new Map([
-    ["sprite-renderer", "bbl::SpriteRendererHandle"],
-    ["animation-manager", "bbl::PropertyAnimationManager"],
-    ["surface", "bbl::Surface"],
-    ["gpu-picker", "bbl::GpuPickerHandle"],
-    ["axis-drag-gizmo", "bbl::EditGizmoHandle"],
-    ["axis-scale-gizmo", "bbl::EditGizmoHandle"],
-    ["plane-drag-gizmo", "bbl::EditGizmoHandle"],
-    ["plane-rotation-gizmo", "bbl::EditGizmoHandle"],
-    ["position-gizmo", "bbl::CompositeGizmoHandle"],
-    ["rotation-gizmo", "bbl::CompositeGizmoHandle"],
-    ["scale-gizmo", "bbl::CompositeGizmoHandle"],
-    ["bounding-box-gizmo", "bbl::BoundingBoxGizmoHandle"],
-    ["camera-gizmo", "bbl::CameraGizmoHandle"],
-    ["light-gizmo", "bbl::LightGizmoHandle"],
-    ["asset-root", "bbl::AssetHandle"],
-    ["frame-graph", "bbl::Scene"],
-]);
+const resourceValues = {
+    "sprite-renderer": {
+        cppType: "bbl::SpriteRendererHandle",
+        pinnedType: "SpriteRenderer",
+    },
+    "animation-manager": {
+        cppType: "bbl::PropertyAnimationManager",
+        pinnedType: "AnimationManager",
+    },
+    surface: { cppType: "bbl::Surface", pinnedType: "SurfaceContext" },
+    "gpu-picker": { cppType: "bbl::GpuPickerHandle", pinnedType: "GpuPicker" },
+    "axis-drag-gizmo": {
+        cppType: "bbl::EditGizmoHandle",
+        pinnedType: "AxisDragGizmo",
+    },
+    "axis-scale-gizmo": {
+        cppType: "bbl::EditGizmoHandle",
+        pinnedType: "AxisScaleGizmo",
+    },
+    "plane-drag-gizmo": {
+        cppType: "bbl::EditGizmoHandle",
+        pinnedType: "PlaneDragGizmo",
+    },
+    "plane-rotation-gizmo": {
+        cppType: "bbl::EditGizmoHandle",
+        pinnedType: "PlaneRotationGizmo",
+    },
+    "position-gizmo": {
+        cppType: "bbl::CompositeGizmoHandle",
+        pinnedType: "PositionGizmo",
+    },
+    "rotation-gizmo": {
+        cppType: "bbl::CompositeGizmoHandle",
+        pinnedType: "RotationGizmo",
+    },
+    "scale-gizmo": {
+        cppType: "bbl::CompositeGizmoHandle",
+        pinnedType: "ScaleGizmo",
+    },
+    "bounding-box-gizmo": {
+        cppType: "bbl::BoundingBoxGizmoHandle",
+        pinnedType: "BoundingBoxGizmo",
+    },
+    "camera-gizmo": {
+        cppType: "bbl::CameraGizmoHandle",
+        pinnedType: "CameraGizmo",
+    },
+    "light-gizmo": {
+        cppType: "bbl::LightGizmoHandle",
+        pinnedType: "LightGizmo",
+    },
+    "asset-root": { cppType: "bbl::AssetHandle" },
+    "frame-graph": { cppType: "bbl::Scene", pinnedType: "FrameGraph" },
+} as const satisfies Record<
+    string,
+    { readonly cppType: string; readonly pinnedType?: string }
+>;
+
+/** A resource value's kind (`resourceValues`). */
+export type ResourceKind = keyof typeof resourceValues;
+
+export function isResourceKind(kind: string): kind is ResourceKind {
+    return Object.hasOwn(resourceValues, kind);
+}
 
 export function resourceValueCppType(kind: string): string | undefined {
-    return resourceValueCppTypes.get(kind);
+    return isResourceKind(kind) ? resourceValues[kind].cppType : undefined;
+}
+
+/** An engine object a value holds natively: a handle or a resource value. */
+export type EngineObjectKind = HandleKind | ResourceKind;
+
+export function isEngineObjectKind(kind: string): kind is EngineObjectKind {
+    return isHandleKind(kind) || isResourceKind(kind);
+}
+
+/** The native type a value of an engine object kind is held as. */
+export function engineObjectCppType(kind: EngineObjectKind): string {
+    return isResourceKind(kind)
+        ? resourceValues[kind].cppType
+        : handleCppType(kind);
+}
+
+/** The resource kind whose values the pinned type `name` declares, if any. */
+export function pinnedResourceKind(name: string): ResourceKind | undefined {
+    for (const [kind, value] of Object.entries(resourceValues))
+        if (
+            "pinnedType" in value &&
+            value.pinnedType === name &&
+            isResourceKind(kind)
+        )
+            return kind;
+    return undefined;
 }

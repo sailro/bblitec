@@ -9,15 +9,46 @@
  * as the IR pipeline reaches them; an API without an entry is the entry
  * compiler's alone.
  */
-import type { HandleKind } from "./compiler/data-types/model.js";
+import type { EngineObjectKind } from "./compiler/data-types/handles.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
 import { solidTextureFileCpp } from "./compiler/pbr-texture-slots.js";
+import { sprite2DLayerDefaults } from "./lowering/pinned-factory-defaults.js";
+import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
 import {
     lightKindFacts,
     type Feature,
     type LightKind,
     type Value,
 } from "./compiler/types.js";
+
+/**
+ * One field of an options bag as emission spells it at run time: its C++,
+ * an array literal's elements and an object literal's fields, each spelled
+ * when asked; `fail` refuses at the field's site.
+ */
+export interface SpelledField {
+    readonly cpp: string;
+    readonly elements?: () => readonly SpelledField[];
+    /** The first `count` elements of an array value as native doubles, the value evaluated once. */
+    readonly lanes?: (count: number) => readonly string[] | undefined;
+    readonly field?: (name: string) => SpelledField | undefined;
+    /** An object literal's field names, in source order. */
+    readonly names?: readonly string[];
+    readonly fail: (message: string) => never;
+}
+
+/** The `Sprite2DProps` fields the pinned writer reads. */
+const SPRITE_2D_PROPS: readonly string[] = [
+    "positionPx",
+    "sizePx",
+    "frame",
+    "rotation",
+    "color",
+    "flipX",
+    "flipY",
+    "visible",
+    "z",
+];
 
 /**
  * The native form an argument takes: a handle, a number at a precision, a
@@ -27,7 +58,7 @@ import {
  * takes yet (`createEngine`'s options), which refuses when passed.
  */
 export type EngineArgument =
-    | { readonly kind: "handle"; readonly handle: HandleKind }
+    | { readonly kind: "handle"; readonly handle: EngineObjectKind }
     | { readonly kind: "number"; readonly precision: "float" | "double" }
     | { readonly kind: "vec3"; readonly precision: "float" | "double" }
     | { readonly kind: "color3" }
@@ -52,7 +83,15 @@ export type EngineArgument =
      * frame's delta in milliseconds (`(deltaMs: number) => void`): a
      * closure over the program's state.
      */
-    | { readonly kind: "frame-callback" };
+    | { readonly kind: "frame-callback" }
+    /**
+     * An options bag spelled at run time from its fields (the bag itself
+     * as a `SpelledField`): what no generation record depends on.
+     */
+    | {
+          readonly kind: "bag";
+          readonly spell: (bag: SpelledField) => string;
+      };
 
 export interface EngineOperation {
     /** Its parameters' native forms, in order. */
@@ -69,7 +108,7 @@ export interface EngineOperation {
         args: readonly (string | undefined)[],
     ) => string;
     /** The handle kind of its result; undefined for none. */
-    readonly result?: HandleKind;
+    readonly result?: EngineObjectKind;
     /**
      * How the result's handle storage holds the native result, when that is
      * not of the handle's type (a solid texture, held as a file one).
@@ -340,6 +379,207 @@ export function nodeMaterialCreation(index: number, textures: string): string {
     return `${index}u, {${textures}}`;
 }
 
+/**
+ * One `Sprite2DProps` as the pinned writer reads it: each field a value
+ * and whether the caller named it, which is what `writeInstance` branches
+ * on (the add arm defaults an unnamed field, the update arm keeps the
+ * slot's). The lanes and scalars come spelled at their native precision.
+ */
+export interface Sprite2DPropsSpelling {
+    positionPx?: readonly string[];
+    sizePx?: readonly string[];
+    color?: readonly string[];
+    frame?: string;
+    rotation?: string;
+    flipX?: string;
+    flipY?: string;
+    visible?: string;
+    z?: string;
+}
+
+export function sprite2DPropsStructCpp(props: Sprite2DPropsSpelling): string {
+    const named = (value: string | undefined, fallback: string) =>
+        value === undefined ? `${fallback}, false` : `${value}, true`;
+    const lanes = (value: readonly string[] | undefined, fallback: string) =>
+        `${value ? value.join(", ") : fallback}}, ${value ? "true" : "false"}`;
+    return (
+        `bbl::Sprite2DProps{` +
+        `bbl::Vec2d{${lanes(props.positionPx, "0.0, 0.0")}, ` +
+        `bbl::Vec2d{${lanes(props.sizePx, "0.0, 0.0")}, ` +
+        `${named(props.frame, "0.0")}, ` +
+        `${named(props.rotation, "0.0")}, ` +
+        `bbl::Vec4d{${lanes(props.color, "1.0, 1.0, 1.0, 1.0")}, ` +
+        `${named(props.flipX, "false")}, ` +
+        `${named(props.flipY, "false")}, ` +
+        `${named(props.visible, "true")}, ` +
+        `${named(props.z, "0.0")}}`
+    );
+}
+
+/**
+ * `Sprite2DProps` from an options bag spelled at run time: a tuple's lanes
+ * from an array literal, the numbers as doubles. `positionRequired` names
+ * the add that throws without a position.
+ */
+export function sprite2DPropsFromBag(
+    bag: SpelledField,
+    positionRequired: string | undefined,
+): string {
+    const lanes = (name: string, arity: number) => {
+        const field = bag.field?.(name);
+        if (!field) return undefined;
+        const elements = field.elements?.();
+        if (elements) {
+            if (elements.length !== arity)
+                field.fail(
+                    `Sprite option '${name}' expects a ${arity}-element tuple.`,
+                );
+            return elements.map((lane) => `static_cast<double>(${lane.cpp})`);
+        }
+        return (
+            field.lanes?.(arity) ??
+            field.fail(
+                `Sprite option '${name}' expects a ${arity}-element tuple.`,
+            )
+        );
+    };
+    const number = (name: string) => {
+        const field = bag.field?.(name);
+        return field && `static_cast<double>(${field.cpp})`;
+    };
+    const flag = (name: string) => bag.field?.(name)?.cpp;
+    if (!bag.names)
+        bag.fail("Sprite props are spelled from an object literal only.");
+    for (const name of bag.names)
+        if (!SPRITE_2D_PROPS.includes(name))
+            bag.fail(
+                `Sprite option '${name}' is not one the pinned writer reads.`,
+            );
+    const positionPx = lanes("positionPx", 2);
+    if (!positionPx && positionRequired)
+        bag.fail(`${positionRequired}: positionPx required.`);
+    const spelled: Sprite2DPropsSpelling = {
+        ...(positionPx ? { positionPx } : {}),
+    };
+    const sizePx = lanes("sizePx", 2);
+    const color = lanes("color", 4);
+    const optional = {
+        ...(sizePx ? { sizePx } : {}),
+        ...(color ? { color } : {}),
+    };
+    const scalars: [keyof Sprite2DPropsSpelling, string | undefined][] = [
+        ["frame", number("frame")],
+        ["rotation", number("rotation")],
+        ["flipX", flag("flipX")],
+        ["flipY", flag("flipY")],
+        ["visible", flag("visible")],
+        ["z", number("z")],
+    ];
+    return sprite2DPropsStructCpp({
+        ...spelled,
+        ...optional,
+        ...Object.fromEntries(
+            scalars.filter(([, value]) => value !== undefined),
+        ),
+    });
+}
+
+/**
+ * `bbl::Sprite2DLayerOptions`, an unnamed field taking the pin's
+ * default; the blend, the depth and the custom shader come resolved.
+ */
+export interface Sprite2DLayerSpelling {
+    capacity?: string;
+    blend: string;
+    opacity?: string;
+    visible?: string;
+    order?: string;
+    depth: string;
+    layerZ?: string;
+    pivot?: readonly string[];
+    program: string;
+    textures: string;
+    textureNames: string;
+}
+
+export function sprite2DLayerOptionsCpp(layer: Sprite2DLayerSpelling): string {
+    const defaults = sprite2DLayerDefaults();
+    return (
+        `bbl::Sprite2DLayerOptions{` +
+        `${layer.capacity ?? doubleLiteral(defaults.capacity)}, ` +
+        `${layer.blend}, ` +
+        `${layer.opacity ?? floatLiteral(defaults.opacity)}, ` +
+        `${layer.visible ?? String(defaults.visible)}, ` +
+        `${layer.order ?? floatLiteral(defaults.order)}, ` +
+        `${layer.depth}, ` +
+        `${layer.layerZ ?? doubleLiteral(defaults.layerZ)}, ` +
+        `bbl::Vec2d{${(layer.pivot ?? defaults.pivot.map(doubleLiteral)).join(", ")}}, ` +
+        `${layer.program}, ${layer.textures}, ` +
+        `${layer.textureNames}}`
+    );
+}
+
+/** The pinned opaque black a sprite renderer clears to without a `clearValue`. */
+export const SPRITE_CLEAR_COLOR_DEFAULT = "bbl::Color4{0.0f, 0.0f, 0.0f, 1.0f}";
+
+/**
+ * `bbl::SpriteRendererOptions`: its layers, the clear flag, the colour and
+ * the colour's reader when the program retains the colour (`"{}"` when it
+ * does not).
+ */
+export function spriteRendererOptionsCpp(
+    layers: string,
+    clear: string,
+    clearValue: { readonly color: string; readonly reader: string },
+): string {
+    return (
+        `bbl::SpriteRendererOptions{${layers}, ` +
+        `${clear}, ` +
+        `${clearValue.color}${clearValue.reader === "{}" ? "" : `, ${clearValue.reader}`}}`
+    );
+}
+
+/** A clear colour's `bbl::Color4` from its spelled channels, each absent one the pinned default's. */
+export function spriteClearColorCpp(
+    channel: (name: "r" | "g" | "b" | "a") => string | undefined,
+): string {
+    const lane = (name: "r" | "g" | "b" | "a", fallback: string) => {
+        const spelled = channel(name);
+        return spelled === undefined
+            ? fallback
+            : `static_cast<float>(${spelled})`;
+    };
+    return (
+        `bbl::Color4{${lane("r", "0.0f")}, ` +
+        `${lane("g", "0.0f")}, ${lane("b", "0.0f")}, ` +
+        `${lane("a", "1.0f")}}`
+    );
+}
+
+/**
+ * `bbl::SpriteRendererOptions` from an options bag spelled at run time: an
+ * array literal of layers, and a clear colour whose channels generation
+ * knows (the engine reach refuses a retained one), so it needs no reader.
+ */
+function spriteRendererOptionsFromBag(options: SpelledField): string {
+    const layers = options.field?.("layers")?.elements?.();
+    if (!layers)
+        return options.fail(
+            "createSpriteRenderer's layers are spelled from an array literal only.",
+        );
+    const clearValue = options.field?.("clearValue");
+    return spriteRendererOptionsCpp(
+        `{${layers.map((layer) => layer.cpp).join(", ")}}`,
+        options.field?.("clear")?.cpp ?? "true",
+        {
+            color: clearValue
+                ? spriteClearColorCpp((name) => clearValue.field?.(name)?.cpp)
+                : SPRITE_CLEAR_COLOR_DEFAULT,
+            reader: "{}",
+        },
+    );
+}
+
 /** `registerScene(scene)`: the program's registration wrapper, which the entry defines. */
 export function sceneRegistrationCpp(scene: string): string {
     return `bblscene::bbl_register_scene(${scene})`;
@@ -371,7 +611,7 @@ const groundOptions = spelledOptions(GROUND_OPTIONS);
 const torusOptions = spelledOptions(TORUS_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
 
-const handle = (kind: HandleKind): EngineArgument => ({
+const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
 });
@@ -679,6 +919,56 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, path, options]) =>
             `bbl::load_sprite_atlas(${engine}, ${path}, ${options})`,
         result: "sprite-atlas",
+        synchronous: true,
+    },
+    /** Its options, known at generation, as `sprite2DLayerOptionsCpp` spells them. */
+    createSprite2DLayer: {
+        features: ["sprite:2d"],
+        parameters: [handle("sprite-atlas"), { kind: "prepared" }],
+        required: 1,
+        spell: (engine, [atlas, options]) =>
+            `bbl::create_sprite_2d_layer(${engine}, ${atlas}, ${options})`,
+        result: "sprite-layer",
+        synchronous: true,
+    },
+    addSprite2DIndex: {
+        features: ["sprite:2d"],
+        parameters: [
+            handle("sprite-layer"),
+            {
+                kind: "bag",
+                spell: (props) =>
+                    sprite2DPropsFromBag(props, "addSprite2DIndex"),
+            },
+        ],
+        required: 2,
+        spell: (engine, [layer, props]) =>
+            `bbl::add_sprite_2d_index(${engine}, ${layer}, ${props})`,
+        synchronous: true,
+    },
+    /** Records the pure sprite vertex program (`recordPureSpriteVertex`). */
+    createSpriteRenderer: {
+        ordered: true,
+        features: ["sprite:2d", "renderer:sprite"],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "bag",
+                spell: (options) => spriteRendererOptionsFromBag(options),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [surface, options]) =>
+            `bbl::create_sprite_renderer(${surface}, ${options})`,
+        result: "sprite-renderer",
+        synchronous: true,
+    },
+    registerSpriteRenderer: {
+        features: ["renderer:sprite"],
+        parameters: [handle("sprite-renderer")],
+        required: 1,
+        spell: (engine, [renderer]) =>
+            `bbl::register_sprite_renderer(${engine}, ${renderer})`,
         synchronous: true,
     },
     onBeforeRender: {
