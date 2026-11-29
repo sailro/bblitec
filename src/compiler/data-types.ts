@@ -3817,10 +3817,8 @@ export class DataTypeRegistry {
 
     /** The type parameters in force a type mentions, in declaration order. */
     private substitutedParameters(type: ts.Type): ts.Type[] {
-        const found = new Set<ts.Type>();
-        this.mentionsSubstitution(type, new EmissionSet(), found);
         const site = (parameter: ts.Type) => parameter.symbol.declarations?.[0];
-        return [...found].sort(
+        return [...this.substitutionsMentioned([type])].sort(
             (a, b) =>
                 (site(a)?.getSourceFile().fileName ?? "").localeCompare(
                     site(b)?.getSourceFile().fileName ?? "",
@@ -7694,7 +7692,7 @@ export class DataTypeRegistry {
         const family = this.storage.genericFunctions.family(
             this.checker,
             signature,
-            this.typeArgumentFrames(),
+            this.typeArgumentFramesRead([signature]),
         );
         const existing = this.genericFunctionNames.get(family);
         if (existing)
@@ -7732,6 +7730,40 @@ export class DataTypeRegistry {
             })),
         });
         return { kind: "function", parameters: [], generic: name };
+    }
+
+    /**
+     * The substitutions in force that `signatures` and `types` read: each
+     * frame keeps the type parameters they mention
+     * (`substitutionsMentioned`), and those the arguments bound to them
+     * mention in turn. A stored generic function's family and each call in
+     * it take their frames here: instantiations that differ only elsewhere
+     * are one family and one call, so records holding the function under
+     * either keep one layout.
+     */
+    private typeArgumentFramesRead(
+        signatures: readonly ts.Signature[],
+        types: readonly (ts.Type | undefined)[] = [],
+    ): GenericFunctionDemand["frames"] {
+        const frames = this.typeArgumentFrames();
+        if (!frames.length) return frames;
+        const seen = new EmissionSet<ts.Type>();
+        const read = this.substitutionsMentioned(types, signatures, seen);
+        // A set visits what is added while it is iterated.
+        const symbols = new Set<ts.Symbol>();
+        for (const parameter of read) {
+            symbols.add(parameter.symbol);
+            this.substitutionsMentioned(
+                frames.map((frame) => frame.get(parameter.symbol)),
+                [],
+                seen,
+                read,
+            );
+        }
+        return frames.map(
+            (frame) =>
+                new Map([...frame].filter(([symbol]) => symbols.has(symbol))),
+        );
     }
 
     /** The native signature `demand` instantiates a stored generic function at. */
@@ -8058,7 +8090,19 @@ export class DataTypeRegistry {
             arguments: arguments_,
             parameters,
             ...(restArguments ? { restArguments } : {}),
-            frames: this.typeArgumentFrames(),
+            frames: this.typeArgumentFramesRead(
+                callSignatures(
+                    this.checker,
+                    this.checker.getTypeAtLocation(call.expression),
+                    "exact",
+                ),
+                [
+                    this.checker.getTypeAtLocation(declaration),
+                    ...arguments_,
+                    ...parameters,
+                    ...(restArguments ?? []),
+                ],
+            ),
             ancestors: this.genericFunctionAncestors,
             site: call,
         };
@@ -8104,7 +8148,13 @@ export class DataTypeRegistry {
             family: generic.family,
             arguments: [],
             parameters,
-            frames: this.typeArgumentFrames(),
+            frames: this.typeArgumentFramesRead(
+                [generic.signature],
+                [
+                    this.checker.getTypeAtLocation(generic.declaration),
+                    ...parameters,
+                ],
+            ),
             ancestors: this.genericFunctionAncestors,
             site: node,
         };
@@ -9878,22 +9928,8 @@ export class DataTypeRegistry {
             return true;
         }
         if (
-            callSignatures(this.checker, type, "exact").some(
-                (signature) =>
-                    signature
-                        .getParameters()
-                        .some((parameter) =>
-                            this.mentionsSubstitution(
-                                this.checker.getTypeOfSymbol(parameter),
-                                seen,
-                                found,
-                            ),
-                        ) ||
-                    this.mentionsSubstitution(
-                        signature.getReturnType(),
-                        seen,
-                        found,
-                    ),
+            callSignatures(this.checker, type, "exact").some((signature) =>
+                this.signatureMentionsSubstitution(signature, seen, found),
             )
         ) {
             return true;
@@ -9918,6 +9954,52 @@ export class DataTypeRegistry {
                     found,
                 ),
             );
+    }
+
+    /**
+     * Whether a signature mentions a parameter the active substitution
+     * replaces (`mentionsSubstitution`): as one of its own type parameters,
+     * their constraints or defaults, its parameters' types or its result.
+     */
+    private signatureMentionsSubstitution(
+        signature: ts.Signature,
+        seen: Set<ts.Type>,
+        found?: Set<ts.Type>,
+    ): boolean {
+        const mentions = (type: ts.Type | undefined): boolean =>
+            type !== undefined && this.mentionsSubstitution(type, seen, found);
+        return (
+            (signature.typeParameters ?? []).some(
+                (parameter) =>
+                    mentions(parameter) ||
+                    mentions(parameter.getConstraint()) ||
+                    mentions(parameter.getDefault()),
+            ) ||
+            signature
+                .getParameters()
+                .some((parameter) =>
+                    mentions(this.checker.getTypeOfSymbol(parameter)),
+                ) ||
+            mentions(signature.getReturnType())
+        );
+    }
+
+    /**
+     * The type parameters in force `types` and `signatures` mention
+     * (`mentionsSubstitution`), added to `found`; one `seen` walks each
+     * type once.
+     */
+    private substitutionsMentioned(
+        types: readonly (ts.Type | undefined)[],
+        signatures: readonly ts.Signature[] = [],
+        seen: Set<ts.Type> = new EmissionSet(),
+        found = new Set<ts.Type>(),
+    ): Set<ts.Type> {
+        for (const signature of signatures)
+            this.signatureMentionsSubstitution(signature, seen, found);
+        for (const type of types)
+            if (type) this.mentionsSubstitution(type, seen, found);
+        return found;
     }
 
     /**

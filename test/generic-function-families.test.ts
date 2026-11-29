@@ -171,27 +171,45 @@ test("forwarded generic callbacks share identity, captures and specializations",
     );
 });
 
-test("recursive generic calls through equivalent source views still refuse", () => {
-    for (const argument of ["value", "[value]"]) {
-        const recursive = `(state as View).read(${argument},depth-1)${argument === "value" ? "" : "[0]!"}`;
-        assert.throws(
-            () =>
-                compileSource(`
-                interface Source { read<T>(value:T,depth:number):T; ready():boolean; }
-                interface View { read<U>(value:U,depth:number):U; ready():boolean; }
-                function make():Source {
-                    return {ready:()=>true,read<T>(value:T,depth:number):T {
-                        return depth>0 ? ${recursive} : value;
-                    }};
-                }
-                const saved:Array<()=>boolean>=[];
-                saved.push(()=>state.ready());
-                const state=make();
-                state.read(3,2);
-            `),
-            /Recursive stored generic functions require an already represented signature/,
-        );
+test("recursive generic calls through equivalent source views refuse only across instantiations", (t) => {
+    const program = (argument: string): string => `
+        interface Source { read<T>(value:T,depth:number):T; ready():boolean; }
+        interface View { read<U>(value:U,depth:number):U; ready():boolean; }
+        function make():Source {
+            return {ready:()=>true,read<T>(value:T,depth:number):T {
+                return depth>0 ? (state as View).read(${argument},depth-1)${argument === "value" ? "" : "[0]!"} : value;
+            }};
+        }
+        const saved:Array<()=>boolean>=[];
+        saved.push(()=>state.ready());
+        const state=make();
+        if(state.read(3,2)!==3||state.read('a',1)!=='a'||!saved[0]!()) throw new Error('recursion');
+    `;
+    // Recursion at the instantiation it runs under calls that one
+    // signature again.
+    const source = program("value");
+    runInNewContext(
+        ts.transpileModule(source, {
+            compilerOptions: { target: ts.ScriptTarget.ES2022 },
+        }).outputText,
+    );
+    const result = compileSource(source, {
+        fileName: "recursive-generic-view.ts",
+    });
+    assert.throws(
+        () => compileSource(program("[value]")),
+        /Recursive stored generic functions require an already represented signature/,
+    );
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
     }
+    runGeneratedProgram(
+        tools,
+        "generic-function-families/recursive-generic-view",
+        result.cpp,
+    );
 });
 
 test("a lambda given where a generic signature is declared specializes per call", (t) => {
