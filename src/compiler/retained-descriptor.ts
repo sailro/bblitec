@@ -105,106 +105,99 @@ export function requireStableRetainedDescriptor(
     const stable = (identifier: ts.Identifier, symbol: ts.Symbol): boolean => {
         const previous = stability.get(symbol)?.[result];
         if (previous !== undefined) return previous;
-        const stableResult = !aliasedMutationScan(
-            identifier,
-            (name) => symbols.valueSymbol(name),
-            {
-                aliasingInitializer: (initializer, scan) =>
-                    references(initializer) && containsAlias(initializer, scan),
-                mutates: (node, scan) => {
-                    if (node === consumer) return false;
-                    const namesRoot = (expression: ts.Expression): boolean => {
-                        const root = rootIdentifier(
-                            unwrapExpression(expression),
-                        );
-                        return root !== undefined && scan.namesAlias(root);
-                    };
-                    if (
-                        (ts.isExportDeclaration(node) ||
-                            ts.isExportAssignment(node)) &&
-                        containsAlias(node, scan)
+        const stableResult = !aliasedMutationScan(identifier, symbols, {
+            aliasingInitializer: (initializer, scan) =>
+                references(initializer) && containsAlias(initializer, scan),
+            mutates: (node, scan) => {
+                if (node === consumer) return false;
+                const namesRoot = (expression: ts.Expression): boolean => {
+                    const root = rootIdentifier(unwrapExpression(expression));
+                    return root !== undefined && scan.namesAlias(root);
+                };
+                if (
+                    (ts.isExportDeclaration(node) ||
+                        ts.isExportAssignment(node)) &&
+                    containsAlias(node, scan)
+                )
+                    return true;
+                if (
+                    ts.isForOfStatement(node) &&
+                    references(node.expression) &&
+                    containsAlias(node.expression, scan)
+                )
+                    return true;
+                if (
+                    writesThroughTrackedRoot(node, namesRoot, {
+                        checker,
+                        typed: true,
+                    })
+                )
+                    return true;
+                if (
+                    ts.isVariableDeclaration(node) &&
+                    node.initializer &&
+                    references(node.initializer) &&
+                    containsAlias(node.initializer, scan) &&
+                    (!ts.isIdentifier(node.name) ||
+                        (ts.getCombinedModifierFlags(node) &
+                            ts.ModifierFlags.Export) !==
+                            0)
+                )
+                    return true;
+                if (
+                    writeSites(node).some(
+                        ({ target, from }) =>
+                            !ts.isIdentifier(target) &&
+                            from !== undefined &&
+                            references(from) &&
+                            containsAlias(from, scan),
                     )
+                )
+                    return true;
+                if (
+                    (ts.isReturnStatement(node) || ts.isThrowStatement(node)) &&
+                    node.expression &&
+                    references(node.expression) &&
+                    containsAlias(node.expression, scan)
+                )
+                    return true;
+                if (
+                    ts.isArrowFunction(node) &&
+                    !ts.isBlock(node.body) &&
+                    references(node.body) &&
+                    containsAlias(node.body, scan)
+                )
+                    return true;
+                if (
+                    (ts.isPropertyAccessExpression(node) ||
+                        ts.isElementAccessExpression(node)) &&
+                    namesRoot(node)
+                ) {
+                    if (memberAccessors(checker, node, "either").length > 0)
                         return true;
-                    if (
-                        ts.isForOfStatement(node) &&
-                        references(node.expression) &&
-                        containsAlias(node.expression, scan)
-                    )
-                        return true;
-                    if (
-                        writesThroughTrackedRoot(node, namesRoot, {
-                            checker,
-                            typed: true,
-                        })
-                    )
-                        return true;
-                    if (
-                        ts.isVariableDeclaration(node) &&
-                        node.initializer &&
-                        references(node.initializer) &&
-                        containsAlias(node.initializer, scan) &&
-                        (!ts.isIdentifier(node.name) ||
-                            (ts.getCombinedModifierFlags(node) &
-                                ts.ModifierFlags.Export) !==
-                                0)
-                    )
-                        return true;
-                    if (
-                        writeSites(node).some(
-                            ({ target, from }) =>
-                                !ts.isIdentifier(target) &&
-                                from !== undefined &&
-                                references(from) &&
-                                containsAlias(from, scan),
-                        )
-                    )
-                        return true;
-                    if (
-                        (ts.isReturnStatement(node) ||
-                            ts.isThrowStatement(node)) &&
-                        node.expression &&
-                        references(node.expression) &&
-                        containsAlias(node.expression, scan)
-                    )
-                        return true;
-                    if (
-                        ts.isArrowFunction(node) &&
-                        !ts.isBlock(node.body) &&
-                        references(node.body) &&
-                        containsAlias(node.body, scan)
-                    )
-                        return true;
-                    if (
-                        (ts.isPropertyAccessExpression(node) ||
-                            ts.isElementAccessExpression(node)) &&
-                        namesRoot(node)
-                    ) {
-                        if (memberAccessors(checker, node, "either").length > 0)
-                            return true;
-                    }
-                    if (ts.isNewExpression(node))
-                        return (
-                            node.arguments?.some(
-                                (argument) =>
-                                    references(argument) &&
-                                    containsAlias(argument, scan),
-                            ) ?? false
-                        );
-                    if (!ts.isCallExpression(node)) return false;
-                    return node.arguments.some(
-                        (argument, index) =>
-                            containsAlias(argument, scan) &&
-                            references(argument) &&
-                            !callArgumentProjectionIsReadOnly(
-                                checker,
-                                node,
-                                index,
-                                [],
-                            ),
+                }
+                if (ts.isNewExpression(node))
+                    return (
+                        node.arguments?.some(
+                            (argument) =>
+                                references(argument) &&
+                                containsAlias(argument, scan),
+                        ) ?? false
                     );
-                },
+                if (!ts.isCallExpression(node)) return false;
+                return node.arguments.some(
+                    (argument, index) =>
+                        containsAlias(argument, scan) &&
+                        references(argument) &&
+                        !callArgumentProjectionIsReadOnly(
+                            checker,
+                            node,
+                            index,
+                            [],
+                        ),
+                );
             },
-        );
+        });
         stability.set(symbol, {
             ...stability.get(symbol),
             [result]: stableResult,

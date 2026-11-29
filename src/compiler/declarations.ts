@@ -2736,67 +2736,62 @@ export class DeclarationLowerer {
             const symbol = this.context.symbols.valueSymbol(identifier);
             if (!symbol || visited.has(symbol)) return;
             visited.add(symbol);
-            aliasedMutationScan(
-                identifier,
-                (candidate) => this.context.symbols.valueSymbol(candidate),
-                {
-                    aliasingInitializer: (expression, scan) => {
-                        const unwrapped = this.context.unwrap(expression);
-                        return (
-                            ts.isIdentifier(unwrapped) &&
-                            scan.namesAlias(unwrapped)
-                        );
-                    },
-                    mutates: (node, scan) => {
-                        for (const { target } of writeSites(node))
-                            if (
-                                ts.isPropertyAccessExpression(target) &&
-                                callbacks.has(target.name.text) &&
-                                scan.namesAlias(target.expression)
-                            )
-                                assigned.add(target.name.text);
-                        if (ts.isCallExpression(node)) {
-                            const called = calledFunction(
-                                this.context.checker,
-                                node,
-                            );
-                            if (called) {
-                                node.arguments.forEach((argument, index) => {
-                                    const bound = parameterForArgument(
-                                        node,
-                                        called,
-                                        index,
-                                    );
-                                    // A spread or a rest hides which
-                                    // parameter takes the owner: every
-                                    // callback may be reassigned there.
-                                    if (
-                                        (bound === "unknown" || bound?.rest) &&
-                                        scan.containsAlias(argument)
-                                    ) {
-                                        for (const key of callbacks.keys())
-                                            assigned.add(key);
-                                        return;
-                                    }
-                                    const parameter =
-                                        bound !== "unknown" && !bound?.rest
-                                            ? bound?.parameter.name
-                                            : undefined;
-                                    if (
-                                        scan.namesAlias(
-                                            this.context.unwrap(argument),
-                                        ) &&
-                                        parameter &&
-                                        ts.isIdentifier(parameter)
-                                    )
-                                        collect(parameter);
-                                });
-                            }
-                        }
-                        return assigned.size === callbacks.size;
-                    },
+            aliasedMutationScan(identifier, this.context.symbols, {
+                aliasingInitializer: (expression, scan) => {
+                    const unwrapped = this.context.unwrap(expression);
+                    return (
+                        ts.isIdentifier(unwrapped) && scan.namesAlias(unwrapped)
+                    );
                 },
-            );
+                mutates: (node, scan) => {
+                    for (const { target } of writeSites(node))
+                        if (
+                            ts.isPropertyAccessExpression(target) &&
+                            callbacks.has(target.name.text) &&
+                            scan.namesAlias(target.expression)
+                        )
+                            assigned.add(target.name.text);
+                    if (ts.isCallExpression(node)) {
+                        const called = calledFunction(
+                            this.context.checker,
+                            node,
+                        );
+                        if (called) {
+                            node.arguments.forEach((argument, index) => {
+                                const bound = parameterForArgument(
+                                    node,
+                                    called,
+                                    index,
+                                );
+                                // A spread or a rest hides which
+                                // parameter takes the owner: every
+                                // callback may be reassigned there.
+                                if (
+                                    (bound === "unknown" || bound?.rest) &&
+                                    scan.containsAlias(argument)
+                                ) {
+                                    for (const key of callbacks.keys())
+                                        assigned.add(key);
+                                    return;
+                                }
+                                const parameter =
+                                    bound !== "unknown" && !bound?.rest
+                                        ? bound?.parameter.name
+                                        : undefined;
+                                if (
+                                    scan.namesAlias(
+                                        this.context.unwrap(argument),
+                                    ) &&
+                                    parameter &&
+                                    ts.isIdentifier(parameter)
+                                )
+                                    collect(parameter);
+                            });
+                        }
+                    }
+                    return assigned.size === callbacks.size;
+                },
+            });
         };
         collect(name);
         const ownerType = this.context.checker.getTypeAtLocation(name);
@@ -5109,133 +5104,125 @@ export class DeclarationLowerer {
                 carriesContents(value)
             );
         };
-        return aliasedMutationScan(
-            identifier,
-            (name) => this.context.symbols.valueSymbol(name),
-            {
-                aliasingMember: (source, leaf, scan) =>
-                    carriesContents(leaf) &&
-                    (valueOperands(source, (expression) =>
-                        unwrapExpression(expression, { await: true }),
-                    ).some((value) => scan.namesAlias(value)) ||
-                        readsMember(source, scan)),
-                aliasingInitializer: (initializer, scan) => {
-                    const value = this.context.unwrap(initializer);
-                    if (valueNamesAlias(value, scan)) return true;
-                    // `const record = values[1]` holds one of its elements.
-                    if (readsMember(value, scan)) return true;
-                    const callee = ts.isCallExpression(value)
-                        ? this.context.unwrap(value.expression)
-                        : undefined;
-                    const called = ts.isCallExpression(value)
-                        ? callee && ts.isIdentifier(callee)
-                            ? tryResolveFunctionDeclaration(
-                                  this.context.checker,
-                                  callee,
-                              )
-                            : calledDeclaration(this.context.checker, value)
-                        : ts.isPropertyAccessExpression(value)
-                          ? memberAccessors(
-                                this.context.checker,
-                                value,
-                                "get",
-                            )[0]
-                          : undefined;
-                    if (
-                        (!isSupportedFunction(called) &&
-                            !(called && ts.isGetAccessorDeclaration(called))) ||
-                        !called.body
-                    )
-                        return false;
-                    const returnsArrayAlias = (
-                        expression: ts.Expression,
-                    ): boolean => {
-                        if (!scan.containsAlias(expression)) return false;
-                        const type =
-                            this.context.checker.getTypeAtLocation(expression);
-                        return (
-                            this.context.checker.isArrayType(type) ||
-                            this.context.checker.isTupleType(type)
-                        );
-                    };
-                    if (!ts.isBlock(called.body))
-                        return returnsArrayAlias(called.body);
-                    let aliases = false;
-                    walkReachedLoopNodes(this.context, called.body, (node) => {
-                        if (aliases) return false;
-                        if (ts.isReturnStatement(node) && node.expression) {
-                            aliases = returnsArrayAlias(node.expression);
-                        }
-                    });
-                    return aliases;
-                },
-                mutates: (node, scan) => {
-                    if (escapes(node, scan)) return true;
-                    if (
-                        ts.isElementAccessExpression(node) &&
-                        scan.namesAlias(this.context.unwrap(node.expression)) &&
-                        node.argumentExpression
-                    ) {
-                        const index = this.context.resolveStaticExpression(
-                            node.argumentExpression,
-                        );
-                        if (
-                            !ts.isNumericLiteral(index) ||
-                            !Number.isInteger(Number(index.text))
-                        ) {
-                            // Constant numeric tables already have a lazy native
-                            // representation for runtime reads. Keep their literal
-                            // values available to generation-time projections too.
-                            const literal =
-                                this.context.constArrayLiteral(identifier);
-                            if (
-                                literal &&
-                                this.context.dataLowerer.isNumericTable(literal)
-                            ) {
-                                return false;
-                            }
-                            // A runtime index needs actual array storage
-                            // even when the inferred literal is never
-                            // resized.
-                            return true;
-                        }
-                    }
-                    // A method writing the array or anything inside it.
-                    if (
-                        writesThroughTrackedRoot(
-                            node,
-                            (target, via) =>
-                                via === "receiver" &&
-                                referenceBases(target).some(scan.namesAlias),
-                            {
-                                checker: this.context.checker,
-                                typed: true,
-                                sourceFiles: this.context.sourceFiles(),
-                            },
-                        )
-                    )
-                        return true;
-                    if (
-                        ts.isCallExpression(node) &&
-                        node.arguments.some(scan.containsAlias)
-                    )
-                        return true;
-                    return writeSites(node).some(
-                        ({ target, from }) =>
-                            // Rebinding an alias, or writing, stepping or
-                            // deleting anything under one (`arr[0]++`,
-                            // `arr[1].v = 7`, `element.v = 7`,
-                            // `(c ? a : b)[0] = 1`).
-                            referenceBases(target).some(scan.namesAlias) ||
-                            // Storing an alias into another object.
-                            ((ts.isPropertyAccessExpression(target) ||
-                                ts.isElementAccessExpression(target)) &&
-                                from !== undefined &&
-                                scan.containsAlias(from)),
+        return aliasedMutationScan(identifier, this.context.symbols, {
+            aliasingMember: (source, leaf, scan) =>
+                carriesContents(leaf) &&
+                (valueOperands(source, (expression) =>
+                    unwrapExpression(expression, { await: true }),
+                ).some((value) => scan.namesAlias(value)) ||
+                    readsMember(source, scan)),
+            aliasingInitializer: (initializer, scan) => {
+                const value = this.context.unwrap(initializer);
+                if (valueNamesAlias(value, scan)) return true;
+                // `const record = values[1]` holds one of its elements.
+                if (readsMember(value, scan)) return true;
+                const callee = ts.isCallExpression(value)
+                    ? this.context.unwrap(value.expression)
+                    : undefined;
+                const called = ts.isCallExpression(value)
+                    ? callee && ts.isIdentifier(callee)
+                        ? tryResolveFunctionDeclaration(
+                              this.context.checker,
+                              callee,
+                          )
+                        : calledDeclaration(this.context.checker, value)
+                    : ts.isPropertyAccessExpression(value)
+                      ? memberAccessors(this.context.checker, value, "get")[0]
+                      : undefined;
+                if (
+                    (!isSupportedFunction(called) &&
+                        !(called && ts.isGetAccessorDeclaration(called))) ||
+                    !called.body
+                )
+                    return false;
+                const returnsArrayAlias = (
+                    expression: ts.Expression,
+                ): boolean => {
+                    if (!scan.containsAlias(expression)) return false;
+                    const type =
+                        this.context.checker.getTypeAtLocation(expression);
+                    return (
+                        this.context.checker.isArrayType(type) ||
+                        this.context.checker.isTupleType(type)
                     );
-                },
+                };
+                if (!ts.isBlock(called.body))
+                    return returnsArrayAlias(called.body);
+                let aliases = false;
+                walkReachedLoopNodes(this.context, called.body, (node) => {
+                    if (aliases) return false;
+                    if (ts.isReturnStatement(node) && node.expression) {
+                        aliases = returnsArrayAlias(node.expression);
+                    }
+                });
+                return aliases;
             },
-        );
+            mutates: (node, scan) => {
+                if (escapes(node, scan)) return true;
+                if (
+                    ts.isElementAccessExpression(node) &&
+                    scan.namesAlias(this.context.unwrap(node.expression)) &&
+                    node.argumentExpression
+                ) {
+                    const index = this.context.resolveStaticExpression(
+                        node.argumentExpression,
+                    );
+                    if (
+                        !ts.isNumericLiteral(index) ||
+                        !Number.isInteger(Number(index.text))
+                    ) {
+                        // Constant numeric tables already have a lazy native
+                        // representation for runtime reads. Keep their literal
+                        // values available to generation-time projections too.
+                        const literal =
+                            this.context.constArrayLiteral(identifier);
+                        if (
+                            literal &&
+                            this.context.dataLowerer.isNumericTable(literal)
+                        ) {
+                            return false;
+                        }
+                        // A runtime index needs actual array storage
+                        // even when the inferred literal is never
+                        // resized.
+                        return true;
+                    }
+                }
+                // A method writing the array or anything inside it.
+                if (
+                    writesThroughTrackedRoot(
+                        node,
+                        (target, via) =>
+                            via === "receiver" &&
+                            referenceBases(target).some(scan.namesAlias),
+                        {
+                            checker: this.context.checker,
+                            typed: true,
+                            sourceFiles: this.context.sourceFiles(),
+                        },
+                    )
+                )
+                    return true;
+                if (
+                    ts.isCallExpression(node) &&
+                    node.arguments.some(scan.containsAlias)
+                )
+                    return true;
+                return writeSites(node).some(
+                    ({ target, from }) =>
+                        // Rebinding an alias, or writing, stepping or
+                        // deleting anything under one (`arr[0]++`,
+                        // `arr[1].v = 7`, `element.v = 7`,
+                        // `(c ? a : b)[0] = 1`).
+                        referenceBases(target).some(scan.namesAlias) ||
+                        // Storing an alias into another object.
+                        ((ts.isPropertyAccessExpression(target) ||
+                            ts.isElementAccessExpression(target)) &&
+                            from !== undefined &&
+                            scan.containsAlias(from)),
+                );
+            },
+        });
     }
 
     /**
@@ -5502,7 +5489,10 @@ export class DeclarationLowerer {
         ): boolean => {
             if (!ts.isExpression(value)) return scan.containsAlias(value);
             const node = unwrapExpression(value);
+            // Every part below is inside `node`: one naming no alias stores
+            // none, whatever its type.
             if (
+                !scan.containsAlias(node) ||
                 !typeCanCarryReference(
                     this.context.checker.getTypeAtLocation(node),
                 )
@@ -5529,156 +5519,139 @@ export class DeclarationLowerer {
                   )
                 : scan.containsAlias(node);
         };
-        return aliasedMutationScan(
-            identifier,
-            (name) => this.context.symbols.valueSymbol(name),
-            {
-                candidates: objectMutationCandidate,
-                aliasingInitializer: (initializer, scan) =>
-                    isAlias(scan, initializer) ||
-                    literalHeldValues(initializer).some((value) =>
-                        holdsMember(scan, value),
-                    ),
-                // `const { inner } = record` holds a member, as
-                // `const inner = record.inner` and
-                // `for (const inner of Object.values(record))` do.
-                // Queries record no await: read through it without counting.
-                aliasingMember: holdsLeaf,
-                aliasingIteration: holdsLeaf,
-                mutates: (node, scan) => {
+        return aliasedMutationScan(identifier, this.context.symbols, {
+            candidates: objectMutationCandidate,
+            aliasingInitializer: (initializer, scan) =>
+                isAlias(scan, initializer) ||
+                literalHeldValues(initializer).some((value) =>
+                    holdsMember(scan, value),
+                ),
+            // `const { inner } = record` holds a member, as
+            // `const inner = record.inner` and
+            // `for (const inner of Object.values(record))` do.
+            // Queries record no await: read through it without counting.
+            aliasingMember: holdsLeaf,
+            aliasingIteration: holdsLeaf,
+            mutates: (node, scan) => {
+                if (
+                    ts.isVariableDeclaration(node) &&
+                    node.initializer &&
+                    scan.containsAlias(node.initializer) &&
+                    (node.type ||
+                        (ts.isIdentifier(node.name) &&
+                            ts.isArrayLiteralExpression(
+                                this.context.unwrap(node.initializer),
+                            ) &&
+                            this.inferredArrayIsMutated(node.name)))
+                ) {
+                    const type = this.context.dataTypes.fromTsType(
+                        node.type
+                            ? this.context.checker.getTypeFromTypeNode(
+                                  node.type,
+                              )
+                            : this.context.checker.getTypeAtLocation(node.name),
+                        node.type ?? node.name,
+                    );
+                    // A typed native array retains this object's identity,
+                    // including when a later dynamic tuple read mutates it.
+                    if (type?.kind === "vector" || type?.kind === "product")
+                        return true;
+                }
+                for (const { target, stored } of writeSites(node)) {
+                    // Rebinding an alias (which still needs persistent
+                    // reference storage) or writing, stepping or
+                    // deleting one of its members.
+                    if (isAlias(scan, target)) return true;
+                    // Storing an object in another object/container
+                    // makes identity observable through the second path.
                     if (
-                        ts.isVariableDeclaration(node) &&
-                        node.initializer &&
-                        scan.containsAlias(node.initializer) &&
-                        (node.type ||
-                            (ts.isIdentifier(node.name) &&
-                                ts.isArrayLiteralExpression(
-                                    this.context.unwrap(node.initializer),
-                                ) &&
-                                this.inferredArrayIsMutated(node.name)))
-                    ) {
-                        const type = this.context.dataTypes.fromTsType(
-                            node.type
-                                ? this.context.checker.getTypeFromTypeNode(
-                                      node.type,
-                                  )
-                                : this.context.checker.getTypeAtLocation(
-                                      node.name,
-                                  ),
-                            node.type ?? node.name,
-                        );
-                        // A typed native array retains this object's identity,
-                        // including when a later dynamic tuple read mutates it.
-                        if (type?.kind === "vector" || type?.kind === "product")
-                            return true;
-                    }
-                    for (const { target, stored } of writeSites(node)) {
-                        // Rebinding an alias (which still needs persistent
-                        // reference storage) or writing, stepping or
-                        // deleting one of its members.
-                        if (isAlias(scan, target)) return true;
-                        // Storing an object in another object/container
-                        // makes identity observable through the second path.
-                        if (
-                            stored &&
-                            (ts.isPropertyAccessExpression(target) ||
-                                ts.isElementAccessExpression(target)) &&
-                            storesAlias(scan, stored)
-                        )
-                            return true;
-                    }
-                    if (
-                        (ts.isCallExpression(node) ||
-                            ts.isNewExpression(node)) &&
-                        node.arguments?.some((argument) =>
-                            storesAlias(scan, argument),
-                        ) &&
-                        isStoringDataCall(node, this.context.checker)
+                        stored &&
+                        (ts.isPropertyAccessExpression(target) ||
+                            ts.isElementAccessExpression(target)) &&
+                        storesAlias(scan, stored)
                     )
                         return true;
-                    if (
-                        keptArguments(this.context.checker, node).some(
-                            (argument) => holdsMember(scan, argument),
-                        )
+                }
+                if (
+                    (ts.isCallExpression(node) || ts.isNewExpression(node)) &&
+                    node.arguments?.some((argument) =>
+                        storesAlias(scan, argument),
+                    ) &&
+                    isStoringDataCall(node, this.context.checker)
+                )
+                    return true;
+                if (
+                    keptArguments(this.context.checker, node).some((argument) =>
+                        holdsMember(scan, argument),
                     )
+                )
+                    return true;
+                if (ts.isCallExpression(node)) {
+                    const retainedTarget = retainedNativeMutationTarget(
+                        this.context.symbols,
+                        node,
+                    );
+                    if (retainedTarget && isAlias(scan, retainedTarget)) {
+                        // The retained writer mutates this object later.
+                        // Choose its shared home before a typed alias can
+                        // otherwise snapshot the compile-time record.
                         return true;
-                    if (ts.isCallExpression(node)) {
-                        const retainedTarget = retainedNativeMutationTarget(
-                            this.context.symbols,
-                            node,
-                        );
-                        if (retainedTarget && isAlias(scan, retainedTarget)) {
-                            // The retained writer mutates this object later.
-                            // Choose its shared home before a typed alias can
-                            // otherwise snapshot the compile-time record.
-                            return true;
-                        }
-                        const called = calledFunction(
-                            this.context.checker,
-                            node,
-                        );
-                        if (!called)
-                            return node.arguments.some(
-                                (argument, index) =>
-                                    scan.containsAlias(argument) &&
-                                    (engineCallMutatesArgument(
+                    }
+                    const called = calledFunction(this.context.checker, node);
+                    if (!called)
+                        return node.arguments.some(
+                            (argument, index) =>
+                                scan.containsAlias(argument) &&
+                                (engineCallMutatesArgument(
+                                    this.context.checker,
+                                    node,
+                                    index,
+                                ) ||
+                                    libraryCallMayWriteArgument(
                                         this.context.checker,
                                         node,
                                         index,
-                                    ) ||
-                                        libraryCallMayWriteArgument(
-                                            this.context.checker,
-                                            node,
-                                            index,
-                                        )),
-                            );
-                        for (const [
-                            index,
-                            argument,
-                        ] of node.arguments.entries()) {
-                            const bound = parameterForArgument(
-                                node,
+                                    )),
+                        );
+                    for (const [index, argument] of node.arguments.entries()) {
+                        const bound = parameterForArgument(node, called, index);
+                        // A spread or a rest hides which parameter
+                        // takes the literal: it may be written there.
+                        if (
+                            (bound === "unknown" || bound?.rest) &&
+                            scan.containsAlias(argument)
+                        )
+                            return true;
+                        const parameter =
+                            bound !== "unknown" && !bound?.rest
+                                ? bound?.parameter.name
+                                : undefined;
+                        if (
+                            scan.containsAlias(argument) &&
+                            parameter !== undefined &&
+                            ts.isIdentifier(parameter) &&
+                            this.argumentMutatesLiteral(
+                                identifier,
+                                argument,
                                 called,
-                                index,
-                            );
-                            // A spread or a rest hides which parameter
-                            // takes the literal: it may be written there.
-                            if (
-                                (bound === "unknown" || bound?.rest) &&
-                                scan.containsAlias(argument)
+                                parameter,
                             )
-                                return true;
-                            const parameter =
-                                bound !== "unknown" && !bound?.rest
-                                    ? bound?.parameter.name
-                                    : undefined;
-                            if (
-                                scan.containsAlias(argument) &&
-                                parameter !== undefined &&
-                                ts.isIdentifier(parameter) &&
-                                this.argumentMutatesLiteral(
-                                    identifier,
-                                    argument,
-                                    called,
-                                    parameter,
-                                )
-                            ) {
-                                // The shared parameter analysis follows
-                                // aliases and nested calls through the
-                                // callee's own source file. Extending this
-                                // scan's symbol set only worked when the
-                                // helper happened to live beside the caller;
-                                // an imported *Into helper could otherwise
-                                // mutate a compile-time object literal whose
-                                // later reads stayed folded to its initializer.
-                                return true;
-                            }
+                        ) {
+                            // The shared parameter analysis follows
+                            // aliases and nested calls through the
+                            // callee's own source file. Extending this
+                            // scan's symbol set only worked when the
+                            // helper happened to live beside the caller;
+                            // an imported *Into helper could otherwise
+                            // mutate a compile-time object literal whose
+                            // later reads stayed folded to its initializer.
+                            return true;
                         }
                     }
-                    return false;
-                },
+                }
+                return false;
             },
-        );
+        });
     }
 
     /**
@@ -5691,27 +5664,23 @@ export class DeclarationLowerer {
             source: ts.Expression,
             scan: AliasedMutationScan,
         ): boolean => heldReferenceBases(checker, source).some(scan.namesAlias);
-        return aliasedMutationScan(
-            name,
-            (identifier) => this.context.symbols.valueSymbol(identifier),
-            {
-                aliasingInitializer: holds,
-                aliasingMember: (source, _leaf, scan) => holds(source, scan),
-                aliasingIteration: (source, _leaf, scan) => holds(source, scan),
-                mutates: (node, scan) =>
-                    writesThroughTrackedRoot(
-                        node,
-                        (target, via) =>
-                            via === "receiver" &&
-                            referenceBases(target).some(scan.namesAlias),
-                        {
-                            checker,
-                            typed: true,
-                            sourceFiles: this.context.sourceFiles(),
-                        },
-                    ),
-            },
-        );
+        return aliasedMutationScan(name, this.context.symbols, {
+            aliasingInitializer: holds,
+            aliasingMember: (source, _leaf, scan) => holds(source, scan),
+            aliasingIteration: (source, _leaf, scan) => holds(source, scan),
+            mutates: (node, scan) =>
+                writesThroughTrackedRoot(
+                    node,
+                    (target, via) =>
+                        via === "receiver" &&
+                        referenceBases(target).some(scan.namesAlias),
+                    {
+                        checker,
+                        typed: true,
+                        sourceFiles: this.context.sourceFiles(),
+                    },
+                ),
+        });
     }
 
     /**

@@ -1944,7 +1944,10 @@ export class StaticEvaluator {
         ): boolean => argument !== undefined && holds(argument, scan);
         return aliasedMutationScan(
             declaration.name,
-            (identifier) => declaredSymbol(this.checker, identifier),
+            {
+                valueSymbol: (identifier) =>
+                    declaredSymbol(this.checker, identifier),
+            },
             {
                 aliasingInitializer: holds,
                 aliasingMember: (source, _leaf, scan) => holds(source, scan),

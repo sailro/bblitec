@@ -139,6 +139,8 @@ import {
     calledFunction,
     memberAccessors,
     namedMember,
+    isParsedSource,
+    namesWithin,
     type MemberReader,
 } from "./symbols.js";
 import {
@@ -668,6 +670,18 @@ export interface AliasedMutationScan {
     readonly addAlias: (symbol: ts.Symbol | undefined) => void;
 }
 
+/**
+ * How a mutation walk reads names: each name's symbol and, where it keeps
+ * a file's names by that same symbol (`valueSymbolNames`), those names,
+ * which answer `containsAlias` for parsed source without walking it.
+ */
+export interface ScanSymbols {
+    valueSymbol(identifier: ts.Identifier): ts.Symbol | undefined;
+    valueSymbolNames?(
+        file: ts.SourceFile,
+    ): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]>;
+}
+
 /** The name of the function declaration a `return` leaves, if it has one. */
 export function returningFunctionName(
     statement: ts.ReturnStatement,
@@ -884,7 +898,7 @@ function visitEnclosing(
  */
 export function aliasedMutationScan(
     identifier: ts.Identifier,
-    valueSymbol: (identifier: ts.Identifier) => ts.Symbol | undefined,
+    symbols: ScanSymbols,
     walk: {
         readonly files?: {
             readonly initial: readonly ts.SourceFile[];
@@ -938,6 +952,8 @@ export function aliasedMutationScan(
         readonly candidates?: (node: ts.Node) => boolean;
     },
 ): boolean {
+    const valueSymbol = (name: ts.Identifier): ts.Symbol | undefined =>
+        symbols.valueSymbol(name);
     const initial = valueSymbol(identifier);
     if (!initial) return false;
     let aliases: Set<ts.Symbol> = new EmissionSet<ts.Symbol>([initial]);
@@ -950,7 +966,16 @@ export function aliasedMutationScan(
     const scan: AliasedMutationScan = {
         namesAlias: (node) =>
             ts.isIdentifier(node) && aliases.has(valueSymbol(node)!),
-        containsAlias: (node) => someAnalysisNode(node, scan.namesAlias),
+        containsAlias: (node) => {
+            const file = isParsedSource(node)
+                ? node.getSourceFile()
+                : undefined;
+            const names = file && symbols.valueSymbolNames?.(file);
+            if (!names) return someAnalysisNode(node, scan.namesAlias);
+            for (const alias of aliases)
+                if (namesWithin(names.get(alias), node)) return true;
+            return false;
+        },
         holds: (symbol) => aliases.has(symbol),
         addAlias: (symbol) => {
             if (symbol && !aliases.has(symbol)) {

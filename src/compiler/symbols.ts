@@ -501,6 +501,15 @@ export function isAbsentTypeofIdentifier(
     );
 }
 
+/**
+ * Whether `node` is parsed source, which is immutable for a checker: what
+ * the checker answers about it can be kept. Factory nodes may acquire a
+ * different parent even when their text range was copied from source.
+ */
+export function isParsedSource(node: ts.Node): boolean {
+    return node.pos >= 0 && (node.flags & ts.NodeFlags.Synthesized) === 0;
+}
+
 const declaredSymbols = new WeakMap<
     ts.TypeChecker,
     WeakMap<ts.Node, ts.Symbol | undefined>
@@ -525,10 +534,7 @@ export function declaredSymbol(
     checker: ts.TypeChecker,
     node: ts.Node,
 ): ts.Symbol | undefined {
-    // Parsed source is immutable for a checker. Factory nodes may acquire a
-    // different parent even when their text range was copied from source.
-    const parsed =
-        node.pos >= 0 && (node.flags & ts.NodeFlags.Synthesized) === 0;
+    const parsed = isParsedSource(node);
     let symbols = parsed ? declaredSymbols.get(checker) : undefined;
     if (symbols?.has(node)) return symbols.get(node);
     const symbol =
@@ -606,6 +612,69 @@ export function valueSymbolOf(
         ts.isParameterPropertyDeclaration(parameter, parameter.parent)
         ? (declaredSymbol(checker, parameter.name) ?? resolved)
         : resolved;
+}
+
+/** @unjournaled Parsed source is immutable for a checker: each file's names by value symbol, kept. */
+const fileValueSymbolNames = new WeakMap<
+    ts.TypeChecker,
+    WeakMap<ts.SourceFile, ReadonlyMap<ts.Symbol, readonly ts.Identifier[]>>
+>();
+
+/**
+ * Every identifier of `file`, types included, by the symbol
+ * {@link valueSymbolOf} reads it as, in source order.
+ */
+export function valueSymbolNames(
+    checker: ts.TypeChecker,
+    file: ts.SourceFile,
+): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
+    let byFile = fileValueSymbolNames.get(checker);
+    if (!byFile) fileValueSymbolNames.set(checker, (byFile = new WeakMap()));
+    let names = byFile.get(file);
+    if (names) return names;
+    const found = new Map<ts.Symbol, ts.Identifier[]>();
+    someAnalysisNode(file, (node) => {
+        if (!ts.isIdentifier(node)) return false;
+        const symbol = valueSymbolOf(checker, node);
+        if (!symbol) return false;
+        const named = found.get(symbol);
+        if (named) named.push(node);
+        else found.set(symbol, [node]);
+        return false;
+    });
+    for (const named of found.values())
+        named.sort((left, right) => left.pos - right.pos);
+    byFile.set(file, (names = found));
+    return names;
+}
+
+/**
+ * Whether one of `names` (in source order, as {@link valueSymbolNames}
+ * keeps them) sits in `node`'s subtree: one a walk of `node` visits.
+ */
+export function namesWithin(
+    names: readonly ts.Identifier[] | undefined,
+    node: ts.Node,
+): boolean {
+    if (!names) return false;
+    let low = 0;
+    let high = names.length;
+    while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (names[middle]!.pos < node.pos) low = middle + 1;
+        else high = middle;
+    }
+    for (let index = low; index < names.length; index++) {
+        const name = names[index]!;
+        if (name.pos > node.end) return false;
+        for (
+            let current: ts.Node | undefined = name;
+            current && current.pos >= node.pos;
+            current = current.parent
+        )
+            if (current === node) return true;
+    }
+    return false;
 }
 
 /**
@@ -1509,6 +1578,13 @@ export class CompilerSymbols {
 
     public valueSymbol(identifier: ts.MemberName): ts.Symbol | undefined {
         return valueSymbolOf(this.checker, identifier);
+    }
+
+    /** See {@link valueSymbolNames}. */
+    public valueSymbolNames(
+        file: ts.SourceFile,
+    ): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
+        return valueSymbolNames(this.checker, file);
     }
 
     /** A value's defining module and an export of that same resolved symbol. */
