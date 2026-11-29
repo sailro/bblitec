@@ -227,6 +227,8 @@ function expression(value: IrExpression): string {
             return `object-members(${layoutName(value.layout)}${value.members
                 .map((member) => `, ${objectMember(member, value.layout)}`)
                 .join("")})`;
+        case "iterated":
+            return `iterated(${expression(value.value)}, ${value.count}${value.rest ? ", ...rest" : ""})`;
         case "object-rest":
             return `object-rest(${layoutName(value.layout)}, ${expression(value.value)}${value.excluded.map((key) => `, -${key}`).join("")})`;
         case "delete":

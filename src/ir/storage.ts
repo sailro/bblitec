@@ -378,6 +378,9 @@ export function analyzeStorage(
                 } else flow(node(value.name), result);
                 break;
             }
+            case "iterated":
+                expression(value.value, fn);
+                break;
             case "object-rest":
                 add(result, value.layout);
                 copyFields(

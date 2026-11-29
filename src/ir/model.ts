@@ -524,6 +524,24 @@ export type IrExpression = IrNode &
               readonly members: readonly IrObjectMember[];
           }
         /**
+         * The values array destructuring takes off a value that is not
+         * statically an array or a tuple (`const [a, , b, ...rest] =
+         * parsed`), as a new array: `value`'s iterator (a TypeError for a
+         * value that is not iterable: a string iterates its code points, a
+         * Map or Set its entries, an iterator its values) stepped `count`
+         * times or until done, then, with `rest`, to its end; without it,
+         * closed if not done (IteratorClose). The pattern's elements are
+         * element reads of it (undefined past its end), its rest
+         * `slice(count)`. The frontend refuses a pattern whose defaults or
+         * targets would run between the iterator's steps.
+         */
+        | {
+              readonly kind: "iterated";
+              readonly value: IrExpression;
+              readonly count: number;
+              readonly rest: boolean;
+          }
+        /**
          * `rest` in `const { a, ...rest } = o`: a new object of `value`'s own
          * enumerable properties whose keys `excluded` does not name, in
          * `value`'s order. `layout.fields` are the properties the rest's

@@ -94,6 +94,38 @@ const items = [1, ...rest];
     );
 });
 
+test("lowers array patterns over a value not statically an array through its iteration", () => {
+    const dump = lowered(`const parsed: unknown = JSON.parse('"ab"');
+const [first, , third] = parsed as string[];
+const [head, ...tail] = "ab" as unknown as string[];
+let x = 0, y = 0;
+[x, y] = new Set([1, 2]) as unknown as number[];
+const known = [1, 2];
+const [k0, k1] = known;
+function lanes(m: Map<string, number>): void { const [entry] = m; }
+`);
+    assertLines(dump, [
+        "  declare tmp#1 = iterated(view(local(parsed#0)), 3)",
+        "  declare first#2 = element(local(tmp#1), constant(0))",
+        "  declare third#3 = element(local(tmp#1), constant(2))",
+        '  declare tmp#4 = iterated(view(view(constant("ab"))), 1, ...rest)',
+        "  declare tail#6 = call(intrinsic(Array.prototype.slice, local(tmp#4)), constant(1))",
+        "  declare tmp#9 = iterated(view(view(new-intrinsic(Set, array(constant(1), constant(2))))), 2)",
+        "  assign(local(x#7), element(local(tmp#9), constant(0)))",
+        // Element reads of a value statically an array.
+        "  declare tmp#11 = local(known#10)",
+        "  declare k0#12 = element(local(tmp#11), constant(0))",
+    ]);
+    assert.match(dump, /declare tmp#\d+ = iterated\(local\(m#\d+\), 1\)/);
+    // A default would run between the iterator's steps.
+    assert.throws(
+        () => lowered(`const [a = 1] = JSON.parse("[]") as number[];`),
+        (error) =>
+            error instanceof IrRefusal &&
+            /an array pattern with a default/.test(error.message),
+    );
+});
+
 test("lowers calls of program functions, function values, methods and library intrinsics", () => {
     assertLines(
         lowered(`function add(a: number, b = 1, ...more: number[]): number { return a + b + more.length; }

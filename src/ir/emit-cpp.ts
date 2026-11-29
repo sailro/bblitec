@@ -1702,6 +1702,11 @@ class ProgramEmitter {
                 };
             case "object-members":
                 return this.objectMembers(expression, scope);
+            case "iterated":
+                return refuse(
+                    expression.node,
+                    "An array pattern over an iterated value is not spelled yet.",
+                );
             case "object-rest":
                 return {
                     cpp: `bbl::ir::object_rest(${this.expression(expression.value, "value", scope)}, {${expression.excluded
