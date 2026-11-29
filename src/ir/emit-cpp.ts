@@ -234,7 +234,8 @@ function walker(visit: (expression: IrExpression) => void): {
                 break;
             case "call": {
                 const callee = value.callee;
-                if (callee.kind === "method") expression(callee.receiver);
+                if (callee.kind === "method" || callee.kind === "super-method")
+                    expression(callee.receiver);
                 else if (callee.kind === "value") expression(callee.value);
                 else if (callee.kind === "intrinsic" && callee.receiver)
                     expression(callee.receiver);
@@ -2347,20 +2348,21 @@ class ProgramEmitter {
         const node = expression.node;
         const callee = expression.callee;
         if (
-            (callee.kind === "method" || callee.kind === "intrinsic") &&
-            callee.optional
+            callee.kind === "method" &&
+            (callee.optional || expression.optional)
         )
-            return refuse(
-                node,
-                "A call on an optional receiver is not spelled yet.",
-            );
-        if (expression.optional && callee.kind === "method")
             return this.optionalMethodCall(
                 callee,
+                expression.optional,
                 expression.arguments,
                 kind,
                 scope,
                 node,
+            );
+        if (callee.kind === "intrinsic" && callee.optional)
+            return refuse(
+                node,
+                "A library call on an optional receiver is not spelled yet.",
             );
         if (expression.optional && callee.kind !== "value")
             return refuse(
@@ -2393,6 +2395,8 @@ class ProgramEmitter {
                     held: result,
                 }));
             }
+            case "super-method":
+                return refuse(node, "A super method call is not spelled yet.");
             case "super": {
                 if (!scope.self)
                     return refuse(node, "super() outside a constructor.");
@@ -2450,9 +2454,14 @@ class ProgramEmitter {
         }
     }
 
-    /** `o.m?.()`: undefined where the method value is null or undefined, else its call on `o`. */
+    /**
+     * `o?.m()`, `o.m?.()`: undefined where the receiver (`?.` before the
+     * method) or the method value (`?.()`) is null or undefined, else the
+     * method's call on `o`.
+     */
     private optionalMethodCall(
         callee: IrCallee & { kind: "method" },
+        testsMethod: boolean,
         args: readonly IrArgument[],
         kind: Held,
         scope: Scope,
@@ -2469,7 +2478,7 @@ class ProgramEmitter {
             node,
         );
         return {
-            cpp: `[&]() -> ${heldType(kind)} { auto ${self} = ${this.boxed(receiver, node)}; auto ${target} = ${method.cpp}; if (bbl::ir::is_nullish(${target})) ${this.returnUndefined(kind, node)} ${operands
+            cpp: `[&]() -> ${heldType(kind)} { auto ${self} = ${this.boxed(receiver, node)}; ${callee.optional ? `if (bbl::ir::is_nullish(${self})) ${this.returnUndefined(kind, node)} ` : ""}auto ${target} = ${method.cpp}; ${testsMethod ? `if (bbl::ir::is_nullish(${target})) ${this.returnUndefined(kind, node)} ` : ""}${operands
                 .map(
                     (operand, index) =>
                         `auto ${names[index]!} = ${operand.cpp};`,
