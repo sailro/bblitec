@@ -2,9 +2,14 @@ import { relative } from "node:path";
 import ts from "typescript";
 import {
     declarationOrigin,
+    resolvedSymbol,
     type DeclarationOrigin,
 } from "../compiler/symbols.js";
-import { functionOwner, functionOwnerName } from "../compiler/syntax.js";
+import {
+    functionOwner,
+    functionOwnerName,
+    unwrapExpression,
+} from "../compiler/syntax.js";
 import { sourceLocation } from "../source-location.js";
 import type { IrRefusals } from "./compile.js";
 import type { IrRefusal, RecordedRefusal } from "./refusal.js";
@@ -311,6 +316,8 @@ function siteOrigin(
     site: ts.Node,
 ): DeclarationOrigin | undefined {
     for (let node: ts.Node | undefined = site; node;) {
+        // Past `()`, `as`, `!` and `satisfies`: the value they wrap names it.
+        if (ts.isExpression(node)) node = unwrapExpression(node);
         const name = ts.isPropertyAccessExpression(node)
             ? node.name
             : ts.isIdentifier(node) || ts.isPrivateIdentifier(node)
@@ -323,10 +330,7 @@ function siteOrigin(
             ts.isElementAccessExpression(node) ||
             ts.isCallExpression(node) ||
             ts.isNewExpression(node) ||
-            ts.isParenthesizedExpression(node) ||
             ts.isAwaitExpression(node) ||
-            ts.isAsExpression(node) ||
-            ts.isNonNullExpression(node) ||
             ts.isTypeOfExpression(node) ||
             ts.isVoidExpression(node) ||
             ts.isSpreadElement(node) ||
@@ -344,9 +348,6 @@ function declaredOrigin(
     checker: ts.TypeChecker,
     name: ts.Node,
 ): DeclarationOrigin | undefined {
-    let symbol = checker.getSymbolAtLocation(name);
-    if (symbol && symbol.flags & ts.SymbolFlags.Alias)
-        symbol = checker.getAliasedSymbol(symbol);
-    const declaration = symbol?.declarations?.[0];
+    const declaration = resolvedSymbol(checker, name)?.declarations?.[0];
     return declaration && declarationOrigin(declaration);
 }
