@@ -2445,8 +2445,7 @@ function compileCreateStandardMaterial(
     context: MaterialIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    if (ENGINE_OPERATIONS.createStandardMaterial.materialSlot)
-        context.sceneManifest.recordSceneMaterialSlot();
+    context.sceneManifest.recordSceneMaterialSlot();
     context.expectArgumentCount(call, 0, 0);
     const engine = context.requireDefaultEngine(call);
     for (const feature of ENGINE_OPERATIONS.createStandardMaterial.features)
@@ -2455,7 +2454,7 @@ function compileCreateStandardMaterial(
         kind: "material",
         cpp: ENGINE_OPERATIONS.createStandardMaterial.spell(engine, []),
         engineCpp: engine,
-        standardMaterial: true,
+        ...ENGINE_OPERATIONS.createStandardMaterial.material,
         standardMaterialInput: {},
     };
 }

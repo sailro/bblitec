@@ -2,6 +2,7 @@ import {
     attachControlCpp,
     cameraControlOptionsCpp,
     ENGINE_OPERATIONS,
+    recordSceneLight,
 } from "../../engine-operations.js";
 import { EmissionSet, writable } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
@@ -121,25 +122,8 @@ export function compileSceneIntrinsic(
                     "adding material groups after registration",
                 );
             }
-            // The slot this light lands in. `scene.lights` order is what the
-            // pin's shadow receiver fragment names its per-light varyings
-            // and bindings by. Generators created before this call are
-            // patched to the slot here.
-            if (resource.kind === "light") {
-                if (resource.lightKind && resource.lightIdentity) {
-                    context.sceneManifest.addSceneLight(
-                        scene,
-                        resource,
-                        resource.lightKind,
-                    );
-                } else {
-                    // A light read from native data has the runtime handle
-                    // but no single generation-time identity/kind. The
-                    // pipeline therefore composes its dynamic light arms;
-                    // the runtime add keeps the handle's actual kind/order.
-                    context.sceneManifest.addDynamicSceneLight();
-                }
-            }
+            if (resource.kind === "light")
+                recordSceneLight(context.sceneManifest, scene, resource);
             // A container's entity takes the pin's entity walk alone: its
             // animation groups, per-frame tick, camera and clear colour
             // belong to the container arm, which a scene iterating

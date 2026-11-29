@@ -1,5 +1,6 @@
 import {
     meshMaterialAssignmentCpp,
+    recordMeshMaterial,
     sceneCameraAssignmentCpp,
 } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
@@ -4411,22 +4412,7 @@ function emitMaterialAssignment(
             );
         }
         if (meshProfile !== undefined) {
-            context.sceneManifest.recordSceneMeshMaterial(meshProfile, {
-                pbrMaterial: material.scenePbrMaterialIndex ?? null,
-                nodeMaterial: material.nodeMaterialIndex ?? null,
-                standardMaterial: material.standardMaterial === true,
-                standardMaterialPluginIndex:
-                    material.standardMaterialPluginIndex,
-                // Only a scene-local program: the other families that carry a
-                // variant settle their own instanced form from their options.
-                sceneShaderVariant: material.sceneShaderVariant,
-                sceneShaderVariants: material.possibleSceneShaderVariants,
-            });
-            if (material.assetPbrMaterial) {
-                context.sceneManifest.recordSceneMeshAssetPbrMaterial(
-                    meshProfile,
-                );
-            }
+            recordMeshMaterial(context.sceneManifest, meshProfile, material);
         }
         if (
             target.sceneMeshIndex === undefined &&

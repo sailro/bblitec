@@ -3,13 +3,12 @@ import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
-import type {
-    CompileAsset,
-    Feature,
-    LightKind,
-    Value,
-} from "../compiler/types.js";
-import { engineOperation } from "../engine-operations.js";
+import type { CompileAsset, Feature, Value } from "../compiler/types.js";
+import {
+    engineOperation,
+    recordMeshMaterial,
+    recordSceneLight,
+} from "../engine-operations.js";
 import { engineCallName, type EngineFacts } from "./engine.js";
 import type {
     IrExpression,
@@ -25,9 +24,11 @@ import { walker } from "./walk.js";
  * What an IR engine program reaches: its features (with their first sites)
  * and its scene composition, recorded through the entry compiler's owners
  * (`reachFeatureIn`, `SceneManifestRecorder`, `compileAdaptations`) as the
- * program runs its engine operations, in order. The operations' own
- * facts (features, scene mesh kinds, material slots, light kinds) are the
- * shared engine operations'.
+ * program runs its engine operations, in order. The operations' facts
+ * (features, scene mesh kinds, material families, light kinds) and scene
+ * rules (`recordSceneLight`, `recordMeshMaterial`) are the shared engine
+ * operations' (`src/engine-operations.ts`), which the entry compiler's
+ * intrinsics follow too.
  */
 export interface EngineReach {
     readonly features: Set<Feature>;
@@ -42,13 +43,9 @@ type Reached =
     | { readonly kind: "engine" }
     | { readonly kind: "scene"; readonly value: Value; camera?: Reached }
     | { readonly kind: "camera" }
-    | {
-          readonly kind: "light";
-          readonly value: Value;
-          readonly lightKind: LightKind;
-      }
+    | { readonly kind: "light"; readonly value: Value }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
-    | { readonly kind: "material"; readonly standardMaterial: boolean };
+    | { readonly kind: "material"; readonly value: Value };
 
 export function engineReach(
     program: IrProgram,
@@ -111,14 +108,16 @@ export function engineReach(
                     reached.sceneMesh,
                 ),
             };
-        if (reached.materialSlot) {
+        if (reached.material) {
             sceneManifest.recordSceneMaterialSlot();
-            return { kind: "material", standardMaterial: true };
+            return {
+                kind: "material",
+                value: { kind: "material", cpp: "", ...reached.material },
+            };
         }
         if (reached.lightKind !== undefined)
             return {
                 kind: "light",
-                lightKind: reached.lightKind,
                 value: {
                     kind: "light",
                     cpp: "",
@@ -142,18 +141,13 @@ export function engineReach(
                 return { kind: "camera" };
             case "addToScene": {
                 const [scene, resource] = args;
-                // A light joins its scene's lights, in order (`scene.lights`).
                 if (resource?.kind !== "light") return undefined;
                 if (scene?.kind !== "scene")
                     return refuse(
                         call.node,
                         "A light added to a scene the engine reach does not know.",
                     );
-                sceneManifest.addSceneLight(
-                    scene.value,
-                    resource.value,
-                    resource.lightKind,
-                );
+                recordSceneLight(sceneManifest, scene.value, resource.value);
                 return undefined;
             }
             case "registerScene":
@@ -183,11 +177,11 @@ export function engineReach(
             name === "material" &&
             value?.kind === "material"
         )
-            sceneManifest.recordSceneMeshMaterial(owner.sceneMeshIndex, {
-                pbrMaterial: null,
-                nodeMaterial: null,
-                standardMaterial: value.standardMaterial,
-            });
+            recordMeshMaterial(
+                sceneManifest,
+                owner.sceneMeshIndex,
+                value.value,
+            );
         else if (owner?.kind === "mesh" && name === "material")
             refuse(node, "A mesh material the engine reach does not know.");
     };

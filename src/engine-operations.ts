@@ -10,10 +10,12 @@
  * compiler's alone.
  */
 import type { HandleKind } from "./compiler/data-types/model.js";
+import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
 import {
     lightKindFacts,
     type Feature,
     type LightKind,
+    type Value,
 } from "./compiler/types.js";
 
 /**
@@ -50,8 +52,11 @@ export interface EngineOperation {
     readonly features: readonly Feature[];
     /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
     readonly sceneMesh?: string;
-    /** Whether a call records a scene material slot (`SceneManifest.recordSceneMaterialSlot`). */
-    readonly materialSlot?: true;
+    /**
+     * The family facts of the material a call makes; making one records a
+     * scene material slot (`SceneManifest.recordSceneMaterialSlot`).
+     */
+    readonly material?: Pick<Value, "standardMaterial">;
     /** The light kind of the light a call makes. */
     readonly lightKind?: LightKind;
     /**
@@ -200,7 +205,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createStandardMaterial: {
-        materialSlot: true,
+        material: { standardMaterial: true },
         features: ["material:standard", "renderer:scene"],
         parameters: [],
         required: 0,
@@ -225,7 +230,7 @@ export const ENGINE_OPERATIONS = operations({
 });
 
 /** The facts of an operation a caller reads by its name, typed as written. */
-type OperationFacts = "sceneMesh" | "materialSlot" | "lightKind";
+type OperationFacts = "sceneMesh" | "material" | "lightKind";
 
 /** A table of operations, each an `EngineOperation` whose facts keep their written types. */
 function operations<
@@ -246,4 +251,56 @@ const operationsByName: ReadonlyMap<string, EngineOperation> = new Map(
 /** The operation a pinned export names, when the engine operations have it. */
 export function engineOperation(name: string): EngineOperation | undefined {
     return operationsByName.get(name);
+}
+
+/** The scene records the operations' scene rules write. */
+type SceneRecords = Pick<
+    SceneManifestRecorder,
+    | "addSceneLight"
+    | "addDynamicSceneLight"
+    | "recordSceneMeshMaterial"
+    | "recordSceneMeshAssetPbrMaterial"
+>;
+
+/**
+ * `addToScene(scene, light)`: the light takes the next of its scene's
+ * light slots. `scene.lights` order is what the pin's shadow receiver
+ * fragment names its per-light varyings and bindings by; generators
+ * created before the call are patched to the slot. A light read from
+ * native data has the runtime handle but no single generation-time
+ * identity or kind: the pipeline composes its dynamic light arms, and the
+ * runtime add keeps the handle's actual kind and order.
+ */
+export function recordSceneLight(
+    records: SceneRecords,
+    scene: Value,
+    light: Value,
+): void {
+    if (light.lightKind && light.lightIdentity)
+        records.addSceneLight(scene, light, light.lightKind);
+    else records.addDynamicSceneLight();
+}
+
+/**
+ * `mesh.material = material` on a mesh with a scene profile: the profile
+ * records the material's families (PBR, node, standard and its plugins, a
+ * scene shader program) and a loaded asset PBR material.
+ */
+export function recordMeshMaterial(
+    records: SceneRecords,
+    meshProfile: number,
+    material: Value,
+): void {
+    records.recordSceneMeshMaterial(meshProfile, {
+        pbrMaterial: material.scenePbrMaterialIndex ?? null,
+        nodeMaterial: material.nodeMaterialIndex ?? null,
+        standardMaterial: material.standardMaterial === true,
+        standardMaterialPluginIndex: material.standardMaterialPluginIndex,
+        // Only a scene-local program: the other families that carry a
+        // variant settle their own instanced form from their options.
+        sceneShaderVariant: material.sceneShaderVariant,
+        sceneShaderVariants: material.possibleSceneShaderVariants,
+    });
+    if (material.assetPbrMaterial)
+        records.recordSceneMeshAssetPbrMaterial(meshProfile);
 }
