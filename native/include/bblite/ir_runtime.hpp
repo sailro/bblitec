@@ -1517,10 +1517,64 @@ template <typename T>
 [[nodiscard]] Value typed_of_static(const Value& self, Array<Value> arguments);
 } // namespace detail
 
-inline const Class map_class{"Map", nullptr, {}, {}, &detail::construct_map, {}};
-inline const Class set_class{"Set", nullptr, {}, {}, &detail::construct_set, {}};
-inline const Class weak_map_class{"WeakMap", nullptr, {}, {}, &detail::construct_weak_map, {}};
-inline const Class weak_set_class{"WeakSet", nullptr, {}, {}, &detail::construct_weak_set, {}};
+namespace detail {
+// The methods a collection answers as properties (`map.get` read as a value, bound, called dynamically).
+[[nodiscard]] inline Value collection_get_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value collection_set_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value collection_add_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value collection_has_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value collection_delete_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value collection_clear_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value collection_for_each_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value collection_keys_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value collection_values_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value collection_entries_method(const Value& self, Array<Value> arguments);
+} // namespace detail
+
+inline const Class map_class{"Map",
+                             nullptr,
+                             {{"get", &detail::collection_get_method},
+                              {"set", &detail::collection_set_method},
+                              {"has", &detail::collection_has_method},
+                              {"delete", &detail::collection_delete_method},
+                              {"clear", &detail::collection_clear_method},
+                              {"forEach", &detail::collection_for_each_method},
+                              {"keys", &detail::collection_keys_method},
+                              {"values", &detail::collection_values_method},
+                              {"entries", &detail::collection_entries_method}},
+                             {},
+                             &detail::construct_map,
+                             {}};
+inline const Class set_class{"Set",
+                             nullptr,
+                             {{"add", &detail::collection_add_method},
+                              {"has", &detail::collection_has_method},
+                              {"delete", &detail::collection_delete_method},
+                              {"clear", &detail::collection_clear_method},
+                              {"forEach", &detail::collection_for_each_method},
+                              {"keys", &detail::collection_keys_method},
+                              {"values", &detail::collection_values_method},
+                              {"entries", &detail::collection_entries_method}},
+                             {},
+                             &detail::construct_set,
+                             {}};
+inline const Class weak_map_class{"WeakMap",
+                                  nullptr,
+                                  {{"get", &detail::collection_get_method},
+                                   {"set", &detail::collection_set_method},
+                                   {"has", &detail::collection_has_method},
+                                   {"delete", &detail::collection_delete_method}},
+                                  {},
+                                  &detail::construct_weak_map,
+                                  {}};
+inline const Class weak_set_class{"WeakSet",
+                                  nullptr,
+                                  {{"add", &detail::collection_add_method},
+                                   {"has", &detail::collection_has_method},
+                                   {"delete", &detail::collection_delete_method}},
+                                  {},
+                                  &detail::construct_weak_set,
+                                  {}};
 inline const Class array_buffer_class{
     "ArrayBuffer", nullptr, {}, {}, &detail::construct_array_buffer, {}};
 
@@ -2058,6 +2112,38 @@ inline Value typed_fill(const Value& typed, double value, double begin, double e
 }
 namespace detail {
 inline Value construct_map(Array<Value> arguments) { return make_map(argument(arguments, 0)); }
+inline Value collection_get_method(const Value& self, Array<Value> arguments) {
+    return map_get(self, argument(arguments, 0));
+}
+inline Value collection_set_method(const Value& self, Array<Value> arguments) {
+    return map_set(self, argument(arguments, 0), argument(arguments, 1));
+}
+inline Value collection_add_method(const Value& self, Array<Value> arguments) {
+    return set_add(self, argument(arguments, 0));
+}
+inline Value collection_has_method(const Value& self, Array<Value> arguments) {
+    return Value(collection_has(self, argument(arguments, 0)));
+}
+inline Value collection_delete_method(const Value& self, Array<Value> arguments) {
+    return Value(collection_delete(self, argument(arguments, 0)));
+}
+inline Value collection_clear_method(const Value& self, Array<Value>) {
+    collection_clear(self);
+    return Value();
+}
+inline Value collection_for_each_method(const Value& self, Array<Value> arguments) {
+    collection_for_each(self, argument(arguments, 0));
+    return Value();
+}
+inline Value collection_keys_method(const Value& self, Array<Value>) {
+    return collection_iterator(self, IteratorState::Kind::keys);
+}
+inline Value collection_values_method(const Value& self, Array<Value>) {
+    return collection_iterator(self, IteratorState::Kind::values);
+}
+inline Value collection_entries_method(const Value& self, Array<Value>) {
+    return collection_iterator(self, IteratorState::Kind::entries);
+}
 inline Value construct_set(Array<Value> arguments) { return make_set(argument(arguments, 0)); }
 inline Value construct_weak_map(Array<Value>) { return make_weak_map(); }
 inline Value construct_weak_set(Array<Value>) { return make_weak_set(); }
@@ -2422,11 +2508,26 @@ inline void construct_error(const Value& self, const Value& message) {
     target.slots.push_back(is_nullish(message) ? Value(std::string()) : Value(to_string(message)));
 }
 
-/** `object[key](...arguments)` for a key only the run time knows. */
-[[nodiscard]] inline Value call_keyed(const Value& object, const Value& key,
-                                      Array<Value> arguments) {
-    MethodCache cache;
-    return call_method(object, property_key(key), cache, std::move(arguments));
+/**
+ * The function `object[key](...)` calls, read before its arguments run (a
+ * TypeError for null or undefined): the call then runs it on `object`.
+ */
+[[nodiscard]] inline Value keyed_method(const Value& object, const Value& key) {
+    const std::string name = property_key(key);
+    if (is_nullish(object))
+        detail::nullish_property(object, name, "read");
+    PropertyCache cache;
+    return get(object, name, cache);
+}
+
+/** The receiver of a `Number.prototype` method held as a value: a TypeError unless a number. */
+[[nodiscard]] inline double number_receiver(const Value& value, std::string_view method) {
+    if (is_nullish(value))
+        detail::nullish_property(value, method, "read");
+    if (const auto* number = value.get_if<double>())
+        return *number;
+    throw js::NamedError("TypeError",
+                         type_of(value) + "." + std::string(method) + " is not a function");
 }
 
 // ── arrays ────────────────────────────────────────────────────────────
@@ -2552,6 +2653,75 @@ inline void array_for_each(const Value array, const Value callback) {
     return nan ? std::numeric_limits<double>::quiet_NaN() : result;
 }
 
+/** `Array(...values)` and `new Array(...)`: one number is a length of holes (a RangeError unless an index), else the values. */
+[[nodiscard]] inline Value array_construct(const Array<Value>& values) {
+    if (values.size() == 1)
+        if (const auto* length = values[0].get_if<double>()) {
+            const auto count = js::to_index(*length);
+            if (!count || static_cast<double>(*count) != *length || *length > 4294967295.0)
+                throw js::NamedError("RangeError", "Invalid array length");
+            return Value(Array<Value>(*count, Value(Hole{})));
+        }
+    return Value(Array<Value>(values.begin(), values.end()));
+}
+
+/** `Function.prototype.call(self, ...values)`. */
+inline Value function_call(const Value& function, const Value& self, Array<Value> values) {
+    return call(function, self, std::move(values));
+}
+
+/** `Function.prototype.apply(self, values)`: an array-like's elements (none for null or undefined). */
+inline Value function_apply(const Value& function, const Value& self, const Value& values) {
+    if (is_nullish(values))
+        return call(function, self, {});
+    if (!values.is<ObjectRef>() && !values.is<Array<Value>>())
+        throw js::NamedError("TypeError", "CreateListFromArrayLike called on non-object");
+    PropertyCache cache;
+    const auto length = js::to_index(to_number(get(values, "length", cache)));
+    Array<Value> arguments;
+    for (std::size_t index = 0; length && index < *length; ++index)
+        arguments.push_back(element(values, static_cast<double>(index)));
+    return call(function, self, std::move(arguments));
+}
+
+/** `Function.prototype.bind(self, ...values)`: a new function calling it with them first. */
+[[nodiscard]] inline Value function_bind(const Value& function, const Value& self,
+                                         Array<Value> values) {
+    if (!function.is<Function>())
+        throw js::NamedError("TypeError", "Bind must be called on a function");
+    return Value(Function(
+        js::make_closure(std::tuple<Value, Value, Array<Value>>{function, self, std::move(values)},
+                         [](auto& environment, Value, Array<Value> arguments) -> Value {
+                             const auto& [target, bound_self, bound] = environment;
+                             Array<Value> all(bound.begin(), bound.end());
+                             js::array_append(all, arguments);
+                             return call(target, bound_self, std::move(all));
+                         })));
+}
+
+/** `toSorted(compare)`: a sorted copy (holes read as undefined). */
+[[nodiscard]] inline Value array_to_sorted(const Value& array, const Value& compare = Value());
+
+/** `String.prototype.at(index)`: the UTF-16 unit from the end for a negative index; undefined outside. */
+[[nodiscard]] inline Value string_at(const std::string& text, double index) {
+    const double length = js::string_length(text);
+    const double integer = js::to_integer_or_infinity(index);
+    const double at = integer < 0 ? length + integer : integer;
+    if (at < 0 || at >= length)
+        return Value();
+    return Value(js::string_char_at(text, at));
+}
+
+/** `parseInt(text, radix)`: ToString, ToInt32 of the radix (0 for none), NaN outside 2..36. */
+[[nodiscard]] inline double parse_int(const Value& text, const Value& radix = Value()) {
+    const std::string value = to_string(text);
+    const double number = radix.is<Undefined>() ? 0.0 : to_number(radix);
+    const auto base = std::isfinite(number) ? static_cast<std::int32_t>(js::to_uint32(number)) : 0;
+    if (base != 0 && (base < 2 || base > 36))
+        return std::numeric_limits<double>::quiet_NaN();
+    return js::parse_int(value, base);
+}
+
 namespace detail {
 /**
  * A stable merge sort asking only whether `b` goes before `a`: a
@@ -2622,6 +2792,13 @@ inline Value array_sort(const Value array, const Value compare = Value()) {
     for (; index < values.size() && index < length; ++index)
         values[index] = Value(Hole{});
     return array;
+}
+
+inline Value array_to_sorted(const Value& array, const Value& compare) {
+    Array<Value> copy;
+    for (const auto& element : array_of(array))
+        copy.push_back(detail::read_slot(element));
+    return array_sort(Value(std::move(copy)), compare);
 }
 
 /** `find`, `findIndex`, `findLast`, `findLastIndex`: every index (a hole reads undefined). */
