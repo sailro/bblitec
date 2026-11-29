@@ -281,6 +281,70 @@ function id(v: number): number { return v; }
     );
 });
 
+test("reads library globals, classes and receivers as values", () => {
+    assertLines(
+        lowered(`class Box {
+    static readonly size = 4;
+    static readonly half = this.size / 2;
+}
+const e: unknown = new Box();
+const checks = [e instanceof Error, e instanceof Box, [1, 0].filter(Boolean).length, Number.isFinite];
+const counter = { n: 0, bump(): number { const add = () => ++this.n; return add(); } };
+function scaled(this: { n: number }, by: number): number { return this.n * by; }
+counter.bump();
+`),
+        [
+            "  declare Box.half#1 = binary(/, local(Box.size#0), constant(2))",
+            "  declare checks#3 = array(binary(instanceof, local(e#2), global(Error)), binary(instanceof, local(e#2), class(Box:c0)), property(call(intrinsic(Array.prototype.filter, array(constant(1), constant(0))), global(Boolean)), length), global(Number.isFinite))",
+            "function bump@3() -> number",
+            "  declare this#7 = this",
+            "  return update(prefix ++, property(local(this#7), n))",
+            "  return binary(*, property(this, n), local(by#5))",
+        ],
+    );
+});
+
+test("lowers object spreads, rests and literal accessors member by member", () => {
+    assertLines(
+        lowered(`const base = { a: 1, b: "x" };
+const merged = { ...base, b: "y", c: true };
+const counter = { n: 1, get double(): number { return this.n * 2; }, set double(v: number) { this.n = v / 2; } };
+const { a, ...others } = merged;
+counter.double = 4;
+`),
+        [
+            "layout L1 literal ir-frontend.ts:2:16 { b: string, c: boolean, a: number }",
+            "layout L3 literal ir-frontend.ts:4:12 { b: string, c: boolean }",
+            '  declare merged#1 = object-members(L1, ...local(base#0), b: constant("y"), c: constant(true))',
+            "  declare counter#2 = object-members(L2, n: constant(1), double: accessor(get double@1, set double@2))",
+            "  declare others#5 = object-rest(L3, local(tmp#3), -a)",
+            "  assign(property(local(counter#2), double), constant(4))",
+            "  return binary(*, property(this, n), constant(2))",
+        ],
+    );
+});
+
+test("lowers class accessors and delete", () => {
+    assertLines(
+        lowered(`class Temperature {
+    private celsius = 0;
+    get fahrenheit(): number { return this.celsius * 1.8 + 32; }
+    set fahrenheit(value: number) { this.celsius = (value - 32) / 1.8; }
+}
+const t = new Temperature();
+t.fahrenheit = 212;
+const record: { a?: number; b: number } = { a: 1, b: 2 };
+const removed = delete record.a;
+`),
+        [
+            "  accessor fahrenheit = accessor(get Temperature.fahrenheit@2, set Temperature.fahrenheit@3)",
+            "  assign(property(local(t#0), fahrenheit), constant(212))",
+            "  declare removed#2 = delete(property(local(record#1), a))",
+            "function Temperature.fahrenheit@2() -> number owner Temperature:c0",
+        ],
+    );
+});
+
 test("lowers async functions and awaits, the entry's top-level await included", () => {
     assertLines(
         lowered(`async function load(): Promise<number> {
@@ -380,7 +444,6 @@ test("refuses what it does not lower, at the construct's site", () => {
         line: number,
         column: number,
     ][] = [
-        ["const o = { ...{ a: 1 } };", "an object spread", 1, 13],
         [
             'const k = "a";\nconst o = { [k]: 1 };',
             "a computed key that is no literal",
@@ -388,8 +451,8 @@ test("refuses what it does not lower, at the construct's site", () => {
             13,
         ],
         [
-            "class A { get x(): number { return 1; } }",
-            "a class accessor",
+            "class A { static get x(): number { return 1; } }",
+            "a static class accessor",
             1,
             11,
         ],
@@ -407,7 +470,7 @@ test("refuses what it does not lower, at the construct's site", () => {
             1,
             1,
         ],
-        ["const t = this;", "`this` outside a class instance member", 1, 11],
+        ["const t = this;", "`this` at a module's top level", 1, 11],
         [
             "const fs: (() => number)[] = [];\nfor (let i = 0; i < 2; i++) fs.push(() => i);",
             "a closure capturing a per-iteration `for` binding",
@@ -415,16 +478,10 @@ test("refuses what it does not lower, at the construct's site", () => {
             6,
         ],
         [
-            "const o: { a?: number } = { a: 1 };\ndelete o.a;",
-            "syntax DeleteExpression",
-            2,
-            1,
-        ],
-        [
-            "const e: unknown = 1;\nconst b = e instanceof Error;",
-            "a library global read as a value",
-            2,
-            24,
+            "class A {\n    static n = 1;\n    static m(): number { return this.n; }\n}",
+            "`this` in a static method",
+            3,
+            33,
         ],
         [
             'import { createEngine } from "@babylonjs/lite";\nvoid createEngine;',

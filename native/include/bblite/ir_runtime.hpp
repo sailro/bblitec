@@ -66,10 +66,20 @@ public:
     using std::logic_error::logic_error;
 };
 
+/**
+ * An array's hole (`[1, , 3]`, a write past the end, `delete xs[i]`): an
+ * element slot that holds nothing. A read sees undefined; `in`, the
+ * callbacks of `forEach`, `map` and `filter`, and `console.log` see a hole.
+ * It never leaves an array.
+ */
+struct Hole {
+    friend bool operator==(Hole, Hole) = default;
+};
+
 class Value {
 public:
     using Storage = std::variant<Undefined, Null, bool, double, std::string, BigInt, ObjectRef,
-                                 Array<Value>, Function>;
+                                 Array<Value>, Function, Hole>;
 
     Value() = default;
     explicit Value(Undefined) {}
@@ -85,6 +95,7 @@ public:
         storage_ = std::move(value);
     }
     explicit Value(Array<Value> value) : storage_(std::move(value)) {}
+    explicit Value(Hole) : storage_(Hole{}) {}
     explicit Value(Function value) {
         if (!value)
             throw std::logic_error("A function value without its function.");
@@ -108,7 +119,8 @@ public:
                 const auto* other = right.get_if<Held>();
                 if (!other)
                     return false;
-                if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Null>)
+                if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Null> ||
+                              std::is_same_v<Held, Hole>)
                     return true;
                 else
                     return held == *other;
@@ -158,12 +170,29 @@ struct Method {
     MethodThunk thunk;
 };
 
-/** A class: its instances' prototype chain, as the methods each class defines. */
+/** An accessor a class defines: its getter and its setter, either absent (null). */
+struct Accessor {
+    std::string_view name;
+    MethodThunk get;
+    MethodThunk set;
+};
+
+/** A class: its instances' prototype chain, as the methods and accessors each class defines. */
 struct Class {
     std::string_view name;
     const Class* base;
     std::vector<Method> methods;
+    std::vector<Accessor> accessors;
 };
+
+/** The accessor `key` an instance of `cls` runs: its class's or the nearest base's. */
+[[nodiscard]] inline const Accessor* find_accessor(const Class* cls, std::string_view key) {
+    for (; cls; cls = cls->base)
+        for (const auto& accessor : cls->accessors)
+            if (accessor.name == key)
+                return &accessor;
+    return nullptr;
+}
 
 /** The method `key` an instance of `cls` runs: its class's or the nearest base's. */
 [[nodiscard]] inline const Method* find_method(const Class* cls, std::string_view key) {
@@ -192,6 +221,9 @@ public:
     struct Property {
         std::string key;
         bool enumerable;
+        /** An own accessor: its slot holds the getter and the setter (`accessor_pair`). */
+        bool accessor = false;
+        friend bool operator==(const Property&, const Property&) = default;
     };
 
     Shape(const Shape&) = delete;
@@ -207,15 +239,35 @@ public:
     }
 
     /** The shape this one transitions to when a property is added. */
-    [[nodiscard]] const Shape& with(std::string_view key, bool enumerable = true) const {
+    [[nodiscard]] const Shape& with(std::string_view key, bool enumerable = true,
+                                    bool accessor = false) const {
+        const Property added{std::string(key), enumerable, accessor};
         for (const auto& [property, shape] : transitions_)
-            if (property.key == key && property.enumerable == enumerable)
+            if (property == added)
                 return *shape;
         auto properties = properties_;
-        properties.push_back({std::string(key), enumerable});
-        transitions_.emplace_back(Property{std::string(key), enumerable},
+        properties.push_back(added);
+        transitions_.emplace_back(added,
                                   std::unique_ptr<Shape>(new Shape(class_, std::move(properties))));
         return *transitions_.back().second;
+    }
+
+    /**
+     * An object's own copy of this shape, once a property is deleted or
+     * redefined: no transition reaches it and no inline cache keeps it.
+     */
+    [[nodiscard]] std::unique_ptr<Shape> dictionary() const {
+        auto copy = std::unique_ptr<Shape>(new Shape(class_, properties_));
+        copy->dictionary_ = true;
+        return copy;
+    }
+
+    [[nodiscard]] bool is_dictionary() const { return dictionary_; }
+    /** A dictionary shape's own properties, which its object changes in place. */
+    [[nodiscard]] std::vector<Property>& dictionary_properties() {
+        if (!dictionary_)
+            throw std::logic_error("Only a dictionary shape changes in place.");
+        return properties_;
     }
 
     /** The shape of a literal's properties, added in order. */
@@ -243,6 +295,7 @@ private:
     const Class* class_;
     std::vector<Property> properties_;
     mutable std::vector<std::pair<Property, std::unique_ptr<Shape>>> transitions_;
+    bool dictionary_ = false;
 };
 
 /** An object: its shape and a slot per property the shape names. */
@@ -251,7 +304,18 @@ struct Object {
         : shape(&object_shape), slots(std::move(values)) {}
     const Shape* shape;
     std::vector<Value> slots;
+    /** The object's own shape once it is in dictionary mode; `shape` points to it. */
+    std::unique_ptr<Shape> dictionary;
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(slots); }
+
+    /** The object's properties, in its own shape from now on. */
+    std::vector<Shape::Property>& own_properties() {
+        if (!dictionary) {
+            dictionary = shape->dictionary();
+            shape = dictionary.get();
+        }
+        return dictionary->dictionary_properties();
+    }
 };
 
 /** A literal: its properties' values, in the order of its shape. */
@@ -295,9 +359,9 @@ struct MethodCache {
 
 // ── builtin errors ────────────────────────────────────────────────────
 
-inline const Class error_class{"Error", nullptr, {}};
-inline const Class type_error_class{"TypeError", &error_class, {}};
-inline const Class range_error_class{"RangeError", &error_class, {}};
+inline const Class error_class{"Error", nullptr, {}, {}};
+inline const Class type_error_class{"TypeError", &error_class, {}, {}};
+inline const Class range_error_class{"RangeError", &error_class, {}, {}};
 
 /** `new Error(message)` and its subclasses: own `message` and `name`, neither enumerable. */
 [[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
@@ -323,7 +387,7 @@ inline const Class range_error_class{"RangeError", &error_class, {}};
     return std::visit(
         [](const auto& held) -> std::string {
             using Held = std::decay_t<decltype(held)>;
-            if constexpr (std::is_same_v<Held, Undefined>)
+            if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Hole>)
                 return "undefined";
             else if constexpr (std::is_same_v<Held, Null>)
                 return "null";
@@ -391,7 +455,8 @@ template <typename T> [[nodiscard]] std::optional<T> present(const Value& value)
     return std::visit(
         [](const auto& held) {
             using Held = std::decay_t<decltype(held)>;
-            if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Null>)
+            if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Null> ||
+                          std::is_same_v<Held, Hole>)
                 return false;
             else if constexpr (std::is_same_v<Held, bool> || std::is_same_v<Held, double> ||
                                std::is_same_v<Held, std::string> || std::is_same_v<Held, BigInt>)
@@ -403,7 +468,7 @@ template <typename T> [[nodiscard]] std::optional<T> present(const Value& value)
 }
 
 [[nodiscard]] inline bool is_nullish(const Value& value) {
-    return value.is<Undefined>() || value.is<Null>();
+    return value.is<Undefined>() || value.is<Null>() || value.is<Hole>();
 }
 
 /** `typeof`. */
@@ -420,7 +485,8 @@ template <typename T> [[nodiscard]] std::optional<T> present(const Value& value)
     return std::visit(
         [&](const auto& held) -> double {
             using Held = std::decay_t<decltype(held)>;
-            if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Function>)
+            if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Function> ||
+                          std::is_same_v<Held, Hole>)
                 return std::numeric_limits<double>::quiet_NaN();
             else if constexpr (std::is_same_v<Held, Null>)
                 return 0.0;
@@ -458,7 +524,7 @@ namespace detail {
     return std::visit(
         [&](const auto& held) -> std::string {
             using Held = std::decay_t<decltype(held)>;
-            if constexpr (std::is_same_v<Held, Undefined>)
+            if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Hole>)
                 return "undefined";
             else if constexpr (std::is_same_v<Held, Null>)
                 return "null";
@@ -494,6 +560,29 @@ namespace detail {
 [[nodiscard]] inline double end_position(const Value& value) {
     return value.is<Undefined>() ? std::numeric_limits<double>::infinity() : to_number(value);
 }
+
+/** `Number.isFinite`, `Number.isNaN`, `Number.isInteger`, `Number.isSafeInteger`: no conversion. */
+[[nodiscard]] inline bool number_is_finite(const Value& value) {
+    const auto* number = value.get_if<double>();
+    return number && std::isfinite(*number);
+}
+[[nodiscard]] inline bool number_is_nan(const Value& value) {
+    const auto* number = value.get_if<double>();
+    return number && std::isnan(*number);
+}
+[[nodiscard]] inline bool number_is_integer(const Value& value) {
+    const auto* number = value.get_if<double>();
+    return number && js::number_is_integer(*number);
+}
+[[nodiscard]] inline bool number_is_safe_integer(const Value& value) {
+    const auto* number = value.get_if<double>();
+    return number && js::number_is_safe_integer(*number);
+}
+/** The global `isFinite` and `isNaN`: of the value's ToNumber. */
+[[nodiscard]] inline bool is_finite(const Value& value) { return std::isfinite(to_number(value)); }
+[[nodiscard]] inline bool is_nan(const Value& value) { return std::isnan(to_number(value)); }
+/** `Array.isArray`. */
+[[nodiscard]] inline bool is_array(const Value& value) { return value.is<Array<Value>>(); }
 
 namespace detail {
 /** A ToPrimitive operand of `+` and the relational operators: objects read as strings. */
@@ -657,34 +746,86 @@ namespace detail {
                       " is not represented.");
 }
 
-/** An array element; past the end, undefined. */
+/** What reading an element slot gives: a hole reads undefined. */
+[[nodiscard]] inline Value read_slot(const Value& slot) { return slot.is<Hole>() ? Value() : slot; }
+
+/** An array element; past the end or at a hole, undefined. */
 [[nodiscard]] inline Value array_element(const Array<Value>& values, double index) {
-    return js::array_has_index(values, index) ? values[js::array_index(index)] : Value();
+    return js::array_has_index(values, index) ? read_slot(values[js::array_index(index)]) : Value();
 }
 
-/** An array element write: an index at the end appends; past it would leave holes. */
+/** An array element write: past the end, the slots between are holes. */
 inline void store_element(Array<Value> values, double index, const Value& value) {
-    if (js::array_has_index(values, index))
+    if (js::array_has_index(values, index)) {
         values[js::array_index(index)] = value;
-    else if (index == js::array_length(values))
-        values.push_back(value);
-    else
-        throw Unsupported(
-            "A write past an array's end leaves holes, which its storage does not represent.");
+        return;
+    }
+    const auto position = js::array_length_value(index);
+    while (values.size() < position)
+        values.push_back(Value(Hole{}));
+    values.push_back(value);
+}
+
+/** The getter and the setter an own accessor's slot holds. */
+[[nodiscard]] inline Value accessor_pair(Value get, Value set) {
+    return Value(Array<Value>{std::move(get), std::move(set)});
+}
+
+/** A read of an own accessor: its getter's result, undefined without one. */
+[[nodiscard]] inline Value read_accessor(const Value& object, const Value& pair) {
+    const auto& halves = *pair.get_if<Array<Value>>();
+    return halves[0].is<Function>() ? call(halves[0], object, {}) : Value();
+}
+
+/** A write of an own accessor: its setter's call, a TypeError without one. */
+inline void write_accessor(const Value& object, std::string_view key, const Value& pair,
+                           const Value& value) {
+    const auto& halves = *pair.get_if<Array<Value>>();
+    if (!halves[1].is<Function>())
+        throw js::NamedError("TypeError", "Cannot set property " + std::string(key) +
+                                              " of #<Object> which has only a getter");
+    static_cast<void>(call(halves[1], object, Array<Value>{value}));
+}
+
+/** A class accessor's run: its getter, or its setter with `value`. */
+[[nodiscard]] inline Value read_class_accessor(const Value& object, const Accessor& accessor) {
+    return accessor.get ? accessor.get(object, {}) : Value();
+}
+inline void write_class_accessor(const Value& object, const Accessor& accessor,
+                                 const Value& value) {
+    if (!accessor.set)
+        throw js::NamedError("TypeError", "Cannot set property " + std::string(accessor.name) +
+                                              " which has only a getter");
+    static_cast<void>(accessor.set(object, Array<Value>{value}));
 }
 } // namespace detail
 
+/** The value of an own property: its slot, or its getter's result for an accessor. */
+[[nodiscard]] inline Value own_value(const Value& object, const Object& target,
+                                     std::uint32_t slot) {
+    return target.shape->properties()[slot].accessor
+               ? detail::read_accessor(object, target.slots[slot])
+               : target.slots[slot];
+}
+
 /**
- * `object.key`, the cached shape's slot first: a missing property is
- * undefined, a class method its function value.
+ * `object.key`, the cached shape's data slot first; then the class chain's
+ * accessors, as the prototype chain holds them; then the object's own
+ * properties. A missing property is undefined, a class method its function
+ * value. A cache keeps only a data slot of a shared shape.
  */
 [[nodiscard]] inline Value get(const Value& object, std::string_view key, PropertyCache& cache) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
         if (target.shape == cache.shape && cache.next == nullptr)
             return target.slots[cache.slot];
+        if (const auto* accessor = find_accessor(target.shape->owner(), key))
+            return detail::read_class_accessor(object, *accessor);
         if (const auto slot = target.shape->find(key)) {
-            cache = {target.shape, nullptr, *slot};
+            if (target.shape->properties()[*slot].accessor)
+                return detail::read_accessor(object, target.slots[*slot]);
+            if (!target.shape->is_dictionary())
+                cache = {target.shape, nullptr, *slot};
             return target.slots[*slot];
         }
         if (const auto* method = find_method(target.shape->owner(), key))
@@ -714,7 +855,26 @@ inline void store_element(Array<Value> values, double index, const Value& value)
     detail::unrepresented_member(object.is<Function>() ? "a function" : "a primitive", key);
 }
 
-/** `object.key = value`: the cached slot, or the cached transition that adds the property. */
+namespace detail {
+/** Adds a data property: a transition of a shared shape, or in place in a dictionary. */
+inline void add_property(Object& target, std::string_view key, const Value& value, bool accessor,
+                         PropertyCache* cache) {
+    if (target.dictionary) {
+        target.own_properties().push_back({std::string(key), true, accessor});
+    } else {
+        const Shape& next = target.shape->with(key, true, accessor);
+        if (cache)
+            *cache = {target.shape, &next, static_cast<std::uint32_t>(target.slots.size())};
+        target.shape = &next;
+    }
+    target.slots.push_back(value);
+}
+} // namespace detail
+
+/**
+ * `object.key = value`: the cached slot, or the cached transition that adds
+ * the property; a class accessor's or an own accessor's setter.
+ */
 inline void set(const Value& object, std::string_view key, const Value& value,
                 PropertyCache& cache) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
@@ -728,15 +888,22 @@ inline void set(const Value& object, std::string_view key, const Value& value,
             }
             return;
         }
+        if (const auto* accessor = find_accessor(target.shape->owner(), key)) {
+            detail::write_class_accessor(object, *accessor, value);
+            return;
+        }
         if (const auto slot = target.shape->find(key)) {
-            cache = {target.shape, nullptr, *slot};
+            if (target.shape->properties()[*slot].accessor) {
+                detail::write_accessor(object, key, target.slots[*slot], value);
+                return;
+            }
+            if (!target.shape->is_dictionary())
+                cache = {target.shape, nullptr, *slot};
             target.slots[*slot] = value;
             return;
         }
-        const Shape& next = target.shape->with(key);
-        cache = {target.shape, &next, static_cast<std::uint32_t>(target.slots.size())};
-        target.shape = &next;
-        target.slots.push_back(value);
+        detail::add_property(target, key, value, false,
+                             target.shape->is_dictionary() ? nullptr : &cache);
         return;
     }
     if (is_nullish(object))
@@ -747,14 +914,13 @@ inline void set(const Value& object, std::string_view key, const Value& value,
             return;
         }
         if (key == "length") {
-            // Shrinking drops the tail; growing would leave holes.
+            // Shrinking drops the tail; growing adds holes.
             const auto length = js::array_length_value(to_number(value));
-            if (length > values->size())
-                throw Unsupported(
-                    "Growing an array through its length leaves holes, which its storage does not "
-                    "represent.");
             auto storage = *values;
-            storage.resize(length);
+            if (length < storage.size())
+                storage.resize(length);
+            while (storage.size() < length)
+                storage.push_back(Value(Hole{}));
             return;
         }
         throw Unsupported("Setting '" + std::string(key) + "' on an array is not represented.");
@@ -808,13 +974,14 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
         return target.shape->find(name).has_value() || find_method(target.shape->owner(), name) ||
+               find_accessor(target.shape->owner(), name) ||
                js::object_prototype_has_property(name);
     }
     if (const auto* values = object.get_if<Array<Value>>()) {
         if (name == "length")
             return true;
         if (const auto index = detail::index_key(name))
-            return *index < values->size();
+            return *index < values->size() && !(*values)[*index].is<Hole>();
         throw Unsupported("'in' over an array's prototype members is not represented.");
     }
     throw js::NamedError("TypeError", "Cannot use 'in' operator to search for '" + name + "' in " +
@@ -827,13 +994,26 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
         if (target.shape != cache.shape) {
-            if (const auto slot = target.shape->find(key))
+            const auto slot = target.shape->find(key);
+            const bool data = slot && !target.shape->properties()[*slot].accessor;
+            // An accessor (a class's or the object's own) gives the function to call.
+            if (find_accessor(target.shape->owner(), key) || (slot && !data)) {
+                PropertyCache property;
+                return call(get(object, key, property), object, std::move(arguments));
+            }
+            if (data)
                 cache = {target.shape, nullptr, *slot};
             else if (const auto* method = find_method(target.shape->owner(), key))
                 cache = {target.shape, method->thunk, 0};
             else
                 throw js::NamedError("TypeError",
                                      "object." + std::string(key) + " is not a function");
+            if (target.shape->is_dictionary()) {
+                const MethodCache once = cache;
+                cache = {};
+                return once.thunk ? once.thunk(object, std::move(arguments))
+                                  : call(target.slots[once.slot], object, std::move(arguments));
+            }
         }
         if (cache.thunk)
             return cache.thunk(object, std::move(arguments));
@@ -842,6 +1022,169 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
     // Another receiver's property (an array's element) is read, then called with it as `this`.
     PropertyCache property;
     return call(get(object, key, property), object, std::move(arguments));
+}
+
+// ── object literals, rest, delete, classes as values ────────────────
+
+/**
+ * A literal's data member (`a: v`, later ones overwriting): defines the own
+ * property, an accessor of the same key replaced by data.
+ */
+inline void define(const Value& object, std::string_view key, const Value& value,
+                   PropertyCache& cache) {
+    Object& target = **object.get_if<ObjectRef>();
+    if (target.shape == cache.shape) {
+        if (cache.next) {
+            target.shape = cache.next;
+            target.slots.push_back(value);
+        } else {
+            target.slots[cache.slot] = value;
+        }
+        return;
+    }
+    if (const auto slot = target.shape->find(key)) {
+        if (target.shape->properties()[*slot].accessor)
+            target.own_properties()[*slot].accessor = false;
+        else if (!target.shape->is_dictionary())
+            cache = {target.shape, nullptr, *slot};
+        target.slots[*slot] = value;
+        return;
+    }
+    detail::add_property(target, key, value, false,
+                         target.shape->is_dictionary() ? nullptr : &cache);
+}
+
+/** A literal's accessor member (`get k() {}`, `set k(v) {}`): its getter and setter functions. */
+inline void define_accessor(const Value& object, std::string_view key, Value get, Value set) {
+    Object& target = **object.get_if<ObjectRef>();
+    Value pair = detail::accessor_pair(std::move(get), std::move(set));
+    if (const auto slot = target.shape->find(key)) {
+        if (!target.shape->properties()[*slot].accessor)
+            target.own_properties()[*slot].accessor = true;
+        target.slots[*slot] = std::move(pair);
+        return;
+    }
+    detail::add_property(target, key, pair, true, nullptr);
+}
+
+/** An empty object literal, its members defined after. */
+[[nodiscard]] inline Value make_literal() {
+    return Value(js::make_gc_shared<Object>(Shape::root(nullptr), std::vector<Value>{}));
+}
+
+[[nodiscard]] inline std::vector<std::pair<std::string, std::uint32_t>>
+own_keys(const Object& object);
+
+/**
+ * Each own enumerable property of `source` (an object's, by its getters; an
+ * array's or a string's elements), in its order, skipping `excluded`.
+ */
+template <typename Visit>
+void each_own_property(const Value& source, std::initializer_list<std::string_view> excluded,
+                       Visit visit) {
+    const auto kept = [&](std::string_view key) {
+        return std::find(excluded.begin(), excluded.end(), key) == excluded.end();
+    };
+    if (const auto* reference = source.get_if<ObjectRef>()) {
+        for (const auto& [key, slot] : own_keys(**reference))
+            if (kept(key))
+                visit(key, own_value(source, **reference, slot));
+    } else if (const auto* values = source.get_if<Array<Value>>()) {
+        for (std::size_t index = 0; index < values->size(); ++index)
+            if (!(*values)[index].is<Hole>() && kept(std::to_string(index)))
+                visit(std::to_string(index), (*values)[index]);
+    } else if (const auto* text = source.get_if<std::string>()) {
+        const auto characters = js::string_split(*text, "");
+        for (std::size_t index = 0; index < characters.size(); ++index)
+            if (kept(std::to_string(index)))
+                visit(std::to_string(index), Value(characters[index]));
+    }
+}
+
+/** A literal's `...source`: its own enumerable properties; null or undefined has none. */
+inline void define_spread(const Value& object, const Value& source) {
+    each_own_property(source, {}, [&](const std::string& key, const Value& value) {
+        PropertyCache cache;
+        define(object, key, value, cache);
+    });
+}
+
+/** `const { a, ...rest } = source`: a new object of the properties `excluded` does not name. */
+[[nodiscard]] inline Value object_rest(const Value& source,
+                                       std::initializer_list<std::string_view> excluded) {
+    if (is_nullish(source))
+        throw js::NamedError("TypeError", "Cannot destructure '" + to_string(source) +
+                                              "' as it is " + to_string(source) + ".");
+    Value rest = make_literal();
+    each_own_property(source, excluded, [&](const std::string& key, const Value& value) {
+        PropertyCache cache;
+        define(rest, key, value, cache);
+    });
+    return rest;
+}
+
+/**
+ * `delete object[key]`: the object's own property goes, its object to
+ * dictionary mode; an array's element becomes a hole. A property it does
+ * not own is no change. Its value is true.
+ */
+inline bool remove(const Value& object, std::string_view key) {
+    if (const auto* reference = object.get_if<ObjectRef>()) {
+        Object& target = **reference;
+        if (const auto slot = target.shape->find(key)) {
+            auto& properties = target.own_properties();
+            properties.erase(properties.begin() + static_cast<std::ptrdiff_t>(*slot));
+            target.slots.erase(target.slots.begin() + static_cast<std::ptrdiff_t>(*slot));
+        }
+        return true;
+    }
+    if (const auto* values = object.get_if<Array<Value>>()) {
+        if (const auto index = detail::index_key(key)) {
+            if (*index < values->size()) {
+                auto storage = *values;
+                storage[*index] = Value(Hole{});
+            }
+            return true;
+        }
+        if (key == "length")
+            throw js::NamedError("TypeError", "Cannot delete property 'length' of [object Array]");
+        return true;
+    }
+    if (is_nullish(object))
+        throw js::NamedError("TypeError", "Cannot convert undefined or null to object");
+    if (const auto* text = object.get_if<std::string>()) {
+        const auto index = detail::index_key(key);
+        if (key == "length" || (index && static_cast<double>(*index) < js::string_length(*text)))
+            throw js::NamedError("TypeError", "Cannot delete property '" + std::string(key) +
+                                                  "' of [object String]");
+    }
+    return true;
+}
+
+/** `delete object[key]` for a computed key. */
+inline bool remove_element(const Value& object, const Value& key) {
+    return remove(object, property_key(key));
+}
+
+/**
+ * A program class read as a value: one function per class, so it keeps one
+ * identity; called without `new` it is JavaScript's TypeError.
+ */
+[[nodiscard]] inline Value class_value(const Class& cls) {
+    static std::map<const Class*, Value> made;
+    auto found = made.find(&cls);
+    if (found == made.end())
+        found = made.emplace(&cls, Value(Function(js::make_closure(
+                                       std::tuple<const Class*>{&cls},
+                                       [](auto& environment, Value, Array<Value>) -> Value {
+                                           throw js::NamedError(
+                                               "TypeError",
+                                               "Class constructor " +
+                                                   std::string(std::get<0>(environment)->name) +
+                                                   " cannot be invoked without 'new'");
+                                       }))))
+                    .first;
+    return found->second;
 }
 
 // ── arrays ────────────────────────────────────────────────────────────
@@ -858,9 +1201,17 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
     throw js::NamedError("TypeError", type_of(value) + " is not an array");
 }
 
-/** `[...values, ...]`: appends a spread value's elements. */
+[[nodiscard]] inline Array<Value> iteration(const Value& value);
+
+/** An element `for...of` reads: a hole reads undefined. */
+[[nodiscard]] inline Value read_element(const Array<Value>& values, std::size_t index) {
+    return detail::read_slot(values[index]);
+}
+
+/** `[...values, ...]`: appends a spread value's elements, a hole as undefined. */
 inline void append_spread(Array<Value>& target, const Value& spread) {
-    js::array_append(target, array_of(spread));
+    for (const auto& element : iteration(spread))
+        target.push_back(detail::read_slot(element));
 }
 
 /** `Array.prototype.push`: the new length. */
@@ -876,37 +1227,42 @@ inline Value array_pop(const Value& array) {
     auto values = array_of(array);
     if (values.empty())
         return Value();
-    Value last = values.back();
+    Value last = detail::read_slot(values.back());
     values.pop_back();
     return last;
 }
 
 namespace detail {
-/** The elements a callback visits, bounded by the length the iteration started with. */
+/**
+ * The elements a callback visits, bounded by the length the iteration
+ * started with; a hole, and an index the array no longer has, are skipped.
+ */
 template <typename Visit> void each_element(const Value& array, Visit visit) {
     const auto values = array_of(array);
     const std::size_t length = values.size();
     for (std::size_t index = 0; index < length; ++index) {
-        if (index >= values.size())
-            throw Unsupported("An array shrank while a callback iterated it, leaving holes.");
-        visit(values[index], Array<Value>{values[index], Value(static_cast<double>(index)), array});
+        if (index >= values.size() || values[index].is<Hole>())
+            continue;
+        visit(index, values[index],
+              Array<Value>{values[index], Value(static_cast<double>(index)), array});
     }
 }
 } // namespace detail
 
 // The array and the callback are the call's arguments, held as they were passed:
 // the callback may reassign the bindings they were read from.
+/** `map`: the result has the array's length, a hole where the array has one. */
 [[nodiscard]] inline Value array_map(const Value array, const Value callback) {
-    Array<Value> result;
-    detail::each_element(array, [&](const Value&, Array<Value> arguments) {
-        result.push_back(call(callback, Value(), std::move(arguments)));
+    Array<Value> result(array_of(array).size(), Value(Hole{}));
+    detail::each_element(array, [&](std::size_t index, const Value&, Array<Value> arguments) {
+        result[index] = call(callback, Value(), std::move(arguments));
     });
     return Value(std::move(result));
 }
 
 [[nodiscard]] inline Value array_filter(const Value array, const Value callback) {
     Array<Value> result;
-    detail::each_element(array, [&](const Value& element, Array<Value> arguments) {
+    detail::each_element(array, [&](std::size_t, const Value& element, Array<Value> arguments) {
         if (truthy(call(callback, Value(), std::move(arguments))))
             result.push_back(element);
     });
@@ -914,7 +1270,7 @@ template <typename Visit> void each_element(const Value& array, Visit visit) {
 }
 
 inline void array_for_each(const Value array, const Value callback) {
-    detail::each_element(array, [&](const Value&, Array<Value> arguments) {
+    detail::each_element(array, [&](std::size_t, const Value&, Array<Value> arguments) {
         static_cast<void>(call(callback, Value(), std::move(arguments)));
     });
 }
@@ -980,7 +1336,8 @@ own_keys(const Object& object) {
             keys.push_back(Value(std::move(key)));
     } else if (const auto* values = value.get_if<Array<Value>>()) {
         for (std::size_t index = 0; index < values->size(); ++index)
-            keys.push_back(Value(std::to_string(index)));
+            if (!(*values)[index].is<Hole>())
+                keys.push_back(Value(std::to_string(index)));
     } else if (is_nullish(value)) {
         js::throw_nullish_access("Cannot convert undefined or null to object");
     } else if (!value.is<double>() && !value.is<bool>() && !value.is<BigInt>()) {
@@ -1020,7 +1377,8 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                 writer.string(held);
             else if constexpr (std::is_same_v<Held, BigInt>)
                 throw js::NamedError("TypeError", "Do not know how to serialize a BigInt");
-            else if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Function>)
+            else if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Function> ||
+                               std::is_same_v<Held, Hole>)
                 writer.null_value(); // An array slot; an object member is skipped before.
             else {
                 const void* identity = nullptr;
@@ -1034,7 +1392,7 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                 if constexpr (std::is_same_v<Held, ObjectRef>) {
                     writer.begin_object();
                     for (const auto& [key, slot] : own_keys(*held)) {
-                        const Value& member = held->slots[slot];
+                        const Value member = own_value(value, *held, slot);
                         if (member.is<Undefined>() || member.is<Function>())
                             continue;
                         writer.key(key);
@@ -1347,6 +1705,16 @@ group_array_elements(const Inspection& context, std::vector<std::string> output,
         for (std::size_t index = 0; index < shown; ++index) {
             const auto& element = (*values)[index];
             numbers = numbers && (element.is<double>() || element.is<BigInt>());
+            if (element.is<Hole>()) {
+                // A run of holes is one entry (Node's formatSpecialArray).
+                std::size_t run = 1;
+                while (index + run < values->size() && (*values)[index + run].is<Hole>())
+                    ++run;
+                output.push_back("<" + std::to_string(run) + " empty item" + (run > 1 ? "s" : "") +
+                                 ">");
+                index += run - 1;
+                continue;
+            }
             output.push_back(format_member(context, element, recurse_times));
         }
         if (values->size() > shown) {
@@ -1355,9 +1723,19 @@ group_array_elements(const Inspection& context, std::vector<std::string> output,
                              (remaining > 1 ? "s" : ""));
         }
     } else {
-        for (const auto& [key, slot] : keys)
-            output.push_back((identifier_key(key) ? key : quote(key)) + ": " +
-                             format_member(context, (*object)->slots[slot], recurse_times));
+        for (const auto& [key, slot] : keys) {
+            const auto& member = (*object)->slots[slot];
+            std::string text;
+            if ((*object)->shape->properties()[slot].accessor) {
+                // An accessor prints its kind, not its value (Node's `getters: false`).
+                const auto& halves = *member.get_if<Array<Value>>();
+                const bool getter = halves[0].is<Function>(), setter = halves[1].is<Function>();
+                text = getter && setter ? "[Getter/Setter]" : getter ? "[Getter]" : "[Setter]";
+            } else {
+                text = format_member(context, member, recurse_times);
+            }
+            output.push_back((identifier_key(key) ? key : quote(key)) + ": " + text);
+        }
     }
     context.seen.pop_back();
     return reduce_to_single_string(context, std::move(output), open, values ? ']' : '}',

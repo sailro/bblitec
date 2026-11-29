@@ -286,6 +286,7 @@ class IrBuilder {
             declaration,
             layout,
             methods: new Map(),
+            accessors: new Map(),
             statics: new Map(),
             ...(base ? { base } : {}),
         };

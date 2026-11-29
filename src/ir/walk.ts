@@ -57,6 +57,16 @@ export function walker(
             case "object":
                 value.fields.forEach(expression);
                 break;
+            case "object-members":
+                for (const member of value.members)
+                    if (member.kind !== "accessor") expression(member.value);
+                break;
+            case "object-rest":
+                expression(value.value);
+                break;
+            case "delete":
+                place(value.target);
+                break;
             case "unary":
                 expression(value.operand);
                 break;
@@ -90,6 +100,8 @@ export function walker(
             case "constant":
             case "local":
             case "this":
+            case "global":
+            case "class":
             case "closure":
                 break;
         }

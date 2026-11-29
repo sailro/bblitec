@@ -183,6 +183,20 @@ function arrayMethod(
     };
 }
 
+/**
+ * A library function of one value (`Number(x)`, `Array.isArray(x)`): the
+ * runtime's function of a dynamic value; a missing argument is undefined.
+ */
+function valueFunction(helper: string, result: Held): Speller {
+    return (call, spelling) => {
+        const [value] = plainArguments(call, spelling, 0, 1);
+        return {
+            cpp: `bbl::ir::${helper}(${value ? spelling.convert(value, "value") : "bbl::ir::Value()"})`,
+            held: result,
+        };
+    };
+}
+
 /** `Error`, `TypeError` and `RangeError` called as constructors. */
 function errorConstructor(name: string): Speller {
     return (call, spelling) => {
@@ -420,7 +434,55 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             };
         },
     ],
+    ["Number", valueFunction("to_number", "number")],
+    ["Boolean", valueFunction("truthy", "boolean")],
+    ["Number.isFinite", valueFunction("number_is_finite", "boolean")],
+    ["Number.isNaN", valueFunction("number_is_nan", "boolean")],
+    ["Number.isInteger", valueFunction("number_is_integer", "boolean")],
+    [
+        "Number.isSafeInteger",
+        valueFunction("number_is_safe_integer", "boolean"),
+    ],
+    ["isFinite", valueFunction("is_finite", "boolean")],
+    ["isNaN", valueFunction("is_nan", "boolean")],
+    ["Array.isArray", valueFunction("is_array", "boolean")],
     ["Error", errorConstructor("Error")],
     ["TypeError", errorConstructor("TypeError")],
     ["RangeError", errorConstructor("RangeError")],
 ]);
+/**
+ * The library globals a program reads as function values, each the row of
+ * `IR_INTRINSICS` of its name called with this many arguments.
+ */
+export const IR_GLOBAL_FUNCTIONS: ReadonlyMap<string, number> = new Map([
+    ...[
+        "Number",
+        "Boolean",
+        "String",
+        "isFinite",
+        "isNaN",
+        "Array.isArray",
+    ].map((name): [string, number] => [name, 1]),
+    ...["isFinite", "isNaN", "isInteger", "isSafeInteger"].map(
+        (name): [string, number] => [`Number.${name}`, 1],
+    ),
+    ...[...MATH_MEMBERS]
+        .filter(([, row]) => !row.variadic)
+        .map(([member, row]): [string, number] => [
+            `Math.${member}`,
+            row.arity,
+        ]),
+]);
+
+/** `value instanceof C` for the library's classes a program tests: `value` a `bbl::ir::Value`. */
+export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
+    new Map([
+        ...(["Error", "TypeError", "RangeError"] as const).map(
+            (name): [string, (value: string) => string] => [
+                name,
+                (value) =>
+                    `bbl::ir::instance_of(${value}, bbl::ir::${name === "Error" ? "error" : name === "TypeError" ? "type_error" : "range_error"}_class)`,
+            ],
+        ),
+        ["Array", (value) => `bbl::ir::is_array(${value})`],
+    ]);

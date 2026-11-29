@@ -48,7 +48,19 @@ export interface IrClass {
     readonly layout: IrLayout;
     readonly construct?: IrFunction;
     readonly methods: ReadonlyMap<string, IrFunction>;
+    /**
+     * The instance accessors the class declares, by key: a read of the
+     * property on an instance runs `get` and a store runs `set`, its
+     * `this` the instance (a base class's accessors are the base's).
+     */
+    readonly accessors: ReadonlyMap<string, IrAccessor>;
     readonly statics: ReadonlyMap<string, IrLocal>;
+}
+
+/** The getter and setter of one accessor property; either may be absent. */
+export interface IrAccessor {
+    readonly get?: IrFunction;
+    readonly set?: IrFunction;
 }
 
 export interface IrFunction {
@@ -232,7 +244,23 @@ export type IrExpression = IrNode &
                   number | string | boolean | bigint | null | undefined;
           }
         | { readonly kind: "local"; readonly local: IrLocal }
+        /**
+         * The function's `this`: in a class's method or constructor its
+         * instance; in another function other than an arrow, the receiver
+         * its call passes (`o` in `o.m()`, undefined in a plain call).
+         */
         | { readonly kind: "this" }
+        /**
+         * A library or platform global, or a static member of one, read as
+         * a value, by its qualified name: `Error` in `e instanceof Error`,
+         * `Number` in `xs.map(Number)`, `Number.isFinite`, `Object.prototype`.
+         */
+        | { readonly kind: "global"; readonly name: string }
+        /**
+         * A program class read as a value, its constructor: `C` in
+         * `x instanceof C` or `const K = C`, `this` in a static initializer.
+         */
+        | { readonly kind: "class"; readonly class: IrClass }
         | {
               readonly kind: "property";
               readonly object: IrExpression;
@@ -267,6 +295,41 @@ export type IrExpression = IrNode &
               readonly layout: IrLayout;
               /** One value per layout field, in the layout's order. */
               readonly fields: readonly IrExpression[];
+          }
+        /**
+         * An object literal with spreads or accessors (`{ a, ...o, get b() {} }`):
+         * one new object whose members are set in source order, a later
+         * member overwriting a key an earlier one set. `layout.fields` are
+         * the properties the literal's type names; the object holds those
+         * its members set or its spreads copy.
+         */
+        | {
+              readonly kind: "object-members";
+              readonly layout: IrLayout;
+              readonly members: readonly IrObjectMember[];
+          }
+        /**
+         * `rest` in `const { a, ...rest } = o`: a new object of `value`'s own
+         * enumerable properties whose keys `excluded` does not name, in
+         * `value`'s order. `layout.fields` are the properties the rest's
+         * type names.
+         */
+        | {
+              readonly kind: "object-rest";
+              readonly layout: IrLayout;
+              readonly value: IrExpression;
+              readonly excluded: readonly string[];
+          }
+        /**
+         * `delete o.k`, `delete o[k]`: removes the object's own property
+         * (a TypeError where it cannot, in strict code); its value is true.
+         */
+        | {
+              readonly kind: "delete";
+              readonly target: Extract<
+                  IrPlace,
+                  { kind: "property" | "element" }
+              >;
           }
         | {
               readonly kind: "array";
@@ -372,6 +435,23 @@ export interface IrStorage {
      */
     layouts(value: IrStored): readonly IrLayout[];
 }
+
+/** One member of an `object-members` literal, in source order. */
+export type IrObjectMember =
+    /** A data member (`a: v`, `a`, a method): sets the layout field at index `field`. */
+    | {
+          readonly kind: "field";
+          readonly field: number;
+          readonly value: IrExpression;
+      }
+    /** `...value`: copies its own enumerable properties; null or undefined copies none. */
+    | { readonly kind: "spread"; readonly value: IrExpression }
+    /**
+     * `get k() {}` and `set k(v) {}`: the accessor property at the layout
+     * field at index `field`, defined where the first of its halves is.
+     * Each function's `this` is the object read or written through.
+     */
+    | ({ readonly kind: "accessor"; readonly field: number } & IrAccessor);
 
 /** An argument or array element, spread or not. */
 export interface IrArgument {

@@ -201,6 +201,22 @@ export function analyzeStorage(
         }
     };
 
+    /** The fields of the objects `source` holds flow into `layout`'s of the same names, `excluded` aside. */
+    const copyFields = (
+        source: FlowNode,
+        layout: IrLayout,
+        excluded: readonly string[],
+    ): void =>
+        rule(source, (allocation) => {
+            if (isLayout(allocation))
+                for (const copied of allocation.fields)
+                    if (!excluded.includes(copied.name))
+                        flow(
+                            field(allocation, copied.name),
+                            field(layout, copied.name),
+                        );
+        });
+
     let current: IrFunction = program.entry;
 
     function expression(
@@ -267,6 +283,43 @@ export function analyzeStorage(
                         expression(value.fields[index]!, fn),
                         field(value.layout, slot.name),
                     ),
+                );
+                break;
+            case "object-members":
+                add(result, value.layout);
+                for (const member of value.members) {
+                    if (member.kind === "spread") {
+                        copyFields(
+                            expression(member.value, fn),
+                            value.layout,
+                            [],
+                        );
+                        continue;
+                    }
+                    const slot = field(
+                        value.layout,
+                        value.layout.fields[member.field]!.name,
+                    );
+                    if (member.kind === "field") {
+                        flow(expression(member.value, fn), slot);
+                        continue;
+                    }
+                    // An accessor runs on the object: its getter's result is
+                    // the field's value, its setter's parameter what is stored.
+                    if (member.get) call(member.get, [], slot, result);
+                    if (member.set)
+                        call(member.set, [slot], new FlowNode(), result);
+                }
+                break;
+            case "delete":
+                place(value.target, fn);
+                break;
+            case "object-rest":
+                add(result, value.layout);
+                copyFields(
+                    expression(value.value, fn),
+                    value.layout,
+                    value.excluded,
                 );
                 break;
             case "array": {
@@ -541,6 +594,19 @@ export function analyzeStorage(
         }
     }
 
+    // An accessor runs on the instances of its class and of the classes
+    // extending it: its getter's result is the property's value, its
+    // setter's parameter what is stored.
+    for (const layout of program.layouts)
+        for (let owner = layout.class; owner; owner = owner.base)
+            for (const [name, accessor] of owner.accessors) {
+                const slot = field(layout, name);
+                const self = new FlowNode();
+                add(self, layout);
+                if (accessor.get) call(accessor.get, [], slot, self);
+                if (accessor.set)
+                    call(accessor.set, [slot], new FlowNode(), self);
+            }
     for (const fn of program.functions) {
         current = fn;
         for (const parameter of fn.parameters)

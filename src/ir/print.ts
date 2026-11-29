@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import type ts from "typescript";
 import type {
+    IrAccessor,
     IrArgument,
     IrBlock,
     IrCallee,
@@ -9,6 +10,7 @@ import type {
     IrFunction,
     IrLayout,
     IrLocal,
+    IrObjectMember,
     IrPlace,
     IrProgram,
     IrStatement,
@@ -41,6 +43,8 @@ export function printProgram(
         );
         for (const [name, method] of irClass.methods)
             lines.push(`  method ${name} = ${functionName(method)}`);
+        for (const [name, accessor] of irClass.accessors)
+            lines.push(`  accessor ${name} = ${accessorText(accessor)}`);
         for (const [name, local] of irClass.statics)
             lines.push(`  static ${name} = ${localName(local)}`);
     }
@@ -181,6 +185,10 @@ function expression(value: IrExpression): string {
             return `local(${localName(value.local)})`;
         case "this":
             return "this";
+        case "global":
+            return `global(${value.name})`;
+        case "class":
+            return `class(${className(value.class)})`;
         case "property":
             return `property${value.optional ? "?" : ""}(${expression(value.object)}, ${value.name})`;
         case "element":
@@ -198,6 +206,14 @@ function expression(value: IrExpression): string {
                         `, ${value.layout.fields[index]?.name}: ${expression(field)}`,
                 )
                 .join("")})`;
+        case "object-members":
+            return `object-members(${layoutName(value.layout)}${value.members
+                .map((member) => `, ${objectMember(member, value.layout)}`)
+                .join("")})`;
+        case "object-rest":
+            return `object-rest(${layoutName(value.layout)}, ${expression(value.value)}${value.excluded.map((key) => `, -${key}`).join("")})`;
+        case "delete":
+            return `delete(${place(value.target)})`;
         case "array":
             return `array(${value.elements.map(argument).join(", ")})`;
         case "closure":
@@ -228,6 +244,26 @@ function expression(value: IrExpression): string {
         case "sequence":
             return `sequence(${value.expressions.map(expression).join(", ")})`;
     }
+}
+
+function objectMember(member: IrObjectMember, layout: IrLayout): string {
+    switch (member.kind) {
+        case "field":
+            return `${layout.fields[member.field]?.name}: ${expression(member.value)}`;
+        case "spread":
+            return `...${expression(member.value)}`;
+        case "accessor":
+            return `${layout.fields[member.field]?.name}: ${accessorText(member)}`;
+    }
+}
+
+function accessorText(accessor: IrAccessor): string {
+    return `accessor(${[
+        accessor.get ? `get ${functionName(accessor.get)}` : "",
+        accessor.set ? `set ${functionName(accessor.set)}` : "",
+    ]
+        .filter(Boolean)
+        .join(", ")})`;
 }
 
 function callee(target: IrCallee): string {

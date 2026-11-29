@@ -18,6 +18,8 @@ import {
     pinnedRemainderCall,
 } from "../lowering/pinned-operators.js";
 import {
+    IR_GLOBAL_CLASSES,
+    IR_GLOBAL_FUNCTIONS,
     IR_INTRINSICS,
     type Held,
     type IntrinsicConstant,
@@ -267,6 +269,9 @@ class ProgramEmitter {
     private readonly withSelf = new Set<IrFunction>();
     /** The inline caches of the property and method access sites. */
     private readonly caches: string[] = [];
+    /** The library globals read as values, each one namespace-scope function. */
+    private readonly globalValues = new Map<string, string>();
+    private readonly globalDefinitions: string[] = [];
     private temporaries = 0;
     private labels = 0;
 
@@ -330,6 +335,7 @@ class ProgramEmitter {
                     : `bbl::ir::Binding<${storedType(this.storage.representation(local))}> ${this.localName(local)};`,
             ),
             ...this.caches,
+            ...this.globalDefinitions,
             "",
             ...functions.map((fn) => `${this.functionHead(fn)};`),
             ...classes.map((cls) => `${this.constructorHead(cls)};`),
@@ -374,21 +380,37 @@ class ProgramEmitter {
 
     /** A class's table: its name, its base, its methods. */
     private classDefinition(cls: IrClass): string[] {
-        for (const method of cls.methods.values())
-            if (this.cellCaptures(method).length > 0)
-                refuse(
-                    method.declaration,
-                    "A method capturing a local is not spelled yet.",
-                );
         const methods = [...cls.methods];
+        const accessors = [...cls.accessors];
+        const functions = [
+            ...methods.map(([, method]) => method),
+            ...accessors.flatMap(([, accessor]) =>
+                [accessor.get, accessor.set].filter(
+                    (fn): fn is IrFunction => fn !== undefined,
+                ),
+            ),
+        ];
+        for (const fn of functions)
+            if (this.cellCaptures(fn).length > 0)
+                refuse(
+                    fn.declaration,
+                    "A method or an accessor capturing a local is not spelled yet.",
+                );
+        const thunk = (fn: IrFunction | undefined): string =>
+            fn ? `&${this.functionNames.get(fn)!}_thunk` : "nullptr";
         return [
-            ...methods.flatMap(([, method]) => this.methodThunk(method)),
+            ...functions.flatMap((fn) => this.methodThunk(fn)),
             `inline const bbl::ir::Class ${this.classNames.get(cls)!}{${stringLiteral(cls.name)}, ${
                 cls.base ? `&${this.classNames.get(cls.base)!}` : "nullptr"
             }, {${methods
                 .map(
                     ([name, method]) =>
-                        `{${stringLiteral(name)}, &${this.functionNames.get(method)!}_thunk}`,
+                        `{${stringLiteral(name)}, ${thunk(method)}}`,
+                )
+                .join(", ")}}, {${accessors
+                .map(
+                    ([name, accessor]) =>
+                        `{${stringLiteral(name)}, ${thunk(accessor.get)}, ${thunk(accessor.set)}}`,
                 )
                 .join(", ")}}};`,
             "",
@@ -994,7 +1016,7 @@ class ProgramEmitter {
                     this.declaration(
                         local,
                         this.convert(
-                            `${values}[${index}]`,
+                            `bbl::ir::read_element(${values}, ${index})`,
                             "value",
                             this.localHeld(local),
                             local.declaration,
@@ -1238,6 +1260,24 @@ class ProgramEmitter {
                         "`this` outside a method is not spelled.",
                     );
                 return { cpp: "self", held: "value" };
+            case "global":
+                return this.globalValue(expression.name, node);
+            case "class":
+                return {
+                    cpp: `bbl::ir::class_value(${this.classNames.get(expression.class)!})`,
+                    held: "value",
+                };
+            case "object-members":
+                return this.objectMembers(expression, scope);
+            case "object-rest":
+                return {
+                    cpp: `bbl::ir::object_rest(${this.expression(expression.value, "value", scope)}, {${expression.excluded
+                        .map(stringLiteral)
+                        .join(", ")}})`,
+                    held: "value",
+                };
+            case "delete":
+                return this.deletion(expression.target, scope, node);
             case "property":
                 return this.optional(
                     expression.optional,
@@ -1841,17 +1881,30 @@ class ProgramEmitter {
         right: IrExpression | undefined,
         node: ts.Node,
     ): Spelled {
+        const value = this.boxed(left, node);
+        if (right?.kind === "global") {
+            const test = IR_GLOBAL_CLASSES.get(right.name);
+            if (!test)
+                return refuse(
+                    node,
+                    `instanceof ${right.name} is not spelled yet.`,
+                );
+            return { cpp: test(value), held: "boolean" };
+        }
         const declarations = right?.type.getSymbol()?.getDeclarations() ?? [];
-        const cls = this.program.classes.find((candidate) =>
-            declarations.includes(candidate.declaration),
-        );
+        const cls =
+            right?.kind === "class"
+                ? right.class
+                : this.program.classes.find((candidate) =>
+                      declarations.includes(candidate.declaration),
+                  );
         if (!cls)
             return refuse(
                 node,
-                "instanceof is spelled for the program's own classes only.",
+                "instanceof is spelled for the program's own classes, the library's error classes and Array only.",
             );
         return {
-            cpp: `bbl::ir::instance_of(${this.boxed(left, node)}, ${this.classNames.get(cls)!})`,
+            cpp: `bbl::ir::instance_of(${value}, ${this.classNames.get(cls)!})`,
             held: "boolean",
         };
     }
@@ -1924,6 +1977,99 @@ class ProgramEmitter {
     }
 
     // ── objects, arrays, closures ─────────────────────────────────────
+
+    /**
+     * A library global read as a value: a function of the intrinsic of its
+     * name (`Number` in `xs.map(Number)`), made once so it keeps one identity.
+     */
+    private globalValue(name: string, node: ts.Node): Spelled {
+        const known = this.globalValues.get(name);
+        if (known) return { cpp: known, held: "value" };
+        const arity = IR_GLOBAL_FUNCTIONS.get(name);
+        const speller = IR_INTRINSICS.get(name);
+        if (arity === undefined || !speller)
+            return refuse(
+                node,
+                `The library global ${name} read as a value is not spelled yet.`,
+            );
+        const spelled = speller(
+            {
+                name,
+                receiver: undefined,
+                arguments: Array.from({ length: arity }, (_, index) => ({
+                    cpp: `bbl::ir::argument(arguments, ${index})`,
+                    held: "value" as const,
+                    spread: false,
+                    constant: undefined,
+                })),
+            },
+            this.intrinsicSpelling(node),
+        );
+        const variable = `global_${this.globalValues.size}_${identifier(name)}`;
+        this.globalDefinitions.push(
+            `inline const bbl::ir::Value ${variable}{bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { return ${this.convert(spelled.cpp, spelled.held, "value", node)}; }))};`,
+        );
+        this.globalValues.set(name, variable);
+        return { cpp: variable, held: "value" };
+    }
+
+    /**
+     * An object literal with spreads or accessors: an empty object, then each
+     * member in source order (a later one overwriting an earlier key).
+     */
+    private objectMembers(
+        expression: IrExpression & { kind: "object-members" },
+        scope: Scope,
+    ): Spelled {
+        const object = this.temporary();
+        const fields = expression.layout.fields;
+        const members = expression.members.map((member) => {
+            switch (member.kind) {
+                case "field":
+                    return `bbl::ir::define(${object}, ${stringLiteral(fields[member.field]!.name)}, ${this.expression(member.value, "value", scope)}, ${this.cache("PropertyCache")});`;
+                case "spread":
+                    return `bbl::ir::define_spread(${object}, ${this.expression(member.value, "value", scope)});`;
+                case "accessor": {
+                    const half = (fn: IrFunction | undefined): string =>
+                        fn
+                            ? this.closure(fn, scope, expression.node).cpp
+                            : "bbl::ir::Value()";
+                    return `bbl::ir::define_accessor(${object}, ${stringLiteral(fields[member.field]!.name)}, ${half(member.get)}, ${half(member.set)});`;
+                }
+            }
+        });
+        return {
+            cpp: `[&]() -> bbl::ir::Value { auto ${object} = bbl::ir::make_literal(); ${members.join(" ")} return ${object}; }()`,
+            held: "value",
+        };
+    }
+
+    /** `delete o.k`, `delete o[k]`: the object, then the key, then the removal. */
+    private deletion(
+        target: IrPlace & { kind: "property" | "element" },
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const object = this.operand(target.object, scope);
+        const boxed: Operand = {
+            ...object,
+            cpp: this.boxed(object, node),
+            held: "value",
+        };
+        if (target.kind === "property")
+            return {
+                cpp: `bbl::ir::remove(${boxed.cpp}, ${stringLiteral(target.name)})`,
+                held: "boolean",
+            };
+        const key = this.operand(target.index, scope);
+        return this.sequenced(
+            [boxed, { ...key, cpp: this.boxed(key, node), held: "value" }],
+            ([held, value]) => ({
+                cpp: `bbl::ir::remove_element(${held!}, ${value!})`,
+                held: "boolean",
+            }),
+        );
+    }
 
     /** A literal: its layout's shape, the values in order (a braced list evaluates in order). */
     private objectLiteral(
@@ -2324,6 +2470,17 @@ class ProgramEmitter {
         };
     }
 
+    /** What an intrinsic's row spells with: conversions and refusals at `node`. */
+    private intrinsicSpelling(node: ts.Node): IntrinsicSpelling {
+        return {
+            convert: (operand, target) =>
+                this.convert(operand.cpp, operand.held, target, node),
+            string: (operand) => this.stringOf(operand, node),
+            number: (operand) => this.numeric(operand, node),
+            refuse: (message) => refuse(node, message),
+        };
+    }
+
     /** A library operation, spelled by its row of `IR_INTRINSICS`. */
     private intrinsicCall(
         name: string,
@@ -2344,13 +2501,7 @@ class ProgramEmitter {
         const operands = args.map((argument) =>
             this.operand(argument.value, scope),
         );
-        const spelling: IntrinsicSpelling = {
-            convert: (operand, target) =>
-                this.convert(operand.cpp, operand.held, target, node),
-            string: (operand) => this.stringOf(operand, node),
-            number: (operand) => this.numeric(operand, node),
-            refuse: (message) => refuse(node, message),
-        };
+        const spelling = this.intrinsicSpelling(node);
         const intrinsic = (
             operand: Operand,
             cpp: string,

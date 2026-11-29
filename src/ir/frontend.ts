@@ -45,11 +45,14 @@ import {
     sourceFunctionName,
     thisMember,
     unwrapExpression,
+    writeSites,
     updateStep,
+    type ObjectMember,
     type PatternSlot,
 } from "../compiler/syntax.js";
 import { isRuntimeImport } from "../module-imports.js";
 import type {
+    IrAccessor,
     IrArgument,
     IrBinaryOperator,
     IrBlock,
@@ -61,6 +64,7 @@ import type {
     IrLayout,
     IrLocal,
     IrLogicalOperator,
+    IrObjectMember,
     IrParameter,
     IrPlace,
     IrProgram,
@@ -96,6 +100,8 @@ type FunctionLike =
     | ts.FunctionExpression
     | ts.ArrowFunction
     | ts.MethodDeclaration
+    | ts.GetAccessorDeclaration
+    | ts.SetAccessorDeclaration
     | ts.ConstructorDeclaration;
 
 /** One function whose body is being, or has been, lowered. */
@@ -396,7 +402,16 @@ class Frontend {
         const parent = this.current;
         parent.pending.push(() => {
             const state = this.state(ir, parent);
-            if (owner && !ts.isArrowFunction(declaration))
+            // A function other than an arrow reads its own `this`; a static
+            // method's is the class it is called on, which its direct call
+            // does not pass.
+            if (
+                !ts.isArrowFunction(declaration) &&
+                !(
+                    ts.isMethodDeclaration(declaration) &&
+                    isStaticMember(declaration)
+                )
+            )
                 this.thisStates.set(declaration, state);
             this.within(state, () => this.functionBody(declaration, ir));
             this.finish(state);
@@ -824,9 +839,27 @@ class Frontend {
                 "array destructuring of a value that is no array",
             );
         let part: IrExpression;
-        if (read.kind === "rest")
-            this.fail(slot.element, "an object rest element");
-        else if (read.kind === "rest-from")
+        if (read.kind === "rest") {
+            if (!read.excluded)
+                this.fail(
+                    slot.element,
+                    "an object rest after a key only the run time knows",
+                );
+            const type = this.checker.getTypeAtLocation(slot.element);
+            part = this.at(
+                slot.element,
+                {
+                    kind: "object-rest",
+                    layout: this.literalLayout(
+                        slot.element,
+                        this.typeFields(type),
+                    ),
+                    value: object,
+                    excluded: read.excluded,
+                },
+                type,
+            );
+        } else if (read.kind === "rest-from")
             part = this.at(slot.element, {
                 kind: "call",
                 callee: {
@@ -1067,6 +1100,7 @@ class Frontend {
         };
         this.layouts.push(layout);
         const methods = new Map<string, IrFunction>();
+        const accessors = new Map<string, Mutable<IrAccessor>>();
         const statics = new Map<string, IrLocal>();
         const irClass: Mutable<IrClass> = {
             id: this.classes.length,
@@ -1075,6 +1109,7 @@ class Frontend {
             ...(base ? { base } : {}),
             layout,
             methods,
+            accessors,
             statics,
         };
         layout.class = irClass;
@@ -1118,7 +1153,14 @@ class Frontend {
                 ts.isGetAccessorDeclaration(member) ||
                 ts.isSetAccessorDeclaration(member)
             ) {
-                this.fail(member, "a class accessor");
+                if (isStaticMember(member))
+                    this.fail(member, "a static class accessor");
+                if (!member.body) continue;
+                const key = this.memberName(member.name, member);
+                const accessor = accessors.get(key) ?? {};
+                accessor[ts.isGetAccessorDeclaration(member) ? "get" : "set"] =
+                    this.functionOf(member, irClass);
+                accessors.set(key, accessor);
             } else if (ts.isClassStaticBlockDeclaration(member)) {
                 this.fail(member, "a class static block");
             }
@@ -1324,6 +1366,15 @@ class Frontend {
     /** The program class an expression names (`Point` in `Point.origin`), if it names one. */
     private namedClass(expression: ts.Expression): IrClass | undefined {
         const node = unwrapExpression(expression);
+        if (node.kind === ts.SyntaxKind.ThisKeyword) {
+            const member = thisMember(node);
+            return member &&
+                ts.isPropertyDeclaration(member) &&
+                isStaticMember(member) &&
+                ts.isClassLike(member.parent)
+                ? this.classesByDeclaration.get(member.parent)
+                : undefined;
+        }
         if (!ts.isIdentifier(node)) return undefined;
         const declaration = resolvedSymbol(
             this.checker,
@@ -1469,6 +1520,13 @@ class Frontend {
             this.fail(node, "a regular expression");
         if (ts.isTaggedTemplateExpression(node))
             this.fail(node, "a tagged template");
+        const removed = writeSites(node).find((site) => site.kind === "delete");
+        if (removed) {
+            const target = this.place(removed.target);
+            if (target.kind !== "property" && target.kind !== "element")
+                this.fail(node, "a delete of what is no object property");
+            return this.at(node, { kind: "delete", target });
+        }
         return this.fail(node, syntaxName(node));
     }
 
@@ -1488,10 +1546,17 @@ class Frontend {
                 libraryGlobal(this.checker, node) ?? "",
             );
             if (number !== undefined) return this.constant(node, number);
-            this.fail(node, "a library global read as a value", node.text);
+            const name = libraryGlobal(this.checker, node);
+            if (name === undefined)
+                this.fail(
+                    node,
+                    "a library binding that is no global",
+                    node.text,
+                );
+            return this.at(node, { kind: "global", name });
         }
-        if (declaration && ts.isClassLike(declaration))
-            this.fail(node, "a class read as a value", node.text);
+        const irClass = this.namedClass(node);
+        if (irClass) return this.at(node, { kind: "class", class: irClass });
         if (declaration && ts.isSourceFile(declaration))
             this.fail(node, "a namespace import", node.text);
         if (declaration && ts.isEnumDeclaration(declaration))
@@ -1511,8 +1576,20 @@ class Frontend {
 
     private thisExpression(node: ts.Node): IrExpression {
         const member = thisMember(node);
-        const owner = member && this.thisStates.get(member);
-        if (!owner) this.fail(node, "`this` outside a class instance member");
+        if (!member) this.fail(node, "`this` at a module's top level");
+        // A static initializer's `this` is its class.
+        if (
+            ts.isPropertyDeclaration(member) &&
+            isStaticMember(member) &&
+            ts.isClassLike(member.parent)
+        ) {
+            const irClass = this.classesByDeclaration.get(member.parent);
+            if (!irClass)
+                this.fail(node, "a class used before its declaration");
+            return this.at(node, { kind: "class", class: irClass });
+        }
+        const owner = this.thisStates.get(member);
+        if (!owner) this.fail(node, "`this` in a static method");
         if (owner === this.current) return this.at(node, { kind: "this" });
         if (!owner.thisLocal) {
             const local: IrLocal = {
@@ -1545,72 +1622,137 @@ class Frontend {
         });
     }
 
-    /** One layout per literal site, its fields in creation order. */
+    /**
+     * One layout per literal site. A literal of named data members only is
+     * an `object`, its fields in creation order; one with spreads or
+     * accessors sets its members in order (`object-members`), its layout
+     * the properties its type names.
+     */
     private objectLiteral(node: ts.ObjectLiteralExpression): IrExpression {
         const literalType = this.checker.getTypeAtLocation(node);
-        const fields: IrField[] = [];
-        const values: IrExpression[] = [];
-        for (const member of objectLiteralMembers(node)) {
-            if (member.kind === "spread")
-                this.fail(member.node, "an object spread");
-            if (member.kind === "accessor")
-                this.fail(member.node, "an object literal accessor");
-            if (member.kind === "proto") {
+        const members = objectLiteralMembers(node);
+        for (const member of members)
+            if (member.kind === "proto")
                 refuseProtoSetter(member.node, (at, message) =>
                     this.fail(at, "a literal's prototype setter", message),
                 );
-                continue;
-            }
-            const key = member.key;
-            if (key === undefined)
-                this.fail(member.node, "a computed key that is no literal");
-            if (fields.some((field) => field.name === key))
-                this.fail(
-                    member.node,
-                    "an object literal writing one key twice",
-                    key,
-                );
+        const fieldType = (key: string, at: ts.Node): ts.Type => {
             const property = this.checker.getPropertyOfType(literalType, key);
             if (!property)
-                this.fail(
-                    member.node,
-                    "a literal member its type does not name",
-                    key,
-                );
-            fields.push({
-                name: key,
-                type: this.checker.getTypeOfSymbol(property),
-            });
-            values.push(
-                member.kind === "property"
-                    ? this.expression(member.value)
-                    : member.kind === "shorthand"
-                      ? this.identifier(member.value)
-                      : this.at(member.node, {
-                            kind: "closure",
-                            function: this.methodOf(member.node),
-                        }),
-            );
+                this.fail(at, "a literal member its type does not name", key);
+            return this.checker.getTypeOfSymbol(property);
+        };
+        const value = (
+            member: Exclude<ObjectMember, { kind: "spread" | "proto" }>,
+        ): IrExpression =>
+            member.kind === "property"
+                ? this.expression(member.value)
+                : member.kind === "shorthand"
+                  ? this.identifier(member.value)
+                  : this.at(member.node, {
+                        kind: "closure",
+                        function: this.functionOf(member.node),
+                    });
+        const keyOf = (member: ObjectMember): string => {
+            if (member.key === undefined)
+                this.fail(member.node, "a computed key that is no literal");
+            return member.key;
+        };
+        if (
+            !members.some(
+                (member) =>
+                    member.kind === "spread" || member.kind === "accessor",
+            )
+        ) {
+            const fields: IrField[] = [];
+            const values: IrExpression[] = [];
+            for (const member of members) {
+                if (member.kind === "proto" || member.kind === "spread")
+                    continue;
+                const key = keyOf(member);
+                if (fields.some((field) => field.name === key))
+                    this.fail(
+                        member.node,
+                        "an object literal writing one key twice",
+                        key,
+                    );
+                fields.push({ name: key, type: fieldType(key, member.node) });
+                values.push(value(member));
+            }
+            const layout = this.literalLayout(node, fields);
+            return this.at(node, { kind: "object", layout, fields: values });
         }
+        const layout = this.literalLayout(node, this.typeFields(literalType));
+        const fieldIndex = (key: string, at: ts.Node): number => {
+            const index = layout.fields.findIndex(
+                (field) => field.name === key,
+            );
+            if (index < 0)
+                this.fail(at, "a literal member its type does not name", key);
+            return index;
+        };
+        const result: IrObjectMember[] = [];
+        const accessors = new Map<
+            string,
+            Mutable<IrObjectMember & { kind: "accessor" }>
+        >();
+        for (const member of members) {
+            if (member.kind === "proto") continue;
+            if (member.kind === "spread") {
+                result.push({
+                    kind: "spread",
+                    value: this.expression(member.node.expression),
+                });
+                continue;
+            }
+            const key = keyOf(member);
+            const field = fieldIndex(key, member.node);
+            if (member.kind !== "accessor") {
+                result.push({ kind: "field", field, value: value(member) });
+                continue;
+            }
+            const accessor = this.functionOf(member.node);
+            const half = ts.isGetAccessorDeclaration(member.node)
+                ? "get"
+                : "set";
+            const known = accessors.get(key);
+            if (known) known[half] = accessor;
+            else {
+                const created: Mutable<IrObjectMember & { kind: "accessor" }> =
+                    {
+                        kind: "accessor",
+                        field,
+                        [half]: accessor,
+                    };
+                accessors.set(key, created);
+                result.push(created);
+            }
+        }
+        return this.at(node, {
+            kind: "object-members",
+            layout,
+            members: result,
+        });
+    }
+
+    /** A new literal layout of `fields`, created at `site`. */
+    private literalLayout(site: ts.Node, fields: IrField[]): IrLayout {
         const layout: IrLayout = {
             id: this.layouts.length,
-            site: node,
+            site,
             kind: "literal",
             fields,
         };
         this.layouts.push(layout);
-        return this.at(node, { kind: "object", layout, fields: values });
+        return layout;
     }
 
-    private methodOf(
-        node:
-            | ts.MethodDeclaration
-            | ts.GetAccessorDeclaration
-            | ts.SetAccessorDeclaration,
-    ): IrFunction {
-        if (!ts.isMethodDeclaration(node))
-            this.fail(node, "an object literal accessor");
-        return this.functionOf(node);
+    /** The properties a type names, in the checker's order, as layout fields. */
+    private typeFields(type: ts.Type): IrField[] {
+        return this.checker.getPropertiesOfType(type).map((property) => ({
+            name: property.name,
+            type: this.checker.getTypeOfSymbol(property),
+        }));
     }
 
     private access(
@@ -1627,11 +1769,10 @@ class Frontend {
         if (number !== undefined) return this.constant(node, number);
         const library = libraryStaticMember(this.checker, node);
         if (library)
-            this.fail(
-                node,
-                "a library static read",
-                `${library.owner}.${library.name}`,
-            );
+            return this.at(node, {
+                kind: "global",
+                name: `${library.owner}.${library.name}`,
+            });
         const member = members(node);
         const irClass = this.namedClass(node.expression);
         if (irClass) {
