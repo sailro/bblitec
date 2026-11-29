@@ -26,12 +26,12 @@ const mutationObservers = new WeakMap<
 >();
 const observedWrites = new WeakMap<object, object>();
 
-/** Derived graphs observe writes and rollback without retaining their compiler through source values. */
 /** The object a journaled or observed view writes: `value` itself when it is none. */
 export function emissionTarget(value: object): object {
     return proxyTargets.get(value) ?? value;
 }
 
+/** Derived graphs observe writes and rollback without retaining their compiler through source values. */
 export class EmissionMutationObserver {
     private readonly reference = new WeakRef(this);
     private readonly observed = new WeakSet<object>();
@@ -72,7 +72,7 @@ export class EmissionMutationObserver {
 }
 
 export function emissionMutationVersion(value: object): number {
-    const target = proxyTargets.get(value) ?? value;
+    const target = emissionTarget(value);
     let version = mutationVersions.get(target);
     if (version === undefined) mutationVersions.set(target, (version = 0));
     return version;
@@ -729,7 +729,7 @@ export function writable<T extends object>(target: T): Mutable<T> {
                 "writable() names a journaled container; write it directly.",
             );
     }
-    target = (proxyTargets.get(target) ?? target) as T;
+    target = emissionTarget(target) as T;
     snapshotBeforeWrite(target, 0);
     if (!mutationObservers.get(target)?.size) return target as Mutable<T>;
     // A right-hand side can query a derived graph after writable() but before
