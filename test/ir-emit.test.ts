@@ -1460,6 +1460,98 @@ attempt("strict delete", () => strictDelete(object as { a?: number }));
     );
 });
 
+test("a return, break or continue goes through the finally blocks it leaves, which can override it", async (t) => {
+    const source = `
+const order: string[] = [];
+function value(n: number): number {
+    try {
+        if (n > 0) return n * 10;
+        order.push("no return");
+    } finally {
+        order.push("finally " + n);
+    }
+    return -1;
+}
+function nested(): string {
+    try {
+        try {
+            return "inner";
+        } finally {
+            order.push("inner finally");
+        }
+    } finally {
+        order.push("outer finally");
+    }
+}
+function overridden(): number {
+    try {
+        return 1;
+    } finally {
+        return 2;
+    }
+}
+function swallowed(): string {
+    for (;;) {
+        try {
+            throw new Error("lost");
+        } finally {
+                break;
+        }
+    }
+    return "after break";
+}
+function caught(): number {
+    try {
+        throw new Error("x");
+    } catch {
+        return 3;
+    } finally {
+        order.push("after catch");
+    }
+}
+function sideEffect(): void {
+    try {
+        return;
+    } finally {
+        order.push("void finally");
+    }
+}
+let walk = "";
+outer: for (let i = 0; i < 3; i++) {
+    try {
+        for (let j = 0; j < 3; j++) {
+            try {
+                if (j === 1) continue;
+                if (i === 1) continue outer;
+                if (i === 2) break outer;
+                walk += i + "" + j + " ";
+            } finally {
+                walk += "f" + j + " ";
+            }
+        }
+    } finally {
+        walk += "F" + i + " ";
+    }
+}
+console.log(value(2), value(0), nested(), overridden(), swallowed(), caught());
+sideEffect();
+console.log(walk);
+console.log(order.join(", "));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "completions.ts" });
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/completions", cpp, {
+                expectedOutput: expected.stdout,
+            });
+        },
+    );
+});
+
 test("emission refuses what it does not spell at the IR node's site", () => {
     const source = `
 function* wait(): Generator<number> { yield 1; }

@@ -230,7 +230,27 @@ interface JumpTarget {
     readonly continueName: string;
     breakUsed: boolean;
     continueUsed: boolean;
+    /** The finally frames around the target: a jump leaves those pushed after it through their blocks. */
     readonly finallyDepth: number;
+}
+
+/**
+ * A `try` with a `finally` block whose guarded part is being spelled: as a
+ * JavaScript completion record, it holds how the guarded part ended. A return,
+ * a break or a continue that leaves it sets `completion` (0 normal, 1 return,
+ * 2 + the index of a jump in `jumps`) and jumps to `label`, before the block;
+ * after the block, the completion goes on to its target.
+ */
+interface FinallyFrame {
+    readonly label: string;
+    readonly completion: string;
+    /** The `std::optional` that holds the pending return's value. */
+    readonly returned: string;
+    returns: boolean;
+    readonly jumps: {
+        readonly target: JumpTarget;
+        readonly kind: "break" | "continue";
+    }[];
 }
 
 /** The function whose body is being spelled. */
@@ -242,7 +262,8 @@ interface Scope {
     /** The locals the body may name: its own, its parameters' and its captures. */
     readonly visible: ReadonlySet<IrLocal>;
     readonly targets: JumpTarget[];
-    finallyDepth: number;
+    /** The finally frames around the statement being spelled, innermost last. */
+    readonly finallies: FinallyFrame[];
     /** Whether the body is an async function's coroutine: it returns with `co_return`. */
     readonly async: boolean;
     /**
@@ -1124,7 +1145,7 @@ class ProgramEmitter {
                 ...fn.captures,
             ]),
             targets: [],
-            finallyDepth: 0,
+            finallies: [],
             async: fn.async,
             strictness: strictCode(fn.declaration)
                 ? ""
@@ -1340,7 +1361,7 @@ class ProgramEmitter {
                 );
             case "break":
             case "continue":
-                return [this.jump(statement.kind, statement.label, scope)];
+                return this.jump(statement.kind, statement.label, scope);
             case "return":
                 return this.returnStatement(statement.value, scope);
             case "throw":
@@ -1357,13 +1378,28 @@ class ProgramEmitter {
         scope: Scope,
     ): string[] {
         const node = value?.node ?? scope.function.declaration;
-        if (scope.finallyDepth > 0)
-            refuse(
-                node,
-                "A return out of a try with a finally block is not spelled yet.",
-            );
         if (scope.function === this.program.entry)
             refuse(node, "A return at a module's top level is not JavaScript.");
+        const frame = scope.finallies.at(-1);
+        if (frame) {
+            const kind = this.returnedHeld(scope);
+            const result =
+                kind === "void"
+                    ? value
+                        ? [
+                              `static_cast<void>(${this.expression(value, undefined, scope)});`,
+                          ]
+                        : []
+                    : [
+                          `${frame.returned} = ${value ? this.expression(value, kind, scope) : this.convert("bbl::ir::Value()", "value", kind, node)};`,
+                      ];
+            frame.returns = true;
+            return [
+                ...result,
+                `${frame.completion} = 1;`,
+                `goto ${frame.label};`,
+            ];
+        }
         if (scope.async) return this.asyncReturn(value, scope);
         if (scope.result === "void")
             return value
@@ -1377,6 +1413,11 @@ class ProgramEmitter {
                 ? `return ${this.expression(value, scope.result, scope)};`
                 : this.returnUndefined(scope.result, node),
         ];
+    }
+
+    /** What a pending return holds: an async function's settles its promise after the finally blocks. */
+    private returnedHeld(scope: Scope): Held {
+        return scope.async ? "value" : scope.result;
     }
 
     /** An async function's return settles its promise: a returned promise is adopted. */
@@ -1405,7 +1446,7 @@ class ProgramEmitter {
             continueName: `continue_${index}`,
             breakUsed: false,
             continueUsed: false,
-            finallyDepth: scope.finallyDepth,
+            finallyDepth: scope.finallies.length,
         };
         scope.targets.push(target);
         try {
@@ -1415,12 +1456,15 @@ class ProgramEmitter {
         }
     }
 
-    /** `break` and `continue` jump to labels after a body and after a loop: C++ has no labeled break. */
+    /**
+     * `break` and `continue` jump to labels after a body and after a loop: C++
+     * has no labeled break. A jump out of finally frames goes through their blocks.
+     */
     private jump(
         kind: "break" | "continue",
         label: string | undefined,
         scope: Scope,
-    ): string {
+    ): string[] {
         const node = scope.function.declaration;
         const target = [...scope.targets]
             .reverse()
@@ -1436,19 +1480,35 @@ class ProgramEmitter {
                 node,
                 `A ${kind}${label ? ` ${label}` : ""} without its target.`,
             );
-        if (target.finallyDepth !== scope.finallyDepth)
-            refuse(
-                node,
-                `A ${kind} out of a try with a finally block is not spelled yet.`,
+        if (kind === "continue" && target.kind !== "loop")
+            return refuse(node, `A continue whose label names no loop.`);
+        return this.jumpThrough(scope.finallies.length, target, kind, scope);
+    }
+
+    /** A jump to `target` from inside the innermost `depth` finally frames of the scope. */
+    private jumpThrough(
+        depth: number,
+        target: JumpTarget,
+        kind: "break" | "continue",
+        scope: Scope,
+    ): string[] {
+        if (depth > target.finallyDepth) {
+            const frame = scope.finallies[depth - 1]!;
+            let index = frame.jumps.findIndex(
+                (jump) => jump.target === target && jump.kind === kind,
             );
+            if (index < 0) index = frame.jumps.push({ target, kind }) - 1;
+            return [
+                `${frame.completion} = ${2 + index};`,
+                `goto ${frame.label};`,
+            ];
+        }
         if (kind === "continue") {
-            if (target.kind !== "loop")
-                return refuse(node, `A continue whose label names no loop.`);
             target.continueUsed = true;
-            return `goto ${target.continueName};`;
+            return [`goto ${target.continueName};`];
         }
         target.breakUsed = true;
-        return `goto ${target.breakName};`;
+        return [`goto ${target.breakName};`];
     }
 
     /** A loop body with its `continue` label after it, where a continue jumps there. */
@@ -1613,7 +1673,8 @@ class ProgramEmitter {
     /**
      * `try`: a source `catch` binds `bbl::ir::caught`, which lets what is no
      * JavaScript exception through; a `finally` block runs after the guarded
-     * part however it ends, then rethrows what it caught.
+     * part however it ends, then rethrows what it caught or goes on with the
+     * return, break or continue its frame holds.
      */
     private tryStatement(
         statement: IrStatement & { kind: "try" },
@@ -1652,24 +1713,84 @@ class ProgramEmitter {
             ];
         };
         if (!statement.finalizer) return guarded();
-        scope.finallyDepth++;
+        const index = ++this.labels;
+        const frame: FinallyFrame = {
+            label: `finally_${index}`,
+            completion: `completion_${index}`,
+            returned: `returned_${index}`,
+            returns: false,
+            jumps: [],
+        };
+        scope.finallies.push(frame);
         let inner: string[];
         try {
             inner = guarded();
         } finally {
-            scope.finallyDepth--;
+            scope.finallies.pop();
         }
         const pending = this.temporary();
+        const kind = this.returnedHeld(scope);
+        const completes = frame.returns || frame.jumps.length > 0;
+        const finalizer = this.block(statement.finalizer, scope);
+        const goesOn = (code: number, lines: readonly string[]): string[] => [
+            `if (${frame.completion} == ${code}) {`,
+            ...indent(lines),
+            "}",
+        ];
         return this.braced([
             `std::exception_ptr ${pending};`,
+            ...(completes ? [`int ${frame.completion} = 0;`] : []),
+            ...(frame.returns && kind !== "void"
+                ? [`std::optional<${this.heldType(kind)}> ${frame.returned};`]
+                : []),
             "try {",
             ...indent(inner),
             "} catch (...) {",
             `${indentUnit}${pending} = std::current_exception();`,
             "}",
-            ...this.block(statement.finalizer, scope),
+            ...(completes ? [`${frame.label}:;`] : []),
+            ...finalizer,
             `if (${pending}) std::rethrow_exception(${pending});`,
+            ...(frame.returns
+                ? goesOn(1, this.returnThrough(frame, scope))
+                : []),
+            ...frame.jumps.flatMap((jump, code) =>
+                goesOn(
+                    2 + code,
+                    this.jumpThrough(
+                        scope.finallies.length,
+                        jump.target,
+                        jump.kind,
+                        scope,
+                    ),
+                ),
+            ),
         ]);
+    }
+
+    /** A pending return after its finally block: through the enclosing frame, else out of the function. */
+    private returnThrough(frame: FinallyFrame, scope: Scope): string[] {
+        const kind = this.returnedHeld(scope);
+        const outer = scope.finallies.at(-1);
+        if (outer) {
+            outer.returns = true;
+            return [
+                ...(kind === "void"
+                    ? []
+                    : [`${outer.returned} = std::move(${frame.returned});`]),
+                `${outer.completion} = 1;`,
+                `goto ${outer.label};`,
+            ];
+        }
+        if (scope.async)
+            return [
+                `co_return bbl::ir::settlement(std::move(*${frame.returned}));`,
+            ];
+        return [
+            kind === "void"
+                ? "return;"
+                : `return std::move(*${frame.returned});`,
+        ];
     }
 
     // ── expressions ───────────────────────────────────────────────────
