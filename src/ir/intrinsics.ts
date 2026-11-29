@@ -105,6 +105,20 @@ function spreadableArguments(
     return call.arguments;
 }
 
+/** A `Number.prototype` method's receiver as a number: one held as a value is checked to be one. */
+function numberReceiver(
+    call: IntrinsicCall,
+    spelling: IntrinsicSpelling,
+    method: string,
+): string {
+    const operand =
+        call.receiver ??
+        spelling.refuse(`${call.name} is called without its receiver.`);
+    return operand.held === "number"
+        ? operand.cpp
+        : `bbl::ir::number_receiver(${spelling.convert(operand, "value")}, ${JSON.stringify(method)})`;
+}
+
 /** The receiver held as `held`. */
 function receiver(
     call: IntrinsicCall,
@@ -533,6 +547,142 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         }),
     ],
     ["Array.prototype.pop", arrayMethod("array_pop", [], 0, "value")],
+    [
+        "Array.prototype.toSorted",
+        arrayMethod("array_to_sorted", ["value"], 0, "value"),
+    ],
+    [
+        "Array",
+        (call, spelling) => ({
+            cpp: `bbl::ir::array_construct(${spelling.array(spreadableArguments(call, spelling, 0))})`,
+            held: "value",
+        }),
+    ],
+    ...["CallableFunction", "NewableFunction", "Function"].flatMap(
+        (owner): [string, Speller][] => [
+            [
+                `${owner}.prototype.call`,
+                (call, spelling) => {
+                    const [self, ...values] = spreadableArguments(
+                        call,
+                        spelling,
+                        0,
+                    );
+                    if (self?.spread)
+                        spelling.refuse(
+                            "call with a spread receiver is not spelled.",
+                        );
+                    return {
+                        cpp: `bbl::ir::function_call(${receiver(call, spelling, "value")}, ${self ? spelling.convert(self, "value") : "bbl::ir::Value()"}, ${spelling.array(values)})`,
+                        held: "value",
+                    };
+                },
+            ],
+            [
+                `${owner}.prototype.apply`,
+                (call, spelling) => {
+                    const [self, values] = plainArguments(call, spelling, 0, 2);
+                    return {
+                        cpp: `bbl::ir::function_apply(${receiver(call, spelling, "value")}, ${self ? spelling.convert(self, "value") : "bbl::ir::Value()"}, ${values ? spelling.convert(values, "value") : "bbl::ir::Value()"})`,
+                        held: "value",
+                    };
+                },
+            ],
+            [
+                `${owner}.prototype.bind`,
+                (call, spelling) => {
+                    const [self, ...values] = spreadableArguments(
+                        call,
+                        spelling,
+                        0,
+                    );
+                    if (self?.spread)
+                        spelling.refuse(
+                            "bind with a spread receiver is not spelled.",
+                        );
+                    return {
+                        cpp: `bbl::ir::function_bind(${receiver(call, spelling, "value")}, ${self ? spelling.convert(self, "value") : "bbl::ir::Value()"}, ${spelling.array(values)})`,
+                        held: "value",
+                    };
+                },
+            ],
+        ],
+    ),
+    [
+        "Number.prototype.toFixed",
+        (call, spelling) => {
+            const [digits] = plainArguments(call, spelling, 0, 1);
+            return {
+                cpp: `bbl::js::number_to_fixed(${numberReceiver(call, spelling, "toFixed")}, ${digits ? spelling.number(digits) : "0.0"})`,
+                held: "string",
+            };
+        },
+    ],
+    [
+        "Number.prototype.toString",
+        (call, spelling) => {
+            const [radix] = plainArguments(call, spelling, 0, 1);
+            const value = numberReceiver(call, spelling, "toString");
+            return {
+                cpp: radix
+                    ? `bbl::js::number_to_string_radix(${value}, ${spelling.number(radix)})`
+                    : `bbl::js::number_to_string(${value})`,
+                held: "string",
+            };
+        },
+    ],
+    [
+        "Date.now",
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return { cpp: "bbl::js::epoch_milliseconds()", held: "number" };
+        },
+    ],
+    ...(
+        [
+            ["String.fromCharCode", "string_from_char_codes"],
+            ["String.fromCodePoint", "string_from_code_points"],
+        ] as const
+    ).map(([name, helper]): [string, Speller] => [
+        name,
+        (call, spelling) => ({
+            cpp: `bbl::js::${helper}({${plainArguments(
+                call,
+                spelling,
+                0,
+                Number.POSITIVE_INFINITY,
+            )
+                .map((value) => spelling.number(value))
+                .join(", ")}})`,
+            held: "string",
+        }),
+    ]),
+    [
+        "String.prototype.substr",
+        (call, spelling) => {
+            const [start, length] = plainArguments(call, spelling, 0, 2);
+            return {
+                cpp: `bbl::js::string_substr(${receiver(call, spelling, "string")}, ${start ? spelling.number(start) : "0.0"}, ${length ? parameter(spelling, length, "end") : infinity})`,
+                held: "string",
+            };
+        },
+    ],
+    [
+        "String.prototype.at",
+        (call, spelling) => {
+            const [index] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::string_at(${receiver(call, spelling, "string")}, ${spelling.number(index!)})`,
+                held: "value",
+            };
+        },
+    ],
+    ...["parseInt", "Number.parseInt", "globalThis.parseInt"].map(
+        (name): [string, Speller] => [
+            name,
+            dynamicFunction("parse_int", 1, 2, "number"),
+        ],
+    ),
     ["Array.prototype.sort", arrayMethod("array_sort", ["value"], 0, "value")],
     ...(
         [

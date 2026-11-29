@@ -3214,6 +3214,15 @@ class ProgramEmitter {
             scope,
             node,
         );
+        // Arguments that run code may replace the method: it is read first.
+        if (operands.some((operand) => operand.effects))
+            return this.callReadFirst(
+                this.boxed(receiver, node),
+                (object) =>
+                    `bbl::ir::keyed_method(${object}, bbl::ir::Value(std::string(${stringLiteral(name)})))`,
+                operands,
+                array,
+            );
         const cache = this.cache("MethodCache");
         return this.sequenced(
             [
@@ -3284,7 +3293,7 @@ class ProgramEmitter {
         );
     }
 
-    /** `receiver[key](...)`: the receiver, the key, the arguments, then the call on the receiver. */
+    /** `receiver[key](...)`: the receiver, the key, then the call reading the function first. */
     private keyedCall(
         receiver: Operand,
         key: IrExpression,
@@ -3293,22 +3302,52 @@ class ProgramEmitter {
         node: ts.Node,
     ): Spelled {
         const name = this.operand(key, scope);
+        const value = this.temporary();
         const { operands, array } = this.dynamicCallArguments(
             args,
             scope,
             node,
         );
-        return this.sequenced(
-            [
-                { ...receiver, cpp: this.boxed(receiver, node), held: "value" },
-                { ...name, cpp: this.boxed(name, node), held: "value" },
-                ...operands,
-            ],
-            ([object, value, ...values]) => ({
-                cpp: `bbl::ir::call_keyed(${object!}, ${value!}, ${array(values)})`,
-                held: "value",
-            }),
+        return this.callReadFirst(
+            this.boxed(receiver, node),
+            (object) => `bbl::ir::keyed_method(${object}, ${value})`,
+            operands,
+            array,
+            [`const bbl::ir::Value ${value} = ${this.boxed(name, node)};`],
         );
+    }
+
+    /**
+     * A call on `receiver` of the function `read` takes off it, read before
+     * the arguments run, as JavaScript reads it: the receiver, `prelude`
+     * (a key), the function, the arguments in order, then the call.
+     */
+    private callReadFirst(
+        receiver: string,
+        read: (object: string) => string,
+        operands: readonly Operand[],
+        array: (values: readonly string[]) => string,
+        prelude: readonly string[] = [],
+    ): Spelled {
+        const object = this.temporary();
+        const method = this.temporary();
+        const values = operands.map(() => this.temporary());
+        return {
+            cpp: this.immediate(
+                "bbl::ir::Value",
+                [
+                    `const bbl::ir::Value ${object} = ${receiver};`,
+                    ...prelude,
+                    `const bbl::ir::Value ${method} = ${read(object)};`,
+                    ...operands.map(
+                        (operand, index) =>
+                            `const bbl::ir::Value ${values[index]!} = ${operand.cpp};`,
+                    ),
+                    `return bbl::ir::call(${method}, ${object}, ${array(values)});`,
+                ].join(" "),
+            ),
+            held: "value",
+        };
     }
 
     /** A call of a function value, with undefined as its receiver. */
