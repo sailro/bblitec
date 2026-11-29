@@ -1,3 +1,4 @@
+import { assetPathCpp } from "../assets.js";
 import { ENGINE_OPERATIONS } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -162,12 +163,11 @@ export function compileLightIntrinsic(
             context.reachFeature("light:rect-area-lighting", call);
             // The pin's decoded LTC tables, packaged by generation as the
             // load-hdr BRDF LUT is.
-            const tables = areaLightLtcSources.map(
-                (source) =>
-                    `bbl::asset_path(${context.cppString(
-                        context.assetRegistry.registerAsset(source, "texture")
-                            .output,
-                    )})`,
+            const tables = areaLightLtcSources.map((source) =>
+                assetPathCpp(
+                    context.assetRegistry.registerAsset(source, "texture")
+                        .output,
+                ),
             );
             return {
                 kind: "void",
@@ -214,7 +214,7 @@ export function compileLightIntrinsic(
                 cpp:
                     `(static_cast<void>(${source.cpp}), ` +
                     `bbl::process_area_light_texture(${engine.engineCpp ?? engine.cpp}, ` +
-                    `bbl::asset_path(${context.cppString(asset.output)})))`,
+                    `${assetPathCpp(asset.output)}))`,
                 engineCpp: engine.engineCpp ?? engine.cpp,
             };
         }

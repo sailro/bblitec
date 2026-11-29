@@ -835,7 +835,10 @@ async function main(): Promise<void> {
     // between attempts, as a survey does: one stopped early is still read.
     const result =
         options.pipeline === "ir"
-            ? compileIrSource(source, compileOptions)
+            ? compileIrSource(source, {
+                  ...compileOptions,
+                  readAssetBytes: readAssetBytesSync,
+              })
             : withCoverage(options.coverage, (leave) => {
                   let coverageLeftAt = Date.now();
                   return compileSource(source, {

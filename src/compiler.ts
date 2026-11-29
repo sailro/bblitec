@@ -10,7 +10,7 @@ import { DeferredCapabilities } from "./compiler/deferred-capabilities.js";
 import { thinInstanceOwnershipFailure } from "./thin-instance-admission.js";
 import { reachFeatureIn } from "./compiler/feature-reach.js";
 import { projectCompileResult } from "./compiler/compile-result.js";
-import { compiledWindow } from "./compiler/window-options.js";
+import { entryOptions } from "./compiler/entry-options.js";
 import { lowerThinInstanceUploadBody } from "./compiler/thin-instance-upload.js";
 import {
     isNonThenableDataType,
@@ -200,9 +200,6 @@ import {
     constInitializer,
 } from "./compiler/browser-erasure.js";
 import {
-    deploymentEnvironment,
-    deploymentPublicUrl,
-    deploymentUrl,
     moduleRelativeUrl,
     nativeModuleOrigin,
     nativeModuleUrl,
@@ -776,7 +773,6 @@ function lowerSourceApplication(
     options: CompileOptions,
 ): CompileResult {
     const fileName = options.fileName ?? "input.ts";
-    const environment = deploymentEnvironment(options);
     const frontend = createCompilerProgram(source, fileName, options.hostPage);
     const survey = activeSurvey();
     const compile = (
@@ -784,25 +780,12 @@ function lowerSourceApplication(
         workers?: ResolvedCompileOptions["workers"],
     ): CompileResult => {
         const resolved: ResolvedCompileOptions = {
-            ...(options.readAssetBytes
-                ? { readAssetBytes: options.readAssetBytes }
-                : {}),
+            ...entryOptions(
+                options,
+                workers?.namespace ? input.sourceFile.fileName : fileName,
+            ),
             ...(options.deferredCapabilities
                 ? { deferredCapabilities: options.deferredCapabilities }
-                : {}),
-            fileName: workers?.namespace ? input.sourceFile.fileName : fileName,
-            ...compiledWindow(options),
-            search: options.search ?? "",
-            ...(options.initialSearch !== undefined
-                ? { initialSearch: options.initialSearch }
-                : {}),
-            siteUrl: deploymentUrl(options).href,
-            environment,
-            ...(options.publicDir
-                ? { publicDir: resolve(options.publicDir) }
-                : {}),
-            ...(options.publicUrl
-                ? { publicUrl: deploymentPublicUrl(options.publicUrl) }
                 : {}),
             ...(workers ? { workers } : {}),
             ...(options.hostPage && !workers?.namespace

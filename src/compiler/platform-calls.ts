@@ -14,7 +14,7 @@ import {
     unrepresentedComputedStyle,
 } from "./properties.js";
 import { compileSyntheticEventDispatch } from "./synthetic-events.js";
-import { registerUiImageAsset } from "./assets.js";
+import { assetPathCpp, registerUiImageAsset } from "./assets.js";
 import {
     bakeCanvasReadback,
     canvasReadbackProducer,
@@ -1915,8 +1915,7 @@ export class PlatformCalls {
                                 kind: "data",
                                 cpp:
                                     `bbl::js::U8Array(bbl::js::ArrayBuffer(` +
-                                    `bbl::pal::read_binary_file(bbl::asset_path(` +
-                                    `${this.context.cppString(asset.output)}))))`,
+                                    `bbl::pal::read_binary_file(${assetPathCpp(asset.output)})))`,
                                 dataType: { kind: "u8array" },
                             },
                         },

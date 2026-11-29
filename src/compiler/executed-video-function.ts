@@ -1,3 +1,4 @@
+import { assetPathCpp } from "./assets.js";
 // Closed video producers execute in Chromium; the bake records the video's frame as WebGPU imports it.
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
@@ -543,7 +544,7 @@ export function compileExecutedVideoFunctionCall(
         kind: "declaration",
         type: "const bbl::VideoHandle",
         name: cpp,
-        initializer: `bbl::create_baked_video(bbl::asset_path(${context.cppString(frame.output)}), ${bake.video.width}u, ${bake.video.height}u, ${bake.video.readyState})`,
+        initializer: `bbl::create_baked_video(${assetPathCpp(frame.output)}, ${bake.video.width}u, ${bake.video.height}u, ${bake.video.readyState})`,
     });
     const video: Value = {
         kind: "video",

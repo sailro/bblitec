@@ -11,7 +11,11 @@ import { dirname, relative, resolve, sep } from "node:path";
 
 import { floatLiteral } from "../cpp-literals.js";
 import { readAssetBytesSync, readAssetTextSync } from "./asset-bytes-sync.js";
-import { canonicalLocalAssetSource, resolveBundledAsset } from "./assets.js";
+import {
+    assetPathCpp,
+    canonicalLocalAssetSource,
+    resolveBundledAsset,
+} from "./assets.js";
 import {
     deploymentAssetSource,
     deploymentUrl,
@@ -604,7 +608,7 @@ export function compileStaticFetchMethod(
             kind: "data",
             cpp:
                 "bbl::js::ArrayBuffer(bbl::pal::read_binary_file(" +
-                `bbl::asset_path(${context.cppString(asset.output)})))`,
+                `${assetPathCpp(asset.output)}))`,
             dataType: { kind: "arraybuffer" },
             fetchedBytes: {
                 expression: call,

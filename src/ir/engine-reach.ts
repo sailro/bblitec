@@ -9,7 +9,25 @@ import {
     recordMeshMaterial,
     recordSceneLight,
 } from "../engine-operations.js";
-import { engineCallName, type EngineFacts } from "./engine.js";
+import {
+    engineCallName,
+    generationValue,
+    UNKNOWN_AT_GENERATION,
+    type EngineFacts,
+    type GenerationValue,
+} from "./engine.js";
+import { AssetRegistry } from "../compiler/asset-registry.js";
+import { assetPathCpp } from "../compiler/assets.js";
+import type { EntryOptions } from "../compiler/entry-options.js";
+import {
+    environmentLoad,
+    NO_ENVIRONMENT_OPTIONS,
+    registerGltfContainer,
+    type EnvironmentLoadOptions,
+    type GltfContainerContext,
+} from "../compiler/intrinsics/asset.js";
+import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
+import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
 import type {
     IrBlock,
     IrExpression,
@@ -24,8 +42,9 @@ import { walker } from "./walk.js";
 /**
  * What an IR engine program reaches: its features (with their first sites)
  * and its scene composition, recorded through the entry compiler's owners
- * (`reachFeatureIn`, `SceneManifestRecorder`, `compileAdaptations`) as the
- * program runs its engine operations, in order. The operations' facts
+ * (`reachFeatureIn`, `SceneManifestRecorder`, `AssetRegistry`,
+ * `compileAdaptations`) as the program runs its engine operations, in
+ * order. The operations' facts
  * (features, scene mesh kinds, material families, light kinds) and scene
  * rules (`recordSceneLight`, `recordMeshMaterial`) are the shared engine
  * operations' (`src/engine-operations.ts`), which the entry compiler's
@@ -35,6 +54,11 @@ export interface EngineReach {
     readonly features: Set<Feature>;
     readonly featureSites: Map<Feature, string>;
     readonly sceneManifest: SceneManifestRecorder;
+    /** The assets the program packages, by registry key. */
+    readonly assets: ReadonlyMap<string, CompileAsset>;
+    readonly assetPayloads: Map<string, string>;
+    /** The spellings of the operations' `prepared` arguments. */
+    readonly prepared: ReadonlyMap<IrExpression, string>;
     /** The program's adaptations for its ordered features. */
     adaptations(features: readonly Feature[]): CompileAdaptation[];
 }
@@ -46,17 +70,21 @@ type Reached =
     | { readonly kind: "camera" }
     | { readonly kind: "light"; readonly value: Value }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
-    | { readonly kind: "material"; readonly value: Value };
+    | { readonly kind: "material"; readonly value: Value }
+    | { readonly kind: "asset" };
 
 export function engineReach(
     program: IrProgram,
     facts: EngineFacts,
     sourceFile: ts.SourceFile,
-    fileName: string,
+    options: EntryOptions,
 ): EngineReach {
+    const fileName = options.fileName;
     const features = new Set<Feature>(["core"]);
     const featureSites = new Map<Feature, string>();
     const assets = new Map<string, CompileAsset>();
+    const assetPayloads = new Map<string, string>();
+    const prepared = new Map<IrExpression, string>();
     let registered = false;
     let started = false;
     const sceneManifest = new SceneManifestRecorder({
@@ -85,8 +113,52 @@ export function engineReach(
             feature,
             site,
         );
+    const fail = (node: ts.Node, message: string): never =>
+        refuse(node, message);
+    const assetRegistry = new AssetRegistry({
+        assets,
+        assetOutputs: new Map(),
+        assetPayloads,
+        cppString: stringLiteral,
+        fail,
+        options,
+        hasFeature: (feature) => features.has(feature),
+        isInRuntimeControlFlow: () => false,
+        reachFeature: (feature, site) =>
+            reachFeature(feature, typeof site === "object" ? site : sourceFile),
+        sceneManifest,
+        definiteCollectionMutation: () => true,
+        features,
+        frameCallbackDepth: 0,
+        runtimeControlFlowDepth: 0,
+    });
+    const gltf: GltfContainerContext = {
+        assetRegistry,
+        assetPayloads,
+        options,
+        fail,
+        reachFeature,
+    };
     const values = new Map<IrLocal, Reached>();
     let scenes = 0;
+
+    /** The argument at `index` of an engine call, when it is passed. */
+    const argument = (
+        call: IrExpression,
+        index: number,
+    ): IrExpression | undefined =>
+        call.kind === "call" ? call.arguments[index]?.value : undefined;
+    /** A string argument generation knows (a URL). */
+    const knownString = (call: IrExpression, index: number, name: string) => {
+        const value = argument(call, index);
+        const known = value && generationValue(value);
+        if (!value || typeof known !== "string")
+            return refuse(
+                value?.node ?? call.node,
+                `${name} takes a URL generation knows here.`,
+            );
+        return { value, url: known };
+    };
 
     /** An engine operation, its arguments reached first. */
     const operation = (
@@ -135,7 +207,32 @@ export function engineReach(
                     },
                 };
             case "createArcRotateCamera":
+            case "createFreeCamera":
+            case "createDefaultCamera":
                 return { kind: "camera" };
+            case "loadGltf": {
+                if (features.has("loader:gltf-cameras"))
+                    refuse(
+                        call.node,
+                        "A glTF container whose cameras the program enables is not reached yet.",
+                    );
+                const { value, url } = knownString(call, 1, name);
+                const { asset } = registerGltfContainer(gltf, call.node, url);
+                prepared.set(value, assetPathCpp(asset.output));
+                return { kind: "asset" };
+            }
+            case "loadEnvironment": {
+                const { value, url } = knownString(call, 1, name);
+                const load = environmentLoad(
+                    assetRegistry,
+                    url,
+                    environmentOptions(argument(call, 2), call.node),
+                );
+                for (const feature of load.features)
+                    reachFeature(feature, call.node);
+                prepared.set(value, load.initializer);
+                return undefined;
+            }
             case "addToScene": {
                 const [scene, resource] = args;
                 if (resource?.kind !== "light") return undefined;
@@ -256,6 +353,9 @@ export function engineReach(
         features,
         featureSites,
         sceneManifest,
+        assets,
+        assetPayloads,
+        prepared,
         adaptations: (ordered) =>
             compileAdaptations(
                 {
@@ -280,6 +380,64 @@ export function engineReach(
                 },
                 ordered,
             ),
+    };
+}
+
+/** An object literal's value generation knows. */
+function isKnownRecord(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+): value is { readonly [key: string]: GenerationValue } {
+    return (
+        value !== UNKNOWN_AT_GENERATION &&
+        value !== null &&
+        typeof value === "object" &&
+        !Array.isArray(value)
+    );
+}
+
+/** `loadEnvironment`'s options, as generation knows them; refuses others. */
+function environmentOptions(
+    value: IrExpression | undefined,
+    site: ts.Node,
+): EnvironmentLoadOptions {
+    if (!value) return NO_ENVIRONMENT_OPTIONS;
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return refuse(
+            value.node,
+            "loadEnvironment's options are not an object generation knows here.",
+        );
+    const fields = known;
+    const text = (name: string): string => {
+        const field = fields[name];
+        if (field === undefined) return "";
+        if (typeof field !== "string")
+            refuse(site, `loadEnvironment's ${name} takes a URL.`);
+        return field;
+    };
+    const flag = (name: string): boolean => {
+        const field = fields[name];
+        if (field === undefined) return false;
+        if (typeof field !== "boolean")
+            refuse(site, `loadEnvironment's ${name} takes a boolean.`);
+        return field;
+    };
+    for (const name of Object.keys(fields))
+        if (!ENVIRONMENT_OPTION_NAMES.includes(name))
+            refuse(site, `loadEnvironment has no option ${name}.`);
+    const size = fields.skyboxSize;
+    if (size !== undefined && typeof size !== "number")
+        refuse(site, "loadEnvironment's skyboxSize takes a number.");
+    return {
+        groundTextureUrl: text("groundTextureUrl"),
+        skyboxUrl: text("skyboxUrl"),
+        skyboxSize:
+            size === undefined
+                ? NO_ENVIRONMENT_OPTIONS.skyboxSize
+                : `std::optional<double>{${doubleLiteral(size)}}`,
+        brdfUrl: text("brdfUrl"),
+        skipSkybox: flag("skipSkybox"),
+        skipGround: flag("skipGround"),
     };
 }
 
