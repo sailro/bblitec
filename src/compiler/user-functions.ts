@@ -84,6 +84,7 @@ import {
     isNativeStructuralView,
     isHandleKind,
     isTypedArrayType,
+    type DataStructField,
     type DataType,
     type DataTypeRegistry,
 } from "./data-types.js";
@@ -139,7 +140,9 @@ import {
     calledFunction,
     memberAccessors,
     namedMember,
+    namesWithin,
     type MemberReader,
+    type SymbolNames,
 } from "./symbols.js";
 import {
     isDeclaredInside,
@@ -171,6 +174,7 @@ import {
     variableKind,
     jumpBinding,
     expressionHasEffects,
+    isParsedSource,
 } from "./syntax.js";
 import {
     emitReachableStatements,
@@ -308,14 +312,46 @@ function carriesCapturedEngineOwner(
     return result;
 }
 
-/** Every returned engine-scoped handle must have a matching owned storage lane. */
+/**
+ * Every returned engine-scoped handle must have a matching owned storage
+ * lane. One replay takes the engine owner of every field carrying one, at
+ * every level of the returned value (`requireEngineFieldsStorage`), before
+ * any is checked.
+ */
 function storesReturnedOwners(
     context: UserFunctionContext,
     value: Value,
     type: DataType,
     node: ts.Node,
-    seen = new Map<Value, Set<string>>(),
-    owners = new Map<Value, boolean>(),
+): boolean {
+    const fields: DataStructField[] = [];
+    const stored = returnedOwnersStored(
+        context,
+        value,
+        type,
+        node,
+        fields,
+        new Map(),
+        new Map(),
+    );
+    context.dataTypes.requireEngineFieldsStorage(fields, () => node);
+    return stored;
+}
+
+/**
+ * Whether the returned `value` stores each engine-scoped handle it carries
+ * in an owned lane of `type`, adding to `fields` every struct field
+ * carrying one: a level whose members are all stored walks each of them,
+ * so the fields of every level are found in one walk.
+ */
+function returnedOwnersStored(
+    context: UserFunctionContext,
+    value: Value,
+    type: DataType,
+    node: ts.Node,
+    fields: DataStructField[],
+    seen: Map<Value, Set<string>>,
+    owners: Map<Value, boolean>,
 ): boolean {
     if (!carriesCapturedEngineOwner(value, owners)) return true;
     const key = dataTypeKey(type);
@@ -323,91 +359,78 @@ function storesReturnedOwners(
     if (types.has(key)) return true;
     types.add(key);
     seen.set(value, types);
+    const stores = (member: Value, memberType: DataType): boolean =>
+        returnedOwnersStored(
+            context,
+            member,
+            memberType,
+            node,
+            fields,
+            seen,
+            owners,
+        );
+    // Each member is walked, one not stored included, for its fields.
+    const all = (answers: readonly boolean[]): boolean =>
+        answers.every(Boolean);
     switch (type.kind) {
         case "handle":
             return type.ownedEngine === true && type.handle === value.kind;
         case "optional":
         case "tagged":
-            return storesReturnedOwners(
-                context,
-                value,
-                type.inner,
-                node,
-                seen,
-                owners,
-            );
+            return stores(value, type.inner);
         case "union":
             return (
                 isHandleKind(value.kind) &&
-                type.members.some((member) =>
-                    storesReturnedOwners(
-                        context,
-                        value,
-                        member,
-                        node,
-                        seen,
-                        owners,
-                    ),
-                )
+                type.members.some((member) => stores(value, member))
             );
         case "struct": {
             if (!value.recordProperties) return false;
-            const fields = context.dataTypes.structFields(
+            const declared = context.dataTypes.structFields(
                 type.name,
                 node,
                 "accessors",
             );
-            return Object.entries(value.recordProperties).every(
-                ([name, member]) => {
-                    if (!carriesCapturedEngineOwner(member, owners))
-                        return true;
-                    const field = fields.find(
-                        (field) => field.sourceName === name,
-                    );
-                    if (!field || field.accessor) return false;
-                    context.dataTypes.requireEngineFieldStorage(field, node);
-                    return storesReturnedOwners(
-                        context,
-                        member,
-                        field.type,
-                        node,
-                        seen,
-                        owners,
-                    );
-                },
+            // The members carrying an owner, up to the first without a
+            // stored field.
+            const stored: [Value, DataStructField][] = [];
+            let unstored = false;
+            for (const [name, member] of Object.entries(
+                value.recordProperties,
+            )) {
+                if (!carriesCapturedEngineOwner(member, owners)) continue;
+                const field = declared.find(
+                    (field) => field.sourceName === name,
+                );
+                if (!field || field.accessor) {
+                    unstored = true;
+                    break;
+                }
+                stored.push([member, field]);
+            }
+            fields.push(...stored.map(([, field]) => field));
+            return (
+                !unstored &&
+                all(stored.map(([member, field]) => stores(member, field.type)))
             );
         }
         case "product":
             return (
-                value.tupleElements?.every((member, index) => {
-                    const field = type.elements[index];
-                    return (
-                        field !== undefined &&
-                        storesReturnedOwners(
-                            context,
-                            member,
-                            field,
-                            node,
-                            seen,
-                            owners,
-                        )
-                    );
-                }) ?? false
+                value.tupleElements !== undefined &&
+                all(
+                    value.tupleElements.map((member, index) => {
+                        const element = type.elements[index];
+                        return element !== undefined && stores(member, element);
+                    }),
+                )
             );
         case "vector":
-        case "span":
+        case "span": {
+            const elements = value.tupleElements ?? value.staticElements;
             return (
-                (value.tupleElements ?? value.staticElements)?.every((member) =>
-                    storesReturnedOwners(
-                        context,
-                        member,
-                        type.element,
-                        node,
-                        seen,
-                        owners,
-                    ),
-                ) ?? false
+                elements !== undefined &&
+                all(elements.map((member) => stores(member, type.element)))
             );
+        }
         default:
             return false;
     }
@@ -884,7 +907,7 @@ function visitEnclosing(
  */
 export function aliasedMutationScan(
     identifier: ts.Identifier,
-    valueSymbol: (identifier: ts.Identifier) => ts.Symbol | undefined,
+    symbols: SymbolNames,
     walk: {
         readonly files?: {
             readonly initial: readonly ts.SourceFile[];
@@ -938,7 +961,7 @@ export function aliasedMutationScan(
         readonly candidates?: (node: ts.Node) => boolean;
     },
 ): boolean {
-    const initial = valueSymbol(identifier);
+    const initial = symbols.valueSymbol(identifier);
     if (!initial) return false;
     let aliases: Set<ts.Symbol> = new EmissionSet<ts.Symbol>([initial]);
     const source = identifier.getSourceFile();
@@ -949,8 +972,18 @@ export function aliasedMutationScan(
     let settled = false;
     const scan: AliasedMutationScan = {
         namesAlias: (node) =>
-            ts.isIdentifier(node) && aliases.has(valueSymbol(node)!),
-        containsAlias: (node) => someAnalysisNode(node, scan.namesAlias),
+            ts.isIdentifier(node) && aliases.has(symbols.valueSymbol(node)!),
+        // A name answers itself; parsed source answers from its file's
+        // names, and only a factory node, which no file holds, is walked.
+        containsAlias: (node) => {
+            if (ts.isIdentifier(node)) return scan.namesAlias(node);
+            if (!isParsedSource(node))
+                return someAnalysisNode(node, scan.namesAlias);
+            const names = symbols.valueSymbolNames(node.getSourceFile());
+            for (const alias of aliases)
+                if (namesWithin(names.get(alias), node)) return true;
+            return false;
+        },
         holds: (symbol) => aliases.has(symbol),
         addAlias: (symbol) => {
             if (symbol && !aliases.has(symbol)) {
@@ -974,7 +1007,7 @@ export function aliasedMutationScan(
                       : holds === "element"
                         ? walk.aliasingIteration?.(source, name, scan)
                         : walk.aliasingReturn?.(source, scan);
-            if (aliasing) scan.addAlias(valueSymbol(name));
+            if (aliasing) scan.addAlias(symbols.valueSymbol(name));
         }
     };
     const { reached } = walk;

@@ -23,6 +23,15 @@ export function regularExpressionParts(
 import { someAnalysisNode } from "./analysis-walk.js";
 import type { LibraryGlobal, MemberReader } from "./symbols.js";
 
+/**
+ * Whether `node` is parsed source, which is immutable for a checker: what
+ * the checker answers about it can be kept. Factory nodes may acquire a
+ * different parent even when their text range was copied from source.
+ */
+export function isParsedSource(node: ts.Node): boolean {
+    return node.pos >= 0 && (node.flags & ts.NodeFlags.Synthesized) === 0;
+}
+
 /** What may run code or change state when an expression is evaluated now. */
 interface EffectOptions {
     /** A call that runs nothing of the program's (a library formatter). */
@@ -226,6 +235,21 @@ export function sourceOrder(
     const rightFile = right.getSourceFile()?.fileName ?? "";
     if (leftFile !== rightFile) return leftFile < rightFile ? -1 : 1;
     return left.pos - right.pos || left.end - right.end;
+}
+
+/**
+ * Orders two nodes of one file as a preorder walk visits them: by position,
+ * an enclosing node before the nodes it holds.
+ */
+export function preorder(left: ts.Node, right: ts.Node): number {
+    return left.pos - right.pos || right.end - left.end;
+}
+
+/** Whether `outer` lexically contains `inner`. */
+export function encloses(outer: ts.Node, inner: ts.Node): boolean {
+    for (let current = inner.parent; current; current = current.parent)
+        if (current === outer) return true;
+    return false;
 }
 
 /** Strip the type-only and grouping wrappers around an expression. */
@@ -1309,8 +1333,7 @@ export function writeSites(node: ts.Node): readonly WriteSite[] {
     // Only an assignment or a loop head walks a pattern; any other node
     // answers at once. Factory nodes may acquire another parent, which a
     // pattern's role reads.
-    const parsed =
-        node.pos >= 0 && (node.flags & ts.NodeFlags.Synthesized) === 0;
+    const parsed = isParsedSource(node);
     if (
         !parsed ||
         !(
@@ -2939,8 +2962,7 @@ const sourceFingerprints = new WeakMap<ts.Node, string>();
  * semicolons do not count.
  */
 function sourceFingerprint(node: ts.Node): string {
-    const parsed =
-        node.pos >= 0 && (node.flags & ts.NodeFlags.Synthesized) === 0;
+    const parsed = isParsedSource(node);
     const known = parsed ? sourceFingerprints.get(node) : undefined;
     if (known !== undefined) return known;
     const fingerprint = fingerprintIn(node, node.getSourceFile());

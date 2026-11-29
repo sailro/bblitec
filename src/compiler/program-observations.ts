@@ -16,6 +16,7 @@ import {
     libraryName,
     calledDeclaration,
     namedMember,
+    programChecker,
 } from "./symbols.js";
 import {
     isAssignmentExpression,
@@ -439,7 +440,7 @@ export function programObservations(program: ts.Program): ProgramObservations {
 }
 
 function observe(program: ts.Program): ProgramObservations {
-    const checker = program.getTypeChecker();
+    const checker = programChecker(program);
     const writes = new Map<ts.Type, ObservedWrite[]>();
     const arrayWrites = new Map<ts.Type, ObservedWrite[]>();
     const identities = new Set<ts.Type>();
@@ -1236,7 +1237,7 @@ export function collectionViews(
 ): ReadonlyMap<ts.Type, readonly CollectionView[]> {
     const known = views.get(program);
     if (known) return known;
-    const checker = program.getTypeChecker();
+    const checker = programChecker(program);
     const found = new Map<ts.Type, CollectionView[]>();
     const view = (
         site: ts.Node,

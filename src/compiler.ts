@@ -3668,15 +3668,11 @@ class Compiler implements LoweringServices {
         if (!symbol) return true;
         const cached = this.writtenConstArrays.get(symbol);
         if (cached !== undefined) return cached;
-        const written = aliasedMutationScan(
-            identifier,
-            (name) => this.symbols.valueSymbol(name),
-            {
-                aliasingInitializer: (initializer, scan) =>
-                    scan.namesAlias(this.unwrap(initializer)),
-                mutates: (node, scan) => this.writesThroughArray(node, scan),
-            },
-        );
+        const written = aliasedMutationScan(identifier, this.symbols, {
+            aliasingInitializer: (initializer, scan) =>
+                scan.namesAlias(this.unwrap(initializer)),
+            mutates: (node, scan) => this.writesThroughArray(node, scan),
+        });
         this.writtenConstArrays.set(symbol, written);
         return written;
     }

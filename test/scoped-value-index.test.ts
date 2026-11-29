@@ -101,3 +101,71 @@ test("unrelated live value subgraphs are not revisited by repeated alias lookups
     index.matching([owner]);
     assert.equal(reads, baseline);
 });
+
+test("held collections follow record writes, cycles and rollback", () => {
+    const fields: Record<string, Value> = {};
+    const record: Value = { kind: "record", cpp: "", recordProperties: fields };
+    fields.self = record;
+    const plain: VariableBinding = { name: "plain", value: record };
+    const elements: VariableBinding = {
+        name: "elements",
+        value: {
+            kind: "data",
+            cpp: "pair",
+            dataType: { kind: "tuple", arity: 1 },
+            tupleElements: [array("held")],
+        },
+    };
+    const first = array("first"),
+        nested = array("nested");
+    const ordered: VariableBinding = {
+        name: "ordered",
+        value: {
+            kind: "record",
+            cpp: "",
+            recordProperties: {
+                a: first,
+                b: {
+                    kind: "record",
+                    cpp: "",
+                    recordProperties: { c: nested, again: first },
+                },
+            },
+        },
+    };
+    const scope = new EmissionMap<string, VariableBinding>([
+        ["plain", plain],
+        ["elements", elements],
+        ["ordered", ordered],
+    ]);
+    const index = new ScopedValueIndex(emissionArray([scope]));
+    // A cycle ends at a value met before; tuple elements are no record property.
+    assert.deepEqual(index.heldCollections(plain), []);
+    assert.deepEqual(index.heldCollections(elements), []);
+    assert.deepEqual(index.heldCollections(ordered), [first, nested]);
+    const flat: VariableBinding = {
+        name: "flat",
+        value: { kind: "record", cpp: "", recordProperties: { n: number() } },
+    };
+    scope.set("flat", flat);
+    assert.deepEqual(index.heldCollections(flat), []);
+    const member = flat.value.recordProperties!.n!;
+    new EmissionTransaction().run(() => {
+        writable(member).staticElements = [number()];
+        const held = index.heldCollections(flat);
+        assert.deepEqual(held, [member]);
+        // A write that leaves the collection facts keeps the answer.
+        writable(member).cpp = "1";
+        assert.equal(index.heldCollections(flat), held);
+        return false;
+    }, Boolean);
+    assert.deepEqual(index.heldCollections(flat), []);
+    assert.throws(
+        () => index.heldCollections({ name: "unbound", value: number() }),
+        /outside the scoped value index/,
+    );
+});
+
+function number(): Value {
+    return { kind: "number", cpp: "0" };
+}
