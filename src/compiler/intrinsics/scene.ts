@@ -349,7 +349,9 @@ export function compileSceneIntrinsic(
                     ? compileCameraDeferralOptions(context, call.arguments[3])
                     : [];
             if (importedName !== "attachControl") {
-                context.reachFeature("camera:free", call);
+                for (const feature of ENGINE_OPERATIONS.attachFreeControl
+                    .features)
+                    context.reachFeature(feature, call);
             }
             let configuration = "bbl::ConfigurableFreeControlOptions{}";
             if (configurable) {
@@ -403,7 +405,11 @@ export function compileSceneIntrinsic(
                 cpp: configurable
                     ? `bbl::attach_configurable_free_control(${engine}, ${camera.cpp}, ${scene.cpp}, ${configuration})`
                     : importedName === "attachFreeControl"
-                      ? `bbl::attach_free_control(${engine}, ${camera.cpp}, ${scene.cpp})`
+                      ? ENGINE_OPERATIONS.attachFreeControl.spell(engine, [
+                            camera.cpp,
+                            undefined,
+                            scene.cpp,
+                        ])
                       : attachControlCpp(
                             engine,
                             camera.cpp,

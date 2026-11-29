@@ -400,6 +400,14 @@ export const ENGINE_OPERATIONS = operations({
             attachControlCpp(engine, camera ?? "", scene ?? ""),
         synchronous: true,
     },
+    attachFreeControl: {
+        features: ["camera:free"],
+        parameters: [handle("camera"), { kind: "surface" }, handle("scene")],
+        required: 3,
+        spell: (engine, [camera, , scene]) =>
+            `bbl::attach_free_control(${engine}, ${camera}, ${scene})`,
+        synchronous: true,
+    },
     createDirectionalLight: {
         lightKind: "directional",
         features: [lightKindFacts.directional.feature],

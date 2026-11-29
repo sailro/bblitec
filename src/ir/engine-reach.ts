@@ -12,6 +12,7 @@ import {
 import {
     engineCallName,
     generationValue,
+    unsettledAwait,
     UNKNOWN_AT_GENERATION,
     type EngineFacts,
     type GenerationValue,
@@ -37,7 +38,7 @@ import type {
     IrStatement,
 } from "./model.js";
 import { refuse } from "./refusal.js";
-import { walker } from "./walk.js";
+import { walkFunction, walker } from "./walk.js";
 
 /**
  * What an IR engine program reaches: its features (with their first sites)
@@ -302,7 +303,26 @@ export function engineReach(
                         body(value.callee.function);
                         return undefined;
                     }
-                    refuseNestedEngine(value);
+                    // A program function running engine operations, called
+                    // here in the order the program runs: followed, its
+                    // parameters bound to what its arguments reached.
+                    if (
+                        value.callee.kind === "function" &&
+                        engineFunctions.has(value.callee.function)
+                    )
+                        return follow(
+                            value.callee.function,
+                            value.arguments.map((argument) => {
+                                if (argument.spread)
+                                    refuse(
+                                        argument.value.node,
+                                        "A spread argument of a function the engine reach follows.",
+                                    );
+                                return expression(argument.value);
+                            }),
+                            value.node,
+                        );
+                    refuseNestedEngine(value, engineFunctions);
                     return undefined;
                 }
                 const args = value.arguments.map((argument) =>
@@ -324,26 +344,79 @@ export function engineReach(
                 return stored;
             }
             default:
-                refuseNestedEngine(value);
+                refuseNestedEngine(value, engineFunctions);
                 return undefined;
         }
     };
 
-    const statement = (each: IrStatement): void => {
+    /** A statement in run order; a `return`'s value is what it returns. */
+    const statement = (
+        each: IrStatement,
+    ): { returned: Reached | undefined } | undefined => {
         if (each.kind === "expression") expression(each.value);
         else if (each.kind === "declare") {
             const reached = each.initializer && expression(each.initializer);
             if (reached) values.set(each.local, reached);
-        } else refuseNestedEngine({ statements: [each] });
+        } else if (each.kind === "return")
+            return { returned: each.value && expression(each.value) };
+        else refuseNestedEngine({ statements: [each] }, engineFunctions);
+        return undefined;
     };
-    const body = (fn: IrFunction): void => {
-        for (const each of fn.body.statements) statement(each);
+    /** A function's body in run order; what its last statement, a `return`, returns. */
+    const body = (fn: IrFunction): Reached | undefined => {
+        const statements = fn.body.statements;
+        for (const [index, each] of statements.entries()) {
+            const result = statement(each);
+            if (!result) continue;
+            if (index !== statements.length - 1)
+                refuseNestedEngine(
+                    { statements: statements.slice(index + 1) },
+                    engineFunctions,
+                );
+            return result.returned;
+        }
+        return undefined;
     };
+    const followed = new Set<IrFunction>();
+    const following = new Set<IrFunction>();
+    const follow = (
+        fn: IrFunction,
+        args: readonly (Reached | undefined)[],
+        site: ts.Node,
+    ): Reached | undefined => {
+        if (following.has(fn))
+            return refuse(
+                site,
+                "A recursive function running engine operations is not reached yet.",
+            );
+        for (const [index, parameter] of fn.parameters.entries()) {
+            if (parameter.rest || parameter.initializer)
+                refuse(
+                    parameter.local.declaration,
+                    "A rest or defaulted parameter of a function the engine reach follows is not reached yet.",
+                );
+            const reached = args[index];
+            if (reached) values.set(parameter.local, reached);
+            else values.delete(parameter.local);
+        }
+        following.add(fn);
+        followed.add(fn);
+        try {
+            return body(fn);
+        } finally {
+            following.delete(fn);
+        }
+    };
+    const engineFunctions = functionsRunningEngine(program);
     body(program.entry);
     // An engine operation anywhere else runs at a time and a count generation does not follow here.
     for (const fn of program.functions)
-        if (fn !== program.entry && fn !== facts.entryWrapper)
-            refuseNestedEngine(fn.body);
+        if (
+            fn !== program.entry &&
+            fn !== facts.entryWrapper &&
+            !followed.has(fn)
+        )
+            refuseNestedEngine(fn.body, engineFunctions);
 
     sceneManifest.settle();
 
@@ -447,22 +520,81 @@ function environmentOptions(
  * left async); an operation the engine operations lack refuses first, by
  * its name, since it is what keeps a wrapper async.
  */
-function refuseNestedEngine(at: IrExpression | IrBlock): void {
-    const calls: { name: string; call: IrExpression }[] = [];
+function refuseNestedEngine(
+    at: IrExpression | IrBlock,
+    engineFunctions: ReadonlySet<IrFunction>,
+): void {
+    const calls: { name?: string; call: IrExpression }[] = [];
     const visit = (value: IrExpression): void => {
         const name = engineCallName(value);
         if (name !== undefined) calls.push({ name, call: value });
+        else if (
+            value.kind === "call" &&
+            value.callee.kind === "function" &&
+            engineFunctions.has(value.callee.function)
+        )
+            calls.push({ call: value });
     };
     if ("node" in at) walker(visit).expression(at);
     else walker(visit).block(at);
     for (const { name, call } of calls)
-        if (!engineOperation(name)) refuseUnknownOperation(name, call);
+        if (name !== undefined && !engineOperation(name))
+            refuseUnknownOperation(name, call);
     const [first] = calls;
+    // An asynchronous function running engine operations: what keeps it so.
+    const callee =
+        first?.call.kind === "call" && first.call.callee.kind === "function"
+            ? first.call.callee.function
+            : undefined;
+    const pending = callee?.async ? unsettledAwait(callee) : undefined;
+    const awaited =
+        pending?.kind === "await" ? engineCallName(pending.value) : undefined;
+    if (
+        pending?.kind === "await" &&
+        awaited !== undefined &&
+        !engineOperation(awaited)
+    )
+        refuseUnknownOperation(awaited, pending.value);
+    if (pending)
+        refuse(
+            pending.node,
+            "An await of something other than an engine operation the runtime completes before it returns, in a function running engine operations, is not reached yet.",
+        );
     if (first)
         refuse(
             first.call.node,
             "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
         );
+}
+
+/** The functions that run engine operations, themselves or through the program functions they call. */
+function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
+    const callees = new Map<IrFunction, Set<IrFunction>>();
+    const running = new Set<IrFunction>();
+    for (const fn of program.functions) {
+        const called = new Set<IrFunction>();
+        walkFunction(fn, (expression) => {
+            if (engineCallName(expression) !== undefined) running.add(fn);
+            else if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function"
+            )
+                called.add(expression.callee.function);
+        });
+        callees.set(fn, called);
+    }
+    for (let grew = true; grew;) {
+        grew = false;
+        for (const [fn, called] of callees)
+            if (
+                !running.has(fn) &&
+                [...called].some((each) => running.has(each))
+            ) {
+                running.add(fn);
+                grew = true;
+            }
+    }
+    return running;
 }
 
 function refuseUnknownOperation(name: string, call: IrExpression): never {
