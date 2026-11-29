@@ -86,7 +86,7 @@ export function lowerIrSource(
     // What generation knows of the browser host and the engine.
     const facts = engineStage(ir, checker);
     const resolved = entryOptions(options, fileName);
-    const reach = engineReach(ir, facts, sourceFile, resolved);
+    const reach = engineReach(ir, facts, sourceFile, resolved, checker);
     return {
         ir,
         facts,

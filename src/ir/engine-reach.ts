@@ -79,6 +79,7 @@ export function engineReach(
     facts: EngineFacts,
     sourceFile: ts.SourceFile,
     options: EntryOptions,
+    checker: ts.TypeChecker,
 ): EngineReach {
     const fileName = options.fileName;
     const features = new Set<Feature>(["core"]);
@@ -308,7 +309,7 @@ export function engineReach(
                     // parameters bound to what its arguments reached.
                     if (
                         value.callee.kind === "function" &&
-                        engineFunctions.has(value.callee.function)
+                        engineFunctions.running.has(value.callee.function)
                     )
                         return follow(
                             value.callee.function,
@@ -407,7 +408,18 @@ export function engineReach(
             following.delete(fn);
         }
     };
-    const engineFunctions = functionsRunningEngine(program);
+    const running = functionsRunningEngine(program);
+    const engineFunctions: EngineFunctions = {
+        running,
+        pending: new Map(
+            [...running].flatMap((fn) => {
+                const pending = fn.async
+                    ? unsettledAwait(fn, checker)
+                    : undefined;
+                return pending ? [[fn, pending] as const] : [];
+            }),
+        ),
+    };
     body(program.entry);
     // An engine operation anywhere else runs at a time and a count generation does not follow here.
     for (const fn of program.functions)
@@ -522,7 +534,7 @@ function environmentOptions(
  */
 function refuseNestedEngine(
     at: IrExpression | IrBlock,
-    engineFunctions: ReadonlySet<IrFunction>,
+    engineFunctions: EngineFunctions,
 ): void {
     const calls: { name?: string; call: IrExpression }[] = [];
     const visit = (value: IrExpression): void => {
@@ -531,7 +543,7 @@ function refuseNestedEngine(
         else if (
             value.kind === "call" &&
             value.callee.kind === "function" &&
-            engineFunctions.has(value.callee.function)
+            engineFunctions.running.has(value.callee.function)
         )
             calls.push({ call: value });
     };
@@ -546,7 +558,7 @@ function refuseNestedEngine(
         first?.call.kind === "call" && first.call.callee.kind === "function"
             ? first.call.callee.function
             : undefined;
-    const pending = callee?.async ? unsettledAwait(callee) : undefined;
+    const pending = callee && engineFunctions.pending.get(callee);
     const awaited =
         pending?.kind === "await" ? engineCallName(pending.value) : undefined;
     if (
@@ -565,6 +577,12 @@ function refuseNestedEngine(
             first.call.node,
             "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
         );
+}
+
+/** The functions running engine operations, and the await keeping each asynchronous one so. */
+interface EngineFunctions {
+    readonly running: ReadonlySet<IrFunction>;
+    readonly pending: ReadonlyMap<IrFunction, IrExpression>;
 }
 
 /** The functions that run engine operations, themselves or through the program functions they call. */
