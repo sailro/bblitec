@@ -66,6 +66,7 @@ export function engineStage(
             engineLocal: undefined,
         };
     const wrapper = settleEntryWrapper(program, checker);
+    recordLocalInitializers(program);
     return {
         engine,
         entryWrapper: wrapper?.function,
@@ -90,9 +91,38 @@ export type GenerationValue =
 export const UNKNOWN_AT_GENERATION = Symbol("unknown at generation");
 
 /**
+ * The initializers of the locals an engine program never reassigns after
+ * their declaration (`const MODEL_URL = "..."`): a read of one holding a
+ * primitive has its initializer's value at generation.
+ */
+const localInitializers = new WeakMap<IrLocal, IrExpression>();
+/** The locals `generationValue` is reading through, so a cycle is unknown. */
+const readingLocals = new Set<IrLocal>();
+
+function recordLocalInitializers(program: IrProgram): void {
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    !statement.local.reassigned
+                )
+                    localInitializers.set(
+                        statement.local,
+                        statement.initializer,
+                    );
+            },
+        );
+}
+
+/**
  * The value an expression has at generation: the partial evaluator's
- * answer over constants, arithmetic of them, and array and object
- * literals of them; `UNKNOWN_AT_GENERATION` for anything else.
+ * answer over constants, arithmetic of them, array and object literals of
+ * them, and reads of primitive locals never reassigned (`localInitializers`);
+ * `UNKNOWN_AT_GENERATION` for anything else.
  */
 export function generationValue(
     expression: IrExpression,
@@ -102,6 +132,22 @@ export function generationValue(
             return expression.value;
         case "view":
             return generationValue(expression.value);
+        case "local": {
+            const initializer = localInitializers.get(expression.local);
+            if (!initializer || readingLocals.has(expression.local))
+                return UNKNOWN_AT_GENERATION;
+            readingLocals.add(expression.local);
+            try {
+                const value = generationValue(initializer);
+                // An object or an array the program may mutate after its
+                // declaration: only a primitive's value is its initializer's.
+                return typeof value === "object" && value !== null
+                    ? UNKNOWN_AT_GENERATION
+                    : value;
+            } finally {
+                readingLocals.delete(expression.local);
+            }
+        }
         case "unary": {
             const operand = generationValue(expression.operand);
             if (typeof operand !== "number") return UNKNOWN_AT_GENERATION;

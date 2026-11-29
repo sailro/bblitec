@@ -1,7 +1,13 @@
 import type ts from "typescript";
 import type { HandleKind } from "../compiler/data-types/model.js";
 import { handleCppType } from "../compiler/data-types/handles.js";
-import { fieldLocation, fieldValueKind } from "../compiler/properties.js";
+import {
+    cameraRecordField,
+    fieldLocation,
+    fieldValueKind,
+} from "../compiler/properties.js";
+import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
+import { cameraScalarWrite } from "../compiler/camera-setters.js";
 import {
     directPropertyPrecision,
     lightProperties,
@@ -34,7 +40,11 @@ import {
     UNKNOWN_AT_GENERATION,
     type GenerationValue,
 } from "./engine.js";
-import type { IrExpression } from "./model.js";
+import type {
+    IrBinaryOperator,
+    IrExpression,
+    IrLogicalOperator,
+} from "./model.js";
 import { refuse } from "./refusal.js";
 
 /**
@@ -59,12 +69,16 @@ export interface EngineEmission {
     ): EngineSpelled | undefined;
     /** A property read on a handle-held object. */
     read(object: EngineOperand, name: string, node: ts.Node): EngineSpelled;
-    /** A property store on a handle-held object, as a statement. */
+    /**
+     * A property store on a handle-held object, as a statement; a
+     * compound one (`+=`) applies `operator` to the property first.
+     */
     write(
         object: EngineOperand,
         name: string,
         value: EngineOperand,
         node: ts.Node,
+        operator?: IrBinaryOperator | IrLogicalOperator,
     ): string;
     /** `object.<vector>.set(...)` on a handle-held object, as statements. */
     vectorSet(
@@ -159,7 +173,37 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
             return { cpp: location };
         },
-        write: (object, name, value, node) => {
+        write: (object, name, value, node, operator) => {
+            // A camera scalar's write versions the camera on a change.
+            const cameraField =
+                object.handle === "camera" &&
+                CAMERA_SCALAR_WRITES.includes(name)
+                    ? cameraRecordField(name)
+                    : undefined;
+            if (cameraField) {
+                const record = recordAt(
+                    `${options.engine}.cameras`,
+                    object.cpp,
+                );
+                const spelled = spellArgument(
+                    { kind: "number", precision: "double" },
+                    value,
+                    name,
+                );
+                return `${cameraScalarWrite(
+                    record,
+                    cameraField,
+                    operator === undefined
+                        ? spelled
+                        : `${record}.${cameraField} ${arithmetic(operator, node)} (${spelled})`,
+                    true,
+                )};`;
+            }
+            if (operator !== undefined)
+                return refuse(
+                    node,
+                    "A compound store to an engine property is not spelled yet.",
+                );
             if (object.handle === "scene" && name === "camera")
                 return sceneCameraAssignmentCpp(object.cpp, value.cpp);
             if (object.handle === "mesh" && name === "material")
@@ -289,6 +333,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             );
         },
     };
+}
+
+/** A compound store's arithmetic operator; refuses another. */
+function arithmetic(
+    operator: IrBinaryOperator | IrLogicalOperator,
+    node: ts.Node,
+): string {
+    return operator === "+" ||
+        operator === "-" ||
+        operator === "*" ||
+        operator === "/"
+        ? operator
+        : refuse(
+              node,
+              `A compound ${operator}= store to an engine property is not spelled yet.`,
+          );
 }
 
 /** The light kind a light's static type names (`DirectionalLight`). */
