@@ -6,7 +6,7 @@ import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerProgram } from "../src/ir/frontend.js";
 import { IrRefusal } from "../src/ir/refusal.js";
 import { printProgram } from "../src/ir/print.js";
-import { languageConstructPrograms } from "./language-construct-programs.js";
+import { irCorpusPrograms } from "./language-construct-programs.js";
 
 function lowered(source: string, fileName = "ir-frontend.ts"): string {
     const { program, checker, sourceFile } = createCompilerProgram(
@@ -481,8 +481,8 @@ const shape: Shape = { sides: scale(bump()) + count };
     assert.doesNotMatch(dump, /typesRan/);
 });
 
-test("lowers the language-constructs programs or refuses them explicitly", (t) => {
-    const programs = languageConstructPrograms();
+test("lowers the IR corpus programs or refuses them explicitly", (t) => {
+    const programs = irCorpusPrograms();
     assert.ok(programs.length > 0);
     const refused = new Map<string, string[]>();
     let lowers = 0;
@@ -504,7 +504,7 @@ test("lowers the language-constructs programs or refuses them explicitly", (t) =
         }
     }
     t.diagnostic(
-        `${lowers} of ${programs.length} language-constructs programs lower to IR`,
+        `${lowers} of ${programs.length} IR corpus programs lower to IR`,
     );
     for (const [construct, names] of [...refused].sort(
         (a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]),
