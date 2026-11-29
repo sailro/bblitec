@@ -1,3 +1,4 @@
+import { ENGINE_OPERATIONS } from "../../engine-operations.js";
 import {
     EmissionSet,
     EmissionMap,
@@ -2562,14 +2563,15 @@ function compileCreateSphere(
     context.expectKind(engine, "engine", argumentAt(call, 0));
     const options = call.arguments[1]
         ? context.intrinsicOptions.compileSphereOptions(call.arguments[1])
-        : ["32u", "1.0", "1.0", "1.0"];
+        : undefined;
     context.reachFeature("mesh:sphere", call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp:
-            `bbl::create_sphere(${engine.cpp}, ` +
-            `bbl::SphereOptions{${options.join(", ")}})`,
+        cpp: ENGINE_OPERATIONS.createSphere.spell(engine.cpp, [
+            engine.cpp,
+            options?.join(", "),
+        ]),
         engineCpp: engine.engineCpp ?? engine.cpp,
         directMorphCompatible: true,
     };

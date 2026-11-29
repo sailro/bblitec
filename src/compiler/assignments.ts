@@ -1,3 +1,7 @@
+import {
+    meshMaterialAssignmentCpp,
+    sceneCameraAssignmentCpp,
+} from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
 import { EmissionMap, writable } from "./emission-transaction.js";
 import { storeClassField } from "./classes.js";
@@ -3937,7 +3941,7 @@ function emitCameraAssignment(
         writable(target).sceneCamera = camera;
         context.emit({
             kind: "expression",
-            code: `${target.cpp}.camera = ${camera.cpp};`,
+            code: sceneCameraAssignmentCpp(target.cpp, camera.cpp),
         });
         return true;
     }
@@ -4364,7 +4368,11 @@ function emitMaterialAssignment(
         }
         context.emit({
             kind: "expression",
-            code: `bbl::set_mesh_material(${context.requireEngine(target, expression)}, ${target.cpp}, ${material.cpp});`,
+            code: meshMaterialAssignmentCpp(
+                context.requireEngine(target, expression),
+                target.cpp,
+                material.cpp,
+            ),
         });
         // The pin's opt-in setters take the material back off the mesh
         // (`setPbrSkybox(box.material)`) and mutate the same object, so

@@ -1,3 +1,8 @@
+import {
+    attachControlCpp,
+    cameraControlOptionsCpp,
+    ENGINE_OPERATIONS,
+} from "../../engine-operations.js";
 import { EmissionSet, writable } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -144,14 +149,14 @@ export function compileSceneIntrinsic(
                 cpp:
                     resource.kind === "camera"
                         ? ""
-                        : resource.kind === "scene-node"
-                          ? `bbl::add_to_scene(${scene.cpp}, ${resource.cpp})`
-                          : resource.kind === "asset-entity" ||
-                              resource.kind === "asset-root"
-                            ? `bbl::add_asset_entities(` +
-                              `${scene.cpp}, ${resource.cpp})`
-                            : `bbl::add_to_scene(` +
-                              `${scene.cpp}, ${resource.cpp})`,
+                        : resource.kind === "asset-entity" ||
+                            resource.kind === "asset-root"
+                          ? `bbl::add_asset_entities(` +
+                            `${scene.cpp}, ${resource.cpp})`
+                          : ENGINE_OPERATIONS.addToScene.spell(scene.cpp, [
+                                scene.cpp,
+                                resource.cpp,
+                            ]),
             };
         }
 
@@ -401,24 +406,25 @@ export function compileSceneIntrinsic(
                 configuration = `bbl::ConfigurableFreeControlOptions{${fields.join(", ")}}`;
             }
             const engine = context.requireEngine(camera, call);
-            const options = `bbl::CameraControlOptions{${[
-                "should_handle_pointer_down",
-                "external_drag_active",
-                "external_pick_pending",
-            ]
-                .map(
-                    (member) =>
-                        deferrals.find((entry) => entry.member === member)
-                            ?.cpp ?? "{}",
-                )
-                .join(", ")}}`;
+            const deferral = (member: string): string =>
+                deferrals.find((entry) => entry.member === member)?.cpp ?? "{}";
+            const options = cameraControlOptionsCpp([
+                deferral("should_handle_pointer_down"),
+                deferral("external_drag_active"),
+                deferral("external_pick_pending"),
+            ]);
             return {
                 kind: "data",
                 cpp: configurable
                     ? `bbl::attach_configurable_free_control(${engine}, ${camera.cpp}, ${scene.cpp}, ${configuration})`
                     : importedName === "attachFreeControl"
                       ? `bbl::attach_free_control(${engine}, ${camera.cpp}, ${scene.cpp})`
-                      : `bbl::attach_control(${engine}, ${camera.cpp}, ${scene.cpp}, ${options})`,
+                      : attachControlCpp(
+                            engine,
+                            camera.cpp,
+                            scene.cpp,
+                            options,
+                        ),
                 dataType: { kind: "function", parameters: [] },
             };
         }
@@ -707,7 +713,9 @@ export function compileSceneIntrinsic(
             );
             return {
                 kind: "void",
-                cpp: `bbl::start_engine(${engine.cpp})`,
+                cpp: ENGINE_OPERATIONS.startEngine.spell(engine.cpp, [
+                    engine.cpp,
+                ]),
             };
         }
 

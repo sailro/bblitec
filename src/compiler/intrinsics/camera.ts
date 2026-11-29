@@ -1,3 +1,4 @@
+import { ENGINE_OPERATIONS } from "../../engine-operations.js";
 import { EmissionSet, writable } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -169,17 +170,12 @@ export function compileCameraIntrinsic(
             return {
                 ...(program ? { cameraProgram: program } : {}),
                 kind: "camera",
-                cpp:
-                    // The four arguments are JavaScript numbers upstream
-                    // and stay doubles here: `Math.PI / 2` is not its own
-                    // float32 neighbour, and the difference reaches the
-                    // composed view matrix (see CameraRecord).
-                    `bbl::create_arc_rotate_camera(` +
-                    `${engine}, ` +
-                    `${context.compileNumber(argumentAt(call, 0), "double")}, ` +
-                    `${context.compileNumber(argumentAt(call, 1), "double")}, ` +
-                    `${context.compileNumber(argumentAt(call, 2), "double")}, ` +
-                    `${context.compileVec3(argumentAt(call, 3), "double")})`,
+                cpp: ENGINE_OPERATIONS.createArcRotateCamera.spell(engine, [
+                    context.compileNumber(argumentAt(call, 0), "double"),
+                    context.compileNumber(argumentAt(call, 1), "double"),
+                    context.compileNumber(argumentAt(call, 2), "double"),
+                    context.compileVec3(argumentAt(call, 3), "double"),
+                ]),
                 engineCpp: engine,
                 cameraKind: "arc-rotate",
             };

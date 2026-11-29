@@ -1,3 +1,4 @@
+import { ENGINE_OPERATIONS } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 import { creationSideTables } from "../shader-side-tables.js";
 import { isPbrMaterialValue } from "../values/model.js";
@@ -2451,7 +2452,7 @@ function compileCreateStandardMaterial(
     context.reachFeature("renderer:scene", call);
     return {
         kind: "material",
-        cpp: `bbl::create_standard_material(${engine})`,
+        cpp: ENGINE_OPERATIONS.createStandardMaterial.spell(engine, []),
         engineCpp: engine,
         standardMaterial: true,
         standardMaterialInput: {},

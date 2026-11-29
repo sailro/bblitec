@@ -1,3 +1,4 @@
+import { ENGINE_OPERATIONS } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { argumentAt } from "../syntax.js";
@@ -81,13 +82,14 @@ export function compileLightIntrinsic(
             const direction = context.compileVec3(argumentAt(call, 0), "float");
             const intensity = call.arguments[1]
                 ? context.compileNumber(call.arguments[1], "double")
-                : "1.0f";
+                : undefined;
             context.reachFeature(lightKindFacts.directional.feature, call);
             return {
                 kind: "light",
-                cpp:
-                    `bbl::create_directional_light(` +
-                    `${engine}, ${direction}, ${intensity})`,
+                cpp: ENGINE_OPERATIONS.createDirectionalLight.spell(engine, [
+                    direction,
+                    intensity,
+                ]),
                 engineCpp: engine,
                 lightKind: "directional",
                 lightIdentity: {},

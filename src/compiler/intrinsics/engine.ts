@@ -1,3 +1,4 @@
+import { ENGINE_OPERATIONS } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { engineSampleCountCpp } from "../engine-samples.js";
@@ -594,7 +595,10 @@ export function compileEngineIntrinsic(
                     "always",
                 );
             const samples = engine.msaaSamples ?? 4;
-            const create = `bbl::create_scene_context(${engine.cpp})`;
+            const create = ENGINE_OPERATIONS.createSceneContext.spell(
+                engine.cpp,
+                [engine.cpp],
+            );
             return {
                 kind: "scene",
                 ...(engine.kind === "engine"

@@ -1,3 +1,7 @@
+import {
+    engineCreationCpp,
+    sceneRegistrationCpp,
+} from "./engine-operations.js";
 import { ShaderCreationsRequired } from "./compiler/shader-derivations.js";
 import { reachLedgerProgram } from "./compiler/shader-material.js";
 import { DeferredCapabilities } from "./compiler/deferred-capabilities.js";
@@ -12574,7 +12578,11 @@ class Compiler implements LoweringServices {
                 this.sourceFile,
                 "presentation_host",
                 "bbl::Engine",
-                `bbl::create_engine(bbl::EngineOptions{${this.cppString(this.options.title)}, ${this.options.width}, ${this.options.height}})`,
+                engineCreationCpp(
+                    this.cppString(this.options.title),
+                    this.options.width,
+                    this.options.height,
+                ),
             ).binding;
             this.presentationHostCpp = name;
             this.defaultEngineCpp = name;
@@ -12695,7 +12703,7 @@ class Compiler implements LoweringServices {
             return `${task.setup};\n        bbl::register_scene(${task.sceneCpp})`;
         }
         this.sceneRegistrationSite ??= node;
-        return `bblscene::bbl_register_scene(${scene.cpp})`;
+        return sceneRegistrationCpp(scene.cpp);
     }
 
     private finalizeSceneRegistration(): void {
