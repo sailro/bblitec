@@ -46,6 +46,21 @@ export function sourceFileNodes(file: ts.SourceFile): readonly ts.Node[] {
     return nodes;
 }
 
+/**
+ * The index of the first of `nodes` starting at or after `pos`: a preorder
+ * walk (`sourceFileNodes`) lists nodes by position.
+ */
+export function firstNodeFrom(nodes: readonly ts.Node[], pos: number): number {
+    let low = 0;
+    let high = nodes.length;
+    while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (nodes[middle]!.pos < pos) low = middle + 1;
+        else high = middle;
+    }
+    return low;
+}
+
 /** @unjournaled Parsed syntax is immutable: each file's identifiers by name, kept. */
 const fileIdentifiers = new WeakMap<
     ts.SourceFile,

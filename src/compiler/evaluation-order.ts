@@ -62,6 +62,7 @@ import {
     objectLiteralMembers,
     outermostWrapper,
     wrappedParent,
+    encloses,
 } from "./syntax.js";
 import {
     holdsOnly,
@@ -544,13 +545,6 @@ export function footprintsConflict(
         meets(a.writes, b.writes) ||
         meets(b.writes, a.reads)
     );
-}
-
-/** Whether `outer` lexically contains `inner`. */
-function encloses(outer: ts.Node, inner: ts.Node): boolean {
-    for (let current = inner.parent; current; current = current.parent)
-        if (current === outer) return true;
-    return false;
 }
 
 /** A function or a class: what it declares belongs to one run of it. */
