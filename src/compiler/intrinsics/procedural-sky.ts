@@ -1,3 +1,4 @@
+import { assetPathCpp } from "../assets.js";
 import type ts from "typescript";
 import type { LoweringServices } from "../lowering-services.js";
 import type { Value } from "../types.js";
@@ -107,7 +108,7 @@ function compileOptions(
                 source,
                 "texture",
             );
-            brdfPath = `bbl::asset_path(${context.cppString(asset.output)})`;
+            brdfPath = `${assetPathCpp(asset.output)}`;
         } else
             context.fail(
                 site,

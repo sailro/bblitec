@@ -13,7 +13,7 @@ import { argumentAt, propertyKey } from "../syntax.js";
 import { objectUrlMethod } from "../browser-file.js";
 import type { CompileAsset, SplatFragmentManifest, Value } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
-import { splatContainerByLoader } from "../assets.js";
+import { assetPathCpp, splatContainerByLoader } from "../assets.js";
 import { compressedTextureUrls } from "../compressed-texture.js";
 import { isSplatFragmentExport } from "../../pinned-splat-fragments.js";
 import {
@@ -501,7 +501,7 @@ export function compileGeneratedGltfLoad(
         context,
         call,
         engine,
-        `bbl::asset_path(${context.cppString(identity.asset.output)})`,
+        `${assetPathCpp(identity.asset.output)}`,
         identity,
     );
 }
@@ -549,7 +549,7 @@ function compileLoadGltf(
         context,
         call,
         engine,
-        `bbl::asset_path(${context.cppString(identity.asset.output)})`,
+        `${assetPathCpp(identity.asset.output)}`,
         identity,
     );
 }
@@ -582,10 +582,7 @@ function compileLoadSplat(
     context.reachFeature("renderer:scene", call);
     return {
         kind: "splat-mesh",
-        cpp:
-            `bbl::load_splat(${scene.cpp}, ` +
-            `bbl::asset_path(` +
-            `${context.cppString(asset.output)}))`,
+        cpp: `bbl::load_splat(${scene.cpp}, ${assetPathCpp(asset.output)})`,
         engineCpp: context.requireEngine(scene, argumentAt(call, 0)),
         asset,
     };
@@ -628,10 +625,7 @@ function compileLoadSPZ(
     context.reachFeature("renderer:scene", call);
     return {
         kind: "splat-mesh",
-        cpp:
-            `bbl::${container.entryPoint}(${scene.cpp}, ` +
-            `bbl::asset_path(` +
-            `${context.cppString(asset.output)}))`,
+        cpp: `bbl::${container.entryPoint}(${scene.cpp}, ${assetPathCpp(asset.output)})`,
         engineCpp: context.requireEngine(scene, argumentAt(call, 0)),
         asset,
     };
@@ -752,10 +746,7 @@ function compileLoadBabylon(
     context.reachFeature("renderer:scene", call);
     return {
         kind: "asset",
-        cpp:
-            `bbl::load_babylon(${engine.cpp}, ` +
-            `bbl::asset_path(` +
-            `${context.cppString(asset.output)}), ${loadCamera}, ${loadTextures})`,
+        cpp: `bbl::load_babylon(${engine.cpp}, ${assetPathCpp(asset.output)}, ${loadCamera}, ${loadTextures})`,
         engineCpp: engine.engineCpp ?? engine.cpp,
         // The container's own materialized document, as `loadGltf`
         // carries it. It is what lets a later read ask this
@@ -827,7 +818,7 @@ function loaderFile(
     const url = context.compileStringLiteral(argument);
     const asset = context.assetRegistry.registerAsset(url, kind);
     return {
-        pathCpp: `bbl::asset_path(${context.cppString(asset.output)})`,
+        pathCpp: `${assetPathCpp(asset.output)}`,
         objectUrl: false,
         literal: { url, asset },
     };
@@ -1063,9 +1054,7 @@ function compileLoadKtxTexture2D(
         : ktxContainerUrls(context, call, url).map((candidate) =>
               context.assetRegistry.registerAsset(candidate, "texture"),
           );
-    const paths = assets.map(
-        (asset) => `bbl::asset_path(${context.cppString(asset.output)})`,
-    );
+    const paths = assets.map((asset) => `${assetPathCpp(asset.output)}`);
     context.reachFeature("texture:compressed", call);
     return {
         kind: "texture",
@@ -1150,10 +1139,7 @@ function compileLoadSkybox(
             `bbl::load_image_skybox(${scene.cpp}, ` +
             `std::array<std::string, 6>{` +
             faceAssets
-                .map(
-                    (asset) =>
-                        `bbl::asset_path(${context.cppString(asset.output)})`,
-                )
+                .map((asset) => `${assetPathCpp(asset.output)}`)
                 .join(", ") +
             `}, ${size})`,
     };
@@ -1243,11 +1229,11 @@ function compileLoadEnvironment(
         cpp:
             `bbl::load_environment(${scene.cpp}, ` +
             `bbl::EnvironmentOptions{` +
-            `bbl::asset_path(${context.cppString(environmentAsset.output)}), ` +
-            `${groundAsset ? `bbl::asset_path(${context.cppString(groundAsset.output)})` : context.cppString("")}, ` +
-            `${skyboxAsset ? `bbl::asset_path(${context.cppString(skyboxAsset.output)})` : context.cppString("")}, ` +
+            `${assetPathCpp(environmentAsset.output)}, ` +
+            `${groundAsset ? `${assetPathCpp(groundAsset.output)}` : context.cppString("")}, ` +
+            `${skyboxAsset ? `${assetPathCpp(skyboxAsset.output)}` : context.cppString("")}, ` +
             `${options.skyboxSize}, ` +
-            `${options.brdfPathCpp ?? (brdfAsset ? `bbl::asset_path(${context.cppString(brdfAsset.output)})` : context.cppString(""))}, ` +
+            `${options.brdfPathCpp ?? (brdfAsset ? `${assetPathCpp(brdfAsset.output)}` : context.cppString(""))}, ` +
             `${skyboxUsesEnvironment ? "true" : "false"}, ` +
             `${solidSkybox ? "true" : "false"}, ` +
             `${options.skipGround ? "false" : "true"}})`,
@@ -1293,8 +1279,8 @@ function compileAddDdsEnvironmentBackground(
         cpp:
             `bbl::add_dds_environment_background(${scene.cpp}, ` +
             `bbl::DdsEnvironmentBackgroundOptions{` +
-            `bbl::asset_path(${context.cppString(groundAsset.output)}), ` +
-            `bbl::asset_path(${context.cppString(skyboxAsset.output)}), ` +
+            `${assetPathCpp(groundAsset.output)}, ` +
+            `${assetPathCpp(skyboxAsset.output)}, ` +
             `${options.skyboxSize}, ` +
             `${options.enableNoise ? "true" : "false"}})`,
     };
@@ -1337,8 +1323,8 @@ function compileLoadDdsEnvironment(
         cpp:
             `bbl::load_dds_environment(${scene.cpp}, ` +
             `bbl::DdsEnvironmentOptions{` +
-            `bbl::asset_path(${context.cppString(environmentAsset.output)}), ` +
-            `${brdfAsset ? `bbl::asset_path(${context.cppString(brdfAsset.output)})` : context.cppString("")}})`,
+            `${assetPathCpp(environmentAsset.output)}, ` +
+            `${brdfAsset ? `${assetPathCpp(brdfAsset.output)}` : context.cppString("")}})`,
     };
 }
 
@@ -1396,8 +1382,8 @@ function compileLoadHdrEnvironment(
         cpp:
             `bbl::load_hdr_environment(${scene.cpp}, ` +
             `bbl::HdrEnvironmentOptions{` +
-            `bbl::asset_path(${context.cppString(environmentAsset.output)}), ` +
-            `bbl::asset_path(${context.cppString(brdfAsset.output)}), ` +
+            `${assetPathCpp(environmentAsset.output)}, ` +
+            `${assetPathCpp(brdfAsset.output)}, ` +
             `${options.useCubemapSkybox ? "true" : "false"}, ` +
             `${options.skyboxSize}, ` +
             `${options.skyboxPosition}})`,

@@ -1,3 +1,4 @@
+import { assetPathCpp } from "./assets.js";
 // Closed browser texture producers execute in Chromium; the bake records texture bytes and options.
 import { EmissionMap, EmissionWeakMap } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
@@ -1038,7 +1039,7 @@ function bindBakedTexture(
             name: cppName,
             initializer:
                 `bbl::create_texture_2d_from_pixels(` +
-                `${engineCpp}, bbl::asset_path(${context.cppString(asset.output)}), ` +
+                `${engineCpp}, ${assetPathCpp(asset.output)}, ` +
                 `${doubleLiteral(texture.width)}, ${doubleLiteral(texture.height)}` +
                 `${options ? `, ${options}` : ""})`,
         });
@@ -1074,7 +1075,7 @@ function bindBakedTexture(
         kind: "declaration",
         type: "const auto",
         name: cppName,
-        initializer: `bbl::load_file_texture(${engineCpp}, bbl::asset_path(${context.cppString(asset.output)}), ${upload.sampler}, ${upload.invertY ? "true" : "false"}, ${upload.srgb ? "true" : "false"}, ${upload.premultiplyAlpha ? "true" : "false"})`,
+        initializer: `bbl::load_file_texture(${engineCpp}, ${assetPathCpp(asset.output)}, ${upload.sampler}, ${upload.invertY ? "true" : "false"}, ${upload.srgb ? "true" : "false"}, ${upload.premultiplyAlpha ? "true" : "false"})`,
     });
     return {
         kind: "texture",

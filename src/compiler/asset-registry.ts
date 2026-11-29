@@ -10,7 +10,7 @@ import {
     registerAsset,
     registerContentAsset,
     resolveBundledAsset,
-    type AssetRegistryContext,
+    type AssetRecordContext,
 } from "./assets.js";
 import { readAssetBytesSync } from "./asset-bytes-sync.js";
 import { isKtx2 } from "../compressed-texture-package.js";
@@ -23,10 +23,13 @@ import type { AssetDecoderConfiguration } from "../asset-decoders.js";
 import type { CompileAsset, Feature, Value } from "./types.js";
 import type { LoweringServices } from "./lowering-services.js";
 
-/** What the asset registry reads of the compiler. */
-interface AssetRegistryOwnerContext
+/**
+ * What the asset registry reads of its compilation: the entry compiler's
+ * lowering services, or the IR pipeline's engine reach.
+ */
+export interface AssetRegistryOwnerContext
     extends
-        AssetRegistryContext,
+        AssetRecordContext,
         Pick<
             LoweringServices,
             | "hasFeature"
