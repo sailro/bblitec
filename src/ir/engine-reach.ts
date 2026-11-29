@@ -1,6 +1,9 @@
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
-import { executedModuleReference } from "../compiler/assets.js";
+import {
+    executedModuleReference,
+    type ExecutedModuleReferenceContext,
+} from "../compiler/assets.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import { registerNodeMaterial } from "../compiler/node-material.js";
 import { compileAdaptations } from "../compiler/adaptations.js";
@@ -15,6 +18,7 @@ import type {
 } from "../compiler/types.js";
 import {
     engineOperation,
+    type EngineOperation,
     nodeMaterialCreation,
     recordMeshMaterial,
     recordSceneLight,
@@ -46,6 +50,14 @@ import {
 } from "../compiler/intrinsics/asset.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import { standardDiffuseTexture } from "../compiler/assignments.js";
+import {
+    spriteAtlasAddressMode,
+    spriteAtlasLoadOptionsCpp,
+    spriteAtlasSampling,
+    type SpriteAtlasLoadOptions,
+} from "../compiler/intrinsics/sprite.js";
+import { spriteAtlasAssetSource } from "../executed-module-assets.js";
+import { loadSpriteAtlasDefaults } from "../lowering/pinned-factory-defaults.js";
 import {
     decidePbrMaterialOptions,
     PBR_MATERIAL_OPTION_NAMES,
@@ -88,6 +100,12 @@ export interface EngineReach {
     readonly assetPayloads: Map<string, string>;
     /** The spellings of the operations' `prepared` arguments. */
     readonly prepared: ReadonlyMap<IrExpression, string>;
+    /**
+     * The functions passed as frame callbacks, which the reach walked as
+     * running at a time and a count generation does not know
+     * (`recordsNothingPerCall`): emission spells no other as one.
+     */
+    readonly frameCallbacks: ReadonlySet<IrFunction>;
     /** The program's adaptations for its ordered features. */
     adaptations(features: readonly Feature[]): CompileAdaptation[];
 }
@@ -172,7 +190,44 @@ export function engineReach(
     };
     const values = new Map<IrLocal, Reached>();
     let scenes = 0;
-    const symbols = new CompilerSymbols(checker);
+    /** What `executedModuleReference` reads: the program's symbols and its file. */
+    const moduleReferences: ExecutedModuleReferenceContext = {
+        symbols: new CompilerSymbols(checker),
+        options,
+        unwrap: (expression) => unwrapExpression(expression),
+        fail: (node, message) => refuse(node, message),
+    };
+    /** The module export a zero-argument call of a scene module names, which generation runs. */
+    const executedModule = (call: IrExpression) =>
+        ts.isCallExpression(call.node)
+            ? executedModuleReference(moduleReferences, call.node.expression)
+            : undefined;
+    /**
+     * A sprite atlas: drawn by a scene module's zero-argument export, which
+     * generation runs and bakes, or an image at a URL generation knows.
+     */
+    const spriteAtlasAsset = (source: IrExpression): CompileAsset => {
+        const url = generationValue(source);
+        if (typeof url === "string")
+            return assetRegistry.registerAsset(url, "texture");
+        const drawn = unview(source);
+        const reference =
+            drawn.kind === "call" ? executedModule(drawn) : undefined;
+        if (drawn.kind !== "call" || !reference)
+            return refuse(
+                source.node,
+                "loadSpriteAtlas takes a URL generation knows or a scene module's atlas factory.",
+            );
+        if (drawn.arguments.length !== 0)
+            refuse(
+                drawn.node,
+                "A drawn sprite atlas factory takes no arguments.",
+            );
+        return assetRegistry.registerAsset(
+            spriteAtlasAssetSource(reference.module, reference.exportName),
+            "sprite-atlas",
+        );
+    };
     /**
      * `createPbrMaterial`'s props as values generation knows: its textures
      * the program's own, attached after creation; the props whose settings
@@ -321,15 +376,7 @@ export function engineReach(
             return { kind: "literal", graph, ...common };
         }
         const reference = ts.isExpression(json.node)
-            ? executedModuleReference(
-                  {
-                      symbols,
-                      options,
-                      unwrap: (expression) => unwrapExpression(expression),
-                      fail: (node, message) => refuse(node, message),
-                  },
-                  json.node,
-              )
+            ? executedModuleReference(moduleReferences, json.node)
             : undefined;
         if (!reference)
             return refuse(
@@ -367,6 +414,18 @@ export function engineReach(
         if (!reached) return refuseUnknownOperation(name, call);
         for (const feature of reached.features)
             reachFeature(feature, call.node);
+        for (const [index, parameter] of reached.parameters.entries()) {
+            if (parameter.kind !== "frame-callback") continue;
+            const callback = argument(call, index);
+            const closure = callback && unview(callback);
+            if (closure?.kind !== "closure")
+                return refuse(
+                    callback?.node ?? call.node,
+                    `${name}'s frame callback is reached as a function literal only.`,
+                );
+            frameCallbacks.add(closure.function);
+            reachUnorderedFunction(closure.function);
+        }
         if (reached.sceneMesh !== undefined)
             return {
                 kind: "mesh",
@@ -474,6 +533,26 @@ export function engineReach(
                         nodeMaterialIndex: index,
                     },
                 };
+            }
+            case "loadSpriteAtlas": {
+                const source = argument(call, 1);
+                const options = argument(call, 2);
+                if (!source || !options)
+                    return refuse(
+                        call.node,
+                        "loadSpriteAtlas takes its atlas and its options.",
+                    );
+                prepared.set(
+                    source,
+                    assetPathCpp(spriteAtlasAsset(source).output),
+                );
+                prepared.set(
+                    options,
+                    spriteAtlasLoadOptionsCpp(
+                        spriteAtlasOptions(options, call.node),
+                    ),
+                );
+                return undefined;
             }
             case "loadTexture2D": {
                 const { value, url } = knownString(call, 1, name);
@@ -603,7 +682,7 @@ export function engineReach(
                             }),
                             value.node,
                         );
-                    refuseNestedEngine(value, engineFunctions);
+                    reachUnordered(value);
                     return undefined;
                 }
                 const args = value.arguments.map((argument) =>
@@ -626,7 +705,7 @@ export function engineReach(
                 return stored;
             }
             default:
-                refuseNestedEngine(value, engineFunctions);
+                reachUnordered(value);
                 return undefined;
         }
     };
@@ -641,7 +720,7 @@ export function engineReach(
             if (reached) values.set(each.local, reached);
         } else if (each.kind === "return")
             return { returned: each.value && expression(each.value) };
-        else refuseNestedEngine({ statements: [each] }, engineFunctions);
+        else reachUnordered({ statements: [each] });
         return undefined;
     };
     /** A function's body in run order; what its last statement, a `return`, returns. */
@@ -651,10 +730,7 @@ export function engineReach(
             const result = statement(each);
             if (!result) continue;
             if (index !== statements.length - 1)
-                refuseNestedEngine(
-                    { statements: statements.slice(index + 1) },
-                    engineFunctions,
-                );
+                reachUnordered({ statements: statements.slice(index + 1) });
             return result.returned;
         }
         return undefined;
@@ -701,15 +777,87 @@ export function engineReach(
             }),
         ),
     };
+    /**
+     * The engine operations where the reach does not follow run order (a
+     * loop, a callback, an operand, a function it does not follow, at a
+     * time and a count generation does not know): reached whole when each
+     * records nothing per call (`recordsNothingPerCall`), with the program
+     * functions they run through; refused otherwise, an operation the
+     * engine operations lack first, by its name.
+     */
+    const unordered = new Set<IrFunction>();
+    const frameCallbacks = new Set<IrFunction>();
+    const reachUnorderedFunction = (fn: IrFunction): void => {
+        if (unordered.has(fn)) return;
+        unordered.add(fn);
+        reachUnordered(fn.body);
+    };
+    const reachUnordered = (at: IrExpression | IrBlock): void => {
+        const calls: { name?: string; call: IrExpression; fn?: IrFunction }[] =
+            [];
+        const stores: IrExpression[] = [];
+        const visit = (value: IrExpression): void => {
+            const name = engineCallName(value);
+            if (name !== undefined) calls.push({ name, call: value });
+            else if (
+                value.kind === "call" &&
+                value.callee.kind === "function" &&
+                engineFunctions.running.has(value.callee.function)
+            )
+                calls.push({ call: value, fn: value.callee.function });
+            else if (
+                value.kind === "assign" &&
+                value.target.kind === "property" &&
+                RECORDED_STORES.includes(value.target.name)
+            )
+                stores.push(value);
+        };
+        if ("node" in at) walker(visit).expression(at);
+        else walker(visit).block(at);
+        for (const { name, call } of calls)
+            if (name !== undefined && !engineOperation(name))
+                refuseUnknownOperation(name, call);
+        for (const { fn } of calls) {
+            // An asynchronous function running engine operations: what keeps it so.
+            const pending = fn && engineFunctions.pending.get(fn);
+            if (pending?.kind !== "await") continue;
+            const awaited = engineCallName(pending.value);
+            if (awaited !== undefined && !engineOperation(awaited))
+                refuseUnknownOperation(awaited, pending.value);
+            refuse(
+                pending.node,
+                "An await of something other than an engine operation the runtime completes before it returns, in a function running engine operations, is not reached yet.",
+            );
+        }
+        for (const { name, call, fn } of calls) {
+            if (fn) {
+                reachUnorderedFunction(fn);
+                continue;
+            }
+            const operation =
+                name === undefined ? undefined : engineOperation(name);
+            if (!operation || !recordsNothingPerCall(operation))
+                refuse(
+                    call.node,
+                    "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
+                );
+            for (const feature of operation.features)
+                reachFeature(feature, call.node);
+        }
+        for (const store of stores)
+            refuse(
+                store.node,
+                "A store the engine reach records, where it does not follow the order it runs in, is not reached yet.",
+            );
+    };
     body(program.entry);
-    // An engine operation anywhere else runs at a time and a count generation does not follow here.
     for (const fn of program.functions)
         if (
             fn !== program.entry &&
             fn !== facts.entryWrapper &&
             !followed.has(fn)
         )
-            refuseNestedEngine(fn.body, engineFunctions);
+            reachUnorderedFunction(fn);
 
     sceneManifest.settle();
 
@@ -722,6 +870,7 @@ export function engineReach(
         assets,
         assetPayloads,
         prepared,
+        frameCallbacks,
         adaptations: (ordered) =>
             compileAdaptations(
                 {
@@ -746,6 +895,85 @@ export function engineReach(
                 },
                 ordered,
             ),
+    };
+}
+
+/** `loadSpriteAtlas`'s options, as generation knows them; refuses others. */
+function spriteAtlasOptions(
+    value: IrExpression,
+    site: ts.Node,
+): SpriteAtlasLoadOptions {
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return refuse(
+            value.node,
+            "loadSpriteAtlas's options are not an object generation knows here.",
+        );
+    const fail = (node: ts.Node, message: string): never =>
+        refuse(node, message);
+    for (const name of Object.keys(known))
+        if (
+            ![
+                "gridSize",
+                "sampling",
+                "premultipliedAlpha",
+                "premultiplyOnLoad",
+                "textureOptions",
+            ].includes(name)
+        )
+            refuse(site, `loadSpriteAtlas's '${name}' is not reached yet.`);
+    const grid = known.gridSize;
+    if (
+        !Array.isArray(grid) ||
+        grid.length !== 2 ||
+        !grid.every((lane) => typeof lane === "number")
+    )
+        return refuse(
+            site,
+            "loadSpriteAtlas takes a [width, height] gridSize generation knows.",
+        );
+    const flag = (name: "premultipliedAlpha" | "premultiplyOnLoad") => {
+        const field = known[name];
+        if (field === undefined) return {};
+        if (typeof field !== "boolean")
+            refuse(site, `loadSpriteAtlas's ${name} takes a boolean.`);
+        return { [name]: String(field) };
+    };
+    const textureOptions = known.textureOptions ?? {};
+    if (!isKnownRecord(textureOptions))
+        return refuse(site, "loadSpriteAtlas's textureOptions is an object.");
+    for (const name of Object.keys(textureOptions))
+        if (name !== "addressModeU" && name !== "addressModeV")
+            refuse(
+                site,
+                `loadSpriteAtlas textureOptions '${name}' is not lowered.`,
+            );
+    const addressMode = (name: "addressModeU" | "addressModeV") => {
+        const mode = textureOptions[name] ?? loadSpriteAtlasDefaults()[name];
+        if (typeof mode !== "string")
+            return refuse(site, `loadSpriteAtlas's ${name} takes a string.`);
+        return tableEntry({ fail }, spriteAtlasAddressMode(name), mode, site);
+    };
+    const sampling = known.sampling;
+    if (sampling !== undefined && typeof sampling !== "string")
+        refuse(site, "loadSpriteAtlas's sampling takes a string.");
+    return {
+        cellWidth: floatLiteral(grid[0] as number),
+        cellHeight: floatLiteral(grid[1] as number),
+        ...(typeof sampling === "string"
+            ? {
+                  sampling: tableEntry(
+                      { fail },
+                      spriteAtlasSampling,
+                      sampling,
+                      site,
+                  ),
+              }
+            : {}),
+        ...flag("premultipliedAlpha"),
+        ...flag("premultiplyOnLoad"),
+        addressModeU: addressMode("addressModeU"),
+        addressModeV: addressMode("addressModeV"),
     };
 }
 
@@ -891,57 +1119,31 @@ function environmentOptions(
 }
 
 /**
- * Refuses an engine operation in a place the reach does not follow in
- * order (a loop, a callback, an operand, an entry wrapper the engine stage
- * left async); an operation the engine operations lack refuses first, by
- * its name, since it is what keeps a wrapper async.
+ * Whether a call of an engine operation records nothing at generation but
+ * its features: no scene mesh, material, light, prepared argument or
+ * program state of its own (`ordered`). Such a call reaches the same
+ * wherever and however often it runs, so the reach takes it whole where it
+ * does not follow run order (a loop, a callback, an operand).
  */
-function refuseNestedEngine(
-    at: IrExpression | IrBlock,
-    engineFunctions: EngineFunctions,
-): void {
-    const calls: { name?: string; call: IrExpression }[] = [];
-    const visit = (value: IrExpression): void => {
-        const name = engineCallName(value);
-        if (name !== undefined) calls.push({ name, call: value });
-        else if (
-            value.kind === "call" &&
-            value.callee.kind === "function" &&
-            engineFunctions.running.has(value.callee.function)
+function recordsNothingPerCall(operation: EngineOperation): boolean {
+    return (
+        !operation.ordered &&
+        operation.sceneMesh === undefined &&
+        operation.material === undefined &&
+        operation.lightKind === undefined &&
+        !operation.parameters.some(
+            (parameter) =>
+                parameter.kind === "prepared" || parameter.kind === "absorbed",
         )
-            calls.push({ call: value });
-    };
-    if ("node" in at) walker(visit).expression(at);
-    else walker(visit).block(at);
-    for (const { name, call } of calls)
-        if (name !== undefined && !engineOperation(name))
-            refuseUnknownOperation(name, call);
-    const [first] = calls;
-    // An asynchronous function running engine operations: what keeps it so.
-    const callee =
-        first?.call.kind === "call" && first.call.callee.kind === "function"
-            ? first.call.callee.function
-            : undefined;
-    const pending = callee && engineFunctions.pending.get(callee);
-    const awaited =
-        pending?.kind === "await" ? engineCallName(pending.value) : undefined;
-    if (
-        pending?.kind === "await" &&
-        awaited !== undefined &&
-        !engineOperation(awaited)
-    )
-        refuseUnknownOperation(awaited, pending.value);
-    if (pending)
-        refuse(
-            pending.node,
-            "An await of something other than an engine operation the runtime completes before it returns, in a function running engine operations, is not reached yet.",
-        );
-    if (first)
-        refuse(
-            first.call.node,
-            "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
-        );
+    );
 }
+
+/** The engine object properties whose stores the reach records (`store`). */
+const RECORDED_STORES: readonly string[] = [
+    "diffuseTexture",
+    "camera",
+    "material",
+];
 
 /** The functions running engine operations, and the await keeping each asynchronous one so. */
 interface EngineFunctions {

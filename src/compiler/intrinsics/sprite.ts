@@ -14,6 +14,7 @@ import {
     type DataType,
 } from "../data-types.js";
 import { handleCppType } from "../data-types/handles.js";
+import { ENGINE_OPERATIONS } from "../../engine-operations.js";
 import { retainedOptions, emitPresentOption } from "./retained-options.js";
 import {
     addressModeCppByPin,
@@ -1149,6 +1150,56 @@ function compileCreateGridSpriteAtlas(
     };
 }
 
+/** `loadSpriteAtlas`'s address-mode option for one axis. */
+export function spriteAtlasAddressMode(
+    name: "addressModeU" | "addressModeV",
+): TableOption {
+    return {
+        table: addressModeCppByPin,
+        refusal: (pinned) =>
+            `loadSpriteAtlas ${name} '${pinned}' is not a pinned address mode.`,
+        name: "sprite atlas address mode",
+        label: "address_mode",
+    };
+}
+
+/** `loadSpriteAtlas`'s sampling option. */
+export const spriteAtlasSampling: TableOption = {
+    table: textureFilterCppByPin,
+    refusal:
+        'loadSpriteAtlas sampling must be the literal "linear" or "nearest".',
+    name: "sprite atlas sampling",
+    label: "sampling",
+};
+
+/** `bbl::LoadSpriteAtlasOptions`'s fields, spelled; an absent one takes the pin's default. */
+export interface SpriteAtlasLoadOptions {
+    cellWidth: string;
+    cellHeight: string;
+    sampling?: string;
+    premultipliedAlpha?: string;
+    premultiplyOnLoad?: string;
+    addressModeU: string;
+    addressModeV: string;
+}
+
+/** `bbl::LoadSpriteAtlasOptions` over the pin's defaults. */
+export function spriteAtlasLoadOptionsCpp(
+    options: SpriteAtlasLoadOptions,
+): string {
+    const defaults = loadSpriteAtlasDefaults();
+    return (
+        `bbl::LoadSpriteAtlasOptions{` +
+        `${options.cellWidth}, ` +
+        `${options.cellHeight}, ` +
+        `${options.sampling ?? "bbl::TextureFilter::linear"}, ` +
+        `${options.premultipliedAlpha ?? String(defaults.premultipliedAlpha)}, ` +
+        `${options.premultiplyOnLoad ?? String(defaults.premultiplyOnLoad)}, ` +
+        `${options.addressModeU}, ` +
+        `${options.addressModeV}}`
+    );
+}
+
 function compileLoadSpriteAtlas(
     context: SpriteIntrinsicContext,
     call: ts.CallExpression,
@@ -1203,13 +1254,7 @@ function compileLoadSpriteAtlas(
     // options literal's mode and the caller's spread replaces it, so an
     // option naming only one axis must not land on the other.
     const addressMode = (name: "addressModeU" | "addressModeV"): string => {
-        const option: TableOption = {
-            table: addressModeCppByPin,
-            refusal: (pinned) =>
-                `loadSpriteAtlas ${name} '${pinned}' is not a pinned address mode.`,
-            name: "sprite atlas address mode",
-            label: "address_mode",
-        };
+        const option = spriteAtlasAddressMode(name);
         const value = property(textureOptions, name);
         return value
             ? tableOptionValue(context, option, value, argumentAt(call, 2))
@@ -1221,36 +1266,39 @@ function compileLoadSpriteAtlas(
               );
     };
     const sampling = property(options, "sampling");
-    const samplingCpp = sampling
-        ? tableOptionValue(
-              context,
-              {
-                  table: textureFilterCppByPin,
-                  refusal:
-                      'loadSpriteAtlas sampling must be the literal "linear" or "nearest".',
-                  name: "sprite atlas sampling",
-                  label: "sampling",
-              },
-              sampling,
-              argumentAt(call, 2),
-          )
-        : "bbl::TextureFilter::linear";
     const premultipliedAlpha = property(options, "premultipliedAlpha");
     const premultiplyOnLoad = property(options, "premultiplyOnLoad");
-    context.reachFeature("sprite:2d", call);
+    const loadOptions = spriteAtlasLoadOptionsCpp({
+        cellWidth: gridSize[0]!,
+        cellHeight: gridSize[1]!,
+        ...(sampling
+            ? {
+                  sampling: tableOptionValue(
+                      context,
+                      spriteAtlasSampling,
+                      sampling,
+                      argumentAt(call, 2),
+                  ),
+              }
+            : {}),
+        ...(premultipliedAlpha
+            ? { premultipliedAlpha: premultipliedAlpha.cpp }
+            : {}),
+        ...(premultiplyOnLoad
+            ? { premultiplyOnLoad: premultiplyOnLoad.cpp }
+            : {}),
+        addressModeU: addressMode("addressModeU"),
+        addressModeV: addressMode("addressModeV"),
+    });
+    for (const feature of ENGINE_OPERATIONS.loadSpriteAtlas.features)
+        context.reachFeature(feature, call);
     return {
         kind: "sprite-atlas",
-        cpp:
-            `bbl::load_sprite_atlas(${engine.cpp}, ` +
-            `bbl::asset_path(${assetPath}), ` +
-            `bbl::LoadSpriteAtlasOptions{` +
-            `${gridSize[0]!}, ` +
-            `${gridSize[1]!}, ` +
-            `${samplingCpp}, ` +
-            `${premultipliedAlpha?.cpp ?? String(loadSpriteAtlasDefaults().premultipliedAlpha)}, ` +
-            `${premultiplyOnLoad?.cpp ?? String(loadSpriteAtlasDefaults().premultiplyOnLoad)}, ` +
-            `${addressMode("addressModeU")}, ` +
-            `${addressMode("addressModeV")}})`,
+        cpp: ENGINE_OPERATIONS.loadSpriteAtlas.spell(engine.cpp, [
+            engine.cpp,
+            `bbl::asset_path(${assetPath})`,
+            loadOptions,
+        ]),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
 }

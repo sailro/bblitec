@@ -18,7 +18,12 @@ import { engineEmission } from "./emit-engine.js";
 import { engineReach } from "./engine-reach.js";
 import { engineStage, type EngineFacts } from "./engine.js";
 import { lowerProgram } from "./frontend.js";
-import type { IrExpression, IrProgram, IrStorage } from "./model.js";
+import type {
+    IrExpression,
+    IrFunction,
+    IrProgram,
+    IrStorage,
+} from "./model.js";
 import { analyzeStorage } from "./storage.js";
 
 /** An entry through the IR pipeline before spelling: its program, storage, and result parts. */
@@ -34,6 +39,8 @@ export interface IrCompilation {
     readonly options: EntryOptions;
     /** The spellings the engine reach prepared for engine operations' arguments. */
     readonly prepared: ReadonlyMap<IrExpression, string>;
+    /** The functions the engine reach walked as frame callbacks. */
+    readonly frameCallbacks: ReadonlySet<IrFunction>;
 }
 
 /**
@@ -105,6 +112,7 @@ export function lowerIrSource(
         inputs: localFiles,
         options: resolved,
         prepared: reach.prepared,
+        frameCallbacks: reach.frameCallbacks,
     };
 }
 
@@ -159,6 +167,7 @@ function engineProgram(
                 height: window.height,
                 engine: engineCpp,
                 prepared: lowered.prepared,
+                frameCallbacks: lowered.frameCallbacks,
             }),
         frame: {
             head: [

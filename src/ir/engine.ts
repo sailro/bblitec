@@ -103,12 +103,30 @@ export const UNKNOWN_AT_GENERATION = Symbol("unknown at generation");
 const localInitializers = new WeakMap<IrLocal, IrExpression>();
 /** The locals `generationValue` is reading through, so a cycle is unknown. */
 const readingLocals = new Set<IrLocal>();
+/**
+ * The locals never reassigned the program only reads properties of
+ * (`INFO.cellWidthPx`): no store, call, alias or escape reaches their
+ * object, so a property of the object literal they were declared with
+ * keeps its value.
+ */
+const readOnlyRecords = new WeakSet<IrLocal>();
 
 function recordLocalInitializers(program: IrProgram): void {
+    const reads = new Map<IrLocal, number>();
+    const propertyReads = new Map<IrLocal, number>();
+    const count = (counts: Map<IrLocal, number>, local: IrLocal) =>
+        counts.set(local, (counts.get(local) ?? 0) + 1);
     for (const fn of program.functions)
         walkFunction(
             fn,
-            () => undefined,
+            (expression) => {
+                if (expression.kind === "local") count(reads, expression.local);
+                else if (expression.kind === "property") {
+                    const object = unview(expression.object);
+                    if (object.kind === "local")
+                        count(propertyReads, object.local);
+                }
+            },
             (statement) => {
                 if (
                     statement.kind === "declare" &&
@@ -121,6 +139,15 @@ function recordLocalInitializers(program: IrProgram): void {
                     );
             },
         );
+    for (const [local, count] of propertyReads) {
+        const initializer = localInitializers.get(local);
+        if (
+            reads.get(local) === count &&
+            initializer &&
+            unview(initializer).kind === "object"
+        )
+            readOnlyRecords.add(local);
+    }
 }
 
 /**
@@ -142,7 +169,8 @@ export function generationDocument(
 /**
  * The value an expression has at generation: the partial evaluator's
  * answer over constants, arithmetic of them, array and object literals of
- * them, and reads of primitive locals never reassigned (`localInitializers`);
+ * them, reads of primitive locals never reassigned (`localInitializers`)
+ * and properties of records only read (`readOnlyRecords`);
  * `UNKNOWN_AT_GENERATION` for anything else.
  */
 export function generationValue(
@@ -167,6 +195,29 @@ export function generationValue(
                     : value;
             } finally {
                 readingLocals.delete(expression.local);
+            }
+        }
+        case "property": {
+            // A property of a record the program only reads properties of.
+            const object = unview(expression.object);
+            if (object.kind !== "local" || !readOnlyRecords.has(object.local))
+                return UNKNOWN_AT_GENERATION;
+            const initializer = localInitializers.get(object.local);
+            if (!initializer || readingLocals.has(object.local))
+                return UNKNOWN_AT_GENERATION;
+            readingLocals.add(object.local);
+            try {
+                const record = generationValue(initializer);
+                return typeof record === "object" &&
+                    record !== null &&
+                    !Array.isArray(record) &&
+                    Object.hasOwn(record, expression.name)
+                    ? (record as { readonly [key: string]: GenerationValue })[
+                          expression.name
+                      ]!
+                    : UNKNOWN_AT_GENERATION;
+            } finally {
+                readingLocals.delete(object.local);
             }
         }
         case "unary": {

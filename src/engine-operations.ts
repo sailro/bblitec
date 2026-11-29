@@ -46,7 +46,13 @@ export type EngineArgument =
      */
     | { readonly kind: "prepared" }
     /** An argument another one's preparation spells: nothing of its own. */
-    | { readonly kind: "absorbed" };
+    | { readonly kind: "absorbed" }
+    /**
+     * A function the runtime calls each frame before rendering, with the
+     * frame's delta in milliseconds (`(deltaMs: number) => void`): a
+     * closure over the program's state.
+     */
+    | { readonly kind: "frame-callback" };
 
 export interface EngineOperation {
     /** Its parameters' native forms, in order. */
@@ -80,6 +86,12 @@ export interface EngineOperation {
     readonly material?: Pick<Value, "standardMaterial">;
     /** The light kind of the light a call makes. */
     readonly lightKind?: LightKind;
+    /**
+     * Whether a call's reach records program state of its own (the engine,
+     * a scene, a camera a scene keeps, the scene a light joins, the
+     * registration, the start), so generation follows it in run order.
+     */
+    readonly ordered?: true;
     /**
      * Whether the runtime completes it before it returns: awaiting its
      * promise settles at once (the browser's `createEngine` resolves once
@@ -372,6 +384,7 @@ export const ENGINE_OPERATIONS = operations({
      * is that creation's spelling.
      */
     createEngine: {
+        ordered: true,
         features: [],
         parameters: [{ kind: "surface" }, { kind: "unspelled" }],
         required: 1,
@@ -380,6 +393,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createSceneContext: {
+        ordered: true,
         features: [],
         parameters: [handle("engine")],
         required: 1,
@@ -388,6 +402,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createArcRotateCamera: {
+        ordered: true,
         features: ["camera:arc-rotate"],
         // JavaScript numbers upstream, doubles here: `Math.PI / 2` is not
         // its own float32 neighbour, and the difference reaches the view.
@@ -481,6 +496,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     addToScene: {
+        ordered: true,
         features: [],
         parameters: [handle("scene"), handle("scene-node")],
         required: 2,
@@ -553,6 +569,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createFreeCamera: {
+        ordered: true,
         features: ["camera:free"],
         parameters: [
             { kind: "vec3", precision: "double" },
@@ -650,7 +667,30 @@ export const ENGINE_OPERATIONS = operations({
         result: "material",
         synchronous: true,
     },
+    /** The atlas's path and its `spriteAtlasLoadOptionsCpp` options, prepared. */
+    loadSpriteAtlas: {
+        features: ["sprite:2d"],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 3,
+        spell: (_engine, [engine, path, options]) =>
+            `bbl::load_sprite_atlas(${engine}, ${path}, ${options})`,
+        result: "sprite-atlas",
+        synchronous: true,
+    },
+    onBeforeRender: {
+        features: [],
+        parameters: [handle("scene"), { kind: "frame-callback" }],
+        required: 2,
+        spell: (_engine, [scene, callback]) =>
+            `bbl::on_before_render(${scene}, ${callback})`,
+        synchronous: true,
+    },
     createDefaultCamera: {
+        ordered: true,
         features: ["camera:arc-rotate", "camera:default"],
         parameters: [handle("scene")],
         required: 1,
@@ -683,6 +723,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     registerScene: {
+        ordered: true,
         features: ["renderer:scene"],
         parameters: [handle("scene")],
         required: 1,
@@ -690,6 +731,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     startEngine: {
+        ordered: true,
         features: ["backend:sdl"],
         parameters: [handle("engine")],
         required: 1,
