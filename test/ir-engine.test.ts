@@ -12,6 +12,7 @@ import { lowerProgram } from "../src/ir/frontend.js";
 import type { IrExpression, IrProgram, IrStatement } from "../src/ir/model.js";
 import { printProgram } from "../src/ir/print.js";
 import { representationOf } from "../src/ir/storage.js";
+import { compileIrSource } from "../src/ir/compile.js";
 
 /** Scene 2 of the registry (Directional Light Sphere), as the lab writes it. */
 const scene2 = `import {
@@ -238,4 +239,33 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         "bblscene::bbl_register_scene(v_scene);",
         "bbl::start_engine(v_engine);",
     ]);
+});
+test("compiles scene 2 into the entry compiler's frame through the emitter's engine hook", () => {
+    const { cpp } = compileIrSource(scene2, "scene2.ts", {
+        engine: {
+            title: "Babylon Lite Native - Directional Light Sphere",
+            features: ["core", "camera:arc-rotate", "light:directional"],
+        },
+    });
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        "#include <bblite/runtime.hpp>",
+        "#include <bblite/upstream/camera_math.hpp>",
+        "#include <bblite/ir_runtime.hpp>",
+        "void bbl_register_scene(bbl::Scene& scene) {",
+        "const bbl::js::CollectOnExit collect_on_exit;",
+        "bbl_program::entry();",
+        "return bbl::report_uncaught_error(std::current_exception());",
+        // Handles are held as their native types, never boxed.
+        "[[maybe_unused]] bbl::Scene l3_scene = bbl::create_scene_context(l2_engine);",
+        "[[maybe_unused]] bbl::LightHandle l4_light = bbl::create_directional_light(l2_engine, bbl::Vec3{0.0f, -1.0f, 0.0f}, 1.0f);",
+        "bbl::handle_at(l2_engine.cameras, l3_scene.camera).near_plane = 1.0;",
+        "bbl::handle_at(l2_engine.lights, l4_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
+        "static_cast<void>(bblscene::bbl_register_scene(l3_scene));",
+        "static_cast<void>(bbl::start_engine(l2_engine));",
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
 });

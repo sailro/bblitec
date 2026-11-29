@@ -1,6 +1,7 @@
 import {
     engineCreationCpp,
     sceneRegistrationCpp,
+    sceneRegistrationDefinition,
 } from "./engine-operations.js";
 import { ShaderCreationsRequired } from "./compiler/shader-derivations.js";
 import { reachLedgerProgram } from "./compiler/shader-material.js";
@@ -12715,15 +12716,10 @@ class Compiler implements LoweringServices {
                   this.sceneRegistrationSite,
               )
             : undefined;
-        this.nativeEmission.registerNativeFunction(
-            "void bbl_register_scene(bbl::Scene& scene);",
-            [
-                "void bbl_register_scene(bbl::Scene& scene) {",
-                ...(task ? [`    ${task.setup};`] : []),
-                `    bbl::register_scene(${task?.sceneCpp ?? "scene"});`,
-                "}",
-            ],
-        );
+        const registration = sceneRegistrationDefinition(task);
+        this.nativeEmission.registerNativeFunction(registration.prototype, [
+            ...registration.lines,
+        ]);
     }
 
     public ensureDefaultRenderTask(

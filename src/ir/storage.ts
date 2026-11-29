@@ -1,6 +1,7 @@
 import ts from "typescript";
 import {
     arrayElementType,
+    inheritsFrom,
     callSignatures,
     unionMembers,
     valueKindOf,
@@ -22,6 +23,8 @@ import type {
 } from "./model.js";
 import { walkFunction } from "./walk.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
+import type { HandleKind } from "../compiler/data-types/model.js";
+import { declaredIn } from "../compiler/symbols.js";
 
 /** Whether a representation holds its value unboxed. */
 function unboxed(representation: IrRepresentation): boolean {
@@ -883,7 +886,7 @@ export function representationOf(
                 : "none";
     if (present.length === 0) return { kind: "dynamic" };
     // An engine object is its native handle, whatever its members.
-    const handles = new Set(present.map((member) => pinnedHandleKind(member)));
+    const handles = new Set(present.map((member) => engineHandleKind(member)));
     const handle = [...handles][0];
     if (handles.size === 1 && handle !== undefined)
         return { kind: "handle", handle, absent };
@@ -930,6 +933,27 @@ export function representationOf(
         case "dynamic":
             return { kind: "dynamic" };
     }
+}
+
+/**
+ * The engine object a type is: a pinned handle type, or a pinned interface
+ * extending one (`ArcRotateCamera` is a `Camera`).
+ */
+function engineHandleKind(type: ts.Type): HandleKind | undefined {
+    const own = pinnedHandleKind(type);
+    if (own || !declaredIn(type.symbol, "babylon")) return own;
+    // The handle kinds of the pinned types it extends, each the nearest.
+    const kinds = new Set<HandleKind>();
+    inheritsFrom(
+        type,
+        (candidate) => {
+            const kind = pinnedHandleKind(candidate);
+            if (kind) kinds.add(kind);
+            return false;
+        },
+        { through: (candidate) => !pinnedHandleKind(candidate) },
+    );
+    return kinds.size === 1 ? [...kinds][0] : undefined;
 }
 
 /** How one present member of a type is held (`representationOf`). */

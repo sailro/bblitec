@@ -4,15 +4,25 @@
  * `bbl::ir` runtime: the one table emission reads. A name absent here is
  * refused at its call.
  */
+import type { HandleKind } from "../compiler/data-types/model.js";
 import {
     MATH_MEMBERS,
     describeMathArity,
     mathArityAccepts,
 } from "../compiler/math-intrinsics.js";
 
-/** How emission holds a value: unboxed, or as a `bbl::ir::Value`; `void` is no value. */
+/**
+ * How emission holds a value: unboxed, as a `bbl::ir::Value`, or (an
+ * engine object) as its native handle; `void` is no value.
+ */
 export type Held =
-    "number" | "string" | "boolean" | "bigint" | "value" | "void";
+    | "number"
+    | "string"
+    | "boolean"
+    | "bigint"
+    | "value"
+    | "void"
+    | `handle:${HandleKind}`;
 
 /** A constant operand's value. */
 export type IntrinsicConstant =
