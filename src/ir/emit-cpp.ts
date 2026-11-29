@@ -49,7 +49,7 @@ import type {
     IrStorage,
     IrUnaryOperator,
 } from "./model.js";
-import { refuse } from "./refusal.js";
+import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { engineCallName, unview, type EngineFacts } from "./engine.js";
 import type { EngineEmission, EngineOperand } from "./emit-engine.js";
 import { walker, walkFunction } from "./walk.js";
@@ -394,6 +394,9 @@ class ProgramEmitter {
     /** The last `await` spelled: the one an enclosing lambda refuses. */
     private lastAwait: ts.Node | undefined;
 
+    /** In collect mode, the functions, classes and globals a refusal skipped. */
+    private readonly refused = new Set<IrFunction | IrClass | IrLocal>();
+
     /** The engine spelling of an engine program, over its engine's local. */
     private readonly engineSpellings = new Map<string, EngineEmission>();
 
@@ -413,9 +416,11 @@ class ProgramEmitter {
             );
             if (cls.construct) this.constructors.add(cls.construct);
             if (cls.keyedMethods.length > 0)
-                refuse(
-                    cls.declaration,
-                    "A method of a computed key is not spelled yet.",
+                this.lines(cls, () =>
+                    refuse(
+                        cls.declaration,
+                        "A method of a computed key is not spelled yet.",
+                    ),
                 );
             for (const local of cls.statics.values()) {
                 this.globals.add(local);
@@ -455,25 +460,33 @@ class ProgramEmitter {
         const functions = this.program.functions.filter(
             (fn) => fn !== entry && !this.constructors.has(fn),
         );
-        for (const fn of [entry, ...functions, ...this.constructors]) {
-            // The engine frame runs no event loop (`standaloneMainCpp`).
-            if (fn.async && this.engineProgram)
-                refuse(
-                    fn.declaration,
-                    "An async function in an engine program is not spelled yet.",
-                );
-            if (fn.generator)
-                refuse(
-                    fn.declaration,
-                    "A generator function is not spelled yet.",
-                );
-        }
+        for (const fn of [entry, ...functions, ...this.constructors])
+            this.lines(fn, () => {
+                // The engine frame runs no event loop (`standaloneMainCpp`).
+                if (fn.async && this.engineProgram)
+                    refuse(
+                        fn.declaration,
+                        "An async function in an engine program is not spelled yet.",
+                    );
+                if (fn.generator)
+                    refuse(
+                        fn.declaration,
+                        "A generator function is not spelled yet.",
+                    );
+                return [];
+            });
         const classes = this.classOrder();
         const definitions = [
-            ...functions.map((fn) => this.functionDefinition(fn)),
-            ...classes.map((cls) => this.constructorDefinition(cls)),
-            ...classes.map((cls) => this.constructionThunk(cls)),
-            this.entryDefinition(),
+            ...functions.map((fn) =>
+                this.lines(fn, () => this.functionDefinition(fn)),
+            ),
+            ...classes.map((cls) =>
+                this.lines(cls, () => this.constructorDefinition(cls)),
+            ),
+            ...classes.map((cls) =>
+                this.lines(cls, () => this.constructionThunk(cls)),
+            ),
+            this.lines(entry, () => this.entryDefinition()),
         ];
         const frame = this.engineProgram?.frame;
         return [
@@ -492,10 +505,12 @@ class ProgramEmitter {
                         .map((field) => stringLiteral(field.name))
                         .join(", ")}});`,
             ),
-            ...[...this.globals].map((local) =>
-                this.statics.has(local)
-                    ? `${this.storedType(this.storage.representation(local))} ${this.localName(local)}{};`
-                    : `bbl::ir::Binding<${this.storedType(this.storage.representation(local))}> ${this.localName(local)};`,
+            ...[...this.globals].flatMap((local) =>
+                this.lines(local, () => [
+                    this.statics.has(local)
+                        ? `${this.storedType(this.storage.representation(local))} ${this.localName(local)}{};`
+                        : `bbl::ir::Binding<${this.storedType(this.storage.representation(local))}> ${this.localName(local)};`,
+                ]),
             ),
             ...(this.engineProgram?.facts.engineLocal
                 ? [`bbl::StoredEngine ${storedEngine};`]
@@ -503,15 +518,22 @@ class ProgramEmitter {
             ...this.caches,
             ...this.globalDefinitions,
             "",
-            ...functions.map((fn) => `${this.functionHead(fn)};`),
-            ...classes.map((cls) => `${this.constructorHead(cls)};`),
-            ...classes.map(
-                (cls) =>
+            ...functions.flatMap((fn) =>
+                this.lines(fn, () => [`${this.functionHead(fn)};`]),
+            ),
+            ...classes.flatMap((cls) =>
+                this.lines(cls, () => [
+                    `${this.constructorHead(cls)};`,
                     `bbl::ir::Value ${this.constructorNames.get(cls)!}_new(bbl::js::Array<bbl::ir::Value> arguments);`,
+                ]),
             ),
             "",
-            ...classes.flatMap((cls) => this.classDefinition(cls)),
-            ...classes.flatMap((cls) => this.privateDefinitionsOf(cls)),
+            ...classes.flatMap((cls) =>
+                this.lines(cls, () => this.classDefinition(cls)),
+            ),
+            ...classes.flatMap((cls) =>
+                this.lines(cls, () => this.privateDefinitionsOf(cls)),
+            ),
             ...definitions.flat(),
             "} // namespace bbl_program",
             frame
@@ -521,6 +543,21 @@ class ProgramEmitter {
     }
 
     // ── classes ───────────────────────────────────────────────────────
+
+    /**
+     * The lines `spell` spells for a function, class or global; in collect
+     * mode, none once one of its spellings refused (`refusalUnit`).
+     */
+    private lines(
+        owner: IrFunction | IrClass | IrLocal,
+        spell: () => string[],
+    ): string[] {
+        if (this.refused.has(owner)) return [];
+        return refusalUnit(owner.declaration, spell, () => {
+            this.refused.add(owner);
+            return [];
+        });
+    }
 
     /** The classes, each after its base: a class table names its base's. */
     private classOrder(): IrClass[] {
@@ -1342,7 +1379,11 @@ class ProgramEmitter {
         return [
             ...cells,
             ...block.statements.flatMap((statement) =>
-                this.statement(statement, scope),
+                refusalUnit(
+                    statementUnit(statement),
+                    () => this.statement(statement, scope),
+                    () => [],
+                ),
             ),
         ];
     }

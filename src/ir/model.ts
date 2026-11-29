@@ -14,6 +14,8 @@ import type { HandleKind } from "../compiler/data-types/model.js";
 export interface IrProgram {
     /** The entry module's top level, run once, as a function with no parameters. */
     readonly entry: IrFunction;
+    /** The program modules the entry runs, in run order: their top levels lower into `entry`. */
+    readonly modules: readonly ts.SourceFile[];
     /**
      * Every function and method the program defines, the entry included.
      * The engine stage removes those only a browser handler it erased

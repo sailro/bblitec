@@ -2483,6 +2483,27 @@ export function sourceFunctionName(
     return owner === undefined ? name : `${owner}.${name}`;
 }
 
+/** The function holding `node`, or its source file at a module's top level (a file holds itself). */
+export function functionOwner(
+    node: ts.Node,
+): ts.SignatureDeclaration | ts.SourceFile {
+    if (ts.isSourceFile(node)) return node;
+    return ts.findAncestor(
+        node.parent,
+        (ancestor): ancestor is ts.SignatureDeclaration | ts.SourceFile =>
+            ts.isFunctionLike(ancestor) || ts.isSourceFile(ancestor),
+    )!;
+}
+
+/** A {@link functionOwner}'s name: its function's, `<anonymous>`, or `<module>`. */
+export function functionOwnerName(
+    owner: ts.SignatureDeclaration | ts.SourceFile,
+): string {
+    return ts.isSourceFile(owner)
+        ? "<module>"
+        : (sourceFunctionName(owner) ?? "<anonymous>");
+}
+
 /** The text a declaration's name is written as; a computed name keeps its brackets. */
 function declarationNameText(
     name: ts.DeclarationName | undefined,

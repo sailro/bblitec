@@ -1,10 +1,14 @@
+import type ts from "typescript";
 import type { CompileResultParts } from "../compiler/compile-result.js";
 import { projectCompileResult } from "../compiler/compile-result.js";
 import {
     renderMainIncludes,
     standaloneMainCpp,
 } from "../compiler/output-projection.js";
-import { createCompilerProgram } from "../compiler/program.js";
+import {
+    createCompilerProgram,
+    type CompilerProgram,
+} from "../compiler/program.js";
 import type {
     CompileOptions,
     CompileResult,
@@ -24,6 +28,12 @@ import type {
     IrProgram,
     IrStorage,
 } from "./model.js";
+import {
+    collectRefusals,
+    type CollectedRefusals,
+    type IrRefusal,
+    type RecordedRefusal,
+} from "./refusal.js";
 import { analyzeStorage } from "./storage.js";
 
 /** An entry through the IR pipeline before spelling: its program, storage, and result parts. */
@@ -74,6 +84,19 @@ export function lowerIrSource(
     source: string,
     options: CompileOptions = {},
 ): IrCompilation {
+    const compiler = irCompilerProgram(source, options);
+    return lowerIr(
+        compiler,
+        lowerProgram(compiler.program, compiler.checker, compiler.sourceFile),
+        options,
+    );
+}
+
+/** The checked program of an entry, its options the IR pipeline takes. */
+function irCompilerProgram(
+    source: string,
+    options: CompileOptions,
+): CompilerProgram {
     const refused = Object.entries(options)
         .filter(
             ([option, value]) =>
@@ -84,12 +107,20 @@ export function lowerIrSource(
         throw new Error(
             `The IR pipeline does not compile with the '${refused.join("', '")}' option yet.`,
         );
-    const fileName = options.fileName ?? "input.ts";
-    const { program, checker, sourceFile, localFiles } = createCompilerProgram(
-        source,
-        fileName,
-    );
-    const ir = lowerProgram(program, checker, sourceFile);
+    return createCompilerProgram(source, entryFileName(options));
+}
+
+function entryFileName(options: CompileOptions): string {
+    return options.fileName ?? "input.ts";
+}
+
+/** The stages after the frontend, over its IR. */
+function lowerIr(
+    { checker, sourceFile, localFiles }: CompilerProgram,
+    ir: IrProgram,
+    options: CompileOptions,
+): IrCompilation {
+    const fileName = entryFileName(options);
     // What generation knows of the browser host and the engine.
     const facts = engineStage(ir, checker);
     const resolved = entryOptions(options, fileName);
@@ -117,17 +148,64 @@ export function lowerIrSource(
 }
 
 /**
+ * What a compile in collect mode refused: every refusal it recorded, the
+ * one that stopped it if any, and the program they are sites of.
+ */
+export class IrRefusals extends Error {
+    public readonly refusals: readonly RecordedRefusal[];
+    /** The refusal no unit enclosed, which stopped the stages. */
+    public readonly stopped: IrRefusal | undefined;
+
+    public constructor(
+        { refusals, stopped }: CollectedRefusals<CompileResult>,
+        public readonly checker: ts.TypeChecker,
+        /** The modules the entry runs; undefined when the frontend stopped. */
+        public readonly modules: readonly ts.SourceFile[] | undefined,
+    ) {
+        super(
+            `The IR pipeline refused ${refusals.length} construct(s)${stopped ? `, then stopped: ${stopped.message}` : ""}.`,
+        );
+        this.name = "IrRefusals";
+        this.refusals = refusals;
+        this.stopped = stopped;
+    }
+}
+
+/**
  * Compiles an entry through the IR pipeline: the compile result the entry
  * compiler's writers write (`main.cpp`, `manifest.json`, the generated
  * tree), its C++ spelled from the IR. An engine program runs in the entry
  * compiler's frame: the includes its reached features select, the scene
  * registration wrapper and its `main()`, in the window its options open.
+ *
+ * The first refusal throws. In `collect` mode (`collectRefusals`), every
+ * stage goes on past each refusal, and a program with any throws them
+ * all as {@link IrRefusals}: it never yields a result.
  */
 export function compileIrSource(
     source: string,
     options: CompileOptions = {},
+    refusals: "throw" | "collect" = "throw",
 ): CompileResult {
-    const lowered = lowerIrSource(source, options);
+    if (refusals === "throw")
+        return compileLowered(lowerIrSource(source, options));
+    const compiler = irCompilerProgram(source, options);
+    const reached: { ir?: IrProgram } = {};
+    const collected = collectRefusals(() => {
+        reached.ir = lowerProgram(
+            compiler.program,
+            compiler.checker,
+            compiler.sourceFile,
+        );
+        return compileLowered(lowerIr(compiler, reached.ir, options));
+    });
+    if (collected.value && collected.refusals.length === 0)
+        return collected.value;
+    throw new IrRefusals(collected, compiler.checker, reached.ir?.modules);
+}
+
+/** The compile result of a lowered entry, its C++ spelled. */
+function compileLowered(lowered: IrCompilation): CompileResult {
     const result = projectCompileResult({
         ...lowered.parts,
         render: (features) => {
