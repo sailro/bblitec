@@ -242,6 +242,20 @@ function engineLocal(program: IrProgram): IrLocal | undefined {
 }
 
 /**
+ * The first await of `fn` the engine stage does not settle (one not of
+ * an engine operation the runtime completes before it returns), which
+ * keeps `fn` asynchronous; undefined when `fn` has none.
+ */
+export function unsettledAwait(fn: IrFunction): IrExpression | undefined {
+    let found: IrExpression | undefined;
+    walkFunction(fn, (expression) => {
+        if (!found && expression.kind === "await" && !settledAwait(expression))
+            found = expression;
+    });
+    return found;
+}
+
+/**
  * The operation an expression awaits, when it is an engine operation the
  * runtime completes before it returns: settled, it has the await's type
  * (the operation's result, not its promise).
@@ -288,14 +302,16 @@ function settleEntryWrapper(
     for (const [index, statement] of statements.entries()) {
         if (statement.kind !== "expression") continue;
         const value = statement.value;
+        const voided =
+            value.kind === "unary" && value.operator === "void"
+                ? value.operand
+                : value;
         const call =
-            value.kind === "call" &&
-            value.callee.kind === "intrinsic" &&
-            value.callee.name === "Promise.prototype.catch"
-                ? value.callee.receiver
-                : value.kind === "unary" && value.operator === "void"
-                  ? value.operand
-                  : value;
+            voided.kind === "call" &&
+            voided.callee.kind === "intrinsic" &&
+            voided.callee.name === "Promise.prototype.catch"
+                ? voided.callee.receiver
+                : voided;
         if (
             !call ||
             call.kind !== "call" ||
