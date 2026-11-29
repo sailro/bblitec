@@ -10,7 +10,7 @@ import type {
     CompileResult,
     Feature,
 } from "../compiler/types.js";
-import { compiledWindow } from "../compiler/window-options.js";
+import { entryOptions, type EntryOptions } from "../compiler/entry-options.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { sceneRegistrationDefinition } from "../engine-operations.js";
 import { emitProgram, type EngineProgram } from "./emit-cpp.js";
@@ -30,22 +30,27 @@ export interface IrCompilation {
     readonly parts: Omit<CompileResultParts, "render">;
     /** The program's local files (`CompileManifest.inputs`). */
     readonly inputs: string[];
+    /** Its name, window, search, deployment and asset reads, resolved. */
+    readonly options: EntryOptions;
 }
 
 /**
- * The compile options the IR pipeline takes: those it follows (the entry's
- * name, its window), and those only a construct it does not lower yet
- * reads, which refuses at its site: the deployment's public URL and
- * public directory (asset URLs and files), the page's search (reads of
- * `location.search`). Any other option refuses.
+ * The compile options the IR pipeline takes, those `entryOptions`
+ * resolves: the entry's name, its window, its asset reads and deployment
+ * (asset URLs and files), its page's search, which only a construct the
+ * pipeline does not lower yet reads (`location.search`, `import.meta`),
+ * refusing at its site. Any other option refuses.
  */
 const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
     "fileName",
     "title",
     "width",
     "height",
+    "readAssetBytes",
     "publicUrl",
     "publicDir",
+    "siteUrl",
+    "environment",
     "search",
     "initialSearch",
 ]);
@@ -60,19 +65,12 @@ export function lowerIrSource(
     source: string,
     options: CompileOptions = {},
 ): IrCompilation {
-    // An empty deployment environment is none.
-    const { environment, ...others } = options;
-    const refused = [
-        ...(environment && Object.keys(environment).length > 0
-            ? ["environment"]
-            : []),
-        ...Object.entries(others)
-            .filter(
-                ([option, value]) =>
-                    value !== undefined && !TAKEN_OPTIONS.has(option),
-            )
-            .map(([option]) => option),
-    ];
+    const refused = Object.entries(options)
+        .filter(
+            ([option, value]) =>
+                value !== undefined && !TAKEN_OPTIONS.has(option),
+        )
+        .map(([option]) => option);
     if (refused.length > 0)
         throw new Error(
             `The IR pipeline does not compile with the '${refused.join("', '")}' option yet.`,
@@ -102,6 +100,7 @@ export function lowerIrSource(
             assetPayloads: new Map(),
         },
         inputs: localFiles,
+        options: entryOptions(options, fileName),
     };
 }
 
@@ -117,7 +116,6 @@ export function compileIrSource(
     options: CompileOptions = {},
 ): CompileResult {
     const lowered = lowerIrSource(source, options);
-    const window = compiledWindow(options);
     const result = projectCompileResult({
         ...lowered.parts,
         render: (features) => {
@@ -125,7 +123,7 @@ export function compileIrSource(
                 lowered.ir,
                 lowered.storage,
                 lowered.facts.engine
-                    ? engineProgram(lowered.facts, window, features)
+                    ? engineProgram(lowered.facts, lowered.options, features)
                     : undefined,
             );
             return {
@@ -144,7 +142,7 @@ export function compileIrSource(
 /** What emission takes of an engine program: its facts, its window, the frame its features select. */
 function engineProgram(
     facts: EngineFacts,
-    window: ReturnType<typeof compiledWindow>,
+    window: Pick<EntryOptions, "title" | "width" | "height">,
     features: readonly Feature[],
 ): EngineProgram {
     const registration = sceneRegistrationDefinition();
