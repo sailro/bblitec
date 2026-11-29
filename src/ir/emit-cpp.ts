@@ -254,6 +254,13 @@ function walker(visit: (expression: IrExpression) => void): {
             case "object":
                 value.fields.forEach(expression);
                 break;
+            case "object-members":
+                for (const member of value.members)
+                    if (member.kind !== "accessor") expression(member.value);
+                break;
+            case "object-rest":
+                expression(value.value);
+                break;
             case "unary":
                 expression(value.operand);
                 break;
@@ -1344,6 +1351,16 @@ class ProgramEmitter {
                 return refuse(
                     node,
                     "A class read as a value is not spelled yet.",
+                );
+            case "object-members":
+                return refuse(
+                    node,
+                    "An object literal with spreads or accessors is not spelled yet.",
+                );
+            case "object-rest":
+                return refuse(
+                    node,
+                    "An object rest element is not spelled yet.",
                 );
             case "property":
                 return this.optional(

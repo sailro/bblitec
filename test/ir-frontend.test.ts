@@ -304,6 +304,26 @@ counter.bump();
     );
 });
 
+test("lowers object spreads, rests and literal accessors member by member", () => {
+    assertLines(
+        lowered(`const base = { a: 1, b: "x" };
+const merged = { ...base, b: "y", c: true };
+const counter = { n: 1, get double(): number { return this.n * 2; }, set double(v: number) { this.n = v / 2; } };
+const { a, ...others } = merged;
+counter.double = 4;
+`),
+        [
+            "layout L1 literal ir-frontend.ts:2:16 { b: string, c: boolean, a: number }",
+            "layout L3 literal ir-frontend.ts:4:12 { b: string, c: boolean }",
+            '  declare merged#1 = object-members(L1, ...local(base#0), b: constant("y"), c: constant(true))',
+            "  declare counter#2 = object-members(L2, n: constant(1), double: accessor(get double@1, set double@2))",
+            "  declare others#5 = object-rest(L3, local(tmp#3), -a)",
+            "  assign(property(local(counter#2), double), constant(4))",
+            "  return binary(*, property(this, n), constant(2))",
+        ],
+    );
+});
+
 test("lowers async functions and awaits, the entry's top-level await included", () => {
     assertLines(
         lowered(`async function load(): Promise<number> {
@@ -403,7 +423,6 @@ test("refuses what it does not lower, at the construct's site", () => {
         line: number,
         column: number,
     ][] = [
-        ["const o = { ...{ a: 1 } };", "an object spread", 1, 13],
         [
             'const k = "a";\nconst o = { [k]: 1 };',
             "a computed key that is no literal",

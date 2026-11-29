@@ -9,6 +9,7 @@ import type {
     IrFunction,
     IrLayout,
     IrLocal,
+    IrObjectMember,
     IrPlace,
     IrProgram,
     IrStatement,
@@ -202,6 +203,12 @@ function expression(value: IrExpression): string {
                         `, ${value.layout.fields[index]?.name}: ${expression(field)}`,
                 )
                 .join("")})`;
+        case "object-members":
+            return `object-members(${layoutName(value.layout)}${value.members
+                .map((member) => `, ${objectMember(member, value.layout)}`)
+                .join("")})`;
+        case "object-rest":
+            return `object-rest(${layoutName(value.layout)}, ${expression(value.value)}${value.excluded.map((key) => `, -${key}`).join("")})`;
         case "array":
             return `array(${value.elements.map(argument).join(", ")})`;
         case "closure":
@@ -231,6 +238,22 @@ function expression(value: IrExpression): string {
             return `${value.kind}(${expression(value.value)})`;
         case "sequence":
             return `sequence(${value.expressions.map(expression).join(", ")})`;
+    }
+}
+
+function objectMember(member: IrObjectMember, layout: IrLayout): string {
+    switch (member.kind) {
+        case "field":
+            return `${layout.fields[member.field]?.name}: ${expression(member.value)}`;
+        case "spread":
+            return `...${expression(member.value)}`;
+        case "accessor":
+            return `${layout.fields[member.field]?.name}: accessor(${[
+                member.get ? `get ${functionName(member.get)}` : "",
+                member.set ? `set ${functionName(member.set)}` : "",
+            ]
+                .filter(Boolean)
+                .join(", ")})`;
     }
 }
 
