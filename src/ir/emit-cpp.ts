@@ -50,7 +50,21 @@ import type {
     IrUnaryOperator,
 } from "./model.js";
 import { refuse } from "./refusal.js";
-import { engineCallName, unview, type EngineFacts } from "./engine.js";
+import {
+    engineCallName,
+    generationValue,
+    unview,
+    type EngineFacts,
+} from "./engine.js";
+import {
+    CANCELS,
+    SCHEDULERS,
+    engineCancelCpp,
+    engineIntervalCpp,
+    engineTimeout,
+    engineTimeoutCpp,
+} from "../compiler/schedulers.js";
+import { startContinuationHead } from "../compiler/engine-lifecycle.js";
 import type { EngineEmission, EngineOperand } from "./emit-engine.js";
 import { walker, walkFunction } from "./walk.js";
 
@@ -1364,11 +1378,41 @@ class ProgramEmitter {
                 ? [this.declaration(statement.local, undefined)]
                 : [],
         );
+        const spelled = (statements: readonly IrStatement[]): string[] =>
+            statements.flatMap((statement) => this.statement(statement, scope));
+        const start = block.statements.findIndex(
+            (statement) =>
+                statement.kind === "expression" &&
+                engineCallName(statement.value) === "startEngine",
+        );
+        const engineLocal = this.engineProgram?.facts.engineLocal;
+        if (start < 0 || !engineLocal)
+            return [...cells, ...spelled(block.statements)];
+        // `startEngine` runs the frame loop: what follows it runs after the
+        // first frame, registered before it (`startContinuationHead`). What
+        // follows an enclosing block would run after the loop ends.
+        if (block !== scope.function.body)
+            refuse(
+                block.statements[start]!.kind === "expression"
+                    ? block.statements[start].value.node
+                    : scope.function.declaration,
+                "A startEngine inside a nested block is not spelled yet.",
+            );
+        const after = block.statements.slice(start + 1);
         return [
             ...cells,
-            ...block.statements.flatMap((statement) =>
-                this.statement(statement, scope),
-            ),
+            ...spelled(block.statements.slice(0, start)),
+            ...(after.length > 0
+                ? [
+                      startContinuationHead(
+                          this.engineReference(engineLocal, scope),
+                          "[&]",
+                      ),
+                      ...indent(spelled(after)),
+                      "});",
+                  ]
+                : []),
+            ...spelled([block.statements[start]!]),
         ];
     }
 
@@ -3424,6 +3468,13 @@ class ProgramEmitter {
                 const engineName = engineCallName(expression);
                 if (engineName !== undefined)
                     return this.engineCall(engineName, expression, scope);
+                const timer = this.engineTimer(
+                    callee.name,
+                    expression.arguments,
+                    scope,
+                    node,
+                );
+                if (timer) return timer;
                 return this.intrinsicCall(
                     callee.name,
                     callee.receiver && this.operand(callee.receiver, scope),
@@ -3935,15 +3986,81 @@ class ProgramEmitter {
         };
     }
 
-    /** A library operation, spelled by its row of `IR_INTRINSICS`. */
+    /**
+     * A timer of an engine program: on the engine's queues, as the entry
+     * compiler runs it (`engineTimeout` and the engine calls of
+     * schedulers.ts); undefined for another call, or without an engine,
+     * where the realm's event loop runs timers.
+     */
+    private engineTimer(
+        name: string,
+        args: readonly IrArgument[],
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled | undefined {
+        const engineLocal = this.engineProgram?.facts.engineLocal;
+        const cancel = CANCELS.get(name);
+        const kind = cancel ?? SCHEDULERS.get(name);
+        if (!engineLocal || (kind !== "timeout" && kind !== "interval"))
+            return undefined;
+        const engine = this.engineReference(engineLocal, scope);
+        return this.intrinsicCall(
+            name,
+            undefined,
+            args,
+            scope,
+            node,
+            (call, spelling) => {
+                const operands = call.arguments;
+                if (
+                    operands.some((operand) => operand.spread) ||
+                    operands.length !== (cancel ? 1 : 2)
+                )
+                    spelling.refuse(
+                        `${name} on an engine takes ${cancel ? "a timer's id" : "a callback and a delay"}.`,
+                    );
+                if (cancel)
+                    return {
+                        cpp: engineCancelCpp(
+                            kind,
+                            engine,
+                            spelling.number(operands[0]!),
+                        ),
+                        held: "void",
+                    };
+                const callback = `bbl::ir::task_callback(${spelling.convert(operands[0]!, "value")})`;
+                if (kind === "interval")
+                    return {
+                        cpp: engineIntervalCpp(
+                            engine,
+                            callback,
+                            spelling.number(operands[1]!),
+                        ),
+                        held: "number",
+                    };
+                const delay = generationValue(args[1]!.value);
+                const timeout = engineTimeout(
+                    typeof delay === "number" ? delay : undefined,
+                );
+                if (timeout.kind === "refused")
+                    return refuse(args[1]!.value.node, timeout.message);
+                return {
+                    cpp: engineTimeoutCpp(timeout, engine, callback),
+                    held: timeout.kind === "timer" ? "number" : "void",
+                };
+            },
+        );
+    }
+
+    /** A library operation, spelled by `speller` (its row of `IR_INTRINSICS`). */
     private intrinsicCall(
         name: string,
         receiver: Operand | undefined,
         args: readonly IrArgument[],
         scope: Scope,
         node: ts.Node,
+        speller = IR_INTRINSICS.get(name),
     ): Spelled {
-        const speller = IR_INTRINSICS.get(name);
         if (!speller)
             return refuse(
                 node,

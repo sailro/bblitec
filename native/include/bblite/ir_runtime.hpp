@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -915,20 +916,25 @@ template <typename Numbers, typename BigInts>
 }
 
 /**
- * A frame callback the engine runs each frame (`onBeforeRender`'s): the
- * program's function value, called with the frame's delta in milliseconds.
+ * A program's function value the engine calls back with `Args`, as values.
  * It traces the function, so the callbacks holding it keep its closure alive.
  */
-struct FrameCallback {
+template <typename... Args> struct ProgramCallback {
     Value function;
-    void operator()(double delta_ms) const {
-        static_cast<void>(call(function, Value(), Array<Value>{Value(delta_ms)}));
+    void operator()(Args... arguments) const {
+        static_cast<void>(call(function, Value(), Array<Value>{Value(arguments)...}));
     }
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
 };
 
+/** A frame callback (`onBeforeRender`'s): called each frame with its delta in milliseconds. */
 [[nodiscard]] inline js::Callback<void(double)> frame_callback(Value function) {
-    return js::Callback<void(double)>(FrameCallback{std::move(function)});
+    return js::Callback<void(double)>(ProgramCallback<double>{std::move(function)});
+}
+
+/** A timer's task on the engine's queues: called with no argument. */
+[[nodiscard]] inline std::function<void()> task_callback(Value function) {
+    return ProgramCallback<>{std::move(function)};
 }
 
 /** The function value a read of a class method yields: one per method, so it keeps one identity. */

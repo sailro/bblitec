@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import type ts from "typescript";
 import { compileSource } from "../src/compiler.js";
+import { CompileError } from "../src/compiler/compile-error.js";
 import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
@@ -428,4 +429,58 @@ main().catch(console.error);
             lines.includes(expected),
             `missing line:\n${expected}\nin:\n${cpp}`,
         );
+});
+
+test("runs an engine program's timers on the engine's queues, as the entry compiler does", () => {
+    const source = (delay: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createDirectionalLight, registerScene,
+} from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([0, -1, 0]);
+    addToScene(scene, light);
+    await registerScene(scene);
+    await startEngine(engine);
+    let ticks = 0;
+    const interval = setInterval(() => {
+        ticks += 1;
+    }, 400);
+    setTimeout(() => clearInterval(interval), ${delay});
+    setTimeout(() => {
+        light.diffuse = [1, 0, 0];
+    }, 0);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("1000"), {
+        fileName: "engine-timers.ts",
+    });
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        "bbl::set_interval(l1_engine, bbl::ir::task_callback(",
+        "static_cast<void>(bbl::set_timeout(l1_engine, bbl::ir::task_callback(",
+        "static_cast<void>(bbl::defer_callback(l1_engine, bbl::ir::task_callback(",
+        "bbl::clear_interval((*stored_engine), ",
+    ])
+        assert.ok(
+            lines.some((line) => line.includes(expected)),
+            `missing:\n${expected}\nin:\n${cpp}`,
+        );
+    // A delay known only at run time is a realm's timer, which an engine has not.
+    assert.throws(
+        () =>
+            compileIrSource(source("ticks"), {
+                fileName: "engine-timers.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "setTimeout delay must be a generation-known finite non-negative number.",
+    );
 });
