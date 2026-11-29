@@ -181,6 +181,10 @@ function expression(value: IrExpression): string {
             return `local(${localName(value.local)})`;
         case "this":
             return "this";
+        case "global":
+            return `global(${value.name})`;
+        case "class":
+            return `class(${className(value.class)})`;
         case "property":
             return `property${value.optional ? "?" : ""}(${expression(value.object)}, ${value.name})`;
         case "element":

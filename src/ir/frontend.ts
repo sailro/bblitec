@@ -396,7 +396,16 @@ class Frontend {
         const parent = this.current;
         parent.pending.push(() => {
             const state = this.state(ir, parent);
-            if (owner && !ts.isArrowFunction(declaration))
+            // A function other than an arrow reads its own `this`; a static
+            // method's is the class it is called on, which its direct call
+            // does not pass.
+            if (
+                !ts.isArrowFunction(declaration) &&
+                !(
+                    ts.isMethodDeclaration(declaration) &&
+                    isStaticMember(declaration)
+                )
+            )
                 this.thisStates.set(declaration, state);
             this.within(state, () => this.functionBody(declaration, ir));
             this.finish(state);
@@ -1316,6 +1325,15 @@ class Frontend {
     /** The program class an expression names (`Point` in `Point.origin`), if it names one. */
     private namedClass(expression: ts.Expression): IrClass | undefined {
         const node = unwrapExpression(expression);
+        if (node.kind === ts.SyntaxKind.ThisKeyword) {
+            const member = thisMember(node);
+            return member &&
+                ts.isPropertyDeclaration(member) &&
+                isStaticMember(member) &&
+                ts.isClassLike(member.parent)
+                ? this.classesByDeclaration.get(member.parent)
+                : undefined;
+        }
         if (!ts.isIdentifier(node)) return undefined;
         const declaration = resolvedSymbol(
             this.checker,
@@ -1480,10 +1498,17 @@ class Frontend {
                 libraryGlobal(this.checker, node) ?? "",
             );
             if (number !== undefined) return this.constant(node, number);
-            this.fail(node, "a library global read as a value", node.text);
+            const name = libraryGlobal(this.checker, node);
+            if (name === undefined)
+                this.fail(
+                    node,
+                    "a library binding that is no global",
+                    node.text,
+                );
+            return this.at(node, { kind: "global", name });
         }
-        if (declaration && ts.isClassLike(declaration))
-            this.fail(node, "a class read as a value", node.text);
+        const irClass = this.namedClass(node);
+        if (irClass) return this.at(node, { kind: "class", class: irClass });
         if (declaration && ts.isSourceFile(declaration))
             this.fail(node, "a namespace import", node.text);
         if (declaration && ts.isEnumDeclaration(declaration))
@@ -1503,8 +1528,20 @@ class Frontend {
 
     private thisExpression(node: ts.Node): IrExpression {
         const member = thisMember(node);
-        const owner = member && this.thisStates.get(member);
-        if (!owner) this.fail(node, "`this` outside a class instance member");
+        if (!member) this.fail(node, "`this` at a module's top level");
+        // A static initializer's `this` is its class.
+        if (
+            ts.isPropertyDeclaration(member) &&
+            isStaticMember(member) &&
+            ts.isClassLike(member.parent)
+        ) {
+            const irClass = this.classesByDeclaration.get(member.parent);
+            if (!irClass)
+                this.fail(node, "a class used before its declaration");
+            return this.at(node, { kind: "class", class: irClass });
+        }
+        const owner = this.thisStates.get(member);
+        if (!owner) this.fail(node, "`this` in a static method");
         if (owner === this.current) return this.at(node, { kind: "this" });
         if (!owner.thisLocal) {
             const local: IrLocal = {
@@ -1619,11 +1656,10 @@ class Frontend {
         if (number !== undefined) return this.constant(node, number);
         const library = libraryStaticMember(this.checker, node);
         if (library)
-            this.fail(
-                node,
-                "a library static read",
-                `${library.owner}.${library.name}`,
-            );
+            return this.at(node, {
+                kind: "global",
+                name: `${library.owner}.${library.name}`,
+            });
         const member = members(node);
         const irClass = this.namedClass(node.expression);
         if (irClass) {

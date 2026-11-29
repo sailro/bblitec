@@ -281,6 +281,29 @@ function id(v: number): number { return v; }
     );
 });
 
+test("reads library globals, classes and receivers as values", () => {
+    assertLines(
+        lowered(`class Box {
+    static readonly size = 4;
+    static readonly half = this.size / 2;
+}
+const e: unknown = new Box();
+const checks = [e instanceof Error, e instanceof Box, [1, 0].filter(Boolean).length, Number.isFinite];
+const counter = { n: 0, bump(): number { const add = () => ++this.n; return add(); } };
+function scaled(this: { n: number }, by: number): number { return this.n * by; }
+counter.bump();
+`),
+        [
+            "  declare Box.half#1 = binary(/, local(Box.size#0), constant(2))",
+            "  declare checks#3 = array(binary(instanceof, local(e#2), global(Error)), binary(instanceof, local(e#2), class(Box:c0)), property(call(intrinsic(Array.prototype.filter, array(constant(1), constant(0))), global(Boolean)), length), global(Number.isFinite))",
+            "function bump@3() -> number",
+            "  declare this#7 = this",
+            "  return update(prefix ++, property(local(this#7), n))",
+            "  return binary(*, property(this, n), local(by#5))",
+        ],
+    );
+});
+
 test("lowers async functions and awaits, the entry's top-level await included", () => {
     assertLines(
         lowered(`async function load(): Promise<number> {
@@ -407,7 +430,7 @@ test("refuses what it does not lower, at the construct's site", () => {
             1,
             1,
         ],
-        ["const t = this;", "`this` outside a class instance member", 1, 11],
+        ["const t = this;", "`this` at a module's top level", 1, 11],
         [
             "const fs: (() => number)[] = [];\nfor (let i = 0; i < 2; i++) fs.push(() => i);",
             "a closure capturing a per-iteration `for` binding",
@@ -421,10 +444,10 @@ test("refuses what it does not lower, at the construct's site", () => {
             1,
         ],
         [
-            "const e: unknown = 1;\nconst b = e instanceof Error;",
-            "a library global read as a value",
-            2,
-            24,
+            "class A {\n    static n = 1;\n    static m(): number { return this.n; }\n}",
+            "`this` in a static method",
+            3,
+            33,
         ],
         [
             'import { createEngine } from "@babylonjs/lite";\nvoid createEngine;',

@@ -287,6 +287,8 @@ function walker(visit: (expression: IrExpression) => void): {
             case "constant":
             case "local":
             case "this":
+            case "global":
+            case "class":
             case "closure":
                 break;
         }
@@ -1333,6 +1335,16 @@ class ProgramEmitter {
                         "`this` outside a method is not spelled.",
                     );
                 return { cpp: "self", held: "value" };
+            case "global":
+                return refuse(
+                    node,
+                    `The library global ${expression.name} read as a value is not spelled yet.`,
+                );
+            case "class":
+                return refuse(
+                    node,
+                    "A class read as a value is not spelled yet.",
+                );
             case "property":
                 return this.optional(
                     expression.optional,

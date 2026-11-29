@@ -232,7 +232,23 @@ export type IrExpression = IrNode &
                   number | string | boolean | bigint | null | undefined;
           }
         | { readonly kind: "local"; readonly local: IrLocal }
+        /**
+         * The function's `this`: in a class's method or constructor its
+         * instance; in another function other than an arrow, the receiver
+         * its call passes (`o` in `o.m()`, undefined in a plain call).
+         */
         | { readonly kind: "this" }
+        /**
+         * A library or platform global, or a static member of one, read as
+         * a value, by its qualified name: `Error` in `e instanceof Error`,
+         * `Number` in `xs.map(Number)`, `Number.isFinite`, `Object.prototype`.
+         */
+        | { readonly kind: "global"; readonly name: string }
+        /**
+         * A program class read as a value, its constructor: `C` in
+         * `x instanceof C` or `const K = C`, `this` in a static initializer.
+         */
+        | { readonly kind: "class"; readonly class: IrClass }
         | {
               readonly kind: "property";
               readonly object: IrExpression;
