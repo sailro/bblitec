@@ -344,10 +344,15 @@ export type IrRepresentation =
       }
     | { readonly kind: "dynamic" };
 
-/** A value whose storage the analysis decides. */
+/**
+ * A value whose storage the analysis decides. A function stands for itself
+ * as a value: its `function` representation gives its parameters and the
+ * result its definition returns.
+ */
 export type IrStored =
     | IrExpression
     | IrLocal
+    | IrFunction
     | { readonly layout: IrLayout; readonly field: IrField };
 
 /** What the whole-program storage analysis decided, which emission spells. */

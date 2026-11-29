@@ -544,11 +544,25 @@ export function analyzeStorage(
         "layout" in value && "field" in value
             ? fields.get(`${value.layout.id}.${value.field.name}`)
             : nodes.get(value);
-    const storedType = (value: IrStored): ts.Type =>
-        "layout" in value && "field" in value ? value.field.type : value.type;
 
     return {
-        representation: (value) => representationOf(checker, storedType(value)),
+        representation: (value) => {
+            if ("body" in value)
+                return {
+                    kind: "function",
+                    parameters: value.parameters.map((parameter) =>
+                        representationOf(checker, parameter.local.type),
+                    ),
+                    result: representationOf(checker, value.returnType),
+                    absent: "none",
+                };
+            return representationOf(
+                checker,
+                "layout" in value && "field" in value
+                    ? value.field.type
+                    : value.type,
+            );
+        },
         layouts: (value) =>
             [...(storedNode(value)?.values ?? [])]
                 .filter(isLayout)
