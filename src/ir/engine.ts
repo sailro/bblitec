@@ -474,49 +474,50 @@ function dropUnreachedFunctions(
     program: IrProgram,
     dropped: IrExpression,
 ): void {
-    const referenced =
-        (visit: (each: IrExpression) => void) => (expression: IrExpression) => {
-            if (expression.kind === "closure") visit(expression);
-            if (
-                expression.kind === "call" &&
-                expression.callee.kind === "function"
-            )
-                visit(expression);
-        };
-    const functionOf = (expression: IrExpression): IrFunction | undefined =>
-        expression.kind === "closure"
-            ? expression.function
-            : expression.kind === "call" &&
-                expression.callee.kind === "function"
-              ? expression.callee.function
-              : undefined;
-    const reach = (from: IrFunction[], seen: Set<IrFunction>): void => {
-        for (let fn = from.pop(); fn; fn = from.pop()) {
-            if (seen.has(fn)) continue;
-            seen.add(fn);
-            walkFunction(
-                fn,
-                referenced((expression) => {
-                    const target = functionOf(expression);
-                    if (target) from.push(target);
-                }),
-            );
-        }
-    };
-    const kept = new Set<IrFunction>();
-    reach([program.entry], kept);
+    const kept = reachedFunctions([program.entry]);
     const handlers: IrFunction[] = [];
-    walker(
-        referenced((expression) => {
-            const target = functionOf(expression);
-            if (target) handlers.push(target);
-        }),
-    ).expression(dropped);
-    const gone = new Set<IrFunction>();
-    reach(handlers, gone);
+    walker((expression) => {
+        const target = referencedFunction(expression);
+        if (target) handlers.push(target);
+    }).expression(dropped);
+    const gone = reachedFunctions(handlers);
     program.functions = program.functions.filter(
         (fn) => kept.has(fn) || !gone.has(fn),
     );
+}
+
+/** The function a call by name or a closure references, if it is one. */
+export function referencedFunction(
+    expression: IrExpression,
+): IrFunction | undefined {
+    return expression.kind === "closure"
+        ? expression.function
+        : expression.kind === "call" && expression.callee.kind === "function"
+          ? expression.callee.function
+          : undefined;
+}
+
+/**
+ * The functions `roots` reach, themselves included, through the calls by
+ * name and the closures their bodies hold, the expressions `skipped`
+ * answers for aside.
+ */
+export function reachedFunctions(
+    roots: Iterable<IrFunction>,
+    skipped?: (expression: IrExpression) => boolean,
+): Set<IrFunction> {
+    const reached = new Set<IrFunction>();
+    const pending = [...roots];
+    for (let fn = pending.pop(); fn; fn = pending.pop()) {
+        if (reached.has(fn)) continue;
+        reached.add(fn);
+        walkFunction(fn, (expression) => {
+            if (skipped?.(expression)) return;
+            const target = referencedFunction(expression);
+            if (target && !reached.has(target)) pending.push(target);
+        });
+    }
+    return reached;
 }
 
 /** Whether anything but `call` reaches `fn`: another call, a closure of it. */

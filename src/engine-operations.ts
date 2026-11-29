@@ -12,7 +12,10 @@
 import type { EngineObjectKind } from "./compiler/data-types/handles.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
 import { solidTextureFileCpp } from "./compiler/pbr-texture-slots.js";
-import { sprite2DLayerDefaults } from "./lowering/pinned-factory-defaults.js";
+import {
+    billboardSystemDefaults,
+    sprite2DLayerDefaults,
+} from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
 import {
     lightKindFacts,
@@ -427,21 +430,7 @@ export function sprite2DPropsFromBag(
 ): string {
     const lanes = (name: string, arity: number) => {
         const field = bag.field?.(name);
-        if (!field) return undefined;
-        const elements = field.elements?.();
-        if (elements) {
-            if (elements.length !== arity)
-                field.fail(
-                    `Sprite option '${name}' expects a ${arity}-element tuple.`,
-                );
-            return elements.map((lane) => `static_cast<double>(${lane.cpp})`);
-        }
-        return (
-            field.lanes?.(arity) ??
-            field.fail(
-                `Sprite option '${name}' expects a ${arity}-element tuple.`,
-            )
-        );
+        return field && bagLanes(field, name, arity);
     };
     const number = (name: string) => {
         const field = bag.field?.(name);
@@ -578,6 +567,226 @@ function spriteRendererOptionsFromBag(options: SpelledField): string {
             reader: "{}",
         },
     );
+}
+
+/** One billboard sprite prop: its native field, and a vector's lanes and type. */
+export type BillboardOption = {
+    field: string;
+} & (
+    | {
+          kind: "vector";
+          arity: number;
+          cpp: string;
+      }
+    | { kind: "number" | "boolean" }
+);
+
+/** The billboard sprite props the pinned writer reads. */
+export const billboardOptions: ReadonlyMap<string, BillboardOption> = new Map<
+    string,
+    BillboardOption
+>([
+    [
+        "position",
+        {
+            kind: "vector",
+            field: "position",
+            arity: 3,
+            cpp: "bbl::Vec3d",
+        },
+    ],
+    [
+        "sizeWorld",
+        {
+            kind: "vector",
+            field: "size_world",
+            arity: 2,
+            cpp: "bbl::Vec2d",
+        },
+    ],
+    [
+        "pivot",
+        {
+            kind: "vector",
+            field: "pivot",
+            arity: 2,
+            cpp: "bbl::Vec2d",
+        },
+    ],
+    [
+        "color",
+        {
+            kind: "vector",
+            field: "color",
+            arity: 4,
+            cpp: "bbl::Vec4d",
+        },
+    ],
+    ["frame", { kind: "number", field: "frame" }],
+    ["rotation", { kind: "number", field: "rotation" }],
+    ["flipX", { kind: "boolean", field: "flip_x" }],
+    ["flipY", { kind: "boolean", field: "flip_y" }],
+    ["visible", { kind: "boolean", field: "visible" }],
+]);
+
+/**
+ * `bbl::BillboardSystemOptions`, an unnamed field taking the pin's default;
+ * the blend and the custom shader come resolved.
+ */
+export interface BillboardSystemSpelling {
+    capacity?: string;
+    blend: string;
+    opacity?: string;
+    visible?: string;
+    order?: string;
+    alphaCutoff?: string;
+    program: string;
+    textures: string;
+    textureNames: string;
+}
+
+/**
+ * `bbl::create_billboard_system`: a facing system, or one locked to
+ * `axis` (the raw axis, which the pin normalises in the factory). The
+ * options are a full C++20 designated initializer, so a renamed or
+ * reordered header field fails the build; the second-pass blend is the
+ * node-particle enabler's arm and stays empty here.
+ */
+export function billboardSystemCreationCpp(
+    engine: string,
+    atlas: string,
+    axis: string | undefined,
+    options: string,
+): string {
+    const defaults = billboardSystemDefaults();
+    return (
+        `bbl::create_billboard_system(${engine}, ` +
+        `${atlas}, bbl::BillboardOrientation::` +
+        `${axis === undefined ? "facing" : "axis_locked"}, ` +
+        `${axis ?? `bbl::Vec3d{${defaults.facingAxis.map(doubleLiteral).join(", ")}}`}, ` +
+        `${options})`
+    );
+}
+
+export function billboardSystemOptionsCpp(
+    options: BillboardSystemSpelling,
+): string {
+    const defaults = billboardSystemDefaults();
+    return (
+        `bbl::BillboardSystemOptions{` +
+        `.capacity = ${options.capacity ?? floatLiteral(defaults.capacity)}, ` +
+        `.blend = ${options.blend}, ` +
+        `.opacity = ${options.opacity ?? floatLiteral(defaults.opacity)}, ` +
+        `.visible = ${options.visible ?? String(defaults.visible)}, ` +
+        `.order = ${options.order ?? "0.0"}, ` +
+        `.has_order = ${options.order === undefined ? "false" : "true"}, ` +
+        `.alpha_cutoff = ${options.alphaCutoff ?? "0.0f"}, ` +
+        `.has_alpha_cutoff = ${options.alphaCutoff === undefined ? "false" : "true"}, ` +
+        `.custom_shader = ${options.program}, ` +
+        `.custom_textures = ${options.textures}, ` +
+        `.custom_texture_names = ${options.textureNames}, ` +
+        `.add_pass_blend = bbl::SpriteBlendDescriptor{}}`
+    );
+}
+
+/** One `BillboardSpriteProps` patch, each field spelled at its native precision; absent when unnamed. */
+export interface BillboardPropsSpelling {
+    position?: readonly string[];
+    sizeWorld?: readonly string[];
+    frame?: string;
+    rotation?: string;
+    pivot?: readonly string[];
+    color?: readonly string[];
+    flipX?: string;
+    flipY?: string;
+    visible?: string;
+}
+
+/**
+ * `bbl::BillboardSpriteProps`: each field a value and whether the caller
+ * named it (an add defaults an unnamed one, an update keeps the slot's).
+ */
+export function billboardPropsStructCpp(props: BillboardPropsSpelling): string {
+    const named = (value: string | undefined, fallback: string) =>
+        `${value ?? fallback}, ${value === undefined ? "false" : "true"}`;
+    const lanes = (value: readonly string[] | undefined, fallback: string) =>
+        `${value ? value.join(", ") : fallback}}, ${value ? "true" : "false"}`;
+    return (
+        `bbl::BillboardSpriteProps{` +
+        `bbl::Vec3d{${props.position ? props.position.join(", ") : "0.0, 0.0, 0.0"}}, ` +
+        `bbl::Vec2d{${lanes(props.sizeWorld, "0.0f, 0.0f")}, ` +
+        `${named(props.frame, "0.0f")}, ` +
+        `${named(props.rotation, "0.0f")}, ` +
+        `bbl::Vec2d{${lanes(props.pivot, "0.0f, 0.0f")}, ` +
+        `bbl::Vec4d{${lanes(props.color, "1.0f, 1.0f, 1.0f, 1.0f")}, ` +
+        `${named(props.flipX, "false")}, ` +
+        `${named(props.flipY, "false")}, ` +
+        `${named(props.visible, "true")}, ` +
+        `${props.position ? "true" : "false"}}`
+    );
+}
+
+/** The lanes of a tuple-valued bag field: an array literal's, or the emitter's of an array value. */
+function bagLanes(
+    field: SpelledField,
+    name: string,
+    arity: number,
+): readonly string[] {
+    const elements = field.elements?.();
+    if (elements) {
+        if (elements.length !== arity)
+            field.fail(`Option '${name}' expects a ${arity}-element tuple.`);
+        return elements.map((lane) => `static_cast<double>(${lane.cpp})`);
+    }
+    return (
+        field.lanes?.(arity) ??
+        field.fail(`Option '${name}' expects a ${arity}-element tuple.`)
+    );
+}
+
+/** `BillboardSpriteProps` for an add from an options bag spelled at run time. */
+function billboardPropsFromBag(props: SpelledField, operation: string): string {
+    if (!props.names)
+        return props.fail(
+            "Billboard props are spelled from an object literal only.",
+        );
+    for (const name of props.names)
+        if (!billboardOptions.has(name))
+            props.fail(`Billboard sprite option '${name}' is not lowered.`);
+    const vector = (name: string) => {
+        const field = props.field?.(name);
+        const option = billboardOptions.get(name);
+        return field && option?.kind === "vector"
+            ? bagLanes(field, name, option.arity)
+            : undefined;
+    };
+    const number = (name: string) => {
+        const field = props.field?.(name);
+        return field && `static_cast<double>(${field.cpp})`;
+    };
+    const flag = (name: string) => props.field?.(name)?.cpp;
+    const position = vector("position");
+    const sizeWorld = vector("sizeWorld");
+    if (!position) props.fail(`${operation}: position required.`);
+    if (!sizeWorld) props.fail(`${operation}: sizeWorld required.`);
+    const pivot = vector("pivot");
+    const color = vector("color");
+    const frame = number("frame");
+    const rotation = number("rotation");
+    const flipX = flag("flipX");
+    const flipY = flag("flipY");
+    const visible = flag("visible");
+    return billboardPropsStructCpp({
+        ...(position ? { position } : {}),
+        ...(sizeWorld ? { sizeWorld } : {}),
+        ...(frame === undefined ? {} : { frame }),
+        ...(rotation === undefined ? {} : { rotation }),
+        ...(pivot ? { pivot } : {}),
+        ...(color ? { color } : {}),
+        ...(flipX === undefined ? {} : { flipX }),
+        ...(flipY === undefined ? {} : { flipY }),
+        ...(visible === undefined ? {} : { visible }),
+    });
 }
 
 /** `registerScene(scene)`: the program's registration wrapper, which the entry defines. */
@@ -969,6 +1178,63 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [renderer]) =>
             `bbl::register_sprite_renderer(${engine}, ${renderer})`,
+        synchronous: true,
+    },
+    /** Its options, known at generation, as `billboardSystemCreationCpp` spells them. */
+    createFacingBillboardSystem: {
+        features: ["sprite:billboard"],
+        parameters: [handle("sprite-atlas"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [atlas, options]) =>
+            billboardSystemCreationCpp(
+                engine,
+                atlas ?? "",
+                undefined,
+                options ?? "",
+            ),
+        result: "billboard-system",
+        synchronous: true,
+    },
+    createAxisLockedBillboardSystem: {
+        features: ["sprite:billboard", "sprite:billboard-axis-locked"],
+        parameters: [
+            handle("sprite-atlas"),
+            { kind: "vec3", precision: "double" },
+            { kind: "prepared" },
+        ],
+        required: 3,
+        spell: (engine, [atlas, axis, options]) =>
+            billboardSystemCreationCpp(
+                engine,
+                atlas ?? "",
+                axis ?? "",
+                options ?? "",
+            ),
+        result: "billboard-system",
+        synchronous: true,
+    },
+    addBillboardSpriteIndex: {
+        features: ["sprite:billboard"],
+        parameters: [
+            handle("billboard-system"),
+            {
+                kind: "bag",
+                spell: (props) =>
+                    billboardPropsFromBag(props, "addBillboardSpriteIndex"),
+            },
+        ],
+        required: 2,
+        spell: (engine, [system, props]) =>
+            `bbl::add_billboard_sprite_index(${engine}, ${system}, ${props})`,
+        synchronous: true,
+    },
+    /** A billboard system draws in the scene renderer's pass, which even a scene of billboards alone needs. */
+    addBillboardSystemToScene: {
+        features: ["sprite:billboard", "renderer:scene"],
+        parameters: [handle("scene"), handle("billboard-system")],
+        required: 2,
+        spell: (_engine, [scene, system]) =>
+            `bbl::add_billboard_system(${scene}, ${system})`,
         synchronous: true,
     },
     onBeforeRender: {

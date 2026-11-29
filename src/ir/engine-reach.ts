@@ -22,6 +22,7 @@ import {
     nodeMaterialCreation,
     recordMeshMaterial,
     sprite2DLayerOptionsCpp,
+    billboardSystemOptionsCpp,
     recordSceneLight,
 } from "../engine-operations.js";
 import {
@@ -29,6 +30,7 @@ import {
     generationValue,
     engineConstantName,
     generationDocument,
+    reachedFunctions,
     unsettledAwait,
     unview,
     UNKNOWN_AT_GENERATION,
@@ -63,6 +65,7 @@ import {
 } from "../compiler/intrinsics/sprite.js";
 import { spriteAtlasAssetSource } from "../executed-module-assets.js";
 import {
+    billboardSystemDefaults,
     loadSpriteAtlasDefaults,
     sprite2DLayerDefaults,
 } from "../lowering/pinned-factory-defaults.js";
@@ -599,6 +602,21 @@ export function engineReach(
                 sceneManifest.recordPureSpriteVertex();
                 return undefined;
             }
+            case "createFacingBillboardSystem":
+            case "createAxisLockedBillboardSystem": {
+                const options = argument(
+                    call,
+                    name === "createAxisLockedBillboardSystem" ? 2 : 1,
+                );
+                if (!options)
+                    return refuse(
+                        call.node,
+                        `${name} without options is not reached yet.`,
+                    );
+                prepared.set(options, billboardSystemOptions(options, name));
+                sceneManifest.recordPlainSpriteProgram("billboard");
+                return undefined;
+            }
             case "loadSpriteAtlas": {
                 const source = argument(call, 1);
                 const options = argument(call, 2);
@@ -973,37 +991,13 @@ function sprite2DLayerOptions(value: IrExpression): {
     readonly depth: string;
 } {
     const site = value.node;
-    const object = unview(value);
-    if (object.kind !== "object")
-        return refuse(
-            site,
-            "createSprite2DLayer's options are an object literal here.",
-        );
     const fail = (message: string): never => refuse(site, message);
-    // The blend mode names one of the pin's descriptor exports; every other
-    // option is a value generation knows.
-    let blend: string | undefined;
-    const known: Record<string, GenerationValue> = {};
-    for (const [index, field] of object.layout.fields.entries()) {
-        const part = object.fields[index];
-        if (!part) continue;
-        if (field.name === "blendMode") {
-            const name = engineConstantName(part);
-            blend =
-                name === undefined
-                    ? fail(
-                          "createSprite2DLayer's blendMode names a pinned descriptor here.",
-                      )
-                    : blendModeCpp("sprite", name, fail);
-            continue;
-        }
-        const knownPart = generationValue(part);
-        if (knownPart === UNKNOWN_AT_GENERATION)
-            return fail(
-                `createSprite2DLayer's ${field.name} is not a value generation knows here.`,
-            );
-        known[field.name] = knownPart;
-    }
+    const { known, blend } = spriteFactoryOptions(
+        value,
+        "createSprite2DLayer",
+        "sprite",
+        ["capacity", "opacity", "visible", "order", "depth", "layerZ", "pivot"],
+    );
     const number = (
         name: "capacity" | "opacity" | "order" | "layerZ",
         precision: "float" | "double",
@@ -1019,20 +1013,6 @@ function sprite2DLayerOptions(value: IrExpression): {
                     : doubleLiteral(field),
         };
     };
-    for (const name of Object.keys(known))
-        if (
-            ![
-                "capacity",
-                "opacity",
-                "visible",
-                "order",
-                "depth",
-                "layerZ",
-                "pivot",
-                "blendMode",
-            ].includes(name)
-        )
-            fail(`createSprite2DLayer's '${name}' is not reached yet.`);
     const visible = known.visible;
     if (visible !== undefined && typeof visible !== "boolean")
         fail("createSprite2DLayer's visible takes a boolean.");
@@ -1064,6 +1044,97 @@ function sprite2DLayerOptions(value: IrExpression): {
         textureNames: "{}",
     });
     return { cpp, depth };
+}
+
+/**
+ * A sprite or billboard factory's options: a `blendMode` naming one of
+ * the pin's `family` descriptor exports, and the `names` options as
+ * values generation knows; any other option refuses.
+ */
+function spriteFactoryOptions(
+    value: IrExpression,
+    operation: string,
+    family: "sprite" | "billboard",
+    names: readonly string[],
+): { known: Record<string, GenerationValue>; blend?: string } {
+    const site = value.node;
+    const object = unview(value);
+    if (object.kind !== "object")
+        return refuse(
+            site,
+            `${operation}'s options are an object literal here.`,
+        );
+    const fail = (message: string): never => refuse(site, message);
+    let blend: string | undefined;
+    const known: Record<string, GenerationValue> = {};
+    for (const [index, field] of object.layout.fields.entries()) {
+        const part = object.fields[index];
+        if (!part) continue;
+        if (field.name === "blendMode") {
+            const name = engineConstantName(part);
+            blend =
+                name === undefined
+                    ? fail(
+                          `${operation}'s blendMode names a pinned descriptor here.`,
+                      )
+                    : blendModeCpp(family, name, fail);
+            continue;
+        }
+        if (!names.includes(field.name))
+            fail(`${operation}'s '${field.name}' is not reached yet.`);
+        const knownPart = generationValue(part);
+        if (knownPart === UNKNOWN_AT_GENERATION)
+            return fail(
+                `${operation}'s ${field.name} is not a value generation knows here.`,
+            );
+        known[field.name] = knownPart;
+    }
+    return { known, ...(blend === undefined ? {} : { blend }) };
+}
+
+/**
+ * A billboard system factory's options struct from options generation
+ * knows, over the pin's defaults; a custom shader refuses.
+ */
+function billboardSystemOptions(
+    value: IrExpression,
+    operation: string,
+): string {
+    const site = value.node;
+    const fail = (message: string): never => refuse(site, message);
+    const { known, blend } = spriteFactoryOptions(
+        value,
+        operation,
+        "billboard",
+        ["capacity", "opacity", "visible", "order", "alphaCutoff"],
+    );
+    const number = (name: "capacity" | "opacity" | "order" | "alphaCutoff") => {
+        const field = known[name];
+        if (field === undefined) return {};
+        if (typeof field !== "number")
+            return fail(`${operation}'s ${name} takes a number.`);
+        return { [name]: floatLiteral(field) };
+    };
+    const visible = known.visible;
+    if (visible !== undefined && typeof visible !== "boolean")
+        fail(`${operation}'s visible takes a boolean.`);
+    return billboardSystemOptionsCpp({
+        ...number("capacity"),
+        blend:
+            blend ??
+            pinnedDefaultBlendCpp(
+                "billboard",
+                billboardSystemDefaults().blendMode,
+                fail,
+            ),
+        ...number("opacity"),
+        ...(typeof visible === "boolean" ? { visible: String(visible) } : {}),
+        ...number("order"),
+        ...number("alphaCutoff"),
+        program: "0u",
+        textures: "{}",
+        textureNames: "{}",
+    });
 }
 
 /** `loadSpriteAtlas`'s options, as generation knows them; refuses others. */
@@ -1235,25 +1306,12 @@ function absorbedFunctions(
         walker((expression) => {
             inPrepared.add(expression);
         }).expression(argument);
-    const live = new Set<IrFunction>();
-    const pending = program.functions.filter(
-        (fn) => fn === program.entry || fn.owner !== undefined,
+    const live = reachedFunctions(
+        program.functions.filter(
+            (fn) => fn === program.entry || fn.owner !== undefined,
+        ),
+        (expression) => inPrepared.has(expression),
     );
-    for (let fn = pending.pop(); fn; fn = pending.pop()) {
-        if (live.has(fn)) continue;
-        live.add(fn);
-        walkFunction(fn, (expression) => {
-            if (inPrepared.has(expression)) return;
-            const referenced =
-                expression.kind === "closure"
-                    ? expression.function
-                    : expression.kind === "call" &&
-                        expression.callee.kind === "function"
-                      ? expression.callee.function
-                      : undefined;
-            if (referenced && !live.has(referenced)) pending.push(referenced);
-        });
-    }
     return new Set(program.functions.filter((fn) => !live.has(fn)));
 }
 

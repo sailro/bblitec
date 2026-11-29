@@ -18,6 +18,11 @@ import {
     ENGINE_OPERATIONS,
     sprite2DLayerOptionsCpp,
     sprite2DPropsStructCpp,
+    billboardOptions,
+    billboardPropsStructCpp,
+    billboardSystemCreationCpp,
+    billboardSystemOptionsCpp,
+    type BillboardSystemSpelling,
     SPRITE_CLEAR_COLOR_DEFAULT,
     spriteClearColorCpp,
     spriteRendererOptionsCpp,
@@ -48,11 +53,7 @@ import {
     numberField,
     type HitRecordContext,
 } from "./hit-record.js";
-import {
-    doubleLiteral,
-    floatLiteral,
-    stringLiteral,
-} from "../../cpp-literals.js";
+import { stringLiteral } from "../../cpp-literals.js";
 import {
     billboardSystemDefaults,
     loadSpriteAtlasDefaults,
@@ -406,16 +407,6 @@ function pixelsSamplerOptions(
     return { cpp: cpp ? `, ${cpp}` : "", named };
 }
 
-function numberOption(
-    options: Value | undefined,
-    name: string,
-    fallback: string,
-    precision: "float" | "double",
-): string {
-    const value = property(options, name);
-    return value ? `static_cast<${precision}>(${value.cpp})` : fallback;
-}
-
 /**
  * One `Sprite2DProps`, as the pinned writer reads it.
  *
@@ -542,61 +533,6 @@ function tupleOption(
     );
 }
 
-type BillboardOption = {
-    field: string;
-} & (
-    | {
-          kind: "vector";
-          arity: number;
-          cpp: string;
-      }
-    | { kind: "number" | "boolean" }
-);
-
-const billboardOptions = new Map<string, BillboardOption>([
-    [
-        "position",
-        {
-            kind: "vector",
-            field: "position",
-            arity: 3,
-            cpp: "bbl::Vec3d",
-        },
-    ],
-    [
-        "sizeWorld",
-        {
-            kind: "vector",
-            field: "size_world",
-            arity: 2,
-            cpp: "bbl::Vec2d",
-        },
-    ],
-    [
-        "pivot",
-        {
-            kind: "vector",
-            field: "pivot",
-            arity: 2,
-            cpp: "bbl::Vec2d",
-        },
-    ],
-    [
-        "color",
-        {
-            kind: "vector",
-            field: "color",
-            arity: 4,
-            cpp: "bbl::Vec4d",
-        },
-    ],
-    ["frame", { kind: "number", field: "frame" }],
-    ["rotation", { kind: "number", field: "rotation" }],
-    ["flipX", { kind: "boolean", field: "flip_x" }],
-    ["flipY", { kind: "boolean", field: "flip_y" }],
-    ["visible", { kind: "boolean", field: "visible" }],
-]);
-
 /**
  * One billboard instance patch, shared by the index add, the stable-handle
  * add, and the update. Adds require position and size; updates preserve
@@ -641,20 +577,19 @@ function billboardPropsCpp(
     const flipX = property(props, "flipX");
     const flipY = property(props, "flipY");
     const visible = property(props, "visible");
-    return (
-        `bbl::BillboardSpriteProps{` +
-        `bbl::Vec3d{${position ? position.join(", ") : "0.0, 0.0, 0.0"}}, ` +
-        `bbl::Vec2d{${sizeWorld ? sizeWorld.join(", ") : "0.0f, 0.0f"}}, ` +
-        `${sizeWorld ? "true" : "false"}, ` +
-        `${frame ? `static_cast<double>(${frame.cpp})` : "0.0f"}, ${frame ? "true" : "false"}, ` +
-        `${rotation ? `static_cast<double>(${rotation.cpp})` : "0.0f"}, ${rotation ? "true" : "false"}, ` +
-        `bbl::Vec2d{${pivot ? pivot.join(", ") : "0.0f, 0.0f"}}, ${pivot ? "true" : "false"}, ` +
-        `bbl::Vec4d{${color ? color.join(", ") : "1.0f, 1.0f, 1.0f, 1.0f"}}, ${color ? "true" : "false"}, ` +
-        `${flipX?.cpp ?? "false"}, ${flipX ? "true" : "false"}, ` +
-        `${flipY?.cpp ?? "false"}, ${flipY ? "true" : "false"}, ` +
-        `${visible?.cpp ?? "true"}, ${visible ? "true" : "false"}, ` +
-        `${position ? "true" : "false"}}`
-    );
+    return billboardPropsStructCpp({
+        ...(position ? { position } : {}),
+        ...(sizeWorld ? { sizeWorld } : {}),
+        ...(frame ? { frame: `static_cast<double>(${frame.cpp})` } : {}),
+        ...(rotation
+            ? { rotation: `static_cast<double>(${rotation.cpp})` }
+            : {}),
+        ...(pivot ? { pivot } : {}),
+        ...(color ? { color } : {}),
+        ...(flipX ? { flipX: flipX.cpp } : {}),
+        ...(flipY ? { flipY: flipY.cpp } : {}),
+        ...(visible ? { visible: visible.cpp } : {}),
+    });
 }
 
 /** Snapshot a retained scratch record at each add/update, preserving absent fields. */
@@ -1855,42 +1790,40 @@ function compileCreateFacingBillboardSystem(
     // than recomputed at the call site.
     const axisCpp = locked
         ? context.compileVec3(argumentAt(call, 1), "double")
-        : `bbl::Vec3d{${defaults.facingAxis.map(doubleLiteral).join(", ")}}`;
+        : undefined;
     const engineCpp = context.engineFor(atlas, call);
-    context.reachFeature("sprite:billboard", call);
-    if (locked) {
-        context.reachFeature("sprite:billboard-axis-locked", call);
-    }
+    const operation = ENGINE_OPERATIONS[importedName];
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
+    const present = (
+        name: "capacity" | "opacity" | "order" | "alphaCutoff",
+    ): Partial<BillboardSystemSpelling> => {
+        const value = property(options, name);
+        return value ? { [name]: `static_cast<float>(${value.cpp})` } : {};
+    };
+    const visible = property(options, "visible");
+    // resolveAlphaCutoff and the order default both follow the
+    // descriptor's own depth mode, so they are resolved beside it
+    // rather than from the name at this call site.
+    const systemOptions = billboardSystemOptionsCpp({
+        ...present("capacity"),
+        blend: blendCpp,
+        ...present("opacity"),
+        ...(visible ? { visible: visible.cpp } : {}),
+        ...present("order"),
+        ...present("alphaCutoff"),
+        program: custom.program,
+        textures: custom.textures,
+        textureNames: custom.textureNames,
+    });
     return {
         kind: "billboard-system",
-        // The record is spelled as a full C++20 designated
-        // initializer: each value pairs to its field by name (a
-        // renamed or reordered header field fails the build
-        // instead of silently shifting a positional list), and
-        // every member is stated so none rides a header default
-        // this call site never wrote. The unnamed options carry
-        // the pinned factory defaults; the second-pass blend is
-        // the node-particle enabler's arm and stays empty here.
-        cpp:
-            `bbl::create_billboard_system(${engineCpp}, ` +
-            `${atlas.cpp}, bbl::BillboardOrientation::` +
-            `${locked ? "axis_locked" : "facing"}, ${axisCpp}, ` +
-            `bbl::BillboardSystemOptions{` +
-            `.capacity = ${numberOption(options, "capacity", floatLiteral(defaults.capacity), "float")}, ` +
-            `.blend = ${blendCpp}, ` +
-            `.opacity = ${numberOption(options, "opacity", floatLiteral(defaults.opacity), "float")}, ` +
-            `.visible = ${property(options, "visible")?.cpp ?? String(defaults.visible)}, ` +
-            `.order = ${numberOption(options, "order", "0.0", "float")}, ` +
-            `.has_order = ${property(options, "order") ? "true" : "false"}, ` +
-            // resolveAlphaCutoff and the order default both follow
-            // the descriptor's own depth mode, so they are resolved
-            // beside it rather than from the name at this call site.
-            `.alpha_cutoff = ${numberOption(options, "alphaCutoff", "0.0f", "float")}, ` +
-            `.has_alpha_cutoff = ${property(options, "alphaCutoff") ? "true" : "false"}, ` +
-            `.custom_shader = ${custom.program}, ` +
-            `.custom_textures = ${custom.textures}, ` +
-            `.custom_texture_names = ${custom.textureNames}, ` +
-            `.add_pass_blend = bbl::SpriteBlendDescriptor{}})`,
+        cpp: billboardSystemCreationCpp(
+            engineCpp,
+            atlas.cpp,
+            axisCpp,
+            systemOptions,
+        ),
         engineCpp,
     };
 }
@@ -1909,13 +1842,14 @@ function compileAddBillboardSpriteIndex(
         "addBillboardSpriteIndex",
     );
     const engineCpp = context.engineFor(system, call);
-    context.reachFeature("sprite:billboard", call);
+    for (const feature of ENGINE_OPERATIONS.addBillboardSpriteIndex.features)
+        context.reachFeature(feature, call);
     return {
         kind: "number",
-        cpp:
-            `bbl::add_billboard_sprite_index(${engineCpp}, ` +
-            `${system.cpp}, ` +
-            `${props})`,
+        cpp: ENGINE_OPERATIONS.addBillboardSpriteIndex.spell(engineCpp, [
+            system.cpp,
+            props,
+        ]),
         engineCpp,
     };
 }
@@ -2364,15 +2298,11 @@ function compileAddBillboardSystemToScene(
     context.expectKind(scene, "scene", argumentAt(call, 0));
     const system = context.compileValue(argumentAt(call, 1));
     context.expectKind(system, "billboard-system", argumentAt(call, 1));
-    context.reachFeature("sprite:billboard", call);
-    // A billboard system is a scene renderable: it draws inside the
-    // scene renderer's own pass, against its camera and depth. A
-    // scene of nothing but billboards still needs that pass, the way
-    // a render target does.
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS.addBillboardSystemToScene.features)
+        context.reachFeature(feature, call);
     context.emit({
         kind: "expression",
-        code: `bbl::add_billboard_system(${scene.cpp}, ${system.cpp});`,
+        code: `${ENGINE_OPERATIONS.addBillboardSystemToScene.spell(scene.cpp, [scene.cpp, system.cpp])};`,
     });
     return { kind: "void", cpp: "" };
 }
