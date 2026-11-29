@@ -1,5 +1,9 @@
 import { EmissionSet, EmissionMap } from "./emission-transaction.js";
-import { someAnalysisNode, sourceFileNodes } from "./analysis-walk.js";
+import {
+    firstNodeFrom,
+    someAnalysisNode,
+    sourceFileNodes,
+} from "./analysis-walk.js";
 import type { LoweringServices } from "./lowering-services.js";
 import ts from "typescript";
 import { countedLoopShape, stepsUpByOne } from "./counted-loops.js";
@@ -917,18 +921,6 @@ export function sharedFunctionHasCallEffects(
     return constructs || reachesOpaqueCallee(context, body);
 }
 
-/** The index of the first of position-ordered `nodes` starting at or after `pos`. */
-function firstNodeFrom(nodes: readonly ts.Node[], pos: number): number {
-    let low = 0;
-    let high = nodes.length;
-    while (low < high) {
-        const middle = (low + high) >>> 1;
-        if (nodes[middle]!.pos < pos) low = middle + 1;
-        else high = middle;
-    }
-    return low;
-}
-
 /** @unjournaled Syntax answers: the nodes that can run once a statement begins, by statement (by file for a whole file). */
 const nodesRunningFrom = new WeakMap<ts.Node, ReadonlySet<ts.Node>>();
 
@@ -1038,78 +1030,74 @@ export function loopBoundMayChange(
             return nodes;
         })();
     return dependencies.some((identifier) =>
-        aliasedMutationScan(
-            identifier,
-            (name) => context.symbols.valueSymbol(name),
-            {
-                aliasingInitializer: (initializer, scan) => {
-                    if (arrayContents)
-                        return scan.namesAlias(unwrapExpression(initializer));
-                    const root = rootIdentifier(initializer);
-                    if (!root || !scan.namesAlias(root)) return false;
-                    const type = context.checker.getTypeAtLocation(initializer);
-                    return (
-                        (type.flags &
-                            (ts.TypeFlags.Object |
-                                ts.TypeFlags.Intersection |
-                                ts.TypeFlags.Union)) !==
-                        0
-                    );
-                },
-                reached,
-                programAliases: arrayContents
-                    ? "loop-bound-contents"
-                    : "loop-bound-object",
-                mutates: (node, scan) => {
-                    const namesAlias = (expression: ts.Expression): boolean => {
-                        if (arrayContents) {
-                            const target = unwrapExpression(expression);
-                            return (
-                                scan.namesAlias(target) ||
-                                ((ts.isElementAccessExpression(target) ||
-                                    (ts.isPropertyAccessExpression(target) &&
-                                        target.name.text === "length")) &&
-                                    scan.namesAlias(
-                                        unwrapExpression(target.expression),
-                                    ))
-                            );
-                        }
-                        const root = rootIdentifier(expression);
-                        return root !== undefined && scan.namesAlias(root);
-                    };
-                    return (
-                        writesThroughTrackedRoot(node, namesAlias, {
-                            checker: context.checker,
-                            ...(arrayLength
-                                ? {
-                                      mutatesVia: (method: string) =>
-                                          resizingArrayMethods.has(method),
-                                  }
-                                : arrayContents
-                                  ? {
-                                        mutatesVia: (method: string) =>
-                                            mutatingArrayMethods.has(method),
-                                    }
-                                  : {}),
-                        }) ||
-                        (ts.isCallExpression(node) &&
-                            node.arguments.some(
-                                (argument, index) =>
-                                    (arrayContents
-                                        ? scan.namesAlias(
-                                              unwrapExpression(argument),
-                                          )
-                                        : namesAlias(argument)) &&
-                                    !callArgumentIsReadOnly(
-                                        context.checker,
-                                        node,
-                                        index,
-                                    ),
-                            ))
-                    );
-                },
+        aliasedMutationScan(identifier, context.symbols, {
+            aliasingInitializer: (initializer, scan) => {
+                if (arrayContents)
+                    return scan.namesAlias(unwrapExpression(initializer));
+                const root = rootIdentifier(initializer);
+                if (!root || !scan.namesAlias(root)) return false;
+                const type = context.checker.getTypeAtLocation(initializer);
+                return (
+                    (type.flags &
+                        (ts.TypeFlags.Object |
+                            ts.TypeFlags.Intersection |
+                            ts.TypeFlags.Union)) !==
+                    0
+                );
             },
-        ),
+            reached,
+            programAliases: arrayContents
+                ? "loop-bound-contents"
+                : "loop-bound-object",
+            mutates: (node, scan) => {
+                const namesAlias = (expression: ts.Expression): boolean => {
+                    if (arrayContents) {
+                        const target = unwrapExpression(expression);
+                        return (
+                            scan.namesAlias(target) ||
+                            ((ts.isElementAccessExpression(target) ||
+                                (ts.isPropertyAccessExpression(target) &&
+                                    target.name.text === "length")) &&
+                                scan.namesAlias(
+                                    unwrapExpression(target.expression),
+                                ))
+                        );
+                    }
+                    const root = rootIdentifier(expression);
+                    return root !== undefined && scan.namesAlias(root);
+                };
+                return (
+                    writesThroughTrackedRoot(node, namesAlias, {
+                        checker: context.checker,
+                        ...(arrayLength
+                            ? {
+                                  mutatesVia: (method: string) =>
+                                      resizingArrayMethods.has(method),
+                              }
+                            : arrayContents
+                              ? {
+                                    mutatesVia: (method: string) =>
+                                        mutatingArrayMethods.has(method),
+                                }
+                              : {}),
+                    }) ||
+                    (ts.isCallExpression(node) &&
+                        node.arguments.some(
+                            (argument, index) =>
+                                (arrayContents
+                                    ? scan.namesAlias(
+                                          unwrapExpression(argument),
+                                      )
+                                    : namesAlias(argument)) &&
+                                !callArgumentIsReadOnly(
+                                    context.checker,
+                                    node,
+                                    index,
+                                ),
+                        ))
+                );
+            },
+        }),
     );
 }
 

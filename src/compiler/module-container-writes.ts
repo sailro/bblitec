@@ -26,6 +26,7 @@ import {
 import {
     isMemberAccess,
     plainDataMembers,
+    preorder,
     rootExpression,
     unwrapExpression,
     variableKind,
@@ -158,22 +159,31 @@ function moduleContainerOccurrences(
     if (!byFile) containerOccurrences.set(checker, (byFile = new WeakMap()));
     let occurrences = byFile.get(file);
     if (occurrences) return occurrences;
-    const found = new Map<ts.Symbol, ts.Node[]>();
-    const add = (symbol: ts.Symbol | undefined, node: ts.Node): void => {
-        if (!symbol) return;
-        const nodes = found.get(symbol);
-        if (nodes) nodes.push(node);
-        else found.set(symbol, [node]);
-    };
+    // A namespace member is found by its namespace's type, which no name
+    // index holds: one walk finds them.
+    const members = new Map<ts.Symbol, ts.Node[]>();
     forEachAnalysisNode(file, (node) => {
-        if (ts.isIdentifier(node)) add(symbols.valueSymbol(node), node);
-        else if (
-            (ts.isPropertyAccessExpression(node) ||
-                ts.isElementAccessExpression(node)) &&
-            isModuleNamespace(checker, node.expression)
+        if (
+            !(
+                ts.isPropertyAccessExpression(node) ||
+                ts.isElementAccessExpression(node)
+            ) ||
+            !isModuleNamespace(checker, node.expression)
         )
-            add(namespaceExport(checker, node), node);
+            return;
+        const symbol = namespaceExport(checker, node);
+        if (!symbol) return;
+        const nodes = members.get(symbol);
+        if (nodes) nodes.push(node);
+        else members.set(symbol, [node]);
     });
+    const names = symbols.valueSymbolNames(file);
+    const found = new Map<ts.Symbol, readonly ts.Node[]>(names);
+    for (const [symbol, nodes] of members)
+        found.set(
+            symbol,
+            [...(names.get(symbol) ?? []), ...nodes].sort(preorder),
+        );
     byFile.set(file, (occurrences = found));
     return occurrences;
 }
@@ -516,88 +526,84 @@ function writesThroughBinding(
                 return false;
         }
     };
-    return aliasedMutationScan(
-        name,
-        (identifier) => symbols.valueSymbol(identifier),
-        {
-            files: {
-                initial: initialFiles,
-                referencing: (aliased) =>
-                    moduleContainerReferenceFiles(
-                        program,
-                        checker,
-                        symbols,
-                        aliased,
-                    ),
-            },
-            aliasingInitializer: mentions,
-            aliasingMember: (source, _leaf, scan) => mentions(source, scan),
-            aliasingIteration: (source, _leaf, scan) => mentions(source, scan),
-            // A named helper can return a container holding the identity;
-            // its callers, importing files included, are followed.
-            aliasingReturn: mentions,
-            // Every write below names the constant or an alias in the node
-            // it accepts (`names`, `mentions`), and none adds an alias.
-            occurrences: (file) =>
-                moduleContainerOccurrences(file, checker, symbols),
-            mutates: (node, scan) =>
-                (scalarRecord &&
-                    ts.isExpression(node) &&
-                    names(scan, node) &&
-                    scalarRecordEscapes(node, scan)) ||
-                // The alias walk can stop at a getter's scalar result,
-                // but evaluating that getter may still mutate its owner.
-                ((ts.isPropertyAccessExpression(node) ||
-                    ts.isElementAccessExpression(node)) &&
-                    memberAccessors(checker, node, "get").length > 0 &&
-                    mentions(node.expression, scan) &&
-                    evaluationOrder.writesStorage(node)) ||
-                writesThroughTrackedRoot(
-                    node,
-                    // Assigning a name, the binding's own included and an
-                    // export through its namespace, rebinds it (`isRebound`'s
-                    // question); the object it held is unchanged.
-                    (target, via) => {
-                        const written = identityUnwrap(checker, target);
-                        return (
-                            !(
-                                via === "assignment" &&
-                                namesBinding(checker, written)
-                            ) && names(scan, written)
-                        );
-                    },
-                    {
-                        checker,
-                        typed: true,
-                        sourceFiles: program.getSourceFiles(),
-                    },
-                ) ||
-                (ts.isCallExpression(node) &&
-                    node.arguments.some(
-                        (argument, index) =>
-                            mentions(argument, scan) &&
-                            !callArgumentIsReadOnly(
-                                checker,
-                                node,
-                                index,
-                                "refused",
-                            ) &&
-                            writesArgument(scan, node, index),
-                    )) ||
-                // The constant, or a member of it, kept past the call
-                // (a construction, a storing call) is written through
-                // its new owner; a kept function writes only what its own
-                // body, which the walk reads, writes. A binding the call
-                // initializes is that owner as an alias the walk follows.
-                (!initializesAlias(node, scan) &&
-                    keptArguments(checker, node).some(
-                        (argument) =>
-                            callSignatures(
-                                checker,
-                                checker.getTypeAtLocation(argument),
-                                "exact",
-                            ).length === 0 && mentions(argument, scan),
-                    )),
+    return aliasedMutationScan(name, symbols, {
+        files: {
+            initial: initialFiles,
+            referencing: (aliased) =>
+                moduleContainerReferenceFiles(
+                    program,
+                    checker,
+                    symbols,
+                    aliased,
+                ),
         },
-    );
+        aliasingInitializer: mentions,
+        aliasingMember: (source, _leaf, scan) => mentions(source, scan),
+        aliasingIteration: (source, _leaf, scan) => mentions(source, scan),
+        // A named helper can return a container holding the identity;
+        // its callers, importing files included, are followed.
+        aliasingReturn: mentions,
+        // Every write below names the constant or an alias in the node
+        // it accepts (`names`, `mentions`), and none adds an alias.
+        occurrences: (file) =>
+            moduleContainerOccurrences(file, checker, symbols),
+        mutates: (node, scan) =>
+            (scalarRecord &&
+                ts.isExpression(node) &&
+                names(scan, node) &&
+                scalarRecordEscapes(node, scan)) ||
+            // The alias walk can stop at a getter's scalar result,
+            // but evaluating that getter may still mutate its owner.
+            ((ts.isPropertyAccessExpression(node) ||
+                ts.isElementAccessExpression(node)) &&
+                memberAccessors(checker, node, "get").length > 0 &&
+                mentions(node.expression, scan) &&
+                evaluationOrder.writesStorage(node)) ||
+            writesThroughTrackedRoot(
+                node,
+                // Assigning a name, the binding's own included and an
+                // export through its namespace, rebinds it (`isRebound`'s
+                // question); the object it held is unchanged.
+                (target, via) => {
+                    const written = identityUnwrap(checker, target);
+                    return (
+                        !(
+                            via === "assignment" &&
+                            namesBinding(checker, written)
+                        ) && names(scan, written)
+                    );
+                },
+                {
+                    checker,
+                    typed: true,
+                    sourceFiles: program.getSourceFiles(),
+                },
+            ) ||
+            (ts.isCallExpression(node) &&
+                node.arguments.some(
+                    (argument, index) =>
+                        mentions(argument, scan) &&
+                        !callArgumentIsReadOnly(
+                            checker,
+                            node,
+                            index,
+                            "refused",
+                        ) &&
+                        writesArgument(scan, node, index),
+                )) ||
+            // The constant, or a member of it, kept past the call
+            // (a construction, a storing call) is written through
+            // its new owner; a kept function writes only what its own
+            // body, which the walk reads, writes. A binding the call
+            // initializes is that owner as an alias the walk follows.
+            (!initializesAlias(node, scan) &&
+                keptArguments(checker, node).some(
+                    (argument) =>
+                        callSignatures(
+                            checker,
+                            checker.getTypeAtLocation(argument),
+                            "exact",
+                        ).length === 0 && mentions(argument, scan),
+                )),
+    });
 }

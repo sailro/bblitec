@@ -1972,7 +1972,7 @@ export class BindingScopes {
         for (const scope of this.variableScopes)
             for (const [symbol, binding] of scope)
                 if (
-                    heldCollections(binding.value).some((held) => {
+                    this.factIndex.heldCollections(binding).some((held) => {
                         const heldOwner = held.staticElementsOwner ?? held;
                         return (
                             heldOwner === owner ||
@@ -1994,7 +1994,6 @@ export class BindingScopes {
         body: ts.Node,
         visitor: (value: Value, elementsUnchanged: boolean) => void,
     ): void {
-        const visited = new Set<ts.Symbol>();
         let entry: RepeatedBodyEntry | undefined;
         const mayChange = (
             bound: ts.Identifier,
@@ -2021,10 +2020,13 @@ export class BindingScopes {
             }
             return changed;
         };
+        // Each name's innermost binding; the outermost scope's names shadow
+        // nothing. The index answers for the values a visit changed.
+        const visited = new Set<ts.Symbol>();
         for (let index = this.variableScopes.length - 1; index >= 0; index--) {
             for (const [symbol, binding] of this.variableScopes[index]!) {
                 if (visited.has(symbol)) continue;
-                visited.add(symbol);
+                if (index > 0) visited.add(symbol);
                 const declaration = symbol.valueDeclaration;
                 if (
                     !declaration ||
@@ -2036,7 +2038,7 @@ export class BindingScopes {
                     !ts.isIdentifier(declaration.name)
                 )
                     continue;
-                const collections = heldCollections(binding.value);
+                const collections = this.factIndex.heldCollections(binding);
                 if (collections.length && mayChange(declaration.name)) {
                     // Mutating an existing handle's properties keeps the array's
                     // membership and its common resource family unchanged.
@@ -3831,38 +3833,6 @@ export function sceneNodeVectorProperties(
             } satisfies Value,
         ]),
     );
-}
-
-const NO_COLLECTIONS: readonly Value[] = [];
-
-function holdsCollection(value: Value): boolean {
-    return Boolean(
-        value.collectionCardinality ||
-        value.staticElements ||
-        value.staticElementsOwner,
-    );
-}
-
-/**
- * The collections a value holds: itself, then through its record
- * properties in order, each value once.
- */
-function heldCollections(value: Value): readonly Value[] {
-    if (!value.recordProperties)
-        return holdsCollection(value) ? [value] : NO_COLLECTIONS;
-    const collections: Value[] = [];
-    const seen = new Set<Value>();
-    const visit = (current: Value): void => {
-        if (seen.has(current)) return;
-        seen.add(current);
-        if (holdsCollection(current)) collections.push(current);
-        const properties = current.recordProperties;
-        if (properties)
-            for (const key in properties)
-                if (Object.hasOwn(properties, key)) visit(properties[key]!);
-    };
-    visit(value);
-    return collections;
 }
 
 /**

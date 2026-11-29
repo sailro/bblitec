@@ -56,6 +56,15 @@ export function isCameraExpression(
     );
 }
 
+/** The camera scalars a write versions the camera through (`cameraScalarWrite`). */
+export const CAMERA_SCALAR_WRITES: readonly string[] = [
+    "alpha",
+    "beta",
+    "radius",
+    "_yaw",
+    "_pitch",
+];
+
 /** Resolve only an actual camera or its retained observable object. The
  * owner's handle is evaluated before the RHS, including a rebinding RHS. */
 export function cameraNumberWrite(
@@ -76,12 +85,7 @@ export function cameraNumberWrite(
     let vector: Value["cameraVector"];
     let field: string | undefined;
     if (isCameraExpression(context, ownerExpression)) {
-        if (
-            !["alpha", "beta", "radius", "_yaw", "_pitch"].includes(
-                left.name.text,
-            )
-        )
-            return undefined;
+        if (!CAMERA_SCALAR_WRITES.includes(left.name.text)) return undefined;
         field = cameraRecordField(left.name.text);
         if (!field) return undefined;
         camera = context.compileValue(ownerExpression);

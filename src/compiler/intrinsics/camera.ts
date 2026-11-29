@@ -188,11 +188,14 @@ export function compileCameraIntrinsic(
             const scene = context.compileValue(argumentAt(call, 0));
             context.expectKind(scene, "scene", argumentAt(call, 0));
             const engine = context.requireEngine(scene, call);
-            context.reachFeature("camera:arc-rotate", call);
-            context.reachFeature("camera:default", call);
+            for (const feature of ENGINE_OPERATIONS.createDefaultCamera
+                .features)
+                context.reachFeature(feature, call);
             return {
                 kind: "camera",
-                cpp: `bbl::create_default_camera(` + `${engine}, ${scene.cpp})`,
+                cpp: ENGINE_OPERATIONS.createDefaultCamera.spell(engine, [
+                    scene.cpp,
+                ]),
                 engineCpp: engine,
                 cameraKind: "arc-rotate",
             };

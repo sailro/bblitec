@@ -10,7 +10,7 @@ import type {
     CompileResult,
     Feature,
 } from "../compiler/types.js";
-import { compiledWindow } from "../compiler/window-options.js";
+import { entryOptions, type EntryOptions } from "../compiler/entry-options.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { sceneRegistrationDefinition } from "../engine-operations.js";
 import { emitProgram, type EngineProgram } from "./emit-cpp.js";
@@ -18,7 +18,7 @@ import { engineEmission } from "./emit-engine.js";
 import { engineReach } from "./engine-reach.js";
 import { engineStage, type EngineFacts } from "./engine.js";
 import { lowerProgram } from "./frontend.js";
-import type { IrProgram, IrStorage } from "./model.js";
+import type { IrExpression, IrProgram, IrStorage } from "./model.js";
 import { analyzeStorage } from "./storage.js";
 
 /** An entry through the IR pipeline before spelling: its program, storage, and result parts. */
@@ -30,22 +30,29 @@ export interface IrCompilation {
     readonly parts: Omit<CompileResultParts, "render">;
     /** The program's local files (`CompileManifest.inputs`). */
     readonly inputs: string[];
+    /** Its name, window, search, deployment and asset reads, resolved. */
+    readonly options: EntryOptions;
+    /** The spellings the engine reach prepared for engine operations' arguments. */
+    readonly prepared: ReadonlyMap<IrExpression, string>;
 }
 
 /**
- * The compile options the IR pipeline takes: those it follows (the entry's
- * name, its window), and those only a construct it does not lower yet
- * reads, which refuses at its site: the deployment's public URL and
- * public directory (asset URLs and files), the page's search (reads of
- * `location.search`). Any other option refuses.
+ * The compile options the IR pipeline takes, those `entryOptions`
+ * resolves: the entry's name, its window, its asset reads and deployment
+ * (asset URLs and files), its page's search, which only a construct the
+ * pipeline does not lower yet reads (`location.search`, `import.meta`),
+ * refusing at its site. Any other option refuses.
  */
 const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
     "fileName",
     "title",
     "width",
     "height",
+    "readAssetBytes",
     "publicUrl",
     "publicDir",
+    "siteUrl",
+    "environment",
     "search",
     "initialSearch",
 ]);
@@ -60,19 +67,12 @@ export function lowerIrSource(
     source: string,
     options: CompileOptions = {},
 ): IrCompilation {
-    // An empty deployment environment is none.
-    const { environment, ...others } = options;
-    const refused = [
-        ...(environment && Object.keys(environment).length > 0
-            ? ["environment"]
-            : []),
-        ...Object.entries(others)
-            .filter(
-                ([option, value]) =>
-                    value !== undefined && !TAKEN_OPTIONS.has(option),
-            )
-            .map(([option]) => option),
-    ];
+    const refused = Object.entries(options)
+        .filter(
+            ([option, value]) =>
+                value !== undefined && !TAKEN_OPTIONS.has(option),
+        )
+        .map(([option]) => option);
     if (refused.length > 0)
         throw new Error(
             `The IR pipeline does not compile with the '${refused.join("', '")}' option yet.`,
@@ -85,7 +85,8 @@ export function lowerIrSource(
     const ir = lowerProgram(program, checker, sourceFile);
     // What generation knows of the browser host and the engine.
     const facts = engineStage(ir, checker);
-    const reach = engineReach(ir, facts, sourceFile, fileName);
+    const resolved = entryOptions(options, fileName);
+    const reach = engineReach(ir, facts, sourceFile, resolved);
     return {
         ir,
         facts,
@@ -98,10 +99,12 @@ export function lowerIrSource(
                     reach.adaptations(features),
                 ),
             source: fileName,
-            assets: [],
-            assetPayloads: new Map(),
+            assets: [...reach.assets.values()],
+            assetPayloads: reach.assetPayloads,
         },
         inputs: localFiles,
+        options: resolved,
+        prepared: reach.prepared,
     };
 }
 
@@ -117,7 +120,6 @@ export function compileIrSource(
     options: CompileOptions = {},
 ): CompileResult {
     const lowered = lowerIrSource(source, options);
-    const window = compiledWindow(options);
     const result = projectCompileResult({
         ...lowered.parts,
         render: (features) => {
@@ -125,7 +127,7 @@ export function compileIrSource(
                 lowered.ir,
                 lowered.storage,
                 lowered.facts.engine
-                    ? engineProgram(lowered.facts, window, features)
+                    ? engineProgram(lowered, features)
                     : undefined,
             );
             return {
@@ -143,19 +145,20 @@ export function compileIrSource(
 
 /** What emission takes of an engine program: its facts, its window, the frame its features select. */
 function engineProgram(
-    facts: EngineFacts,
-    window: ReturnType<typeof compiledWindow>,
+    lowered: IrCompilation,
     features: readonly Feature[],
 ): EngineProgram {
     const registration = sceneRegistrationDefinition();
+    const window = lowered.options;
     return {
-        facts,
+        facts: lowered.facts,
         emission: (engineCpp) =>
             engineEmission({
                 title: stringLiteral(window.title),
                 width: window.width,
                 height: window.height,
                 engine: engineCpp,
+                prepared: lowered.prepared,
             }),
         frame: {
             head: [

@@ -1,3 +1,4 @@
+import { assetPathCpp } from "../assets.js";
 import { writable } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
 import type ts from "typescript";
@@ -93,7 +94,7 @@ function packetExpression(
         `data:application/json;base64,${Buffer.from(payload).toString("base64")}`,
         "binary",
     );
-    return `bbl::load_local_cubemap(bbl::asset_path(${context.cppString(asset.output)}), {${state.environments.map((environment) => environment.cpp).join(", ")}})`;
+    return `bbl::load_local_cubemap(${assetPathCpp(asset.output)}, {${state.environments.map((environment) => environment.cpp).join(", ")}})`;
 }
 
 export function compileLocalCubemapIntrinsic(

@@ -1,4 +1,7 @@
-import { EmissionMutationObserver } from "./emission-transaction.js";
+import {
+    EmissionMutationObserver,
+    emissionTarget,
+} from "./emission-transaction.js";
 import type { Value, VariableBinding } from "./types.js";
 
 type Input =
@@ -18,9 +21,27 @@ interface Node {
     children: Set<Node>;
     parents: Set<Node>;
     keys: object[];
+    /** A binding's held collections (`heldCollections`), kept until a node they were read from changes. */
+    held: readonly Value[] | undefined;
+    /**
+     * What a kept answer read of this node: a value's own collection fact
+     * and record properties; any change of another node read.
+     */
+    read: { holds: boolean; properties: object | undefined } | undefined;
 }
 
-/** A derived alias index over the live binding graph; writes and rollback update only changed edges. */
+const NO_COLLECTIONS: readonly Value[] = [];
+
+/** Whether a value is a collection: it carries a cardinality or its elements. */
+function holdsCollection(value: Value): boolean {
+    return Boolean(
+        value.collectionCardinality ||
+        value.staticElements ||
+        value.staticElementsOwner,
+    );
+}
+
+/** A derived alias and collection index over the live binding graph; writes and rollback update only changed edges. */
 export class ScopedValueIndex {
     /** @unjournaled Derived from observed values; mutations and rollback queue edge refreshes. */
     private readonly observer = new EmissionMutationObserver();
@@ -32,6 +53,55 @@ export class ScopedValueIndex {
 
     constructor(scopes: readonly ReadonlyMap<unknown, VariableBinding>[]) {
         this.root = this.node({ kind: "scopes", value: scopes });
+    }
+
+    /**
+     * The collections a scope binding's value holds: the value itself, then
+     * through its record properties in key order, each value once; a
+     * collection's elements are its own. Kept until a node read changes.
+     */
+    public heldCollections(binding: VariableBinding): readonly Value[] {
+        this.refresh();
+        const node = this.indexed(binding);
+        if (node.held) return node.held;
+        const collections: Value[] = [];
+        const seen = new Set<Value>();
+        const visit = (value: Value): void => {
+            if (seen.has(value)) return;
+            seen.add(value);
+            const holds = holdsCollection(value);
+            const properties = value.recordProperties;
+            this.indexed(value).read = { holds, properties };
+            if (holds) collections.push(value);
+            if (!properties) return;
+            this.indexed(properties).read = { holds: false, properties };
+            for (const key in properties)
+                if (Object.hasOwn(properties, key)) visit(properties[key]!);
+        };
+        visit(binding.value);
+        node.read = { holds: false, properties: undefined };
+        return (node.held = collections.length ? collections : NO_COLLECTIONS);
+    }
+
+    private indexed(value: object): Node {
+        const node = this.nodes.get(emissionTarget(value));
+        if (!node)
+            throw new Error("A scope value is outside the scoped value index.");
+        return node;
+    }
+
+    /**
+     * Forget the answers read from `node` and from every node holding it,
+     * up to the nodes no answer read.
+     */
+    private unsettle(node: Node): void {
+        const pending = [node];
+        for (let current = pending.pop(); current; current = pending.pop()) {
+            if (!current.read) continue;
+            current.read = undefined;
+            current.held = undefined;
+            pending.push(...current.parents);
+        }
     }
 
     public matching(keys: readonly (object | undefined)[]): Set<Value> {
@@ -54,6 +124,8 @@ export class ScopedValueIndex {
                 children: new Set(),
                 parents: new Set(),
                 keys: [],
+                held: undefined,
+                read: undefined,
             };
             this.nodes.set(target, node);
             this.update(node, new Set());
@@ -153,9 +225,22 @@ export class ScopedValueIndex {
             }
         for (const child of next) child.parents.add(node);
         node.children = next;
+        // A value write that leaves its collection fact and record
+        // properties as an answer read them changes no answer.
+        const { read } = node;
+        if (
+            read &&
+            !(
+                node.input.kind === "value" &&
+                read.holds === holdsCollection(node.input.value) &&
+                read.properties === node.input.value.recordProperties
+            )
+        )
+            this.unsettle(node);
     }
 
     private refresh(): void {
+        if (!this.observer.hasChanges()) return;
         const removed = new Set<Node>();
         for (const target of this.observer.takeChanges()) {
             const node = this.nodes.get(target);

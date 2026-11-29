@@ -31,21 +31,33 @@ import { dataUrlAssetName, isDataUrl } from "../data-url.js";
 import { hostPageDocumentAsset } from "../host-page.js";
 import { staticJsonValue, type StaticJsonContext } from "./option-helpers.js";
 import { notJson } from "./syntax.js";
-import type { CompileAsset, Feature } from "./types.js";
+import type { CompileAsset, Feature, ResolvedCompileOptions } from "./types.js";
+import type { EntryOptions } from "./entry-options.js";
 import { urlFilePath } from "../asset-source.js";
+import { stringLiteral } from "../cpp-literals.js";
 
-export interface AssetRegistryContext extends Pick<
+/**
+ * What registering an asset reads of its compilation: its records, its
+ * resolved options and its refusal. The entry compiler's lowering services
+ * provide it, and so does the IR pipeline's engine reach.
+ */
+export interface AssetRecordContext extends Pick<
     LoweringServices,
-    | "assets"
-    | "assetOutputs"
-    | "assetPayloads"
-    | "symbols"
-    | "options"
-    | "unwrap"
-    | "compileStringLiteral"
-    | "cppString"
-    | "fail"
-> {}
+    "assets" | "assetOutputs" | "assetPayloads" | "cppString" | "fail"
+> {
+    readonly options: EntryOptions & Pick<ResolvedCompileOptions, "hostPage">;
+}
+
+/** An asset registration that also reads the source naming it. */
+export interface AssetRegistryContext
+    extends
+        AssetRecordContext,
+        Pick<LoweringServices, "symbols" | "unwrap" | "compileStringLiteral"> {}
+
+/** A packaged asset's path beside the executable, from its output name. */
+export function assetPathCpp(output: string): string {
+    return `bbl::asset_path(${stringLiteral(output)})`;
+}
 
 export function basenameWithoutExtension(name: string): string {
     const dot = name.lastIndexOf(".");
@@ -166,7 +178,7 @@ export const SPLAT_ASSET_KINDS: ReadonlySet<CompileAsset["kind"]> =
     new EmissionSet(["splat", ...SPLAT_CONTAINERS.keys()]);
 
 export function registerAsset(
-    context: AssetRegistryContext,
+    context: AssetRecordContext,
     source: string,
     kind: CompileAsset["kind"],
     faceSize?: number,

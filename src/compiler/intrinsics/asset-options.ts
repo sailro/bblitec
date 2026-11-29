@@ -31,6 +31,16 @@ export interface AssetOptionContext
             | "compileVec3"
         > {}
 
+/** The options `loadEnvironment` takes. */
+export const ENVIRONMENT_OPTION_NAMES: readonly string[] = [
+    "groundTextureUrl",
+    "skyboxUrl",
+    "skyboxSize",
+    "brdfUrl",
+    "skipSkybox",
+    "skipGround",
+];
+
 export function compileEnvironmentOptions(
     context: AssetOptionContext,
     expression: ts.Expression,
@@ -47,14 +57,7 @@ export function compileEnvironmentOptions(
     validateObjectProperties(
         context,
         object,
-        [
-            "groundTextureUrl",
-            "skyboxUrl",
-            "skyboxSize",
-            "brdfUrl",
-            "skipSkybox",
-            "skipGround",
-        ],
+        ENVIRONMENT_OPTION_NAMES,
         "Reached environment options support groundTextureUrl, skyboxUrl, skyboxSize, brdfUrl, skipSkybox, and skipGround.",
     );
     const groundTextureUrl = context.objectProperty(object, "groundTextureUrl");

@@ -6,6 +6,7 @@ import {
     compilerPackageTypings,
     isBabylonModule,
     pinnedModuleTypingsPath,
+    programChecker,
     pinnedTypingsModule,
 } from "./symbols.js";
 import type { HostPage } from "./types.js";
@@ -636,7 +637,7 @@ export function createCompilerProgram(
     const loaderFile = loaderName && program.getSourceFile(loaderName);
     return {
         program,
-        checker: program.getTypeChecker(),
+        checker: programChecker(program),
         sourceFile,
         localFiles,
         ...(loaderFile ? { loaderFile } : {}),

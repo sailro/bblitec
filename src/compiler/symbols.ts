@@ -18,8 +18,14 @@ import {
     isMemberAccess,
     type MemberAccess,
     isConstDeclaration,
+    isParsedSource,
+    encloses,
 } from "./syntax.js";
-import { someAnalysisNode } from "./analysis-walk.js";
+import {
+    firstNodeFrom,
+    forEachAnalysisNode,
+    someAnalysisNode,
+} from "./analysis-walk.js";
 import {
     admitsUndefined,
     boundedTupleElements,
@@ -501,6 +507,45 @@ export function isAbsentTypeofIdentifier(
     );
 }
 
+/** One parsed node's last type answer, and whether a repeated call settled it. */
+interface TypeAnswer {
+    type: ts.Type;
+    settled: boolean;
+}
+
+/** @unjournaled Checkers whose type answers are kept (`programChecker`). */
+const settledCheckers = new WeakSet<ts.TypeChecker>();
+
+/**
+ * The checker of a program the compiler reads: its `getTypeAtLocation`
+ * keeps a parsed node's answer once two calls returned the same type. The
+ * checker then answers from its own caches (flow types, node and symbol
+ * links, interned types), which only grow, so every later call returns that
+ * type too. A node whose answer the checker builds anew on each call (an
+ * object literal's type) keeps being asked, and keeps answering with a new
+ * type. The checker is changed in place, once: every reader of the
+ * program's checker reads the same answers.
+ */
+export function programChecker(program: ts.Program): ts.TypeChecker {
+    const checker = program.getTypeChecker();
+    if (settledCheckers.has(checker)) return checker;
+    settledCheckers.add(checker);
+    const ask = checker.getTypeAtLocation.bind(checker);
+    /** @unjournaled Parsed source is immutable for a checker: settled answers hold for every replay. */
+    const answers = new WeakMap<ts.Node, TypeAnswer>();
+    checker.getTypeAtLocation = (node: ts.Node): ts.Type => {
+        if (!isParsedSource(node)) return ask(node);
+        const known = answers.get(node);
+        if (known?.settled) return known.type;
+        const type = ask(node);
+        if (!known) answers.set(node, { type, settled: false });
+        else if (known.type === type) known.settled = true;
+        else known.type = type;
+        return type;
+    };
+    return checker;
+}
+
 const declaredSymbols = new WeakMap<
     ts.TypeChecker,
     WeakMap<ts.Node, ts.Symbol | undefined>
@@ -525,10 +570,7 @@ export function declaredSymbol(
     checker: ts.TypeChecker,
     node: ts.Node,
 ): ts.Symbol | undefined {
-    // Parsed source is immutable for a checker. Factory nodes may acquire a
-    // different parent even when their text range was copied from source.
-    const parsed =
-        node.pos >= 0 && (node.flags & ts.NodeFlags.Synthesized) === 0;
+    const parsed = isParsedSource(node);
     let symbols = parsed ? declaredSymbols.get(checker) : undefined;
     if (symbols?.has(node)) return symbols.get(node);
     const symbol =
@@ -606,6 +648,96 @@ export function valueSymbolOf(
         ts.isParameterPropertyDeclaration(parameter, parameter.parent)
         ? (declaredSymbol(checker, parameter.name) ?? resolved)
         : resolved;
+}
+
+/**
+ * How a walk reads names: the symbol it compares a name by, and each
+ * parsed file's names by that same symbol.
+ */
+export interface SymbolNames {
+    valueSymbol(identifier: ts.Identifier): ts.Symbol | undefined;
+    valueSymbolNames(
+        file: ts.SourceFile,
+    ): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]>;
+}
+
+type NameResolver = (
+    checker: ts.TypeChecker,
+    identifier: ts.Identifier,
+) => ts.Symbol | undefined;
+
+/** @unjournaled Parsed source is immutable for a checker: each file's names by symbol, per resolver, kept. */
+const fileSymbolNames = new WeakMap<
+    NameResolver,
+    WeakMap<
+        ts.TypeChecker,
+        WeakMap<ts.SourceFile, ReadonlyMap<ts.Symbol, readonly ts.Identifier[]>>
+    >
+>();
+
+/**
+ * Every identifier of `file`, types included, by the symbol `resolve` reads
+ * it as, in source order (a preorder walk's).
+ */
+function namesBySymbol(
+    checker: ts.TypeChecker,
+    file: ts.SourceFile,
+    resolve: NameResolver,
+): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
+    let byChecker = fileSymbolNames.get(resolve);
+    if (!byChecker) fileSymbolNames.set(resolve, (byChecker = new WeakMap()));
+    let byFile = byChecker.get(checker);
+    if (!byFile) byChecker.set(checker, (byFile = new WeakMap()));
+    let names = byFile.get(file);
+    if (names) return names;
+    const found = new Map<ts.Symbol, ts.Identifier[]>();
+    forEachAnalysisNode(file, (node) => {
+        if (!ts.isIdentifier(node)) return;
+        const symbol = resolve(checker, node);
+        if (!symbol) return;
+        const named = found.get(symbol);
+        if (named) named.push(node);
+        else found.set(symbol, [node]);
+    });
+    byFile.set(file, (names = found));
+    return names;
+}
+
+/** Every identifier of `file` by its {@link valueSymbolOf}, in source order. */
+export function valueSymbolNames(
+    checker: ts.TypeChecker,
+    file: ts.SourceFile,
+): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
+    return namesBySymbol(checker, file, valueSymbolOf);
+}
+
+/** Names compared by {@link declaredSymbol}: an import alias stays itself. */
+export function declaredSymbolNames(checker: ts.TypeChecker): SymbolNames {
+    return {
+        valueSymbol: (identifier) => declaredSymbol(checker, identifier),
+        valueSymbolNames: (file) =>
+            namesBySymbol(checker, file, declaredSymbol),
+    };
+}
+
+/**
+ * Whether one of `names` (in source order, as {@link SymbolNames} keeps
+ * them) sits in `node`'s subtree: one a walk of `node` visits.
+ */
+export function namesWithin(
+    names: readonly ts.Identifier[] | undefined,
+    node: ts.Node,
+): boolean {
+    if (!names) return false;
+    for (
+        let index = firstNodeFrom(names, node.pos);
+        index < names.length && names[index]!.pos <= node.end;
+        index++
+    ) {
+        const name = names[index]!;
+        if (name === node || encloses(node, name)) return true;
+    }
+    return false;
 }
 
 /**
@@ -961,8 +1093,7 @@ export function namedMember(
         };
     if (!ts.isElementAccessExpression(node)) return undefined;
     // A keyed access analyzes its key; a parsed one's answer is kept.
-    const parsed =
-        node.pos >= 0 && (node.flags & ts.NodeFlags.Synthesized) === 0;
+    const parsed = isParsedSource(node);
     let known = parsed ? keyedMembers.get(checker) : undefined;
     if (parsed && !known) keyedMembers.set(checker, (known = new WeakMap()));
     const kept = known?.get(node);
@@ -1456,7 +1587,7 @@ export function pinnedConstantProperty(
         : undefined;
 }
 
-export class CompilerSymbols {
+export class CompilerSymbols implements SymbolNames {
     public constructor(private readonly checker: ts.TypeChecker) {}
 
     /** See {@link libraryGlobal}. */
@@ -1509,6 +1640,13 @@ export class CompilerSymbols {
 
     public valueSymbol(identifier: ts.MemberName): ts.Symbol | undefined {
         return valueSymbolOf(this.checker, identifier);
+    }
+
+    /** See {@link valueSymbolNames}. */
+    public valueSymbolNames(
+        file: ts.SourceFile,
+    ): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
+        return valueSymbolNames(this.checker, file);
     }
 
     /** A value's defining module and an export of that same resolved symbol. */

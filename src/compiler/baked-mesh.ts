@@ -1,3 +1,4 @@
+import { assetPathCpp } from "./assets.js";
 import { packBakedCsgMesh, type BakedCsgMesh } from "../pinned-csg.js";
 import type { LoweringServices } from "./lowering-services.js";
 
@@ -19,7 +20,7 @@ export function compileBakedMesh(
         kind: "declaration",
         type: "const auto",
         name: cpp,
-        initializer: `bbl::read_baked_mesh(bbl::pal::read_binary_file(bbl::asset_path(${context.cppString(asset.output)})))`,
+        initializer: `bbl::read_baked_mesh(bbl::pal::read_binary_file(${assetPathCpp(asset.output)}))`,
     });
     return {
         positions: `${cpp}.positions`,

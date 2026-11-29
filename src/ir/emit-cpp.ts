@@ -681,16 +681,12 @@ class ProgramEmitter {
         )
             return undefined;
         const object = this.engineOperand(value.target.object, scope);
-        if (value.operator !== undefined)
-            return refuse(
-                value.node,
-                "A compound store to an engine property is not spelled yet.",
-            );
         return this.engine(value.node).write(
             object,
             value.target.name,
             this.engineOperand(value.value, scope),
             value.node,
+            value.operator,
         );
     }
 

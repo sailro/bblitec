@@ -6,6 +6,7 @@ import {
     declarationInDefaultLibrary,
     declaredSymbol,
     namedMember,
+    programChecker,
     resolvedSymbol,
     type NamedMember,
 } from "./compiler/symbols.js";
@@ -128,7 +129,7 @@ export function moduleSymbols(file: ts.SourceFile): ts.TypeChecker {
         });
         for (const [key, value] of paths)
             if (typeof value === "string") Reflect.set(file, key, value);
-        checker = program.getTypeChecker();
+        checker = programChecker(program);
         ownSymbols.set(file, checker);
     }
     return checker;
@@ -302,7 +303,7 @@ export class PinnedProgram implements PinnedNames {
         const program = this.createProgram([...roots, this.webGpu]);
         const checked: CheckedPinnedProgram = {
             program,
-            checker: program.getTypeChecker(),
+            checker: programChecker(program),
             sourceFile(modulePath) {
                 const file = program.getSourceFile(modulePath);
                 if (!file)
@@ -367,7 +368,7 @@ export class PinnedProgram implements PinnedNames {
                 ...this.sources.listSources(),
                 this.webGpu,
             ]);
-            this.whole = { program, checker: program.getTypeChecker() };
+            this.whole = { program, checker: programChecker(program) };
         }
         return this.whole;
     }
@@ -403,10 +404,12 @@ export class PinnedProgram implements PinnedNames {
             checker =
                 file === this.sources.getSourceFile(file.fileName)
                     ? this.modules([file.fileName]).checker
-                    : this.createProgram(
-                          [file.fileName, this.webGpu],
-                          file,
-                      ).getTypeChecker();
+                    : programChecker(
+                          this.createProgram(
+                              [file.fileName, this.webGpu],
+                              file,
+                          ),
+                      );
             this.rooted.set(file, checker);
         }
         return checker;
@@ -610,15 +613,13 @@ export class PinnedProgram implements PinnedNames {
             ]);
             const webGpu = program.getSourceFile(this.webGpu);
             const symbols = webGpu
-                ? program
-                      .getTypeChecker()
-                      .getSymbolsInScope(
-                          webGpu,
-                          ts.SymbolFlags.Value |
-                              ts.SymbolFlags.Type |
-                              ts.SymbolFlags.Namespace |
-                              ts.SymbolFlags.Alias,
-                      )
+                ? programChecker(program).getSymbolsInScope(
+                      webGpu,
+                      ts.SymbolFlags.Value |
+                          ts.SymbolFlags.Type |
+                          ts.SymbolFlags.Namespace |
+                          ts.SymbolFlags.Alias,
+                  )
                 : [];
             this.globals = {
                 program,
