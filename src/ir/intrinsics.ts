@@ -46,6 +46,8 @@ export interface IntrinsicCall {
 
 /** What spelling an intrinsic takes from emission. */
 export interface IntrinsicSpelling {
+    /** The operands as a `bbl::js::Array` of values, a spread operand's iteration appended. */
+    array(operands: readonly IntrinsicOperand[]): string;
     /** The operand held as `held`: boxed or unboxed; refuses another conversion. */
     convert(operand: IntrinsicOperand, held: Held): string;
     /** The operand's ToString. */
@@ -84,6 +86,25 @@ function plainArguments(
     return call.arguments;
 }
 
+/**
+ * The arguments of a variadic operation, spreads allowed (`push(...xs)`):
+ * at least `min` of them unless one spreads.
+ */
+function spreadableArguments(
+    call: IntrinsicCall,
+    spelling: IntrinsicSpelling,
+    min: number,
+): readonly IntrinsicOperand[] {
+    if (
+        !call.arguments.some((argument) => argument.spread) &&
+        call.arguments.length < min
+    )
+        spelling.refuse(
+            `${call.name} takes at least ${min} argument(s), not ${call.arguments.length}.`,
+        );
+    return call.arguments;
+}
+
 /** The receiver held as `held`. */
 function receiver(
     call: IntrinsicCall,
@@ -100,6 +121,15 @@ function mathRows(): [string, Speller][] {
     return [...MATH_MEMBERS].map(([member, row]): [string, Speller] => [
         `Math.${member}`,
         (call, spelling) => {
+            // `Math.max(...xs)` and `Math.min(...xs)`: over the values the spread gives.
+            if (
+                (member === "max" || member === "min") &&
+                call.arguments.some((argument) => argument.spread)
+            )
+                return {
+                    cpp: `bbl::ir::math_extremum(${spelling.array(call.arguments)}, ${member === "max"})`,
+                    held: "number",
+                };
             const values = plainArguments(
                 call,
                 spelling,
@@ -211,14 +241,8 @@ function valueFunction(helper: string, result: Held): Speller {
 /** An `Array.prototype` method of the receiver and any number of dynamic items (`unshift`, `concat`). */
 function variadicArrayMethod(helper: string, result: Held): Speller {
     return (call, spelling) => {
-        const items = plainArguments(
-            call,
-            spelling,
-            0,
-            Number.POSITIVE_INFINITY,
-        ).map((item) => spelling.convert(item, "value"));
         return {
-            cpp: `bbl::ir::${helper}(${receiver(call, spelling, "value")}, {${items.join(", ")}})`,
+            cpp: `bbl::ir::${helper}(${receiver(call, spelling, "value")}, ${spelling.array(spreadableArguments(call, spelling, 0))})`,
             held: result,
         };
     };
@@ -504,14 +528,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     [
         "Array.prototype.push",
         (call, spelling) => ({
-            cpp: `bbl::ir::array_push(${receiver(call, spelling, "value")}, {${plainArguments(
-                call,
-                spelling,
-                0,
-                Number.POSITIVE_INFINITY,
-            )
-                .map((argument) => spelling.convert(argument, "value"))
-                .join(", ")}})`,
+            cpp: `bbl::ir::array_push(${receiver(call, spelling, "value")}, ${spelling.array(spreadableArguments(call, spelling, 0))})`,
             held: "number",
         }),
     ],
@@ -565,14 +582,17 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     [
         "Array.prototype.splice",
         (call, spelling) => {
-            const [start, count, ...items] = plainArguments(
+            const [start, count, ...items] = spreadableArguments(
                 call,
                 spelling,
                 1,
-                Number.POSITIVE_INFINITY,
             );
+            if (start?.spread || count?.spread)
+                spelling.refuse(
+                    "Array.prototype.splice with a spread start or count is not spelled.",
+                );
             const tail = count
-                ? `, ${spelling.number(count)}, {${items.map((item) => spelling.convert(item, "value")).join(", ")}}`
+                ? `, ${spelling.number(count)}, ${spelling.array(items)}`
                 : "";
             return {
                 cpp: `bbl::ir::array_splice(${receiver(call, spelling, "value")}, ${spelling.number(start!)}${tail})`,
@@ -633,14 +653,13 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     [
         "Object.assign",
         (call, spelling) => {
-            const [target, ...sources] = plainArguments(
-                call,
-                spelling,
-                1,
-                Number.POSITIVE_INFINITY,
-            );
+            const [target, ...sources] = spreadableArguments(call, spelling, 1);
+            if (target!.spread)
+                spelling.refuse(
+                    "Object.assign with a spread target is not spelled.",
+                );
             return {
-                cpp: `bbl::ir::object_assign(${spelling.convert(target!, "value")}, {${sources.map((source) => spelling.convert(source, "value")).join(", ")}})`,
+                cpp: `bbl::ir::object_assign(${spelling.convert(target!, "value")}, ${spelling.array(sources)})`,
                 held: "value",
             };
         },
