@@ -10,7 +10,11 @@
  * compiler's alone.
  */
 import type { HandleKind } from "./compiler/data-types/model.js";
-import { lightKindFacts, type Feature } from "./compiler/types.js";
+import {
+    lightKindFacts,
+    type Feature,
+    type LightKind,
+} from "./compiler/types.js";
 
 /**
  * The native form an argument takes: a handle, a number at a precision, a
@@ -44,6 +48,12 @@ export interface EngineOperation {
     readonly result?: HandleKind;
     /** The features a call reaches, in order (`reachFeatureIn`). */
     readonly features: readonly Feature[];
+    /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
+    readonly sceneMesh?: string;
+    /** Whether a call records a scene material slot (`SceneManifest.recordSceneMaterialSlot`). */
+    readonly materialSlot?: true;
+    /** The light kind of the light a call makes. */
+    readonly lightKind?: LightKind;
     /**
      * Whether the runtime completes it before it returns: awaiting its
      * promise settles at once (the browser's `createEngine` resolves once
@@ -159,6 +169,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createDirectionalLight: {
+        lightKind: "directional",
         features: [lightKindFacts.directional.feature],
         parameters: [
             { kind: "vec3", precision: "float" },
@@ -179,6 +190,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createSphere: {
+        sceneMesh: "sphere",
         features: ["mesh:sphere"],
         parameters: [handle("engine"), { kind: "options" }],
         required: 1,
@@ -188,6 +200,7 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     createStandardMaterial: {
+        materialSlot: true,
         features: ["material:standard", "renderer:scene"],
         parameters: [],
         required: 0,
@@ -211,10 +224,18 @@ export const ENGINE_OPERATIONS = operations({
     },
 });
 
-/** A table of operations, each typed as an `EngineOperation`. */
-function operations<const Name extends string>(
-    table: Record<Name, EngineOperation>,
-): Readonly<Record<Name, EngineOperation>> {
+/** The facts of an operation a caller reads by its name, typed as written. */
+type OperationFacts = "sceneMesh" | "materialSlot" | "lightKind";
+
+/** A table of operations, each an `EngineOperation` whose facts keep their written types. */
+function operations<
+    const Table extends Readonly<Record<string, EngineOperation>>,
+>(
+    table: Table,
+): {
+    readonly [Name in keyof Table]: EngineOperation &
+        Pick<Table[Name], OperationFacts & keyof Table[Name]>;
+} {
     return table;
 }
 

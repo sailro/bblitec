@@ -8,6 +8,7 @@ import { reachLedgerProgram } from "./compiler/shader-material.js";
 import { DeferredCapabilities } from "./compiler/deferred-capabilities.js";
 import { thinInstanceOwnershipFailure } from "./thin-instance-admission.js";
 import { reachFeatureIn } from "./compiler/feature-reach.js";
+import { projectCompileResult } from "./compiler/compile-result.js";
 import { lowerThinInstanceUploadBody } from "./compiler/thin-instance-upload.js";
 import {
     isNonThenableDataType,
@@ -451,11 +452,7 @@ import { ClassHierarchy } from "./compiler/class-members.js";
 import { EvaluationOrder } from "./compiler/evaluation-order.js";
 import { engineBodies } from "./compiler/engine-bodies.js";
 import { assertDeterministicRandomUnreached } from "./compiler/deterministic-random.js";
-import {
-    featureOrder,
-    projectFeatures,
-    renderMainCpp,
-} from "./compiler/output-projection.js";
+import { renderMainCpp } from "./compiler/output-projection.js";
 import {
     SceneManifestRecorder,
     type ResourceConstructionState,
@@ -1637,68 +1634,43 @@ class Compiler implements LoweringServices {
         // After every packaged file is known.
         this.assetRegistry.registerContentImages();
 
-        const features = featureOrder.filter((feature) =>
-            this.features.has(feature),
-        );
-        // Emitted in `features` order so the parallel record serializes
-        // deterministically beside the array it annotates.
-        const featureSites: Record<string, string> = {};
-        for (const feature of features) {
-            const site = this.featureSites.get(feature);
-            if (site !== undefined) {
-                featureSites[feature] = site;
-            }
-        }
-        const application = this.renderCpp(features);
-        this.staticExpansionBudget.assertWithinBudget();
-        const { runtimeSources, generatedSources, cmake } = projectFeatures(
-            features,
-            application.sourceUnits.map(({ path }) => path),
-        );
-        return {
-            cpp: application.cpp,
-            cppFiles: application.files,
-            cmake,
+        return projectCompileResult({
+            features: this.features,
+            featureSites: this.featureSites,
+            render: (features) => {
+                const application = this.renderCpp([...features]);
+                this.staticExpansionBudget.assertWithinBudget();
+                return application;
+            },
+            records: (features) =>
+                this.sceneManifest.manifestRecords(
+                    compileAdaptations(this, features),
+                ),
+            source: this.options.fileName,
+            assets: [...this.assets.values()],
             assetPayloads: this.assetPayloads,
+            ...(this.deferredCapabilities.sites.length
+                ? { deferredCapabilities: this.deferredCapabilities.sites }
+                : {}),
+            ...(this.ui.primaryCanvasReadyGate || this.ui.windowCanvasReadyGate
+                ? { canvasReadyGate: true as const }
+                : {}),
+            ...(this.engineMsaaSamples !== undefined
+                ? { engineMsaaSamples: this.engineMsaaSamples }
+                : {}),
+            ...(this.assetRegistry.assetDecoders.has("configuration")
+                ? {
+                      assetDecoders:
+                          this.assetRegistry.assetDecoders.get(
+                              "configuration",
+                          )!,
+                  }
+                : {}),
             ...(particles.sets.length > 0 ? { nodeParticles: particles } : {}),
             ...(this.sourceProfileScopes.size > 0
                 ? { sourceProfileScopes: [...this.sourceProfileScopes] }
                 : {}),
-            manifest: {
-                ...(this.deferredCapabilities.sites.length
-                    ? { deferredCapabilities: this.deferredCapabilities.sites }
-                    : {}),
-                source: this.options.fileName,
-                // The compiler's half of the reached-file list is the
-                // program's, filled in by `compileSource`; generation
-                // appends the files it reads beside the program.
-                inputs: [],
-                features,
-                ...(this.ui.primaryCanvasReadyGate ||
-                this.ui.windowCanvasReadyGate
-                    ? { canvasReadyGate: true as const }
-                    : {}),
-                ...(this.engineMsaaSamples !== undefined
-                    ? { engineMsaaSamples: this.engineMsaaSamples }
-                    : {}),
-                featureSites,
-                runtimeSources,
-                generatedSources,
-                sourceUnits: application.sourceUnits,
-                assets: [...this.assets.values()],
-                ...(this.assetRegistry.assetDecoders.has("configuration")
-                    ? {
-                          assetDecoders:
-                              this.assetRegistry.assetDecoders.get(
-                                  "configuration",
-                              )!,
-                      }
-                    : {}),
-                ...this.sceneManifest.manifestRecords(
-                    compileAdaptations(this, features),
-                ),
-            },
-        };
+        });
     }
 
     /** Host page element lookups bound before the engine exists, declared once it does. */
@@ -12648,7 +12620,8 @@ class Compiler implements LoweringServices {
             { features: this.features, featureSites: this.featureSites },
             {
                 workers: this.options.workers !== undefined,
-                site: (reached) => this.featureSite(reached),
+                entry: this.sourceFile,
+                entryName: this.options.fileName,
                 fail: (node, message) =>
                     this.fail(node ?? this.sourceFile, message),
             },
@@ -12656,15 +12629,6 @@ class Compiler implements LoweringServices {
             site,
             impliedBy,
         );
-    }
-
-    /** One reaching site as the `featureSites` record spells it. */
-    private featureSite(site: ts.Node | string): string {
-        if (typeof site === "string") return site;
-        const { file, line } = sourceLocation(site);
-        const fileName =
-            file === this.sourceFile ? this.options.fileName : file.fileName;
-        return `${fileName}:${line}`;
     }
 
     public compileSceneRegistration(scene: Value, node: ts.Node): string {

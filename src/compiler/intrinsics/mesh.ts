@@ -2557,7 +2557,9 @@ function compileCreateSphere(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    const sceneMeshIndex = context.sceneManifest.recordSceneMesh("sphere");
+    const sceneMeshIndex = context.sceneManifest.recordSceneMesh(
+        ENGINE_OPERATIONS.createSphere.sceneMesh,
+    );
     context.expectArgumentCount(call, 1, 2);
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));

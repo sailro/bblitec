@@ -1,6 +1,7 @@
 import type ts from "typescript";
 import { featureRequiresApplicationRealm } from "../feature-activation.js";
 import { thinInstanceOwnershipFailure } from "../thin-instance-admission.js";
+import { sourceLocation } from "../source-location.js";
 import { impliedFeatures } from "./output-projection.js";
 import type { Feature } from "./types.js";
 import { ApplicationRealmRequired } from "./worker-modules.js";
@@ -15,8 +16,9 @@ export interface FeatureReachState {
 export interface FeatureReachHost {
     /** Whether the compilation runs in an application realm. */
     readonly workers: boolean;
-    /** A site as the `featureSites` record spells it (`file:line`). */
-    site(site: ts.Node | string): string;
+    /** The entry file, which a site names by `entryName`. */
+    readonly entry: ts.SourceFile;
+    readonly entryName: string;
     /** Refuses at `site`, a node, or the compilation's own source. */
     fail(site: ts.Node | undefined, message: string): never;
 }
@@ -67,5 +69,16 @@ export function reachFeatureIn(
         reachFeatureIn(state, host, implied, site, feature);
     state.features.add(feature);
     if (site !== undefined && !state.featureSites.has(feature))
-        state.featureSites.set(feature, host.site(site));
+        state.featureSites.set(feature, featureSite(site, host));
+}
+
+/**
+ * A site as the `featureSites` record spells it, `file:line`: the entry
+ * by its option name, an imported file by its program name. A host page's
+ * site comes already spelled.
+ */
+function featureSite(site: ts.Node | string, host: FeatureReachHost): string {
+    if (typeof site === "string") return site;
+    const { file, line } = sourceLocation(site);
+    return `${file === host.entry ? host.entryName : file.fileName}:${line}`;
 }

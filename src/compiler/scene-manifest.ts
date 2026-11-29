@@ -61,11 +61,13 @@ import type {
     Value,
 } from "./types.js";
 
-interface SceneManifestContext extends Pick<
+/**
+ * What the scene manifest reads of its compilation: the entry compiler's
+ * lowering services, or the IR pipeline's engine reach
+ * (`src/ir/engine-reach.ts`).
+ */
+export interface SceneManifestContext extends Pick<
     LoweringServices,
-    | "admissions"
-    | "assets"
-    | "engineLifecycle"
     | "fail"
     | "failAtFile"
     | "refuseLoweredSite"
@@ -75,7 +77,17 @@ interface SceneManifestContext extends Pick<
     | "isRuntimeCallback"
     | "isInRuntimeControlFlow"
     | "sourceFile"
-> {}
+> {
+    readonly admissions: Pick<
+        LoweringServices["admissions"],
+        "temporalRegisteredScenes"
+    >;
+    readonly assets: Pick<LoweringServices["assets"], "values">;
+    readonly engineLifecycle: Pick<
+        LoweringServices["engineLifecycle"],
+        "engineHasStarted"
+    >;
+}
 
 /** The generation-owned construction ordinals a resource checkpoint compares. */
 export interface ResourceConstructionState {
@@ -108,7 +120,7 @@ interface CompositionMark {
 }
 
 /** The manifest keys the scene composition records own, around the adaptations. */
-type SceneManifestRecords = Omit<
+export type SceneManifestRecords = Omit<
     CompileManifest,
     | "assetDecoders"
     | "source"

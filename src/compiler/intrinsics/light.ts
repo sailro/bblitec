@@ -93,7 +93,7 @@ export function compileLightIntrinsic(
                     intensity,
                 ]),
                 engineCpp: engine,
-                lightKind: "directional",
+                lightKind: ENGINE_OPERATIONS.createDirectionalLight.lightKind,
                 lightIdentity: {},
             };
         }

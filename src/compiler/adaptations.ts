@@ -3,9 +3,12 @@ import type { LoweringServices } from "./lowering-services.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { pixelsSourcePrefix } from "../executed-module-assets.js";
 import type { Feature } from "./types.js";
-import type { UiProjection } from "./ui-projection.js";
 
-interface AdaptationContext extends Pick<
+/**
+ * What the adaptations read of their compilation: the entry compiler's
+ * lowering services, or the IR pipeline's engine reach.
+ */
+export interface AdaptationContext extends Pick<
     LoweringServices,
     | "hasMainEntry"
     | "erasedBrowserExpressions"
@@ -13,19 +16,22 @@ interface AdaptationContext extends Pick<
     | "unwrappedAwaitExpressions"
     | "jsDataReached"
     | "fileReaderReached"
-    | "options"
     | "jsRandomReached"
     | "browserTextureFunctions"
     | "executedVideoFunctions"
     | "canvasReadbackFunctions"
-    | "assets"
-    | "sceneManifest"
     | "defaultRenderTaskAdapted"
 > {
-    readonly ui: Pick<
-        UiProjection,
-        "uiDegradedStyleProperties" | "uiScopedSheetSelectors"
+    readonly options: Pick<LoweringServices["options"], "pendingActivations">;
+    readonly assets: Pick<LoweringServices["assets"], "size" | "values">;
+    readonly sceneManifest: Pick<
+        LoweringServices["sceneManifest"],
+        "reachedShaderPrograms" | "geometryOutputTasks"
     >;
+    readonly ui: {
+        readonly uiDegradedStyleProperties: ReadonlySet<string>;
+        readonly uiScopedSheetSelectors: ReadonlySet<string>;
+    };
 }
 
 /**
