@@ -123,6 +123,7 @@ class IrBuilder {
         returnType: ts.Type,
         owner?: IrClass,
         async = false,
+        generator = false,
     ): IrFunction {
         const fn: IrFunction = {
             id: this.ids++,
@@ -134,7 +135,7 @@ class IrBuilder {
             body: { statements: [] },
             returnType,
             async,
-            generator: false,
+            generator,
             ...(owner ? { owner } : {}),
         };
         this.functions.push(fn);
@@ -159,6 +160,8 @@ class IrBuilder {
             signature.getReturnType(),
             owner,
             async,
+            "asteriskToken" in declaration &&
+                declaration.asteriskToken !== undefined,
         );
         const parameters = declaration.parameters.map((parameter) => {
             const local = this.local(
@@ -1375,7 +1378,7 @@ try {
 
 test("emission refuses what it does not spell at the IR node's site", () => {
     const source = `
-async function wait(): Promise<number> { return 1; }
+function* wait(): Generator<number> { yield 1; }
 const value = Math.cbrt(8);
 const later = new Date();
 `;
@@ -1403,7 +1406,7 @@ const later = new Date();
         () => emitProgram(b.program(), storage),
         (error: unknown) =>
             error instanceof CompileError &&
-            error.detail === "An async function is not spelled yet." &&
+            error.detail === "A generator function is not spelled yet." &&
             error.line === 2,
     );
 });

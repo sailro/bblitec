@@ -468,13 +468,34 @@ public:
 
     /** Run module initialization, then service tasks until close or termination. */
     void run(Task initialize = {}, Task closing = {}) {
+        serve(std::move(initialize), std::move(closing), false);
+    }
+
+    /**
+     * Run initialization, then service tasks until close, termination, or
+     * nothing is left to run: no task queued and no timer pending (a Node
+     * process's lifetime, which the IR pipeline's programs have). `run`
+     * instead waits on an idle loop for what another realm posts.
+     */
+    void run_while_pending(Task initialize) { serve(std::move(initialize), {}, true); }
+
+    /** Embedding hosts can service this realm without blocking their own loop. */
+    bool poll() {
+        require_owner();
+        Activation active(*this);
+        return dispatch_one(false);
+    }
+
+private:
+    /** `run`'s loop; `while_pending` ends it once no task is queued and no timer is pending. */
+    void serve(Task initialize, Task closing, bool while_pending) {
         require_owner();
         Activation active(*this);
         std::exception_ptr failure;
         try {
             if (initialize)
                 turn(std::move(initialize));
-            while (dispatch_one(true)) {
+            while (dispatch_one(!while_pending || !timers_.empty())) {
             }
         } catch (const WorkerTerminated&) {
             // Termination is not reported as an application error.
@@ -501,14 +522,6 @@ public:
             std::rethrow_exception(failure);
     }
 
-    /** Embedding hosts can service this realm without blocking their own loop. */
-    bool poll() {
-        require_owner();
-        Activation active(*this);
-        return dispatch_one(false);
-    }
-
-private:
     struct Continuation {
         std::coroutine_handle<> handle;
         std::shared_ptr<ContinuationContext> context;
