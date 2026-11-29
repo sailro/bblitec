@@ -123,11 +123,14 @@ export interface IrFunction {
     /** The enclosing functions' locals the body reads or writes. */
     readonly captures: IrLocal[];
     readonly body: IrBlock;
-    readonly returnType: ts.Type;
+    /**
+     * The type a call yields. The engine stage (`src/ir/engine.ts`) makes
+     * a settled entry wrapper's the type its promise held.
+     */
+    returnType: ts.Type;
     /**
      * An `async` function: its call returns a promise. The engine stage
-     * (`src/ir/engine.ts`) clears it for an entry wrapper whose awaits it
-     * settles at generation.
+     * clears it for an entry wrapper whose awaits it settles at generation.
      */
     async: boolean;
     /**

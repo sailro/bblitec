@@ -19,6 +19,6 @@ export function compileIrSource(
     );
     const ir = lowerProgram(program, checker, sourceFile);
     // What generation knows of the browser host and the engine.
-    engineStage(ir);
+    engineStage(ir, checker);
     return { cpp: emitProgram(ir, analyzeStorage(ir, checker)) };
 }

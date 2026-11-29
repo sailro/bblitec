@@ -1,3 +1,4 @@
+import type ts from "typescript";
 import { engineOperation } from "../engine-operations.js";
 import { libraryName } from "../compiler/symbols.js";
 import { PINNED_PACKAGE } from "./frontend.js";
@@ -47,7 +48,10 @@ export interface EngineFacts {
     readonly engineLocal: IrLocal | undefined;
 }
 
-export function engineStage(program: IrProgram): EngineFacts {
+export function engineStage(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): EngineFacts {
     let engine = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
@@ -61,7 +65,7 @@ export function engineStage(program: IrProgram): EngineFacts {
             erasedBrowser: 0,
             engineLocal: undefined,
         };
-    const wrapper = settleEntryWrapper(program);
+    const wrapper = settleEntryWrapper(program, checker);
     return {
         engine,
         entryWrapper: wrapper?.function,
@@ -199,6 +203,7 @@ function settledAwait(expression: IrExpression): IrExpression | undefined {
 /** `main().catch(handler)` (or `main();`) at the top level, made synchronous when its awaits all settle. */
 function settleEntryWrapper(
     program: IrProgram,
+    checker: ts.TypeChecker,
 ): { function: IrFunction; settled: number } | undefined {
     const statements = program.entry.body.statements;
     for (const [index, statement] of statements.entries()) {
@@ -228,6 +233,14 @@ function settleEntryWrapper(
         if (countBlocks(fn.body, settleStatement) !== awaits) return undefined;
         const settled = rewriteBlocks(fn.body, settleStatement);
         fn.async = false;
+        // Its call yields what its promise held (`Promise<void>` is `void`).
+        const awaited = checker.getAwaitedType(fn.returnType);
+        if (!awaited)
+            refuse(
+                fn.declaration,
+                "An entry wrapper whose result the checker cannot unwrap.",
+            );
+        fn.returnType = awaited;
         statements[index] = { kind: "expression", value: call };
         return { function: fn, settled };
     }

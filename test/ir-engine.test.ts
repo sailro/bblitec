@@ -61,7 +61,7 @@ function staged(source: string): {
         "ir-engine.ts",
     );
     const ir = lowerProgram(program, checker, sourceFile);
-    const facts = engineStage(ir);
+    const facts = engineStage(ir, checker);
     return { ir, checker, facts, dump: printProgram(ir, checker) };
 }
 
@@ -96,7 +96,7 @@ test("settles the entry wrapper's engine awaits and erases the canvas and its in
     assert.equal(facts.engineLocal?.name, "engine");
     assertLines(dump, [
         "  call(function(main@1))",
-        "function main@1() -> Promise<void>",
+        "function main@1() -> void",
         "  declare engine#2 = call(intrinsic(babylon-lite#createEngine), constant(undefined))",
         "  call(intrinsic(babylon-lite#attachControl), view(property(local(scene#3), camera)), constant(undefined), local(scene#3))",
         "  call(intrinsic(babylon-lite#startEngine), local(engine#2))",
