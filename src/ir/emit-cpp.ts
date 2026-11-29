@@ -1,0 +1,2460 @@
+/**
+ * C++ emission of the IR (`.alta/plans/2026-11-29-compiler-redesign.md`):
+ * one C++20 translation unit over the `bbl::ir` runtime
+ * (`native/include/bblite/ir_runtime.hpp`). Emission spells what
+ * `IrStorage` decided and decides no storage itself. Objects are dynamic
+ * first: a property is read and written through the object's runtime shape
+ * with an inline cache at each site (`propertyRead`, `propertyWrite`, the
+ * one owner of property access). A value whose representation is a
+ * number, a string, a boolean or a BigInt is held unboxed; every other is
+ * a `bbl::ir::Value`, boxed and unboxed at the boundary. A construct
+ * emission cannot spell is refused at the source its IR node lowers.
+ */
+import ts from "typescript";
+import {
+    exponentiationCall,
+    jsBitwiseCall,
+    jsBitwiseNotCall,
+    pinnedRemainderCall,
+} from "../lowering/pinned-operators.js";
+import {
+    IR_INTRINSICS,
+    type Held,
+    type IntrinsicConstant,
+    type IntrinsicOperand,
+    type IntrinsicSpelling,
+} from "./intrinsics.js";
+import type {
+    IrArgument,
+    IrBinaryOperator,
+    IrBlock,
+    IrClass,
+    IrExpression,
+    IrFunction,
+    IrLayout,
+    IrLocal,
+    IrLogicalOperator,
+    IrParameter,
+    IrPlace,
+    IrProgram,
+    IrRepresentation,
+    IrStatement,
+    IrStorage,
+    IrUnaryOperator,
+} from "./model.js";
+import { refuse } from "./refusal.js";
+
+/** The C++ translation unit that runs `program.entry`, as `storage` decided. */
+export function emitProgram(program: IrProgram, storage: IrStorage): string {
+    return new ProgramEmitter(program, storage).emit();
+}
+
+type Representation = IrRepresentation;
+
+const unboxedTypes: ReadonlyMap<Held, string> = new Map([
+    ["number", "double"],
+    ["string", "std::string"],
+    ["boolean", "bool"],
+    ["bigint", "bbl::js::BigInt"],
+]);
+
+function held(representation: Representation): Held {
+    switch (representation.kind) {
+        case "number":
+        case "string":
+        case "boolean":
+        case "bigint":
+        case "void":
+            return representation.kind;
+        default:
+            return "value";
+    }
+}
+
+/** The C++ type of a value held as `kind`. */
+function heldType(kind: Held): string {
+    return kind === "void"
+        ? "void"
+        : (unboxedTypes.get(kind) ?? "bbl::ir::Value");
+}
+
+/** The C++ type of a stored value (a local, a parameter): `void` stores as a `Value`. */
+function storedType(representation: Representation): string {
+    const kind = held(representation);
+    return heldType(kind === "void" ? "value" : kind);
+}
+
+/** A C++ identifier fragment of a source name. */
+function identifier(name: string): string {
+    const spelled = name.replace(/[^A-Za-z0-9_]/g, "_");
+    return spelled === "" ? "anonymous" : spelled;
+}
+
+/** The UTF-8 bytes of one code point (WTF-8 for a lone surrogate, as the runtime stores it). */
+function utf8(point: number): number[] {
+    if (point < 0x80) return [point];
+    if (point < 0x800) return [0xc0 | (point >> 6), 0x80 | (point & 0x3f)];
+    if (point < 0x10000)
+        return [
+            0xe0 | (point >> 12),
+            0x80 | ((point >> 6) & 0x3f),
+            0x80 | (point & 0x3f),
+        ];
+    return [
+        0xf0 | (point >> 18),
+        0x80 | ((point >> 12) & 0x3f),
+        0x80 | ((point >> 6) & 0x3f),
+        0x80 | (point & 0x3f),
+    ];
+}
+
+/** A C++ string literal of a JavaScript string. */
+function stringLiteral(value: string): string {
+    let body = "";
+    for (let index = 0; index < value.length; index++) {
+        let point = value.charCodeAt(index);
+        const next = value.charCodeAt(index + 1);
+        if (
+            point >= 0xd800 &&
+            point <= 0xdbff &&
+            next >= 0xdc00 &&
+            next <= 0xdfff
+        ) {
+            point = 0x10000 + ((point - 0xd800) << 10) + (next - 0xdc00);
+            index++;
+        }
+        if (point === 0x22) body += '\\"';
+        else if (point === 0x5c) body += "\\\\";
+        else if (point >= 0x20 && point < 0x7f && point !== 0x3f)
+            body += String.fromCharCode(point);
+        // Octal escapes end after three digits: a following digit is never absorbed.
+        else
+            body += utf8(point)
+                .map((byte) => `\\${byte.toString(8).padStart(3, "0")}`)
+                .join("");
+    }
+    return `"${body}"`;
+}
+
+function numberLiteral(value: number): string {
+    if (Number.isNaN(value)) return "std::numeric_limits<double>::quiet_NaN()";
+    if (!Number.isFinite(value))
+        return `${value < 0 ? "-" : ""}std::numeric_limits<double>::infinity()`;
+    if (Object.is(value, -0)) return "(-0.0)";
+    const text = String(value);
+    const spelled = /[.e]/.test(text) ? text : `${text}.0`;
+    return value < 0 ? `(${spelled})` : spelled;
+}
+
+/** A spelled value and how it is held. */
+interface Spelled {
+    readonly cpp: string;
+    readonly held: Held;
+}
+
+/** An operand of an operation whose operands JavaScript evaluates left to right. */
+interface Operand extends Spelled {
+    readonly node: ts.Node;
+    /** Whether evaluating it may write what another operand reads. */
+    readonly effects: boolean;
+    /** Whether it reads nothing a write could change. */
+    readonly constant: boolean;
+}
+
+interface JumpTarget {
+    readonly kind: "loop" | "switch" | "labeled";
+    readonly label: string | undefined;
+    readonly breakName: string;
+    readonly continueName: string;
+    breakUsed: boolean;
+    continueUsed: boolean;
+    readonly finallyDepth: number;
+}
+
+/** The function whose body is being spelled. */
+interface Scope {
+    readonly function: IrFunction;
+    readonly result: Held;
+    /** Whether `self`, the receiver, is in scope. */
+    readonly self: boolean;
+    /** The locals the body may name: its own, its parameters' and its captures. */
+    readonly visible: ReadonlySet<IrLocal>;
+    readonly targets: JumpTarget[];
+    finallyDepth: number;
+}
+
+/** A place an assignment stores to: its operands evaluated once, then a read and a write. */
+interface SpelledPlace {
+    readonly prelude: readonly string[];
+    readonly read: string;
+    readonly write: (value: string) => string;
+    readonly held: Held;
+}
+
+const indentUnit = "    ";
+
+/** A C++ condition: an operand's outer parentheses removed (`if ((a == b))` warns). */
+function condition(cpp: string): string {
+    if (!cpp.startsWith("(") || !cpp.endsWith(")")) return cpp;
+    let depth = 0;
+    for (let index = 0; index < cpp.length; index++) {
+        if (cpp[index] === "(") depth++;
+        else if (cpp[index] === ")") depth--;
+        if (depth === 0 && index < cpp.length - 1) return cpp;
+    }
+    return cpp.slice(1, -1);
+}
+
+function indent(lines: readonly string[]): string[] {
+    return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
+}
+
+/** Visits every expression of an IR tree; a closure's body is its own function's. */
+function walker(visit: (expression: IrExpression) => void): {
+    readonly expression: (value: IrExpression) => void;
+    readonly block: (value: IrBlock) => void;
+} {
+    const place = (value: IrPlace): void => {
+        if (value.kind === "property") expression(value.object);
+        else if (value.kind === "element") {
+            expression(value.object);
+            expression(value.index);
+        }
+    };
+    const expression = (value: IrExpression): void => {
+        visit(value);
+        switch (value.kind) {
+            case "property":
+                expression(value.object);
+                break;
+            case "element":
+                expression(value.object);
+                expression(value.index);
+                break;
+            case "call": {
+                const callee = value.callee;
+                if (callee.kind === "method") expression(callee.receiver);
+                else if (callee.kind === "value") expression(callee.value);
+                else if (callee.kind === "intrinsic" && callee.receiver)
+                    expression(callee.receiver);
+                value.arguments.forEach((argument) =>
+                    expression(argument.value),
+                );
+                break;
+            }
+            case "new":
+                value.arguments.forEach((argument) =>
+                    expression(argument.value),
+                );
+                break;
+            case "array":
+                value.elements.forEach((element) => expression(element.value));
+                break;
+            case "object":
+                value.fields.forEach(expression);
+                break;
+            case "unary":
+                expression(value.operand);
+                break;
+            case "binary":
+            case "logical":
+                expression(value.left);
+                expression(value.right);
+                break;
+            case "conditional":
+                expression(value.test);
+                expression(value.then);
+                expression(value.otherwise);
+                break;
+            case "assign":
+                place(value.target);
+                expression(value.value);
+                break;
+            case "update":
+                place(value.target);
+                break;
+            case "template":
+                value.values.forEach(expression);
+                break;
+            case "await":
+            case "view":
+                expression(value.value);
+                break;
+            case "sequence":
+                value.expressions.forEach(expression);
+                break;
+            case "constant":
+            case "local":
+            case "this":
+            case "closure":
+                break;
+        }
+    };
+    const statement = (value: IrStatement): void => {
+        switch (value.kind) {
+            case "expression":
+            case "throw":
+                expression(value.value);
+                break;
+            case "declare":
+                if (value.initializer) expression(value.initializer);
+                break;
+            case "block":
+            case "labeled":
+                block(value.body);
+                break;
+            case "if":
+                expression(value.test);
+                block(value.then);
+                if (value.otherwise) block(value.otherwise);
+                break;
+            case "loop":
+                if (value.test) expression(value.test);
+                if (value.update) expression(value.update);
+                block(value.body);
+                break;
+            case "for-of":
+                expression(value.iterable);
+                block(value.body);
+                break;
+            case "for-in":
+                expression(value.object);
+                block(value.body);
+                break;
+            case "switch":
+                expression(value.discriminant);
+                value.cases.forEach((clause) => {
+                    if (clause.test) expression(clause.test);
+                    block(clause.body);
+                });
+                break;
+            case "return":
+                if (value.value) expression(value.value);
+                break;
+            case "try":
+                block(value.body);
+                if (value.handler) block(value.handler);
+                if (value.finalizer) block(value.finalizer);
+                break;
+            case "break":
+            case "continue":
+                break;
+        }
+    };
+    const block = (value: IrBlock): void => value.statements.forEach(statement);
+    return { expression, block };
+}
+
+/** Visits a function's own expressions: its parameters' defaults and its body. */
+function walkFunction(
+    fn: IrFunction,
+    visit: (expression: IrExpression) => void,
+): void {
+    const walk = walker(visit);
+    for (const parameter of fn.parameters)
+        if (parameter.initializer) walk.expression(parameter.initializer);
+    walk.block(fn.body);
+}
+
+/** Whether evaluating the expression may write state (a call, an assignment). */
+function hasEffects(expression: IrExpression): boolean {
+    let effects = false;
+    walker((value) => {
+        if (["call", "new", "assign", "update", "await"].includes(value.kind))
+            effects = true;
+    }).expression(expression);
+    return effects;
+}
+
+/** The constant an expression is, seen through views. */
+function constantOf(
+    expression: IrExpression,
+): { readonly value: IntrinsicConstant } | undefined {
+    if (expression.kind === "constant") return { value: expression.value };
+    return expression.kind === "view"
+        ? constantOf(expression.value)
+        : undefined;
+}
+
+/** Whether the expression reads nothing a write could change. */
+function isConstant(expression: IrExpression): boolean {
+    return (
+        constantOf(expression) !== undefined || expression.kind === "closure"
+    );
+}
+
+const bitwiseKinds: ReadonlyMap<IrBinaryOperator, ts.SyntaxKind> = new Map([
+    ["<<", ts.SyntaxKind.LessThanLessThanToken],
+    [">>", ts.SyntaxKind.GreaterThanGreaterThanToken],
+    [">>>", ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken],
+    ["&", ts.SyntaxKind.AmpersandToken],
+    ["|", ts.SyntaxKind.BarToken],
+    ["^", ts.SyntaxKind.CaretToken],
+]);
+
+const relationalHelpers: ReadonlyMap<IrBinaryOperator, string> = new Map([
+    ["<", "less"],
+    [">", "greater"],
+    ["<=", "less_equal"],
+    [">=", "greater_equal"],
+]);
+
+class ProgramEmitter {
+    private readonly shapeNames = new Map<IrLayout, string>();
+    private readonly classNames = new Map<IrClass, string>();
+    private readonly functionNames = new Map<IrFunction, string>();
+    private readonly constructorNames = new Map<IrClass, string>();
+    private readonly constructors = new Set<IrFunction>();
+    /** The top level's own locals and the classes' statics, at namespace scope. */
+    private readonly globals = new Set<IrLocal>();
+    /** The functions taking a receiver: methods, functions reading `this`, and those passing it on. */
+    private readonly withSelf = new Set<IrFunction>();
+    /** The inline caches of the property and method access sites. */
+    private readonly caches: string[] = [];
+    private temporaries = 0;
+    private labels = 0;
+
+    public constructor(
+        private readonly program: IrProgram,
+        private readonly storage: IrStorage,
+    ) {
+        for (const layout of program.layouts)
+            if (layout.kind === "literal")
+                this.shapeNames.set(layout, `shape_${layout.id}`);
+        for (const cls of program.classes) {
+            this.classNames.set(cls, `class_${cls.id}_${identifier(cls.name)}`);
+            this.constructorNames.set(
+                cls,
+                `construct_${cls.id}_${identifier(cls.name)}`,
+            );
+            if (cls.construct) this.constructors.add(cls.construct);
+            for (const local of cls.statics.values()) this.globals.add(local);
+        }
+        for (const fn of program.functions)
+            this.functionNames.set(fn, `f${fn.id}_${identifier(fn.name)}`);
+        for (const statement of program.entry.body.statements)
+            if (statement.kind === "declare") this.globals.add(statement.local);
+        this.findReceivers();
+    }
+
+    public emit(): string {
+        const entry = this.program.entry;
+        if (entry.parameters.length > 0)
+            refuse(entry.declaration, "The entry takes no parameters.");
+        const functions = this.program.functions.filter(
+            (fn) => fn !== entry && !this.constructors.has(fn),
+        );
+        for (const fn of [entry, ...functions, ...this.constructors])
+            if (fn.async)
+                refuse(fn.declaration, "An async function is not spelled yet.");
+        const classes = this.classOrder();
+        const definitions = [
+            ...functions.map((fn) => this.functionDefinition(fn)),
+            ...classes.map((cls) => this.constructorDefinition(cls)),
+            this.entryDefinition(),
+        ];
+        return [
+            "// Generated by bblitec's IR pipeline (src/ir/emit-cpp.ts).",
+            "#include <bblite/ir_runtime.hpp>",
+            "",
+            "namespace bbl_program {",
+            "",
+            ...[...this.shapeNames].map(
+                ([layout, name]) =>
+                    `const bbl::ir::Shape& ${name} = bbl::ir::Shape::literal({${layout.fields
+                        .map((field) => stringLiteral(field.name))
+                        .join(", ")}});`,
+            ),
+            ...[...this.globals].map(
+                (local) =>
+                    `${storedType(this.storage.representation(local))} ${this.localName(local)}{};`,
+            ),
+            ...this.caches,
+            "",
+            ...functions.map((fn) => `${this.functionHead(fn)};`),
+            ...classes.map((cls) => `${this.constructorHead(cls)};`),
+            "",
+            ...classes.flatMap((cls) => this.classDefinition(cls)),
+            ...definitions.flat(),
+            "} // namespace bbl_program",
+            "",
+            "int main() { return bbl::ir::run(&bbl_program::entry); }",
+            "",
+        ].join("\n");
+    }
+
+    // ── classes ───────────────────────────────────────────────────────
+
+    /** The classes, each after its base: a class table names its base's. */
+    private classOrder(): IrClass[] {
+        const ordered: IrClass[] = [];
+        const visit = (cls: IrClass): void => {
+            if (ordered.includes(cls)) return;
+            if (cls.base) visit(cls.base);
+            ordered.push(cls);
+        };
+        this.program.classes.forEach(visit);
+        return ordered;
+    }
+
+    /** The method's entry in its class's table: arguments unboxed, the result boxed. */
+    private methodThunk(method: IrFunction): string[] {
+        const name = `${this.functionNames.get(method)!}_thunk`;
+        const call = `${this.functionNames.get(method)!}(${[
+            "self",
+            ...this.dynamicArguments(method, "arguments"),
+        ].join(", ")})`;
+        const result = held(this.resultRepresentation(method));
+        return [
+            `bbl::ir::Value ${name}(const bbl::ir::Value& self, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) {`,
+            `    return ${this.convert(call, result, "value", method.declaration)};`,
+            "}",
+        ];
+    }
+
+    /** A class's table: its name, its base, its methods. */
+    private classDefinition(cls: IrClass): string[] {
+        for (const method of cls.methods.values())
+            if (this.cellCaptures(method).length > 0)
+                refuse(
+                    method.declaration,
+                    "A method capturing a local is not spelled yet.",
+                );
+        const methods = [...cls.methods];
+        return [
+            ...methods.flatMap(([, method]) => this.methodThunk(method)),
+            `const bbl::ir::Class ${this.classNames.get(cls)!}{${stringLiteral(cls.name)}, ${
+                cls.base ? `&${this.classNames.get(cls.base)!}` : "nullptr"
+            }, {${methods
+                .map(
+                    ([name, method]) =>
+                        `{${stringLiteral(name)}, &${this.functionNames.get(method)!}_thunk}`,
+                )
+                .join(", ")}}};`,
+            "",
+        ];
+    }
+
+    /** The parameters a class's construction takes: its constructor's or, implicitly, its base's. */
+    private constructorParameters(cls: IrClass): readonly IrParameter[] {
+        if (cls.construct) return cls.construct.parameters;
+        return cls.base ? this.constructorParameters(cls.base) : [];
+    }
+
+    private constructorHead(cls: IrClass): string {
+        const name = this.constructorNames.get(cls)!;
+        const construct = cls.construct;
+        if (construct) {
+            if (this.cellCaptures(construct).length > 0)
+                refuse(
+                    construct.declaration,
+                    "A constructor capturing a local is not spelled yet.",
+                );
+            return `void ${name}(${this.parameterList(construct)})`;
+        }
+        const parameters = this.constructorParameters(cls).map(
+            (parameter, index) => `${this.parameterType(parameter)} a${index}`,
+        );
+        return `void ${name}(${["[[maybe_unused]] const bbl::ir::Value& self", ...parameters].join(", ")})`;
+    }
+
+    /** A class's constructor; an implicit one passes its arguments to the base's. */
+    private constructorDefinition(cls: IrClass): string[] {
+        const construct = cls.construct;
+        if (construct) {
+            const scope = this.scopeOf(construct, "void");
+            return [
+                `${this.constructorHead(cls)} {`,
+                ...indent(this.functionBody(construct, scope)),
+                "}",
+                "",
+            ];
+        }
+        const forwarded = this.constructorParameters(cls).map(
+            (_, index) => `std::move(a${index})`,
+        );
+        return [
+            `${this.constructorHead(cls)} {`,
+            ...(cls.base
+                ? [
+                      `    ${this.constructorNames.get(cls.base)!}(${["self", ...forwarded].join(", ")});`,
+                  ]
+                : []),
+            "}",
+            "",
+        ];
+    }
+
+    // ── conversions ───────────────────────────────────────────────────
+
+    /** `cpp`, held as `from`, as `to`: boxed or unboxed at the boundary; no implicit JavaScript conversion. */
+    private convert(cpp: string, from: Held, to: Held, node: ts.Node): string {
+        if (from === to) return cpp;
+        if (to === "void") return `static_cast<void>(${cpp})`;
+        if (from === "void") {
+            if (to === "value") return `(${cpp}, bbl::ir::Value())`;
+            return refuse(node, `A value of no type is used as a ${to}.`);
+        }
+        if (to === "value") return `bbl::ir::box(${cpp})`;
+        if (from === "value") return `bbl::ir::unbox<${heldType(to)}>(${cpp})`;
+        return refuse(
+            node,
+            `A ${from} is used as a ${to}; the IR states no conversion.`,
+        );
+    }
+
+    private boxed(operand: Spelled, node: ts.Node): string {
+        return this.convert(operand.cpp, operand.held, "value", node);
+    }
+
+    /** ToNumber of the value, for the operators that convert. */
+    private numeric(operand: Spelled, node: ts.Node): string {
+        switch (operand.held) {
+            case "number":
+                return operand.cpp;
+            case "boolean":
+                return `(${operand.cpp} ? 1.0 : 0.0)`;
+            case "bigint":
+                return refuse(
+                    node,
+                    "A BigInt mixed with numbers is not spelled.",
+                );
+            default:
+                return `bbl::ir::to_number(${this.boxed(operand, node)})`;
+        }
+    }
+
+    /** ToString of the value. */
+    private stringOf(operand: Spelled, node: ts.Node): string {
+        switch (operand.held) {
+            case "string":
+                return operand.cpp;
+            case "number":
+            case "boolean":
+            case "bigint":
+                return `bbl::ir::to_string(${operand.cpp})`;
+            default:
+                return `bbl::ir::to_string(${this.boxed(operand, node)})`;
+        }
+    }
+
+    private truthy(operand: Spelled): string {
+        return operand.held === "boolean"
+            ? operand.cpp
+            : `bbl::ir::truthy(${operand.cpp})`;
+    }
+
+    /** Whether the value is null, undefined or either; an unboxed value is neither, still evaluated. */
+    private nullish(
+        operand: Spelled,
+        which: "null" | "undefined" | "nullish",
+    ): string {
+        if (operand.held !== "value")
+            return `(static_cast<void>(${operand.cpp}), false)`;
+        return which === "nullish"
+            ? `bbl::ir::is_nullish(${operand.cpp})`
+            : `${operand.cpp}.is<bbl::js::${which === "null" ? "Null" : "Undefined"}>()`;
+    }
+
+    /** `return undefined` from a lambda returning `kind`. */
+    private returnUndefined(kind: Held, node: ts.Node): string {
+        return kind === "void"
+            ? "return;"
+            : `return ${this.convert("bbl::ir::Value()", "value", kind, node)};`;
+    }
+
+    // ── naming and scope ──────────────────────────────────────────────
+
+    private localName(local: IrLocal): string {
+        return `${this.globals.has(local) ? "g" : "l"}${local.id}_${identifier(local.name)}`;
+    }
+
+    /** Whether the local lives in a shared cell (`bbl::js::Ref`) its closures reach. */
+    private celled(local: IrLocal): boolean {
+        return local.captured && !this.globals.has(local);
+    }
+
+    private localHeld(local: IrLocal): Held {
+        const kind = held(this.storage.representation(local));
+        return kind === "void" ? "value" : kind;
+    }
+
+    private localReference(
+        local: IrLocal,
+        scope: Scope,
+        node: ts.Node,
+    ): string {
+        if (this.globals.has(local)) return this.localName(local);
+        if (!scope.visible.has(local))
+            refuse(
+                node,
+                `'${local.name}' is read outside the functions that declare or capture it.`,
+            );
+        return this.celled(local)
+            ? `(*${this.localName(local)})`
+            : this.localName(local);
+    }
+
+    private temporary(): string {
+        return `t${++this.temporaries}`;
+    }
+
+    /** A new inline cache for an access site, declared at namespace scope. */
+    private cache(kind: "PropertyCache" | "MethodCache"): string {
+        const name = `cache_${this.caches.length}`;
+        this.caches.push(`bbl::ir::${kind} ${name};`);
+        return name;
+    }
+
+    /**
+     * The functions that take a receiver: methods; functions reading `this`
+     * (an arrow's is its creator's, any other's its caller's); and
+     * functions creating or calling an arrow that needs one.
+     */
+    private findReceivers(): void {
+        const reached = new Map<IrFunction, IrFunction[]>();
+        for (const fn of this.program.functions) {
+            const targets: IrFunction[] = [];
+            let usesThis = false;
+            walkFunction(fn, (expression) => {
+                if (expression.kind === "this") usesThis = true;
+                else if (expression.kind === "closure")
+                    targets.push(expression.function);
+                else if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "function"
+                )
+                    targets.push(expression.callee.function);
+            });
+            reached.set(fn, targets);
+            if (fn.owner || usesThis) this.withSelf.add(fn);
+        }
+        for (let changed = true; changed;) {
+            changed = false;
+            for (const [fn, targets] of reached)
+                if (
+                    !this.withSelf.has(fn) &&
+                    targets.some(
+                        (target) =>
+                            this.withSelf.has(target) &&
+                            this.lexicalThis(target),
+                    )
+                ) {
+                    this.withSelf.add(fn);
+                    changed = true;
+                }
+        }
+        if (this.withSelf.has(this.program.entry))
+            refuse(
+                this.program.entry.declaration,
+                "`this` at a module's top level is undefined; it is not spelled.",
+            );
+    }
+
+    /** Whether the function's `this` is its creator's (an arrow function's). */
+    private lexicalThis(fn: IrFunction): boolean {
+        return !fn.owner && ts.isArrowFunction(fn.declaration);
+    }
+
+    /** The captured locals a function receives as cells (the top level's are globals). */
+    private cellCaptures(fn: IrFunction): IrLocal[] {
+        return fn.captures.filter((local) => !this.globals.has(local));
+    }
+
+    private resultRepresentation(fn: IrFunction): Representation {
+        const representation = this.storage.representation(fn);
+        if (representation.kind !== "function")
+            return refuse(
+                fn.declaration,
+                `A function's representation is ${representation.kind}, not a function.`,
+            );
+        return representation.result;
+    }
+
+    private parameterType(parameter: IrParameter): string {
+        const type = parameter.rest
+            ? "bbl::ir::Value"
+            : heldType(this.localHeld(parameter.local));
+        return parameter.initializer ? `std::optional<${type}>` : type;
+    }
+
+    private parameterName(parameter: IrParameter): string {
+        const name = this.localName(parameter.local);
+        return parameter.initializer || this.celled(parameter.local)
+            ? `${name}_in`
+            : name;
+    }
+
+    private cellType(local: IrLocal): string {
+        return `bbl::js::Ref<${heldType(this.localHeld(local))}>`;
+    }
+
+    /** A function's parameter list: its cells, its receiver, its parameters. */
+    private parameterList(fn: IrFunction): string {
+        return [
+            ...this.cellCaptures(fn).map(
+                (local) => `${this.cellType(local)} ${this.localName(local)}`,
+            ),
+            ...(this.withSelf.has(fn)
+                ? ["[[maybe_unused]] const bbl::ir::Value& self"]
+                : []),
+            ...fn.parameters.map(
+                (parameter) =>
+                    `[[maybe_unused]] ${this.parameterType(parameter)} ${this.parameterName(parameter)}`,
+            ),
+        ].join(", ");
+    }
+
+    private functionHead(fn: IrFunction): string {
+        return `${heldType(held(this.resultRepresentation(fn)))} ${this.functionNames.get(fn)!}(${this.parameterList(fn)})`;
+    }
+
+    private scopeOf(fn: IrFunction, result: Held): Scope {
+        return {
+            function: fn,
+            result,
+            self: this.withSelf.has(fn),
+            visible: new Set([
+                ...fn.locals,
+                ...fn.parameters.map((parameter) => parameter.local),
+                ...fn.captures,
+            ]),
+            targets: [],
+            finallyDepth: 0,
+        };
+    }
+
+    /** The parameters' defaults and cells, bound before the body runs. */
+    private parameterPrologue(fn: IrFunction, scope: Scope): string[] {
+        return fn.parameters.flatMap((parameter) => {
+            const local = parameter.local;
+            if (!parameter.initializer && !this.celled(local)) return [];
+            const kind = parameter.rest ? "value" : this.localHeld(local);
+            const input = this.parameterName(parameter);
+            const value = parameter.initializer
+                ? `${input}.has_value() ? std::move(*${input}) : ${heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`
+                : `std::move(${input})`;
+            return [this.declaration(local, value)];
+        });
+    }
+
+    /** A local's declaration: an assignment for a global, a cell for a captured local. */
+    private declaration(local: IrLocal, value: string | undefined): string {
+        const type = heldType(this.localHeld(local));
+        const name = this.localName(local);
+        if (this.globals.has(local))
+            return `${name} = ${value ?? `${type}{}`};`;
+        if (this.celled(local))
+            return `auto ${name} = bbl::js::make_ref<${type}>(${value ?? `${type}{}`});`;
+        return `[[maybe_unused]] ${type} ${name}${value === undefined ? "{}" : ` = ${value}`};`;
+    }
+
+    private functionBody(fn: IrFunction, scope: Scope): string[] {
+        const body = this.block(fn.body, scope);
+        // Running off the end returns undefined, which only a dynamic result holds.
+        const end =
+            scope.result === "void"
+                ? []
+                : scope.result === "value"
+                  ? ["return bbl::ir::Value();"]
+                  : [
+                        'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
+                    ];
+        return [...this.parameterPrologue(fn, scope), ...body, ...end];
+    }
+
+    private functionDefinition(fn: IrFunction): string[] {
+        const scope = this.scopeOf(fn, held(this.resultRepresentation(fn)));
+        return [
+            `${this.functionHead(fn)} {`,
+            ...indent(this.functionBody(fn, scope)),
+            "}",
+            "",
+        ];
+    }
+
+    private entryDefinition(): string[] {
+        const scope = this.scopeOf(this.program.entry, "void");
+        return [
+            "void entry() {",
+            ...indent(this.functionBody(this.program.entry, scope)),
+            "}",
+            "",
+        ];
+    }
+
+    // ── statements ────────────────────────────────────────────────────
+
+    private block(block: IrBlock, scope: Scope): string[] {
+        return block.statements.flatMap((statement) =>
+            this.statement(statement, scope),
+        );
+    }
+
+    private braced(lines: readonly string[]): string[] {
+        return ["{", ...indent(lines), "}"];
+    }
+
+    private statement(statement: IrStatement, scope: Scope): string[] {
+        switch (statement.kind) {
+            case "expression":
+                return [
+                    `static_cast<void>(${this.expression(statement.value, undefined, scope)});`,
+                ];
+            case "declare":
+                return [
+                    this.declaration(
+                        statement.local,
+                        statement.initializer
+                            ? this.expression(
+                                  statement.initializer,
+                                  this.localHeld(statement.local),
+                                  scope,
+                              )
+                            : undefined,
+                    ),
+                ];
+            case "block":
+                return this.braced(this.block(statement.body, scope));
+            case "if":
+                return [
+                    `if (${condition(this.truthy(this.spell(statement.test, scope)))}) {`,
+                    ...indent(this.block(statement.then, scope)),
+                    ...(statement.otherwise
+                        ? [
+                              "} else {",
+                              ...indent(this.block(statement.otherwise, scope)),
+                          ]
+                        : []),
+                    "}",
+                ];
+            case "loop":
+                return this.loop(statement, scope);
+            case "for-of":
+                return this.forOfStatement(statement, scope);
+            case "for-in":
+                return this.forInStatement(statement, scope);
+            case "switch":
+                return this.switchStatement(statement, scope);
+            case "labeled":
+                return this.withTarget(
+                    scope,
+                    "labeled",
+                    statement.label,
+                    (target) => [
+                        ...this.braced(this.block(statement.body, scope)),
+                        ...this.breakLabel(target),
+                    ],
+                );
+            case "break":
+            case "continue":
+                return [this.jump(statement.kind, statement.label, scope)];
+            case "return":
+                return this.returnStatement(statement.value, scope);
+            case "throw":
+                return [
+                    `bbl::ir::throw_value(${this.expression(statement.value, "value", scope)});`,
+                ];
+            case "try":
+                return this.tryStatement(statement, scope);
+        }
+    }
+
+    private returnStatement(
+        value: IrExpression | undefined,
+        scope: Scope,
+    ): string[] {
+        const node = value?.node ?? scope.function.declaration;
+        if (scope.finallyDepth > 0)
+            refuse(
+                node,
+                "A return out of a try with a finally block is not spelled yet.",
+            );
+        if (scope.function === this.program.entry)
+            refuse(node, "A return at a module's top level is not JavaScript.");
+        if (scope.result === "void")
+            return value
+                ? [
+                      `static_cast<void>(${this.expression(value, undefined, scope)});`,
+                      "return;",
+                  ]
+                : ["return;"];
+        return [
+            value
+                ? `return ${this.expression(value, scope.result, scope)};`
+                : this.returnUndefined(scope.result, node),
+        ];
+    }
+
+    private withTarget(
+        scope: Scope,
+        kind: JumpTarget["kind"],
+        label: string | undefined,
+        emit: (target: JumpTarget) => string[],
+    ): string[] {
+        const index = ++this.labels;
+        const target: JumpTarget = {
+            kind,
+            label,
+            breakName: `break_${index}`,
+            continueName: `continue_${index}`,
+            breakUsed: false,
+            continueUsed: false,
+            finallyDepth: scope.finallyDepth,
+        };
+        scope.targets.push(target);
+        try {
+            return emit(target);
+        } finally {
+            scope.targets.pop();
+        }
+    }
+
+    /** `break` and `continue` jump to labels after a body and after a loop: C++ has no labeled break. */
+    private jump(
+        kind: "break" | "continue",
+        label: string | undefined,
+        scope: Scope,
+    ): string {
+        const node = scope.function.declaration;
+        const target = [...scope.targets]
+            .reverse()
+            .find((candidate) =>
+                label !== undefined
+                    ? candidate.label === label
+                    : kind === "continue"
+                      ? candidate.kind === "loop"
+                      : candidate.kind !== "labeled",
+            );
+        if (!target)
+            return refuse(
+                node,
+                `A ${kind}${label ? ` ${label}` : ""} without its target.`,
+            );
+        if (target.finallyDepth !== scope.finallyDepth)
+            refuse(
+                node,
+                `A ${kind} out of a try with a finally block is not spelled yet.`,
+            );
+        if (kind === "continue") {
+            if (target.kind !== "loop")
+                return refuse(node, `A continue whose label names no loop.`);
+            target.continueUsed = true;
+            return `goto ${target.continueName};`;
+        }
+        target.breakUsed = true;
+        return `goto ${target.breakName};`;
+    }
+
+    /** A loop body with its `continue` label after it, where a continue jumps there. */
+    private loopBody(lines: readonly string[], target: JumpTarget): string[] {
+        return target.continueUsed
+            ? [...this.braced(lines), `${target.continueName}:;`]
+            : [...lines];
+    }
+
+    private breakLabel(target: JumpTarget): string[] {
+        return target.breakUsed ? [`${target.breakName}:;`] : [];
+    }
+
+    private loop(
+        statement: IrStatement & { kind: "loop" },
+        scope: Scope,
+    ): string[] {
+        return this.withTarget(scope, "loop", statement.label, (target) => {
+            const test = statement.test
+                ? this.truthy(this.spell(statement.test, scope))
+                : "true";
+            const update = statement.update
+                ? `static_cast<void>(${this.expression(statement.update, undefined, scope)})`
+                : "";
+            const body = indent(
+                this.loopBody(this.block(statement.body, scope), target),
+            );
+            return [
+                ...(statement.testAfter
+                    ? ["do {", ...body, `} while (${condition(test)});`]
+                    : [
+                          `for (; ${condition(test)}; ${update}) {`,
+                          ...body,
+                          "}",
+                      ]),
+                ...this.breakLabel(target),
+            ];
+        });
+    }
+
+    /**
+     * A loop over the elements of an array (`source`, a `bbl::js::Array` of
+     * values), reading its length each time, each bound to `local`.
+     */
+    private elementLoop(
+        source: string,
+        local: IrLocal,
+        body: IrBlock,
+        label: string | undefined,
+        scope: Scope,
+    ): string[] {
+        const values = this.temporary();
+        const index = this.temporary();
+        return this.withTarget(scope, "loop", label, (target) => [
+            "{",
+            `${indentUnit}auto ${values} = ${source};`,
+            `${indentUnit}for (std::size_t ${index} = 0; ${index} < ${values}.size(); ++${index}) {`,
+            ...indent(
+                indent([
+                    this.declaration(
+                        local,
+                        this.convert(
+                            `${values}[${index}]`,
+                            "value",
+                            this.localHeld(local),
+                            local.declaration,
+                        ),
+                    ),
+                    ...this.loopBody(this.block(body, scope), target),
+                ]),
+            ),
+            `${indentUnit}}`,
+            "}",
+            ...this.breakLabel(target),
+        ]);
+    }
+
+    /** `for...of` over an array (its live length), a string's code points. */
+    private forOfStatement(
+        statement: IrStatement & { kind: "for-of" },
+        scope: Scope,
+    ): string[] {
+        return this.elementLoop(
+            `bbl::ir::iteration(${this.expression(statement.iterable, "value", scope)})`,
+            statement.local,
+            statement.body,
+            statement.label,
+            scope,
+        );
+    }
+
+    /** `for...in` over the enumerable keys. */
+    private forInStatement(
+        statement: IrStatement & { kind: "for-in" },
+        scope: Scope,
+    ): string[] {
+        return this.elementLoop(
+            `bbl::ir::for_in_keys(${this.expression(statement.object, "value", scope)})`,
+            statement.local,
+            statement.body,
+            statement.label,
+            scope,
+        );
+    }
+
+    /**
+     * `switch`: the case tests run in order until one is strictly equal,
+     * then every body from the matched case (or `default`) on, as cases
+     * fall through.
+     */
+    private switchStatement(
+        statement: IrStatement & { kind: "switch" },
+        scope: Scope,
+    ): string[] {
+        const discriminant = this.spell(statement.discriminant, scope);
+        const value = this.temporary();
+        const selected = this.temporary();
+        const subject: Operand = {
+            cpp: value,
+            held: discriminant.held,
+            node: statement.discriminant.node,
+            effects: false,
+            constant: false,
+        };
+        const tests = statement.cases.flatMap((clause, index) =>
+            clause.test
+                ? [
+                      `if (${condition(this.strictEquality(subject, this.operand(clause.test, scope), clause.test.node).cpp)}) ${selected} = ${index};`,
+                  ]
+                : [],
+        );
+        const defaultIndex = statement.cases.findIndex(
+            (clause) => clause.test === undefined,
+        );
+        return this.withTarget(scope, "switch", statement.label, (target) => [
+            ...this.braced([
+                `const auto ${value} = ${discriminant.cpp};`,
+                `std::size_t ${selected} = ${defaultIndex < 0 ? statement.cases.length : defaultIndex};`,
+                ...(tests.length === 0 ? [] : [tests.join(" else ")]),
+                ...statement.cases.flatMap((clause, index) => [
+                    `if (${selected} <= ${index}) {`,
+                    ...indent(this.block(clause.body, scope)),
+                    "}",
+                ]),
+            ]),
+            ...this.breakLabel(target),
+        ]);
+    }
+
+    /**
+     * `try`: a source `catch` binds `bbl::ir::caught`, which lets what is no
+     * JavaScript exception through; a `finally` block runs after the guarded
+     * part however it ends, then rethrows what it caught.
+     */
+    private tryStatement(
+        statement: IrStatement & { kind: "try" },
+        scope: Scope,
+    ): string[] {
+        const guarded = (): string[] => {
+            const body = this.block(statement.body, scope);
+            if (!statement.handler) return body;
+            const caught = "bbl::ir::caught(std::current_exception())";
+            const local = statement.catchLocal;
+            return [
+                "try {",
+                ...indent(body),
+                "} catch (...) {",
+                ...indent([
+                    local
+                        ? this.declaration(
+                              local,
+                              this.convert(
+                                  caught,
+                                  "value",
+                                  this.localHeld(local),
+                                  local.declaration,
+                              ),
+                          )
+                        : `static_cast<void>(${caught});`,
+                    ...this.block(statement.handler, scope),
+                ]),
+                "}",
+            ];
+        };
+        if (!statement.finalizer) return guarded();
+        scope.finallyDepth++;
+        let inner: string[];
+        try {
+            inner = guarded();
+        } finally {
+            scope.finallyDepth--;
+        }
+        const pending = this.temporary();
+        return this.braced([
+            `std::exception_ptr ${pending};`,
+            "try {",
+            ...indent(inner),
+            "} catch (...) {",
+            `${indentUnit}${pending} = std::current_exception();`,
+            "}",
+            ...this.block(statement.finalizer, scope),
+            `if (${pending}) std::rethrow_exception(${pending});`,
+        ]);
+    }
+
+    // ── expressions ───────────────────────────────────────────────────
+
+    /** The expression's C++ held as `target` (as storage holds it by default). */
+    private expression(
+        expression: IrExpression,
+        target: Held | undefined,
+        scope: Scope,
+    ): string {
+        const spelled = this.spell(expression, scope);
+        return target
+            ? this.convert(spelled.cpp, spelled.held, target, expression.node)
+            : spelled.cpp;
+    }
+
+    /** The expression held as storage decided for it. */
+    private spell(expression: IrExpression, scope: Scope): Spelled {
+        const kind = held(this.storage.representation(expression));
+        const natural = this.natural(expression, kind, scope);
+        return {
+            cpp: this.convert(natural.cpp, natural.held, kind, expression.node),
+            held: kind,
+        };
+    }
+
+    private operand(expression: IrExpression, scope: Scope): Operand {
+        return {
+            ...this.spell(expression, scope),
+            node: expression.node,
+            effects: hasEffects(expression),
+            constant: isConstant(expression),
+        };
+    }
+
+    /**
+     * Operands JavaScript evaluates left to right, combined. C++ leaves the
+     * order of a call's arguments and of an operator's operands unspecified,
+     * so where one operand may write what another reads, they are evaluated
+     * into temporaries first.
+     */
+    private sequenced(
+        operands: readonly Operand[],
+        combine: (values: string[]) => Spelled,
+    ): Spelled {
+        const reading = operands.filter((operand) => !operand.constant).length;
+        if (reading < 2 || !operands.some((operand) => operand.effects))
+            return combine(operands.map((operand) => operand.cpp));
+        const names = operands.map((operand) =>
+            operand.constant ? operand.cpp : this.temporary(),
+        );
+        const declarations = operands.flatMap((operand, index) =>
+            operand.constant
+                ? []
+                : [`[[maybe_unused]] auto ${names[index]!} = ${operand.cpp};`],
+        );
+        const combined = combine(names);
+        return {
+            cpp: `[&]() -> ${heldType(combined.held)} { ${declarations.join(" ")} return ${combined.cpp}; }()`,
+            held: combined.held,
+        };
+    }
+
+    /** The expression's C++ as it is naturally held. */
+    private natural(
+        expression: IrExpression,
+        kind: Held,
+        scope: Scope,
+    ): Spelled {
+        const node = expression.node;
+        switch (expression.kind) {
+            case "constant":
+                return this.constant(expression.value);
+            case "local":
+                return {
+                    cpp: this.localReference(expression.local, scope, node),
+                    held: this.localHeld(expression.local),
+                };
+            case "this":
+                if (!scope.self)
+                    return refuse(
+                        node,
+                        "`this` outside a method is not spelled.",
+                    );
+                return { cpp: "self", held: "value" };
+            case "property":
+                return this.optional(
+                    expression.optional,
+                    expression.object,
+                    kind,
+                    scope,
+                    (object) =>
+                        this.propertyRead(object, expression.name, node),
+                );
+            case "element": {
+                const index = expression.index;
+                if (expression.optional)
+                    return this.optional(
+                        true,
+                        expression.object,
+                        kind,
+                        scope,
+                        (object) =>
+                            this.elementRead(
+                                object,
+                                this.spell(index, scope),
+                                node,
+                            ),
+                    );
+                const object = this.operand(expression.object, scope);
+                const key = this.operand(index, scope);
+                return this.sequenced([object, key], ([held, value]) =>
+                    this.elementRead(
+                        { cpp: held!, held: object.held },
+                        { cpp: value!, held: key.held },
+                        node,
+                    ),
+                );
+            }
+            case "call":
+                return this.call(expression, kind, scope);
+            case "new":
+                return this.construction(expression, scope);
+            case "object":
+                return this.objectLiteral(expression, scope);
+            case "array":
+                return this.arrayLiteral(expression, scope);
+            case "closure":
+                return this.closure(expression.function, scope, node);
+            case "unary":
+                return this.unary(
+                    expression.operator,
+                    this.operand(expression.operand, scope),
+                    node,
+                );
+            case "binary":
+                // The class operand of instanceof is a class of the program, not a value.
+                if (expression.operator === "instanceof")
+                    return this.instanceOf(
+                        this.operand(expression.left, scope),
+                        expression.right,
+                        node,
+                    );
+                return this.binary(
+                    expression.operator,
+                    this.operand(expression.left, scope),
+                    this.operand(expression.right, scope),
+                    node,
+                    expression,
+                );
+            case "logical":
+                return this.logical(
+                    expression.operator,
+                    this.spell(expression.left, scope),
+                    this.spell(expression.right, scope),
+                    kind,
+                    node,
+                );
+            case "conditional":
+                return {
+                    cpp: `(${this.truthy(this.spell(expression.test, scope))} ? ${this.expression(expression.then, kind, scope)} : ${this.expression(expression.otherwise, kind, scope)})`,
+                    held: kind,
+                };
+            case "assign":
+                return this.assignment(expression, kind, scope);
+            case "update":
+                return this.update(expression, kind, scope);
+            case "template":
+                return this.template(expression, scope);
+            case "await":
+                return refuse(node, "await is not spelled yet.");
+            case "view":
+                return this.spell(expression.value, scope);
+            case "sequence": {
+                const parts = expression.expressions.map((part) =>
+                    this.spell(part, scope),
+                );
+                const last = parts.at(-1) ?? refuse(node, "An empty sequence.");
+                return {
+                    cpp: `(${[...parts.slice(0, -1).map((part) => `static_cast<void>(${part.cpp})`), last.cpp].join(", ")})`,
+                    held: last.held,
+                };
+            }
+        }
+    }
+
+    private constant(value: IntrinsicConstant): Spelled {
+        switch (typeof value) {
+            case "number":
+                return { cpp: numberLiteral(value), held: "number" };
+            case "string":
+                return {
+                    cpp: `std::string(${stringLiteral(value)})`,
+                    held: "string",
+                };
+            case "boolean":
+                return { cpp: String(value), held: "boolean" };
+            case "bigint":
+                return {
+                    cpp: `bbl::js::BigInt::from_string(${stringLiteral(value.toString())})`,
+                    held: "bigint",
+                };
+            default:
+                return {
+                    cpp:
+                        value === null
+                            ? "bbl::ir::Value(bbl::js::Null{})"
+                            : "bbl::ir::Value()",
+                    held: "value",
+                };
+        }
+    }
+
+    /** `object?.…`: undefined where the object is null or undefined. */
+    private optional(
+        optional: boolean,
+        objectExpression: IrExpression,
+        kind: Held,
+        scope: Scope,
+        access: (object: Spelled) => Spelled,
+    ): Spelled {
+        const object = this.spell(objectExpression, scope);
+        if (!optional) return access(object);
+        const node = objectExpression.node;
+        const name = this.temporary();
+        const holder: Spelled = { cpp: name, held: object.held };
+        const read = access(holder);
+        return {
+            cpp: `[&]() -> ${heldType(kind)} { const auto& ${name} = ${object.cpp}; if (${this.nullish(holder, "nullish")}) ${this.returnUndefined(kind, node)} return ${this.convert(read.cpp, read.held, kind, node)}; }()`,
+            held: kind,
+        };
+    }
+
+    /**
+     * `object.name`: through the object's shape, with the site's inline
+     * cache. The one owner of property reads (a proven single-layout site's
+     * direct field access comes here).
+     */
+    private propertyRead(
+        object: Spelled,
+        name: string,
+        node: ts.Node,
+    ): Spelled {
+        if (object.held === "string" && name === "length")
+            return {
+                cpp: `bbl::js::string_length(${object.cpp})`,
+                held: "number",
+            };
+        return {
+            cpp: `bbl::ir::get(${this.boxed(object, node)}, ${stringLiteral(name)}, ${this.cache("PropertyCache")})`,
+            held: "value",
+        };
+    }
+
+    /** `object.name = value` (the one owner of property writes), as `propertyRead`. */
+    private propertyWrite(object: string, name: string, value: string): string {
+        return `bbl::ir::set(${object}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")});`;
+    }
+
+    /** `object[index]`: an array's element directly for a number index. */
+    private elementRead(
+        object: Spelled,
+        index: Spelled,
+        node: ts.Node,
+    ): Spelled {
+        const key =
+            index.held === "number" ? index.cpp : this.boxed(index, node);
+        return {
+            cpp: `bbl::ir::element(${this.boxed(object, node)}, ${key})`,
+            held: "value",
+        };
+    }
+
+    // ── places ────────────────────────────────────────────────────────
+
+    private place(target: IrPlace, scope: Scope, node: ts.Node): SpelledPlace {
+        switch (target.kind) {
+            case "local":
+            case "static": {
+                const name =
+                    target.kind === "static"
+                        ? this.localName(target.local)
+                        : this.localReference(target.local, scope, node);
+                return {
+                    prelude: [],
+                    read: name,
+                    write: (value) => `${name} = ${value};`,
+                    held: this.localHeld(target.local),
+                };
+            }
+            case "property": {
+                const holder = this.temporary();
+                return {
+                    prelude: [
+                        `const bbl::ir::Value ${holder} = ${this.expression(target.object, "value", scope)};`,
+                    ],
+                    read: this.propertyRead(
+                        { cpp: holder, held: "value" },
+                        target.name,
+                        node,
+                    ).cpp,
+                    write: (value) =>
+                        this.propertyWrite(holder, target.name, value),
+                    held: "value",
+                };
+            }
+            case "element": {
+                const index = this.spell(target.index, scope);
+                const holder = this.temporary();
+                const key = this.temporary();
+                const keyHeld: Held =
+                    index.held === "number" ? "number" : "value";
+                return {
+                    prelude: [
+                        `const bbl::ir::Value ${holder} = ${this.expression(target.object, "value", scope)};`,
+                        `const ${heldType(keyHeld)} ${key} = ${this.convert(index.cpp, index.held, keyHeld, node)};`,
+                    ],
+                    read: `bbl::ir::element(${holder}, ${key})`,
+                    write: (value) =>
+                        `bbl::ir::set_element(${holder}, ${key}, ${value});`,
+                    held: "value",
+                };
+            }
+        }
+    }
+
+    /** A place's operands, then `body`, as a lambda returning `kind`. */
+    private placeLambda(place: SpelledPlace, kind: Held, body: string): string {
+        return `[&]() -> ${heldType(kind)} { ${[...place.prelude, body].join(" ")} }()`;
+    }
+
+    /**
+     * An assignment: the place's operands, then (for a compound one) its
+     * old value, then the right side, then the store, as JavaScript orders
+     * them; its value is what it stored.
+     */
+    private assignment(
+        expression: IrExpression & { kind: "assign" },
+        kind: Held,
+        scope: Scope,
+    ): Spelled {
+        const node = expression.node;
+        const operator = expression.operator;
+        const place = this.place(expression.target, scope, node);
+        const store = (value: Spelled): string =>
+            `${place.write(this.convert(value.cpp, value.held, place.held, node))} return ${this.convert(value.cpp, value.held, kind, node)};`;
+        if (operator === undefined) {
+            const value = this.spell(expression.value, scope);
+            if (
+                place.prelude.length === 0 &&
+                value.held === place.held &&
+                value.held === kind
+            )
+                return { cpp: `(${place.read} = ${value.cpp})`, held: kind };
+            const stored = this.temporary();
+            return {
+                cpp: this.placeLambda(
+                    place,
+                    kind,
+                    `auto ${stored} = ${value.cpp}; ${store({ cpp: stored, held: value.held })}`,
+                ),
+                held: kind,
+            };
+        }
+        const old = this.temporary();
+        const current: Operand = {
+            cpp: old,
+            held: place.held,
+            node,
+            effects: false,
+            constant: false,
+        };
+        const read = `auto ${old} = ${place.read};`;
+        if (operator === "&&" || operator === "||" || operator === "??") {
+            const keep =
+                operator === "&&"
+                    ? `!${this.truthy(current)}`
+                    : operator === "||"
+                      ? this.truthy(current)
+                      : `!(${this.nullish(current, "nullish")})`;
+            const value = this.spell(expression.value, scope);
+            const right = this.temporary();
+            return {
+                cpp: this.placeLambda(
+                    place,
+                    kind,
+                    `${read} if (${keep}) return ${this.convert(old, place.held, kind, node)}; auto ${right} = ${value.cpp}; ${store({ cpp: right, held: value.held })}`,
+                ),
+                held: kind,
+            };
+        }
+        const result = this.binary(
+            operator,
+            current,
+            this.operand(expression.value, scope),
+            node,
+            undefined,
+        );
+        const combined = this.temporary();
+        return {
+            cpp: this.placeLambda(
+                place,
+                kind,
+                `${read} auto ${combined} = ${result.cpp}; ${store({ cpp: combined, held: result.held })}`,
+            ),
+            held: kind,
+        };
+    }
+
+    private update(
+        expression: IrExpression & { kind: "update" },
+        kind: Held,
+        scope: Scope,
+    ): Spelled {
+        const node = expression.node;
+        const place = this.place(expression.target, scope, node);
+        const old = this.temporary();
+        const next = this.temporary();
+        const step = expression.operator === "++" ? "+" : "-";
+        return {
+            cpp: this.placeLambda(
+                place,
+                kind,
+                `const double ${old} = ${this.numeric({ cpp: place.read, held: place.held }, node)}; const double ${next} = ${old} ${step} 1.0; ${place.write(
+                    this.convert(next, "number", place.held, node),
+                )} return ${this.convert(expression.prefix ? next : old, "number", kind, node)};`,
+            ),
+            held: kind,
+        };
+    }
+
+    // ── operators ─────────────────────────────────────────────────────
+
+    private unary(
+        operator: IrUnaryOperator,
+        operand: Operand,
+        node: ts.Node,
+    ): Spelled {
+        switch (operator) {
+            case "-":
+                if (operand.held === "bigint")
+                    return { cpp: `(-${operand.cpp})`, held: "bigint" };
+                return {
+                    cpp: `(-${this.numeric(operand, node)})`,
+                    held: "number",
+                };
+            case "+":
+                return { cpp: this.numeric(operand, node), held: "number" };
+            case "!":
+                return { cpp: `(!${this.truthy(operand)})`, held: "boolean" };
+            case "~":
+                return {
+                    cpp: `static_cast<double>(${jsBitwiseNotCall(this.numeric(operand, node))})`,
+                    held: "number",
+                };
+            case "typeof":
+                return {
+                    cpp:
+                        operand.held === "value"
+                            ? `bbl::ir::type_of(${operand.cpp})`
+                            : `(static_cast<void>(${operand.cpp}), std::string("${operand.held === "void" ? "undefined" : operand.held}"))`,
+                    held: "string",
+                };
+            case "void":
+                return {
+                    cpp: `(static_cast<void>(${operand.cpp}), bbl::ir::Value())`,
+                    held: "value",
+                };
+        }
+    }
+
+    /** A binary operator; `source` is its IR node where its operands are one's (a constant exponent, a null test). */
+    private binary(
+        operator: IrBinaryOperator,
+        left: Operand,
+        right: Operand,
+        node: ts.Node,
+        source: (IrExpression & { kind: "binary" }) | undefined,
+    ): Spelled {
+        const kinds = [left.held, right.held];
+        const both = (kind: Held): boolean =>
+            kinds.every((value) => value === kind);
+        const combine = (
+            result: Held,
+            spell: (l: string, r: string) => string,
+        ): Spelled =>
+            this.sequenced([left, right], ([l, r]) => ({
+                cpp: spell(l!, r!),
+                held: result,
+            }));
+        const boxedBoth = (
+            result: Held,
+            helper: (l: string, r: string) => string,
+        ): Spelled =>
+            combine(result, (l, r) =>
+                helper(
+                    this.boxed({ cpp: l, held: left.held }, node),
+                    this.boxed({ cpp: r, held: right.held }, node),
+                ),
+            );
+        const number = (value: string, kind: Held): string =>
+            this.numeric({ cpp: value, held: kind }, node);
+        switch (operator) {
+            case "+": {
+                if (both("number"))
+                    return combine("number", (l, r) => `(${l} + ${r})`);
+                if (both("bigint"))
+                    return combine("bigint", (l, r) => `(${l} + ${r})`);
+                const unboxed =
+                    !kinds.includes("value") && !kinds.includes("void");
+                if (kinds.includes("string") && unboxed) {
+                    const part = (value: string, kind: Held): string =>
+                        kind === "number"
+                            ? `bbl::js::NumberPart(${value})`
+                            : this.stringOf({ cpp: value, held: kind }, node);
+                    return combine(
+                        "string",
+                        (l, r) =>
+                            `bbl::js::concat(${part(l, left.held)}, ${part(r, right.held)})`,
+                    );
+                }
+                return boxedBoth("value", (l, r) => `bbl::ir::add(${l}, ${r})`);
+            }
+            case "-":
+            case "*":
+            case "/":
+            case "%":
+            case "**": {
+                const exponent = source && constantOf(source.right)?.value;
+                const numbers = (l: string, r: string): string =>
+                    operator === "%"
+                        ? pinnedRemainderCall(l, r)
+                        : operator === "**"
+                          ? exponentiationCall(
+                                l,
+                                r,
+                                typeof exponent === "number"
+                                    ? exponent
+                                    : undefined,
+                            ).cpp
+                          : `(${l} ${operator} ${r})`;
+                const bigints = (l: string, r: string): string =>
+                    operator === "**"
+                        ? `bbl::js::BigInt::pow(${l}, ${r})`
+                        : `(${l} ${operator} ${r})`;
+                if (both("bigint")) return combine("bigint", bigints);
+                if (!kinds.includes("value") && !kinds.includes("bigint"))
+                    return combine("number", (l, r) =>
+                        numbers(number(l, left.held), number(r, right.held)),
+                    );
+                return boxedBoth(
+                    "value",
+                    (l, r) =>
+                        `bbl::ir::arithmetic(${l}, ${r}, [](double a, double b) { return ${numbers("a", "b")}; }, [](const bbl::js::BigInt& a, const bbl::js::BigInt& b) { return ${bigints("a", "b")}; })`,
+                );
+            }
+            case "<<":
+            case ">>":
+            case ">>>":
+            case "&":
+            case "|":
+            case "^":
+                if (kinds.includes("bigint"))
+                    return refuse(
+                        node,
+                        "A BigInt bitwise operator is not spelled yet.",
+                    );
+                return combine(
+                    "number",
+                    (l, r) =>
+                        `static_cast<double>(${jsBitwiseCall(bitwiseKinds.get(operator)!, number(l, left.held), number(r, right.held))!})`,
+                );
+            case "<":
+            case "<=":
+            case ">":
+            case ">=":
+                if (both("number") || both("bigint"))
+                    return combine(
+                        "boolean",
+                        (l, r) => `(${l} ${operator} ${r})`,
+                    );
+                if (both("string")) {
+                    // a > b is b < a; a <= b is !(b < a).
+                    const swap = operator === ">" || operator === "<=";
+                    const negate = operator === "<=" || operator === ">=";
+                    return combine(
+                        "boolean",
+                        (l, r) =>
+                            `${negate ? "!" : ""}bbl::ir::string_less(${swap ? r : l}, ${swap ? l : r})`,
+                    );
+                }
+                return boxedBoth(
+                    "boolean",
+                    (l, r) =>
+                        `bbl::ir::${relationalHelpers.get(operator)!}(${l}, ${r})`,
+                );
+            case "===":
+            case "!==":
+            case "==":
+            case "!=": {
+                const negate = operator.startsWith("!");
+                const strict = operator.length === 3;
+                const absentTest = (
+                    constant: IrExpression | undefined,
+                    other: Operand,
+                ): Spelled | undefined => {
+                    const value = constant && constantOf(constant);
+                    if (
+                        !value ||
+                        (value.value !== null && value.value !== undefined)
+                    )
+                        return undefined;
+                    return {
+                        cpp: this.nullish(
+                            other,
+                            strict
+                                ? value.value === null
+                                    ? "null"
+                                    : "undefined"
+                                : "nullish",
+                        ),
+                        held: "boolean",
+                    };
+                };
+                const test =
+                    absentTest(source?.right, left) ??
+                    absentTest(source?.left, right) ??
+                    (strict || (both(left.held) && left.held !== "value")
+                        ? this.strictEquality(left, right, node)
+                        : boxedBoth(
+                              "boolean",
+                              (l, r) => `bbl::ir::loose_equals(${l}, ${r})`,
+                          ));
+                return negate
+                    ? { cpp: `(!${test.cpp})`, held: "boolean" }
+                    : test;
+            }
+            case "in":
+                return boxedBoth(
+                    "boolean",
+                    (l, r) => `bbl::ir::has_property(${r}, ${l})`,
+                );
+            case "instanceof":
+                return this.instanceOf(left, source?.right, node);
+        }
+    }
+
+    /** `===`: values compared unboxed where both are, else as dynamic values. */
+    private strictEquality(
+        left: Operand,
+        right: Operand,
+        node: ts.Node,
+    ): Spelled {
+        const compare = (spell: (a: string, b: string) => string): Spelled =>
+            this.sequenced([left, right], ([a, b]) => ({
+                cpp: spell(a!, b!),
+                held: "boolean",
+            }));
+        if (left.held === right.held)
+            return compare((a, b) => `(${a} == ${b})`);
+        if (left.held !== "value" && right.held !== "value")
+            return compare(
+                (a, b) =>
+                    `(static_cast<void>(${a}), static_cast<void>(${b}), false)`,
+            );
+        return compare(
+            (a, b) =>
+                `(${this.boxed({ cpp: a, held: left.held }, node)} == ${this.boxed({ cpp: b, held: right.held }, node)})`,
+        );
+    }
+
+    /** `value instanceof C` for a class of the program: the object's class chain. */
+    private instanceOf(
+        left: Operand,
+        right: IrExpression | undefined,
+        node: ts.Node,
+    ): Spelled {
+        const declarations = right?.type.getSymbol()?.getDeclarations() ?? [];
+        const cls = this.program.classes.find((candidate) =>
+            declarations.includes(candidate.declaration),
+        );
+        if (!cls)
+            return refuse(
+                node,
+                "instanceof is spelled for the program's own classes only.",
+            );
+        return {
+            cpp: `bbl::ir::instance_of(${this.boxed(left, node)}, ${this.classNames.get(cls)!})`,
+            held: "boolean",
+        };
+    }
+
+    /** `&&`, `||`, `??`: the left value where it decides, else the right one. */
+    private logical(
+        operator: IrLogicalOperator,
+        left: Spelled,
+        right: Spelled,
+        kind: Held,
+        node: ts.Node,
+    ): Spelled {
+        if (
+            operator !== "??" &&
+            [left.held, right.held, kind].every((value) => value === "boolean")
+        )
+            return {
+                cpp: `(${left.cpp} ${operator} ${right.cpp})`,
+                held: kind,
+            };
+        const name = this.temporary();
+        const holder: Spelled = { cpp: name, held: left.held };
+        const keep =
+            operator === "&&"
+                ? `!${this.truthy(holder)}`
+                : operator === "||"
+                  ? this.truthy(holder)
+                  : `!(${this.nullish(holder, "nullish")})`;
+        return {
+            cpp: `[&]() -> ${heldType(kind)} { auto ${name} = ${left.cpp}; if (${keep}) return ${this.convert(name, left.held, kind, node)}; return ${this.convert(right.cpp, right.held, kind, node)}; }()`,
+            held: kind,
+        };
+    }
+
+    private template(
+        expression: IrExpression & { kind: "template" },
+        scope: Scope,
+    ): Spelled {
+        const operands = expression.values.map((value) =>
+            this.operand(value, scope),
+        );
+        return this.sequenced(operands, (values) => {
+            const parts = expression.strings.flatMap((text, index) => {
+                const value = values[index];
+                const operand = operands[index];
+                return [
+                    ...(text === ""
+                        ? []
+                        : [`std::string_view(${stringLiteral(text)})`]),
+                    ...(value === undefined || !operand
+                        ? []
+                        : [
+                              operand.held === "number"
+                                  ? `bbl::js::NumberPart(${value})`
+                                  : this.stringOf(
+                                        { cpp: value, held: operand.held },
+                                        operand.node,
+                                    ),
+                          ]),
+                ];
+            });
+            return {
+                cpp:
+                    parts.length === 0
+                        ? "std::string()"
+                        : `bbl::js::concat(${parts.join(", ")})`,
+                held: "string",
+            };
+        });
+    }
+
+    // ── objects, arrays, closures ─────────────────────────────────────
+
+    /** A literal: its layout's shape, the values in order (a braced list evaluates in order). */
+    private objectLiteral(
+        expression: IrExpression & { kind: "object" },
+        scope: Scope,
+    ): Spelled {
+        const layout = expression.layout;
+        const shape = this.shapeNames.get(layout);
+        if (!shape || expression.fields.length !== layout.fields.length)
+            return refuse(
+                expression.node,
+                "An object literal gives one value per field of its literal layout.",
+            );
+        const values = expression.fields.map((field) =>
+            this.expression(field, "value", scope),
+        );
+        return {
+            cpp: `bbl::ir::make_object(${shape}, {${values.join(", ")}})`,
+            held: "value",
+        };
+    }
+
+    private arrayLiteral(
+        expression: IrExpression & { kind: "array" },
+        scope: Scope,
+    ): Spelled {
+        const elements = expression.elements.map((element) =>
+            this.expression(element.value, "value", scope),
+        );
+        if (expression.elements.every((element) => !element.spread))
+            return {
+                cpp: `bbl::ir::make_array({${elements.join(", ")}})`,
+                held: "value",
+            };
+        const result = this.temporary();
+        const appends = expression.elements.map((element, index) =>
+            element.spread
+                ? `bbl::ir::append_spread(${result}, ${elements[index]!});`
+                : `${result}.push_back(${elements[index]!});`,
+        );
+        return {
+            cpp: `[&]() { bbl::js::Array<bbl::ir::Value> ${result}; ${appends.join(" ")} return bbl::ir::Value(${result}); }()`,
+            held: "value",
+        };
+    }
+
+    /** The cells (and the receiver of an arrow function) a function takes from its creator's or caller's scope. */
+    private environment(fn: IrFunction, scope: Scope, node: ts.Node): string[] {
+        const cells = this.cellCaptures(fn).map((local) => {
+            if (!scope.visible.has(local) || !this.celled(local))
+                refuse(
+                    node,
+                    `'${local.name}', which ${fn.name || "a function"} captures, is not in scope here.`,
+                );
+            return this.localName(local);
+        });
+        if (this.withSelf.has(fn) && this.lexicalThis(fn)) {
+            if (!scope.self)
+                refuse(
+                    node,
+                    `${fn.name || "A function"} reads an enclosing \`this\` that is not in scope.`,
+                );
+            cells.push("self");
+        }
+        return cells;
+    }
+
+    /** A call of `fn`'s definition with dynamic arguments: each unboxed to its parameter. */
+    private dynamicArguments(fn: IrFunction, values: string): string[] {
+        return fn.parameters.map((parameter, index) => {
+            if (parameter.rest)
+                return `bbl::ir::Value(bbl::js::Array<bbl::ir::Value>(${values}.begin() + std::min<std::ptrdiff_t>(${index}, std::ssize(${values})), ${values}.end()))`;
+            const kind = this.localHeld(parameter.local);
+            const value = `bbl::ir::argument(${values}, ${index})`;
+            const unboxed = this.convert(
+                value,
+                "value",
+                kind,
+                parameter.local.declaration,
+            );
+            return parameter.initializer
+                ? `(${value}.is<bbl::js::Undefined>() ? std::optional<${heldType(kind)}>() : std::optional<${heldType(kind)}>(${unboxed}))`
+                : unboxed;
+        });
+    }
+
+    /**
+     * A function value: a `bbl::ir::Function` whose environment holds the
+     * function's cells (and an arrow's receiver), calling its definition.
+     */
+    private closure(fn: IrFunction, scope: Scope, node: ts.Node): Spelled {
+        if (fn.owner)
+            return refuse(
+                node,
+                "A method read as a value is not spelled here.",
+            );
+        const environment = this.environment(fn, scope, node);
+        const tuple = [
+            ...this.cellCaptures(fn).map((local) => this.cellType(local)),
+            ...(this.withSelf.has(fn) && this.lexicalThis(fn)
+                ? ["bbl::ir::Value"]
+                : []),
+        ];
+        const receiver =
+            this.withSelf.has(fn) && !this.lexicalThis(fn) ? ["self_"] : [];
+        const call = `${this.functionNames.get(fn)!}(${[
+            ...environment.map((_, index) => `std::get<${index}>(environment)`),
+            ...receiver,
+            ...this.dynamicArguments(fn, "arguments"),
+        ].join(", ")})`;
+        return {
+            cpp: `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<${tuple.join(", ")}>{${environment.join(", ")}}, []([[maybe_unused]] auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { return ${this.convert(call, held(this.resultRepresentation(fn)), "value", node)}; })))`,
+            held: "value",
+        };
+    }
+
+    // ── calls ─────────────────────────────────────────────────────────
+
+    /**
+     * A direct call's arguments in its callee's parameters: a default's
+     * absence, a rest array, undefined for a missing one; extra arguments
+     * are evaluated and dropped.
+     */
+    private callArguments(
+        parameters: readonly IrParameter[],
+        args: readonly IrArgument[],
+        scope: Scope,
+        node: ts.Node,
+    ): {
+        readonly operands: Operand[];
+        readonly spell: (values: string[]) => string[];
+    } {
+        const operands: Operand[] = [];
+        const slots: ((values: string[]) => string)[] = [];
+        const take = (argument: IrArgument, kind: Held): number => {
+            const spelled = this.operand(argument.value, scope);
+            operands.push({
+                ...spelled,
+                cpp: this.convert(
+                    spelled.cpp,
+                    spelled.held,
+                    kind,
+                    argument.value.node,
+                ),
+                held: kind,
+            });
+            return operands.length - 1;
+        };
+        let next = 0;
+        for (const parameter of parameters) {
+            if (parameter.rest) {
+                const rest = args.slice(next);
+                next = args.length;
+                if (rest.some((argument) => argument.spread))
+                    return refuse(
+                        node,
+                        "A spread into a rest parameter is not spelled yet.",
+                    );
+                const indices = rest.map((argument) => take(argument, "value"));
+                slots.push(
+                    (values) =>
+                        `bbl::ir::make_array({${indices.map((index) => values[index]!).join(", ")}})`,
+                );
+                continue;
+            }
+            const kind = this.localHeld(parameter.local);
+            const type = heldType(kind);
+            const argument = args[next++];
+            if (argument?.spread)
+                return refuse(
+                    argument.value.node,
+                    "A spread argument is not spelled yet.",
+                );
+            const constant = argument && constantOf(argument.value);
+            if (
+                !argument ||
+                (parameter.initializer &&
+                    constant !== undefined &&
+                    constant.value === undefined)
+            ) {
+                slots.push(() =>
+                    parameter.initializer
+                        ? "std::nullopt"
+                        : this.convert("bbl::ir::Value()", "value", kind, node),
+                );
+                continue;
+            }
+            const index = take(argument, kind);
+            slots.push((values) =>
+                parameter.initializer
+                    ? `std::optional<${type}>(${values[index]!})`
+                    : values[index]!,
+            );
+        }
+        for (const extra of args.slice(next)) {
+            if (extra.spread)
+                return refuse(
+                    extra.value.node,
+                    "A spread argument is not spelled yet.",
+                );
+            operands.push(this.operand(extra.value, scope));
+        }
+        return {
+            operands,
+            spell: (values) => slots.map((slot) => slot(values)),
+        };
+    }
+
+    /** Arguments of a dynamic call, boxed in a `bbl::js::Array`. */
+    private dynamicCallArguments(
+        args: readonly IrArgument[],
+        scope: Scope,
+        node: ts.Node,
+    ): Operand[] {
+        if (args.some((argument) => argument.spread))
+            return refuse(node, "A spread argument is not spelled yet.");
+        return args.map((argument) => {
+            const spelled = this.operand(argument.value, scope);
+            return {
+                ...spelled,
+                cpp: this.boxed(spelled, node),
+                held: "value",
+            };
+        });
+    }
+
+    private call(
+        expression: IrExpression & { kind: "call" },
+        kind: Held,
+        scope: Scope,
+    ): Spelled {
+        const node = expression.node;
+        const callee = expression.callee;
+        if (expression.optional && callee.kind !== "value")
+            return refuse(
+                node,
+                "An optional call of a method or function is not spelled yet.",
+            );
+        switch (callee.kind) {
+            case "function": {
+                const fn = callee.function;
+                if (fn.owner)
+                    return refuse(
+                        node,
+                        "A method called by name is not spelled yet.",
+                    );
+                // A function's own `this` is its caller's receiver: undefined in a plain call.
+                const receiver =
+                    this.withSelf.has(fn) && !this.lexicalThis(fn)
+                        ? ["bbl::ir::Value()"]
+                        : [];
+                const environment = this.environment(fn, scope, node);
+                const { operands, spell } = this.callArguments(
+                    fn.parameters,
+                    expression.arguments,
+                    scope,
+                    node,
+                );
+                const result = held(this.resultRepresentation(fn));
+                return this.sequenced(operands, (values) => ({
+                    cpp: `${this.functionNames.get(fn)!}(${[...environment, ...receiver, ...spell(values)].join(", ")})`,
+                    held: result,
+                }));
+            }
+            case "super": {
+                if (!scope.self)
+                    return refuse(node, "super() outside a constructor.");
+                const { operands, spell } = this.callArguments(
+                    this.constructorParameters(callee.class),
+                    expression.arguments,
+                    scope,
+                    node,
+                );
+                return this.sequenced(operands, (values) => ({
+                    cpp: `${this.constructorNames.get(callee.class)!}(${["self", ...spell(values)].join(", ")})`,
+                    held: "void",
+                }));
+            }
+            case "method": {
+                const receiver = this.operand(callee.receiver, scope);
+                const operands = this.dynamicCallArguments(
+                    expression.arguments,
+                    scope,
+                    node,
+                );
+                const cache = this.cache("MethodCache");
+                return this.sequenced(
+                    [
+                        {
+                            ...receiver,
+                            cpp: this.boxed(receiver, node),
+                            held: "value",
+                        },
+                        ...operands,
+                    ],
+                    ([object, ...values]) => ({
+                        cpp: `bbl::ir::call_method(${object!}, ${stringLiteral(callee.name)}, ${cache}, bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`,
+                        held: "value",
+                    }),
+                );
+            }
+            case "value":
+                return this.valueCall(
+                    callee.value,
+                    expression.arguments,
+                    expression.optional,
+                    kind,
+                    scope,
+                    node,
+                );
+            case "intrinsic":
+                return this.intrinsicCall(
+                    callee.name,
+                    callee.receiver,
+                    expression.arguments,
+                    scope,
+                    node,
+                );
+        }
+    }
+
+    /** A call of a function value, with undefined as its receiver. */
+    private valueCall(
+        calleeExpression: IrExpression,
+        args: readonly IrArgument[],
+        optional: boolean,
+        kind: Held,
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const callee = this.operand(calleeExpression, scope);
+        const operands = this.dynamicCallArguments(args, scope, node);
+        const call = (function_: string, values: readonly string[]): string =>
+            `bbl::ir::call(${function_}, bbl::ir::Value(), bbl::js::Array<bbl::ir::Value>{${values.join(", ")}})`;
+        if (!optional)
+            return this.sequenced(
+                [
+                    { ...callee, cpp: this.boxed(callee, node), held: "value" },
+                    ...operands,
+                ],
+                ([function_, ...values]) => ({
+                    cpp: call(function_!, values),
+                    held: "value",
+                }),
+            );
+        const target = this.temporary();
+        const names = operands.map(() => this.temporary());
+        return {
+            cpp: `[&]() -> ${heldType(kind)} { auto ${target} = ${this.boxed(callee, node)}; if (bbl::ir::is_nullish(${target})) ${this.returnUndefined(kind, node)} ${operands
+                .map(
+                    (operand, index) =>
+                        `auto ${names[index]!} = ${operand.cpp};`,
+                )
+                .join(
+                    " ",
+                )} return ${this.convert(call(target, names), "value", kind, node)}; }()`,
+            held: kind,
+        };
+    }
+
+    /** A library operation, spelled by its row of `IR_INTRINSICS`. */
+    private intrinsicCall(
+        name: string,
+        receiverExpression: IrExpression | undefined,
+        args: readonly IrArgument[],
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const speller = IR_INTRINSICS.get(name);
+        if (!speller)
+            return refuse(
+                node,
+                `The library operation ${name} is not spelled yet.`,
+            );
+        const receiver = receiverExpression
+            ? this.operand(receiverExpression, scope)
+            : undefined;
+        const operands = args.map((argument) =>
+            this.operand(argument.value, scope),
+        );
+        const spelling: IntrinsicSpelling = {
+            convert: (operand, target) =>
+                this.convert(operand.cpp, operand.held, target, node),
+            string: (operand) => this.stringOf(operand, node),
+            refuse: (message) => refuse(node, message),
+        };
+        const intrinsic = (
+            operand: Operand,
+            cpp: string,
+            argument: IrArgument | undefined,
+        ): IntrinsicOperand => ({
+            cpp,
+            held: operand.held,
+            spread: argument?.spread ?? false,
+            constant: argument ? constantOf(argument.value) : undefined,
+        });
+        return this.sequenced(
+            receiver ? [receiver, ...operands] : operands,
+            (values) => {
+                const offset = receiver ? 1 : 0;
+                return speller(
+                    {
+                        name,
+                        receiver: receiver
+                            ? intrinsic(receiver, values[0]!, undefined)
+                            : undefined,
+                        arguments: operands.map((operand, index) =>
+                            intrinsic(
+                                operand,
+                                values[index + offset]!,
+                                args[index],
+                            ),
+                        ),
+                    },
+                    spelling,
+                );
+            },
+        );
+    }
+
+    /** `new C(...)`: the arguments, then an instance of C, then C's constructor over it. */
+    private construction(
+        expression: IrExpression & { kind: "new" },
+        scope: Scope,
+    ): Spelled {
+        const node = expression.node;
+        const cls = expression.class;
+        const { operands, spell } = this.callArguments(
+            this.constructorParameters(cls),
+            expression.arguments,
+            scope,
+            node,
+        );
+        const names = operands.map(() => this.temporary());
+        const object = this.temporary();
+        return {
+            cpp: `[&]() -> bbl::ir::Value { ${operands
+                .map(
+                    (operand, index) =>
+                        `[[maybe_unused]] auto ${names[index]!} = ${operand.cpp};`,
+                )
+                .join(
+                    " ",
+                )} auto ${object} = bbl::ir::make_instance(${this.classNames.get(cls)!}); ${this.constructorNames.get(cls)!}(${[
+                object,
+                ...spell(names),
+            ].join(", ")}); return ${object}; }()`,
+            held: "value",
+        };
+    }
+}
