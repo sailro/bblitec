@@ -1940,7 +1940,8 @@ test("a stored record keeps its binding's object through one owner", () => {
 test("the order deferred code runs in has one owner", () => {
     // Outside the application realm an activation runs to its end and a
     // reaction at once; continuation-order.ts alone decides when JavaScript's
-    // later run is unobservable, for the two lowerings that start them.
+    // later run is unobservable, for the two lowerings that start them and
+    // the IR's engine stage, which settles a reaction it lets run at once.
     for (const name of [
         "activationMaySuspend",
         "activationOrderIsUnobservable",
@@ -1959,7 +1960,11 @@ test("the order deferred code runs in has one owner", () => {
                     /OrderIsUnobservable\(/.test(sourceText(path)),
             )
             .sort(),
-        ["src/compiler/async-activations.ts", "src/compiler/promises.ts"],
+        [
+            "src/compiler/async-activations.ts",
+            "src/compiler/promises.ts",
+            "src/ir/engine.ts",
+        ],
     );
 });
 

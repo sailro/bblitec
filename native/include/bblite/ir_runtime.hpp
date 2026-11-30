@@ -2490,6 +2490,20 @@ template <typename T> [[nodiscard]] Value typed_of(std::initializer_list<Value> 
     return make_typed<T>(Value(Array<Value>(values)));
 }
 
+/**
+ * A fresh typed array of a native array's numbers, of its element type (a
+ * `float` one a Float32Array): an engine record's matrix read as the
+ * pin's typed array holds it.
+ */
+template <typename Numbers> [[nodiscard]] Value typed_copy(const Numbers& numbers) {
+    using T = typename Numbers::value_type;
+    js::TypedArray<T> typed(numbers.size());
+    for (std::size_t index = 0; index < numbers.size(); ++index)
+        js::typed_array_write(typed, static_cast<double>(index),
+                              static_cast<double>(numbers[index]));
+    return detail::make_typed_object(detail::TypedClass<T>::table, std::move(typed));
+}
+
 [[nodiscard]] inline TypedNumbers& typed_numbers(const Value& value, const char* method) {
     return detail::receiver_of<TypedArrayState>(value, method).numbers;
 }

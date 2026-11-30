@@ -96,6 +96,7 @@ import type {
 } from "./model.js";
 import { refuse } from "./refusal.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
+import { holdsOnly } from "../compiler/type-facts.js";
 
 /**
  * Engine emission: how the IR's engine operations, engine object
@@ -444,6 +445,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // `scene.camera`: the scene keeps the camera's handle.
             if (object.handle === "scene" && name === "camera")
                 return { cpp: `${object.cpp}.camera`, handle: "camera" };
+            // A camera's world matrix, the typed array the pin keeps it in,
+            // copied as the entry compiler copies it into data
+            // (`camera_world_matrix`, the single store the pin performs).
+            if (object.handle === "camera" && name === "worldMatrix")
+                return {
+                    cpp: `bbl::ir::typed_copy(bbl::upstream::camera_world_matrix(${recordAt(`${options.engine}.cameras`, object.cpp)}))`,
+                    value: true,
+                };
             if (object.handle === "engine") {
                 const counter = engineCounter(name, object.cpp);
                 if (counter) return { cpp: counter, primitive: "number" };
@@ -783,9 +792,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
             return `${location} = ${spellArgument(parameter, value, name)};`;
         },
-        // A mesh's or a transform node's lane, read where it is, as the
-        // entry compiler reads it (no feature reached).
+        // A mesh's or a transform node's lane, or a camera's target's, read
+        // where it is, as the entry compiler reads it (no feature reached).
         vectorComponentRead: (object, vector, component) => {
+            if (
+                object.handle === "camera" &&
+                vector === "target" &&
+                ["x", "y", "z"].includes(component)
+            )
+                return {
+                    cpp: `${recordAt(`${options.engine}.cameras`, object.cpp)}.target.${component}`,
+                    primitive: "number",
+                };
             const transform = sceneNodeTransformDescriptor(vector);
             if (
                 !transform ||
@@ -1175,8 +1193,9 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
 
 /**
  * The supplied options of a builder's options argument, spelled in their
- * native forms (a two-lane option by lane, `name.0`); refuses options
- * generation does not know or the builder lacks.
+ * native forms (a two-lane option by lane, `name.0`), or its scalar
+ * dimension at run time; refuses options generation does not know or the
+ * builder lacks.
  */
 function optionSpellings(
     parameter: Extract<EngineArgument, { kind: "options" }>,
@@ -1186,6 +1205,25 @@ function optionSpellings(
     const node = operand.expression.node;
     const value = generationValue(operand.expression);
     const options = parameter.options;
+    // A scalar dimension generation does not know (a `number` form, which
+    // no geometry count reads) is the run's number, the builder's options
+    // otherwise its defaults.
+    const scalar = options.scalar;
+    if (
+        value === UNKNOWN_AT_GENERATION &&
+        scalar !== undefined &&
+        options.forms[scalar] === "number" &&
+        holdsOnly(operand.expression.type, ["number"]) &&
+        operand.asNumber &&
+        (options.required ?? []).every((name) => name === scalar)
+    ) {
+        const number = operand.asNumber();
+        const cpp =
+            parameter.precision === "float"
+                ? `static_cast<float>(${number})`
+                : number;
+        return (name) => (name === scalar ? cpp : undefined);
+    }
     const supplied =
         typeof value === "number" && options.scalar !== undefined
             ? { [options.scalar]: value }

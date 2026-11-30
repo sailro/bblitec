@@ -1922,6 +1922,21 @@ export function engineReach(
                 reachFeature("frame-graph:task-material-override", call.node);
                 return undefined;
             }
+            // The pin's skybox setter stamps the material's composition row.
+            case "setPbrSkybox": {
+                const [material] = args;
+                const index =
+                    material?.kind === "material"
+                        ? material.value.scenePbrMaterialIndex
+                        : undefined;
+                if (index === undefined)
+                    return refuse(
+                        call.node,
+                        "setPbrSkybox takes a PBR material the engine reach knows.",
+                    );
+                sceneManifest.recordScenePbrSkybox(index);
+                return undefined;
+            }
             case "createRenderTarget": {
                 const options = argument(call, 0);
                 if (!options)
@@ -3331,6 +3346,22 @@ export function engineReach(
                 stored.node,
                 "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
             );
+        // A mesh's material stored in run order is the one a read sees
+        // (`meshMaterial`); stored out of it, none run order knows, and
+        // one run order read already refuses.
+        if (owner?.kind === "mesh" && name === "material") {
+            if (ordered) {
+                if (value?.kind === "material")
+                    meshMaterials.set(owner.sceneMeshIndex, value);
+            } else {
+                if (readMeshMaterials.has(owner.sceneMeshIndex))
+                    refuse(
+                        stored.node,
+                        "A mesh's material, read in run order, stored out of run order too, is not reached yet.",
+                    );
+                unorderedMeshMaterials.add(owner.sceneMeshIndex);
+            }
+        }
         store(
             owner,
             name,
@@ -3358,35 +3389,52 @@ export function engineReach(
         owner: Reached | undefined,
         name: string,
     ): Reached | undefined =>
-        owner?.kind === "asset" && name === "entities"
-            ? {
-                  kind: "asset-entities",
-                  ...(owner.asset ? { asset: owner.asset } : {}),
-              }
-            : owner?.kind === "particle-set" && name === "systems"
-              ? { kind: "particle-systems", set: owner.set }
-              : owner?.kind === "light" && name === "shadowGenerator"
-                ? lightShadowGenerator(owner.value)
-                : owner?.kind === "runtime-mesh" && name === "material"
-                  ? {
-                        kind: "material",
-                        value: {
-                            kind: "material",
-                            cpp: "",
-                            ...carriedMaterialFacts({ kind: "mesh", cpp: "" }),
-                        },
-                    }
-                  : owner?.kind === "render-target-texture"
-                    ? renderTargetTextureMember(owner, name)
-                    : owner?.kind !== "scene"
-                      ? undefined
-                      : name === "camera"
-                        ? owner.camera
-                        : name === "imageProcessing"
-                          ? { kind: "image-processing" }
-                          : name === "meshes"
-                            ? { kind: "runtime-meshes" }
-                            : undefined;
+        owner?.kind === "mesh" && name === "material"
+            ? meshMaterial(owner.sceneMeshIndex)
+            : owner?.kind === "asset" && name === "entities"
+              ? {
+                    kind: "asset-entities",
+                    ...(owner.asset ? { asset: owner.asset } : {}),
+                }
+              : owner?.kind === "particle-set" && name === "systems"
+                ? { kind: "particle-systems", set: owner.set }
+                : owner?.kind === "light" && name === "shadowGenerator"
+                  ? lightShadowGenerator(owner.value)
+                  : owner?.kind === "runtime-mesh" && name === "material"
+                    ? {
+                          kind: "material",
+                          value: {
+                              kind: "material",
+                              cpp: "",
+                              ...carriedMaterialFacts({
+                                  kind: "mesh",
+                                  cpp: "",
+                              }),
+                          },
+                      }
+                    : owner?.kind === "render-target-texture"
+                      ? renderTargetTextureMember(owner, name)
+                      : owner?.kind !== "scene"
+                        ? undefined
+                        : name === "camera"
+                          ? owner.camera
+                          : name === "imageProcessing"
+                            ? { kind: "image-processing" }
+                            : name === "meshes"
+                              ? { kind: "runtime-meshes" }
+                              : undefined;
+    /** The material run order last stored on each scene mesh. */
+    const meshMaterials = new Map<number, Reached>();
+    /** The scene meshes a store out of run order gives a material, which run order then does not know. */
+    const unorderedMeshMaterials = new Set<number>();
+    /** The scene meshes whose material run order read. */
+    const readMeshMaterials = new Set<number>();
+    /** A scene mesh's material as run order stored it, unless a store out of run order gives it one. */
+    const meshMaterial = (mesh: number): Reached | undefined => {
+        if (unorderedMeshMaterials.has(mesh)) return undefined;
+        readMeshMaterials.add(mesh);
+        return meshMaterials.get(mesh);
+    };
     /**
      * What run order bound to a local: an array literal's elements only
      * while every read leaves them as they are (`unchangedLocal`).
@@ -3569,7 +3617,13 @@ export function engineReach(
                                 );
                             return expression(argument.value);
                         });
+                        // A function literal called where it is written
+                        // (a settled `then` reaction) is called once.
+                        const literal =
+                            value.callee.kind === "value" &&
+                            unview(value.callee.value).kind === "closure";
                         if (
+                            !literal &&
                             !calledOnce(fn) &&
                             ((referenced.has(fn) && !calledDirectly.has(fn)) ||
                                 !needsRunOrder(fn.body))
@@ -4510,13 +4564,17 @@ export function engineReach(
                     () => undefined,
                 );
     // The functions run order did not follow, each after the callers
-    // whose call sites bind its parameters.
+    // whose call sites bind its parameters. A function no run reaches
+    // (`runningFunctions`: a module's export the program does not use)
+    // never runs.
+    const runs = runningFunctions(program);
     const deferred = new Set(
         program.functions.filter(
             (fn) =>
                 fn !== program.entry &&
                 fn !== facts.entryWrapper &&
-                !followed.has(fn),
+                !followed.has(fn) &&
+                runs.has(fn),
         ),
     );
     for (;;) {
@@ -6341,13 +6399,27 @@ function absorbedFunctions(
         walker((expression) => {
             inPrepared.add(expression);
         }).expression(argument);
-    const live = reachedFunctions(
+    const live = runningFunctions(program, (expression) =>
+        inPrepared.has(expression),
+    );
+    return new Set(program.functions.filter((fn) => !live.has(fn)));
+}
+
+/**
+ * The program functions a run reaches: its entry, the methods and
+ * constructors of its classes, and whatever those reference through calls
+ * and closures, the expressions `skipped` answers for aside.
+ */
+function runningFunctions(
+    program: IrProgram,
+    skipped?: (expression: IrExpression) => boolean,
+): Set<IrFunction> {
+    return reachedFunctions(
         program.functions.filter(
             (fn) => fn === program.entry || fn.owner !== undefined,
         ),
-        (expression) => inPrepared.has(expression),
+        skipped,
     );
-    return new Set(program.functions.filter((fn) => !live.has(fn)));
 }
 
 /** The features a realm program's frame reaches. */
