@@ -1,4 +1,11 @@
 import { isUiTreeRead } from "./properties.js";
+import {
+    uiAppendChildCpp,
+    uiAppendTextCpp,
+    uiCreateElementCpp,
+    uiElementTagRefusal,
+    uiSetAttributeCpp,
+} from "./ui-operations.js";
 import { numberConstantValue } from "./number-intrinsics.js";
 import {
     inVideoProducer,
@@ -2916,11 +2923,6 @@ export class UiProjection {
     /** The one gradient-text stroke form the projection consumes. */
     private static readonly GRADIENT_TEXT_STROKE_PATTERN =
         /-webkit-text-stroke\s*:\s*([^\s;]+)\s+([^;]+)/i;
-
-    public static readonly UI_IMPLEMENTATION_TAGS = new EmissionSet([
-        "bbl-grid-children",
-        "bbl-grid-track",
-    ]);
 
     /** The gradient-text projection trigger both the audit and the
      *  projection test on one declaration list. */
@@ -8001,7 +8003,7 @@ export class UiProjection {
             const handle =
                 this.context.allocateTemporaryCppName("host_ui_style");
             emitted.push(
-                `${indent}const auto ${handle} = bbl::ui_create_element(${engine}, "style");`,
+                `${indent}const auto ${handle} = ${uiCreateElementCpp(engine, '"style"')};`,
                 ...this.uiStyleSheetRuleStatements(
                     engine,
                     handle,
@@ -8010,7 +8012,7 @@ export class UiProjection {
                     undefined,
                     origin,
                 ).map((statement) => indent + statement),
-                `${indent}bbl::ui_append_child(${engine}, bbl::ui_document_root(${engine}, bbl::UiDocumentPart::Head), ${handle});`,
+                `${indent}${uiAppendChildCpp(engine, `bbl::ui_document_root(${engine}, bbl::UiDocumentPart::Head)`, handle)};`,
             );
         }
         if (hostUi?.viewportFitCover)
@@ -8021,8 +8023,7 @@ export class UiProjection {
         ] as const) {
             for (const [name, value] of Object.entries(attributes ?? {}))
                 emitted.push(
-                    `${indent}bbl::ui_set_attribute(${engine}, bbl::ui_document_root(${engine}, bbl::UiDocumentPart::${part}), ` +
-                        `${this.context.cppString(name)}, ${this.context.cppString(this.lowerUiAttributeLiteral(name, value))});`,
+                    `${indent}${uiSetAttributeCpp(engine, `bbl::ui_document_root(${engine}, bbl::UiDocumentPart::${part})`, this.context.cppString(name), this.context.cppString(this.lowerUiAttributeLiteral(name, value)))};`,
                 );
         }
 
@@ -8030,21 +8031,16 @@ export class UiProjection {
         const appendElement = (element: NativeHostUiNode, parent?: string) => {
             if (element.tag === undefined) {
                 emitted.push(
-                    `${indent}bbl::ui_append_text(${engine}, ${parent ?? "{}"}, ${this.context.cppString(element.text)});`,
+                    `${indent}${uiAppendTextCpp(engine, parent ?? "{}", this.context.cppString(element.text))};`,
                 );
                 return;
             }
             const normalizedTag = element.tag.toLowerCase();
-            if (!/^[a-z][a-z0-9-]*$/i.test(element.tag)) {
-                this.context.failAtFile(
-                    `Native host UI element tag '${element.tag}' is not valid.`,
-                );
-            }
-            if (UiProjection.UI_IMPLEMENTATION_TAGS.has(normalizedTag)) {
-                this.context.failAtFile(
-                    `Native host UI element tag '${element.tag}' is reserved for the retained projection.`,
-                );
-            }
+            const tagRefusal = uiElementTagRefusal(
+                element.tag,
+                "Native host UI element",
+            );
+            if (tagRefusal) this.context.failAtFile(tagRefusal);
             if (normalizedTag === "video") this.requireRetainedVideo();
             const handle =
                 this.context.allocateTemporaryCppName("host_ui_element");
@@ -8056,7 +8052,7 @@ export class UiProjection {
                 `${indent}const auto ${handle} = ` +
                     (element.startupScript
                         ? `bbl::ui_create_compiled_script(${engine});`
-                        : `bbl::ui_create_element(${engine}, ${this.context.cppString(normalizedTag)});`),
+                        : `${uiCreateElementCpp(engine, this.context.cppString(normalizedTag))};`),
             );
             if (element.text !== undefined) {
                 emitted.push(
@@ -8090,8 +8086,7 @@ export class UiProjection {
                     );
                 }
                 emitted.push(
-                    `${indent}bbl::ui_set_attribute(${engine}, ${handle}, ` +
-                        `${this.context.cppString(name)}, ${this.context.cppString(value)});`,
+                    `${indent}${uiSetAttributeCpp(engine, handle, this.context.cppString(name), this.context.cppString(value))};`,
                 );
                 // A canvas's width and height attributes are its backing
                 // store's size, parsed as HTML non-negative integers; an
@@ -8107,7 +8102,7 @@ export class UiProjection {
                     );
             }
             const attach = parent
-                ? `${indent}bbl::ui_append_child(${engine}, ${parent}, ${handle});`
+                ? `${indent}${uiAppendChildCpp(engine, parent, handle)};`
                 : `${indent}bbl::ui_append_to_root(${engine}, ${handle});`;
             if (startup) emitted.push(attach);
             for (const child of element.children ?? []) {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { compileIrSource } from "../src/ir/compile.js";
+import { IrRefusal } from "../src/ir/refusal.js";
 import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
@@ -48,4 +49,79 @@ main().catch(console.error);
         { fileName: "performance-now-engine.ts" },
     );
     assert.match(cpp, /bbl::pal::performance_milliseconds\(\) >= 0/);
+});
+
+/** An engine program whose `main` runs `body` once its scene exists. */
+function engineProgram(body: string): string {
+    return `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+}
+
+test("creates, appends, writes attributes and class lists through the entry compiler's UI operations", () => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(`    const panel = document.createElement("DIV");
+    const label = document.createElement("span");
+    panel.appendChild(label);
+    panel.append("score: ", label);
+    panel.setAttribute("data-mode", "edit");
+    panel.classList.add("open", "wide");
+    const shown = panel.classList.toggle("hidden");
+    console.log(panel.classList.toggle("active", shown));`),
+        { fileName: "dom-operations.ts" },
+    );
+    for (const pattern of [
+        /bbl::UiElementHandle \w+panel = bbl::ui_create_element\((\w+), "div"\);/,
+        /bbl::UiElementHandle \w+label = bbl::ui_create_element\(\w+, "span"\);/,
+        /bbl::ui_append_child\(\w+, \w+panel, \w+label\)/,
+        /bbl::ui_append_text\(\w+, parent, /,
+        /bbl::ui_append_child\(\w+, parent, \w+label\)/,
+        /bbl::ui_set_attribute\(\w+, \w+panel, "data-mode", /,
+        /bbl::ui_set_class\(\w+, \w+panel, [^;]*"open"[^;]*, true\), bbl::ui_set_class\(\w+, \w+panel, [^;]*"wide"[^;]*, true\)/,
+        /bool \w+shown = bbl::ui_toggle_class\(\w+, \w+panel, [^;]*"hidden"[^;]*\);/,
+        /bbl::ui_toggle_class\(\w+, \w+panel, [^;]*"active"[^;]*, force\); return force;/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("ui:rml"));
+    assert.match(cpp, /#include <bblite\/pal_ui\.hpp>/);
+});
+
+test("refuses the element operations the entry compiler lowers by what it knows of the element", () => {
+    for (const [body, message] of [
+        [
+            'const tag: string = "div";\n    document.createElement(tag);',
+            "A created element's tag is a string generation knows.",
+        ],
+        [
+            'document.createElement("bbl-grid-track");',
+            "Native UI element tag 'bbl-grid-track' is reserved for the retained projection.",
+        ],
+        [
+            'document.createElement("div").setAttribute("style", "color: red");',
+            "The attribute 'style', which the entry compiler lowers by what it knows of the element, is not spelled yet.",
+        ],
+        [
+            'document.createElement("div").classList.add("2x");',
+            "Native UI class name '2x' is not valid.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(engineProgram(`    ${body}`), {
+                    fileName: "dom-refusals.ts",
+                }),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.endsWith(message),
+            body,
+        );
 });

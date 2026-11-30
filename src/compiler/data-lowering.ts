@@ -244,12 +244,12 @@ import {
     type DataType,
     type TypedArrayKind,
     callMember,
-    isUiElementHandleType,
     soleArrayArmIndex,
     slotHoldsOwnPresence,
     soleMemberIndex,
 } from "./data-types.js";
 import { holdsEngineObject } from "./document-read-closure.js";
+import { isUiElementHandleType } from "./data-types/dom-handles.js";
 import {
     booleanValue,
     commonResourceValue,

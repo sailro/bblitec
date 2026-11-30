@@ -1,5 +1,6 @@
 import ts from "typescript";
-import { isUiElementHandleType, type DataType } from "./data-types.js";
+import type { DataType } from "./data-types.js";
+import { isUiElementHandleType } from "./data-types/dom-handles.js";
 
 /**
  * Whether the data model can map a checker type to the retained UI element

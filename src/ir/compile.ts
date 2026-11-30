@@ -18,6 +18,7 @@ import { entryOptions, type EntryOptions } from "../compiler/entry-options.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { sceneRegistrationDefinition } from "../engine-operations.js";
 import { emitProgram, type EngineProgram } from "./emit-cpp.js";
+import { uiElementRead, uiElementWrite } from "./emit-dom.js";
 import {
     engineEmission,
     type EngineEmission,
@@ -239,7 +240,10 @@ function compileLowered(lowered: IrCompilation): CompileResult {
     return result;
 }
 
-/** {@link engineEmission}, its refusals of `engine` origin. */
+/**
+ * {@link engineEmission}, its refusals of `engine` origin; a retained UI
+ * element's properties are the DOM's (`emit-dom.ts`).
+ */
 function engineOriginated(options: EngineEmissionOptions): EngineEmission {
     const emission = engineEmission(options);
     const engine = <T>(run: () => T): T => refusalOrigin("engine", run);
@@ -248,8 +252,10 @@ function engineOriginated(options: EngineEmissionOptions): EngineEmission {
         call: (name, args, node) =>
             engine(() => emission.call(name, args, node)),
         read: (object, name, node) =>
+            uiElementRead(object, name, node) ??
             engine(() => emission.read(object, name, node)),
         write: (object, name, value, node, operator) =>
+            uiElementWrite(object, name, node) ||
             engine(() => emission.write(object, name, value, node, operator)),
         vectorSet: (object, vector, args, node) =>
             engine(() => emission.vectorSet(object, vector, args, node)),
