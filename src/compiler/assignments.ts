@@ -137,31 +137,36 @@ export function gltfAnimationSpeedRatioCpp(
     return `bbl::set_animation_speed_ratio(${engine}, ${group}, ${ratio})`;
 }
 
+/** A material family's property stored as one record field (`materialRecordField`). */
+export interface MaterialRecordField {
+    /** The family whose member the property is. */
+    readonly family: "standard" | "pbr";
+    readonly collection: "materials";
+    readonly field: string;
+    readonly value: "boolean" | "color3";
+    readonly invert: boolean;
+}
+
 /**
- * A Standard material's property the program writes as one record field
- * holding a boolean or a colour (`disableLighting`, `emissiveColor`), as
- * the entry compiler's record-field assignment stores it; undefined for
- * any other.
+ * A Standard or PBR material's property the program writes as one record
+ * field holding a boolean or a colour (`disableLighting`, `emissiveColor`,
+ * `usePhysicalLightFalloff`), as the entry compiler's record-field
+ * assignment stores it; undefined for any other.
  */
-export function standardMaterialRecordField(property: string):
-    | {
-          readonly collection: "materials";
-          readonly field: string;
-          readonly value: "boolean" | "color3";
-          readonly invert: boolean;
-      }
-    | undefined {
+export function materialRecordField(
+    property: string,
+): MaterialRecordField | undefined {
     const found = recordFieldAssignments.find(
-        (each) =>
-            each.kind === "material" &&
-            each.materialFamily === "standard" &&
-            each.property === property,
+        (each) => each.kind === "material" && each.property === property,
     );
-    return found &&
+    return found?.kind === "material" &&
+        (found.materialFamily === "standard" ||
+            found.materialFamily === "pbr") &&
         found.collection === "materials" &&
         typeof found.field === "string" &&
         (found.value === "boolean" || found.value === "color3")
         ? {
+              family: found.materialFamily,
               collection: found.collection,
               field: found.field,
               value: found.value,
@@ -170,11 +175,28 @@ export function standardMaterialRecordField(property: string):
         : undefined;
 }
 
-/** The properties `standardMaterialRecordField` answers for. */
-export function standardMaterialRecordProperties(): readonly string[] {
+/** A Standard material's record field (`materialRecordField` of the Standard family). */
+export function standardMaterialRecordField(
+    property: string,
+): MaterialRecordField | undefined {
+    const field = materialRecordField(property);
+    return field?.family === "standard" ? field : undefined;
+}
+
+/** The properties `materialRecordField` answers for. */
+export function materialRecordProperties(): readonly string[] {
     return recordFieldAssignments
         .map((each) => each.property)
-        .filter((property) => standardMaterialRecordField(property));
+        .filter((property) => materialRecordField(property));
+}
+
+/**
+ * The family a material's pinned type view proves: the PBR props view
+ * (`isPbrMaterial(mat)` narrows to `PbrMaterialProps`); a view is no
+ * proof of a Standard record, whose writes must also hold on a PBR one.
+ */
+export function materialTypeFamily(type: ts.Type): "pbr" | undefined {
+    return isPinnedType(type, ["PbrMaterialProps"]) ? "pbr" : undefined;
 }
 
 /** A material colour the record keeps as a whole numeric array, or undefined. */
@@ -4827,14 +4849,14 @@ function materialFamily(
     target: Value,
     expression: ts.Expression,
 ): "pbr" | "standard" | undefined {
-    const family = materialValueFamily(target);
-    if (family) return family;
-    // Only the PBR view: its writes land in record slots a Standard draw
-    // never reads, while a Standard view over a PBR record would not.
-    const type = context.checker.getNonNullableType(
-        context.checker.getTypeAtLocation(expression),
+    return (
+        materialValueFamily(target) ??
+        materialTypeFamily(
+            context.checker.getNonNullableType(
+                context.checker.getTypeAtLocation(expression),
+            ),
+        )
     );
-    return isPinnedType(type, ["PbrMaterialProps"]) ? "pbr" : undefined;
 }
 
 /**

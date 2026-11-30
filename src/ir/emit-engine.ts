@@ -32,7 +32,7 @@ import {
     receiveShadowsStoreCpp,
     recordNameStoreCpp,
     standardDiffuseTexture,
-    standardMaterialRecordField,
+    materialRecordField,
     storedDiffuseOperand,
 } from "../compiler/assignments.js";
 import {
@@ -605,11 +605,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         .map(doubleLiteral)
                         .join(", ")}}`,
                 );
-            // A Standard material's boolean or colour record field
-            // (`standardMaterialRecordField`, the entry compiler's table).
+            // A material family's boolean or colour record field
+            // (`materialRecordField`, the entry compiler's table; the
+            // engine reach checked the family).
             const recordField =
                 object.handle === "material"
-                    ? standardMaterialRecordField(name)
+                    ? materialRecordField(name)
                     : undefined;
             if (recordField) {
                 const known = generationValue(value.expression);
@@ -618,7 +619,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         ? spellArgument({ kind: "color3" }, value, name)
                         : typeof known === "boolean"
                           ? String(known)
-                          : value.cpp;
+                          : (value.asBoolean?.() ??
+                            refuse(
+                                node,
+                                `A ${name} value not held as a boolean is not spelled yet.`,
+                            ));
                 return `${recordAt(`${options.engine}.${recordField.collection}`, object.cpp)}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
             }
             const location =
