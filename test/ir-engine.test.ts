@@ -830,3 +830,31 @@ export {};
     assert.ok(cpp.includes('"/models/ship.glb"'), cpp);
     assert.ok(!cpp.includes("demoAssetUrl"), cpp);
 });
+
+test("unboxes an engine operand under a type assertion by the asserted type, checked", () => {
+    // `scene.camera` is a union (`Camera | null`) set by no store of the
+    // program: the assertion names the handle the native call takes.
+    const { cpp } = compileIrSource(
+        `import { attachFreeControl, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import type { FreeCamera } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    attachFreeControl(scene.camera as FreeCamera, canvas, scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "asserted-camera.ts" },
+    );
+    assert.ok(
+        cpp.includes(
+            'bbl::attach_free_control(l1_engine, bbl::ir::unbox_engine<bbl::CameraHandle>(bbl::ir::box_engine(l2_scene.camera), "a camera"), l2_scene)',
+        ),
+        cpp,
+    );
+});

@@ -875,15 +875,17 @@ class ProgramEmitter {
 
     /**
      * The engine object an expression is: its handle as storage holds it,
-     * or, held in a dynamic place, the one its checked type is under any
-     * type assertion (storage's `engineHandleKind`), which a read unboxes
-     * checked.
+     * or, held in a dynamic place, the one its type names (storage's
+     * `engineHandleKind`), which a read unboxes checked: a type assertion's
+     * (`scene.camera as FreeCamera`, where the read's own type is a union),
+     * else the type under it.
      */
     private engineTypeOf(
         expression: IrExpression,
     ): EngineObjectKind | undefined {
         return (
             handleOf(held(this.storage.representation(expression))) ??
+            engineHandleKind(expression.type) ??
             engineHandleKind(unview(expression).type)
         );
     }
