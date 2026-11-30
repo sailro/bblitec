@@ -1308,8 +1308,8 @@ const gltfGroupOperation = (
 });
 
 /**
- * An operation generation consumes whole (a node-particle build or step):
- * its arguments absorbed, its call spelling nothing, which the engine
+ * An operation generation consumes whole (a node-particle build or step, a
+ * node material's block selection): its arguments absorbed, its call spelling nothing, which the engine
  * reach erases.
  */
 function generationStep(
@@ -2587,6 +2587,8 @@ export const ENGINE_OPERATIONS = operations({
      * options' graph, registered at generation, is the variant index
      * `nodeMaterialCreation` spells.
      */
+    /** Its selection the node material's emitters (`selectedBlockEmitters`). */
+    createNodeMaterialBlockLoader: generationStep(1),
     parseNodeMaterialFromSnippet: {
         features: ["material:node", "renderer:scene"],
         parameters: [

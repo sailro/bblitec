@@ -995,6 +995,41 @@ test("passes a node material's textures under the binding names the call keys th
         );
 });
 
+test("composes a node material's block selection, its factory absorbed by generation", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createNodeMaterialBlockLoader, createPlane, createSceneContext, nodeFragmentOutputBlock, nodeInputBlock, nodeTransformBlock, nodeVertexOutputBlock, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+function createBlockLoader() {
+    return createNodeMaterialBlockLoader([nodeFragmentOutputBlock, nodeInputBlock, nodeTransformBlock, nodeVertexOutputBlock]);
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, blockLoader: createBlockLoader() });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-block-loader.ts" },
+    );
+    assert.doesNotMatch(cpp, /createBlockLoader/);
+    assert.match(cpp, /bbl::create_node_material\(\w+, 0u, \{\}\)/);
+    const [material] = manifest.nodeMaterials ?? [];
+    assert.deepEqual(
+        material?.blockEmitters?.map((emitter) => emitter.className),
+        [
+            "FragmentOutputBlock",
+            "InputBlock",
+            "TransformBlock",
+            "VertexOutputBlock",
+        ],
+    );
+});
+
 test("holds an engine handle's type as the program's stored engine", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";

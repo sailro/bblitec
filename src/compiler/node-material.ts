@@ -108,6 +108,22 @@ function pinnedNodeBlockModuleInventory(): ReadonlySet<string> {
 }
 
 /**
+ * A `createNodeMaterialBlockLoader` selection, by the block descriptors it
+ * names: each one's pinned emitter, a class selected once. The entry
+ * compiler's and the IR's engine reach alike.
+ */
+export function selectedBlockEmitters(
+    names: readonly string[],
+    fail: (message: string) => never,
+): NodeMaterialBlockEmitter[] {
+    const emitters = names.map((name) => pinnedNodeBlockDescriptor(name));
+    const classes = new Set(emitters.map((emitter) => emitter.className));
+    if (classes.size !== emitters.length)
+        fail("A node block loader cannot select a class twice.");
+    return emitters;
+}
+
+/**
  * Resolve the pinned geometry loader or the closed custom-loader shape.
  *
  * A caller may close its bundle over a switch of block class names, with
@@ -142,7 +158,7 @@ export function compileBlockLoader(
             const blocks = context.expectStaticArrayLiteral(
                 argumentAt(loader, 0),
             );
-            const emitters = blocks.elements.map((element) => {
+            const names = blocks.elements.map((element) => {
                 const name = ts.isIdentifier(element)
                     ? context.symbols.babylonImportName(element)
                     : undefined;
@@ -151,15 +167,13 @@ export function compileBlockLoader(
                         element,
                         "A node block selection must name an exported block descriptor.",
                     );
-                return pinnedNodeBlockDescriptor(name);
+                return name;
             });
-            const names = new Set(emitters.map((emitter) => emitter.className));
-            if (names.size !== emitters.length)
-                context.fail(
-                    loader,
-                    "A node block loader cannot select a class twice.",
-                );
-            return { blockEmitters: emitters };
+            return {
+                blockEmitters: selectedBlockEmitters(names, (message) =>
+                    context.fail(loader, message),
+                ),
+            };
         }
         const factory = resolveFunctionDeclaration(
             context.checker,

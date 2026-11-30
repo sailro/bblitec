@@ -7,7 +7,10 @@ import {
     type ExecutedModuleReferenceContext,
 } from "../compiler/assets.js";
 import { unwrapExpression } from "../compiler/syntax.js";
-import { registerNodeMaterial } from "../compiler/node-material.js";
+import {
+    registerNodeMaterial,
+    selectedBlockEmitters,
+} from "../compiler/node-material.js";
 import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
@@ -468,6 +471,13 @@ type Reached =
     | { readonly kind: "runtime-meshes" }
     | { readonly kind: "runtime-mesh" }
     | { readonly kind: "material"; readonly value: Value }
+    /** A node material's block selection, the emitters generation composes (`selectedBlockEmitters`). */
+    | {
+          readonly kind: "node-block-loader";
+          readonly blockEmitters: NonNullable<
+              CompiledNodeMaterial["blockEmitters"]
+          >;
+      }
     /** A loaded container: a glTF one's packaged asset, whose generation facts the program's calls record. */
     | { readonly kind: "asset"; readonly asset?: CompileAsset }
     | {
@@ -596,6 +606,12 @@ export function engineReach(
      */
     const generated = new Set<IrExpression>();
     const generationLocals = new Set<IrLocal>();
+    /**
+     * The option values generation consumes whole, which no run spells (a
+     * node material's block loader): the program functions only they
+     * reach are absorbed (`absorbedFunctions`).
+     */
+    const consumedOptions = new Set<IrExpression>();
     const unrolled = new Set<IrStatement>();
     /**
      * `setShaderUniform` on a shader material the reach knows, by a name
@@ -1191,8 +1207,10 @@ export function engineReach(
      * A node material's graph from its options: an inline JSON string, or
      * the module export generation runs (`executedModuleReference`); its
      * `textures`, an object literal of Texture2D storage keyed by the
-     * binding names the graph reads them under. The options the reach does
-     * not follow yet (shadow generators, a block loader) refuse.
+     * binding names the graph reads them under; its `blockLoader`, a
+     * selection `createNodeMaterialBlockLoader` made, which generation
+     * consumes. The options the reach does not follow yet (shadow
+     * generators, a closed switch loader) refuse.
      */
     const nodeMaterialDocument = (
         bag: IrExpression | undefined,
@@ -1206,6 +1224,7 @@ export function engineReach(
             );
         let json: IrExpression | undefined;
         let hasInstances: boolean | undefined;
+        let blockEmitters: CompiledNodeMaterial["blockEmitters"];
         const textureNames: string[] = [];
         for (const [index, field] of object.layout.fields.entries()) {
             const value = object.fields[index];
@@ -1213,7 +1232,16 @@ export function engineReach(
             if (field.name === "json") json = value;
             else if (field.name === "textures")
                 textureNames.push(...nodeMaterialTextureNames(value));
-            else if (field.name === "hasInstances") {
+            else if (field.name === "blockLoader") {
+                const loader = runtimeValue(value);
+                if (loader?.kind !== "node-block-loader")
+                    refuse(
+                        value.node,
+                        "A node material's blockLoader is a selection createNodeMaterialBlockLoader made.",
+                    );
+                blockEmitters = loader.blockEmitters;
+                consumedOptions.add(value);
+            } else if (field.name === "hasInstances") {
                 const known = generationValue(value);
                 if (typeof known !== "boolean")
                     refuse(
@@ -1235,6 +1263,7 @@ export function engineReach(
         const common = {
             textureNames,
             shadowLights: [],
+            ...(blockEmitters ? { blockEmitters } : {}),
             ...(hasInstances === undefined ? {} : { hasInstances }),
         };
         const document = generationDocument(json);
@@ -1930,6 +1959,31 @@ export function engineReach(
                         ...shaderVariantFacts([name]),
                         ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
                     },
+                };
+            }
+            case "createNodeMaterialBlockLoader": {
+                const selection = argument(call, 0);
+                const blocks = selection && unview(selection);
+                if (blocks?.kind !== "array")
+                    return refuse(
+                        selection?.node ?? call.node,
+                        "A node block loader requires one selection array.",
+                    );
+                const names = blocks.elements.map((element) => {
+                    const name =
+                        !element.spread && engineConstantName(element.value);
+                    return name
+                        ? name
+                        : refuse(
+                              element.value.node,
+                              "A node block selection must name an exported block descriptor.",
+                          );
+                });
+                return {
+                    kind: "node-block-loader",
+                    blockEmitters: selectedBlockEmitters(names, (message) =>
+                        refuse(call.node, message),
+                    ),
                 };
             }
             case "parseNodeMaterialFromSnippet": {
@@ -2797,6 +2851,10 @@ export function engineReach(
                         expression(element.value),
                     ),
                 };
+            // So do an object literal's fields, in creation order.
+            case "object":
+                for (const field of value.fields) expression(field);
+                return undefined;
             case "element": {
                 const owner = expression(value.object);
                 const index = generationValue(value.index);
@@ -3076,7 +3134,10 @@ export function engineReach(
             )
         )
             return;
-        const absorbed = absorbedFunctions(program, prepared);
+        const absorbed = absorbedFunctions(program, [
+            ...prepared.keys(),
+            ...consumedOptions,
+        ]);
         for (const fn of program.functions)
             if (!absorbed.has(fn))
                 walkFunction(fn, (value) => {
@@ -3801,7 +3862,10 @@ export function engineReach(
         storeSpellings,
         engineMsaaSamples,
         engineCreation,
-        absorbed: absorbedFunctions(program, prepared),
+        absorbed: absorbedFunctions(program, [
+            ...prepared.keys(),
+            ...consumedOptions,
+        ]),
         adaptations: (ordered) =>
             compileAdaptations(
                 {
@@ -4995,18 +5059,18 @@ function objectField(
 }
 
 /**
- * The program functions no run of the program reaches: only through a
- * prepared argument (a drawn sprite atlas's factory, which generation runs
- * and bakes) or not at all. The program runs its entry, the methods and
- * constructors of its classes, and whatever those reference outside the
- * prepared arguments.
+ * The program functions no run of the program reaches: only through what
+ * generation consumes (a prepared argument, a drawn sprite atlas's factory,
+ * which generation runs and bakes; a consumed option) or not at all. The
+ * program runs its entry, the methods and constructors of its classes, and
+ * whatever those reference outside what generation consumes.
  */
 function absorbedFunctions(
     program: IrProgram,
-    prepared: ReadonlyMap<IrExpression, PreparedSpelling>,
+    consumed: readonly IrExpression[],
 ): Set<IrFunction> {
     const inPrepared = new Set<IrExpression>();
-    for (const argument of prepared.keys())
+    for (const argument of consumed)
         walker((expression) => {
             inPrepared.add(expression);
         }).expression(argument);
