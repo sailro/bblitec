@@ -112,6 +112,9 @@ type Speller = (
 
 const infinity = "std::numeric_limits<double>::infinity()";
 
+/** The console methods programs call, also as function values: each is erased. */
+const CONSOLE_METHODS = ["log", "error", "warn", "info", "debug"] as const;
+
 /** The arguments, none spread, between `min` and `max` of them. */
 function plainArguments(
     call: IntrinsicCall,
@@ -929,6 +932,36 @@ function dateRows(): [string, Speller][] {
     ];
 }
 
+/**
+ * An iterator's `next()` and a generator's `next()` and `return(value)`.
+ * A value `next(v)` passes in is evaluated and unread: a yield's value
+ * is not spelled.
+ */
+function iteratorRows(): [string, Speller][] {
+    const step = (call: IntrinsicCall, spelling: IntrinsicSpelling) => {
+        const [given] = plainArguments(call, spelling, 0, 1);
+        const next = `bbl::ir::iterator_step(${receiver(call, spelling, "value")})`;
+        return {
+            cpp: given ? `(static_cast<void>(${given.cpp}), ${next})` : next,
+            held: "value" as const,
+        };
+    };
+    return [
+        ["Iterator.prototype.next", step],
+        ["Generator.prototype.next", step],
+        [
+            "Generator.prototype.return",
+            (call, spelling) => {
+                const [value] = plainArguments(call, spelling, 0, 1);
+                return {
+                    cpp: `bbl::ir::generator_return(${receiver(call, spelling, "value")}, ${value ? spelling.convert(value, "value") : "bbl::ir::Value()"})`,
+                    held: "value",
+                };
+            },
+        ],
+    ];
+}
+
 /** Map, Set, WeakMap and WeakSet: their constructions and methods. */
 function collectionRows(): [string, Speller][] {
     const iterator =
@@ -1118,20 +1151,15 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     Speller
 >([
     ...mathRows(),
-    [
-        "console.log",
+    // Browser instrumentation, which the entry compiler erases: the
+    // arguments run, and nothing is written (`console_erased`).
+    ...CONSOLE_METHODS.map((method): [string, Speller] => [
+        `console.${method}`,
         (call, spelling) => ({
-            cpp: `bbl::ir::console_log({${plainArguments(
-                call,
-                spelling,
-                0,
-                Number.POSITIVE_INFINITY,
-            )
-                .map((argument) => spelling.convert(argument, "value"))
-                .join(", ")}})`,
+            cpp: `bbl::ir::console_erased(${spelling.array(spreadableArguments(call, spelling, 0))})`,
             held: "void",
         }),
-    ],
+    ]),
     [
         "Array.prototype.push",
         (call, spelling) => ({
@@ -1666,6 +1694,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...collectionRows(),
     ...regexpRows(),
     ...dateRows(),
+    ...iteratorRows(),
     ...typedArrayRows(),
     [
         "ArrayBuffer",
@@ -1696,28 +1725,34 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
 ]);
 /**
  * The library globals a program reads as function values, each the row of
- * `IR_INTRINSICS` of its name called with this many arguments.
+ * `IR_INTRINSICS` of its name called with this many arguments, or, for a
+ * variadic one, with every argument the function value is called with.
  */
-export const IR_GLOBAL_FUNCTIONS: ReadonlyMap<string, number> = new Map([
-    ...[
-        "Number",
-        "Boolean",
-        "String",
-        "isFinite",
-        "isNaN",
-        "Array.isArray",
-    ].map((name): [string, number] => [name, 1]),
-    ["Date.now", 0],
-    ...["isFinite", "isNaN", "isInteger", "isSafeInteger"].map(
-        (name): [string, number] => [`Number.${name}`, 1],
-    ),
-    ...[...MATH_MEMBERS]
-        .filter(([, row]) => !row.variadic)
-        .map(([member, row]): [string, number] => [
-            `Math.${member}`,
-            row.arity,
+export const IR_GLOBAL_FUNCTIONS: ReadonlyMap<string, number | "variadic"> =
+    new Map<string, number | "variadic">([
+        ...CONSOLE_METHODS.map((method): [string, "variadic"] => [
+            `console.${method}`,
+            "variadic",
         ]),
-]);
+        ...[
+            "Number",
+            "Boolean",
+            "String",
+            "isFinite",
+            "isNaN",
+            "Array.isArray",
+        ].map((name): [string, number] => [name, 1]),
+        ["Date.now", 0],
+        ...["isFinite", "isNaN", "isInteger", "isSafeInteger"].map(
+            (name): [string, number] => [`Number.${name}`, 1],
+        ),
+        ...[...MATH_MEMBERS]
+            .filter(([, row]) => !row.variadic)
+            .map(([member, row]): [string, number] => [
+                `Math.${member}`,
+                row.arity,
+            ]),
+    ]);
 
 /** The library's error classes, as the runtime's class tables: `instanceof` and `extends` read them. */
 export const IR_ERROR_CLASSES: ReadonlyMap<string, string> = new Map([

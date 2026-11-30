@@ -263,7 +263,9 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
   publication counts and compiler time. Generated programs (`runGeneratedProgram`) precompile their leading
   `#include <...>` lines once per test process in `artifacts/native-fixture-pch/<pid>/` (removed at exit); each unit
   also compiles a throw of every precompiled class it throws, without which clang-cl copies those exceptions bitwise
-  (`test/pch-exception-copies.test.ts`).
+  (`test/pch-exception-copies.test.ts`). IR tests that compare a program's output with Node's build with
+  `OBSERVE_CONSOLE_FLAGS` (`BBL_IR_OBSERVE_CONSOLE=1`): the IR runtime then prints the console calls the product
+  erases.
 - vcpkg installs: `artifacts/vcpkg-installed/development-full-<key>` (`BBLITE_VCPKG_INSTALLED_ROOT` relocates), reconciled
   once per `scene build`; three most recent per name kept.
 - Worktrees: `tools/setup-worktree.ps1 -Path <path> -Branch <branch> [-SharedVcpkg]`; `-Remove` unlinks junctions first.
