@@ -16,6 +16,7 @@
 // what they *do*, not in which field they name.
 import { readShaderMaterialFact } from "./shader-material-views.js";
 import { nativeUiStyleProperty } from "./ui-style-properties.js";
+import { uiDatasetAttribute, uiDatasetValueCpp } from "./ui-operations.js";
 import { EVENT_TYPE_MEMBER, foreignEventTypes } from "./dom-listeners.js";
 import { AbsentRecordProperties } from "./absent-record-properties.js";
 import { callbackFunction } from "./user-functions.js";
@@ -2987,16 +2988,14 @@ export class PropertyAccessLowerer {
         // The dataset and style views; a member of the dataset view is its
         // data attribute, read the same through a property or a string key.
         if (owner.kind === "ui-element" && owner.uiDataset) {
-            const dataName = property.replace(
-                /[A-Z]/g,
-                (letter) => `-${letter.toLowerCase()}`,
-            );
             const engine = this.context.requireEngine(owner, expression);
             return {
                 kind: "data",
-                cpp:
-                    `bbl::ui_dataset_value(${engine}, ${owner.cpp}, ` +
-                    `${this.context.cppString(`data-${dataName}`)})`,
+                cpp: uiDatasetValueCpp(
+                    engine,
+                    owner.cpp,
+                    this.context.cppString(uiDatasetAttribute(property)),
+                ),
                 dataType: {
                     kind: "optional",
                     inner: { kind: "string" },

@@ -258,3 +258,17 @@ test("refuses the style writes the entry compiler audits, packages or degrades",
             body,
         );
 });
+
+test("reads and writes an element's dataset as its data attributes", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const card = document.createElement("div");
+    card.dataset.playerName = "ada";
+    console.log(card.dataset.playerName);`),
+        { fileName: "dom-dataset.ts" },
+    );
+    for (const pattern of [
+        /bbl::ui_set_attribute\(\w+, \w+card, "data-player-name", std::string\("ada"\)\);/,
+        /bbl::ui_dataset_value\(\w+, \w+card, "data-player-name"\); return found\.has_value\(\) \? bbl::ir::Value\(std::move\(found\.value\(\)\)\) : bbl::ir::Value\(\);/,
+    ])
+        assert.match(cpp, pattern);
+});

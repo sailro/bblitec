@@ -2,6 +2,8 @@ import type ts from "typescript";
 import {
     UI_IDL_ATTRIBUTES,
     UI_REFLECTED_ATTRIBUTES,
+    uiDatasetAttribute,
+    uiDatasetValueCpp,
     uiSetAttributeCpp,
     uiSetDeclaredAttributeCpp,
     uiSetTextCpp,
@@ -32,25 +34,57 @@ function refuseDom(node: ts.Node, message: string): never {
 }
 
 /**
+ * What a ui-element handle holds: an element, or one of its views, its
+ * style declaration (`element.style`) or its dataset (`element.dataset`),
+ * which hold the element. (A class list is a view too, which only its
+ * operations take.)
+ */
+function viewOf(object: EngineOperand): "element" | "style" | "dataset" {
+    const symbol = object.expression.type.getSymbol();
+    if (!symbol || !declaredInDomLibrary(symbol)) return "element";
+    const name = libraryName(symbol);
+    return name === "CSSStyleDeclaration"
+        ? "style"
+        : name === "DOMStringMap"
+          ? "dataset"
+          : "element";
+}
+
+/** Whether a dataset view is a canvas's, whose dataset is the capture handshake. */
+function isCanvasDataset(object: EngineOperand): boolean {
+    const view = unview(object.expression);
+    const owner = view.kind === "property" ? view.object.type : undefined;
+    return libraryName(owner?.getSymbol()) === "HTMLCanvasElement";
+}
+
+/**
  * A property read of a retained UI element (a DOM node the program
- * holds), or undefined for another handle's. An element's `classList` is
- * the element itself: the class list's operations take it.
+ * holds), or undefined for another handle's: one of the element's views,
+ * or a dataset member, its data attribute's value or undefined.
  */
 export function uiElementRead(
     object: EngineOperand,
     name: string,
+    engine: string,
     node: ts.Node,
 ): EngineSpelled | undefined {
     if (object.handle !== "ui-element") return undefined;
-    // An element's class list and style declaration are the element.
+    const view = viewOf(object);
     if (
-        !isStyleDeclaration(object) &&
-        (name === "classList" || name === "style")
+        view === "element" &&
+        (name === "classList" || name === "style" || name === "dataset")
     )
         return { cpp: object.cpp, handle: "ui-element" };
+    if (view === "dataset") {
+        if (isCanvasDataset(object))
+            refuseDom(node, "A canvas's dataset is not spelled yet.");
+        return {
+            cpp: `[&]() { auto found = ${uiDatasetValueCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))}; return found.has_value() ? bbl::ir::Value(std::move(found.value())) : bbl::ir::Value(); }()`,
+        };
+    }
     return refuseDom(
         node,
-        `The DOM property ${name} of ${isStyleDeclaration(object) ? "a style declaration" : "an element"} is not spelled yet.`,
+        `The DOM property ${name} of ${view === "style" ? "a style declaration" : "an element"} is not spelled yet.`,
     );
 }
 
@@ -88,7 +122,13 @@ export function uiElementWrite(store: UiElementStore): string | false {
             : refused(
                   `A store of a value not held as a string to the DOM property ${name} is not spelled yet.`,
               );
-    if (isStyleDeclaration(object)) return styleWrite(store, text, refused);
+    const view = viewOf(object);
+    if (view === "style") return styleWrite(store, text, refused);
+    if (view === "dataset") {
+        if (isCanvasDataset(object))
+            refused("A canvas's dataset is not spelled yet.");
+        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)), text())};`;
+    }
     if (name === "textContent" || name === "innerText")
         return `${uiSetTextCpp(engine, object.cpp, text())};`;
     const reflected = UI_REFLECTED_ATTRIBUTES.get(name);
@@ -116,16 +156,6 @@ export function uiElementWrite(store: UiElementStore): string | false {
               )
             : uiSetAttributeCpp(engine, object.cpp, attribute, text())
     };`;
-}
-
-/** Whether a ui-element handle is an element's style declaration (`element.style`). */
-function isStyleDeclaration(object: EngineOperand): boolean {
-    const symbol = object.expression.type.getSymbol();
-    return (
-        symbol !== undefined &&
-        declaredInDomLibrary(symbol) &&
-        libraryName(symbol) === "CSSStyleDeclaration"
-    );
 }
 
 /**

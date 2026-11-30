@@ -1000,16 +1000,17 @@ export function representationOf(
 /**
  * The native handle a value of a type is: an engine object's, or a DOM
  * node's retained UI element (`isUiElementHandleType`). An element's
- * class list and style declaration are its element's handle too: their
- * operations take the element.
+ * class list, style declaration and dataset are its element's handle too:
+ * their operations take the element.
  */
 function nativeHandleKind(type: ts.Type): HandleKind | undefined {
     const engine = engineHandleKind(type);
     if (engine || !type.symbol) return engine;
     return isUiElementHandleType(type.symbol) ||
         (declaredInDomLibrary(type.symbol) &&
-            (libraryName(type.symbol) === "DOMTokenList" ||
-                libraryName(type.symbol) === "CSSStyleDeclaration"))
+            ["DOMTokenList", "CSSStyleDeclaration", "DOMStringMap"].includes(
+                libraryName(type.symbol) ?? "",
+            ))
         ? "ui-element"
         : undefined;
 }
