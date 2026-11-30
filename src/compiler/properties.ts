@@ -121,7 +121,7 @@ import { fullscreenElementValue } from "./fullscreen.js";
 import { eventTargetCpp } from "./dom-targets.js";
 import { readCharacterProperty } from "./intrinsics/character-controller.js";
 import { readPhysicsProperty } from "./physics-surface.js";
-import { geometryEnumMember } from "./intrinsics/engine-options.js";
+import { geometryTaskTexture } from "./intrinsics/geometry-task-options.js";
 import { VAT_BONE_CAPTURE_FIELDS } from "./intrinsics/vat.js";
 import {
     SSAO_RECORD_FIELDS,
@@ -159,7 +159,6 @@ import {
     type Feature,
     type GeometryOutputTaskManifest,
     type SsaoTaskManifest,
-    type GeometryTextureTypeName,
     type Value,
     type ValueKind,
     recordMethodValue,
@@ -5560,62 +5559,17 @@ export class PropertyAccessLowerer {
         task: GeometryOutputTaskManifest,
         expression: ts.PropertyAccessExpression,
     ): Value | undefined {
-        const property = expression.name.text;
-        const engineCpp = owner.engineCpp ? { engineCpp: owner.engineCpp } : {};
-        if (property === "outputTexture") {
-            if (!task.emitColor) {
-                this.context.fail(
-                    expression,
-                    "Geometry task has no targetTexture output.",
-                );
-            }
-            return {
-                kind: "render-texture",
-                cpp: `bbl::geometry_task_output_texture(${owner.cpp})`,
-                renderTextureSource: "geometry-output",
-                ...engineCpp,
-            };
-        }
-        if (property === "geometryDepthTexture") {
-            // The pin's eager depth wrapper over the task's MRT depth: a later
-            // render task binds and loads it, and owns none of it.
-            return {
-                kind: "render-texture",
-                cpp: `bbl::geometry_task_depth_texture(${owner.cpp})`,
-                isDepthTexture: true,
-                renderTextureSource: "geometry-depth",
-                ...engineCpp,
-            };
-        }
-        const geometryProperties: Record<string, GeometryTextureTypeName> = {
-            geometryIrradianceTexture: "IRRADIANCE",
-            geometryWorldPositionTexture: "WORLD_POSITION",
-            geometryLocalPositionTexture: "LOCAL_POSITION",
-            geometryReflectivityTexture: "REFLECTIVITY",
-            geometryViewDepthTexture: "VIEW_DEPTH",
-            geometryNormalizedViewDepthTexture: "NORMALIZED_VIEW_DEPTH",
-            geometryScreenspaceDepthTexture: "SCREENSPACE_DEPTH",
-            geometryViewNormalTexture: "VIEW_NORMAL",
-            geometryWorldNormalTexture: "WORLD_NORMAL",
-            geometryAlbedoTexture: "ALBEDO",
-            geometryLinearVelocityTexture: "LINEAR_VELOCITY",
-        };
-        const type = geometryProperties[property];
-        if (!type) {
-            return undefined;
-        }
-        if (!task.attachments.includes(type)) {
-            this.context.fail(
-                expression,
-                `Geometry task did not request ${type}.`,
-            );
-        }
+        const texture = geometryTaskTexture(
+            task,
+            expression.name.text,
+            (message) => this.context.fail(expression, message),
+        );
+        if (!texture) return undefined;
         return {
             kind: "render-texture",
-            cpp: `bbl::geometry_task_texture(${owner.cpp}, bbl::GeometryTextureType::${geometryEnumMember(type)})`,
-            renderTextureSource: "geometry",
-            geometryAttachment: type,
-            ...engineCpp,
+            cpp: texture.cpp(owner.cpp),
+            ...texture.facts,
+            ...(owner.engineCpp ? { engineCpp: owner.engineCpp } : {}),
         };
     }
 }

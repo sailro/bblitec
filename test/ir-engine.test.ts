@@ -307,6 +307,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
+        taskTextures: new Map(),
         engineCreation: {},
         engineSamples: 4,
         realm: false,
@@ -1327,6 +1328,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
+        taskTextures: new Map(),
         engineCreation: {},
         engineSamples: 4,
         realm: false,
@@ -3234,4 +3236,114 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::update_post_process_uniforms\(\w+, \w+_bloom\);/);
     assert.ok(manifest.features.includes("renderer:post-process"));
+});
+
+/** A geometry renderer task whose textures a render task and a post-process pass (its `cocDepth`) take, then `after`'s statements. */
+function geometryTaskProgram(
+    after = "",
+    cocDepth = "geometryNormalizedViewDepthTexture",
+): string {
+    return `import { addTask, addToScene, createArcRotateCamera, createBox, createCircleOfConfusionPostProcessTask, createEngine, createGeometryRendererTask, createRenderTarget, createRenderTask, createSceneContext, GeometryTextureType, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    addToScene(scene, createBox(engine, 1));
+    const color = createRenderTarget({ lbl: "color", format: engine.format, samples: 1, size: { width: 256, height: 256 } });
+    const geometry = createGeometryRendererTask({ name: "geometry", samples: 1, textureDescriptions: [{ type: GeometryTextureType.NORMALIZED_VIEW_DEPTH }] }, engine, scene);
+    const task = createRenderTask({ name: "color", rt: color, depth: geometry.geometryDepthTexture, clrColor: scene.clearColor, clr: true }, engine, scene);
+    const coc = createCircleOfConfusionPostProcessTask({ name: "coc", sourceTexture: color, depthTexture: geometry.${cocDepth}!, camera, targetTexture: engine.scRT }, engine, scene);
+    addTask(scene, geometry);
+    addTask(scene, task);
+    addTask(scene, coc);
+    ${after}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+}
+
+test("creates a geometry renderer task whose textures a render task's depth and a pass take", () => {
+    const { cpp, manifest } = compileIrSource(geometryTaskProgram(), {
+        fileName: "geometry.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::create_geometry_renderer_task\(\w+, \w+, bbl::GeometryTaskOptions\{"geometry", 0u, 1u, \{bbl::GeometryTextureDescription\{bbl::GeometryTextureType::normalized_view_depth, bbl::GeometryTextureFormat::automatic\}\}, bbl::RenderTargetHandle\{\}, false, bbl::Color4\{\}, \{\}\}\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::RenderTaskOptions\{std::string\("color"\), [^;]*bbl::geometry_task_depth_texture\(\w+_geometry\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::geometry_task_texture\(\w+_geometry, bbl::GeometryTextureType::normalized_view_depth\)/,
+    );
+    assert.match(
+        JSON.stringify(
+            lowerIrSource(geometryTaskProgram(), {
+                fileName: "geometry.ts",
+            }).parts.records([]),
+        ),
+        /"geometryOutputTasks":\[\{"shaderIndex":0,"attachments":\["NORMALIZED_VIEW_DEPTH"\],"emitColor":false\}\]/,
+    );
+    assert.ok(manifest.features.includes("renderer:geometry-output"));
+});
+
+test("copies a render target and a geometry task's texture, over a viewport, after a render task resolving into a target", () => {
+    const { cpp, manifest } = compileIrSource(
+        geometryTaskProgram(
+            `addTask(scene, createCopyToTextureTask({ name: "depth-copy", sourceTexture: geometry.geometryNormalizedViewDepthTexture!, targetTexture: color, viewport: { x: 0, y: 0, width: 0.25, height: 0.25 } }, engine, scene));
+    addTask(scene, createCopyToTextureTask({ sourceTexture: color, targetTexture: engine.scRT }, engine, scene));`,
+        )
+            .replace("createBox,", "createBox, createCopyToTextureTask,")
+            .replace(
+                'const task = createRenderTask({ name: "color", rt: color,',
+                'const resolved = createRenderTarget({ lbl: "resolved", format: engine.format, samples: 1, size: { width: 256, height: 256 } });\n    const task = createRenderTask({ name: "color", rt: color, rst: resolved,',
+            ),
+        { fileName: "copy.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::RenderTaskOptions\{std::string\("color"\), [^;]*\w+_resolved/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_copy_to_texture_task\(\w+, \w+, bbl::CopyTaskOptions\{"depth-copy", bbl::geometry_task_texture\(\w+_geometry, bbl::GeometryTextureType::normalized_view_depth\), \w+_color, bbl::RenderTargetHandle\{\}, true, bbl::NormalizedViewport\{0\.0, 0\.0, 0\.25, 0\.25\}\}\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::CopyTaskOptions\{"copy-task", bbl::render_target_texture\(\w+_color\), bbl::swapchain_render_target\(\w+\), bbl::RenderTargetHandle\{\}, false, bbl::NormalizedViewport\{\}\}/,
+    );
+    assert.ok(manifest.features.includes("renderer:geometry-output"));
+});
+
+test("refuses a geometry task's texture it was not asked for, its depth sampled as colour, and one a program value holds", () => {
+    assert.throws(
+        () =>
+            compileIrSource(geometryTaskProgram("", "geometryAlbedoTexture"), {
+                fileName: "geometry.ts",
+            }),
+        /Geometry task did not request ALBEDO\./,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(geometryTaskProgram("", "geometryDepthTexture"), {
+                fileName: "geometry.ts",
+            }),
+        /Frame-graph depthTexture is sampled as colour, so it cannot be a depth attachment\./,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                geometryTaskProgram(
+                    "const depth = geometry.geometryDepthTexture; console.log(depth);",
+                ),
+                { fileName: "geometry.ts" },
+            ),
+        /The engine property geometryDepthTexture of a task is not spelled yet\./,
+    );
 });

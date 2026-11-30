@@ -1,5 +1,6 @@
 import type ts from "typescript";
 import type { StoreSpelling } from "./engine-reach.js";
+import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineObjectCppType,
     type EngineObjectKind,
@@ -167,6 +168,12 @@ export interface EngineEmission {
         name: string,
         kind: "color3" | "color4",
     ): string | undefined;
+    /**
+     * The read at `node` of a render texture the task `object` publishes
+     * (`EngineReach.taskTextures`): its reference, for a slot taking it;
+     * undefined for another read.
+     */
+    taskTexture(object: EngineOperand, node: ts.Node): string | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -210,6 +217,8 @@ export interface EngineOperand {
     readonly asBoolean?: () => string;
     /** A native colour field the operand reads (`scene.clearColor`), its location; undefined for another operand. */
     readonly color4?: () => string | undefined;
+    /** A render texture a task publishes that the operand reads (`EngineEmission.taskTexture`), its reference; undefined for another operand. */
+    readonly renderTexture?: () => string | undefined;
     /** The operand as a `double`, converted from the form it is held in (a number a value holds, checked). */
     readonly asNumber?: () => string;
     /**
@@ -291,6 +300,8 @@ export interface EngineEmissionOptions {
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** What the engine reach recorded for a store, by its node (`EngineReach.storeSpellings`). */
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
+    /** The render textures tasks publish, by the read's node (`EngineReach.taskTextures`). */
+    readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
     readonly engineCreation: EngineCreationOptions;
     /** The engine's sample count (`knownEngineSampleCount`), which `engine.msaaSamples` reads. */
@@ -941,6 +952,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             object.handle && fieldValueKind(object.handle, name) === kind
                 ? fieldLocation(object.handle, name, object.cpp, options.engine)
                 : undefined,
+        taskTexture: (object, node) =>
+            options.taskTextures.get(node)?.cpp(object.cpp),
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>
             object.handle === "task" &&
@@ -1097,6 +1110,9 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
         ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
         ...(operand.color4 ? { color4: operand.color4 } : {}),
+        ...(operand.renderTexture
+            ? { renderTexture: operand.renderTexture }
+            : {}),
         ...(elements
             ? {
                   elements: () =>
