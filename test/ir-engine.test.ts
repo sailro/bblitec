@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
@@ -977,6 +978,21 @@ main().catch(console.error);
             error.detail ===
                 "Shader variant 'picture' declares no sampler 'picture'.",
     );
+});
+
+test("passes a node material's textures under the binding names the call keys them by", () => {
+    const file = resolve("corpus/babylon-lite/lab/lite/src/lite/scene81.ts");
+    const { cpp } = compileIrSource(readFileSync(file, "utf8"), {
+        fileName: file,
+        publicDir: resolve("corpus/babylon-lite/lab/public"),
+    });
+    for (const name of ["AtlasUV", "TriAtlas", "BiAtlas"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `bbl::node_material_texture\\("${name}", l\\d+_atlas\\)`,
+            ),
+        );
 });
 
 test("holds an engine handle's type as the program's stored engine", () => {

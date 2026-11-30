@@ -1189,9 +1189,10 @@ export function engineReach(
     };
     /**
      * A node material's graph from its options: an inline JSON string, or
-     * the module export generation runs (`executedModuleReference`). The
-     * options the reach does not follow yet (textures, shadow generators,
-     * a block loader) refuse.
+     * the module export generation runs (`executedModuleReference`); its
+     * `textures`, an object literal of Texture2D storage keyed by the
+     * binding names the graph reads them under. The options the reach does
+     * not follow yet (shadow generators, a block loader) refuse.
      */
     const nodeMaterialDocument = (
         bag: IrExpression | undefined,
@@ -1205,10 +1206,13 @@ export function engineReach(
             );
         let json: IrExpression | undefined;
         let hasInstances: boolean | undefined;
+        const textureNames: string[] = [];
         for (const [index, field] of object.layout.fields.entries()) {
             const value = object.fields[index];
             if (!value) continue;
             if (field.name === "json") json = value;
+            else if (field.name === "textures")
+                textureNames.push(...nodeMaterialTextureNames(value));
             else if (field.name === "hasInstances") {
                 const known = generationValue(value);
                 if (typeof known !== "boolean")
@@ -1229,7 +1233,7 @@ export function engineReach(
                 "A node material requires its graph through 'json'.",
             );
         const common = {
-            textureNames: [],
+            textureNames,
             shadowLights: [],
             ...(hasInstances === undefined ? {} : { hasInstances }),
         };
@@ -1255,6 +1259,33 @@ export function engineReach(
         return { kind: "module", ...reference, ...common };
     };
 
+    /**
+     * A node material's `textures`: an object literal's names, each a
+     * texture held as Texture2D storage, as the entry compiler admits them;
+     * pixel buffers and render attachments refuse.
+     */
+    const nodeMaterialTextureNames = (textures: IrExpression): string[] => {
+        const object = unview(textures);
+        if (object.kind !== "object")
+            return refuse(
+                textures.node,
+                "A node material's 'textures' value must be a static record of named texture properties.",
+            );
+        return object.layout.fields.map((field, index) => {
+            const texture = object.fields[index];
+            const reached = texture && runtimeValue(texture);
+            if (
+                !texture ||
+                pinnedHandleKind(texture.type) !== "texture" ||
+                (reached?.kind === "texture" && reached.storage !== "file")
+            )
+                refuse(
+                    texture?.node ?? textures.node,
+                    "Reached node-material textures come from loadTexture2D or createSolidTexture2D.",
+                );
+            return field.name;
+        });
+    };
     /** The argument at `index` of an engine call, when it is passed. */
     const argument = (
         call: IrExpression,
@@ -1908,13 +1939,37 @@ export function engineReach(
                         call.node,
                         "A node material snippet id fetches the graph from the snippet server at load; pass the graph through 'json' instead.",
                     );
-                const options = argument(call, 2);
-                const index = registerNodeMaterial(
-                    sceneManifest,
-                    nodeMaterialDocument(options, call.node),
+                const material = nodeMaterialDocument(
+                    argument(call, 2),
+                    call.node,
                 );
-                if (options)
-                    prepared.set(options, nodeMaterialCreation(index, ""));
+                const index = registerNodeMaterial(sceneManifest, material);
+                // The textures travel under the names the call keyed them
+                // by, the join the pin performs (the entry compiler's).
+                preparedCalls.set(call, (engine, [owner, , options]) =>
+                    reached.spell(engine, [
+                        owner?.cpp ??
+                            refuse(call.node, `${name} takes its engine.`),
+                        undefined,
+                        nodeMaterialCreation(
+                            index,
+                            material.textureNames
+                                .map(
+                                    (texture) =>
+                                        `bbl::node_material_texture(${stringLiteral(texture)}, ${
+                                            options
+                                                ?.field?.("textures")
+                                                ?.field?.(texture)?.cpp ??
+                                            refuse(
+                                                call.node,
+                                                `${name}'s texture '${texture}' is not spelled.`,
+                                            )
+                                        })`,
+                                )
+                                .join(", "),
+                        ),
+                    ]),
+                );
                 return {
                     kind: "material",
                     value: {
