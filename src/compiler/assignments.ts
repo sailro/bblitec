@@ -922,13 +922,22 @@ function emitSceneLightListClear(
         !ts.isNumericLiteral(expression.right) ||
         Number(expression.right.text) !== 0
     ) {
-        context.fail(
-            expression.right,
-            "Reached scene light list assignment supports clearing to zero.",
-        );
+        context.fail(expression.right, SCENE_LIGHT_LIST_CLEAR_ONLY);
     }
-    context.emit({ kind: "expression", code: `${owner.cpp}.lights.clear();` });
+    context.emit({
+        kind: "expression",
+        code: sceneLightListClearCpp(owner.cpp),
+    });
     return true;
+}
+
+/** Why a scene light list length store other than `= 0` refuses. */
+export const SCENE_LIGHT_LIST_CLEAR_ONLY =
+    "Reached scene light list assignment supports clearing to zero.";
+
+/** `scene.lights.length = 0` on the scene `scene` spells. */
+export function sceneLightListClearCpp(scene: string): string {
+    return `${scene}.lights.clear();`;
 }
 
 /** The lane a TRS component name selects; `undefined` off the axes. */

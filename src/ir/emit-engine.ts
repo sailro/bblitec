@@ -31,6 +31,8 @@ import {
     materialColorArrayCpp,
     receiveShadowsStoreCpp,
     recordNameStoreCpp,
+    SCENE_LIGHT_LIST_CLEAR_ONLY,
+    sceneLightListClearCpp,
     standardDiffuseTexture,
     materialRecordField,
     storedDiffuseOperand,
@@ -747,6 +749,19 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         `${sceneImageProcessingNumberPlace(object.cpp, component)} = ${spellArgument({ kind: "number", precision: "float" }, value, component)};`,
                     ];
                 }
+            }
+            // `scene.lights.length = 0`, by the entry compiler's owner.
+            if (
+                object.handle === "scene" &&
+                vector === "lights" &&
+                component === "length"
+            ) {
+                if (
+                    operator !== undefined ||
+                    generationValue(value.expression) !== 0
+                )
+                    return refuse(node, SCENE_LIGHT_LIST_CLEAR_ONLY);
+                return [sceneLightListClearCpp(object.cpp)];
             }
             return refuse(
                 node,

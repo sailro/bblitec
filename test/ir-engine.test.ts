@@ -997,6 +997,39 @@ main().catch(console.error);
     );
 });
 
+test("clears a scene's lights on a length store of zero, refusing another length", () => {
+    const source = (store: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createSphere(engine));
+${store}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("    scene.lights.length = 0;"), {
+        fileName: "scene-lights-clear.ts",
+    });
+    assert.match(cpp, /\w+_scene\.lights\.clear\(\);/);
+    assert.throws(
+        () =>
+            compileIrSource(source("    scene.lights.length = 1;"), {
+                fileName: "scene-lights-truncate.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "Reached scene light list assignment supports clearing to zero.",
+    );
+});
+
 test("adds a light pushed to a scene's lights as addToScene does, refusing a push whose length is read", () => {
     const source = (push: string) =>
         `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createDirectionalLight, createSphere, registerScene } from "babylon-lite";
