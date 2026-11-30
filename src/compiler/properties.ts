@@ -122,6 +122,7 @@ import { eventTargetCpp } from "./dom-targets.js";
 import { readCharacterProperty } from "./intrinsics/character-controller.js";
 import { readPhysicsProperty } from "./physics-surface.js";
 import { geometryTaskTexture } from "./intrinsics/geometry-task-options.js";
+import { postProcessOutputTargetCpp } from "../engine-operations.js";
 import { VAT_BONE_CAPTURE_FIELDS } from "./intrinsics/vat.js";
 import {
     SSAO_RECORD_FIELDS,
@@ -5443,15 +5444,15 @@ export class PropertyAccessLowerer {
             (owner.postProcessTask || owner.postProcessComposite) &&
             expression.name.text === "outputTexture"
         ) {
-            // A pass writes into the target it was given, or into one it
-            // made from the source's own descriptor. The pin resolves that
-            // in `prepareOutputTarget`; the record holds whichever it is,
-            // so chaining a pass onto the one before it reads a field. A
+            // Chaining a pass onto the one before it reads a field. A
             // composite's public output may precede a history update pass;
             // generation resolves it from the pinned facade's identity.
             return {
                 kind: "render-target",
-                cpp: `${recordAt(`${this.context.requireEngine(owner, expression)}.frame_tasks`, owner.cpp)}.post_process.output_target`,
+                cpp: postProcessOutputTargetCpp(
+                    this.context.requireEngine(owner, expression),
+                    owner.cpp,
+                ),
                 ...(owner.engineCpp ? { engineCpp: owner.engineCpp } : {}),
             };
         }

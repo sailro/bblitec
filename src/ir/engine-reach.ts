@@ -54,6 +54,7 @@ import {
     madeMaterialFacts,
     requiredLimitsCpp,
     copyToTextureTaskCpp,
+    postProcessOutputTargetCpp,
     frameGraphTaskFeatures,
     geometryRendererTaskCpp,
     renderTextureFieldCpp,
@@ -373,6 +374,11 @@ export interface EngineReach {
      * its native reference.
      */
     readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
+    /**
+     * The render targets tasks publish (a pass's `outputTexture`), by the
+     * read's node: their location over the engine and the task's handle.
+     */
+    readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
     /** The engine's sample count `createEngine` names, the manifest's (`engineMsaaSamples`). */
     readonly engineMsaaSamples: 1 | 4 | undefined;
     /** What `createEngine`'s options set of the native engine's creation. */
@@ -647,6 +653,7 @@ export function engineReach(
         (spelling) => JSON.stringify(spelling),
     );
     const taskTextures = new Map<ts.Node, GeometryTaskTexture>();
+    const taskTargets = new Map<ts.Node, TaskTarget>();
     let engineMsaaSamples: 1 | 4 | undefined;
     let engineCreation: EngineCreationOptions = {};
     /**
@@ -1046,6 +1053,26 @@ export function engineReach(
               );
     };
     /**
+     * A post-process pass's or composite's `outputTexture` read on what
+     * the reach knows of its owner, recorded for emission (`taskTargets`).
+     */
+    const taskTargetRead = (
+        owner: Reached | undefined,
+        read: IrExpression & { kind: "property" },
+    ): void => {
+        if (
+            owner?.kind === "post-process-task" &&
+            read.name === "outputTexture"
+        )
+            taskTargets.set(read.node, postProcessOutputTargetCpp);
+    };
+    /** A slot's value read out of run order: a render target a task publishes is recorded (`taskTargetRead`). */
+    const slotTarget = (value: IrExpression): void => {
+        const read = unview(value);
+        if (read.kind === "property")
+            taskTargetRead(runtimeValue(read.object), read);
+    };
+    /**
      * The render texture a task publishes that a slot's value reads
      * (`geomTask.geometryDepthTexture`), recorded for emission to spell
      * there (`taskTextures`); undefined for another value.
@@ -1075,6 +1102,7 @@ export function engineReach(
         describe: string,
         slot: RenderTextureSlot,
     ): void => {
+        slotTarget(value);
         const texture = taskTexture(value);
         if (!texture && pinnedHandleKind(value.type) !== "render-target")
             refuse(
@@ -1093,6 +1121,7 @@ export function engineReach(
     };
     /** A slot taking a render target (`describe`): a texture a task publishes is none. */
     const renderTargetSlot = (value: IrExpression, describe: string): void => {
+        slotTarget(value);
         if (
             pinnedHandleKind(value.type) !== "render-target" ||
             taskTexture(value)
@@ -1107,6 +1136,7 @@ export function engineReach(
         new Set(
             descriptor.names.filter((each) => {
                 const value = objectField(options, each);
+                if (value) slotTarget(value);
                 return (
                     value !== undefined &&
                     pinnedHandleKind(value.type) === "render-target" &&
@@ -3089,6 +3119,7 @@ export function engineReach(
                         ? helperHandleRead("engine", value.name, "", "")
                         : undefined;
                 if (helper?.feature) reachFeature(helper.feature, value.node);
+                taskTargetRead(owner, value);
                 return member(owner, value.name);
             }
             case "call": {
@@ -4254,6 +4285,7 @@ export function engineReach(
         runtimeMeshes,
         storeSpellings,
         taskTextures,
+        taskTargets,
         engineMsaaSamples,
         engineCreation,
         absorbed: absorbedFunctions(program, prepared),
@@ -5032,6 +5064,9 @@ type PinnedEnumMember = (
     value: IrExpression,
     enumName: string,
 ) => string | undefined;
+
+/** A render target a task publishes, over the engine and the task's handle. */
+export type TaskTarget = (engine: string, task: string) => string;
 
 /** The texture options a post-process pass or composite binds after its source. */
 function postProcessTextures(name: string): readonly string[] {

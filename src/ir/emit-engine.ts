@@ -1,5 +1,5 @@
 import type ts from "typescript";
-import type { StoreSpelling } from "./engine-reach.js";
+import type { StoreSpelling, TaskTarget } from "./engine-reach.js";
 import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineObjectCppType,
@@ -302,6 +302,8 @@ export interface EngineEmissionOptions {
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
     /** The render textures tasks publish, by the read's node (`EngineReach.taskTextures`). */
     readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
+    /** The render targets tasks publish, by the read's node (`EngineReach.taskTargets`). */
+    readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
     readonly engineCreation: EngineCreationOptions;
     /** The engine's sample count (`knownEngineSampleCount`), which `engine.msaaSamples` reads. */
@@ -446,6 +448,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         primitive: "number",
                     };
             }
+            // A render target a task publishes (a pass's `outputTexture`).
+            const target = options.taskTargets.get(node);
+            if (target)
+                return {
+                    cpp: target(options.engine, object.cpp),
+                    handle: "render-target",
+                };
             // A barrier (`splat.firstSortReady`) is already passed: an
             // await of it waits on undefined.
             if (object.handle && isBarrierProperty(object.handle, name))

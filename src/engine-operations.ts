@@ -3134,6 +3134,18 @@ export function frameGraphTaskFeatures(withScene: boolean): readonly Feature[] {
     ];
 }
 
+/**
+ * A post-process pass's or composite's `outputTexture`: the target it was
+ * given, or the one the pin's `prepareOutputTarget` made from its
+ * source's descriptor, which its record holds.
+ */
+export function postProcessOutputTargetCpp(
+    engine: string,
+    task: string,
+): string {
+    return `${recordAt(`${engine}.frame_tasks`, task)}.post_process.output_target`;
+}
+
 /** A post-process pass's creation from its options (`decidePostProcessTask`). */
 export function postProcessTaskCpp(engine: string, options: string): string {
     return `bbl::create_post_process_task(${engine}, ${options})`;

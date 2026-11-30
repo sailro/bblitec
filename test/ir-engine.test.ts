@@ -308,6 +308,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
         taskTextures: new Map(),
+        taskTargets: new Map(),
         engineCreation: {},
         engineSamples: 4,
         realm: false,
@@ -1329,6 +1330,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
         taskTextures: new Map(),
+        taskTargets: new Map(),
         engineCreation: {},
         engineSamples: 4,
         realm: false,
@@ -3236,6 +3238,34 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::update_post_process_uniforms\(\w+, \w+_bloom\);/);
     assert.ok(manifest.features.includes("renderer:post-process"));
+});
+
+test("chains a post-process pass onto the target the one before it writes", () => {
+    const { cpp } = compileIrSource(
+        `import { addTask, addTaskAtStart, addToScene, createArcRotateCamera, createBlurPostProcessTask, createBox, createEngine, createRenderTarget, createRenderTask, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine, 1));
+    const source = createRenderTarget({ lbl: "source", format: engine.format, samples: 1, size: { width: 256, height: 256 } });
+    addTaskAtStart(scene, createRenderTask({ name: "source", rt: source, clr: true }, engine, scene));
+    const blurX = createBlurPostProcessTask({ name: "blur-x", sourceTexture: source, direction: { x: 1, y: 0 }, kernel: 16 }, engine, scene);
+    const blurY = createBlurPostProcessTask({ name: "blur-y", sourceTexture: blurX.outputTexture, targetTexture: engine.scRT, direction: { x: 0, y: 1 }, kernel: 16 }, engine, scene);
+    addTask(scene, blurX);
+    addTask(scene, blurY);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "blur.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::PostProcessPassOptions\{"blur-y", 1u, bbl::render_target_texture\(bbl::handle_at\(\w+\.frame_tasks, \w+_blurX\)\.post_process\.output_target\)/,
+    );
 });
 
 /** A geometry renderer task whose textures a render task and a post-process pass (its `cocDepth`) take, then `after`'s statements. */
