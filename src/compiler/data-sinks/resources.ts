@@ -21,6 +21,7 @@ import { resolvedSymbol } from "../symbols.js";
 import type { DataSinkHost, DataSinkOperations } from "./contracts.js";
 import type { LoweringServices } from "../lowering-services.js";
 import { variableKind } from "../syntax.js";
+import { retainedRenderTextureCpp } from "../../engine-operations.js";
 
 /**
  * Whether Texture2D data storage (`bbl::StoredTexture`) represents the value:
@@ -750,7 +751,10 @@ function valueResource(
                 "Stored render textures require a createRenderTargetTexture owner.",
             );
         }
-        return `bbl::StoredTexture{bbl::retained_render_texture(${lowerer.context.requireEngine(renderTexture, node)}, ${renderTexture.cpp})}`;
+        return retainedRenderTextureCpp(
+            lowerer.context.requireEngine(renderTexture, node),
+            renderTexture.cpp,
+        );
     }
     if (dataType.kind === "handle" && value.kind === dataType.handle) {
         if (dataType.handle === "texture") {

@@ -1,13 +1,16 @@
 import { EmissionSet } from "../emission-transaction.js";
-import { nativeTextureFormats } from "../../native-texture-format.js";
 import { sharedPinnedContext } from "../../lowering/context.js";
 import { geometryAttachmentDefaultFormat } from "../../pinned-shader-composer.js";
 import { pinnedDepthResolveTaskName } from "../../lowering/pinned-depth-resolve.js";
+import { pinnedDepthClearValue } from "../../lowering/pinned-depth-state.js";
 import {
-    nativeDepthCompare,
-    pinnedDepthClearValue,
-    pinnedReverseDepthCompare,
-} from "../../lowering/pinned-depth-state.js";
+    RENDER_TARGET_OPTION_NAMES,
+    RENDER_TARGET_OPTIONS_REFUSAL,
+    renderTargetColorFormat,
+    renderTargetDepthCompare,
+    renderTargetDepthFormat,
+    renderTargetOptionsCpp,
+} from "../render-target-options.js";
 import type { LoweringServices } from "../lowering-services.js";
 // Frame-graph option lowering: render targets, render/geometry/copy
 // tasks, and the scene's default-render-task flag.
@@ -44,52 +47,8 @@ import {
     staticTableEntry,
     staticTableOption,
     tableEntry,
-    type OptionTable,
     type TableOption,
 } from "../table-options.js";
-
-const spelled = (
-    entries: Iterable<readonly [string, string]>,
-    prefix: string,
-): OptionTable =>
-    Object.fromEntries(
-        [...entries].map(([pin, native]) => [pin, prefix + native]),
-    );
-
-const renderTargetColorFormat: TableOption = {
-    table: spelled(nativeTextureFormats, "bbl::TextureFormatClass::"),
-    refusal: (format) => `Unsupported render target color format '${format}'.`,
-    name: "render target color format",
-    label: "color_format",
-};
-
-const renderTargetDepthFormat: TableOption = {
-    table: spelled(
-        [
-            ["depth16unorm", "depth16_unorm"],
-            ["depth24plus", "depth24_plus"],
-            ["depth24plus-stencil8", "depth24_plus_stencil8"],
-            ["depth32float", "depth32_float"],
-        ],
-        "bbl::DepthTextureFormat::",
-    ),
-    refusal: (format) => `Unsupported render target depth format '${format}'.`,
-    name: "render target depth format",
-    label: "depth_format",
-};
-
-/** A render target accepts the pin's own default comparison only. */
-function renderTargetDepthCompare(): TableOption {
-    return {
-        table: {
-            [pinnedReverseDepthCompare(sharedPinnedContext())]:
-                `bbl::DepthCompare::${nativeDepthCompare(pinnedReverseDepthCompare(sharedPinnedContext()))}`,
-        },
-        refusal: "Render targets require the pinned default depthCompare.",
-        name: "render target depth compare",
-        label: "depth_compare",
-    };
-}
 
 const geometryTextureFormat: TableOption = {
     table: { r16float: "bbl::GeometryTextureFormat::r16_float" },
@@ -405,16 +364,8 @@ export function compileRenderTargetOptions(
     validateObjectProperties(
         context,
         object,
-        [
-            "lbl",
-            "format",
-            "dFormat",
-            "samples",
-            "size",
-            "depthCompare",
-            "depthClearValue",
-        ],
-        "Reached render targets support lbl, format, dFormat, samples, size, and the pinned default depthCompare/depthClearValue.",
+        RENDER_TARGET_OPTION_NAMES,
+        RENDER_TARGET_OPTIONS_REFUSAL,
     );
     const depthCompare = context.objectProperty(object, "depthCompare");
     const depthClear = context.objectProperty(object, "depthClearValue");
@@ -483,16 +434,21 @@ export function compileRenderTargetOptions(
         colorFormat && !surfaceFormat
             ? staticTableEntry(context, renderTargetColorFormat, colorFormat)
             : undefined;
-    let cpp = `bbl::RenderTargetOptions{${sampleCount.cpp}, ${colorFormat ? "true" : "false"}, ${depthFormat ? "true" : "false"}, false, ${width}, ${height}}`;
-    if (depthCompareCpp)
-        cpp = `[&]() { auto options = ${cpp}; options.depth_compare = ${depthCompareCpp}; return options; }()`;
-    if (colorClass || depthClass) {
-        cpp = `[&]() { auto options = ${cpp}; ${colorClass ? `options.format = ${colorClass}; options.has_format = true;` : ""} ${depthClass ? `options.depth_format = ${depthClass};` : ""} return options; }()`;
-    }
-    if (selectedScale)
-        cpp = `[&]() { auto options = ${cpp}; ${selectedScale} return options; }()`;
-    else if (sized.scale !== undefined || sized.resolver)
-        cpp = `[&]() { auto options = ${cpp}; ${surfaceSizeCpp(sized)} return options; }()`;
+    const cpp = renderTargetOptionsCpp({
+        samples: sampleCount.cpp,
+        hasColor: colorFormat !== undefined,
+        hasDepth: depthFormat !== undefined,
+        width,
+        height,
+        depthCompare: depthCompareCpp,
+        colorFormat: colorClass,
+        depthFormat: depthClass,
+        sizing:
+            selectedScale ??
+            (sized.scale !== undefined || sized.resolver
+                ? surfaceSizeCpp(sized)
+                : undefined),
+    });
     return {
         cpp,
         hasColor: colorFormat !== undefined,
@@ -933,12 +889,12 @@ export function optionalRenderTarget(
 /**
  * A texture option, as the render-texture reference the frame graph carries.
  *
- * A render target names its own colour attachment; a render texture — a
- * geometry task's attachment, its output or its depth — already is one.
+ * A render target names its own colour attachment; a render texture - a
+ * geometry task's attachment, its output or its depth - already is one.
  *
  * `sampling` says how the task will read it. A pass that samples declares
  * `texture_2d<f32>`, so a geometry task's own depth attachment cannot bind
- * there — a scene wanting depth values reads them out of the colour
+ * there - a scene wanting depth values reads them out of the colour
  * attachment the geometry task writes them to, which is what the pin does.
  * Refusing it here names the property; the backend would only fail the pipeline.
  *

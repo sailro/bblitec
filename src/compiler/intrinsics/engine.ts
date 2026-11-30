@@ -785,9 +785,10 @@ export function compileEngineIntrinsic(
             context.reachFeature("frame-graph:resources", call);
             return {
                 kind: "render-target-texture",
-                cpp:
-                    `bbl::create_render_target_texture(` +
-                    `${engine.cpp}, ${optionsCpp}${surfaceSized ? ", true" : ""})`,
+                cpp: ENGINE_OPERATIONS.createRenderTargetTexture.spell(
+                    engine.cpp,
+                    [engine.cpp, optionsCpp, surfaceSized ? "true" : undefined],
+                ),
                 renderTextureSource: "render-target",
                 renderTargetSignature: options.signature,
                 // `rtt.ts` hands back the colour attachment when the
