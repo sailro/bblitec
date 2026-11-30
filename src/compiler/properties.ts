@@ -502,6 +502,20 @@ export function fieldLocation(
 }
 
 /**
+ * The engine's counter `engine.property` (`drawCallCount`) read as a
+ * JavaScript number, for an engine held as `engineCpp`; undefined for
+ * another property. Both pipelines read the engine's counters through it.
+ */
+export function engineCounter(
+    property: string,
+    engineCpp: string,
+): string | undefined {
+    return property === "drawCallCount"
+        ? `static_cast<double>(${engineCpp}.draw_call_count)`
+        : undefined;
+}
+
+/**
  * The value kind a field rule stores for `owner.property` (`number`,
  * `color4`, ...), where one claims it; IR engine emission spells a store's
  * value by it.
@@ -518,6 +532,32 @@ export function fieldValueKind(
             "value" in rule
         )
             return rule.value;
+    return undefined;
+}
+
+/**
+ * The JavaScript primitive (`number`, `boolean`, `string`) a field rule's
+ * read of `owner.property` yields as its native field, where one claims it
+ * and the field is no optional; IR engine emission converts the read from it.
+ */
+export function fieldPrimitive(
+    owner: string,
+    property: string,
+): "number" | "boolean" | "string" | undefined {
+    for (const rule of propertyRules)
+        if (
+            rule.owner === owner &&
+            rule.property === property &&
+            ("record" in rule || "field" in rule) &&
+            "value" in rule &&
+            !rule.nativeOptionalScalar
+        ) {
+            const kind =
+                rule.value === "data" ? rule.dataType?.kind : rule.value;
+            return kind === "number" || kind === "boolean" || kind === "string"
+                ? kind
+                : undefined;
+        }
     return undefined;
 }
 
@@ -4073,13 +4113,11 @@ export class PropertyAccessLowerer {
                 impure: true,
             };
         }
-        if (owner.kind === "engine" && property === "drawCallCount") {
-            // A JavaScript number read of the native counter.
-            return {
-                kind: "number",
-                cpp: `static_cast<double>(${owner.cpp}.draw_call_count)`,
-            };
-        }
+        const counter =
+            owner.kind === "engine"
+                ? engineCounter(property, owner.cpp)
+                : undefined;
+        if (counter) return { kind: "number", cpp: counter };
         if (owner.kind === "ui-element") {
             const element = this.elementProperty(
                 owner,

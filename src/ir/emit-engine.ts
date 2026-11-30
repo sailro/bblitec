@@ -5,11 +5,17 @@ import {
 } from "../compiler/data-types/handles.js";
 import {
     cameraRecordField,
+    engineCounter,
     fieldLocation,
+    fieldPrimitive,
     handleCollectionLocation,
     fieldValueKind,
 } from "../compiler/properties.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
+import {
+    lowerResizeSurface,
+    surfaceResizeInstallCpp,
+} from "../compiler/surface-pixel-ratio.js";
 import {
     cameraScalarWrite,
     cameraTargetWrite,
@@ -46,6 +52,8 @@ import {
 import { doubleCpp, doubleLiteral, floatLiteral } from "../cpp-literals.js";
 import {
     engineCreationCpp,
+    realmEngineCreationCpp,
+    realmEngineStartCpp,
     engineOperation,
     meshMaterialAssignmentCpp,
     retainedRenderTextureCpp,
@@ -148,10 +156,48 @@ export interface EngineOperand {
     ) => readonly string[] | undefined;
 }
 
-/** What an engine operation or read yields: its C++ and its handle kind, if it yields a handle. */
+/**
+ * What an engine operation or read yields: its C++ and its handle kind, if
+ * it yields a handle; `value` where it yields a dynamic value (a realm
+ * engine's start, a promise).
+ */
 export interface EngineSpelled {
     readonly cpp: string;
     readonly handle?: EngineObjectKind;
+    readonly value?: true;
+    /** The JavaScript primitive a native field read yields, which emission converts to the held form. */
+    readonly primitive?: "number" | "boolean" | "string";
+}
+
+/** A native function definition: its prototype, then its lines. */
+export interface NativeDefinition {
+    readonly prototype: string;
+    readonly lines: readonly string[];
+}
+
+/**
+ * The native functions a program's engine operations reached (a lowered
+ * pinned helper), each lowered once and defined once at namespace scope,
+ * whichever engine spelling reached it.
+ */
+export class NativeDefinitions {
+    private readonly definitions = new Map<string, NativeDefinition>();
+
+    /** Defines `name` by `lower` once; returns `name`. */
+    define(name: string, lower: (name: string) => NativeDefinition): string {
+        if (!this.definitions.has(name))
+            this.definitions.set(name, lower(name));
+        return name;
+    }
+
+    /** Their prototypes, then their definitions. */
+    cpp(): string[] {
+        const definitions = [...this.definitions.values()];
+        return [
+            ...definitions.map((definition) => definition.prototype),
+            ...definitions.flatMap((definition) => definition.lines),
+        ];
+    }
 }
 
 /** What engine emission knows of the program: its window and the engine its operations run on. */
@@ -173,6 +219,13 @@ export interface EngineEmissionOptions {
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
     readonly callbacks: ReadonlySet<IrFunction>;
+    /**
+     * Whether the program is a realm application (`EngineFacts.realm`): its
+     * engine is created on the window's canvas and started as a promise.
+     */
+    readonly realm: boolean;
+    /** The program's native definitions, which its operations add to. */
+    readonly native: NativeDefinitions;
 }
 
 export function engineEmission(options: EngineEmissionOptions): EngineEmission {
@@ -191,6 +244,35 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     node,
                     `${name} takes at most ${operation.parameters.length} argument(s).`,
                 );
+            if (options.realm && name === "createEngine") {
+                const canvas = args[0];
+                if (canvas?.handle !== "ui-element")
+                    return refuse(
+                        node,
+                        "A realm engine is created on a canvas element of the window.",
+                    );
+                if (args.length > 1)
+                    refuse(node, "createEngine's options are not spelled yet.");
+                const resize = options.native.define(
+                    "native_resize_surface",
+                    lowerResizeSurface,
+                );
+                return {
+                    cpp: `[&]() { auto engine = ${realmEngineCreationCpp(
+                        options.title,
+                        options.width,
+                        options.height,
+                        canvas.cpp,
+                    )}; ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
+                    handle: "engine",
+                };
+            }
+            // A realm engine's start is a promise of its first frame, awaited.
+            if (options.realm && name === "startEngine" && args[0])
+                return {
+                    cpp: `bbl::ir::promise_void(${realmEngineStartCpp(args[0].cpp)})`,
+                    value: true,
+                };
             const engine =
                 name === "createEngine"
                     ? engineCreationCpp(
@@ -258,6 +340,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // `scene.camera`: the scene keeps the camera's handle.
             if (object.handle === "scene" && name === "camera")
                 return { cpp: `${object.cpp}.camera`, handle: "camera" };
+            if (object.handle === "engine") {
+                const counter = engineCounter(name, object.cpp);
+                if (counter) return { cpp: counter, primitive: "number" };
+            }
             // A render target's texture enters a Texture2D's storage as the
             // facade that keeps its identity, as the entry compiler's does.
             if (object.handle === "render-target-texture" && name === "texture")
@@ -288,7 +374,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     node,
                     `The engine property ${name} of a ${object.handle ?? "value"} is not spelled yet.`,
                 );
-            return { cpp: location };
+            const primitive = fieldPrimitive(object.handle, name);
+            return primitive ? { cpp: location, primitive } : { cpp: location };
         },
         write: (object, name, value, node, operator) => {
             // A camera scalar's write versions the camera on a change.

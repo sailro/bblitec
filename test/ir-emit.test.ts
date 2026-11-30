@@ -1864,3 +1864,37 @@ int main() {
     );
     assert.equal(output.replaceAll("\r\n", "\n"), "1 2 0\n");
 });
+
+test(
+    "an engine operation's typed-array argument shares the value's buffer, of its element type",
+    { skip: !native },
+    () => {
+        const output = runGeneratedProgram(
+            native!,
+            "ir-emit/typed-array-bridge",
+            `#include <bblite/ir_runtime.hpp>
+#include <cstdio>
+
+int main() {
+    const auto values = bbl::ir::make_typed<float>(bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{bbl::ir::Value(1.0), bbl::ir::Value(2.0)}));
+    auto typed = bbl::ir::typed_array<float>(values, "setEffectUniforms");
+    // The native call's vector is the value's own storage.
+    const std::vector<float>& uniforms = typed;
+    typed.store(0, 5.0f);
+    std::printf("%zu %s\\n", uniforms.size(), bbl::ir::typed_join(values).c_str());
+    for (const auto& other : {bbl::ir::make_typed<std::uint32_t>(bbl::ir::Value(bbl::js::Array<bbl::ir::Value>{bbl::ir::Value(1.0)})), bbl::ir::Value(1.0)}) {
+        try {
+            static_cast<void>(bbl::ir::typed_array<float>(other, "setEffectUniforms"));
+        } catch (const bbl::js::NamedError& error) {
+            std::printf("%s: %s\\n", error.name.c_str(), error.what());
+        }
+    }
+}
+`,
+        );
+        assert.equal(
+            output.replaceAll("\r\n", "\n"),
+            "2 5,2\nTypeError: setEffectUniforms takes a Float32Array.\nTypeError: setEffectUniforms takes a Float32Array.\n",
+        );
+    },
+);

@@ -67,6 +67,7 @@ export function uiElementRead(
     object: EngineOperand,
     name: string,
     engine: string,
+    realm: boolean,
     node: ts.Node,
 ): EngineSpelled | undefined {
     if (object.handle !== "ui-element") return undefined;
@@ -77,7 +78,7 @@ export function uiElementRead(
     )
         return { cpp: object.cpp, handle: "ui-element" };
     if (view === "dataset") {
-        if (isCanvasDataset(object))
+        if (!realm && isCanvasDataset(object))
             refuseDom(node, "A canvas's dataset is not spelled yet.");
         return {
             cpp: `[&]() { auto found = ${uiDatasetValueCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))}; return found.has_value() ? bbl::ir::Value(std::move(found.value())) : bbl::ir::Value(); }()`,
@@ -98,6 +99,11 @@ export interface UiElementStore {
     readonly string: boolean;
     /** The C++ naming the program's engine. */
     readonly engine: string;
+    /**
+     * Whether the program is a realm application, whose canvas's dataset
+     * is its document's (the capture waits for its `data-ready`).
+     */
+    readonly realm: boolean;
     readonly node: ts.Node;
     readonly compound: boolean;
 }
@@ -139,7 +145,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
             refused,
         });
     if (view === "dataset") {
-        if (isCanvasDataset(object))
+        if (!store.realm && isCanvasDataset(object))
             refused("A canvas's dataset is not spelled yet.");
         return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)), text())};`;
     }

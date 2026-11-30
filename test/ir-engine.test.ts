@@ -15,6 +15,7 @@ import {
 } from "../src/ir/engine.js";
 import {
     engineEmission,
+    NativeDefinitions,
     type EngineEmission,
     type EngineOperand,
 } from "../src/ir/emit-engine.js";
@@ -240,6 +241,8 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         callbacks: new Set(),
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
+        realm: false,
+        native: new NativeDefinitions(),
     });
     // The entry compiler's main.cpp for scene2, but the camera's two angles,
     // which generation folds (`-Math.PI / 2` is exactly -1.5707963267948966)
@@ -719,6 +722,86 @@ main().catch(console.error);
         "ui:rml",
     ] as const)
         assert.ok(lowered.parts.features.has(feature), feature);
+});
+
+test("spells a realm program's frame: its window application, its engine with the surface resize, its readiness", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "realm-frame.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    // The window's primary canvas exists before the program runs, and its
+    // readiness gates the capture.
+    for (const expected of [
+        "bbl::pal::window_defer_capture_until_canvas_ready();",
+        'static_cast<void>(bbl::ui_primary_canvas(bbl::pal::window_document_engine(), "renderCanvas"));',
+        "bbl::pal::update_window_document();",
+        "bbl::ir::start_entry(&bbl_program::entry);",
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
+    // The engine is held as its creation returns it, the pin's resizeSurface
+    // installed on it, lowered once at namespace scope.
+    assert.match(
+        cpp,
+        /auto l\d+_engine = \[&\]\(\) \{ auto engine = bbl::pal::create_realm_engine\(bbl::EngineOptions\{[^}]*\}, bbl::pal::window_canvas\(l\d+_canvas\)\); bbl::install_surface_resize\(\*engine, &native_resize_surface, &native_resize_surface_auxiliary\); return engine; \}\(\);/,
+    );
+    assert.ok(!cpp.includes("unbox_engine<bbl::StoredEngine>"), cpp);
+    assert.equal(
+        lines.filter(
+            (line) =>
+                line === "void native_resize_surface(bbl::Engine& engine);",
+        ).length,
+        1,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::promise_void\(bbl::pal::start_realm_engine\(bbl::pal::owned_engine\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ui_set_attribute\(bbl::pal::window_document_engine\(\), l\d+_canvas, "data-ready", std::string\("true"\)\);/,
+    );
+});
+
+test("runs a page without an engine as a realm program on the window's document", () => {
+    const result = compileIrSource(
+        `const panel = document.createElement("div");
+panel.textContent = "ready";
+document.body.append(panel);
+`,
+        { fileName: "page-no-engine.ts" },
+    );
+    const { cpp } = result;
+    // As the entry compiler's: a window application, no scene registered.
+    assert.match(cpp, /return bbl::pal::run_window_application\(/);
+    assert.ok(cpp.includes("bbl::ir::start_entry(&bbl_program::entry);"), cpp);
+    assert.ok(!cpp.includes("bbl_register_scene"), cpp);
+    assert.ok(!cpp.includes("stored_engine"), cpp);
+    assert.ok(
+        cpp.includes(
+            'bbl::ui_create_element(bbl::pal::window_document_engine(), "div")',
+        ),
+        cpp,
+    );
+    for (const feature of [
+        "platform:workers",
+        "platform:window",
+        "ui:rml",
+    ] as const)
+        assert.ok(result.manifest.features.includes(feature), feature);
 });
 
 test("finds a realm program's engine canvas as the entry compiler does", () => {

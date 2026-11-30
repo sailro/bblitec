@@ -1207,6 +1207,20 @@ ${options.body}
 `;
 }
 
+/**
+ * A window realm application's `main()`: `body` (its statements, each line
+ * indented and ended) is the realm's initialization, in the window
+ * `windowOptions` opens; with `waitForCanvasReady`, capture waits for the
+ * canvas.
+ */
+export function windowApplicationMainCpp(options: {
+    readonly body: string;
+    readonly windowOptions: string;
+    readonly waitForCanvasReady?: boolean | undefined;
+}): string {
+    return `int main() {\n    return bbl::pal::run_window_application([]([[maybe_unused]] bbl::pal::WorkerRealm& realm) {\n${options.waitForCanvasReady ? "        bbl::pal::window_defer_capture_until_canvas_ready();\n" : ""}${options.body}\n    }, ${options.windowOptions});\n}\n`;
+}
+
 export function renderMainCpp(projection: MainCppProjection): ApplicationCpp {
     const { jsRandomReached, renderDataPreamble, staticNativeDeclarations } =
         projection;
@@ -1275,7 +1289,11 @@ export function renderMainCpp(projection: MainCppProjection): ApplicationCpp {
     const workerEntry = workerNamespace
         ? `void initialize([[maybe_unused]] bbl::pal::WorkerRealm& realm) {\n${entryBody}\n}\n`
         : projection.workers?.windowOptions
-          ? `int main() {\n    return bbl::pal::run_window_application([]([[maybe_unused]] bbl::pal::WorkerRealm& realm) {\n${projection.workers.waitForCanvasReady ? "        bbl::pal::window_defer_capture_until_canvas_ready();\n" : ""}${entryBody}\n    }, ${projection.workers.windowOptions});\n}\n`
+          ? windowApplicationMainCpp({
+                body: entryBody,
+                windowOptions: projection.workers.windowOptions,
+                waitForCanvasReady: projection.workers.waitForCanvasReady,
+            })
           : projection.workers
             ? `int main() {\n    try {\n        const bbl::js::RealmScope state;\n        bbl::pal::EventLoop loop;\n        bbl::pal::WorkerRealm realm(loop);\n        loop.run([&] {\n${entryBody}\n        });\n        return 0;\n    } catch (...) {\n        return bbl::report_uncaught_error(std::current_exception());\n    }\n}\n`
             : undefined;

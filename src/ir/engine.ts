@@ -21,6 +21,7 @@ import {
     implicitEngineCanvasIds,
     type PrimaryCanvasContext,
 } from "../compiler/browser-erasure.js";
+import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { PINNED_PACKAGE } from "./frontend.js";
 import type {
     IrArgument,
@@ -100,6 +101,17 @@ export interface EngineFacts {
     readonly engineLocal: IrLocal | undefined;
 }
 
+/** Whether the program holds a DOM element (a retained UI element) anywhere. */
+function holdsDocumentElement(program: IrProgram): boolean {
+    let holds = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const symbol = expression.type.getSymbol();
+            if (symbol && isUiElementHandleType(symbol)) holds = true;
+        });
+    return holds;
+}
+
 export function engineStage(
     program: IrProgram,
     checker: ts.TypeChecker,
@@ -111,11 +123,13 @@ export function engineStage(
         walkFunction(fn, (expression) => {
             if (engineCallName(expression) !== undefined) engine = true;
         });
+    // A page without an engine runs on the window's document: as the entry
+    // compiler's, a program holding one of its elements is a realm program.
     if (!engine)
         return {
             engine,
             entryWrapper: undefined,
-            realm: false,
+            realm: holdsDocumentElement(program),
             settledAwaits: [],
             erasedBrowser: program.erasedBrowser,
             primaryCanvasIds: [],

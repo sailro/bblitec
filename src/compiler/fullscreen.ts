@@ -7,6 +7,7 @@ import { resolvedDomApi } from "./symbols.js";
 import { presenceFlagCpp, type Value } from "./types.js";
 import type { UiProjection } from "./ui-projection.js";
 import { requireWindowHost } from "./window-events.js";
+import { WINDOW_DOCUMENT_ENGINE_CPP } from "./ui-operations.js";
 
 /**
  * The Fullscreen API of a Window application (`bbl::pal::window_*fullscreen*`):
@@ -15,7 +16,7 @@ import { requireWindowHost } from "./window-events.js";
  * document's `fullscreenchange` listeners.
  */
 
-const DOCUMENT_ENGINE = "bbl::pal::window_document_engine()";
+const DOCUMENT_ENGINE = WINDOW_DOCUMENT_ENGINE_CPP;
 
 /** A DOM-declared fullscreen method, by its resolved signature. */
 function fullscreenMethod(

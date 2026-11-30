@@ -6,6 +6,7 @@ import type { DataLowerer } from "./data-lowering.js";
 import { RuntimeSearchParamsRequired } from "./search-params.js";
 import { deploymentUrl } from "./deployment.js";
 import { libraryStaticMember, isLibraryStatic } from "./symbols.js";
+import { WINDOW_DOCUMENT_ENGINE_CPP } from "./ui-operations.js";
 
 type WindowContext = Pick<
     LoweringServices,
@@ -182,7 +183,7 @@ export function nullableResourceEngine(
         kind === "ui-element" && workers
             ? workers.namespace
                 ? undefined
-                : "bbl::pal::window_document_engine()"
+                : WINDOW_DOCUMENT_ENGINE_CPP
             : kind === "ui-element" ||
                 kind === "pointer-drag" ||
                 kind === "task"
@@ -209,7 +210,7 @@ export function documentEngine(
             ? undefined
             : context.requireDefaultEngine(node);
     requireWindowHost(context, node);
-    return "bbl::pal::window_document_engine()";
+    return WINDOW_DOCUMENT_ENGINE_CPP;
 }
 
 /**
@@ -230,7 +231,7 @@ export function windowInputEngine(
 }
 
 function windowIdentity(): Value {
-    const cpp = "std::addressof(bbl::pal::window_document_engine())";
+    const cpp = `std::addressof(${WINDOW_DOCUMENT_ENGINE_CPP})`;
     return {
         kind: "record",
         cpp,

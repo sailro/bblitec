@@ -32,6 +32,9 @@ import {
     uiSetAttributeCpp,
     uiSetDeclaredAttributeCpp,
     uiSetTextCpp,
+    uiPrimaryCanvasCpp,
+    UPDATE_WINDOW_DOCUMENT_CPP,
+    WINDOW_DOCUMENT_ENGINE_CPP,
 } from "./ui-operations.js";
 import { numberConstantValue } from "./number-intrinsics.js";
 import {
@@ -7258,7 +7261,10 @@ export class UiProjection {
             this.context.reachFeature("renderer:canvas", node);
             this.presentationCanvasValue = {
                 kind: "ui-element",
-                cpp: `bbl::ui_primary_canvas(${engine}, ${this.context.cppString(ids[0]!)})`,
+                cpp: uiPrimaryCanvasCpp(
+                    engine,
+                    this.context.cppString(ids[0]!),
+                ),
                 engineCpp: engine,
                 uiTag: "canvas",
                 uiCanvas: true,
@@ -7514,7 +7520,7 @@ export class UiProjection {
                 this.context.sourceFile,
             );
         const engine = this.context.options.workers
-            ? "bbl::pal::window_document_engine()"
+            ? WINDOW_DOCUMENT_ENGINE_CPP
             : this.context.defaultEngine();
         if (!engine) {
             this.context.failAtFile(
@@ -7533,7 +7539,7 @@ export class UiProjection {
         const indent = "    ".repeat(2);
         const emitted = primaryIds.map(
             (id) =>
-                `${indent}static_cast<void>(bbl::ui_primary_canvas(${engine}, ${this.context.cppString(id)}));`,
+                `${indent}static_cast<void>(${uiPrimaryCanvasCpp(engine, this.context.cppString(id))});`,
         );
         const ids = new EmissionSet<string>(primaryIds);
 
@@ -7672,7 +7678,7 @@ export class UiProjection {
             appendElement(element);
         }
         if (this.context.options.workers)
-            emitted.push(`${indent}bbl::pal::update_window_document();`);
+            emitted.push(`${indent}${UPDATE_WINDOW_DOCUMENT_CPP}`);
         return emitted;
     }
 }

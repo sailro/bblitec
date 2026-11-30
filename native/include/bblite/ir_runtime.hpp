@@ -2016,6 +2016,22 @@ inline bool internal_set(Object& target, std::string_view key, const Value& valu
 }
 } // namespace detail
 
+/**
+ * An engine operation's typed-array argument (`setEffectUniforms`'s
+ * Float32Array): the value's native `js::TypedArray<T>`, sharing its
+ * buffer; a TypeError naming `what` for another value, or a typed array of
+ * another element type.
+ */
+template <typename T>
+[[nodiscard]] js::TypedArray<T> typed_array(const Value& value, const char* what) {
+    if (const auto* reference = value.get_if<ObjectRef>())
+        if (const auto* numbers = detail::typed_numbers_of((**reference).internal))
+            if (const auto* typed = std::get_if<js::TypedArray<T>>(numbers))
+                return *typed;
+    throw js::NamedError("TypeError", std::string(what) + " takes a " +
+                                          std::string(detail::TypedClass<T>::table.name) + ".");
+}
+
 // ── iteration ─────────────────────────────────────────────────────────
 
 inline IteratorState::IteratorState(Value iterated, Kind iteration_kind)
@@ -4433,6 +4449,17 @@ inline const Class promise_class{"Promise",
     return detail::make_builtin(promise_class, std::move(promise));
 }
 
+/**
+ * A native promise of nothing (a realm engine's start) as a promise value:
+ * fulfilled with undefined, or rejected with its error.
+ */
+[[nodiscard]] inline Value promise_void(const js::Promise<js::PromiseVoid>& source) {
+    js::Promise<Value> promise;
+    source.observe([promise](const js::PromiseVoid&) { promise.resolve(Value()); },
+                   [promise](std::exception_ptr error) { promise.reject(error); });
+    return promise_object(std::move(promise));
+}
+
 namespace detail {
 /** A rejection's reason as the exception a promise holds. */
 [[nodiscard]] inline std::exception_ptr rejection(const Value& reason) {
@@ -4767,6 +4794,19 @@ inline Value promise_finally_method(const Value& self, Array<Value> arguments) {
 } // namespace detail
 
 /**
+ * Runs the program's entry in the running loop's task: an async entry's
+ * rejection is rethrown from the reaction that observes it, the loop's
+ * uncaught error.
+ */
+template <typename Entry> void start_entry(Entry entry) {
+    if constexpr (std::is_same_v<std::invoke_result_t<Entry>, js::Promise<Value>>)
+        entry().observe([](const Value&) {},
+                        [](std::exception_ptr error) { std::rethrow_exception(error); });
+    else
+        entry();
+}
+
+/**
  * Runs the program's entry, then its event loop while a task or a timer is
  * pending, as Node runs a module; an uncaught exception, an unhandled
  * rejection or a top-level await's rejection is reported and fails the
@@ -4779,13 +4819,7 @@ template <typename Entry> [[nodiscard]] int run(Entry entry) {
 #endif
     try {
         pal::EventLoop loop;
-        loop.run_while_pending([&] {
-            if constexpr (std::is_same_v<std::invoke_result_t<Entry>, js::Promise<Value>>)
-                entry().observe([](const Value&) {},
-                                [](std::exception_ptr error) { std::rethrow_exception(error); });
-            else
-                entry();
-        });
+        loop.run_while_pending([&] { start_entry(entry); });
     } catch (...) {
         std::fflush(stdout);
         return report_uncaught_error(std::current_exception());
