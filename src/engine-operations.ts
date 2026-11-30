@@ -1851,6 +1851,19 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * The pin's linear-depth ShaderMaterial, its program folded from the
+     * plane pair generation knows (`linearDepthPlanes`): the engine reach
+     * spells its creation whole.
+     */
+    createLinearDepthMaterial: {
+        features: ["material:shader", "renderer:scene"],
+        parameters: [{ kind: "prepared" }],
+        required: 0,
+        spell: (_engine, [creation]) => creation ?? "",
+        result: "material",
+        synchronous: true,
+    },
+    /**
      * An image skybox: its six faces from a base URL and an extension
      * (`imageSkyboxFacesCpp`, the engine reach's to prepare, the extension
      * with them), its size the pin's 100 where omitted.

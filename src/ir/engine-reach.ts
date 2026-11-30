@@ -8,6 +8,11 @@ import {
 } from "../compiler/assets.js";
 import { isSupportedFunction, unwrapExpression } from "../compiler/syntax.js";
 import {
+    LINEAR_DEPTH_OPTIONS,
+    linearDepthPlanes,
+    reachLinearDepthMaterialProgram,
+} from "../compiler/linear-depth-material.js";
+import {
     closedSwitchBlockEmitters,
     nodeShadowLight,
     registerNodeMaterial,
@@ -2627,6 +2632,71 @@ export function engineReach(
                         kind: "material",
                         cpp: "",
                         ...shaderVariantFacts([grid.name]),
+                        ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
+                    },
+                };
+            }
+            // The pin's linear-depth material, folded from its planes.
+            case "createLinearDepthMaterial": {
+                const options = argument(call, 0);
+                const object = options && unview(options);
+                if (options && object?.kind !== "object")
+                    refuse(
+                        options.node,
+                        "createLinearDepthMaterial's options are an object literal here.",
+                    );
+                const fields =
+                    object?.kind === "object" ? object.layout.fields : [];
+                if (
+                    fields.some(
+                        (field) => !LINEAR_DEPTH_OPTIONS.includes(field.name),
+                    )
+                )
+                    refuse(
+                        call.node,
+                        "Reached linear-depth materials support near and far.",
+                    );
+                const slot = sceneManifest.recordSceneMaterialSlot();
+                const variant = reachLinearDepthMaterialProgram(
+                    { sceneManifest, fail: refuse },
+                    call.node,
+                    linearDepthPlanes((name) => {
+                        const index = fields.findIndex(
+                            (field) => field.name === name,
+                        );
+                        const value =
+                            object?.kind === "object"
+                                ? object.fields[index]
+                                : undefined;
+                        if (!value) return undefined;
+                        const known = generationValue(value);
+                        return {
+                            known:
+                                typeof known === "number" ? known : undefined,
+                            fail: (message) => refuse(value.node, message),
+                        };
+                    }),
+                );
+                preparedCalls.set(call, (engine) =>
+                    sceneMaterialCreationCpp(
+                        engine,
+                        slot,
+                        shaderMaterialCreationCpp(
+                            engine,
+                            `${variant.id}u`,
+                            false,
+                        ),
+                        atRunTime,
+                    ),
+                );
+                // A pinned factory's program, as the entry compiler holds
+                // it: no scene-local variant for the mesh to record.
+                return {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        shaderVariant: variant.name,
                         ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
                     },
                 };

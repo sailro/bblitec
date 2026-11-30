@@ -3047,6 +3047,42 @@ main().catch(console.error);
     );
 });
 
+test("records a linear-depth material as the entry compiler does", () => {
+    const fileName = "linear-depth.ts";
+    const source = `import { addToScene, createArcRotateCamera, createBox, createEngine, createGround, createLinearDepthMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 10, { x: 0, y: 0, z: 0 });
+    const depth = createLinearDepthMaterial({ near: 0.5, far: 20 });
+    const box = createBox(engine, 2);
+    box.material = depth;
+    addToScene(scene, box);
+    const ground = createGround(engine, { width: 6, height: 6 });
+    ground.material = createLinearDepthMaterial();
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const current = compileSource(source, { fileName });
+    const lowered = lowerIrSource(source, { fileName });
+    const result = projectCompileResult({
+        ...lowered.parts,
+        render: () => ({
+            cpp: "",
+            files: new Map(),
+            sourceUnits: [{ source: fileName, path: "main.cpp" }],
+        }),
+    });
+    result.manifest.inputs = lowered.inputs;
+    assert.deepEqual(result.manifest, current.manifest);
+    const { cpp } = compileIrSource(source, { fileName });
+    assert.equal(cpp.match(/bbl::create_shader_material\(/g)?.length, 2, cpp);
+});
+
 test("spells a mesh's opacity, in run order and in a frame callback", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, createStandardMaterial, onBeforeRender, registerScene, setMeshOpacity, startEngine } from "babylon-lite";
