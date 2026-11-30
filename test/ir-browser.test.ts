@@ -463,23 +463,26 @@ test("folds the page's query at generation in the engine stage, as the entry com
     ])
         assert.match(cpp, pattern);
     // A query object read otherwise, or a read whose receiver runs code
-    // (`hasEffects`: a construction), is built at run time, which the IR
-    // does not spell yet.
-    for (const read of [
-        `    const params = new URLSearchParams(location.search);
+    // (`hasEffects`: a construction), is built at run time, over the
+    // runtime's URLSearchParams.
+    for (const [read, call] of [
+        [
+            `    const params = new URLSearchParams(location.search);
     console.log(params.toString());`,
-        `    const literal = new URLSearchParams("a=1").get("a");
+            /bbl::ir::search_params_string\(/,
+        ],
+        [
+            `    const literal = new URLSearchParams("a=1").get("a");
     console.log(literal);`,
-    ])
-        assert.throws(
-            () =>
-                compileIrSource(engineProgram(read), {
-                    fileName: "search-runtime.ts",
-                    search: "?a=1",
-                }),
-            (error: unknown) =>
-                error instanceof IrRefusal &&
-                /URLSearchParams/.test(error.message),
+            /bbl::ir::search_params_get\(bbl::ir::new_search_params\(/,
+        ],
+    ] as const)
+        assert.match(
+            compileIrSource(engineProgram(read), {
+                fileName: "search-runtime.ts",
+                search: "?a=1",
+            }).cpp,
+            call,
         );
 });
 
