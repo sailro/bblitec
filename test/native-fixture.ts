@@ -974,6 +974,14 @@ export function runLabSoundFixture(options: {
     });
 }
 
+/**
+ * The IR test fixtures' observation of console calls: the runtime prints
+ * them (`console_erased`), which a product build never does.
+ */
+export const OBSERVE_CONSOLE_FLAGS: readonly string[] = [
+    "/DBBL_IR_OBSERVE_CONSOLE=1",
+];
+
 export interface GeneratedProgramOptions {
     flags?: readonly string[];
     timeoutMs?: number;

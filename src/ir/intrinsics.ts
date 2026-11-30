@@ -10,6 +10,12 @@ import {
     PERFORMANCE_MILLISECONDS_CPP,
 } from "../compiler/clocks.js";
 import { CANCELS, SCHEDULERS } from "../compiler/schedulers.js";
+import {
+    DATE_FIELD_METHODS,
+    dateFieldMethod,
+    dateFieldMethodCpp,
+    dateUtcArgumentsCpp,
+} from "../compiler/dates.js";
 import type { Feature } from "../compiler/types.js";
 import { CAPTION_ELEMENT_REFUSAL } from "../compiler/dom-lowerings.js";
 import {
@@ -74,6 +80,8 @@ export interface IntrinsicOperand {
 
 export interface IntrinsicCall {
     readonly name: string;
+    /** Whether the call is a construction (`new Date()`), not a call (`Date()`). */
+    readonly construct: boolean;
     readonly receiver: IntrinsicOperand | undefined;
     readonly arguments: readonly IntrinsicOperand[];
 }
@@ -105,6 +113,9 @@ type Speller = (
 ) => SpelledIntrinsic;
 
 const infinity = "std::numeric_limits<double>::infinity()";
+
+/** The console methods programs call, also as function values: each is erased. */
+const CONSOLE_METHODS = ["log", "error", "warn", "info", "debug"] as const;
 
 /** The arguments, none spread, between `min` and `max` of them. */
 function plainArguments(
@@ -890,6 +901,144 @@ export function regexpLiteralCpp(
     return `bbl::ir::make_regexp(${construction.cpp}, ${source}, ${cppStringLiteral(flags)})`;
 }
 
+/**
+ * Date: its time value and its UTC fields, by the entry compiler's rules
+ * (`dateFieldMethod`, `dateUtcArgumentsCpp`). Local time (a string form,
+ * calendar fields, `get<Field>`) is the platform's, which these rows do
+ * not reach.
+ */
+function dateRows(): [string, Speller][] {
+    const date = (call: IntrinsicCall, spelling: IntrinsicSpelling) =>
+        `bbl::ir::date_of(${receiver(call, spelling, "value")})`;
+    const fieldRows = DATE_FIELD_METHODS.flatMap(
+        (method): [string, Speller][] => {
+            const spec = dateFieldMethod(method);
+            if (!spec?.utc) return [];
+            return [
+                [
+                    `Date.prototype.${method}`,
+                    (call, spelling) => {
+                        const fields = plainArguments(
+                            call,
+                            spelling,
+                            spec.setter ? 1 : 0,
+                            spec.arity,
+                        ).map((field) => spelling.number(field));
+                        return {
+                            cpp: dateFieldMethodCpp(
+                                spec,
+                                date(call, spelling),
+                                fields,
+                            ),
+                            held: "number",
+                        };
+                    },
+                ],
+            ];
+        },
+    );
+    return [
+        [
+            "Date",
+            (call, spelling) => {
+                if (!call.construct)
+                    spelling.refuse(
+                        "Date called without new is the local time as a string, which is not spelled yet.",
+                    );
+                if (call.arguments.length > 1)
+                    spelling.refuse(
+                        "A Date of calendar fields reads them in local time, which is not spelled yet.",
+                    );
+                const [value] = plainArguments(call, spelling, 0, 1);
+                if (value?.held === "string")
+                    spelling.refuse(
+                        "A Date parsed from a string reads local time, which is not spelled yet.",
+                    );
+                return {
+                    cpp: !value
+                        ? `bbl::ir::make_date(${EPOCH_MILLISECONDS_CPP})`
+                        : value.held === "number"
+                          ? `bbl::ir::make_date(${value.cpp})`
+                          : `bbl::ir::new_date(${spelling.convert(value, "value")})`,
+                    held: "value",
+                };
+            },
+        ],
+        [
+            "Date.UTC",
+            (call, spelling) => ({
+                cpp: `bbl::js::date_utc(${dateUtcArgumentsCpp(
+                    plainArguments(call, spelling, 0, 7).map((field) =>
+                        spelling.number(field),
+                    ),
+                )})`,
+                held: "number",
+            }),
+        ],
+        ...["getTime", "valueOf"].map((method): [string, Speller] => [
+            `Date.prototype.${method}`,
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `bbl::ir::date_time(${receiver(call, spelling, "value")})`,
+                    held: "number",
+                };
+            },
+        ]),
+        [
+            "Date.prototype.setTime",
+            (call, spelling) => {
+                const [time] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::ir::date_set_time(${receiver(call, spelling, "value")}, ${spelling.number(time!)})`,
+                    held: "number",
+                };
+            },
+        ],
+        [
+            "Date.prototype.toISOString",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `bbl::ir::date_iso_string(${receiver(call, spelling, "value")})`,
+                    held: "string",
+                };
+            },
+        ],
+        ...fieldRows,
+    ];
+}
+
+/**
+ * An iterator's `next()` and a generator's `next()` and `return(value)`.
+ * A value `next(v)` passes in is evaluated and unread: a yield's value
+ * is not spelled.
+ */
+function iteratorRows(): [string, Speller][] {
+    const step = (call: IntrinsicCall, spelling: IntrinsicSpelling) => {
+        const [given] = plainArguments(call, spelling, 0, 1);
+        const next = `bbl::ir::iterator_step(${receiver(call, spelling, "value")})`;
+        return {
+            cpp: given ? `(static_cast<void>(${given.cpp}), ${next})` : next,
+            held: "value" as const,
+        };
+    };
+    return [
+        ["Iterator.prototype.next", step],
+        ["Generator.prototype.next", step],
+        [
+            "Generator.prototype.return",
+            (call, spelling) => {
+                const [value] = plainArguments(call, spelling, 0, 1);
+                return {
+                    cpp: `bbl::ir::generator_return(${receiver(call, spelling, "value")}, ${value ? spelling.convert(value, "value") : "bbl::ir::Value()"})`,
+                    held: "value",
+                };
+            },
+        ],
+    ];
+}
+
 /** Map, Set, WeakMap and WeakSet: their constructions and methods. */
 function collectionRows(): [string, Speller][] {
     const iterator =
@@ -1079,20 +1228,15 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     Speller
 >([
     ...mathRows(),
-    [
-        "console.log",
+    // Browser instrumentation, which the entry compiler erases: the
+    // arguments run, and nothing is written (`console_erased`).
+    ...CONSOLE_METHODS.map((method): [string, Speller] => [
+        `console.${method}`,
         (call, spelling) => ({
-            cpp: `bbl::ir::console_log({${plainArguments(
-                call,
-                spelling,
-                0,
-                Number.POSITIVE_INFINITY,
-            )
-                .map((argument) => spelling.convert(argument, "value"))
-                .join(", ")}})`,
+            cpp: `bbl::ir::console_erased(${spelling.array(spreadableArguments(call, spelling, 0))})`,
             held: "void",
         }),
-    ],
+    ]),
     [
         "Array.prototype.push",
         (call, spelling) => ({
@@ -1626,6 +1770,8 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...uiRows(),
     ...collectionRows(),
     ...regexpRows(),
+    ...dateRows(),
+    ...iteratorRows(),
     ...typedArrayRows(),
     [
         "ArrayBuffer",
@@ -1656,27 +1802,34 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
 ]);
 /**
  * The library globals a program reads as function values, each the row of
- * `IR_INTRINSICS` of its name called with this many arguments.
+ * `IR_INTRINSICS` of its name called with this many arguments, or, for a
+ * variadic one, with every argument the function value is called with.
  */
-export const IR_GLOBAL_FUNCTIONS: ReadonlyMap<string, number> = new Map([
-    ...[
-        "Number",
-        "Boolean",
-        "String",
-        "isFinite",
-        "isNaN",
-        "Array.isArray",
-    ].map((name): [string, number] => [name, 1]),
-    ...["isFinite", "isNaN", "isInteger", "isSafeInteger"].map(
-        (name): [string, number] => [`Number.${name}`, 1],
-    ),
-    ...[...MATH_MEMBERS]
-        .filter(([, row]) => !row.variadic)
-        .map(([member, row]): [string, number] => [
-            `Math.${member}`,
-            row.arity,
+export const IR_GLOBAL_FUNCTIONS: ReadonlyMap<string, number | "variadic"> =
+    new Map<string, number | "variadic">([
+        ...CONSOLE_METHODS.map((method): [string, "variadic"] => [
+            `console.${method}`,
+            "variadic",
         ]),
-]);
+        ...[
+            "Number",
+            "Boolean",
+            "String",
+            "isFinite",
+            "isNaN",
+            "Array.isArray",
+        ].map((name): [string, number] => [name, 1]),
+        ["Date.now", 0],
+        ...["isFinite", "isNaN", "isInteger", "isSafeInteger"].map(
+            (name): [string, number] => [`Number.${name}`, 1],
+        ),
+        ...[...MATH_MEMBERS]
+            .filter(([, row]) => !row.variadic)
+            .map(([member, row]): [string, number] => [
+                `Math.${member}`,
+                row.arity,
+            ]),
+    ]);
 
 /** The library's error classes, as the runtime's class tables: `instanceof` and `extends` read them. */
 export const IR_ERROR_CLASSES: ReadonlyMap<string, string> = new Map([
@@ -1700,6 +1853,7 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
             ["Promise", "bbl::ir::promise_class"],
             ["Set", "bbl::ir::set_class"],
             ["RegExp", "bbl::ir::regexp_class"],
+            ["Date", "bbl::ir::date_class"],
             ["WeakMap", "bbl::ir::weak_map_class"],
             ["WeakSet", "bbl::ir::weak_set_class"],
             ["ArrayBuffer", "bbl::ir::array_buffer_class"],

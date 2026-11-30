@@ -2,7 +2,9 @@ import {
     BOX_OPTIONS,
     ENGINE_OPERATIONS,
     GROUND_OPTIONS,
+    isSubtreeNodeKind,
     SPHERE_OPTIONS,
+    subtreeVisibleCpp,
     TORUS_OPTIONS,
 } from "../../engine-operations.js";
 import {
@@ -933,19 +935,19 @@ function compileSetMeshVisible(
 ): Value | undefined {
     context.expectArgumentCount(call, 2, 2);
     const node = context.compileValue(argumentAt(call, 0));
-    context.reachFeature("mesh:visible", call);
-    // The pin's `setSubtreeVisible` takes any SceneNode.
-    const sceneNode = ["scene-node", "transform-node", "asset-root"].includes(
-        node.kind,
-    );
+    for (const feature of ENGINE_OPERATIONS.setSubtreeVisible.features)
+        context.reachFeature(feature, call);
+    const sceneNode = isSubtreeNodeKind(node.kind);
     if (sceneNode) context.reachFeature("scene:node-transforms", call);
     else context.expectKind(node, "mesh", argumentAt(call, 0));
     return {
         kind: "void",
-        cpp:
-            `bbl::${sceneNode ? "set_scene_node_visible" : "set_mesh_visible"}(` +
-            `${context.requireEngine(node, call)}, ${node.cpp}, ` +
-            `${context.conditions.compileCondition(argumentAt(call, 1))})`,
+        cpp: subtreeVisibleCpp(
+            context.requireEngine(node, call),
+            node.cpp,
+            context.conditions.compileCondition(argumentAt(call, 1)),
+            sceneNode,
+        ),
     };
 }
 

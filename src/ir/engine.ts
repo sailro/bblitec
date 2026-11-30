@@ -1162,6 +1162,21 @@ function foldShaderSources(program: IrProgram): void {
         });
 }
 
+/**
+ * The program function a callback argument is: a function literal, or a
+ * local declared once with one (a named function, `const tick = () => {}`).
+ */
+export function callbackFunction(
+    expression: IrExpression,
+): IrFunction | undefined {
+    const value = unview(expression);
+    if (value.kind === "closure") return value.function;
+    const initializer =
+        value.kind === "local" ? localInitializers.get(value.local) : undefined;
+    const closure = initializer && unview(initializer);
+    return closure?.kind === "closure" ? closure.function : undefined;
+}
+
 /** `expression` through its views. */
 export function unview(expression: IrExpression): IrExpression {
     return expression.kind === "view" ? unview(expression.value) : expression;

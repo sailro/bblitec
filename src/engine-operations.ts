@@ -94,6 +94,8 @@ export type EngineArgument =
      * closure over the program's state.
      */
     | { readonly kind: "frame-callback" }
+    /** A function the runtime calls once, later, with no arguments (`() => void`): a scene's disposal. */
+    | { readonly kind: "callback" }
     /**
      * An options bag spelled at run time from its fields (the bag itself
      * as a `SpelledField`): what no generation record depends on.
@@ -893,13 +895,34 @@ export function uniformLanesCpp(lanes: readonly string[]): string {
     return `std::array<double, ${lanes.length}>{${lanes.join(", ")}}`;
 }
 
-/** A material creation remembered in scene material slot `slot`. */
-export function rememberedSceneMaterialCpp(
+/** Whether a value of `kind` is a scene node other than a mesh, whose subtree `setSubtreeVisible` reaches. */
+export function isSubtreeNodeKind(kind: string): boolean {
+    return (
+        kind === "scene-node" ||
+        kind === "transform-node" ||
+        kind === "asset-root"
+    );
+}
+
+/**
+ * `setSubtreeVisible`: a mesh's own visibility, or a scene node's subtree
+ * (the pin's `setSubtreeVisible` takes any SceneNode).
+ */
+export function subtreeVisibleCpp(
     engine: string,
-    slot: number,
-    creation: string,
+    node: string,
+    visible: string,
+    sceneNode: boolean,
 ): string {
-    return `bbl::remember_scene_material(${engine}, ${slot}u, ${creation})`;
+    return `bbl::${sceneNode ? "set_scene_node_visible" : "set_mesh_visible"}(${engine}, ${node}, ${visible})`;
+}
+
+/** The opaque black an effect renderer clears to without a `clearColor`. */
+export const EFFECT_CLEAR_COLOR_DEFAULT = "bbl::Color4{0.0f, 0.0f, 0.0f, 1.0f}";
+
+/** `bbl::EffectRendererOptions`: whether it clears (the pin's default is true) and to what. */
+export function effectRendererOptionsCpp(clear: string, color: string): string {
+    return `bbl::EffectRendererOptions{${clear}, ${color}}`;
 }
 
 /** `registerScene(scene)`: the program's registration wrapper, which the entry defines. */
@@ -1390,6 +1413,58 @@ export const ENGINE_OPERATIONS = operations({
                 name ?? "",
                 value ?? "",
             ),
+        synchronous: true,
+    },
+    /** Its descriptor, which generation records, is prepared as its index (`recordEffect`). */
+    createEffectWrapper: {
+        features: ["effect:wrapper"],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [engine, index]) =>
+            `bbl::create_effect_wrapper(${engine}, ${index})`,
+        result: "effect-wrapper",
+        synchronous: true,
+    },
+    /** Its options, known at generation, are `effectRendererOptionsCpp`'s; without any, the pin's. */
+    createEffectRenderer: {
+        features: ["effect:wrapper", "renderer:effect"],
+        parameters: [
+            handle("engine"),
+            handle("effect-wrapper"),
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: (_engine, [surface, wrapper, options]) =>
+            `bbl::create_effect_renderer(${surface}, ${wrapper}, ${options ?? effectRendererOptionsCpp("true", EFFECT_CLEAR_COLOR_DEFAULT)})`,
+        result: "effect-renderer",
+        synchronous: true,
+    },
+    registerEffectRenderer: {
+        features: ["renderer:effect"],
+        parameters: [handle("effect-renderer")],
+        required: 1,
+        spell: (engine, [renderer]) =>
+            `bbl::register_effect_renderer(${engine}, ${renderer})`,
+        synchronous: true,
+    },
+    /** On a mesh; on another scene node the reach prepares the subtree's call. */
+    setSubtreeVisible: {
+        features: ["mesh:visible"],
+        parameters: [
+            handle("mesh"),
+            { kind: "bag", spell: (visible) => visible.cpp },
+        ],
+        required: 2,
+        spell: (engine, [node, visible]) =>
+            subtreeVisibleCpp(engine, node ?? "", visible ?? "", false),
+        synchronous: true,
+    },
+    onSceneDispose: {
+        features: [],
+        parameters: [handle("scene"), { kind: "callback" }],
+        required: 2,
+        spell: (_engine, [scene, callback]) =>
+            `bbl::on_scene_dispose(${scene}, ${callback})`,
         synchronous: true,
     },
     onBeforeRender: {

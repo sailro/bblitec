@@ -517,7 +517,7 @@ struct IteratorState {
     IteratorState(Value iterated, Kind iteration_kind);
     IteratorState(IteratorState&& other) noexcept
         : source(std::move(other.source)), kind(other.kind), position(other.position),
-          pinned(std::exchange(other.pinned, false)) {}
+          pinned(std::exchange(other.pinned, false)), done(other.done) {}
     IteratorState& operator=(IteratorState&&) = delete;
     IteratorState(const IteratorState&) = delete;
     ~IteratorState();
@@ -527,6 +527,8 @@ struct IteratorState {
     std::size_t position = 0;
     /** Whether it holds its collection's iteration count (until it is done). */
     bool pinned = false;
+    /** Whether it reached its end: it stays done, what is added later unread. */
+    bool done = false;
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(source); }
     /** Ends the iteration: the collection may compact again. */
     void finish();
@@ -554,8 +556,23 @@ struct RegExpState {
     std::string flags;
 };
 
-using Internal = std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer,
-                              IteratorState, js::Promise<Value>, RegExpState>;
+/** A Date: its time value (`js::Date`), which the `js::date_*` helpers read and write. */
+struct DateState {
+    js::Date date;
+};
+
+/**
+ * A generator object: its coroutine's iterator (`js::Iterator`, the shared
+ * generator frame), which runs the body to its next `co_yield`.
+ */
+struct GeneratorState {
+    js::Iterator<Value> iterator;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(iterator); }
+};
+
+using Internal =
+    std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer, IteratorState,
+                 js::Promise<Value>, RegExpState, DateState, GeneratorState>;
 
 namespace detail {
 /** A typed array's elements, where `internal` holds a typed array. */
@@ -842,8 +859,13 @@ template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const cha
                 return js::number_from_string(held);
             else if constexpr (std::is_same_v<Held, BigInt>)
                 throw js::NamedError("TypeError", "Cannot convert a BigInt value to a number");
-            else
+            else {
+                // A Date's number is its time value (`valueOf`).
+                if constexpr (std::is_same_v<Held, ObjectRef>)
+                    if (const auto* date = std::get_if<DateState>(&held->internal))
+                        return *date->date;
                 return js::number_from_string(to_string(value));
+            }
         },
         value.storage());
 }
@@ -891,6 +913,9 @@ namespace detail {
                 }
                 if (const auto* regexp = std::get_if<RegExpState>(&held->internal))
                     return "/" + regexp->source + "/" + regexp->flags;
+                if (std::holds_alternative<DateState>(held->internal))
+                    throw Unsupported("A Date's string form is in local time, which this runtime "
+                                      "does not represent.");
                 return "[object Object]";
             } else if constexpr (std::is_same_v<Held, EngineObject>)
                 return "[object Object]";
@@ -1743,6 +1768,15 @@ namespace detail {
 [[nodiscard]] inline Value construct_array_buffer(Array<Value> arguments);
 [[nodiscard]] inline Value construct_regexp(Array<Value> arguments);
 [[nodiscard]] inline Value regexp_test_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value construct_date(Array<Value> arguments);
+[[nodiscard]] inline Value date_time_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value date_set_time_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value date_iso_string_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value date_json_method(const Value& self, Array<Value> arguments);
+template <js::DateField Field>
+[[nodiscard]] Value date_get_utc_method(const Value& self, Array<Value> arguments);
+template <js::DateField Field, std::size_t Arity>
+[[nodiscard]] Value date_set_utc_method(const Value& self, Array<Value> arguments);
 template <typename T> [[nodiscard]] Value construct_typed(Array<Value> arguments);
 /** `Float32Array.from(values, map)` and `Float32Array.of(...values)` on the class's value. */
 template <typename T>
@@ -1813,6 +1847,33 @@ inline const Class array_buffer_class{
     "ArrayBuffer", nullptr, {}, {}, &detail::construct_array_buffer, {}};
 inline const Class regexp_class{
     "RegExp", nullptr, {{"test", &detail::regexp_test_method}}, {}, &detail::construct_regexp, {}};
+/** Date: its time value and its UTC fields; local time is the platform's, which this runtime is not. */
+inline const Class date_class{
+    "Date",
+    nullptr,
+    {{"getTime", &detail::date_time_method},
+     {"valueOf", &detail::date_time_method},
+     {"setTime", &detail::date_set_time_method},
+     {"toISOString", &detail::date_iso_string_method},
+     {"toJSON", &detail::date_json_method},
+     {"getUTCFullYear", &detail::date_get_utc_method<js::DateField::year>},
+     {"getUTCMonth", &detail::date_get_utc_method<js::DateField::month>},
+     {"getUTCDate", &detail::date_get_utc_method<js::DateField::date>},
+     {"getUTCDay", &detail::date_get_utc_method<js::DateField::weekday>},
+     {"getUTCHours", &detail::date_get_utc_method<js::DateField::hours>},
+     {"getUTCMinutes", &detail::date_get_utc_method<js::DateField::minutes>},
+     {"getUTCSeconds", &detail::date_get_utc_method<js::DateField::seconds>},
+     {"getUTCMilliseconds", &detail::date_get_utc_method<js::DateField::milliseconds>},
+     {"setUTCFullYear", &detail::date_set_utc_method<js::DateField::year, 3>},
+     {"setUTCMonth", &detail::date_set_utc_method<js::DateField::month, 2>},
+     {"setUTCDate", &detail::date_set_utc_method<js::DateField::date, 1>},
+     {"setUTCHours", &detail::date_set_utc_method<js::DateField::hours, 4>},
+     {"setUTCMinutes", &detail::date_set_utc_method<js::DateField::minutes, 3>},
+     {"setUTCSeconds", &detail::date_set_utc_method<js::DateField::seconds, 2>},
+     {"setUTCMilliseconds", &detail::date_set_utc_method<js::DateField::milliseconds, 1>}},
+    {},
+    &detail::construct_date,
+    {}};
 
 namespace detail {
 /** A typed array class's table, by its element type. */
@@ -1978,14 +2039,21 @@ inline IteratorState::~IteratorState() { finish(); }
 
 /** The next value of an iteration (a key, a value, or a [key, value] array); none at its end. */
 [[nodiscard]] inline std::optional<Value> advance(IteratorState& state) {
+    if (state.done)
+        return std::nullopt;
     const auto pair = [](Value key, Value value) {
         return Value(Array<Value>{std::move(key), std::move(value)});
     };
+    // The end releases the source, as an iterator done drops what it iterated.
+    const auto end = [&]() -> std::optional<Value> {
+        state.finish();
+        state.done = true;
+        state.source = Value();
+        return std::nullopt;
+    };
     if (const auto* values = state.source.get_if<Array<Value>>()) {
-        if (state.position >= values->size()) {
-            state.finish();
-            return std::nullopt;
-        }
+        if (state.position >= values->size())
+            return end();
         const std::size_t index = state.position++;
         Value element = detail::read_slot((*values)[index]);
         const Value key(static_cast<double>(index));
@@ -1994,10 +2062,8 @@ inline IteratorState::~IteratorState() { finish(); }
                                                             : element;
     }
     if (const auto* numbers = detail::typed_values(state.source)) {
-        if (state.position >= detail::typed_length(*numbers)) {
-            state.finish();
-            return std::nullopt;
-        }
+        if (state.position >= detail::typed_length(*numbers))
+            return end();
         const std::size_t index = state.position++;
         Value element = detail::typed_element(*numbers, static_cast<double>(index));
         const Value key(static_cast<double>(index));
@@ -2015,19 +2081,22 @@ inline IteratorState::~IteratorState() { finish(); }
                    : state.kind == IteratorState::Kind::values ? second
                                                                : pair(key, second);
         }
-        state.finish();
-        return std::nullopt;
+        return end();
     }
     throw std::logic_error("An iteration over a value that is no iterable.");
 }
 
 namespace detail {
+/** An iterator result object: `{ value, done }`. */
+[[nodiscard]] inline Value iterator_result(Value value, bool done) {
+    static const Shape& result = Shape::literal({"value", "done"});
+    return make_object(result, {std::move(value), Value(done)});
+}
 /** `iterator.next()`: `{ value, done }`. */
 inline Value iterator_next(const Value& self, Array<Value>) {
     auto& state = receiver_of<IteratorState>(self, "Iterator.prototype.next");
-    const auto next = advance(state);
-    static const Shape& result = Shape::literal({"value", "done"});
-    return make_object(result, {next ? *next : Value(), Value(!next.has_value())});
+    auto next = advance(state);
+    return iterator_result(next ? std::move(*next) : Value(), !next.has_value());
 }
 } // namespace detail
 
@@ -2039,13 +2108,59 @@ inline const Class iterator_class{"Iterator", nullptr, {{"next", &detail::iterat
     return detail::make_builtin(iterator_class, IteratorState(source, kind));
 }
 
+namespace detail {
+/** `generator.next()`: the body runs to its next yield. A value passed in is unread. */
+inline Value generator_next(const Value& self, Array<Value>) {
+    auto step = receiver_of<GeneratorState>(self, "Generator.prototype.next").iterator.next();
+    return iterator_result(step.done ? Value() : std::move(*step.value), step.done);
+}
+/** `generator.return(value)`: the body's pending finally blocks run, then it is done. */
+inline Value generator_return(const Value& self, Array<Value> arguments) {
+    static_cast<void>(
+        receiver_of<GeneratorState>(self, "Generator.prototype.return").iterator.return_());
+    return iterator_result(argument(arguments, 0), true);
+}
+} // namespace detail
+
+inline const Class generator_class{
+    "Generator",
+    nullptr,
+    {{"next", &detail::generator_next}, {"return", &detail::generator_return}},
+    {},
+    nullptr,
+    {}};
+
+/** A generator function's call: the object of its coroutine's iterator, which has run nothing yet. */
+[[nodiscard]] inline Value make_generator(js::Iterator<Value> iterator) {
+    return detail::make_builtin(generator_class, GeneratorState{std::move(iterator)});
+}
+
+/** `iterator.next()` of a generator or an iterator object: its next result object. */
+[[nodiscard]] inline Value iterator_step(const Value& iterator) {
+    return detail::internal_of<GeneratorState>(iterator) ? detail::generator_next(iterator, {})
+                                                         : detail::iterator_next(iterator, {});
+}
+
+/** `generator.return(value)`. */
+inline Value generator_return(const Value& generator, const Value& value) {
+    return detail::generator_return(generator, Array<Value>{value});
+}
+
 /**
  * A `for...of`, a spread, `Array.from`: the values of an array (its live
  * length), a string's code points, a typed array's numbers, a Map's
- * entries, a Set's values, or what an iterator object has left.
+ * entries, a Set's values, or what an iterator object or a generator has
+ * left. A generator it leaves before its end is closed (its finally blocks
+ * run), an exception already unwinding keeping precedence over a close's.
  */
 class Iteration {
 public:
+    Iteration(const Iteration&) = delete;
+    Iteration& operator=(const Iteration&) = delete;
+    ~Iteration() noexcept(false) {
+        if (generator_ && !done_)
+            js::close_iterator([&] { generator_->close(); }, exceptions_);
+    }
     explicit Iteration(const Value& iterable) {
         if (iterable.is<Array<Value>>() || detail::typed_values(iterable)) {
             state_.emplace(iterable, IteratorState::Kind::values);
@@ -2061,19 +2176,46 @@ public:
                                                          : IteratorState::Kind::values);
         } else if (detail::internal_of<IteratorState>(iterable)) {
             iterator_ = iterable;
+        } else if (const auto* generator = detail::internal_of<GeneratorState>(iterable)) {
+            generator_ = generator->iterator;
         } else {
             throw js::NamedError("TypeError", type_of(iterable) + " is not iterable");
+        }
+    }
+    /**
+     * A loop over a generator left by `pending`, what it caught: the
+     * generator not done is closed, its close's error winning over a
+     * return completion (the loop's own generator closed) but not over a
+     * throw. The emitter calls it where a yield can close the loop.
+     */
+    void leave(const std::exception_ptr& pending) {
+        if (!generator_ || done_)
+            return;
+        done_ = true;
+        try {
+            generator_->close();
+        } catch (...) {
+            if (!js::is_throw_completion(pending))
+                throw;
         }
     }
     [[nodiscard]] std::optional<Value> next() {
         if (state_)
             return advance(*state_);
+        if (generator_) {
+            auto step = generator_->next();
+            done_ = step.done;
+            return step.done ? std::nullopt : std::optional<Value>(std::move(*step.value));
+        }
         return advance(*detail::internal_of<IteratorState>(iterator_));
     }
 
 private:
     std::optional<IteratorState> state_;
     Value iterator_;
+    std::optional<js::Iterator<Value>> generator_;
+    bool done_ = false;
+    int exceptions_ = std::uncaught_exceptions();
 };
 
 /**
@@ -2347,22 +2489,27 @@ inline Value typed_fill(const Value& typed, double value, double begin, double e
 
 /** `Array.from(iterable, map)`. */
 [[nodiscard]] inline Value array_from(const Value& iterable, const Value& map = Value()) {
-    // An array-like object with a length (`{ length: 3 }`) reads its indices.
+    // Each value is mapped as it is taken: a mapper that throws closes the iteration.
     Array<Value> values;
+    const auto add = [&](Value value) {
+        const Value index(static_cast<double>(values.size()));
+        values.push_back(map.is<Undefined>()
+                             ? std::move(value)
+                             : call(map, Value(), Array<Value>{std::move(value), index}));
+    };
     if (detail::internal_of<Collection>(iterable) || detail::internal_of<IteratorState>(iterable) ||
-        detail::typed_values(iterable) || iterable.is<Array<Value>>() ||
-        iterable.is<std::string>()) {
-        values = collect(iterable);
+        detail::internal_of<GeneratorState>(iterable) || detail::typed_values(iterable) ||
+        iterable.is<Array<Value>>() || iterable.is<std::string>()) {
+        Iteration iteration(iterable);
+        while (auto next = iteration.next())
+            add(std::move(*next));
     } else {
+        // An array-like object with a length (`{ length: 3 }`) reads its indices.
         PropertyCache cache;
         const auto length = js::to_index(to_number(get(iterable, "length", cache)));
         for (std::size_t index = 0; length && index < *length; ++index)
-            values.push_back(element(iterable, static_cast<double>(index)));
+            add(element(iterable, static_cast<double>(index)));
     }
-    if (!map.is<Undefined>())
-        for (std::size_t index = 0; index < values.size(); ++index)
-            values[index] =
-                call(map, Value(), Array<Value>{values[index], Value(static_cast<double>(index))});
     return Value(std::move(values));
 }
 namespace detail {
@@ -2425,6 +2572,93 @@ inline Value construct_array_buffer(Array<Value> arguments) {
 [[nodiscard]] inline bool regexp_test(const Value& regexp, const std::string& text) {
     return detail::regexp_of(regexp, "test").regexp.test(text);
 }
+
+// ── Date ─────────────────────────────────────────────────────────────
+
+/** A Date of a time value, clipped (`new Date(milliseconds)`). */
+[[nodiscard]] inline Value make_date(double milliseconds) {
+    return detail::make_builtin(date_class, DateState{js::make_date(milliseconds)});
+}
+
+/** The time value of the Date `value` is; a TypeError for another value. */
+[[nodiscard]] inline const js::Date& date_of(const Value& value) {
+    if (const auto* state = detail::internal_of<DateState>(value))
+        return state->date;
+    throw js::NamedError("TypeError", "this is not a Date object.");
+}
+
+/**
+ * `new Date(value)`: a Date's time value, else the value as a number; a
+ * string is parsed in local time, which this runtime does not represent.
+ */
+[[nodiscard]] inline Value new_date(const Value& value) {
+    if (const auto* state = detail::internal_of<DateState>(value))
+        return make_date(*state->date);
+    if (value.is<std::string>())
+        throw Unsupported("A Date parsed from a string reads local time, which this runtime does "
+                          "not represent.");
+    return make_date(to_number(value));
+}
+
+/** `date.getTime()` and `date.valueOf()`. */
+[[nodiscard]] inline double date_time(const Value& date) { return *date_of(date); }
+
+/** `date.setTime(milliseconds)`: stores and returns the clipped time value. */
+inline double date_set_time(const Value& date, double milliseconds) {
+    const js::Date& time = date_of(date);
+    return *time = js::date_time_clip(milliseconds);
+}
+
+/** `date.toISOString()`: a RangeError for an invalid date. */
+[[nodiscard]] inline std::string date_iso_string(const Value& date) {
+    const js::Date& time = date_of(date);
+    if (!std::isfinite(*time))
+        throw js::NamedError("RangeError", "Invalid time value");
+    return js::date_iso_string(time);
+}
+
+namespace detail {
+inline Value construct_date(Array<Value> arguments) {
+    if (arguments.size() > 1)
+        throw Unsupported("A Date of calendar fields reads them in local time, which this "
+                          "runtime does not represent.");
+    return arguments.empty() ? make_date(js::epoch_milliseconds()) : new_date(arguments[0]);
+}
+inline Value date_time_method(const Value& self, Array<Value>) { return Value(date_time(self)); }
+inline Value date_set_time_method(const Value& self, Array<Value> arguments) {
+    const js::Date& time = date_of(self);
+    return Value(*time = js::date_time_clip(to_number(argument(arguments, 0))));
+}
+inline Value date_iso_string_method(const Value& self, Array<Value>) {
+    return Value(date_iso_string(self));
+}
+/** `date.toJSON()`: its ISO form, null for an invalid date. */
+inline Value date_json_method(const Value& self, Array<Value>) {
+    return std::isfinite(date_time(self)) ? Value(date_iso_string(self)) : Value(Null{});
+}
+template <js::DateField Field> Value date_get_utc_method(const Value& self, Array<Value>) {
+    return Value(js::date_utc_field(date_of(self), Field));
+}
+/** A `setUTC<Field>` called dynamically: up to `Arity` fields, a missing first one NaN. */
+template <js::DateField Field, std::size_t Arity>
+Value date_set_utc_method(const Value& self, Array<Value> arguments) {
+    const js::Date& date = date_of(self);
+    const std::size_t count = std::clamp<std::size_t>(arguments.size(), 1, Arity);
+    double fields[4] = {};
+    for (std::size_t index = 0; index < count; ++index)
+        fields[index] = to_number(argument(arguments, index));
+    switch (count) {
+    case 1:
+        return Value(js::date_set_utc(date, Field, {fields[0]}));
+    case 2:
+        return Value(js::date_set_utc(date, Field, {fields[0], fields[1]}));
+    case 3:
+        return Value(js::date_set_utc(date, Field, {fields[0], fields[1], fields[2]}));
+    default:
+        return Value(js::date_set_utc(date, Field, {fields[0], fields[1], fields[2], fields[3]}));
+    }
+}
+} // namespace detail
 
 /**
  * `text.replace(pattern, replacement)` and `replaceAll`: a RegExp or a
@@ -3616,6 +3850,12 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                     throw js::NamedError("TypeError", "Converting circular structure to JSON");
                 open.push_back(identity);
                 if constexpr (std::is_same_v<Held, ObjectRef>) {
+                    // A Date's JSON form is its `toJSON`.
+                    if (std::holds_alternative<DateState>(held->internal)) {
+                        open.pop_back();
+                        json_value(writer, date_json_method(value, {}), open);
+                        return;
+                    }
                     writer.begin_object();
                     if (const auto* numbers = detail::typed_numbers_of(held->internal))
                         for (std::size_t index = 0; index < typed_length(*numbers); ++index) {
@@ -4026,6 +4266,11 @@ namespace detail {
     const std::string name(object.shape->owner()->name);
     if (const auto* regexp = std::get_if<RegExpState>(&object.internal))
         return "/" + regexp->source + "/" + regexp->flags;
+    if (const auto* date = std::get_if<DateState>(&object.internal)) {
+        if (!own_keys(object).empty())
+            throw Unsupported("console.log of a Date with own properties is not represented.");
+        return std::isfinite(*date->date) ? js::date_iso_string(date->date) : "Invalid Date";
+    }
     const auto* collection = std::get_if<Collection>(&object.internal);
     const auto* numbers = detail::typed_numbers_of(object.internal);
     if (!collection && !numbers)
@@ -4076,8 +4321,21 @@ namespace detail {
     return detail::format_value(context, value, 0);
 }
 
-/** `console.log(...values)`: strings as they are, every other value inspected, on stdout. */
-inline void console_log(std::initializer_list<Value> values) {
+// Test-only: a translation unit defining it as 1 observes console calls.
+#ifndef BBL_IR_OBSERVE_CONSOLE
+#define BBL_IR_OBSERVE_CONSOLE 0
+#endif
+
+/**
+ * A console method's call (`console.log(...values)`, `console.error`, ...):
+ * its arguments were evaluated, and nothing is written, as the browser
+ * erasure decides (docs/features.md). Only the IR test fixtures define
+ * `BBL_IR_OBSERVE_CONSOLE` as 1, and the compiler never emits it: their
+ * programs then print each call's line on stdout (strings as they are,
+ * every other value inspected), which a test compares with Node's.
+ */
+inline void console_erased([[maybe_unused]] const Array<Value>& values) {
+#if BBL_IR_OBSERVE_CONSOLE
     std::string line;
     bool first = true;
     for (const auto& value : values) {
@@ -4087,7 +4345,7 @@ inline void console_log(std::initializer_list<Value> values) {
                 if ((*text)[index] == '%' &&
                     std::string_view("sjdOoifc%").find((*text)[index + 1]) !=
                         std::string_view::npos)
-                    throw Unsupported("console.log format specifiers are not represented.");
+                    throw Unsupported("console format specifiers are not represented.");
         if (!first)
             line += ' ';
         first = false;
@@ -4095,6 +4353,7 @@ inline void console_log(std::initializer_list<Value> values) {
     }
     line += '\n';
     std::fwrite(line.data(), 1, line.size(), stdout);
+#endif
 }
 
 // ── exceptions ────────────────────────────────────────────────────────
