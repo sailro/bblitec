@@ -4181,6 +4181,28 @@ function emitRenderOnTopAssignment(
     return false;
 }
 
+/**
+ * What a mesh's `receiveShadows = enabled` records of composition,
+ * `enabled` the boolean generation knows (undefined for none): nothing for
+ * `false`; the mesh's scene profile as a receiver for `true`; both
+ * composed states where the value or the mesh's profile is the run's (a
+ * handle read from a runtime collection), whose record lane is the runtime
+ * half of the same key both material families use.
+ */
+export function recordReceiveShadowsStore(
+    sceneManifest: Pick<
+        SceneManifestRecorder,
+        "recordShadowReceiver" | "recordDynamicShadowReceivers"
+    >,
+    sceneMeshIndex: number | undefined,
+    enabled: boolean | undefined,
+): void {
+    if (enabled === false) return;
+    if (enabled !== true || sceneMeshIndex === undefined)
+        sceneManifest.recordDynamicShadowReceivers();
+    else sceneManifest.recordShadowReceiver(sceneMeshIndex);
+}
+
 function emitReceiveShadowsAssignment(
     context: AssignmentContext,
     state: TargetPropertyAssignment,
@@ -4202,14 +4224,11 @@ function emitReceiveShadowsAssignment(
             }
             return true;
         }
-        if (staticEnabled !== true || target.sceneMeshIndex === undefined) {
-            // A handle read from a runtime collection or assigned a runtime
-            // boolean keeps both composed states; the emitted record lane is
-            // the runtime half of the same key used by both material families.
-            context.sceneManifest.recordDynamicShadowReceivers();
-        } else {
-            context.sceneManifest.recordShadowReceiver(target.sceneMeshIndex);
-        }
+        recordReceiveShadowsStore(
+            context.sceneManifest,
+            target.sceneMeshIndex,
+            staticEnabled,
+        );
         // The record lane too, which the node family reads per draw:
         // its receiver mixes each light's factor by `receivesShadow`
         // rather than selecting a variant, so one composed module

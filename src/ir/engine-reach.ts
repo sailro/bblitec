@@ -109,6 +109,7 @@ import {
     materialValueFamily,
     recordMaterialDraw,
     recordMaterialFieldStore,
+    recordReceiveShadowsStore,
     standardDiffuseTexture,
     standardMaterialRecordField,
     standardMaterialRecordProperties,
@@ -1668,6 +1669,17 @@ export function engineReach(
                     ? known
                     : undefined,
                 plain,
+            );
+            return;
+        }
+        if (owner?.kind === "mesh" && name === "receiveShadows") {
+            if (!plain)
+                refuse(node, "A mesh's receiveShadows takes a plain store.");
+            const known = generationValue(stored);
+            recordReceiveShadowsStore(
+                sceneManifest,
+                owner.sceneMeshIndex,
+                typeof known === "boolean" ? known : undefined,
             );
             return;
         }
@@ -3637,6 +3649,7 @@ const RECORDED_STORES: readonly string[] = [
     "material",
     "toneMappingEnabled",
     "toneMapping",
+    "receiveShadows",
     ...MATERIAL_COMPOSITION_STORES,
 ];
 
