@@ -2256,6 +2256,16 @@ export const ENGINE_OPERATIONS = operations({
         result: "render-target-texture",
         synchronous: true,
     },
+    /** A render target alone: its descriptor prepared as `createRenderTargetTexture`'s. */
+    createRenderTarget: {
+        features: ["frame-graph:resources"],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: (engine, [options]) =>
+            `bbl::create_render_target(${engine}, ${options})`,
+        result: "render-target",
+        synchronous: true,
+    },
     /** Its options a bag (`effectTaskOptionsFromBag`); it renders into a scene's frame graph. */
     createEffectRenderTask: {
         features: ["effect:wrapper", "effect:task", "renderer:scene"],

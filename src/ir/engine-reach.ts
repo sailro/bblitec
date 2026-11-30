@@ -260,6 +260,7 @@ import {
     staticIndexLoopShape,
 } from "../compiler/counted-loops.js";
 import { MAX_STATIC_ITERATIONS } from "../compiler/static-expansion.js";
+import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { vectorLanes } from "./emit-engine.js";
 
@@ -414,6 +415,17 @@ function readingAsset<T>(site: ts.Node, read: () => T): T {
             );
         throw error;
     }
+}
+
+/**
+ * The engine's sample count from the count `createEngine` names
+ * (`EngineReach.engineMsaaSamples`), as the entry compiler's
+ * `knownEngineSampleCount` reads it.
+ */
+export function engineSamples(named: 1 | 4 | undefined): 1 | 4 | undefined {
+    return knownEngineSampleCount(
+        named === undefined ? {} : { msaaSamples: named },
+    );
 }
 
 /** A counted loop: its counter, its literal start and the count generation knows. */
@@ -871,9 +883,30 @@ export function engineReach(
         );
     };
     /**
+     * `engine.msaaSamples`, read directly or through a local never
+     * reassigned: the engine's own sample count (`knownEngineSampleCount`,
+     * the entry compiler's).
+     */
+    const msaaSamplesRead = (value: IrExpression): 1 | 4 | undefined => {
+        const read = unview(value);
+        const initializer =
+            read.kind === "local" && !read.local.reassigned
+                ? localInitializer(read.local)
+                : undefined;
+        const at = initializer ? unview(initializer) : read;
+        const owner =
+            at.kind === "property" && at.name === "msaaSamples"
+                ? unview(at.object)
+                : undefined;
+        return owner?.kind === "local" &&
+            values.get(owner.local)?.kind === "engine"
+            ? engineSamples(engineMsaaSamples)
+            : undefined;
+    };
+    /**
      * A render target's descriptor generation knows, as the entry compiler
      * spells it (`renderTargetOptionsCpp` over the shared tables): fixed
-     * extents and a sample count of 1 or 4 generation knows, a colour format
+     * extents or the engine's surface, and a sample count of 1 or 4 generation knows, a colour format
      * named or the engine's own (`engine.format`), a depth format.
      */
     const renderTargetDescriptor = (
@@ -915,7 +948,9 @@ export function engineReach(
                 "Render targets require the pinned default depthClearValue.",
             );
         const samplesField = field("samples");
-        const count = samplesField ? generationValue(samplesField) : 1;
+        const count = samplesField
+            ? (msaaSamplesRead(samplesField) ?? generationValue(samplesField))
+            : 1;
         if (count !== 1 && count !== 4)
             return refuse(
                 samplesField?.node ?? bag.node,
@@ -928,7 +963,13 @@ export function engineReach(
             sized.layout.fields.every(
                 (each) => each.name === "width" || each.name === "height",
             );
+        // The engine itself sizes a target to its surface: no extents of
+        // its own, as the entry compiler's `renderTargetSize` reads it.
+        const surfaceSized =
+            sized?.kind === "local" &&
+            values.get(sized.local)?.kind === "engine";
         const extent = (name: "width" | "height"): string => {
+            if (surfaceSized) return "0u";
             const lane = fixed && size ? objectField(size, name) : undefined;
             const value = lane && generationValue(lane);
             if (
@@ -1349,6 +1390,20 @@ export function engineReach(
                     );
                 reachFeature("frame-graph:task-material-override", call.node);
                 return undefined;
+            }
+            case "createRenderTarget": {
+                const options = argument(call, 0);
+                if (!options)
+                    return refuse(
+                        call.node,
+                        "createRenderTarget takes its descriptor.",
+                    );
+                const descriptor = renderTargetDescriptor(options);
+                prepared.set(options, descriptor.cpp);
+                return {
+                    kind: "render-target",
+                    signature: descriptor.signature,
+                };
             }
             case "createRenderTargetTexture": {
                 const options = argument(call, 1);

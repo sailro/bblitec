@@ -268,6 +268,8 @@ export interface EngineEmissionOptions {
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
     readonly engineCreation: EngineCreationOptions;
+    /** The engine's sample count (`knownEngineSampleCount`), which `engine.msaaSamples` reads. */
+    readonly engineSamples: 1 | 4 | undefined;
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
     readonly callbacks: ReadonlySet<IrFunction>;
     /**
@@ -404,6 +406,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (object.handle === "engine") {
                 const counter = engineCounter(name, object.cpp);
                 if (counter) return { cpp: counter, primitive: "number" };
+                if (name === "msaaSamples" && options.engineSamples)
+                    return {
+                        cpp: doubleLiteral(options.engineSamples),
+                        primitive: "number",
+                    };
             }
             // A barrier (`splat.firstSortReady`) is already passed: an
             // await of it waits on undefined.

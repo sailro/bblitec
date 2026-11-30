@@ -308,6 +308,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
         engineCreation: {},
+        engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
     });
@@ -1040,6 +1041,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
         engineCreation: {},
+        engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
     });
@@ -1323,6 +1325,27 @@ main().catch(console.error);
             ),
         /records per call/,
     );
+});
+
+test("creates a render target sized by its extents or by the engine's surface", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createRenderTarget, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const samples = engine.msaaSamples as 1 | 4;
+    createRenderTarget({ lbl: "surface", format: engine.format, dFormat: "depth24plus-stencil8", samples, size: engine });
+    createRenderTarget({ lbl: "fixed", format: "rgba8unorm", samples: 1, size: { width: 64, height: 32 } });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "render-targets.ts" },
+    );
+    assert.equal(cpp.match(/bbl::create_render_target\(/g)?.length, 2, cpp);
+    assert.ok(manifest.features.includes("frame-graph:resources"));
 });
 
 test("walks an engine operation that records per call once per call path: each iteration, each call", () => {
