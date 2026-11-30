@@ -609,7 +609,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     colorArray,
                     options.engine,
                     object.cpp,
-                    `bbl::js::Array<double>{${colorArrayLanes(
+                    `bbl::js::Array<double>{${numberListLanes(
                         value,
                         colorArray.channels,
                         name,
@@ -623,6 +623,25 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ? materialRecordField(name)
                     : undefined;
             if (recordField) {
+                const record = recordAt(
+                    `${options.engine}.${recordField.collection}`,
+                    object.cpp,
+                );
+                // A field pair: one store per lane, at the field's width.
+                if (typeof recordField.field !== "string") {
+                    const float = recordField.precision === "float";
+                    const lanes = numberListLanes(
+                        value,
+                        recordField.field.length,
+                        name,
+                    );
+                    return recordField.field
+                        .map(
+                            (field, index) =>
+                                `${record}.${field} = ${float ? `static_cast<float>(${lanes[index]!})` : lanes[index]!};`,
+                        )
+                        .join(" ");
+                }
                 const known = generationValue(value.expression);
                 const spelled =
                     recordField.value === "color3"
@@ -634,7 +653,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                                 node,
                                 `A ${name} value not held as a boolean is not spelled yet.`,
                             ));
-                return `${recordAt(`${options.engine}.${recordField.collection}`, object.cpp)}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
+                return `${record}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
             }
             const location =
                 object.handle &&
@@ -1137,10 +1156,11 @@ function runtimeLanes(
 }
 
 /**
- * A colour array's `count` lanes: the numbers generation knows, else the
- * value's at run time (`runtimeLanes`); refuses another value.
+ * A number list's `count` lanes (a colour array, a record field pair):
+ * the numbers generation knows, else the value's at run time
+ * (`runtimeLanes`); refuses another value.
  */
-function colorArrayLanes(
+function numberListLanes(
     operand: EngineOperand,
     count: number,
     property: string,

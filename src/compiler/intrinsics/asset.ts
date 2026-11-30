@@ -376,12 +376,49 @@ export function compileAssetConstant(importedName: string): Value | undefined {
     };
 }
 
+/** Why `loadKtxTexture2D`'s suffixes refuse where they are not an array literal. */
+export const KTX_SUFFIXES_LITERAL =
+    "A reached loadKtxTexture2D takes its suffixes as an array " +
+    "literal so generation can package the supported candidates.";
+
 /**
- * The container `loadKtxTexture2D(engine, baseUrl, suffixes)` fetches.
- *
- * Package native-supported suffixes in source order. Device selection is
- * deferred until upload; every possible candidate must be available offline.
+ * The containers `loadKtxTexture2D(engine, baseUrl, suffixes)` fetches:
+ * the native-supported suffixes in source order. Device selection is
+ * deferred until upload; every possible candidate must be available
+ * offline. A list with none refuses.
  */
+export function ktxContainerCandidates(
+    baseUrl: string,
+    listed: readonly string[],
+    fail: (message: string) => never,
+): string[] {
+    const urls = compressedTextureUrls(baseUrl, listed);
+    if (urls.length === 0)
+        fail(
+            `A reached loadKtxTexture2D lists no native-supported block-compression suffix ` +
+                `(${listed.join(", ")}); only BC and ASTC containers are supported, ` +
+                "and uncompressed fallback is not represented.",
+        );
+    return urls;
+}
+
+/**
+ * A compressed texture's load from its packaged containers: one, or the
+ * candidates the device selects among; `invertY` the texture object's.
+ */
+export function compressedTextureLoadCpp(
+    engine: string,
+    paths: readonly string[],
+    invertY: boolean,
+): string {
+    return (
+        `bbl::${paths.length === 1 ? "load_compressed_texture" : "load_compressed_texture_variants"}(${engine}, ` +
+        `${paths.length === 1 ? paths[0] : `{${paths.join(", ")}}`}, ` +
+        `${invertY ? "true" : "false"})`
+    );
+}
+
+/** The containers `loadKtxTexture2D(engine, baseUrl, suffixes)` fetches (`ktxContainerCandidates`). */
 function ktxContainerUrls(
     context: AssetIntrinsicContext,
     call: ts.CallExpression,
@@ -389,25 +426,14 @@ function ktxContainerUrls(
 ): string[] {
     const suffixes = context.unwrap(argumentAt(call, 2));
     if (!ts.isArrayLiteralExpression(suffixes)) {
-        context.fail(
-            argumentAt(call, 2),
-            "A reached loadKtxTexture2D takes its suffixes as an array " +
-                "literal so generation can package the supported candidates.",
-        );
+        context.fail(argumentAt(call, 2), KTX_SUFFIXES_LITERAL);
     }
     const listed = suffixes.elements.map((element) =>
         context.compileStringLiteral(element),
     );
-    const urls = compressedTextureUrls(baseUrl, listed);
-    if (urls.length === 0) {
-        context.fail(
-            argumentAt(call, 2),
-            `A reached loadKtxTexture2D lists no native-supported block-compression suffix ` +
-                `(${listed.join(", ")}); only BC and ASTC containers are supported, ` +
-                "and uncompressed fallback is not represented.",
-        );
-    }
-    return urls;
+    return ktxContainerCandidates(baseUrl, listed, (message) =>
+        context.fail(argumentAt(call, 2), message),
+    );
 }
 
 export function compileAssetIntrinsic(
@@ -1255,10 +1281,7 @@ function compileLoadKtxTexture2D(
         // separates these two loaders (`uploadCompressed` leaves it
         // unset, `basis-loader.ts` sets it).
         textureObjectInvertY: basis,
-        cpp:
-            `bbl::${assets.length === 1 ? "load_compressed_texture" : "load_compressed_texture_variants"}(${engine.cpp}, ` +
-            `${assets.length === 1 ? paths[0] : `{${paths.join(", ")}}`}, ` +
-            `${basis ? "true" : "false"})`,
+        cpp: compressedTextureLoadCpp(engine.cpp, paths, basis),
         textureFile: {},
         engineCpp: engine.engineCpp ?? engine.cpp,
     };

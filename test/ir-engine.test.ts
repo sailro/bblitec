@@ -997,6 +997,56 @@ main().catch(console.error);
     );
 });
 
+test("loads a KTX texture from its packaged candidates and stores a material's uvScale pair", () => {
+    const source = (suffixes: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createGround, createStandardMaterial, loadKtxTexture2D, registerScene } from "babylon-lite";
+
+const SUFFIXES = ["-astc.ktx"];
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const ground = createGround(engine, { width: 6, height: 6 });
+    const material = createStandardMaterial();
+    ground.material = material;
+    material.diffuseTexture = await loadKtxTexture2D(engine, "https://example.com/grid.png", ${suffixes});
+    material.uvScale = [2, 3];
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source('["-astc.ktx", "-dxt.ktx", "-etc2.ktx"]'),
+        {
+            fileName: "ktx-uv-scale.ts",
+        },
+    );
+    // The native-supported candidates (no ETC2), each packaged.
+    assert.match(
+        cpp,
+        /bbl::load_compressed_texture_variants\(\w+, \{bbl::asset_path\("\w+-grid-astc\.ktx"\), bbl::asset_path\("\w+-grid-dxt\.ktx"\)\}, false\)/,
+    );
+    assert.match(
+        cpp,
+        /\.diffuse_u_scale = static_cast<float>\(2\.0\); bbl::handle_at\(\w+\.materials, \w+\)\.diffuse_v_scale = static_cast<float>\(3\.0\);/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("SUFFIXES"), {
+                fileName: "ktx-suffixes-unknown.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A reached loadKtxTexture2D takes its suffixes as an array literal so generation can package the supported candidates.",
+    );
+});
+
 test("clears a scene's lights on a length store of zero, refusing another length", () => {
     const source = (store: string) =>
         `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";

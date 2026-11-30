@@ -137,21 +137,25 @@ export function gltfAnimationSpeedRatioCpp(
     return `bbl::set_animation_speed_ratio(${engine}, ${group}, ${ratio})`;
 }
 
-/** A material family's property stored as one record field (`materialRecordField`). */
+/** A material family's property stored in its record (`materialRecordField`). */
 export interface MaterialRecordField {
     /** The family whose member the property is. */
     readonly family: "standard" | "pbr";
     readonly collection: "materials";
-    readonly field: string;
-    readonly value: "boolean" | "color3";
+    /** The record field, or the pair a two-number value writes lane by lane. */
+    readonly field: string | readonly [string, string];
+    readonly value: "boolean" | "color3" | "number2";
     readonly invert: boolean;
+    /** The width of a pair's lanes. */
+    readonly precision: "float" | "double";
 }
 
 /**
  * A Standard or PBR material's property the program writes as one record
  * field holding a boolean or a colour (`disableLighting`, `emissiveColor`,
- * `usePhysicalLightFalloff`), as the entry compiler's record-field
- * assignment stores it; undefined for any other.
+ * `usePhysicalLightFalloff`), or as a field pair holding two numbers
+ * (`uvScale`), as the entry compiler's record-field assignment stores it;
+ * undefined for any other.
  */
 export function materialRecordField(
     property: string,
@@ -159,20 +163,31 @@ export function materialRecordField(
     const found = recordFieldAssignments.find(
         (each) => each.kind === "material" && each.property === property,
     );
-    return found?.kind === "material" &&
-        (found.materialFamily === "standard" ||
-            found.materialFamily === "pbr") &&
-        found.collection === "materials" &&
-        typeof found.field === "string" &&
-        (found.value === "boolean" || found.value === "color3")
-        ? {
+    if (
+        found?.kind !== "material" ||
+        (found.materialFamily !== "standard" &&
+            found.materialFamily !== "pbr") ||
+        found.collection !== "materials"
+    )
+        return undefined;
+    const value =
+        typeof found.field === "string"
+            ? found.value === "boolean" || found.value === "color3"
+                ? found.value
+                : undefined
+            : found.value === "number2"
+              ? found.value
+              : undefined;
+    return value === undefined
+        ? undefined
+        : {
               family: found.materialFamily,
               collection: found.collection,
               field: found.field,
-              value: found.value,
+              value,
               invert: found.invert === true,
-          }
-        : undefined;
+              precision: found.scalarPrecision ?? "float",
+          };
 }
 
 /** A Standard material's record field (`materialRecordField` of the Standard family). */

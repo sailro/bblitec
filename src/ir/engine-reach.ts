@@ -78,9 +78,12 @@ import type { EntryOptions } from "../compiler/entry-options.js";
 import {
     BABYLON_LOAD_OPTIONS,
     BABYLON_LOAD_OPTIONS_REFUSAL,
+    compressedTextureLoadCpp,
     defaultTexture2DLoadSettings,
     ddsEnvironmentBackgroundOptionsCpp,
     environmentLoad,
+    KTX_SUFFIXES_LITERAL,
+    ktxContainerCandidates,
     NO_ENVIRONMENT_OPTIONS,
     registerBabylonLoad,
     registerGltfContainer,
@@ -1675,6 +1678,38 @@ export function engineReach(
                         assetPathCpp(asset.output),
                         texture2DSettings(argument(call, 2), call.node),
                     ),
+                );
+                return { kind: "texture", storage: "file" };
+            }
+            // The candidate containers, each packaged, as the entry
+            // compiler reads its suffixes (`ktxContainerCandidates`).
+            case "loadKtxTexture2D": {
+                const { url } = knownString(call, 1, name);
+                const suffixes = argument(call, 2);
+                const list = suffixes && unview(suffixes);
+                if (list?.kind !== "array")
+                    return refuse(
+                        suffixes?.node ?? call.node,
+                        KTX_SUFFIXES_LITERAL,
+                    );
+                const listed = list.elements.map((element) => {
+                    const suffix = element.spread
+                        ? UNKNOWN_AT_GENERATION
+                        : generationValue(element.value);
+                    return typeof suffix === "string"
+                        ? suffix
+                        : refuse(element.value.node, KTX_SUFFIXES_LITERAL);
+                });
+                const paths = ktxContainerCandidates(url, listed, (message) =>
+                    refuse(list.node, message),
+                ).map((candidate) =>
+                    assetPathCpp(
+                        assetRegistry.registerAsset(candidate, "texture")
+                            .output,
+                    ),
+                );
+                preparedCalls.set(call, (engine) =>
+                    compressedTextureLoadCpp(engine, paths, false),
                 );
                 return { kind: "texture", storage: "file" };
             }
