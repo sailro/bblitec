@@ -1610,6 +1610,24 @@ main().catch(console.error);
     );
 });
 
+test("sizes a box by a dimension only the run knows", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, createBox(engine, Math.random() + 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "runtime-box.ts" },
+    );
+    assert.match(cpp, /bbl::create_box\([^;]*random/);
+});
+
 test("creates a PBR skybox material with its environment intensity and textures made in its props", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, setPbrSkybox, startEngine } from "babylon-lite";

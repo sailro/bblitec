@@ -90,6 +90,7 @@ import type {
 import { refuse } from "./refusal.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
 import { pbrMaterialSettings } from "../compiler/intrinsics/material-options.js";
+import { holdsOnly } from "../compiler/type-facts.js";
 
 /**
  * Engine emission: how the IR's engine operations, engine object
@@ -1064,8 +1065,9 @@ function finishedPbrMaterial(
 
 /**
  * The supplied options of a builder's options argument, spelled in their
- * native forms (a two-lane option by lane, `name.0`); refuses options
- * generation does not know or the builder lacks.
+ * native forms (a two-lane option by lane, `name.0`), or its scalar
+ * dimension at run time; refuses options generation does not know or the
+ * builder lacks.
  */
 function optionSpellings(
     parameter: Extract<EngineArgument, { kind: "options" }>,
@@ -1075,6 +1077,25 @@ function optionSpellings(
     const node = operand.expression.node;
     const value = generationValue(operand.expression);
     const options = parameter.options;
+    // A scalar dimension generation does not know (a `number` form, which
+    // no geometry count reads) is the run's number, the builder's options
+    // otherwise its defaults.
+    const scalar = options.scalar;
+    if (
+        value === UNKNOWN_AT_GENERATION &&
+        scalar !== undefined &&
+        options.forms[scalar] === "number" &&
+        holdsOnly(operand.expression.type, ["number"]) &&
+        operand.asNumber &&
+        (options.required ?? []).every((name) => name === scalar)
+    ) {
+        const number = operand.asNumber();
+        const cpp =
+            parameter.precision === "float"
+                ? `static_cast<float>(${number})`
+                : number;
+        return (name) => (name === scalar ? cpp : undefined);
+    }
     const supplied =
         typeof value === "number" && options.scalar !== undefined
             ? { [options.scalar]: value }
