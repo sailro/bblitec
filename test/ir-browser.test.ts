@@ -484,6 +484,34 @@ test("folds the page's query at generation in the engine stage, as the entry com
     );
 });
 
+test("builds a URLSearchParams from a record, pairs or another one at run time", (t) => {
+    const source = `const view = Date.now() > 0 ? "grazing" : "front";
+const record = new URLSearchParams({ view, depth: String(0.06), ...(view === "front" ? { embed: "1" } : {}) });
+const pairs = new URLSearchParams([["a", "1 2"], ["a", "x&y"]]);
+const copy = new URLSearchParams(pairs);
+copy.set("b", "3");
+const mapped = new URLSearchParams(new Map([["m", "1"]]));
+let refused = "";
+try {
+    new URLSearchParams([["a", "1", "2"]] as unknown as string[][]);
+} catch (error) {
+    refused = error instanceof TypeError ? "TypeError" : "other";
+}
+console.log(record.toString(), pairs.toString(), copy.toString(), pairs.has("b"), mapped.toString(), refused);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "search-params-records.ts",
+    });
+    assert.doesNotMatch(cpp, /not supported/);
+    return t.test("runs natively", { skip: !native }, () => {
+        runGeneratedProgram(native!, "ir-browser/search-params-records", cpp, {
+            expectedOutput:
+                "view=grazing&depth=0.06 a=1+2&a=x%26y a=1+2&a=x%26y&b=3 false m=1 TypeError\n",
+            flags: OBSERVE_CONSOLE_FLAGS,
+        });
+    });
+});
+
 test("erases a browser-only helper call as the entry compiler does, with its result's method calls", () => {
     const directory = resolve("artifacts/ir-browser-helpers");
     mkdirSync(directory, { recursive: true });
