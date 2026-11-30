@@ -140,12 +140,15 @@ run({ precise: true }).catch(console.error);
     const { facts } = staged(source);
     assert.equal(facts.entryWrapper?.name, "run");
     assert.equal(facts.realm, false);
-    const { manifest } = compileIrSource(source, { fileName: "entry-helper.ts" });
+    const { manifest } = compileIrSource(source, {
+        fileName: "entry-helper.ts",
+    });
     assert.ok(manifest.features.includes("renderer:high-precision-matrix"));
 });
 
 test("keeps only the branch of a conditional expression generation settles", () => {
-    const { dump } = staged(`import { createEngine, createFreeCamera, createArcRotateCamera, createSceneContext } from "babylon-lite";
+    const { dump } =
+        staged(`import { createEngine, createFreeCamera, createArcRotateCamera, createSceneContext } from "babylon-lite";
 const WIDE = false;
 async function main(): Promise<void> {
     const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
@@ -1211,16 +1214,83 @@ main().catch(console.error);
         { fileName: "runtime-constructions.ts" },
     );
     assert.equal(cpp.match(/begin_scene_mesh_profile\(/g)?.length, 2, cpp);
-    // A light counts in the scene's lights, which run order settles.
+    // A light counts in the scene's lights, which run order settles: a
+    // counted loop is walked once per iteration, the loop kept; a loop
+    // whose count only the run knows refuses.
+    const counted = compileIrSource(
+        program(`for (let i = 0; i < 2; i++)
+        addToScene(scene, createDirectionalLight([0, -1, 0]));`),
+        { fileName: "runtime-light.ts" },
+    );
+    assert.match(counted.cpp, /for \(/);
     assert.throws(
         () =>
             compileIrSource(
-                program(`for (let i = 0; i < 2; i++)
+                program(`while (Math.random() < 0.5)
         addToScene(scene, createDirectionalLight([0, -1, 0]));`),
                 { fileName: "runtime-light.ts" },
             ),
         /records per call/,
     );
+});
+
+test("walks an engine operation that records per call once per call path: each iteration, each call", () => {
+    const program = (body: string, helpers = "") => `import {
+    addToScene, createArcRotateCamera, createCylinder, createEngine, createHemisphericLight,
+    createSceneContext, loadGltf, onBeforeRender, registerScene, startEngine,
+} from "babylon-lite";
+import type { SceneContext } from "babylon-lite";
+function lamp(scene: SceneContext): void {
+    addToScene(scene, createHemisphericLight([0, 1, 0], 0.5));
+}
+${helpers}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    // A factory without a runtime profile in nested counted loops, and a
+    // function adding a light called twice in run order.
+    const { cpp, manifest } = compileIrSource(
+        program(`for (let row = 0; row < 2; row++)
+        for (let column = 0; column < 3; column++) {
+            const cylinder = createCylinder(engine, { diameter: 1, height: 2 });
+            cylinder.position.set(column * 2, 0, row * 2);
+            addToScene(scene, cylinder);
+        }
+    lamp(scene);
+    lamp(scene);
+    const glow = (intensity: number) => addToScene(scene, createHemisphericLight([0, -1, 0], intensity));
+    glow(0.1);
+    glow(0.2);`),
+        { fileName: "call-paths.ts" },
+    );
+    assert.ok(manifest.features.includes("mesh:cylinder"));
+    assert.equal(cpp.match(/create_cylinder\(/g)?.length, 1, cpp);
+    for (const [body, detail] of [
+        // What generation prepares differs between the iterations.
+        [
+            `for (let i = 0; i < 2; i++)
+        addToScene(scene, await loadGltf(engine, "https://example.com/model" + i + ".glb"));`,
+            /spelled differently on them/,
+        ],
+        // A call out of run order reaches the function through none of them.
+        [
+            `lamp(scene);
+    onBeforeRender(scene, () => lamp(scene));`,
+            /called in run order and out of it/,
+        ],
+    ] as const)
+        assert.throws(
+            () => compileIrSource(program(body), { fileName: "call-paths.ts" }),
+            detail,
+        );
 });
 
 test("stores a scene's fixed delta and a camera's target through their shared owners", () => {
