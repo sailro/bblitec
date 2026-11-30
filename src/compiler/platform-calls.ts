@@ -66,11 +66,11 @@ import {
 } from "./option-helpers.js";
 import { compileCustomEventDispatch } from "./custom-events.js";
 import { compilePointerCapture } from "./pointer-capture.js";
+import { compileDateParse, compileDateUtc } from "./dates.js";
 import {
-    compileDateParse,
-    compileDateUtc,
     EPOCH_MILLISECONDS_CPP,
-} from "./dates.js";
+    PERFORMANCE_MILLISECONDS_CPP,
+} from "./clocks.js";
 import { uiSelectorId } from "../ui-selector.js";
 import {
     classifyUiQuerySelector,
@@ -726,7 +726,7 @@ export class PlatformCalls {
         ) {
             return {
                 kind: "number",
-                cpp: "bbl::pal::performance_milliseconds()",
+                cpp: PERFORMANCE_MILLISECONDS_CPP,
                 impure: true,
             };
         }

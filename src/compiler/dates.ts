@@ -5,9 +5,7 @@ import { isStringValue, type Value } from "./types.js";
 import { compileDateLocaleString } from "./locale.js";
 import { isLibraryStatic } from "./symbols.js";
 import { nativeFunctionValue } from "./native-function-values.js";
-
-/** What `Date.now()` returns: the wall clock in epoch milliseconds. */
-export const EPOCH_MILLISECONDS_CPP = "bbl::js::epoch_milliseconds()";
+import { EPOCH_MILLISECONDS_CPP } from "./clocks.js";
 
 /**
  * `Date.now` read as a value (`deps.stamp ?? Date.now`): a function reading

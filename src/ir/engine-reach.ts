@@ -106,7 +106,7 @@ import type {
     IrProgram,
     IrStatement,
 } from "./model.js";
-import { refuse } from "./refusal.js";
+import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
 
 /**
@@ -956,7 +956,11 @@ export function engineReach(
     const body = (fn: IrFunction): Reached | undefined => {
         const statements = fn.body.statements;
         for (const [index, each] of statements.entries()) {
-            const result = statement(each);
+            const result = refusalUnit(
+                statementUnit(each),
+                () => statement(each),
+                () => undefined,
+            );
             if (!result) continue;
             if (index !== statements.length - 1)
                 reachUnordered({ statements: statements.slice(index + 1) });
@@ -1043,42 +1047,55 @@ export function engineReach(
         };
         if ("node" in at) walker(visit).expression(at);
         else walker(visit).block(at);
+        // Each call and store refuses once, in collect mode the others still reached.
+        const refused = new Set<IrExpression>();
+        const reach = (site: IrExpression, run: () => void): void =>
+            refusalUnit(undefined, run, () => {
+                refused.add(site);
+            });
         for (const { name, call } of calls)
             if (name !== undefined && !engineOperation(name))
-                refuseUnknownOperation(name, call);
-        for (const { fn } of calls) {
+                reach(call, () => refuseUnknownOperation(name, call));
+        for (const { fn, call } of calls) {
             // An asynchronous function running engine operations: what keeps it so.
             const pending = fn && engineFunctions.pending.get(fn);
-            if (pending?.kind !== "await") continue;
-            const awaited = engineCallName(pending.value);
-            if (awaited !== undefined && !engineOperation(awaited))
-                refuseUnknownOperation(awaited, pending.value);
-            refuse(
-                pending.node,
-                "An await of something other than an engine operation the runtime completes before it returns, in a function running engine operations, is not reached yet.",
-            );
+            if (pending?.kind !== "await" || refused.has(call)) continue;
+            reach(call, () => {
+                const awaited = engineCallName(pending.value);
+                if (awaited !== undefined && !engineOperation(awaited))
+                    refuseUnknownOperation(awaited, pending.value);
+                refuse(
+                    pending.node,
+                    "An await of something other than an engine operation the runtime completes before it returns, in a function running engine operations, is not reached yet.",
+                );
+            });
         }
         for (const { name, call, fn } of calls) {
+            if (refused.has(call)) continue;
             if (fn) {
                 reachUnorderedFunction(fn);
                 continue;
             }
-            const operation =
-                name === undefined ? undefined : engineOperation(name);
-            if (!operation || !recordsNothingPerCall(operation))
-                refuse(
-                    call.node,
-                    "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
-                );
-            for (const feature of operation.features)
-                reachFeature(feature, call.node);
-            if (name === "setShaderUniform")
-                uniformSlotWrite(call, declaredValue(argument(call, 0)));
+            reach(call, () => {
+                const operation =
+                    name === undefined ? undefined : engineOperation(name);
+                if (!operation || !recordsNothingPerCall(operation))
+                    refuse(
+                        call.node,
+                        "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
+                    );
+                for (const feature of operation.features)
+                    reachFeature(feature, call.node);
+                if (name === "setShaderUniform")
+                    uniformSlotWrite(call, declaredValue(argument(call, 0)));
+            });
         }
         for (const store of stores)
-            refuse(
-                store.node,
-                "A store the engine reach records, where it does not follow the order it runs in, is not reached yet.",
+            reach(store, () =>
+                refuse(
+                    store.node,
+                    "A store the engine reach records, where it does not follow the order it runs in, is not reached yet.",
+                ),
             );
     };
     body(program.entry);

@@ -5,6 +5,10 @@
  * refused at its call.
  */
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
+import {
+    EPOCH_MILLISECONDS_CPP,
+    PERFORMANCE_MILLISECONDS_CPP,
+} from "../compiler/clocks.js";
 import { CANCELS, SCHEDULERS } from "../compiler/schedulers.js";
 import {
     MATH_MEMBERS,
@@ -55,6 +59,8 @@ export interface IntrinsicSpelling {
     /** The operand's ToNumber, as a library operation reads a number argument. */
     number(operand: IntrinsicOperand): string;
     refuse(message: string): never;
+    /** The C++ naming the program's engine where the call is, or undefined in a program without one. */
+    engine(): string | undefined;
 }
 
 /** An intrinsic's C++ and how its result is held. */
@@ -635,7 +641,22 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "Date.now",
         (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
-            return { cpp: "bbl::js::epoch_milliseconds()", held: "number" };
+            return { cpp: EPOCH_MILLISECONDS_CPP, held: "number" };
+        },
+    ],
+    [
+        "performance.now",
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            // An engine frame's clock is the platform's, which capture paces;
+            // a program without one reads its own event loop's.
+            return {
+                cpp:
+                    spelling.engine() === undefined
+                        ? "bbl::pal::EventLoop::current().now()"
+                        : PERFORMANCE_MILLISECONDS_CPP,
+                held: "number",
+            };
         },
     ],
     ...(

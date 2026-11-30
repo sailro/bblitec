@@ -332,6 +332,7 @@ class IrBuilder {
     public program(): IrProgram {
         return {
             entry: this.entry,
+            modules: [],
             functions: this.functions,
             classes: this.classes,
             layouts: this.layouts,
