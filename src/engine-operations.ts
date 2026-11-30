@@ -1161,6 +1161,17 @@ function transformNodeCreationCpp(
     );
 }
 
+/**
+ * A render target's texture entering a Texture2D's storage: the file facade
+ * that keeps its identity (`bbl::retained_render_texture`).
+ */
+export function retainedRenderTextureCpp(
+    engine: string,
+    texture: string,
+): string {
+    return `bbl::StoredTexture{bbl::retained_render_texture(${engine}, ${texture})}`;
+}
+
 /** The engine operations by pinned export name (`createSphere`). */
 export const ENGINE_OPERATIONS = operations({
     /**
@@ -1424,6 +1435,21 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, options]) =>
             `bbl::create_torus(${engine}, bbl::TorusOptions{${options ?? defaultOptionFields(TORUS_OPTIONS, "double")}})`,
         result: "mesh",
+        synchronous: true,
+    },
+    /**
+     * Its descriptor is the `bbl::RenderTargetOptions` the render-target
+     * options owner spells (`renderTargetOptionsCpp`), prepared.
+     */
+    createRenderTargetTexture: {
+        features: ["frame-graph:resources"],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        // A surface-sized one (`createSurfaceRenderTargetTexture`, the entry
+        // compiler's alone) passes `true` after its descriptor.
+        spell: (_engine, [engine, options, surfaceSized]) =>
+            `bbl::create_render_target_texture(${engine}, ${options}${surfaceSized ? `, ${surfaceSized}` : ""})`,
+        result: "render-target-texture",
         synchronous: true,
     },
     /** The decoder files beside the URL become packaging inputs (`configureDecoderBase`): nothing is spelled. */

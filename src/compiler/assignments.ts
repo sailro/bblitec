@@ -4919,10 +4919,28 @@ function emitPbrTextureSlotAssignment(
     return true;
 }
 
+/** The storages a Standard diffuse setter takes a `bbl::StoredTexture` of. */
+export type StoredDiffuseStorage = "stored" | "pixels" | "file";
+
+/**
+ * What a Standard diffuse setter of `storage` takes out of a
+ * `bbl::StoredTexture`: the stored texture itself (its own setter
+ * dispatches on the alternative), or the alternative it holds.
+ */
+export function storedDiffuseOperand(
+    storage: StoredDiffuseStorage,
+    stored: string,
+): string {
+    return storage === "stored"
+        ? stored
+        : `std::get<bbl::${storage === "file" ? "FileTexture" : "PixelsTexture"}>(${stored})`;
+}
+
 /**
  * The setter a Standard material's diffuse slot takes a texture of
  * `storage` through, and the features it reaches: a stored texture (a file
- * or pixels one a collection holds) dispatches at run time.
+ * or pixels one a collection holds, or a render target's texture as the
+ * file facade `retainedRenderTextureCpp` makes) dispatches at run time.
  */
 export function standardDiffuseTexture(
     storage: "stored" | "pixels" | "file" | "solid",
