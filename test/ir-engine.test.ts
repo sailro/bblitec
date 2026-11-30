@@ -484,3 +484,58 @@ main().catch(console.error);
                 "setTimeout delay must be a generation-known finite non-negative number.",
     );
 });
+
+test("boxes an engine object into dynamic places by its handle, and refuses a dynamic access of one known statically", () => {
+    const source = (use: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createSphere, registerScene,
+} from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    const meshes: Mesh[] = [sphere];
+    ${use}
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("meshes[0]!.position.x = 1;"), {
+        fileName: "boxed-mesh.ts",
+    });
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        "[[maybe_unused]] bbl::ir::Value l4_meshes = bbl::ir::make_array({bbl::ir::box_engine(l3_sphere)});",
+        // Read back from its dynamic place, it is unboxed checked, then written through the engine.
+        'bbl::handle_at(l1_engine.meshes, bbl::ir::unbox_engine<bbl::MeshHandle>(bbl::ir::element(l4_meshes, 0.0), "a mesh")).position.x = 1.0;',
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
+    // Its properties are the engine's: a dynamic access of one refuses at its site.
+    for (const [use, detail] of [
+        [
+            "console.log(Object.keys(meshes[0]!));",
+            "Object.keys of an engine object (mesh) is not spelled: its properties are the engine's.",
+        ],
+        [
+            "delete (meshes[0]! as { name?: string }).name;",
+            "A delete of an engine object (mesh) is not spelled: its properties are the engine's.",
+        ],
+    ] as const)
+        assert.throws(
+            () => compileIrSource(source(use), { fileName: "boxed-mesh.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail === detail &&
+                error.line === 14,
+        );
+});
