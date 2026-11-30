@@ -18,7 +18,11 @@ import { entryOptions, type EntryOptions } from "../compiler/entry-options.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { sceneRegistrationDefinition } from "../engine-operations.js";
 import { emitProgram, type EngineProgram } from "./emit-cpp.js";
-import { engineEmission } from "./emit-engine.js";
+import {
+    engineEmission,
+    type EngineEmission,
+    type EngineEmissionOptions,
+} from "./emit-engine.js";
 import { engineReach } from "./engine-reach.js";
 import { engineStage, type EngineFacts } from "./engine.js";
 import { lowerProgram } from "./frontend.js";
@@ -30,6 +34,7 @@ import type {
 } from "./model.js";
 import {
     collectRefusals,
+    refusalOrigin,
     type CollectedRefusals,
     type IrRefusal,
     type RecordedRefusal,
@@ -124,9 +129,11 @@ function lowerIr(
 ): IrCompilation {
     const fileName = entryFileName(options);
     // What generation knows of the browser host and the engine.
-    const facts = engineStage(ir, checker);
+    const facts = refusalOrigin("engine", () => engineStage(ir, checker));
     const resolved = entryOptions(options, fileName);
-    const reach = engineReach(ir, facts, sourceFile, resolved, checker);
+    const reach = refusalOrigin("engine", () =>
+        engineReach(ir, facts, sourceFile, resolved, checker),
+    );
     return {
         ir,
         facts,
@@ -232,6 +239,23 @@ function compileLowered(lowered: IrCompilation): CompileResult {
     return result;
 }
 
+/** {@link engineEmission}, its refusals of `engine` origin. */
+function engineOriginated(options: EngineEmissionOptions): EngineEmission {
+    const emission = engineEmission(options);
+    const engine = <T>(run: () => T): T => refusalOrigin("engine", run);
+    return {
+        handleType: (handle) => engine(() => emission.handleType(handle)),
+        call: (name, args, node) =>
+            engine(() => emission.call(name, args, node)),
+        read: (object, name, node) =>
+            engine(() => emission.read(object, name, node)),
+        write: (object, name, value, node, operator) =>
+            engine(() => emission.write(object, name, value, node, operator)),
+        vectorSet: (object, vector, args, node) =>
+            engine(() => emission.vectorSet(object, vector, args, node)),
+    };
+}
+
 /** What emission takes of an engine program: its facts, its window, the frame its features select. */
 function engineProgram(
     lowered: IrCompilation,
@@ -243,7 +267,7 @@ function engineProgram(
         facts: lowered.facts,
         absorbed: lowered.absorbed,
         emission: (engineCpp) =>
-            engineEmission({
+            engineOriginated({
                 title: stringLiteral(window.title),
                 width: window.width,
                 height: window.height,

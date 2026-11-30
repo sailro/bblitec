@@ -24,6 +24,7 @@ import {
     staticPropertyKey,
     symbolPropertyKey,
     accessedPropertySymbol,
+    aliasChain,
     declarationInDefaultLibrary,
     declaredInDefaultLibrary,
     declaredSymbol,
@@ -2390,14 +2391,10 @@ class Frontend {
     private skippedDeclaration(
         node: ts.Identifier,
     ): RecordedRefusal | undefined {
-        for (
-            let symbol = this.checker.getSymbolAtLocation(node);
-            symbol;
-            symbol =
-                symbol.flags & ts.SymbolFlags.Alias
-                    ? this.checker.getImmediateAliasedSymbol(symbol)
-                    : undefined
-        )
+        for (const symbol of aliasChain(
+            this.checker,
+            declaredSymbol(this.checker, node),
+        ))
             for (const declaration of symbol.declarations ?? []) {
                 const skipped = skippedUnitOf(declaration);
                 if (skipped) return skipped;

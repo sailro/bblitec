@@ -9,6 +9,9 @@ import type { IrStatement } from "./model.js";
  * spread`), which coverage reports group by.
  */
 export class IrRefusal extends CompileError {
+    /** What raised it: `engine` within {@link refusalOrigin}, else `language`. */
+    public readonly origin: RefusalOrigin = origin;
+
     public constructor(
         public readonly site: ts.Node,
         public readonly construct: string,
@@ -22,6 +25,31 @@ export class IrRefusal extends CompileError {
         const { file, line, character } = sourceLocation(site);
         super(file.fileName, line, character, message, "unsupported", site);
     }
+}
+
+/**
+ * Where a refusal comes from: the engine's reach, generation facts and
+ * spelling (`engine`), or the language the pipeline lowers and spells.
+ */
+export type RefusalOrigin = "language" | "engine";
+
+/** The origin of the refusals raised now. */
+let origin: RefusalOrigin = "language";
+
+/** Runs `run` with the refusals it raises of `raised` origin. */
+export function refusalOrigin<T>(raised: RefusalOrigin, run: () => T): T {
+    const outer = origin;
+    origin = raised;
+    try {
+        return run();
+    } finally {
+        origin = outer;
+    }
+}
+
+/** Refuses an engine construct the pipeline does not reach or spell yet. */
+export function refuseEngine(node: ts.Node, message: string): never {
+    return refusalOrigin("engine", () => refuse(node, message));
 }
 
 /** Refuses an IR construct emission does not spell yet; its class is the message's shape. */

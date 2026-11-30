@@ -135,3 +135,35 @@ console.log(made, again, pattern);
     assert.deepEqual(entry.lines, { reached: 9, skipped: 7, lowered: 2 });
     assert.deepEqual(report.lines, entry.lines);
 });
+
+test("groups the engine's refusals as engine and platform work, whatever their site", () => {
+    const refused =
+        collected(`import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+async function later(): Promise<number> {
+    return 1;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+void later();
+`);
+    const inventory = new RefusalInventory(".");
+    inventory.add("ir-inventory.ts", refused);
+    const later = inventory
+        .report()
+        .classes.find(
+            (each) =>
+                each.construct ===
+                "An async function in an engine program is not spelled yet.",
+        );
+    assert.ok(later);
+    assert.equal(later.group, "engine/platform");
+    assert.equal(later.first[0]?.line, 3);
+});
