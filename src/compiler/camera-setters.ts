@@ -57,6 +57,17 @@ export function cameraTargetWrite(record: string, value: string): string {
     return `${record}.target = ${value};`;
 }
 
+/** The record field of a camera's vector (`position`, `target`, `upVector`); undefined for another name. */
+export function cameraVectorField(
+    name: string,
+): "position" | "target" | "up_vector" | undefined {
+    return name === "upVector"
+        ? "up_vector"
+        : name === "position" || name === "target"
+          ? name
+          : undefined;
+}
+
 /** A call to the generated setter of one camera vector component. */
 export function cameraVectorComponentWrite(
     record: string,

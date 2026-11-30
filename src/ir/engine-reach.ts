@@ -50,6 +50,9 @@ import {
     physicsPrimitiveShapeCpp,
     madeMaterialFacts,
     requiredLimitsCpp,
+    frameGraphTaskFeatures,
+    postProcessCompositeCpp,
+    postProcessTaskCpp,
     sceneContextCreationCpp,
     thinInstanceGpuCullingDefault,
     type EngineCreationOptions,
@@ -130,7 +133,10 @@ import {
     materialTypeFamily,
     standardDiffuseTexture,
 } from "../compiler/assignments.js";
-import { carriedMaterialFacts } from "../compiler/properties.js";
+import {
+    carriedMaterialFacts,
+    helperHandleRead,
+} from "../compiler/properties.js";
 import { blendStateOf } from "../compiler/blend-state.js";
 import {
     ENGINE_OPTIONS,
@@ -211,6 +217,18 @@ import {
     type PbrSlotTextures,
 } from "../compiler/intrinsics/material-options.js";
 import { tableEntry } from "../compiler/table-options.js";
+import {
+    decidePostProcessComposite,
+    decidePostProcessTask,
+    type TaskDescriptor,
+    type TaskSpellings,
+} from "../compiler/intrinsics/post-process-options.js";
+import type { PinnedOptionKind } from "../compiler/intrinsics/pinned-options.js";
+import type { PostProcessOptionValue } from "../compiler/types.js";
+import {
+    postProcessComposite,
+    postProcessEffect,
+} from "../post-process-effects.js";
 import {
     recordShadowTaskCasters,
     SHADOW_GENERATOR_FACTORIES,
@@ -342,6 +360,8 @@ type Reached =
     | { readonly kind: "light"; readonly value: Value }
     /** A shadow generator, by its record (`SceneManifest.recordShadowGenerator`). */
     | { readonly kind: "shadow-generator"; readonly index: number }
+    /** A post-process pass or composite. */
+    | { readonly kind: "post-process-task" }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     /**
      * A scene's meshes, a run-time list, and one of them: a mesh no scene
@@ -900,6 +920,77 @@ export function engineReach(
             },
         };
     };
+    /**
+     * A post-process pass or composite of the pin's effect tables, as the
+     * entry compiler decides it (`decidePostProcessTask`,
+     * `decidePostProcessComposite`): recorded in reach order, its
+     * descriptor's textures, target and camera spelled at run time. A
+     * texture other than a render target is not reached yet.
+     */
+    const postProcessCall = (name: string, call: IrExpression): Reached => {
+        if (postProcessEffect(name)?.internal)
+            refuse(
+                call.node,
+                `'${name}' is a composite's own pass, not a scene entry point.`,
+            );
+        const options =
+            argument(call, 0) ??
+            refuse(call.node, `${name} takes its descriptor.`);
+        for (const feature of frameGraphTaskFeatures(
+            argument(call, 2) !== undefined,
+        ))
+            reachFeature(feature, call.node);
+        const descriptor = reachedTaskDescriptor(options, pinnedEnumArgument);
+        for (const texture of ["sourceTexture", ...postProcessTextures(name)]) {
+            const value = objectField(options, texture);
+            if (value && pinnedHandleKind(value.type) !== "render-target")
+                refuse(
+                    value.node,
+                    `A frame-graph task's ${texture} other than a render target is not reached yet.`,
+                );
+        }
+        const targets = new Set(
+            descriptor.names.filter((each) => {
+                const value = objectField(options, each);
+                return (
+                    value !== undefined &&
+                    pinnedHandleKind(value.type) === "render-target" &&
+                    descriptor.namesTarget(each)
+                );
+            }),
+        );
+        const spellings = (operands: readonly SpelledField[]) =>
+            spelledTaskDescriptor(
+                spelledOperand(call, name, operands)(0),
+                targets,
+            );
+        if (postProcessEffect(name)) {
+            const decided = decidePostProcessTask(
+                descriptor,
+                name,
+                sceneManifest.postProcessTasks.length,
+            );
+            sceneManifest.recordPostProcessTask(decided.manifest);
+            preparedCalls.set(call, (engine, operands) =>
+                postProcessTaskCpp(engine, decided.cpp(spellings(operands))),
+            );
+            return { kind: "post-process-task" };
+        }
+        const decided = decidePostProcessComposite(
+            descriptor,
+            name,
+            sceneManifest.postProcessComposites.length,
+        );
+        sceneManifest.recordPostProcessComposite(decided.manifest, call.node);
+        preparedCalls.set(call, (engine, operands) =>
+            postProcessCompositeCpp(
+                engine,
+                decided.manifest.compositeIndex,
+                decided.cpp(spellings(operands)),
+            ),
+        );
+        return { kind: "post-process-task" };
+    };
     let pbrMaterialCalls = 0;
     /**
      * `createPbrMaterial`'s props: the values generation knows, and the
@@ -1173,6 +1264,8 @@ export function engineReach(
                     lightIdentity: {},
                 },
             };
+        if (postProcessEffect(name) || postProcessComposite(name))
+            return postProcessCall(name, call);
         switch (name) {
             case "createEngine": {
                 const options = argument(call, 1);
@@ -2478,8 +2571,17 @@ export function engineReach(
                 return expression(value.value, true);
             case "local":
                 return values.get(value.local);
-            case "property":
-                return member(expression(value.object), value.name);
+            case "property": {
+                // An engine object a helper reads (`engine.scRT`) reaches
+                // its feature.
+                const owner = expression(value.object);
+                const helper =
+                    owner?.kind === "engine"
+                        ? helperHandleRead("engine", value.name, "", "")
+                        : undefined;
+                if (helper?.feature) reachFeature(helper.feature, value.node);
+                return member(owner, value.name);
+            }
             case "call": {
                 const name = engineCallName(value);
                 if (name === undefined) {
@@ -2500,6 +2602,23 @@ export function engineReach(
                         body(wrapper.callee.function);
                         for (const argument of caught ? value.arguments : [])
                             reachUnordered(argument.value);
+                        return undefined;
+                    }
+                    // A post-process pass's `updateUniforms`, which engine
+                    // emission spells.
+                    if (
+                        value.callee.kind === "method" &&
+                        value.callee.name === "updateUniforms" &&
+                        pinnedHandleKind(value.callee.receiver.type) === "task"
+                    ) {
+                        if (
+                            expression(value.callee.receiver)?.kind !==
+                            "post-process-task"
+                        )
+                            refuse(
+                                value.node,
+                                "updateUniforms is a post-process pass method.",
+                            );
                         return undefined;
                     }
                     // An asynchronous function running engine operations
@@ -4084,6 +4203,166 @@ function sceneDefaultRenderTask(
             "createSceneContext's defaultRenderTask is a boolean here.",
         );
     return undefined;
+}
+
+/** The member of the pinned enum `enumName` a value names, by name or by the value generation knows. */
+type PinnedEnumMember = (
+    value: IrExpression,
+    enumName: string,
+) => string | undefined;
+
+/** The texture options a post-process pass or composite binds after its source. */
+function postProcessTextures(name: string): readonly string[] {
+    return (
+        postProcessEffect(name)?.extraTextures ??
+        postProcessComposite(name)?.extraTextures ??
+        []
+    );
+}
+
+/**
+ * A frame-graph task's descriptor, an object literal, as generation knows
+ * it (`TaskDescriptor`): a value it does not know refuses where the pass
+ * composition takes it.
+ */
+function reachedTaskDescriptor(
+    options: IrExpression,
+    enumMember: PinnedEnumMember,
+): TaskDescriptor {
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "A frame-graph task's descriptor is an object literal here.",
+        );
+    const known = (
+        name: string,
+    ): {
+        value: IrExpression;
+        known: GenerationValue | typeof UNKNOWN_AT_GENERATION;
+    } => {
+        const value =
+            objectField(options, name) ??
+            refuse(options.node, `Frame-graph task requires ${name}.`);
+        return { value, known: generationValue(value) };
+    };
+    return {
+        fail: (node, message) => refuse(node, message),
+        site: options.node,
+        names: object.layout.fields.map((field) => field.name),
+        property: (name) => objectField(options, name)?.node,
+        knownString: (name) => {
+            const { value, known: text } = known(name);
+            return typeof text === "string"
+                ? text
+                : refuse(
+                      value.node,
+                      `A frame-graph task's ${name} is a string generation knows here.`,
+                  );
+        },
+        knownNumber: (name, label) => {
+            const { value, known: number } = known(name);
+            return typeof number === "number"
+                ? number
+                : refuse(
+                      value.node,
+                      `${label} is a number generation knows here.`,
+                  );
+        },
+        optionValue: (name, label, kind) => {
+            const { value, known: option } = known(name);
+            return knownOptionValue(value, option, label, kind, enumMember);
+        },
+        namesTarget: (name) => {
+            const value = objectField(options, name);
+            const target = value && generationValue(value);
+            return (
+                value !== undefined && target !== undefined && target !== null
+            );
+        },
+    };
+}
+
+/**
+ * A pinned factory option of the shape its config declares, from the value
+ * generation knows (the entry compiler's `compileOptionValue` rule).
+ */
+function knownOptionValue(
+    value: IrExpression,
+    known: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    label: string,
+    kind: PinnedOptionKind,
+    enumMember: PinnedEnumMember,
+): PostProcessOptionValue {
+    const fail = (shape: string): never =>
+        refuse(value.node, `${label} is ${shape} generation knows here.`);
+    const number = (lane: unknown): number =>
+        typeof lane === "number" ? lane : fail("a number");
+    switch (kind.kind) {
+        case "triple":
+            return Array.isArray(known)
+                ? known.map(number)
+                : fail("a numeric triple");
+        case "vector":
+        case "viewport": {
+            const fields =
+                kind.kind === "vector"
+                    ? ["x", "y"]
+                    : ["x", "y", "width", "height"];
+            if (
+                !isPlainRecord(known) ||
+                Object.keys(known).length !== fields.length ||
+                !fields.every((field) => field in known)
+            )
+                return fail(`a ${kind.kind}, exactly ${fields.join(", ")},`);
+            const lane = (field: string) => number(known[field]);
+            return kind.kind === "vector"
+                ? { x: lane("x"), y: lane("y") }
+                : {
+                      x: lane("x"),
+                      y: lane("y"),
+                      width: lane("width"),
+                      height: lane("height"),
+                  };
+        }
+        case "boolean":
+            return typeof known === "boolean" ? known : fail("a boolean");
+        case "string":
+            return typeof known === "string" ? known : fail("a string");
+        case "enum": {
+            const member = enumMember(value, kind.name);
+            return member === undefined
+                ? fail(`a member of the pin's ${kind.name}`)
+                : { pinnedEnum: kind.name, member };
+        }
+        case "number":
+            return number(known);
+    }
+}
+
+/**
+ * A frame-graph task's descriptor as emission spells it at run time
+ * (`TaskSpellings`): `targets` the render-target options naming a target.
+ */
+function spelledTaskDescriptor(
+    bag: SpelledField,
+    targets: ReadonlySet<string>,
+): TaskSpellings {
+    const field = (name: string) =>
+        bag.field?.(name) ?? bag.fail(`The task's ${name} is not spelled.`);
+    const spelled = (spelling: string | undefined, name: string) =>
+        spelling ?? bag.fail(`The task's ${name} is not spelled here.`);
+    return {
+        texture: (name) => `bbl::render_target_texture(${field(name).cpp})`,
+        target: (name) =>
+            targets.has(name) ? field(name).cpp : "bbl::RenderTargetHandle{}",
+        sourceTarget: (name) => field(name).cpp,
+        camera: (name) => field(name).cpp,
+        task: (name) => field(name).cpp,
+        condition: (name) => spelled(field(name).boolean?.(), name),
+        number: (name, lane) =>
+            spelled(field(name).field?.(lane)?.number?.(), `${name}.${lane}`),
+    };
 }
 
 /** The light's shadow generator, where a store gave it one. */

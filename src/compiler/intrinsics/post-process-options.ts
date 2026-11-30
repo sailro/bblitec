@@ -27,13 +27,10 @@ import {
     type PostProcessComposite,
     type PostProcessEffect,
 } from "../../post-process-effects.js";
-import { doubleLiteral } from "../../cpp-literals.js";
+import { doubleLiteral, stringLiteral } from "../../cpp-literals.js";
+import type { LoweringServices } from "../lowering-services.js";
 import { compileStaticNumber } from "../option-helpers.js";
-import {
-    staticTableOption,
-    tableEntry,
-    type TableOption,
-} from "../table-options.js";
+import { tableEntry, type TableOption } from "../table-options.js";
 import type {
     PostProcessCompositeManifest,
     PostProcessOptionValue,
@@ -59,129 +56,149 @@ const postProcessSampling: TableOption = {
     label: "sampling",
 };
 
-interface CompiledPostProcessTask {
-    cpp: string;
-    manifest: PostProcessTaskManifest;
+/**
+ * A frame-graph task's descriptor (an object literal) as a pipeline reads
+ * it: its named properties and what generation knows of each, which the
+ * composed pass and its manifest record take; `fail` refuses at a node of
+ * it.
+ */
+export interface TaskDescriptor extends Pick<LoweringServices, "fail"> {
+    /** The descriptor's own site. */
+    readonly site: ts.Node;
+    /** Its named properties, in source order. */
+    readonly names: readonly string[];
+    /** The value of the property `name`, where the descriptor names it. */
+    property(name: string): ts.Node | undefined;
+    /** The string generation knows of the property `name`. */
+    knownString(name: string): string;
+    /** The number generation knows of the property `name`. */
+    knownNumber(name: string, label: string): number;
+    /** The property `name` as the pinned option of `kind` a factory receives, as generation knows it. */
+    optionValue(
+        name: string,
+        label: string,
+        kind: PinnedOptionKind,
+    ): PostProcessOptionValue;
+    /** Whether the render-target property `name` names a target: one written `undefined` or `null` names none. */
+    namesTarget(name: string): boolean;
 }
 
-export function compilePostProcessTaskOptions(
-    context: EngineOptionContext,
+/** What a task descriptor's properties spell at run time. */
+export interface TaskSpellings {
+    /** A texture property, sampled as colour, as the render-texture reference the frame graph carries; `passSource` for a pass's source. */
+    texture(name: string, passSource: boolean): string;
+    /** A render-target property's handle; the invalid handle where it names none. */
+    target(name: string): string;
+    /** A composite's source, the render target it sizes its intermediates from. */
+    sourceTarget(name: string): string;
+    /** A camera property's handle. */
+    camera(name: string): string;
+    /** A task property's handle: a scene render task's. */
+    task(name: string): string;
+    /** A boolean property's condition. */
+    condition(name: string): string;
+    /** The number `field` of an object property, as a `double`. */
+    number(name: string, field: string): string;
+}
+
+/** A pass or a composite: what generation records of it, and its creation's options from what the run spells. */
+interface DecidedTask<Manifest> {
+    readonly manifest: Manifest;
+    readonly cpp: (spellings: TaskSpellings) => string;
+}
+
+/** The descriptor's property `name`, which the pass requires. */
+function requiredProperty(
+    descriptor: TaskDescriptor,
+    name: string,
+    message = `Frame-graph task requires ${name}.`,
+): void {
+    if (!descriptor.property(name)) descriptor.fail(descriptor.site, message);
+}
+
+/**
+ * One post-process pass of `intrinsic`'s effect row: its name, sampling,
+ * alpha mode, viewport and the options its factory receives, generation's;
+ * its textures, target, viewport lanes, clear flag and camera, the run's.
+ */
+export function decidePostProcessTask(
+    descriptor: TaskDescriptor,
     intrinsic: string,
-    expression: ts.Expression,
     shaderIndex: number,
-): CompiledPostProcessTask {
+): DecidedTask<PostProcessTaskManifest> {
     const effect = postProcessEffect(intrinsic);
     if (!effect) {
-        context.fail(
-            expression,
+        descriptor.fail(
+            descriptor.site,
             `Post-process effect '${intrinsic}' has no reached descriptor.`,
         );
     }
-    const object = context.expectObjectLiteral(expression);
-    const nameExpression = context.objectProperty(object, "name");
-    const name = nameExpression
-        ? context.compileStringLiteral(nameExpression)
+    const name = descriptor.property("name")
+        ? descriptor.knownString("name")
         : defaultTaskName(effect);
-
     // Every texture a pass binds — the source and each of the effect's own —
     // is a sampled `texture_2d<f32>` in the composed WGSL, depth values
     // included: the pin reads those out of a geometry task's colour output.
-    const source = compileTextureReference(
-        context,
-        object,
-        "sourceTexture",
-        "color",
-        true,
-    );
-    const target = optionalRenderTarget(context, object, "targetTexture", true);
-
-    const samplingExpression = context.objectProperty(
-        object,
-        "sourceSamplingMode",
-    );
+    for (const texture of ["sourceTexture", ...effect.extraTextures])
+        requiredProperty(descriptor, texture);
+    const samplingSite = descriptor.property("sourceSamplingMode");
     const sampling = tableEntry(
-        context,
+        descriptor,
         postProcessSampling,
-        samplingExpression
-            ? staticTableOption(
-                  context,
-                  postProcessSampling,
-                  samplingExpression,
-              )
-            : "linear",
-        samplingExpression ?? object,
+        samplingSite ? descriptor.knownString("sourceSamplingMode") : "linear",
+        samplingSite ?? descriptor.site,
     );
-
-    const alphaExpression = context.objectProperty(object, "alphaMode");
-    const alphaMode = alphaExpression
-        ? compileStaticNumber(
-              context,
-              alphaExpression,
-              "Post-process alphaMode",
-          )
+    const alphaMode = descriptor.property("alphaMode")
+        ? descriptor.knownNumber("alphaMode", "Post-process alphaMode")
         : 0;
-
-    const viewportExpression = context.objectProperty(object, "viewport");
-    let viewport = "bbl::NormalizedViewport{}";
-    if (viewportExpression) {
-        const viewportObject = context.expectObjectLiteral(viewportExpression);
-        const component = (field: string): string =>
-            requiredObjectNumber(context, viewportObject, field, "double");
-        viewport = `bbl::NormalizedViewport{${component("x")}, ${component(
-            "y",
-        )}, ${component("width")}, ${component("height")}}`;
-    }
-
-    const clearExpression = context.objectProperty(object, "clear");
-    const clear = clearExpression
-        ? context.compileBoolean(clearExpression)
-        : "true";
-
-    const extraTextures = effect.extraTextures.map((option) =>
-        compileTextureReference(context, object, option, "color"),
-    );
-
-    const cameraExpression = context.objectProperty(object, "camera");
-    let camera = `${handleCppType("camera")}{}`;
-    if (effect.usesCamera) {
-        if (!cameraExpression) {
-            context.fail(object, `${intrinsic} requires a camera.`);
-        }
-        const value = context.compileValue(cameraExpression);
-        context.expectKind(value, "camera", cameraExpression);
-        camera = value.cpp;
-    }
-
-    const options = compileEffectOptions(
-        context,
-        object,
+    const hasViewport = descriptor.property("viewport") !== undefined;
+    if (effect.usesCamera)
+        requiredProperty(
+            descriptor,
+            "camera",
+            `${intrinsic} requires a camera.`,
+        );
+    const options = effectOptions(
+        descriptor,
         effect,
         POST_PROCESS_PASS_SETTINGS,
     );
     const params = effect.params.map((slot) =>
-        paramValue(context, object, options, slot),
+        paramValue(descriptor, options, slot),
     );
-
     return {
-        // One pass, in the list a task records: the composites put several
-        // there and the caller sees the same task either way.
-        cpp:
-            `bbl::PostProcessTaskOptions{${context.cppString(name)}, ` +
-            `{bbl::PostProcessPassOptions{${context.cppString(name)}, ` +
-            `${shaderIndex}u, ${source}, ${target.cpp}, ${sampling}, ` +
-            `${alphaMode}u, ${viewportExpression ? "true" : "false"}, ` +
-            `${viewport}, ${clear}, {${extraTextures.join(", ")}}, ` +
-            `${camera}, {${params
-                .map((value) => doubleLiteral(value))
-                .join(", ")}}}}}`,
         manifest: { shaderIndex, intrinsic: effect.intrinsic, options },
+        cpp: (spellings) => {
+            const source = spellings.texture("sourceTexture", true);
+            const target = spellings.target("targetTexture");
+            const viewport = hasViewport
+                ? `bbl::NormalizedViewport{${["x", "y", "width", "height"]
+                      .map((field) => spellings.number("viewport", field))
+                      .join(", ")}}`
+                : "bbl::NormalizedViewport{}";
+            const clear = descriptor.property("clear")
+                ? spellings.condition("clear")
+                : "true";
+            const extraTextures = effect.extraTextures.map((option) =>
+                spellings.texture(option, false),
+            );
+            const camera = effect.usesCamera
+                ? spellings.camera("camera")
+                : `${handleCppType("camera")}{}`;
+            // One pass, in the list a task records: the composites put
+            // several there and the caller sees the same task either way.
+            return (
+                `bbl::PostProcessTaskOptions{${stringLiteral(name)}, ` +
+                `{bbl::PostProcessPassOptions{${stringLiteral(name)}, ` +
+                `${shaderIndex}u, ${source}, ${target}, ${sampling}, ` +
+                `${alphaMode}u, ${hasViewport ? "true" : "false"}, ` +
+                `${viewport}, ${clear}, {${extraTextures.join(", ")}}, ` +
+                `${camera}, {${params
+                    .map((value) => doubleLiteral(value))
+                    .join(", ")}}}}}`
+            );
+        },
     };
-}
-
-interface CompiledPostProcessComposite {
-    cpp: string;
-    manifest: PostProcessCompositeManifest;
-    sourceTasks: readonly Value[];
 }
 
 /**
@@ -197,93 +214,79 @@ interface CompiledPostProcessComposite {
  * the composite sizes its own intermediates from it and reads its format. The
  * pin refuses a source without one for the same reason.
  */
-export function compilePostProcessCompositeOptions(
-    context: EngineOptionContext,
+export function decidePostProcessComposite(
+    descriptor: TaskDescriptor,
     intrinsic: string,
-    expression: ts.Expression,
     compositeIndex: number,
-): CompiledPostProcessComposite {
+): DecidedTask<PostProcessCompositeManifest> {
     const composite = postProcessComposite(intrinsic);
     if (!composite) {
-        context.fail(
-            expression,
+        descriptor.fail(
+            descriptor.site,
             `Post-process composite '${intrinsic}' has no reached descriptor.`,
         );
     }
-    const object = context.expectObjectLiteral(expression);
-    const nameExpression = context.objectProperty(object, "name");
-    const name = nameExpression
-        ? context.compileStringLiteral(nameExpression)
+    const name = descriptor.property("name")
+        ? descriptor.knownString("name")
         : defaultTaskName(composite);
-
-    const sourceExpression = context.objectProperty(object, "sourceTexture");
-    if (!sourceExpression) {
-        context.fail(object, `${intrinsic} requires a sourceTexture.`);
-    }
-    const source = context.compileValue(sourceExpression);
-    context.expectKind(source, "render-target", sourceExpression);
-    noteSampledTextureSamples(context, sourceExpression, source, true);
-
-    const target = optionalRenderTarget(context, object, "targetTexture", true);
-
-    const sourceTasks = (composite.sourceTasks ?? []).map((option) => {
-        const expression = context.objectProperty(object, option);
-        if (!expression)
-            context.fail(object, `${intrinsic} requires '${option}'.`);
-        const value = context.compileValue(expression);
-        context.expectKind(value, "task", expression);
-        if (!value.renderTask) {
-            context.fail(
-                expression,
-                `${intrinsic} '${option}' requires a proven scene render task.`,
-            );
-        }
-        context.expectSameEngine(source, value, expression);
-        return value;
-    });
-
-    const extraTextures = composite.extraTextures.map((option) =>
-        compileTextureReference(context, object, option, "color"),
+    requiredProperty(
+        descriptor,
+        "sourceTexture",
+        `${intrinsic} requires a sourceTexture.`,
     );
-
-    let camera = `${handleCppType("camera")}{}`;
-    if (composite.usesCamera) {
-        const cameraExpression = context.objectProperty(object, "camera");
-        if (!cameraExpression) {
-            context.fail(object, `${intrinsic} requires a camera.`);
-        }
-        const value = context.compileValue(cameraExpression);
-        context.expectKind(value, "camera", cameraExpression);
-        camera = value.cpp;
-    }
-
+    for (const option of composite.sourceTasks ?? [])
+        requiredProperty(
+            descriptor,
+            option,
+            `${intrinsic} requires '${option}'.`,
+        );
+    for (const option of composite.extraTextures)
+        requiredProperty(descriptor, option);
+    if (composite.usesCamera)
+        requiredProperty(
+            descriptor,
+            "camera",
+            `${intrinsic} requires a camera.`,
+        );
     // A composite reads the pass settings itself and forwards them to the
     // pass it ends on, so they are its options rather than the framework's:
     // only the name and the textures are consumed here. A `clear: false` that
     // stopped at this boundary would compose the pin's default instead.
-    const options = compileEffectOptions(context, object, composite, [
+    const options = effectOptions(descriptor, composite, [
         ...COMPOSITE_PASS_SETTINGS,
         ...(composite.sourceTasks ?? []),
     ]);
     return {
-        cpp:
-            `bbl::PostProcessCompositeInputs{${context.cppString(name)}, ` +
-            `${source.cpp}, {${extraTextures.join(", ")}}, ${target.cpp}, ` +
-            `${camera}, {${sourceTasks.map((task) => task.cpp).join(", ")}}}`,
-        sourceTasks,
         manifest: {
             compositeIndex,
             intrinsic,
             options,
-            hasTarget: target.value !== undefined,
+            hasTarget: descriptor.namesTarget("targetTexture"),
+        },
+        cpp: (spellings) => {
+            const source = spellings.sourceTarget("sourceTexture");
+            const target = spellings.target("targetTexture");
+            const sourceTasks = (composite.sourceTasks ?? []).map((option) =>
+                spellings.task(option),
+            );
+            const extraTextures = composite.extraTextures.map((option) =>
+                spellings.texture(option, false),
+            );
+            const camera = composite.usesCamera
+                ? spellings.camera("camera")
+                : `${handleCppType("camera")}{}`;
+            return (
+                `bbl::PostProcessCompositeInputs{${stringLiteral(name)}, ` +
+                `${source}, {${extraTextures.join(", ")}}, ${target}, ` +
+                `${camera}, {${sourceTasks.join(", ")}}}`
+            );
         },
     };
 }
 
 /** Everything on the descriptor the pass itself does not read. */
-function compileEffectOptions(
-    context: EngineOptionContext,
-    object: ts.ObjectLiteralExpression,
+function effectOptions(
+    descriptor: TaskDescriptor,
     effect: PostProcessEffect | PostProcessComposite,
     handledSettings: readonly string[],
 ): Record<string, PostProcessOptionValue> {
@@ -292,9 +295,8 @@ function compileEffectOptions(
         ...effect.extraTextures,
         ...(effect.usesCamera ? ["camera"] : []),
     ]);
-    return compileDescriptorOptions(
-        context,
-        object,
+    return descriptorOptions(
+        descriptor,
         { module: effect.module, factory: effect.intrinsic },
         handled,
     );
@@ -305,63 +307,198 @@ function compileEffectOptions(
  * itself, statically resolved: the settings a pinned factory receives
  * whole. Each is compiled as the shape the factory's config interface
  * declares for it, and a key the config does not declare is refused by
- * name — the factory would take its default for it silently. A computed
- * or spread member has no name to forward under and is refused.
+ * name — the factory would take its default for it silently.
  */
-export function compileDescriptorOptions(
-    context: EngineOptionContext,
-    object: ts.ObjectLiteralExpression,
+export function descriptorOptions(
+    descriptor: TaskDescriptor,
     factory: PinnedFactory,
     handled: ReadonlySet<string>,
 ): Record<string, PostProcessOptionValue> {
     const options: Record<string, PostProcessOptionValue> = {};
-    for (const property of object.properties) {
-        const named = ts.isPropertyAssignment(property)
-            ? {
-                  key: context.propertyName(property.name),
-                  value: property.initializer,
-              }
-            : ts.isShorthandPropertyAssignment(property)
-              ? {
-                    key: context.propertyName(property.name),
-                    value: property.name,
-                }
-              : undefined;
-        if (!named || named.key === undefined) {
-            context.fail(
-                property,
-                "Reached task descriptors support named properties only.",
-            );
-        }
-        const key = named.key;
-        const value = named.value;
+    for (const key of descriptor.names) {
         if (handled.has(key)) continue;
+        const site = descriptor.property(key) ?? descriptor.site;
         if (key === "resolveTexture" && pinnedOptionDeclares(factory, key)) {
             // Native fullscreen passes have no resolve attachment. An absent
             // resolve is the pin's ordinary single-output pass.
-            if (optionalRenderTarget(context, object, key, true).value)
-                context.fail(
-                    value,
+            if (descriptor.namesTarget(key))
+                descriptor.fail(
+                    site,
                     `${factory.factory} option 'resolveTexture' requires a native post-process resolve attachment.`,
                 );
             continue;
         }
         const kind = pinnedOptionKind(factory, key);
         if (!kind) {
-            context.fail(
-                property,
+            descriptor.fail(
+                site,
                 `${factory.factory} does not declare option '${key}'; its ` +
                     `config declares [${pinnedOptionNames(factory).join(", ")}].`,
             );
         }
-        options[key] = compileOptionValue(
-            context,
-            value,
+        options[key] = descriptor.optionValue(
+            key,
             `${factory.factory} option '${key}'`,
             kind,
         );
     }
     return options;
+}
+
+interface CompiledPostProcessTask {
+    cpp: string;
+    manifest: PostProcessTaskManifest;
+}
+
+/** A post-process pass the entry compiler lowers (`decidePostProcessTask`). */
+export function compilePostProcessTaskOptions(
+    context: EngineOptionContext,
+    intrinsic: string,
+    expression: ts.Expression,
+    shaderIndex: number,
+): CompiledPostProcessTask {
+    const object = context.expectObjectLiteral(expression);
+    const descriptor = compilerTaskDescriptor(context, object);
+    const decided = decidePostProcessTask(descriptor, intrinsic, shaderIndex);
+    return {
+        manifest: decided.manifest,
+        cpp: decided.cpp(compilerTaskSpellings(context, object)),
+    };
+}
+
+interface CompiledPostProcessComposite {
+    cpp: string;
+    manifest: PostProcessCompositeManifest;
+    sourceTasks: readonly Value[];
+}
+
+/** A composite the entry compiler lowers (`decidePostProcessComposite`), with the source tasks it reads. */
+export function compilePostProcessCompositeOptions(
+    context: EngineOptionContext,
+    intrinsic: string,
+    expression: ts.Expression,
+    compositeIndex: number,
+): CompiledPostProcessComposite {
+    const object = context.expectObjectLiteral(expression);
+    const descriptor = compilerTaskDescriptor(context, object);
+    const decided = decidePostProcessComposite(
+        descriptor,
+        intrinsic,
+        compositeIndex,
+    );
+    const sourceTasks: Value[] = [];
+    const spellings = compilerTaskSpellings(context, object);
+    const cpp = decided.cpp({
+        ...spellings,
+        task: (name) => {
+            const expression = context.objectProperty(object, name)!;
+            const value = context.compileValue(expression);
+            context.expectKind(value, "task", expression);
+            if (!value.renderTask) {
+                context.fail(
+                    expression,
+                    `${intrinsic} '${name}' requires a proven scene render task.`,
+                );
+            }
+            sourceTasks.push(value);
+            return value.cpp;
+        },
+    });
+    return { cpp, manifest: decided.manifest, sourceTasks };
+}
+
+/** The descriptor options the entry compiler reads (`descriptorOptions`). */
+export function compileDescriptorOptions(
+    context: EngineOptionContext,
+    object: ts.ObjectLiteralExpression,
+    factory: PinnedFactory,
+    handled: ReadonlySet<string>,
+): Record<string, PostProcessOptionValue> {
+    return descriptorOptions(
+        compilerTaskDescriptor(context, object),
+        factory,
+        handled,
+    );
+}
+
+/** A descriptor literal as the entry compiler reads it at generation. */
+function compilerTaskDescriptor(
+    context: EngineOptionContext,
+    object: ts.ObjectLiteralExpression,
+): TaskDescriptor {
+    const property = (name: string) => context.objectProperty(object, name);
+    const value = (name: string) =>
+        property(name) ??
+        context.fail(object, `Frame-graph task requires ${name}.`);
+    const targets = new Map<string, ReturnType<typeof optionalRenderTarget>>();
+    return {
+        fail: (node, message, reason) => context.fail(node, message, reason),
+        site: object,
+        get names() {
+            return object.properties.map((member) => {
+                const key =
+                    ts.isPropertyAssignment(member) ||
+                    ts.isShorthandPropertyAssignment(member)
+                        ? context.propertyName(member.name)
+                        : undefined;
+                return (
+                    key ??
+                    context.fail(
+                        member,
+                        "Reached task descriptors support named properties only.",
+                    )
+                );
+            });
+        },
+        property,
+        knownString: (name) => context.compileStringLiteral(value(name)),
+        knownNumber: (name, label) =>
+            compileStaticNumber(context, value(name), label),
+        optionValue: (name, label, kind) =>
+            compileOptionValue(context, value(name), label, kind),
+        namesTarget: (name) => {
+            const target =
+                targets.get(name) ??
+                optionalRenderTarget(context, object, name, true);
+            targets.set(name, target);
+            return target.value !== undefined;
+        },
+    };
+}
+
+/** A descriptor literal's run-time spellings, as the entry compiler compiles them. */
+function compilerTaskSpellings(
+    context: EngineOptionContext,
+    object: ts.ObjectLiteralExpression,
+): TaskSpellings {
+    const value = (name: string) => context.objectProperty(object, name)!;
+    return {
+        texture: (name, passSource) =>
+            compileTextureReference(context, object, name, "color", passSource),
+        target: (name) => optionalRenderTarget(context, object, name, true).cpp,
+        sourceTarget: (name) => {
+            const expression = value(name);
+            const source = context.compileValue(expression);
+            context.expectKind(source, "render-target", expression);
+            noteSampledTextureSamples(context, expression, source, true);
+            return source.cpp;
+        },
+        camera: (name) => {
+            const expression = value(name);
+            const camera = context.compileValue(expression);
+            context.expectKind(camera, "camera", expression);
+            return camera.cpp;
+        },
+        task: (name) => context.compileValue(value(name)).cpp,
+        condition: (name) => context.compileBoolean(value(name)),
+        number: (name, field) =>
+            requiredObjectNumber(
+                context,
+                context.expectObjectLiteral(value(name)),
+                field,
+                "double",
+            ),
+    };
 }
 
 /**
@@ -373,8 +510,7 @@ export function compileDescriptorOptions(
  * write, so a number handed to a flag is refused rather than stored.
  */
 function paramValue(
-    context: EngineOptionContext,
-    object: ts.ObjectLiteralExpression,
+    descriptor: TaskDescriptor,
     options: Readonly<Record<string, PostProcessOptionValue>>,
     slot: PostProcessEffect["params"][number],
 ): number {
@@ -388,15 +524,18 @@ function paramValue(
     }
     if (!component) {
         if (typeof value !== typeof slot.fallback) {
-            context.fail(
-                object,
+            descriptor.fail(
+                descriptor.site,
                 `Post-process '${option}' must be a ${typeof slot.fallback}.`,
             );
         }
         return Number(value);
     }
     if (typeof value !== "object" || !(component in value)) {
-        context.fail(object, `Post-process '${option}' must be a vector.`);
+        descriptor.fail(
+            descriptor.site,
+            `Post-process '${option}' must be a vector.`,
+        );
     }
     return (value as { x: number; y: number })[component];
 }

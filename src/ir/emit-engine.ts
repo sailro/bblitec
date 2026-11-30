@@ -12,6 +12,7 @@ import {
     fieldPrimitive,
     handleCollectionLocation,
     fieldValueKind,
+    helperHandleRead,
 } from "../compiler/properties.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
 import {
@@ -21,6 +22,8 @@ import {
 import {
     cameraScalarWrite,
     cameraTargetWrite,
+    cameraVectorComponentWrite,
+    cameraVectorField,
 } from "../compiler/camera-setters.js";
 import {
     directPropertyPrecision,
@@ -67,6 +70,7 @@ import {
     realmEngineStartCpp,
     engineOperation,
     meshMaterialAssignmentCpp,
+    postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
     type EngineArgument,
@@ -153,6 +157,23 @@ export interface EngineEmission {
         args: readonly EngineOperand[],
         node: ts.Node,
     ): readonly string[];
+    /**
+     * `object.<name>` on a handle-held object where it is a native colour
+     * field of `kind` (`scene.clearColor`): its location; undefined for
+     * another property.
+     */
+    colorField(
+        object: EngineOperand,
+        name: string,
+        kind: "color3" | "color4",
+    ): string | undefined;
+    /** `object.<method>(...)` on a handle-held object, as a statement. */
+    method(
+        object: EngineOperand,
+        method: string,
+        args: readonly EngineOperand[],
+        node: ts.Node,
+    ): string;
 }
 
 /** An operand as emission holds it: its C++, its IR expression, its handle kind when it holds one. */
@@ -187,6 +208,8 @@ export interface EngineOperand {
     readonly text?: () => string;
     /** The operand as a `bool`, converted from the form it is held in (a boolean a value holds, checked). */
     readonly asBoolean?: () => string;
+    /** A native colour field the operand reads (`scene.clearColor`), its location; undefined for another operand. */
+    readonly color4?: () => string | undefined;
     /** The operand as a `double`, converted from the form it is held in (a number a value holds, checked). */
     readonly asNumber?: () => string;
     /**
@@ -426,6 +449,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
             if (collection)
                 return { cpp: `bbl::ir::engine_array(${collection})` };
+            // A helper's engine object (`engine.scRT`); the reach reached
+            // its feature.
+            const helper =
+                object.handle &&
+                helperHandleRead(
+                    object.handle,
+                    name,
+                    object.cpp,
+                    options.engine,
+                );
+            if (helper) return { cpp: helper.cpp, handle: helper.handle };
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -433,6 +467,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return refuse(
                     node,
                     `The engine property ${name} of a ${object.handle ?? "value"} is not spelled yet.`,
+                );
+            // A native colour is no JavaScript value; an engine operation
+            // takes it whole (`colorField`).
+            const kind = fieldValueKind(object.handle, name);
+            if (kind === "color3" || kind === "color4")
+                return refuse(
+                    node,
+                    `The engine colour ${name} of a ${object.handle} read as a value is not spelled yet.`,
                 );
             const primitive = fieldPrimitive(object.handle, name);
             return primitive ? { cpp: location, primitive } : { cpp: location };
@@ -720,6 +762,34 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             node,
             operator,
         ) => {
+            // A camera's vector component, through its generated setter,
+            // which versions the camera on a change.
+            const cameraVector =
+                object.handle === "camera"
+                    ? cameraVectorField(vector)
+                    : undefined;
+            if (cameraVector && ["x", "y", "z"].includes(component)) {
+                const record = recordAt(
+                    `${options.engine}.cameras`,
+                    object.cpp,
+                );
+                const number = spellArgument(
+                    { kind: "number", precision: "double" },
+                    value,
+                    component,
+                );
+                return [
+                    `${cameraVectorComponentWrite(
+                        record,
+                        cameraVector,
+                        component,
+                        operator === undefined
+                            ? number
+                            : `${record}.${cameraVector}.${component} ${arithmetic(operator, node)} (${number})`,
+                        true,
+                    )};`,
+                ];
+            }
             const transform = sceneNodeTransformDescriptor(vector);
             if (object.handle === "mesh" && transform) {
                 // JavaScript computes in double and rounds once at a float store.
@@ -855,6 +925,20 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 `${vector}.set on a ${object.handle ?? "value"} is not spelled yet.`,
             );
         },
+        colorField: (object, name, kind) =>
+            object.handle && fieldValueKind(object.handle, name) === kind
+                ? fieldLocation(object.handle, name, object.cpp, options.engine)
+                : undefined,
+        // A post-process pass's own (the engine reach checks the task is one).
+        method: (object, method, args, node) =>
+            object.handle === "task" &&
+            method === "updateUniforms" &&
+            args.length === 0
+                ? postProcessUniformsUpdateCpp(options.engine, object.cpp)
+                : refuse(
+                      node,
+                      `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
+                  ),
     };
 }
 
@@ -998,6 +1082,8 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         },
         ...(operand.asNumber ? { number: operand.asNumber } : {}),
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
+        ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
+        ...(operand.color4 ? { color4: operand.color4 } : {}),
         ...(elements
             ? {
                   elements: () =>

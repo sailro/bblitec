@@ -34,6 +34,10 @@ import {
 import { nullablePhysicsLaneCpp } from "./physics-shape-parameters.js";
 import { SHADOW_GENERATOR_FACTORIES } from "./compiler/shadow-generator-factories.js";
 import {
+    postProcessComposite,
+    postProcessEffect,
+} from "./post-process-effects.js";
+import {
     pinnedMeshOptionDefault,
     pinnedParameterFlag,
     transformNodeDefaults,
@@ -57,6 +61,12 @@ export interface SpelledField {
     readonly number?: () => string;
     /** The value as a `bool`, converted from the form it is held in. */
     readonly boolean?: () => string;
+    /** A native colour field the value reads (`scene.clearColor`), its location. */
+    readonly color4?: () => string | undefined;
+    /** An object's or an array's fields at run time, each ToNumber (`EngineOperand.numberFields`). */
+    readonly numberFields?: (
+        keys: readonly (string | number)[],
+    ) => readonly string[] | undefined;
     readonly elements?: () => readonly SpelledField[];
     /**
      * The first `count` elements of an array value as native doubles, the
@@ -1486,9 +1496,7 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
     return renderTaskOptionsCpp({
         name: field("name")?.cpp ?? '"render-task"',
         target,
-        clearColor: clearColor
-            ? spriteClearColorCpp((name) => clearColor.field?.(name)?.cpp)
-            : "std::nullopt",
+        clearColor: clearColor ? taskClearColorCpp(clearColor) : "std::nullopt",
         clear: field("clr")?.cpp ?? "true",
         camera: camera?.cpp ?? `${engineObjectCppType("camera")}{}`,
         hasCamera: camera !== undefined,
@@ -1497,6 +1505,22 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
         depth: "bbl::RenderTextureRef{}",
         resolve: "bbl::RenderTargetHandle{}",
     });
+}
+
+/**
+ * A task's clear colour: an object literal's channels, a native colour
+ * field (`scene.clearColor`), or a colour value's channels read at run
+ * time.
+ */
+function taskClearColorCpp(color: SpelledField): string {
+    if (color.field)
+        return spriteClearColorCpp((name) => color.field?.(name)?.cpp);
+    const native = color.color4?.();
+    if (native !== undefined) return native;
+    const lanes =
+        color.numberFields?.(["r", "g", "b", "a"]) ??
+        color.fail("A task's clear colour is an { r, g, b, a } colour here.");
+    return `bbl::Color4{${lanes.map((lane) => `static_cast<float>(${lane})`).join(", ")}}`;
 }
 
 /**
@@ -2905,9 +2929,72 @@ const operationsByName: ReadonlyMap<string, EngineOperation> = new Map(
     Object.entries(ENGINE_OPERATIONS),
 );
 
+/**
+ * `task.updateUniforms()` on a post-process pass or composite: the pin
+ * recomputes the pass's uniform block and uploads it; native marks the
+ * record so the backend rewrites it from the parameters before the next
+ * frame it records.
+ */
+export function postProcessUniformsUpdateCpp(
+    engine: string,
+    task: string,
+): string {
+    return `bbl::update_post_process_uniforms(${engine}, ${task});`;
+}
+
+/**
+ * The features a frame-graph task factory taking `(config, engine,
+ * scene?)` reaches: the scene renderer's where it is given a scene, the
+ * bare frame graph's otherwise, then the frame-graph resources and the
+ * post-process family.
+ */
+export function frameGraphTaskFeatures(withScene: boolean): readonly Feature[] {
+    return [
+        ...(withScene
+            ? (["renderer:scene", "renderer:geometry-output"] as const)
+            : (["renderer:frame-graph"] as const)),
+        "frame-graph:resources",
+        "renderer:post-process",
+    ];
+}
+
+/** A post-process pass's creation from its options (`decidePostProcessTask`). */
+export function postProcessTaskCpp(engine: string, options: string): string {
+    return `bbl::create_post_process_task(${engine}, ${options})`;
+}
+
+/** A composite's creation by its generated factory, from its inputs (`decidePostProcessComposite`). */
+export function postProcessCompositeCpp(
+    engine: string,
+    compositeIndex: number,
+    inputs: string,
+): string {
+    return `bbl::create_composite_post_process_task_${compositeIndex}(${engine}, ${inputs})`;
+}
+
+/**
+ * A post-process pass or composite of the pin's effect tables
+ * (`postProcessEffect`, `postProcessComposite`): its descriptor, which the
+ * engine reach prepares whole as the creation, the engine, and the scene
+ * whose renderer it reads, if any.
+ */
+const POST_PROCESS_TASK: EngineOperation = {
+    features: [],
+    parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+    required: 2,
+    spell: (engine, [options]) => postProcessTaskCpp(engine, options ?? ""),
+    result: "task",
+    synchronous: true,
+};
+
 /** The operation a pinned export names, when the engine operations have it. */
 export function engineOperation(name: string): EngineOperation | undefined {
-    return operationsByName.get(name);
+    return (
+        operationsByName.get(name) ??
+        (postProcessEffect(name) || postProcessComposite(name)
+            ? POST_PROCESS_TASK
+            : undefined)
+    );
 }
 
 /** The scene records the operations' scene rules write. */

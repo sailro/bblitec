@@ -13,7 +13,10 @@ import {
 import type { LoweringServices } from "./lowering-services.js";
 import ts from "typescript";
 import { nextIterationCellCpp } from "./shared-cells.js";
-import { renderTaskMeshAddCpp } from "../engine-operations.js";
+import {
+    postProcessUniformsUpdateCpp,
+    renderTaskMeshAddCpp,
+} from "../engine-operations.js";
 import { traceSourceNode } from "./source-trace.js";
 import { activeSurvey } from "./survey.js";
 import { activeStorageDemandPlanner } from "./storage-demand-planner.js";
@@ -5800,12 +5803,12 @@ export class StatementLowerer {
                 );
             }
             context.expectArgumentCount(call, 0, 0);
-            // The pin recomputes the pass's uniform block and uploads it;
-            // native marks the record so the backend rewrites it from the
-            // parameters before the next frame it records.
             context.emit({
                 kind: "expression",
-                code: `bbl::update_post_process_uniforms(${context.requireEngine(task, call)}, ${task.cpp});`,
+                code: postProcessUniformsUpdateCpp(
+                    context.requireEngine(task, call),
+                    task.cpp,
+                ),
             });
             return true;
         }

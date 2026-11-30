@@ -48,7 +48,10 @@ import {
     requireEffectTaskMethodOwner,
 } from "./effect-task-methods.js";
 import { doubleLiteral, snakeCase } from "../cpp-literals.js";
-import { CAMERA_LIMIT_PROPERTIES } from "./camera-setters.js";
+import {
+    CAMERA_LIMIT_PROPERTIES,
+    cameraVectorField,
+} from "./camera-setters.js";
 import {
     compositeScalarAccessors,
     compositeScalarFunction,
@@ -93,6 +96,10 @@ import {
     type DataType,
 } from "./data-types.js";
 import { EmissionMap, writable } from "./emission-transaction.js";
+import {
+    isEngineObjectKind,
+    type EngineObjectKind,
+} from "./data-types/handles.js";
 import { engineSampleCountCpp } from "./engine-samples.js";
 import { httpResponseProperty } from "./http.js";
 import { webPlatformProperty } from "./web-platform.js";
@@ -499,6 +506,60 @@ export function fieldLocation(
             (!number || ("value" in rule && rule.value === "number"))
         )
             return nativeLocation(rule, ownerCpp, engineCpp);
+    return undefined;
+}
+
+/** A helper rule's native call over the owner held as `ownerCpp` (its engine `engineCpp` first where it takes it). */
+function helperCallCpp(
+    rule: Pick<
+        PropertyRead,
+        "helperTakesEngine" | "helperOwnerField" | "helperArgument"
+    >,
+    helper: string,
+    ownerCpp: string,
+    engineCpp: string,
+): string {
+    const receiver = rule.helperOwnerField
+        ? `(${ownerCpp}).${rule.helperOwnerField}`
+        : ownerCpp;
+    const engine = rule.helperTakesEngine ? `${engineCpp}, ` : "";
+    return rule.helperArgument
+        ? `${helper}(${engine}${receiver}, ${rule.helperArgument})`
+        : `${helper}(${engine}${receiver})`;
+}
+
+/**
+ * A helper rule's read of an engine object `owner.property` (`engine.scRT`)
+ * producing an engine object: its native call for an owner held as
+ * `ownerCpp` in the engine `engineCpp`, the handle kind it yields and the
+ * feature the read reaches; undefined where no such rule claims it. IR
+ * engine emission and its reach read them through it.
+ */
+export function helperHandleRead(
+    owner: string,
+    property: string,
+    ownerCpp: string,
+    engineCpp: string,
+):
+    | {
+          readonly cpp: string;
+          readonly handle: EngineObjectKind;
+          readonly feature?: Feature;
+      }
+    | undefined {
+    for (const rule of propertyRules)
+        if (
+            rule.owner === owner &&
+            rule.property === property &&
+            "helper" in rule &&
+            rule.helper !== undefined &&
+            isEngineObjectKind(rule.value)
+        )
+            return {
+                cpp: helperCallCpp(rule, rule.helper, ownerCpp, engineCpp),
+                handle: rule.value,
+                ...(rule.feature ? { feature: rule.feature } : {}),
+            };
     return undefined;
 }
 
@@ -2525,19 +2586,17 @@ export function readProperty(
         );
     }
     if (rule.access) return read(rule.access(owner.cpp));
-    if (rule.helper) {
-        const receiver = rule.helperOwnerField
-            ? `(${owner.cpp}).${rule.helperOwnerField}`
-            : owner.cpp;
-        const engine = rule.helperTakesEngine
-            ? `${context.requireEngine(owner, expression)}, `
-            : "";
+    if (rule.helper)
         return read(
-            rule.helperArgument
-                ? `${rule.helper}(${engine}${receiver}, ${rule.helperArgument})`
-                : `${rule.helper}(${engine}${receiver})`,
+            helperCallCpp(
+                rule,
+                rule.helper,
+                owner.cpp,
+                rule.helperTakesEngine
+                    ? context.requireEngine(owner, expression)
+                    : "",
+            ),
         );
-    }
     if (rule.barrier) {
         return read("");
     }
@@ -5185,20 +5244,15 @@ export class PropertyAccessLowerer {
                 };
             }
         }
-        if (
-            owner.kind === "camera" &&
-            (expression.name.text === "position" ||
-                expression.name.text === "target" ||
-                expression.name.text === "upVector")
-        ) {
+        const vector =
+            owner.kind === "camera"
+                ? cameraVectorField(expression.name.text)
+                : undefined;
+        if (vector) {
             // Not a field but three of them: the record this synthesizes
             // is what makes `camera.position.x`, `camera.target.x`, and
             // destructuring either vector read the same components.
             const engine = this.context.requireEngine(owner, expression);
-            const vector =
-                expression.name.text === "upVector"
-                    ? "up_vector"
-                    : expression.name.text;
             const cameraVector = {
                 owner: { ...owner, engineCpp: engine },
                 field: vector,

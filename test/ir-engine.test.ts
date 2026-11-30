@@ -2729,3 +2729,45 @@ main().catch(console.error);
         /setEffectTexture takes a binding name or number generation knows here\./,
     );
 });
+
+test("creates a bloom composite over a render target, its uniforms updated", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addTask, addTaskAtStart, addToScene, createArcRotateCamera, createBloomPostProcessTask, createBox, createEngine, createRenderTarget, createRenderTask, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine, 1));
+    const source = createRenderTarget({ lbl: "source", format: engine.format, dFormat: "depth24plus-stencil8", samples: 1, size: { width: 256, height: 256 } });
+    const task = createRenderTask({ name: "source", rt: source, clrColor: scene.clearColor, clr: true }, engine, scene);
+    const bloom = createBloomPostProcessTask({ name: "bloom", sourceTexture: source, targetTexture: engine.scRT, threshold: 0.1, weight: 2, kernel: 64 }, engine, scene);
+    addTaskAtStart(scene, task);
+    addTask(scene, bloom);
+    await registerScene(scene);
+    bloom.updateUniforms();
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "bloom.ts" },
+    );
+    assert.match(
+        cpp,
+        /l\d+_source = bbl::create_render_target\(\w+, \[&\]\(\) \{ auto options = bbl::RenderTargetOptions\{1u, true, true, false, 256u, 256u\};/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_composite_post_process_task_0\(\w+, bbl::PostProcessCompositeInputs\{"bloom", \w+, \{\}, bbl::swapchain_render_target\(\w+\), /,
+    );
+    assert.match(
+        cpp,
+        /#include <bblite\/upstream\/frame_graph_post_process\.hpp>/,
+    );
+    assert.match(
+        cpp,
+        /bbl::RenderTaskOptions\{std::string\("source"\), \w+, \w+\.clear_color, true,/,
+    );
+    assert.match(cpp, /bbl::update_post_process_uniforms\(\w+, \w+_bloom\);/);
+    assert.ok(manifest.features.includes("renderer:post-process"));
+});
