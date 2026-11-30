@@ -62,6 +62,7 @@ import {
     generationDocument,
     localInitializer,
     loopIterable,
+    unchangedLocal,
     rewriteBlocks,
     withUnrolledCounter,
     reachedFunctions,
@@ -2318,6 +2319,16 @@ export function engineReach(
                       : name === "meshes"
                         ? { kind: "runtime-meshes" }
                         : undefined;
+    /**
+     * What run order bound to a local: an array literal's elements only
+     * while every read leaves them as they are (`unchangedLocal`).
+     */
+    const bound = (local: IrLocal): Reached | undefined => {
+        const reached = values.get(local);
+        return reached?.kind === "tuple" && !unchangedLocal(local)
+            ? undefined
+            : reached;
+    };
     /** What the reach knows of an element of what it reached, at a run-time index. */
     const elementOf = (owner: Reached | undefined): Reached | undefined =>
         owner?.kind === "runtime-meshes" ? { kind: "runtime-mesh" } : undefined;
@@ -2333,7 +2344,7 @@ export function engineReach(
             case "await":
                 return expression(value.value, true);
             case "local":
-                return values.get(value.local);
+                return bound(value.local);
             case "property":
                 return member(expression(value.object), value.name);
             case "call": {
@@ -2930,7 +2941,7 @@ export function engineReach(
             const iterable = loopIterable(read.local);
             return iterable
                 ? elementOf(runtimeValue(iterable))
-                : (values.get(read.local) ??
+                : (bound(read.local) ??
                       runtimeValue(localInitializer(read.local)));
         }
         if (read.kind === "property")

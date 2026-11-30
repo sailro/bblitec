@@ -752,6 +752,51 @@ main().catch(console.error);
     );
 });
 
+test("knows an array literal's elements only while every read leaves them as they are", () => {
+    const source = (mutation: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createSphere, createStandardMaterial, createPbrMaterial, registerScene,
+} from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    const materials = [createStandardMaterial()];
+    ${mutation}
+    sphere.material = materials[0]!;
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    // Read alone, the element is the Standard material the mesh records.
+    const { manifest } = compileIrSource(source(""), {
+        fileName: "array-elements.ts",
+    });
+    assert.equal(manifest.sceneMeshes?.[0]?.standardMaterial, true);
+    // Changed after its declaration, the element is no longer the literal's.
+    for (const mutation of [
+        "materials.unshift(createPbrMaterial({}));",
+        "materials[0] = createPbrMaterial({});",
+    ])
+        assert.throws(
+            () =>
+                compileIrSource(source(mutation), {
+                    fileName: "array-elements.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail ===
+                    "A mesh material the engine reach does not know.",
+            mutation,
+        );
+});
+
 test("holds an engine handle's type as the program's stored engine", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";

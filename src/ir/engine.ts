@@ -230,6 +230,18 @@ const localInitializers = new WeakMap<IrLocal, IrExpression>();
 export function localInitializer(local: IrLocal): IrExpression | undefined {
     return localInitializers.get(local);
 }
+/**
+ * The locals never reassigned whose every read leaves their value as it is:
+ * an element read's object, a `length` read's, an engine operation's
+ * argument. What run order bound to one (an array literal's elements) is
+ * what each read sees; any other read (a method call, an element store, a
+ * call of a program function, an alias) may change it.
+ */
+const unchangedLocals = new WeakSet<IrLocal>();
+/** Whether every read of a local leaves its value as it is (`unchangedLocals`). */
+export function unchangedLocal(local: IrLocal): boolean {
+    return unchangedLocals.has(local);
+}
 const loopIterables = new WeakMap<IrLocal, IrExpression>();
 /** What a `for...of` local the program never reassigns takes each value of (`loopIterables`). */
 export function loopIterable(local: IrLocal): IrExpression | undefined {
@@ -331,8 +343,13 @@ function recordParameterArguments(
 function recordLocalInitializers(program: IrProgram): void {
     const reads = new Map<IrLocal, number>();
     const propertyReads = new Map<IrLocal, number>();
+    const unchangingReads = new Map<IrLocal, number>();
     const count = (counts: Map<IrLocal, number>, local: IrLocal) =>
         counts.set(local, (counts.get(local) ?? 0) + 1);
+    const unchanging = (value: IrExpression): void => {
+        const read = unview(value);
+        if (read.kind === "local") count(unchangingReads, read.local);
+    };
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -342,7 +359,15 @@ function recordLocalInitializers(program: IrProgram): void {
                     const object = unview(expression.object);
                     if (object.kind === "local")
                         count(propertyReads, object.local);
-                }
+                    if (expression.name === "length")
+                        unchanging(expression.object);
+                } else if (expression.kind === "element")
+                    unchanging(expression.object);
+                else if (engineCallName(expression) !== undefined)
+                    for (const argument of expression.kind === "call"
+                        ? expression.arguments
+                        : [])
+                        if (!argument.spread) unchanging(argument.value);
             },
             (statement) => {
                 if (
@@ -361,6 +386,9 @@ function recordLocalInitializers(program: IrProgram): void {
                     loopIterables.set(statement.local, statement.iterable);
             },
         );
+    for (const [local, count] of unchangingReads)
+        if (!local.reassigned && reads.get(local) === count)
+            unchangedLocals.add(local);
     for (const [local, count] of propertyReads) {
         const initializer = localInitializers.get(local);
         if (
