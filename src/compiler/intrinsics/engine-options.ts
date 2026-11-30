@@ -26,6 +26,7 @@ import { renderTargetStandIn } from "./render-target-stand-in.js";
 import { ApplicationRealmRequired } from "../worker-modules.js";
 import { handleCppType } from "../data-types.js";
 import type {
+    Feature,
     GeometryOutputTaskManifest,
     GeometryTextureTypeName,
     Value,
@@ -1083,6 +1084,55 @@ interface EnginePrecisionPolicy {
     floatingOrigin: boolean;
 }
 
+/** `createEngine`'s options that decide its precision policy. */
+export const ENGINE_PRECISION_OPTIONS = [
+    "useHighPrecisionMatrix",
+    "useFloatingOrigin",
+] as const;
+
+/**
+ * The precision policy of an engine's two flags, with the pin's own
+ * precondition between them.
+ *
+ * `createEngine` refuses the pair synchronously: subtracting an F64-accurate
+ * eye offset from an already-narrowed world translation recovers nothing,
+ * the low bits having gone upstream. The compiler refuses it at generation
+ * for the same reason, at the call that asked.
+ */
+export function enginePrecisionPolicy(
+    highPrecisionMatrix: boolean,
+    floatingOrigin: boolean,
+    fail: (message: string) => never,
+): EnginePrecisionPolicy {
+    if (floatingOrigin && !highPrecisionMatrix)
+        fail(
+            "useFloatingOrigin requires useHighPrecisionMatrix on the " +
+                "engine.",
+        );
+    return { highPrecisionMatrix, floatingOrigin };
+}
+
+/**
+ * The features a precision policy reaches, which is what every other
+ * emission decision reads: `useHighPrecisionMatrix` is what the pin's
+ * process-global allocator swaps on, and this port composes every world in
+ * double already -- so it reaches generation as the precondition floating
+ * origin needs rather than as a storage choice, and `useFloatingOrigin` is
+ * the one that changes what is emitted.
+ */
+export function enginePrecisionFeatures(
+    policy: EnginePrecisionPolicy,
+): Feature[] {
+    return [
+        ...(policy.highPrecisionMatrix
+            ? (["renderer:high-precision-matrix"] as const)
+            : []),
+        ...(policy.floatingOrigin
+            ? (["renderer:floating-origin"] as const)
+            : []),
+    ];
+}
+
 /**
  * `createEngine`'s `maxDevicePixelRatio`, stored as the pin stores it
  * (`?? Infinity`, unvalidated). An application realm's DOM canvas applies it
@@ -1114,15 +1164,7 @@ export function compileEnginePixelRatioCap(
     ).cpp;
 }
 
-/**
- * `useHighPrecisionMatrix` and `useFloatingOrigin`, with the pin's own
- * precondition between them.
- *
- * `createEngine` refuses the pair synchronously: subtracting an F64-accurate
- * eye offset from an already-narrowed world translation recovers nothing,
- * the low bits having gone upstream. The compiler refuses it at generation
- * for the same reason, at the call that asked.
- */
+/** `useHighPrecisionMatrix` and `useFloatingOrigin` (`enginePrecisionPolicy`). */
 export function compileEnginePrecisionPolicy(
     context: StaticBooleanContext & {
         objectProperty(
@@ -1145,12 +1187,9 @@ export function compileEnginePrecisionPolicy(
         false,
         "useFloatingOrigin",
     );
-    if (floatingOrigin && !highPrecisionMatrix) {
-        context.fail(
-            options,
-            "useFloatingOrigin requires useHighPrecisionMatrix on the " +
-                "engine.",
-        );
-    }
-    return { highPrecisionMatrix, floatingOrigin };
+    return enginePrecisionPolicy(
+        highPrecisionMatrix,
+        floatingOrigin,
+        (message) => context.fail(options, message),
+    );
 }

@@ -863,17 +863,52 @@ export function pinnedEnumMemberName(
     expression: ts.Expression,
     enumName: string,
 ): string {
-    if (
-        !ts.isPropertyAccessExpression(expression) ||
-        !ts.isIdentifier(expression.expression) ||
-        context.symbols.importedName(expression.expression) !== enumName
-    ) {
+    return (
+        pinnedEnumMember(context.symbols, expression, enumName) ??
         context.fail(
             expression,
             `Expected a member of the pinned ${enumName} enum.`,
-        );
-    }
-    return expression.name.text;
+        )
+    );
+}
+
+/**
+ * The member of the pinned `enumName` an expression names: the member it
+ * reads (`PhysicsShapeType.SPHERE`), else the one whose value it has where
+ * the caller knows it (`value`).
+ */
+export function pinnedEnumMemberNamed(
+    symbols: {
+        importedName(node: ts.Node): string | undefined;
+        pinnedEnumMemberForValue(
+            expression: ts.Expression,
+            enumName: string,
+            value: number,
+        ): string | undefined;
+    },
+    expression: ts.Expression,
+    enumName: string,
+    value: number | undefined,
+): string | undefined {
+    return (
+        pinnedEnumMember(symbols, expression, enumName) ??
+        (value === undefined
+            ? undefined
+            : symbols.pinnedEnumMemberForValue(expression, enumName, value))
+    );
+}
+
+/** The member of the pinned `enumName` an expression reads, or undefined when it reads none. */
+export function pinnedEnumMember(
+    symbols: { importedName(node: ts.Node): string | undefined },
+    expression: ts.Expression,
+    enumName: string,
+): string | undefined {
+    return ts.isPropertyAccessExpression(expression) &&
+        ts.isIdentifier(expression.expression) &&
+        symbols.importedName(expression.expression) === enumName
+        ? expression.name.text
+        : undefined;
 }
 
 /**

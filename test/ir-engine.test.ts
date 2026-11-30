@@ -1051,6 +1051,67 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
+test("reaches physics shapes, bodies and aggregates wherever they run, their options spelled at run time", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas, { useHighPrecisionMatrix: true, useFloatingOrigin: true });
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const ground = createBox(engine, 1);
+    addToScene(scene, ground);
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const shape = createPhysicsShape(world, { type: PhysicsShapeType.BOX, parameters: { extents: { x: 4, y: 0.1, z: 4 } } });
+    setPhysicsShapeMaterial(world, shape, 0.5, 0.2);
+    const body = createPhysicsBody(world, ground, PhysicsMotionType.STATIC);
+    setPhysicsBodyShape(world, body, shape);
+    const motions = [PhysicsMotionType.DYNAMIC, PhysicsMotionType.ANIMATED];
+    for (let i = 0; i < motions.length; i++) {
+        const aggregate = createPhysicsAggregate(world, ground, PhysicsShapeType.BOX, { mass: i, extents: { x: i + 1, y: 1, z: 1 } });
+        setPhysicsBodyMotionType(world, aggregate.body, motions[i]!);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "havok-shapes.ts" },
+    );
+    for (const pattern of [
+        /bbl::upstream::create_physics_primitive_shape\(\w+, bbl::upstream::PhysicsShapeType::BOX, bbl::upstream::PhysicsShapeParameters\{\.center = bbl::js::Nullable<bbl::Vec3d>\{\}, .*\.extents = bbl::js::Nullable<bbl::Vec3d>\{bbl::Vec3d\{4\.0, 0\.1, 4\.0\}\}\}\)/,
+        /bbl::upstream::set_physics_shape_material\(\w+, \w+, 0\.5, 0\.2, bbl::js::Nullable<double>\{\}\)/,
+        /bbl::upstream::create_physics_body\(\w+, bbl::upstream::physics_node\(\w+\), static_cast<bbl::upstream::PhysicsMotionType>\(/,
+        // In the loop, the aggregate's mass and extents are the run's own.
+        /bbl::upstream::create_physics_aggregate\(\w+, \w+, bbl::upstream::PhysicsShapeType::BOX, bbl::upstream::PhysicsAggregateOptions\{\w+, /,
+        /bbl::upstream::set_physics_body_motion_type\(\w+, .+, static_cast<bbl::upstream::PhysicsMotionType>\(/,
+    ])
+        assert.match(cpp, pattern);
+});
+
+test("refuses an engine's floating origin without its high-precision matrix, as the pin does", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas, { useFloatingOrigin: true });
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+                { fileName: "floating-origin.ts" },
+            ),
+        /useFloatingOrigin requires useHighPrecisionMatrix/,
+    );
+});
+
 test("records a scene's tone-mapping enable write for composition", () => {
     const program = (
         store: string,

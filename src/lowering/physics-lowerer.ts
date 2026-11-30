@@ -67,7 +67,7 @@ import {
 import {
     SHAPE_PARAMETERS,
     shapeParameterStorage,
-} from "../compiler/intrinsics/physics.js";
+} from "../physics-shape-parameters.js";
 import { recordAt } from "../compiler/record-access.js";
 import {
     enableFloatingOriginCpp,
