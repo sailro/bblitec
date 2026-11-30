@@ -48,6 +48,7 @@ import {
     physicsContainerShapeCpp,
     physicsMeshShapeCpp,
     physicsPrimitiveShapeCpp,
+    madeMaterialFacts,
     requiredLimitsCpp,
     type EngineCreationOptions,
     type SpelledField,
@@ -112,7 +113,11 @@ import {
     windowPixelRatioCapCpp,
 } from "../compiler/intrinsics/engine-options.js";
 import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
-import { standardDiffuseTexture } from "../compiler/assignments.js";
+import {
+    materialValueFamily,
+    recordMaterialFieldStore,
+    standardDiffuseTexture,
+} from "../compiler/assignments.js";
 import {
     effectBindings,
     effectWrapperRecord,
@@ -966,7 +971,11 @@ export function engineReach(
             sceneManifest.recordSceneMaterialSlot();
             return {
                 kind: "material",
-                value: { kind: "material", cpp: "", ...reached.material },
+                value: {
+                    kind: "material",
+                    cpp: "",
+                    ...madeMaterialFacts(reached.material),
+                },
             };
         }
         if (reached.lightKind !== undefined)
@@ -1586,14 +1595,34 @@ export function engineReach(
         }
     };
 
-    /** A store to an engine object's property. */
+    /** A store to an engine object's property; `plain` for `=`, not a compound one. */
     const store = (
         owner: Reached | undefined,
         name: string,
         value: Reached | undefined,
         node: ts.Node,
         stored: IrExpression,
+        plain: boolean,
     ): void => {
+        // What a material's record field store changes of composition,
+        // as the entry compiler records it.
+        if (
+            owner?.kind === "material" &&
+            MATERIAL_COMPOSITION_STORES.includes(name)
+        ) {
+            const known = plain ? generationValue(stored) : undefined;
+            recordMaterialFieldStore(
+                sceneManifest,
+                owner.value,
+                name,
+                materialValueFamily(owner.value),
+                typeof known === "number" || typeof known === "boolean"
+                    ? known
+                    : undefined,
+                plain,
+            );
+            return;
+        }
         // A Standard material's diffuse slot takes the texture through the
         // setter of its storage, which emission spells (`prepared`).
         if (owner?.kind === "material" && name === "diffuseTexture") {
@@ -1819,6 +1848,7 @@ export function engineReach(
                         stored,
                         value.node,
                         value.value,
+                        value.operator === undefined,
                     );
                 else if (value.target.kind === "local" && stored)
                     values.set(value.target.local, stored);
@@ -2325,6 +2355,7 @@ export function engineReach(
                     runtimeValue(stored.value),
                     stored.node,
                     stored.value,
+                    stored.operator === undefined,
                 );
             });
     };
@@ -3505,6 +3536,13 @@ function renderTargetTextureMember(
           : undefined;
 }
 
+/** A material's record fields whose stores composition records (`recordMaterialFieldStore`). */
+const MATERIAL_COMPOSITION_STORES: readonly string[] = [
+    "alpha",
+    "backFaceCulling",
+    "disableLighting",
+];
+
 /** The engine object properties whose stores the reach records (`store`). */
 const RECORDED_STORES: readonly string[] = [
     "diffuseTexture",
@@ -3512,6 +3550,7 @@ const RECORDED_STORES: readonly string[] = [
     "material",
     "toneMappingEnabled",
     "toneMapping",
+    ...MATERIAL_COMPOSITION_STORES,
 ];
 
 /** The functions running engine operations, and the await keeping each asynchronous one so. */

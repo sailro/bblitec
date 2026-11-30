@@ -2404,6 +2404,19 @@ export function recordSceneLight(
 }
 
 /**
+ * A made material's facts: its operation's family (`EngineOperation.material`)
+ * and, for a Standard one, its own composition input, which stores to it
+ * update (`recordMaterialFieldStore`).
+ */
+export function madeMaterialFacts(
+    facts: Pick<Value, "standardMaterial">,
+): Pick<Value, "standardMaterial" | "standardMaterialInput"> {
+    return facts.standardMaterial
+        ? { ...facts, standardMaterialInput: {} }
+        : { ...facts };
+}
+
+/**
  * `mesh.material = material` on a mesh with a scene profile: the profile
  * records the material's families (PBR, node, standard and its plugins, a
  * scene shader program) and a loaded asset PBR material.
