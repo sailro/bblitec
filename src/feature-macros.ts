@@ -77,6 +77,11 @@ export const featureMacros: readonly FeatureMacro[] = [
     // SVG text draws and measures faces through the plugin's LunaSVG/plutovg.
     { macro: "BBLITE_UI_INLINE_SVG", anyOf: ["ui:inline-svg"] },
     { macro: "BBLITE_HAS_PBR_RENDERER", anyOf: ["renderer:scene"] },
+    // The stored diffuse setter's arm for a render target's facade.
+    {
+        macro: "BBLITE_STANDARD_DIFFUSE_RENDER_TEXTURE",
+        anyOf: ["material:standard-diffuse-render-texture"],
+    },
     { macro: "BBLITE_HAS_SPRITE_RENDERER", anyOf: ["renderer:sprite"] },
     {
         macro: "BBLITE_HAS_SPRITES",

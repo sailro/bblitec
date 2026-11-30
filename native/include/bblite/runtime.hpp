@@ -13,6 +13,7 @@
 #include <bblite/rendering_contexts.hpp>
 #include <bblite/dom_event_state.hpp>
 #include <bblite/gpu_sampler.hpp>
+#include <bblite/features/standard_diffuse_render_texture.hpp>
 
 #include <algorithm>
 #include <array>
@@ -2697,6 +2698,20 @@ inline bool operator==(const PixelsTexture& left, const PixelsTexture& right) {
 // data records therefore need storage that preserves either a decoded file
 // texture or caller-supplied pixels without changing the source type.
 using StoredTexture = std::variant<FileTexture, PixelsTexture>;
+
+/**
+ * A render target's texture in plain data: the reference its facade
+ * (`retained_render_texture`) keeps, or nullptr for a texture of its own
+ * texels.
+ */
+[[nodiscard]] inline const RenderTextureRef* stored_render_texture(const FileTexture& texture) {
+    return texture.data.render_source ? &texture.data.render_source->reference : nullptr;
+}
+
+[[nodiscard]] inline const RenderTextureRef* stored_render_texture(const StoredTexture& texture) {
+    const auto* file = std::get_if<FileTexture>(&texture);
+    return file ? stored_render_texture(*file) : nullptr;
+}
 
 /** The texture record a texture of either storage binds as. */
 inline TextureData stored_texture_data(const StoredTexture& texture) {
@@ -6202,9 +6217,7 @@ inline RenderTextureRef render_target_color_view(const Engine& engine, RenderTar
  * without the object the pin's read returns.
  */
 inline GpuSampler stored_texture_gpu_sampler(Engine& engine, const StoredTexture& texture) {
-    const auto* file = std::get_if<FileTexture>(&texture);
-    const RenderTextureRef* reference =
-        file && file->data.render_source ? &file->data.render_source->reference : nullptr;
+    const RenderTextureRef* reference = stored_render_texture(texture);
     if (!reference || !reference->record_sampler)
         throw std::runtime_error(
             "Only a stored Texture2D record over a colour view keeps its sampler object.");
@@ -6335,11 +6348,11 @@ inline GpuTextureIdentity render_texture_gpu_texture(Engine& engine,
 }
 /** `texture.texture` of a stored Texture2D: its render source's (`render_texture_gpu_texture`). */
 inline GpuTextureIdentity render_texture_gpu_texture(Engine& engine, const StoredTexture& texture) {
-    const auto* file = std::get_if<FileTexture>(&texture);
-    if (!file || !file->data.render_source)
+    const RenderTextureRef* reference = stored_render_texture(texture);
+    if (!reference)
         throw std::runtime_error("Only a render target's Texture2D represents the GPUTexture "
                                  "behind it.");
-    return render_texture_gpu_texture(engine, file->data.render_source->reference);
+    return render_texture_gpu_texture(engine, *reference);
 }
 /**
  * `rt._colorView`: the one view `buildRenderTarget` creates with each
@@ -8904,6 +8917,14 @@ void set_standard_diffuse_file_texture(Engine& engine, MaterialHandle material,
                                        const FileTexture& texture);
 inline void set_standard_diffuse_texture(Engine& engine, MaterialHandle material,
                                          const StoredTexture& texture) {
+#if BBLITE_STANDARD_DIFFUSE_RENDER_TEXTURE
+    // A render target's texture in plain data is its facade
+    // (`retained_render_texture`): the slot samples the target.
+    if (const auto* target = stored_render_texture(texture)) {
+        set_standard_diffuse_render_texture(engine, material, *target);
+        return;
+    }
+#endif
     std::visit(
         [&](const auto& source) {
             if constexpr (std::is_same_v<std::decay_t<decltype(source)>, FileTexture>) {

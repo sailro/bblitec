@@ -137,6 +137,46 @@ export function gltfAnimationSpeedRatioCpp(
     return `bbl::set_animation_speed_ratio(${engine}, ${group}, ${ratio})`;
 }
 
+/**
+ * A Standard material's property the program writes as one record field
+ * holding a boolean or a colour (`disableLighting`, `emissiveColor`), as
+ * the entry compiler's record-field assignment stores it; undefined for
+ * any other.
+ */
+export function standardMaterialRecordField(property: string):
+    | {
+          readonly collection: "materials";
+          readonly field: string;
+          readonly value: "boolean" | "color3";
+          readonly invert: boolean;
+      }
+    | undefined {
+    const found = recordFieldAssignments.find(
+        (each) =>
+            each.kind === "material" &&
+            each.materialFamily === "standard" &&
+            each.property === property,
+    );
+    return found &&
+        found.collection === "materials" &&
+        typeof found.field === "string" &&
+        (found.value === "boolean" || found.value === "color3")
+        ? {
+              collection: found.collection,
+              field: found.field,
+              value: found.value,
+              invert: found.invert === true,
+          }
+        : undefined;
+}
+
+/** The properties `standardMaterialRecordField` answers for. */
+export function standardMaterialRecordProperties(): readonly string[] {
+    return recordFieldAssignments
+        .map((each) => each.property)
+        .filter((property) => standardMaterialRecordField(property));
+}
+
 /** A material colour the record keeps as a whole numeric array, or undefined. */
 export function materialColorArray(
     property: string,
@@ -5042,6 +5082,9 @@ export function standardDiffuseTexture(
         case "stored":
             return {
                 setter: "set_standard_diffuse_texture",
+                // A render target's facade reaches its arm only where the
+                // program makes render-target textures (`createRenderTargetTexture`
+                // reaches material:standard-diffuse-render-texture).
                 features: [
                     "material:standard-diffuse-file-texture",
                     "material:standard-diffuse-pixels-texture",

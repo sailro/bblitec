@@ -877,6 +877,12 @@ class ProgramEmitter {
                     return spelledValue().cpp;
                 },
                 expression,
+                typedArray: (element, what) => {
+                    const spelled = spelledValue();
+                    return spelled.held === "value"
+                        ? `bbl::ir::typed_array<${element === "f32" ? "float" : "std::uint32_t"}>(${spelled.cpp}, ${stringLiteral(what)})`
+                        : undefined;
+                },
                 text: () => {
                     const spelled = spelledValue();
                     return this.convert(

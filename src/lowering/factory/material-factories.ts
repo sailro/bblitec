@@ -999,8 +999,8 @@ void set_shader_texture(
     std::uint32_t slot,
     FileTexture texture) {
     // A stored render texture keeps its target: the slot binds it per draw.
-    if (texture.data.render_source) {
-        set_shader_render_texture(engine, material, slot, texture.data.render_source->reference);
+    if (const auto* target = stored_render_texture(texture)) {
+        set_shader_render_texture(engine, material, slot, *target);
         return;
     }
     MaterialRecord& record = shader_material(engine, material);

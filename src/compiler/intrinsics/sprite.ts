@@ -404,7 +404,7 @@ function pixelsSamplerOptions(
  * that pair is what `writeInstance` branches on: the add arm turns an unnamed
  * field into its documented default and the update arm turns it into the
  * value already in the slot. So the two entry points read the same options
- * here rather than each resolving defaults its own way - which they cannot
+ * here rather than each resolving defaults its own way — which they cannot
  * do, since only the native writer can see the previous instance.
  *
  * `positionPx` is the one field the two disagree about: `addSprite2DIndex`
@@ -480,8 +480,8 @@ function sprite2DPropsCpp(
  * for one it keeps as a number.
  *
  * A tuple written in place is already a list of compiled values. One that
- * arrives from the plain-data model - `color: getGridTint(index)` returns a
- * `Tuple<4>` - is a single native expression instead, so it binds to a local
+ * arrives from the plain-data model — `color: getGridTint(index)` returns a
+ * `Tuple<4>` — is a single native expression instead, so it binds to a local
  * first: reading four components must not call the function four times.
  */
 function tupleOption(

@@ -13,6 +13,7 @@ import {
 import type { LoweringServices } from "./lowering-services.js";
 import ts from "typescript";
 import { nextIterationCellCpp } from "./shared-cells.js";
+import { renderTaskMeshAddCpp } from "../engine-operations.js";
 import { traceSourceNode } from "./source-trace.js";
 import { activeSurvey } from "./survey.js";
 import { activeStorageDemandPlanner } from "./storage-demand-planner.js";
@@ -5817,8 +5818,7 @@ export class StatementLowerer {
         // The pin's own `opts?.material ?? mesh.material`: a call with no
         // override draws the mesh with the material it already carries.
         const add = (optionsExpression: ts.Expression | undefined): void => {
-            let materialCpp = `${recordAt(`${engine}.meshes`, mesh.cpp)}.material`;
-            let materialOverride = false;
+            let materialCpp: string | undefined;
             if (
                 optionsExpression &&
                 !context.symbols.isGlobalUndefined(
@@ -5840,7 +5840,6 @@ export class StatementLowerer {
                 context.expectKind(material, "material", materialExpression);
                 context.expectSameEngine(task, material, call);
                 materialCpp = material.cpp;
-                materialOverride = true;
                 const meshProfile =
                     mesh.sceneMeshIndex ?? mesh.sceneMeshProfileIndex;
                 recordMaterialDraw(
@@ -5868,7 +5867,7 @@ export class StatementLowerer {
             }
             context.emit({
                 kind: "expression",
-                code: `bbl::add_render_task_mesh(${engine}, ${task.cpp}, ${mesh.cpp}, ${materialCpp}, ${materialOverride});`,
+                code: `${renderTaskMeshAddCpp(engine, task.cpp, mesh.cpp, materialCpp)};`,
             });
         };
         const optionsExpression =

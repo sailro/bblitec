@@ -32,6 +32,7 @@ import {
     receiveShadowsStoreCpp,
     recordNameStoreCpp,
     standardDiffuseTexture,
+    standardMaterialRecordField,
     storedDiffuseOperand,
 } from "../compiler/assignments.js";
 import {
@@ -169,6 +170,16 @@ export interface EngineOperand {
         count: number,
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
+    /**
+     * A typed-array operand as the native `js::TypedArray` of `element`
+     * (`f32` a Float32Array, `u32` a Uint32Array), sharing the value's
+     * buffer, checked at run time to be one (a TypeError naming `what`, the
+     * operation); undefined when it is not held as a value.
+     */
+    readonly typedArray?: (
+        element: "f32" | "u32",
+        what: string,
+    ) => string | undefined;
     /** The operand as a `std::string`, converted from the form it is held in (a string a value holds, checked). */
     readonly text?: () => string;
     /** The operand as a `bool`, converted from the form it is held in (a boolean a value holds, checked). */
@@ -272,6 +283,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 refuse(
                     node,
                     `${name} takes at most ${operation.parameters.length} argument(s).`,
+                );
+            if (operation.native)
+                options.native.define(
+                    operation.native.name,
+                    operation.native.lower,
                 );
             if (options.realm && name === "createEngine") {
                 const canvas = args[0];
@@ -589,6 +605,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         .map(doubleLiteral)
                         .join(", ")}}`,
                 );
+            // A Standard material's boolean or colour record field
+            // (`standardMaterialRecordField`, the entry compiler's table).
+            const recordField =
+                object.handle === "material"
+                    ? standardMaterialRecordField(name)
+                    : undefined;
+            if (recordField) {
+                const known = generationValue(value.expression);
+                const spelled =
+                    recordField.value === "color3"
+                        ? spellArgument({ kind: "color3" }, value, name)
+                        : typeof known === "boolean"
+                          ? String(known)
+                          : value.cpp;
+                return `${recordAt(`${options.engine}.${recordField.collection}`, object.cpp)}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
+            }
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -847,6 +879,14 @@ function spellArgument(
         }
         case "bag":
             return parameter.spell(spelledField(operand, operation));
+        case "typed-array":
+            return (
+                operand.typedArray?.(parameter.element, operation) ??
+                refuse(
+                    node,
+                    `${operation}'s typed array is not held as a value here.`,
+                )
+            );
         case "options":
             return parameter.options.spell(
                 optionSpellings(parameter, operand, operation),
