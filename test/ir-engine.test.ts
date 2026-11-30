@@ -939,6 +939,34 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
+test("records a scene's tone-mapping enable write for composition", () => {
+    const program = (
+        store: string,
+    ) => `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${store}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const mutable = (store: string) =>
+        JSON.stringify(
+            lowerIrSource(program(store), {
+                fileName: "tone-mapping.ts",
+            }).parts.records([]),
+        ).includes('"mutableToneMappingEnabled":true');
+    assert.equal(
+        mutable("scene.imageProcessing.toneMappingEnabled = false;"),
+        true,
+    );
+    assert.equal(mutable(""), false);
+});
+
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

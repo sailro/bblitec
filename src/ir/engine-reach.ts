@@ -193,6 +193,8 @@ type Reached =
     | { readonly kind: "asset" }
     | { readonly kind: "texture"; readonly storage: "file" }
     | { readonly kind: "sprite-layer"; readonly depth: string }
+    /** A scene's `imageProcessing`. */
+    | { readonly kind: "image-processing" }
     /** An array literal's elements (what `await Promise.all([...])` settles into). */
     | {
           readonly kind: "tuple";
@@ -1017,6 +1019,14 @@ export function engineReach(
             if (value) owner.camera = value;
             return;
         }
+        // Composition keeps both tone-mapping states once a scene writes it.
+        if (
+            owner?.kind === "image-processing" &&
+            name === "toneMappingEnabled"
+        ) {
+            sceneManifest.recordToneMappingEnabledMutation();
+            return;
+        }
         if (
             owner?.kind === "mesh" &&
             name === "material" &&
@@ -1031,6 +1041,18 @@ export function engineReach(
             refuse(node, "A mesh material the engine reach does not know.");
     };
 
+    /** What the reach knows of a member of what it reached: a scene's camera, its image processing. */
+    const member = (
+        owner: Reached | undefined,
+        name: string,
+    ): Reached | undefined =>
+        owner?.kind !== "scene"
+            ? undefined
+            : name === "camera"
+              ? owner.camera
+              : name === "imageProcessing"
+                ? { kind: "image-processing" }
+                : undefined;
     const expression = (
         value: IrExpression,
         awaited = false,
@@ -1044,12 +1066,8 @@ export function engineReach(
                 return expression(value.value, true);
             case "local":
                 return values.get(value.local);
-            case "property": {
-                const owner = expression(value.object);
-                return owner?.kind === "scene" && value.name === "camera"
-                    ? owner.camera
-                    : undefined;
-            }
+            case "property":
+                return member(expression(value.object), value.name);
             case "call": {
                 const name = engineCallName(value);
                 if (name === undefined) {
@@ -1358,6 +1376,8 @@ export function engineReach(
                 ? undefined
                 : (values.get(read.local) ??
                       runtimeValue(localInitializer(read.local)));
+        if (read.kind === "property")
+            return member(runtimeValue(read.object), read.name);
         const name = engineCallName(read);
         return name === undefined ? undefined : constructAt(name, read);
     };
@@ -2421,6 +2441,7 @@ const RECORDED_STORES: readonly string[] = [
     "diffuseTexture",
     "camera",
     "material",
+    "toneMappingEnabled",
 ];
 
 /** The functions running engine operations, and the await keeping each asynchronous one so. */
