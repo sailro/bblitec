@@ -438,6 +438,12 @@ export type IrExpression = IrNode &
          * nothing behind it): a ReferenceError.
          */
         | { readonly kind: "unbound"; readonly name: string }
+        /**
+         * `import(specifier)`: a promise of the module's namespace, the module
+         * evaluated first. Kept through lowering, so generation can decide it
+         * (a branch it prunes, a module the engine reach reads).
+         */
+        | { readonly kind: "dynamic-import"; readonly specifier: IrExpression }
         /** `/pattern/flags`: a new RegExp object each evaluation. */
         | {
               readonly kind: "regexp";

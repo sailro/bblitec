@@ -46,6 +46,8 @@ export function hasEffects(expression: IrExpression, reads: boolean): boolean {
                 "await",
                 "yield",
                 "tagged-template",
+                // A module's evaluation runs its top level.
+                "dynamic-import",
             ].includes(value.kind) ||
             (reads &&
                 ["property", "element", "super-property"].includes(value.kind))

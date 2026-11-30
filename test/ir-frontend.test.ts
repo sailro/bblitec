@@ -759,3 +759,14 @@ test("refuses what it does not lower, at the construct's site", () => {
             source,
         );
 });
+
+test("keeps a dynamic import through lowering, its specifier an expression", () => {
+    assertLines(
+        lowered(`async function load(): Promise<unknown> {
+    return await import("./helpers.js");
+}
+load();
+`),
+        ['  return await(dynamic-import(constant("./helpers.js")))'],
+    );
+});
