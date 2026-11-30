@@ -2754,6 +2754,16 @@ class ProgramEmitter {
                 };
             }
             case "property": {
+                // A library global's member (`Math.random = seed`,
+                // `globalThis.fetch = wrapped`): a stage that owns it (a
+                // node-particle seed, a browser helper's erasure) consumes
+                // the store before emission.
+                const library = unview(target.object);
+                if (library.kind === "global")
+                    return refuse(
+                        node,
+                        `A store to the library's '${library.name}.${target.name}' is not spelled yet.`,
+                    );
                 const field = this.staticField(
                     target.object,
                     target.name,

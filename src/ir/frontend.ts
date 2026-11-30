@@ -4,6 +4,7 @@ import {
     sourceFileNodes,
 } from "../compiler/analysis-walk.js";
 import { isStaticMember } from "../compiler/class-members.js";
+import { nativeModuleUrl } from "../compiler/deployment.js";
 import {
     IrRefusal,
     refusalUnit,
@@ -2636,6 +2637,15 @@ class Frontend {
         const members = (at: ts.Node) => namedMember(this.checker, at);
         const enumValue = enumMemberConstant(this.checker, node);
         if (enumValue !== undefined) return this.constant(node, enumValue);
+        // `import.meta.url`: natively a module's URL is the package's public
+        // root, as the entry compiler reads it (`nativeModuleUrl`).
+        if (
+            ts.isPropertyAccessExpression(node) &&
+            ts.isMetaProperty(node.expression) &&
+            node.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
+            node.name.text === "url"
+        )
+            return this.constant(node, nativeModuleUrl);
         const math = mathConstantAccess(node, globals, members);
         if (math) return this.constant(node, math.value);
         const number = numberConstant(node, globals);
@@ -2716,11 +2726,6 @@ class Frontend {
                 this.capture(found.local);
                 return { kind: "static", local: found.local };
             }
-            if (
-                libraryStaticMember(this.checker, node) &&
-                !(member && this.globalExpando(node.expression, member.name))
-            )
-                this.fail(node, "an assignment to a library static member");
             const object = this.expression(node.expression);
             if (member && keyIndex(member.name) === undefined)
                 return { kind: "property", object, name: member.name };
@@ -2733,33 +2738,6 @@ class Frontend {
             };
         }
         return this.fail(node, "an assignment target", syntaxName(node));
-    }
-
-    /**
-     * Whether `object` is the global object (`window`, `globalThis`, through
-     * a cast) and `name` a member the library does not declare on it: an
-     * expando the program stores (`(window as any).__scene = scene`), which
-     * lowers as a property store on the global.
-     */
-    private globalExpando(object: ts.Expression, name: string): boolean {
-        const global = unwrapExpression(object);
-        if (
-            !ts.isIdentifier(global) ||
-            (global.text !== "window" && global.text !== "globalThis")
-        )
-            return false;
-        // `globalThis` is the checker's own symbol, with no declaration;
-        // `window` the library's. Either is the program's when it declares it.
-        const declarations =
-            declaredSymbol(this.checker, global)?.declarations ?? [];
-        return (
-            (global.text === "globalThis" || declarations.length > 0) &&
-            declarations.every(declarationInDefaultLibrary) &&
-            !this.checker.getPropertyOfType(
-                this.checker.getTypeAtLocation(global),
-                name,
-            )
-        );
     }
 
     private assignLocal(
