@@ -186,6 +186,7 @@ function spelledStatements(
                                   operand(argument.value),
                               ),
                               expression.node,
+                              expression,
                           );
                 assert.ok(call, `no engine call: ${name}`);
                 return {
@@ -227,6 +228,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         engine: "v_engine",
         prepared: new Map(),
         frameCallbacks: new Set(),
+        preparedCalls: new Map(),
     });
     // The entry compiler's main.cpp for scene2, but the camera's two angles,
     // which generation folds (`-Math.PI / 2` is exactly -1.5707963267948966)
@@ -346,4 +348,35 @@ main().catch(console.error);
             lines.includes(expected),
             `missing line:\n${expected}\nin:\n${cpp}`,
         );
+});
+test("writes a shader uniform generation resolves to its slot, in order and in a loop", () => {
+    const source = `import { createEngine, createSceneContext, createShaderMaterial, createSphere, addToScene, setShaderUniform, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const material = createShaderMaterial({
+        name: "tinted",
+        vertexSource: "@vertex fn mainVertex(input: VertexInput) -> @builtin(position) vec4<f32> { return shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0); }",
+        fragmentSource: "@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(uniforms.tint, 1.0); }",
+        attributes: ["position"],
+        uniforms: ["worldViewProjection", { name: "tint", type: "vec3<f32>", defaultValue: [1, 1, 1] }],
+    });
+    setShaderUniform(material, "tint", [1, 0.5, 0.25]);
+    for (let i = 0; i < 2; i++) setShaderUniform(material, "tint", [i, 0, 0]);
+    const sphere = createSphere(engine, { segments: 8, diameter: 1 });
+    sphere.material = material;
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const cpp = compileIrSource(source, { fileName: "uniform-slots.ts" }).cppFiles.get("main.cpp") ?? "";
+    const writes = cpp
+        .split("\n")
+        .filter((line) => line.includes("shader_uniform"))
+        .filter((line) => !line.includes("#include"));
+    assert.equal(writes.length, 2);
+    for (const write of writes) assert.match(write, /set_scene_shader_uniform_value\(/);
 });

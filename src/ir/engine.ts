@@ -84,6 +84,7 @@ export function engineStage(
         : [];
     const wrapper = settleEntryWrapper(program, checker);
     recordLocalInitializers(program);
+    foldShaderSources(program);
     return {
         engine,
         entryWrapper: wrapper?.function,
@@ -114,6 +115,12 @@ export const UNKNOWN_AT_GENERATION = Symbol("unknown at generation");
  * primitive has its initializer's value at generation.
  */
 const localInitializers = new WeakMap<IrLocal, IrExpression>();
+/** The pin's `wgsl` tag, through the package entry or its own module. */
+const PINNED_WGSL_TAG: readonly string[] = [
+    `${PINNED_PACKAGE}#wgsl`,
+    "src/shader/wgsl.ts#wgsl",
+];
+
 /** The locals `generationValue` is reading through, so a cycle is unknown. */
 const readingLocals = new Set<IrLocal>();
 /**
@@ -232,6 +239,33 @@ export function generationValue(
             } finally {
                 readingLocals.delete(object.local);
             }
+        }
+        // The pin's `wgsl` tag (src/shader/wgsl.ts) joins the cooked
+        // strings with `String` of each value.
+        case "tagged-template": {
+            const callee = expression.callee;
+            const read =
+                callee.kind === "value" ? unview(callee.value) : undefined;
+            const tag =
+                callee.kind === "intrinsic"
+                    ? callee.name
+                    : read?.kind === "global"
+                      ? read.name
+                      : undefined;
+            if (tag === undefined || !PINNED_WGSL_TAG.includes(tag))
+                return UNKNOWN_AT_GENERATION;
+            let source = expression.strings[0] ?? "";
+            for (const [index, part] of expression.values.entries()) {
+                const value = generationValue(part);
+                if (
+                    typeof value !== "string" &&
+                    typeof value !== "number" &&
+                    typeof value !== "boolean"
+                )
+                    return UNKNOWN_AT_GENERATION;
+                source += String(value) + (expression.strings[index + 1] ?? "");
+            }
+            return source;
         }
         case "unary": {
             const operand = generationValue(expression.operand);
@@ -916,6 +950,33 @@ function withoutSurface(
     return call === value
         ? rebuilt
         : { ...value, kind: "view", value: rebuilt };
+}
+
+/**
+ * Declares a shader source the pin's `wgsl` tag builds from values
+ * generation knows as its text: the tag runs nothing else
+ * (src/shader/wgsl.ts), so the program declares the string it returns.
+ */
+function foldShaderSources(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "declare" || !statement.initializer)
+                return undefined;
+            const template = unview(statement.initializer);
+            if (template.kind !== "tagged-template") return undefined;
+            const text = generationValue(template);
+            return typeof text === "string"
+                ? {
+                      ...statement,
+                      initializer: {
+                          node: template.node,
+                          type: template.type,
+                          kind: "constant",
+                          value: text,
+                      },
+                  }
+                : undefined;
+        });
 }
 
 /** `expression` through its views. */

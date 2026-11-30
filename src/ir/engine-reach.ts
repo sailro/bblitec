@@ -13,6 +13,7 @@ import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import type {
     CompileAsset,
     CompiledNodeMaterial,
+    CompiledShaderUniformDefault,
     Feature,
     Value,
 } from "../compiler/types.js";
@@ -20,7 +21,13 @@ import {
     engineOperation,
     type EngineOperation,
     nodeMaterialCreation,
+    type PreparedCall,
+    type PreparedSpelling,
     recordMeshMaterial,
+    shaderUniformSlotWriteCpp,
+    uniformComponentsFromBag,
+    rememberedSceneMaterialCpp,
+    shaderMaterialCreationCpp,
     sprite2DLayerOptionsCpp,
     billboardSystemOptionsCpp,
     recordSceneLight,
@@ -54,6 +61,18 @@ import {
 } from "../compiler/intrinsics/asset.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import { standardDiffuseTexture } from "../compiler/assignments.js";
+import {
+    reachSceneShaderProgram,
+    reserveShaderDefine,
+    shaderDepthBias,
+    shaderUniformSlot,
+    shaderDepthCompare,
+    sortShaderDefines,
+    typedShaderUniform,
+    validateShaderAttributes,
+} from "../compiler/shader-material.js";
+import { keepsShaderCreations } from "../compiler/shader-derivations.js";
+import { shaderVariantFacts } from "../compiler/values/model.js";
 import {
     blendModeCpp,
     pinnedDefaultBlendCpp,
@@ -109,13 +128,15 @@ export interface EngineReach {
     readonly assets: ReadonlyMap<string, CompileAsset>;
     readonly assetPayloads: Map<string, string>;
     /** The spellings of the operations' `prepared` arguments. */
-    readonly prepared: ReadonlyMap<IrExpression, string>;
+    readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /**
      * The functions passed as frame callbacks, which the reach walked as
      * running at a time and a count generation does not know
      * (`recordsNothingPerCall`): emission spells no other as one.
      */
     readonly frameCallbacks: ReadonlySet<IrFunction>;
+    /** The calls whose whole spelling the reach prepared (`PreparedCall`). */
+    readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /** The functions only prepared arguments reach (`absorbedFunctions`), which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The program's adaptations for its ordered features. */
@@ -140,13 +161,60 @@ export function engineReach(
     sourceFile: ts.SourceFile,
     options: EntryOptions,
     checker: ts.TypeChecker,
+    compilerProgram: ts.Program,
 ): EngineReach {
     const fileName = options.fileName;
     const features = new Set<Feature>(["core"]);
     const featureSites = new Map<Feature, string>();
     const assets = new Map<string, CompileAsset>();
     const assetPayloads = new Map<string, string>();
-    const prepared = new Map<IrExpression, string>();
+    const prepared = new Map<IrExpression, PreparedSpelling>();
+    const preparedCalls = new Map<IrExpression, PreparedCall>();
+    /**
+     * `setShaderUniform` on a shader material the reach knows, by a name
+     * generation knows: the write to the slot generation resolves
+     * (`shaderUniformSlot`), as the entry compiler writes it. Any other
+     * write stays by name, which the native runtime resolves.
+     */
+    const uniformSlotWrite = (
+        call: IrExpression,
+        material: Reached | undefined,
+    ): void => {
+        const name = argument(call, 1);
+        const known = name && generationValue(name);
+        if (material?.kind !== "material") return;
+        const variant = material.value.shaderVariant;
+        if (variant === undefined || typeof known !== "string") return;
+        const slot = shaderUniformSlot(
+            sceneManifest,
+            variant,
+            known,
+            [1, 2, 3, 4, 16],
+            call.node,
+            (message) => refuse(call.node, message),
+        );
+        const sceneMaterialSlot = material.value.sceneMaterialSlot;
+        preparedCalls.set(call, (engine, [target, , value]) =>
+            shaderUniformSlotWriteCpp(
+                engine,
+                target?.cpp ?? "",
+                sceneMaterialSlot,
+                slot.offset,
+                value
+                    ? uniformComponentsFromBag(value, slot.count)
+                    : refuse(call.node, "setShaderUniform takes a value."),
+            ),
+        );
+    };
+    /** What the reach knows of a local declared once and never reassigned, wherever it is read. */
+    const declaredValue = (value: IrExpression | undefined) => {
+        const read = value && unview(value);
+        return read?.kind === "local" &&
+            !read.local.reassigned &&
+            ts.isVariableDeclaration(read.local.declaration)
+            ? values.get(read.local)
+            : undefined;
+    };
     let registered = false;
     let started = false;
     const sceneManifest = new SceneManifestRecorder({
@@ -492,6 +560,9 @@ export function engineReach(
             }
             case "createSolidTexture2D":
                 return { kind: "texture", storage: "file" };
+            case "setShaderUniform":
+                uniformSlotWrite(call, args[0]);
+                return undefined;
             case "createPbrMaterial": {
                 const props = argument(call, 0);
                 if (!props)
@@ -521,6 +592,50 @@ export function engineReach(
                         kind: "material",
                         cpp: "",
                         scenePbrMaterialIndex: decided.scenePbrMaterialIndex,
+                    },
+                };
+            }
+            case "createShaderMaterial": {
+                const options = argument(call, 0);
+                if (!options)
+                    return refuse(
+                        call.node,
+                        "createShaderMaterial takes its options.",
+                    );
+                if (
+                    keepsShaderCreations({
+                        checker,
+                        program: compilerProgram,
+                        symbols: moduleReferences.symbols,
+                    })
+                )
+                    refuse(
+                        call.node,
+                        "A shader material whose creation options the program reads back or derives from is not reached yet.",
+                    );
+                const slot = sceneManifest.recordSceneMaterialSlot();
+                const { name, id, transmissive } = sceneShaderMaterial(
+                    sceneManifest,
+                    options,
+                );
+                prepared.set(options, (engine) =>
+                    rememberedSceneMaterialCpp(
+                        engine,
+                        slot,
+                        shaderMaterialCreationCpp(
+                            engine,
+                            `${id}u`,
+                            transmissive,
+                        ),
+                    ),
+                );
+                return {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        ...shaderVariantFacts([name]),
+                        sceneMaterialSlot: slot,
                     },
                 };
             }
@@ -957,6 +1072,8 @@ export function engineReach(
                 );
             for (const feature of operation.features)
                 reachFeature(feature, call.node);
+            if (name === "setShaderUniform")
+                uniformSlotWrite(call, declaredValue(argument(call, 0)));
         }
         for (const store of stores)
             refuse(
@@ -985,6 +1102,7 @@ export function engineReach(
         assetPayloads,
         prepared,
         frameCallbacks,
+        preparedCalls,
         absorbed: absorbedFunctions(program, prepared),
         adaptations: (ordered) =>
             compileAdaptations(
@@ -1168,6 +1286,215 @@ function billboardSystemOptions(
     });
 }
 
+/**
+ * A scene-local shader material's program from options generation knows
+ * (`reachSceneShaderProgram`, the entry compiler's owner); the options
+ * the reach does not follow yet (samplers, external textures, storage
+ * buffers, an explicit blend) refuse.
+ */
+function sceneShaderMaterial(
+    sceneManifest: SceneManifestRecorder,
+    value: IrExpression,
+): {
+    readonly name: string;
+    readonly id: number;
+    readonly transmissive: boolean;
+} {
+    const site = value.node;
+    const object = unview(value);
+    if (object.kind !== "object")
+        return refuse(
+            site,
+            "createShaderMaterial's options are an object literal here.",
+        );
+    const fail = (message: string): never => refuse(site, message);
+    const known: Record<string, GenerationValue> = {};
+    for (const [index, field] of object.layout.fields.entries()) {
+        const part = object.fields[index];
+        if (!part) continue;
+        if (!SHADER_MATERIAL_OPTIONS_REACHED.includes(field.name))
+            fail(`createShaderMaterial's '${field.name}' is not reached yet.`);
+        const knownPart = generationValue(part);
+        if (knownPart === UNKNOWN_AT_GENERATION)
+            return refuse(
+                part.node,
+                `createShaderMaterial's ${field.name} is not a value generation knows here.`,
+            );
+        known[field.name] = knownPart;
+    }
+    const text = (name: string): string | undefined => {
+        const field = known[name];
+        if (field === undefined || typeof field === "string") return field;
+        return fail(`createShaderMaterial's ${name} takes a string.`);
+    };
+    const flag = (name: string, fallback: boolean): boolean => {
+        const field = known[name];
+        if (field === undefined) return fallback;
+        if (typeof field === "boolean") return field;
+        return fail(`createShaderMaterial's ${name} takes a boolean.`);
+    };
+    const vertexSource = text("vertexSource");
+    const fragmentSource = text("fragmentSource");
+    const attributes = known.attributes;
+    if (
+        vertexSource === undefined ||
+        fragmentSource === undefined ||
+        attributes === undefined
+    )
+        return fail(
+            "Shader material requires vertexSource, fragmentSource, and attributes.",
+        );
+    if (!vertexSource || !fragmentSource)
+        fail("Shader vertexSource and fragmentSource must be nonempty.");
+    if (
+        !Array.isArray(attributes) ||
+        !attributes.every((each) => typeof each === "string")
+    )
+        return fail("createShaderMaterial's attributes are a list of strings.");
+    validateShaderAttributes(attributes, fail);
+    const uniformDefaults: CompiledShaderUniformDefault[] = [];
+    const uniformList = known.uniforms ?? [];
+    if (!Array.isArray(uniformList))
+        return fail("createShaderMaterial's uniforms are a list.");
+    const uniforms = uniformList.map((entry): string => {
+        if (typeof entry === "string") return entry;
+        if (!isKnownRecord(entry))
+            return fail(
+                "Shader uniforms must be string or typed object literals.",
+            );
+        for (const name of Object.keys(entry))
+            if (!["name", "type", "defaultValue"].includes(name))
+                fail(
+                    "Typed shader uniforms support name, type, and defaultValue.",
+                );
+        const { name, type, defaultValue } = entry;
+        if (typeof name !== "string" || typeof type !== "string")
+            return fail("Typed shader uniforms require name and type.");
+        const { signature, components } = typedShaderUniform(
+            name,
+            type,
+            defaultValue !== undefined,
+            fail,
+        );
+        if (defaultValue !== undefined) {
+            const lanes = Array.isArray(defaultValue)
+                ? defaultValue
+                : [defaultValue];
+            const values = lanes.filter(
+                (lane): lane is number => typeof lane === "number",
+            );
+            if (values.length !== lanes.length || values.length !== components)
+                fail(
+                    `Shader uniform default '${name}' is ${components} number(s) generation knows here.`,
+                );
+            uniformDefaults.push({ name, values });
+        }
+        return signature;
+    });
+    // One namespace across the generated uniform and define names.
+    const generatedNames = new Set(
+        uniforms.map((signature) => {
+            const separator = signature.indexOf(":");
+            return separator < 1 ? signature : signature.slice(0, separator);
+        }),
+    );
+    const declaredDefines = known.defines ?? {};
+    if (!isKnownRecord(declaredDefines))
+        return fail("createShaderMaterial's defines are an object.");
+    const defines = sortShaderDefines(
+        Object.entries(declaredDefines).map(([name, define]) => {
+            reserveShaderDefine(name, generatedNames, fail);
+            if (typeof define !== "boolean" && typeof define !== "number")
+                return fail(
+                    `Shader material define '${name}' is a boolean or a number.`,
+                );
+            return { name, value: define };
+        }),
+    );
+    const needAlphaBlending = flag("needAlphaBlending", false);
+    const blendMode = text("blendMode") ?? "alpha";
+    if (blendMode !== "alpha" && blendMode !== "additive")
+        fail(
+            `Shader material blendMode must be 'alpha' or 'additive', received '${blendMode}'.`,
+        );
+    const depthCompare = text("depthCompare");
+    if (depthCompare !== undefined)
+        tableEntry(
+            { fail: (_node, message) => fail(message) },
+            shaderDepthCompare,
+            depthCompare,
+            site,
+        );
+    const depthBias: { depthBias?: number; depthBiasSlopeScale?: number } = {};
+    for (const option of ["depthBias", "depthBiasSlopeScale"] as const) {
+        const field = known[option];
+        if (field === undefined) continue;
+        depthBias[option] = shaderDepthBias(
+            option,
+            field === null ? 0 : typeof field === "number" ? field : undefined,
+            fail,
+        );
+    }
+    const name = text("name");
+    const reached = reachSceneShaderProgram(
+        { sceneManifest },
+        name,
+        {
+            vertexSource,
+            fragmentSource,
+            attributes,
+            uniforms,
+            uniformDefaults,
+            samplers: [],
+            samplerDeclarations: [],
+            storageBuffers: [],
+            defines,
+            needAlphaBlending,
+            blendMode: blendMode === "additive" ? "additive" : "alpha",
+            needAlphaTesting: flag("needAlphaTesting", false),
+            backFaceCulling: flag("backFaceCulling", true),
+            depthWrite: flag("depthWrite", !needAlphaBlending),
+            ...(depthCompare === undefined ? {} : { depthCompare }),
+            ...(known.depthOnlyFragment === undefined
+                ? {}
+                : { depthOnlyFragment: flag("depthOnlyFragment", false) }),
+            ...(known.useThinInstanceColors === undefined
+                ? {}
+                : {
+                      thinInstanceColorOption: flag(
+                          "useThinInstanceColors",
+                          false,
+                      ),
+                  }),
+            ...depthBias,
+        },
+        site,
+        { name: fail, uniforms: fail },
+    );
+    return { ...reached, transmissive: flag("transmissive", false) };
+}
+
+/** The `createShaderMaterial` options the IR's engine reach follows. */
+const SHADER_MATERIAL_OPTIONS_REACHED: readonly string[] = [
+    "name",
+    "vertexSource",
+    "fragmentSource",
+    "attributes",
+    "uniforms",
+    "defines",
+    "needAlphaBlending",
+    "blendMode",
+    "needAlphaTesting",
+    "backFaceCulling",
+    "depthWrite",
+    "depthCompare",
+    "depthOnlyFragment",
+    "depthBias",
+    "depthBiasSlopeScale",
+    "transmissive",
+    "useThinInstanceColors",
+];
+
 /** `loadSpriteAtlas`'s options, as generation knows them; refuses others. */
 function spriteAtlasOptions(
     value: IrExpression,
@@ -1330,7 +1657,7 @@ function objectField(
  */
 function absorbedFunctions(
     program: IrProgram,
-    prepared: ReadonlyMap<IrExpression, string>,
+    prepared: ReadonlyMap<IrExpression, PreparedSpelling>,
 ): Set<IrFunction> {
     const inPrepared = new Set<IrExpression>();
     for (const argument of prepared.keys())

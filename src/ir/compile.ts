@@ -12,7 +12,11 @@ import type {
 } from "../compiler/types.js";
 import { entryOptions, type EntryOptions } from "../compiler/entry-options.js";
 import { stringLiteral } from "../cpp-literals.js";
-import { sceneRegistrationDefinition } from "../engine-operations.js";
+import {
+    sceneRegistrationDefinition,
+    type PreparedCall,
+    type PreparedSpelling,
+} from "../engine-operations.js";
 import { emitProgram, type EngineProgram } from "./emit-cpp.js";
 import { engineEmission } from "./emit-engine.js";
 import { engineReach } from "./engine-reach.js";
@@ -38,7 +42,9 @@ export interface IrCompilation {
     /** Its name, window, search, deployment and asset reads, resolved. */
     readonly options: EntryOptions;
     /** The spellings the engine reach prepared for engine operations' arguments. */
-    readonly prepared: ReadonlyMap<IrExpression, string>;
+    readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
+    /** The calls whose whole spelling the engine reach prepared. */
+    readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /** The functions the engine reach walked as frame callbacks. */
     readonly frameCallbacks: ReadonlySet<IrFunction>;
     /** The functions only prepared arguments reach, which emission spells none of. */
@@ -95,7 +101,14 @@ export function lowerIrSource(
     // What generation knows of the browser host and the engine.
     const facts = engineStage(ir, checker);
     const resolved = entryOptions(options, fileName);
-    const reach = engineReach(ir, facts, sourceFile, resolved, checker);
+    const reach = engineReach(
+        ir,
+        facts,
+        sourceFile,
+        resolved,
+        checker,
+        program,
+    );
     return {
         ir,
         facts,
@@ -115,6 +128,7 @@ export function lowerIrSource(
         options: resolved,
         prepared: reach.prepared,
         frameCallbacks: reach.frameCallbacks,
+        preparedCalls: reach.preparedCalls,
         absorbed: reach.absorbed,
     };
 }
@@ -172,6 +186,7 @@ function engineProgram(
                 engine: engineCpp,
                 prepared: lowered.prepared,
                 frameCallbacks: lowered.frameCallbacks,
+                preparedCalls: lowered.preparedCalls,
             }),
         frame: {
             head: [
