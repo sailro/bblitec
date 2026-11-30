@@ -2004,6 +2004,96 @@ main().catch(console.error);
     );
 });
 
+test("walks a counted loop over an array literal's length once per element", () => {
+    const source = (extra: string) => `import { addToScene, createDirectionalLight, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const tiles = [
+        { name: "ambient", light: createHemisphericLight([0, 1, 0], 0.5) },
+        { name: "sun", light: createDirectionalLight([0, -1, 0], 1) },
+    ];
+    ${extra}
+    for (let i = 0; i < tiles.length; i++) {
+        const tile = tiles[i]!;
+        console.log(\`light \${tile.name}\`);
+        addToScene(scene, tile.light);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { manifest } = compileIrSource(source(""), {
+        fileName: "counted-lights.ts",
+    });
+    for (const feature of ["light:hemispheric", "light:directional"] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    // A list a read may change has no length run order knows.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    'tiles.push({ name: "key", light: createDirectionalLight([1, 0, 0], 1) });',
+                ),
+                { fileName: "counted-lights.ts" },
+            ),
+        /records per call/,
+    );
+    // A helper called with each list walks its loop once per call, the
+    // list passed to a parameter every read of which leaves it as it is.
+    const helper = compileIrSource(
+        `import { addToScene, createDirectionalLight, createEngine, createHemisphericLight, createPointLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const low = [{ light: createHemisphericLight([0, 1, 0], 0.5) }];
+    const high = [{ light: createDirectionalLight([0, -1, 0], 1) }, { light: createPointLight([0, 2, 0], 1) }];
+    const place = (strip: { light: Parameters<typeof addToScene>[1] }[]) => {
+        for (let i = 0; i < strip.length; i++) addToScene(scene, strip[i]!.light);
+    };
+    place(low);
+    place(high);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "placed-lights.ts" },
+    );
+    for (const feature of [
+        "light:hemispheric",
+        "light:directional",
+        "light:point",
+    ] as const)
+        assert.ok(helper.manifest.features.includes(feature), feature);
+});
+
+test("settles a branch on the engine's sample count", () => {
+    const source = (options: string) => `import { addToScene, createDirectionalLight, createEngine, createPointLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas${options});
+    const scene = createSceneContext(engine);
+    const samples = engine.msaaSamples as 1 | 4;
+    if (samples > 1) addToScene(scene, createPointLight([0, 2, 0], 1));
+    else addToScene(scene, createDirectionalLight([0, -1, 0], 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const features = (options: string) =>
+        compileIrSource(source(options), { fileName: "samples.ts" }).manifest
+            .features;
+    assert.ok(features("").includes("light:point"));
+    assert.ok(!features("").includes("light:directional"));
+    assert.ok(features(", { msaaSamples: 1 }").includes("light:directional"));
+    assert.ok(!features(", { msaaSamples: 1 }").includes("light:point"));
+});
+
 test("reads a camera's world matrix and its target's lanes", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

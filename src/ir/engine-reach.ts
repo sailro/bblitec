@@ -83,9 +83,11 @@ import {
     callbackFunction,
     engineConstantName,
     generationDocument,
+    objectField,
     localInitializer,
     loopIterable,
     unchangedField,
+    unwrittenField,
     unchangedLocal,
     rewriteBlocks,
     withUnrolledCounter,
@@ -335,7 +337,6 @@ import {
     staticIndexLoopShape,
 } from "../compiler/counted-loops.js";
 import { MAX_STATIC_ITERATIONS } from "../compiler/static-expansion.js";
-import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { vectorLanes } from "./emit-engine.js";
 
@@ -502,17 +503,6 @@ function readingAsset<T>(site: ts.Node, read: () => T): T {
             );
         throw error;
     }
-}
-
-/**
- * The engine's sample count from the count `createEngine` names
- * (`EngineReach.engineMsaaSamples`), as the entry compiler's
- * `knownEngineSampleCount` reads it.
- */
-export function engineSamples(named: 1 | 4 | undefined): 1 | 4 | undefined {
-    return knownEngineSampleCount(
-        named === undefined ? {} : { msaaSamples: named },
-    );
 }
 
 /** A counted loop: its counter, its literal start and the count generation knows. */
@@ -1053,27 +1043,6 @@ export function engineReach(
         );
     };
     /**
-     * `engine.msaaSamples`, read directly or through a local never
-     * reassigned: the engine's own sample count (`knownEngineSampleCount`,
-     * the entry compiler's).
-     */
-    const msaaSamplesRead = (value: IrExpression): 1 | 4 | undefined => {
-        const read = unview(value);
-        const initializer =
-            read.kind === "local" && !read.local.reassigned
-                ? localInitializer(read.local)
-                : undefined;
-        const at = initializer ? unview(initializer) : read;
-        const owner =
-            at.kind === "property" && at.name === "msaaSamples"
-                ? unview(at.object)
-                : undefined;
-        return owner?.kind === "local" &&
-            values.get(owner.local)?.kind === "engine"
-            ? engineSamples(engineMsaaSamples)
-            : undefined;
-    };
-    /**
      * A render attachment's `samples`, 1 where it names none: the engine's
      * own (`engine.msaaSamples`) or a count of 1 or 4 generation knows.
      */
@@ -1081,9 +1050,7 @@ export function engineReach(
         value: IrExpression | undefined,
         site: ts.Node,
     ): 1 | 4 => {
-        const count = value
-            ? (msaaSamplesRead(value) ?? generationValue(value))
-            : 1;
+        const count = value ? generationValue(value) : 1;
         return count === 1 || count === 4
             ? count
             : refuse(
@@ -3379,15 +3346,29 @@ export function engineReach(
               : call.callee.kind === "value"
                 ? callbackFunction(call.callee.value)
                 : undefined;
+    /**
+     * What run order bound to a field of an object literal, where nothing
+     * writes the field (`unwrittenField`); an array literal there only while
+     * every read of the field leaves it as it is (`unchangedField`), as
+     * `bound` keeps one a local holds.
+     */
+    const recordField = (
+        owner: Reached & { kind: "record" },
+        name: string,
+    ): Reached | undefined => {
+        if (!unwrittenField(program, name)) return undefined;
+        const value = owner.fields.get(name);
+        return value?.kind === "tuple" && !unchangedField(program, name)
+            ? undefined
+            : value;
+    };
     /** What the reach knows of a member of what it reached: a scene's camera, its image processing, a container's entities. */
     const member = (
         owner: Reached | undefined,
         name: string,
     ): Reached | undefined =>
         owner?.kind === "record"
-            ? unchangedField(program, name)
-                ? owner.fields.get(name)
-                : undefined
+            ? recordField(owner, name)
             : owner?.kind === "mesh" && name === "material"
               ? meshMaterial(owner.sceneMeshIndex)
               : owner?.kind === "asset" && name === "entities"
@@ -3761,6 +3742,20 @@ export function engineReach(
     };
     let walkedIterations = 0;
     /**
+     * A counted loop's bound: the number generation knows, or the length
+     * of an array literal run order bound unchanged (`boundValue`).
+     */
+    const loopLimit = (value: IrExpression): number | undefined => {
+        const known = generationValue(value);
+        if (typeof known === "number") return known;
+        const read = unview(value);
+        const list =
+            read.kind === "property" && read.name === "length"
+                ? boundValue(read.object)
+                : undefined;
+        return list?.kind === "tuple" ? list.values.length : undefined;
+    };
+    /**
      * A counted loop's shape (`staticIndexLoopShape`) where generation
      * knows its count: a literal start up by one to a bound generation
      * knows, the counter written nowhere else.
@@ -3775,11 +3770,11 @@ export function engineReach(
                 ? staticIndexLoopShape(moduleReferences.symbols, statement_)
                 : undefined;
         const counter = test?.kind === "binary" ? unview(test.left) : undefined;
-        const bound =
-            test?.kind === "binary" ? generationValue(test.right) : undefined;
+        const limit =
+            test?.kind === "binary" ? loopLimit(test.right) : undefined;
         const iterations =
-            shape && typeof bound === "number"
-                ? staticIndexLoopIterations(shape, bound)
+            shape && limit !== undefined
+                ? staticIndexLoopIterations(shape, limit)
                 : undefined;
         const symbol =
             shape && moduleReferences.symbols.valueSymbol(shape.indexBinding);
@@ -4233,8 +4228,8 @@ export function engineReach(
         if (read.kind === "property")
             return member(boundValue(read.object), read.name);
         if (read.kind !== "local") return undefined;
-        const bound = values.get(read.local);
-        if (bound || read.local.reassigned) return bound;
+        if (values.has(read.local) || read.local.reassigned)
+            return bound(read.local);
         const initializer = localInitializer(read.local);
         if (initializer) return boundValue(initializer);
         const iterated = loopIterable(read.local);
@@ -6387,19 +6382,6 @@ function physicsShapeCall(
             bag.field?.("mesh")?.cpp ?? bag.fail(PHYSICS_SHAPE_REFUSAL.mesh),
             bag.field?.("includeChildMeshes")?.cpp ?? "false",
         );
-}
-
-/** An object literal's field `name`, through views; undefined when it has none. */
-function objectField(
-    expression: IrExpression,
-    name: string,
-): IrExpression | undefined {
-    const object = unview(expression);
-    if (object.kind !== "object") return undefined;
-    const index = object.layout.fields.findIndex(
-        (field) => field.name === name,
-    );
-    return object.fields[index];
 }
 
 /**

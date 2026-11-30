@@ -45,12 +45,12 @@ import {
 } from "./emit-engine.js";
 import {
     engineReach,
-    engineSamples,
     type StoreSpelling,
     type TaskTarget,
 } from "./engine-reach.js";
 import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
+    engineSamples,
     engineStage,
     irPrimaryCanvasContext,
     irReactionOrderContext,

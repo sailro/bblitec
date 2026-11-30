@@ -62,6 +62,7 @@ import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
     engineCallName,
     generationValue,
+    objectField,
     unview,
     type EngineFacts,
 } from "./engine.js";
@@ -897,10 +898,7 @@ class ProgramEmitter {
                 },
                 expression,
                 field: (name: string) => {
-                    const index = object.layout.fields.findIndex(
-                        (field) => field.name === name,
-                    );
-                    const value = object.fields[index];
+                    const value = objectField(object, name);
                     return value && this.engineOperand(value, scope, bindings);
                 },
             };
