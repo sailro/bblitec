@@ -985,7 +985,10 @@ function compileSetMeshOpacity(
     const opacity = context.compileNumber(argumentAt(call, 1), "double");
     return {
         kind: "void",
-        cpp: `bbl::set_mesh_opacity(${context.requireEngine(mesh, call)}, ${mesh.cpp}, ${opacity})`,
+        cpp: ENGINE_OPERATIONS.setMeshOpacity.spell(
+            context.requireEngine(mesh, call),
+            [mesh.cpp, opacity],
+        ),
     };
 }
 

@@ -2656,6 +2656,19 @@ export const ENGINE_OPERATIONS = operations({
      * options' graph, registered at generation, is the variant index
      * `nodeMaterialCreation` spells.
      */
+    /**
+     * The pin's per-mesh opacity, lowered whole (`lowering/mesh-opacity.ts`);
+     * composition decorates the targets a call can reach
+     * (`recordMeshOpacityTarget`).
+     */
+    setMeshOpacity: {
+        features: ["mesh:opacity"],
+        parameters: [handle("mesh"), { kind: "number", precision: "double" }],
+        required: 2,
+        spell: (engine, [mesh, opacity]) =>
+            `bbl::set_mesh_opacity(${engine}, ${mesh}, ${opacity})`,
+        synchronous: true,
+    },
     /** Its selection the node material's emitters (`selectedBlockEmitters`). */
     createNodeMaterialBlockLoader: generationStep(1),
     parseNodeMaterialFromSnippet: {

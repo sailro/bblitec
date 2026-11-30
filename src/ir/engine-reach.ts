@@ -1822,6 +1822,15 @@ export function engineReach(
             case "setShaderTexture":
                 textureSlotWrite(call, args[0]);
                 return undefined;
+            // Composition decorates the meshes a call can reach; one the
+            // reach does not name can be any.
+            case "setMeshOpacity": {
+                const [mesh] = args;
+                sceneManifest.recordMeshOpacityTarget(
+                    mesh?.kind === "mesh" ? mesh.sceneMeshIndex : undefined,
+                );
+                return undefined;
+            }
             case "setSubtreeVisible":
                 subtreeVisible(call);
                 return undefined;

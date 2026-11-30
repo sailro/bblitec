@@ -3047,6 +3047,33 @@ main().catch(console.error);
     );
 });
 
+test("spells a mesh's opacity, in run order and in a frame callback", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, createStandardMaterial, onBeforeRender, registerScene, setMeshOpacity, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    sphere.material = createStandardMaterial();
+    setMeshOpacity(sphere, 0.5);
+    addToScene(scene, sphere);
+    let frame = 0;
+    onBeforeRender(scene, () => {
+        frame += 1;
+        if (frame === 3) setMeshOpacity(sphere, 1);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "mesh-opacity.ts" },
+    );
+    assert.equal(cpp.match(/bbl::set_mesh_opacity\(/g)?.length, 2, cpp);
+    assert.ok(manifest.features.includes("mesh:opacity"));
+});
+
 test("folds a module-relative asset helper's call against import.meta.url to the package path", () => {
     const { ir, dump } =
         staged(`import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
