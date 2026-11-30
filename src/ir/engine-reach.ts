@@ -74,6 +74,7 @@ import {
     postProcessTaskCpp,
     sceneContextCreationCpp,
     thinInstanceGpuCullingDefault,
+    SPLAT_DATA_UPDATE,
     type EngineCreationOptions,
     type SpelledField,
 } from "../engine-operations.js";
@@ -116,6 +117,8 @@ import {
     registerBabylonLoad,
     gltfEntitiesSoleRoot,
     registerGltfContainer,
+    sceneSplatFragmentManifest,
+    SPLAT_FRAGMENT_STRINGS,
     texture2DLoadSpelling,
     textureAddressMode,
     textureFilter,
@@ -123,6 +126,8 @@ import {
     type EnvironmentLoadOptions,
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
+import { isSplatFragmentExport } from "../pinned-splat-fragments.js";
+import type { SplatFragmentManifest } from "../compiler/types.js";
 import {
     AGGREGATE_OPTIONS,
     expectPinnedBodyEnumArgument,
@@ -159,6 +164,7 @@ import {
 } from "../compiler/assignments.js";
 import {
     carriedMaterialFacts,
+    helperDataRead,
     helperHandleRead,
 } from "../compiler/properties.js";
 import { blendStateOf } from "../compiler/blend-state.js";
@@ -2633,6 +2639,22 @@ export function engineReach(
                 );
                 return undefined;
             }
+            case "loadSplat": {
+                const { value, url } = knownString(call, 1, name);
+                prepared.set(
+                    value,
+                    assetPathCpp(
+                        assetRegistry.registerAsset(url, "splat").output,
+                    ),
+                );
+                const fragments = argument(call, 2);
+                if (fragments)
+                    sceneManifest.recordSplatFragments(
+                        splatFragments(fragments),
+                        call.node,
+                    );
+                return undefined;
+            }
             case "loadTexture2D": {
                 const { value, url } = knownString(call, 1, name);
                 const asset = assetRegistry.registerAsset(url, "texture");
@@ -3425,6 +3447,95 @@ export function engineReach(
             ? undefined
             : reached;
     };
+    /**
+     * The feature an engine object's member reaches where the program reads
+     * or calls it, in run order or out of it: a helper read's
+     * (`engine.scRT`, `splat.splatsData`), a splat cloud's `updateData`'s.
+     */
+    const reachMemberFeature = (value: IrExpression): void => {
+        if (value.kind === "property") {
+            const owner = pinnedHandleKind(value.object.type);
+            const helper =
+                owner &&
+                (helperHandleRead(owner, value.name, "", "") ??
+                    helperDataRead(owner, value.name, "", ""));
+            if (helper?.feature) reachFeature(helper.feature, value.node);
+        } else if (
+            value.kind === "call" &&
+            value.callee.kind === "method" &&
+            value.callee.name === "updateData" &&
+            pinnedHandleKind(value.callee.receiver.type) === "splat-mesh"
+        )
+            reachFeature(SPLAT_DATA_UPDATE.feature, value.node);
+    };
+    /**
+     * The shader plugins a `loadSplat` call's third argument lists, an
+     * array literal generation reads (`sceneSplatFragmentManifest`): a
+     * pin's export by name, or a record the program declares with an object
+     * literal (`generationDocument`) no field of which anything writes
+     * (`unwrittenField`).
+     */
+    const splatFragments = (list: IrExpression): SplatFragmentManifest[] => {
+        const array = unview(list);
+        if (
+            array.kind !== "array" ||
+            array.elements.some((element) => element.spread)
+        )
+            return refuse(
+                list.node,
+                "Splat fragments require a generation-known list.",
+            );
+        return array.elements.map(({ value }): SplatFragmentManifest => {
+            const exported = engineConstantName(value);
+            if (exported !== undefined && isSplatFragmentExport(exported))
+                return { kind: "pinned", exportName: exported };
+            const fail = (message: string): never =>
+                refuse(value.node, message);
+            const record = (
+                known: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+            ): Readonly<Record<string, GenerationValue>> =>
+                typeof known === "object" &&
+                known !== null &&
+                !Array.isArray(known)
+                    ? (known as Readonly<Record<string, GenerationValue>>)
+                    : fail(
+                          "A splat fragment is a pinned export or an object literal generation knows.",
+                      );
+            const fields = record(generationDocument(value));
+            const string = (known: GenerationValue): string =>
+                typeof known === "string"
+                    ? known
+                    : fail(SPLAT_FRAGMENT_STRINGS);
+            const slots =
+                fields.fragmentSlots === undefined
+                    ? undefined
+                    : record(fields.fragmentSlots);
+            for (const name of [
+                ...Object.keys(fields),
+                ...Object.keys(slots ?? {}),
+            ])
+                if (!unwrittenField(program, name))
+                    fail(
+                        `A splat fragment whose field ${name} the program may write is not reached.`,
+                    );
+            return sceneSplatFragmentManifest(
+                {
+                    names: Object.keys(fields),
+                    id: () => string(fields.id),
+                    helperFunctions: () =>
+                        fields.helperFunctions === undefined
+                            ? undefined
+                            : string(fields.helperFunctions),
+                    fragmentSlots: () =>
+                        slots &&
+                        Object.entries(slots).map(
+                            ([slot, code]) => [slot, string(code)] as const,
+                        ),
+                },
+                fail,
+            );
+        });
+    };
     /** What the reach knows of an element of what it reached, at a run-time index. */
     const elementOf = (owner: Reached | undefined): Reached | undefined =>
         owner?.kind === "runtime-meshes"
@@ -3459,19 +3570,14 @@ export function engineReach(
             case "local":
                 return bound(value.local);
             case "property": {
-                // An engine object a helper reads (`engine.scRT`) reaches
-                // its feature.
                 const owner = expression(value.object);
-                const helper =
-                    owner?.kind === "engine"
-                        ? helperHandleRead("engine", value.name, "", "")
-                        : undefined;
-                if (helper?.feature) reachFeature(helper.feature, value.node);
+                reachMemberFeature(value);
                 taskTargetRead(owner, value);
                 return member(owner, value.name);
             }
             case "call": {
                 const name = engineCallName(value);
+                reachMemberFeature(value);
                 if (name === undefined) {
                     // \`Promise.all([...])\` a realm program keeps: its
                     // elements run in order, once each, and it settles
@@ -4368,6 +4474,7 @@ export function engineReach(
             [];
         const stores: IrExpression[] = [];
         const visit = (value: IrExpression): void => {
+            reachMemberFeature(value);
             const name = engineCallName(value);
             const fn = programCallee(value);
             if (name !== undefined) calls.push({ name, call: value });

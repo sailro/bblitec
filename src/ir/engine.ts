@@ -268,17 +268,23 @@ export function unchangedLocal(local: IrLocal): boolean {
 const programFields = new WeakMap<
     IrProgram,
     {
-        readonly unwritten: ReadonlySet<string>;
-        readonly unchanged: ReadonlySet<string>;
+        /** Undefined where an `Object.assign` may write any name. */
+        readonly written: ReadonlySet<string> | undefined;
+        /** The names a read of which may change the value. */
+        readonly changing: ReadonlySet<string>;
     }
 >();
 /** Whether nothing writes a property named `name` (`programFields`). */
 export function unwrittenField(program: IrProgram, name: string): boolean {
-    return programFields.get(program)?.unwritten.has(name) ?? false;
+    const written = programFields.get(program)?.written;
+    return written !== undefined && !written.has(name);
 }
 /** Whether nothing writes a property named `name` and every read of one leaves it as it is (`programFields`). */
 export function unchangedField(program: IrProgram, name: string): boolean {
-    return programFields.get(program)?.unchanged.has(name) ?? false;
+    return (
+        unwrittenField(program, name) &&
+        programFields.get(program)?.changing.has(name) === false
+    );
 }
 const loopIterables = new WeakMap<IrLocal, IrExpression>();
 /** What a `for...of` local the program never reassigns takes each value of (`loopIterables`). */
@@ -496,15 +502,11 @@ function recordLocalInitializers(program: IrProgram): void {
                 passed = true;
             }
     }
-    const unwritten = assignsAny
-        ? []
-        : [...fieldReads.keys()].filter((name) => !writtenFields.has(name));
     programFields.set(program, {
-        unwritten: new Set(unwritten),
-        unchanged: new Set(
-            unwritten.filter(
-                (name) =>
-                    unchangingFieldReads.get(name) === fieldReads.get(name),
+        written: assignsAny ? undefined : writtenFields,
+        changing: new Set(
+            [...fieldReads].flatMap(([name, total]) =>
+                unchangingFieldReads.get(name) === total ? [] : [name],
             ),
         ),
     });

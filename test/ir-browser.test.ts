@@ -250,7 +250,7 @@ test("refuses the element writes the entry compiler lowers by what it knows of t
         ],
         [
             'document.createElement("div").textContent = null;',
-            "A store of a value not held as a string to the DOM property textContent is not spelled yet.",
+            "A store of a value not held as a string, which may be null or undefined, to the DOM property textContent is not spelled yet.",
         ],
         [
             'const link = document.createElement("a");\n    link.href = "/next";',
@@ -270,6 +270,16 @@ test("refuses the element writes the entry compiler lowers by what it knows of t
                 error instanceof IrRefusal && error.message.endsWith(message),
             body,
         );
+});
+
+test("stores a value's ToString to an element's DOMString property", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const label = document.createElement("span");
+    const parts: (string | number)[] = ["a", 2];
+    label.textContent = parts[1]!;`),
+        { fileName: "dom-tostring.ts" },
+    );
+    assert.match(cpp, /bbl::ir::to_string\(/);
 });
 
 test("writes an element's style as the entry compiler's style rules write it", () => {

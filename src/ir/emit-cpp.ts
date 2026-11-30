@@ -931,6 +931,12 @@ class ProgramEmitter {
                         ? `bbl::ir::typed_array<${element === "f32" ? "float" : "std::uint32_t"}>(${spelled.cpp}, ${stringLiteral(what)})`
                         : undefined;
                 },
+                arrayBuffer: (what) => {
+                    const spelled = spelledValue();
+                    return spelled.held === "value"
+                        ? `bbl::ir::array_buffer_of(${spelled.cpp}, ${stringLiteral(what)})`
+                        : undefined;
+                },
                 text: () => {
                     const spelled = spelledValue();
                     return this.convert(
@@ -940,6 +946,8 @@ class ProgramEmitter {
                         expression.node,
                     );
                 },
+                stringified: () =>
+                    this.stringOf(spelledValue(), expression.node),
                 asNumber: () => {
                     const spelled = spelledValue();
                     return this.convert(

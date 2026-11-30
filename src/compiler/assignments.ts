@@ -2512,11 +2512,7 @@ export function emitPropertyAssignment(
             // through that same pinned writer, so the composed matrix is the
             // proxy's — and the transform bake, which is where the pin's
             // quaternion write would make the two disagree, clears both.
-            if (
-                left.expression.name.text !== "position" &&
-                left.expression.name.text !== "rotation" &&
-                left.expression.name.text !== "scaling"
-            ) {
+            if (!SPLAT_TRANSFORM_LANES.includes(left.expression.name.text)) {
                 context.fail(
                     left.expression,
                     `A splat cloud's '${left.expression.name.text}' is not ` +
@@ -2530,7 +2526,7 @@ export function emitPropertyAssignment(
                 kind: "expression",
                 code: `${numericFieldStore(
                     context,
-                    `${recordAt(`${engine}.splat_meshes`, mesh.cpp)}.${trsVector.nativeField}.${component}`,
+                    `${sceneNodeVectorCpp("splat-mesh", mesh.cpp, engine, trsVector)}.${component}`,
                     operator,
                     expression.right,
                     "float",
@@ -3088,6 +3084,8 @@ import {
     isTrsVectorName,
     meshTransformComponentCpp,
     sceneNodeTransformDescriptor,
+    sceneNodeVectorCpp,
+    SPLAT_TRANSFORM_LANES,
 } from "../scene-node-transform-descriptor.js";
 import { lightKindFacts } from "./types.js";
 import type { AssetMeshWalk, Feature, LightKind, Value } from "./types.js";

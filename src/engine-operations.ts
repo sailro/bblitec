@@ -85,6 +85,20 @@ export interface SpelledField {
     readonly fail: (message: string) => never;
 }
 
+/**
+ * A splat cloud's `updateData(buffer)`: its rows replaced by the buffer's,
+ * over the engine, the cloud and the buffer's `js::ArrayBuffer`; the
+ * feature it reaches.
+ */
+export const SPLAT_DATA_UPDATE = {
+    feature: "loader:splat-data",
+    spell: (engine: string, cloud: string, buffer: string): string =>
+        `bbl::update_splat_data(${engine}, ${cloud}, ${buffer})`,
+} as const satisfies {
+    readonly feature: Feature;
+    readonly spell: (engine: string, cloud: string, buffer: string) => string;
+};
+
 /** The `Sprite2DProps` fields the pinned writer reads. */
 const SPRITE_2D_PROPS: readonly string[] = [
     "positionPx",
@@ -2668,6 +2682,36 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, path]) =>
             gltfLoadCpp(engine ?? "", path ?? "", false),
         result: "asset",
+        synchronous: true,
+    },
+    /**
+     * `loadSplat(scene, url)`: the cloud at the packaged path the engine
+     * reach prepared, a scene renderable as a loaded glTF is. The shader
+     * plugins a third argument lists compose the splat stages at
+     * generation and spell nothing.
+     */
+    loadSplat: {
+        features: ["loader:splat", "renderer:scene"],
+        parameters: [
+            handle("scene"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: (_engine, [scene, path]) => `bbl::load_splat(${scene}, ${path})`,
+        result: "splat-mesh",
+        synchronous: true,
+    },
+    /**
+     * `bakeCurrentTransformIntoVertices(splat)`: the cloud's rows through
+     * its world matrix, its TRS reset; reaching it keeps the row buffer.
+     */
+    bakeCurrentTransformIntoVertices: {
+        features: ["loader:splat-bake"],
+        parameters: [handle("splat-mesh")],
+        required: 1,
+        spell: (engine, [splat]) =>
+            `bbl::bake_current_transform_into_vertices(${engine}, ${splat})`,
         synchronous: true,
     },
     /** Its features, file and options are `registerBabylonLoad`'s. */
