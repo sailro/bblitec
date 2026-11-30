@@ -1371,6 +1371,10 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         name,
         dynamicFunction("parse_int", 1, 2, "number"),
     ]),
+    ...["parseFloat", "Number.parseFloat"].map((name): [string, Speller] => [
+        name,
+        dynamicFunction("parse_float", 1, 1, "number"),
+    ]),
     ["Array.prototype.sort", arrayMethod("array_sort", ["value"], 0, "value")],
     ...(
         [

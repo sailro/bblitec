@@ -3370,6 +3370,11 @@ inline Value function_apply(const Value& function, const Value& self, const Valu
     return Value(js::string_char_at(text, at));
 }
 
+/** `parseFloat(text)`: ToString, then the decimal prefix after white space (`js::parse_float`). */
+[[nodiscard]] inline double parse_float(const Value& text) {
+    return js::parse_float(to_string(text));
+}
+
 /** `parseInt(text, radix)`: ToString, ToInt32 of the radix (0 for none), NaN outside 2..36. */
 [[nodiscard]] inline double parse_int(const Value& text, const Value& radix = Value()) {
     const std::string value = to_string(text);
