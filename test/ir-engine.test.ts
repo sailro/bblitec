@@ -1327,6 +1327,25 @@ main().catch(console.error);
     );
 });
 
+test("reads a template literal of values generation knows as the string it joins", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+const BASE = "https://example.com/";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, await loadGltf(engine, \`\${BASE}model\${2}.glb\`));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "template-url.ts" },
+    );
+    assert.match(cpp, /model2\.glb/);
+});
+
 test("walks a try block without a handler in run order, then its finalizer", () => {
     const { manifest } = compileIrSource(
         `import { addToScene, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";

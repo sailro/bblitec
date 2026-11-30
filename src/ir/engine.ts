@@ -393,7 +393,7 @@ export function generationDocument(
 
 /**
  * The value an expression has at generation: the partial evaluator's
- * answer over constants, arithmetic of them, array and object literals of
+ * answer over constants, arithmetic and template literals of them, array and object literals of
  * them, reads of primitive locals never reassigned (`localInitializers`)
  * and properties of records only read (`readOnlyRecords`);
  * `UNKNOWN_AT_GENERATION` for anything else.
@@ -465,19 +465,11 @@ export function generationValue(
                       : undefined;
             if (tag === undefined || !PINNED_WGSL_TAG.includes(tag))
                 return UNKNOWN_AT_GENERATION;
-            let source = expression.strings[0] ?? "";
-            for (const [index, part] of expression.values.entries()) {
-                const value = generationValue(part);
-                if (
-                    typeof value !== "string" &&
-                    typeof value !== "number" &&
-                    typeof value !== "boolean"
-                )
-                    return UNKNOWN_AT_GENERATION;
-                source += String(value) + (expression.strings[index + 1] ?? "");
-            }
-            return source;
+            return generationTemplate(expression.strings, expression.values);
         }
+        // A template literal joins its strings with `String` of each value.
+        case "template":
+            return generationTemplate(expression.strings, expression.values);
         case "unary": {
             const operand = generationValue(expression.operand);
             if (expression.operator === "!")
@@ -841,6 +833,28 @@ function foldQueries(program: IrProgram): void {
         );
 }
 
+/**
+ * Cooked template strings joined with `String` of each value, where
+ * generation knows each as a primitive `String` writes as JavaScript does.
+ */
+function generationTemplate(
+    strings: readonly string[],
+    values: readonly IrExpression[],
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    let joined = strings[0] ?? "";
+    for (const [index, part] of values.entries()) {
+        const value = generationValue(part);
+        if (
+            typeof value !== "string" &&
+            typeof value !== "number" &&
+            typeof value !== "boolean"
+        )
+            return UNKNOWN_AT_GENERATION;
+        joined += String(value) + (strings[index + 1] ?? "");
+    }
+    return joined;
+}
+
 /** Whether a value generation knows is truthy, as JavaScript's `Boolean` reads it. */
 function generationTruthy(value: GenerationValue): boolean {
     return (typeof value === "object" && value !== null) || Boolean(value);
@@ -872,7 +886,7 @@ function pruneSettledBranches(program: IrProgram): void {
             return branch ? { kind: "block", body: branch } : null;
         });
         // A pruned branch may hold another settled conditional: until none.
-        for (let pruned = true; pruned; ) {
+        for (let pruned = true; pruned;) {
             pruned = false;
             rewriteFunction(fn, (expression) => {
                 const taken =
