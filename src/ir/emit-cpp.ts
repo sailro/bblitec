@@ -911,6 +911,16 @@ class ProgramEmitter {
         const spelledValue = (): Spelled =>
             (spelledOnce ??= this.spell(expression, scope));
         const handle = this.engineTypeOf(expression);
+        // A render texture a task publishes, read where a slot takes it.
+        const renderTexture = (): string | undefined => {
+            const read = unview(expression);
+            return read.kind === "property" && this.engineTypeOf(read.object)
+                ? this.engine(expression.node, scope).taskTexture(
+                      this.engineOperand(read.object, scope),
+                      read.node,
+                  )
+                : undefined;
+        };
         if (!handle)
             return {
                 get cpp() {
@@ -952,6 +962,7 @@ class ProgramEmitter {
                           )
                         : undefined;
                 },
+                renderTexture,
                 numberFields: (keys) => {
                     if (hasEffects(expression, this.accessorsDefined))
                         return undefined;
@@ -1019,6 +1030,21 @@ class ProgramEmitter {
                 cpp: this.engineReference(engineLocal, scope),
                 expression,
                 handle,
+            };
+        // A texture a task publishes has no handle of its own: only a slot
+        // taking it spells it (`renderTexture`).
+        const texture = renderTexture();
+        if (texture !== undefined)
+            return {
+                get cpp(): string {
+                    return refuse(
+                        expression.node,
+                        "A texture a task publishes is spelled only where a texture slot takes it.",
+                    );
+                },
+                expression,
+                handle,
+                renderTexture: () => texture,
             };
         const spelled = spelledValue();
         const cpp = this.convert(
@@ -1243,19 +1269,34 @@ class ProgramEmitter {
         )
             return undefined;
         const vector = value.callee.receiver;
-        return this.engine(value.node, scope).vectorSet(
-            this.engineOperand(vector.object, scope),
+        const object = this.engineOperand(vector.object, scope);
+        const [only] = value.arguments;
+        if (!only?.spread || value.arguments.length !== 1)
+            return this.engine(value.node, scope).vectorSet(
+                object,
+                vector.name,
+                value.arguments.map((argument) => {
+                    if (argument.spread)
+                        refuseEngine(
+                            argument.value.node,
+                            "A spread argument of an engine vector's set beside others is not spelled.",
+                        );
+                    return this.engineOperand(argument.value, scope);
+                }),
+                value.node,
+            );
+        // One array value spread: bound once, then read lane by lane.
+        const bindings: EngineBinding[] = [];
+        const statements = this.engine(value.node, scope).vectorSet(
+            object,
             vector.name,
-            value.arguments.map((argument) => {
-                if (argument.spread)
-                    refuseEngine(
-                        argument.value.node,
-                        "A spread argument of an engine vector's set is not spelled.",
-                    );
-                return this.engineOperand(argument.value, scope);
-            }),
+            { spread: this.engineOperand(only.value, scope, bindings) },
             value.node,
         );
+        return [
+            ...bindings.flatMap((binding) => binding.statements),
+            ...statements,
+        ];
     }
 
     /** `object.<method>(...)` on a handle-held object, as a statement; undefined for another call. */

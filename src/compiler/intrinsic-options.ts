@@ -8,9 +8,7 @@ import {
     type AssetOptionContext,
 } from "./intrinsics/asset-options.js";
 import {
-    compileCopyTaskOptions,
     compileDepthResolveTaskOptions,
-    compileGeometryTaskOptions,
     compileRenderTargetOptions,
     compileRenderTaskOptions,
     compileSceneDefaultRenderTask,
@@ -18,6 +16,8 @@ import {
     type CompiledRenderTargetOptions,
     type EngineOptionContext,
 } from "./intrinsics/engine-options.js";
+import { compileGeometryTaskOptions } from "./intrinsics/geometry-task-options.js";
+import { compileCopyTaskOptions } from "./intrinsics/copy-task-options.js";
 import {
     compileAnisotropyOptions,
     compileClearCoatOptions,
@@ -127,8 +127,11 @@ export class IntrinsicOptions {
         return compileGeometryTaskOptions(this.context, expression);
     }
 
-    public compileCopyTaskOptions(expression: ts.Expression): string {
-        return compileCopyTaskOptions(this.context, expression);
+    public compileCopyTaskOptions(
+        expression: ts.Expression,
+        engine: string,
+    ): string {
+        return compileCopyTaskOptions(this.context, expression, engine);
     }
 
     public compileDepthResolveTaskOptions(expression: ts.Expression): string {

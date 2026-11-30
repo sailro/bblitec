@@ -1164,26 +1164,18 @@ function emitPostProcessOptionAssignment(
     if (owner.kind !== "task" || !owner.postProcessTask) {
         return false;
     }
-    const effect = postProcessEffect(owner.postProcessTask.intrinsic);
-    const slot = effect?.params.findIndex(
-        (candidate) => candidate.path === left.name.text,
-    );
-    if (!effect || slot === undefined || slot < 0) {
+    const slot =
+        postProcessParamSlot(owner.postProcessTask.intrinsic, left.name.text) ??
         context.fail(
             left,
             `Post-process effect '${
                 owner.postProcessTask.intrinsic
             }' has no settable option '${left.name.text}'.`,
         );
-    }
     requireSimpleAssignment(context, expression, "post-process option");
-    // A plain effect is a task recording one pass, so its parameter vector is
-    // that pass's. A composite's would be several, which is why a setter on
-    // one is refused above.
-
     context.emit({
         kind: "expression",
-        code: `${recordAt(`${context.requireEngine(owner, expression)}.frame_tasks`, owner.cpp)}.post_process.passes[0].params[${slot}] = ${context.compileNumber(
+        code: `${postProcessParamCpp(context.requireEngine(owner, expression), owner.cpp, slot)} = ${context.compileNumber(
             expression.right,
             "double",
         )};`,
@@ -3078,7 +3070,8 @@ import {
     ssaoRecordCpp,
     ssaoRecordOf,
 } from "./intrinsics/ssao-options.js";
-import { postProcessEffect } from "../post-process-effects.js";
+import { postProcessParamSlot } from "../post-process-effects.js";
+import { postProcessParamCpp } from "../engine-operations.js";
 import {
     SCREEN_SPACE_SCALAR_SETTINGS,
     nativeSettingName,

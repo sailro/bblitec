@@ -34,6 +34,7 @@ import type {
     CompiledShaderSampler,
     CompiledShaderUniformDefault,
     Feature,
+    GeometryOutputTaskManifest,
     NodeShadowLight,
     Value,
 } from "../compiler/types.js";
@@ -63,7 +64,12 @@ import {
     physicsPrimitiveShapeCpp,
     madeMaterialFacts,
     requiredLimitsCpp,
+    copyToTextureTaskCpp,
+    postProcessOutputTargetCpp,
     frameGraphTaskFeatures,
+    geometryRendererTaskCpp,
+    renderTextureFieldCpp,
+    taskClearColorCpp,
     postProcessCompositeCpp,
     postProcessTaskCpp,
     sceneContextCreationCpp,
@@ -79,6 +85,7 @@ import {
     generationDocument,
     localInitializer,
     loopIterable,
+    loopTakesEach,
     unchangedLocal,
     rewriteBlocks,
     withUnrolledCounter,
@@ -159,8 +166,16 @@ import {
     enginePrecisionFeatures,
     enginePrecisionPolicy,
     engineSampleCount,
+    compileRenderTextureValue,
     windowPixelRatioCapCpp,
+    type RenderTextureSlot,
 } from "../compiler/intrinsics/engine-options.js";
+import { decideCopyTask } from "../compiler/intrinsics/copy-task-options.js";
+import {
+    decideGeometryRendererTask,
+    geometryTaskTexture,
+    type GeometryTaskTexture,
+} from "../compiler/intrinsics/geometry-task-options.js";
 import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
 import { reachThinInstanceGpuCulling } from "../compiler/intrinsics/mesh.js";
 import {
@@ -248,6 +263,7 @@ import type { PostProcessOptionValue } from "../compiler/types.js";
 import {
     postProcessComposite,
     postProcessEffect,
+    postProcessParamSlot,
 } from "../post-process-effects.js";
 import {
     recordShadowTaskCasters,
@@ -364,6 +380,18 @@ export interface EngineReach {
      * stays the program's (`prepared` would take it as generation's).
      */
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
+    /**
+     * The render textures tasks publish (`geomTask.geometryDepthTexture`),
+     * by the read's node: emission spells one only where a texture slot
+     * takes it (`EngineOperand.renderTexture`), as no program value holds
+     * its native reference.
+     */
+    readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
+    /**
+     * The render targets tasks publish (a pass's `outputTexture`), by the
+     * read's node: their location over the engine and the task's handle.
+     */
+    readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
     /** The engine's sample count `createEngine` names, the manifest's (`engineMsaaSamples`). */
     readonly engineMsaaSamples: 1 | 4 | undefined;
     /** What `createEngine`'s options set of the native engine's creation. */
@@ -504,7 +532,17 @@ type Reached =
     /** A shadow generator, by its record (`SceneManifest.recordShadowGenerator`). */
     | { readonly kind: "shadow-generator"; readonly index: number }
     /** A post-process pass or composite. */
-    | { readonly kind: "post-process-task" }
+    /** A post-process pass or composite, by its factory's name. */
+    | {
+          readonly kind: "post-process-task";
+          readonly intrinsic: string;
+          readonly composite: boolean;
+      }
+    /** A geometry renderer task, by what it was asked to write. */
+    | {
+          readonly kind: "geometry-task";
+          readonly manifest: GeometryOutputTaskManifest;
+      }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     /**
      * A scene's meshes, a run-time list, and one of them: a mesh no scene
@@ -561,6 +599,11 @@ type Reached =
     | {
           readonly kind: "tuple";
           readonly values: readonly (Reached | undefined)[];
+      }
+    /** Each element of an array literal in turn: a `for...of` local taking every one (`loopTakesEach`). */
+    | {
+          readonly kind: "each";
+          readonly values: readonly (Reached | undefined)[];
       };
 
 /** The intrinsics creating an element of a tag. */
@@ -599,6 +642,8 @@ export type StoreSpelling =
           readonly storage: Parameters<typeof standardDiffuseTexture>[0];
       }
     | { readonly kind: "receive-shadows"; readonly profiled: boolean }
+    /** A plain post-process effect's settable option, its parameter slot. */
+    | { readonly kind: "post-process-param"; readonly slot: number }
     /** A style declaration's store of a known value the entry compiler audits, audited. */
     | { readonly kind: "audited-style" }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
@@ -639,6 +684,8 @@ export function engineReach(
         (node) => node,
         (spelling) => JSON.stringify(spelling),
     );
+    const taskTextures = new Map<ts.Node, GeometryTaskTexture>();
+    const taskTargets = new Map<ts.Node, TaskTarget>();
     let engineMsaaSamples: 1 | 4 | undefined;
     let engineCreation: EngineCreationOptions = {};
     /**
@@ -1027,6 +1074,117 @@ export function engineReach(
             : undefined;
     };
     /**
+     * A render attachment's `samples`, 1 where it names none: the engine's
+     * own (`engine.msaaSamples`) or a count of 1 or 4 generation knows.
+     */
+    const knownSampleCount = (
+        value: IrExpression | undefined,
+        site: ts.Node,
+    ): 1 | 4 => {
+        const count = value
+            ? (msaaSamplesRead(value) ?? generationValue(value))
+            : 1;
+        return count === 1 || count === 4
+            ? count
+            : refuse(
+                  value?.node ?? site,
+                  "A render attachment's sample count is 1 or 4 generation knows here.",
+              );
+    };
+    /**
+     * A post-process pass's or composite's `outputTexture` read on what
+     * the reach knows of its owner, recorded for emission (`taskTargets`).
+     */
+    const taskTargetRead = (
+        owner: Reached | undefined,
+        read: IrExpression & { kind: "property" },
+    ): void => {
+        if (
+            owner?.kind === "post-process-task" &&
+            read.name === "outputTexture"
+        )
+            taskTargets.set(read.node, postProcessOutputTargetCpp);
+    };
+    /** A slot's value read out of run order: a render target a task publishes is recorded (`taskTargetRead`). */
+    const slotTarget = (value: IrExpression): void => {
+        const read = unview(value);
+        if (read.kind === "property")
+            taskTargetRead(runtimeValue(read.object), read);
+    };
+    /**
+     * The render texture a task publishes that a slot's value reads
+     * (`geomTask.geometryDepthTexture`), recorded for emission to spell
+     * there (`taskTextures`); undefined for another value.
+     */
+    const taskTexture = (
+        value: IrExpression,
+    ): GeometryTaskTexture | undefined => {
+        const read = unview(value);
+        const owner =
+            read.kind === "property" ? runtimeValue(read.object) : undefined;
+        const texture =
+            read.kind === "property" && owner?.kind === "geometry-task"
+                ? geometryTaskTexture(owner.manifest, read.name, (message) =>
+                      refuse(read.node, message),
+                  )
+                : undefined;
+        if (texture) taskTextures.set(read.node, texture);
+        return texture;
+    };
+    /**
+     * A render-texture slot's value (`describe`), checked as the entry
+     * compiler's `compileRenderTextureValue` checks it: a render target, or
+     * a texture a task publishes (`taskTextures`).
+     */
+    const renderTextureSlot = (
+        value: IrExpression,
+        describe: string,
+        slot: RenderTextureSlot,
+    ): void => {
+        slotTarget(value);
+        const texture = taskTexture(value);
+        if (!texture && pinnedHandleKind(value.type) !== "render-target")
+            refuse(
+                value.node,
+                `${describe} is a render target or a texture a task publishes here.`,
+            );
+        compileRenderTextureValue(
+            { fail: (node, message) => refuse(node, message) },
+            value.node,
+            texture
+                ? { kind: "render-texture", cpp: "", ...texture.facts }
+                : { kind: "render-target", cpp: "" },
+            describe,
+            slot,
+        );
+    };
+    /** A slot taking a render target (`describe`): a texture a task publishes is none. */
+    const renderTargetSlot = (value: IrExpression, describe: string): void => {
+        slotTarget(value);
+        if (
+            pinnedHandleKind(value.type) !== "render-target" ||
+            taskTexture(value)
+        )
+            refuse(value.node, `${describe} is a render target.`);
+    };
+    /** The render-target options of a task descriptor that name a target, a task's texture none. */
+    const namedTargets = (
+        options: IrExpression,
+        descriptor: TaskDescriptor,
+    ): ReadonlySet<string> =>
+        new Set(
+            descriptor.names.filter((each) => {
+                const value = objectField(options, each);
+                if (value) slotTarget(value);
+                return (
+                    value !== undefined &&
+                    pinnedHandleKind(value.type) === "render-target" &&
+                    !taskTexture(value) &&
+                    descriptor.namesTarget(each)
+                );
+            }),
+        );
+    /**
      * A render target's descriptor generation knows, as the entry compiler
      * spells it (`renderTargetOptionsCpp` over the shared tables): fixed
      * extents or the engine's surface, and a sample count of 1 or 4 generation knows, a colour format
@@ -1070,15 +1228,7 @@ export function engineReach(
                 clear.node,
                 "Render targets require the pinned default depthClearValue.",
             );
-        const samplesField = field("samples");
-        const count = samplesField
-            ? (msaaSamplesRead(samplesField) ?? generationValue(samplesField))
-            : 1;
-        if (count !== 1 && count !== 4)
-            return refuse(
-                samplesField?.node ?? bag.node,
-                "A render target's sample count is 1 or 4 generation knows here.",
-            );
+        const count = knownSampleCount(field("samples"), bag.node);
         const size = field("size");
         const sized = size && unview(size);
         const fixed =
@@ -1161,8 +1311,7 @@ export function engineReach(
      * A post-process pass or composite of the pin's effect tables, as the
      * entry compiler decides it (`decidePostProcessTask`,
      * `decidePostProcessComposite`): recorded in reach order, its
-     * descriptor's textures, target and camera spelled at run time. A
-     * texture other than a render target is not reached yet.
+     * descriptor's textures, target and camera spelled at run time.
      */
     const postProcessCall = (name: string, call: IrExpression): Reached => {
         if (postProcessEffect(name)?.internal)
@@ -1180,22 +1329,12 @@ export function engineReach(
         const descriptor = reachedTaskDescriptor(options, pinnedEnumArgument);
         for (const texture of ["sourceTexture", ...postProcessTextures(name)]) {
             const value = objectField(options, texture);
-            if (value && pinnedHandleKind(value.type) !== "render-target")
-                refuse(
-                    value.node,
-                    `A frame-graph task's ${texture} other than a render target is not reached yet.`,
-                );
+            if (value)
+                renderTextureSlot(value, `Frame-graph ${texture}`, {
+                    sampling: "color",
+                });
         }
-        const targets = new Set(
-            descriptor.names.filter((each) => {
-                const value = objectField(options, each);
-                return (
-                    value !== undefined &&
-                    pinnedHandleKind(value.type) === "render-target" &&
-                    descriptor.namesTarget(each)
-                );
-            }),
-        );
+        const targets = namedTargets(options, descriptor);
         const spellings = (operands: readonly SpelledField[]) =>
             spelledTaskDescriptor(
                 spelledOperand(call, name, operands)(0),
@@ -1211,7 +1350,11 @@ export function engineReach(
             preparedCalls.set(call, (engine, operands) =>
                 postProcessTaskCpp(engine, decided.cpp(spellings(operands))),
             );
-            return { kind: "post-process-task" };
+            return {
+                kind: "post-process-task",
+                intrinsic: name,
+                composite: false,
+            };
         }
         const decided = decidePostProcessComposite(
             descriptor,
@@ -1226,7 +1369,7 @@ export function engineReach(
                 decided.cpp(spellings(operands)),
             ),
         );
-        return { kind: "post-process-task" };
+        return { kind: "post-process-task", intrinsic: name, composite: true };
     };
     let pbrMaterialCalls = 0;
     /**
@@ -1779,6 +1922,21 @@ export function engineReach(
                 reachFeature("frame-graph:task-material-override", call.node);
                 return undefined;
             }
+            // The pin's skybox setter stamps the material's composition row.
+            case "setPbrSkybox": {
+                const [material] = args;
+                const index =
+                    material?.kind === "material"
+                        ? material.value.scenePbrMaterialIndex
+                        : undefined;
+                if (index === undefined)
+                    return refuse(
+                        call.node,
+                        "setPbrSkybox takes a PBR material the engine reach knows.",
+                    );
+                sceneManifest.recordScenePbrSkybox(index);
+                return undefined;
+            }
             case "createRenderTarget": {
                 const options = argument(call, 0);
                 if (!options)
@@ -2183,6 +2341,7 @@ export function engineReach(
                     ...(spec.kind === "esm-directional"
                         ? { esm: options.sizes }
                         : {}),
+                    site: call.node,
                 });
                 preparedCalls.set(call, (engine, operands) => {
                     const at = spelledOperand(call, name, operands);
@@ -2822,6 +2981,11 @@ export function engineReach(
             }
             case "addToScene": {
                 const [scene, resource] = args;
+                if (resource?.kind === "each") {
+                    for (const light of resource.values)
+                        operation(name, call, [scene, light], atRunTime);
+                    return undefined;
+                }
                 if (resource?.kind !== "light") return undefined;
                 if (scene?.kind !== "scene")
                     return refuse(
@@ -2829,6 +2993,93 @@ export function engineReach(
                         "A light added to a scene the engine reach does not know.",
                     );
                 recordSceneLight(sceneManifest, scene.value, resource.value);
+                return undefined;
+            }
+            case "createGeometryRendererTask": {
+                const options =
+                    argument(call, 0) ??
+                    refuse(
+                        call.node,
+                        "createGeometryRendererTask takes its descriptor.",
+                    );
+                const descriptor = reachedTaskDescriptor(
+                    options,
+                    pinnedEnumArgument,
+                );
+                const decided = decideGeometryRendererTask(
+                    descriptor,
+                    sceneManifest.geometryOutputTasks.length,
+                );
+                sceneManifest.recordGeometryOutputTask(decided.manifest);
+                const target = objectField(options, "targetTexture");
+                if (target)
+                    renderTargetSlot(
+                        target,
+                        "A geometry renderer task's targetTexture",
+                    );
+                const targets = namedTargets(options, descriptor);
+                const samples = knownSampleCount(
+                    objectField(options, "samples"),
+                    options.node,
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return geometryRendererTaskCpp(
+                        engine,
+                        at(2).cpp,
+                        decided.cpp(
+                            spelledTaskDescriptor(at(0), targets, {
+                                sampleCount: () => `${samples}u`,
+                            }),
+                        ),
+                    );
+                });
+                return { kind: "geometry-task", manifest: decided.manifest };
+            }
+            case "createCopyToTextureTask": {
+                const options =
+                    argument(call, 0) ??
+                    refuse(
+                        call.node,
+                        "createCopyToTextureTask takes its descriptor.",
+                    );
+                const descriptor = reachedTaskDescriptor(
+                    options,
+                    pinnedEnumArgument,
+                );
+                const decided = decideCopyTask(descriptor);
+                sceneManifest.recordCopyTask(decided.name);
+                const source = objectField(options, "sourceTexture");
+                if (source)
+                    renderTextureSlot(source, "Frame-graph sourceTexture", {
+                        sampling: "any",
+                    });
+                const targets = namedTargets(options, descriptor);
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return copyToTextureTaskCpp(
+                        engine,
+                        at(2).cpp,
+                        decided.cpp(
+                            spelledTaskDescriptor(at(0), targets),
+                            engine,
+                        ),
+                    );
+                });
+                return undefined;
+            }
+            // A render task's depth is a geometry task's own, or a render
+            // target's, its resolve target a render target
+            // (`compileRenderTaskOptions`).
+            case "createRenderTask": {
+                const options = argument(call, 0);
+                const depth = options && objectField(options, "depth");
+                if (depth)
+                    renderTextureSlot(depth, "Render task depth", {
+                        sources: ["geometry-depth"],
+                    });
+                const resolve = options && objectField(options, "rst");
+                if (resolve) renderTargetSlot(resolve, "A render task's rst");
                 return undefined;
             }
             case "registerScene":
@@ -2893,6 +3144,25 @@ export function engineReach(
         stored: IrExpression,
         plain: boolean,
     ): void => {
+        // A plain effect's settable option, into its parameter slot
+        // (`postProcessParamSlot`), which emission spells.
+        if (owner?.kind === "post-process-task") {
+            if (owner.composite)
+                refuse(
+                    node,
+                    `A store to a composite post-process task's '${name}' is not reached yet.`,
+                );
+            const slot =
+                postProcessParamSlot(owner.intrinsic, name) ??
+                refuse(
+                    node,
+                    `Post-process effect '${owner.intrinsic}' has no settable option '${name}'.`,
+                );
+            if (!plain)
+                refuse(node, "A post-process option takes a plain store.");
+            storeSpellings.set(node, { kind: "post-process-param", slot });
+            return;
+        }
         // A material's record field store: one family's member
         // (`materialRecordField`) on a material of that family, and what
         // the store changes of composition is recorded as the entry
@@ -3076,6 +3346,22 @@ export function engineReach(
                 stored.node,
                 "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
             );
+        // A mesh's material stored in run order is the one a read sees
+        // (`meshMaterial`); stored out of it, none run order knows, and
+        // one run order read already refuses.
+        if (owner?.kind === "mesh" && name === "material") {
+            if (ordered) {
+                if (value?.kind === "material")
+                    meshMaterials.set(owner.sceneMeshIndex, value);
+            } else {
+                if (readMeshMaterials.has(owner.sceneMeshIndex))
+                    refuse(
+                        stored.node,
+                        "A mesh's material, read in run order, stored out of run order too, is not reached yet.",
+                    );
+                unorderedMeshMaterials.add(owner.sceneMeshIndex);
+            }
+        }
         store(
             owner,
             name,
@@ -3103,35 +3389,52 @@ export function engineReach(
         owner: Reached | undefined,
         name: string,
     ): Reached | undefined =>
-        owner?.kind === "asset" && name === "entities"
-            ? {
-                  kind: "asset-entities",
-                  ...(owner.asset ? { asset: owner.asset } : {}),
-              }
-            : owner?.kind === "particle-set" && name === "systems"
-              ? { kind: "particle-systems", set: owner.set }
-              : owner?.kind === "light" && name === "shadowGenerator"
-                ? lightShadowGenerator(owner.value)
-                : owner?.kind === "runtime-mesh" && name === "material"
-                  ? {
-                        kind: "material",
-                        value: {
-                            kind: "material",
-                            cpp: "",
-                            ...carriedMaterialFacts({ kind: "mesh", cpp: "" }),
-                        },
-                    }
-                  : owner?.kind === "render-target-texture"
-                    ? renderTargetTextureMember(owner, name)
-                    : owner?.kind !== "scene"
-                      ? undefined
-                      : name === "camera"
-                        ? owner.camera
-                        : name === "imageProcessing"
-                          ? { kind: "image-processing" }
-                          : name === "meshes"
-                            ? { kind: "runtime-meshes" }
-                            : undefined;
+        owner?.kind === "mesh" && name === "material"
+            ? meshMaterial(owner.sceneMeshIndex)
+            : owner?.kind === "asset" && name === "entities"
+              ? {
+                    kind: "asset-entities",
+                    ...(owner.asset ? { asset: owner.asset } : {}),
+                }
+              : owner?.kind === "particle-set" && name === "systems"
+                ? { kind: "particle-systems", set: owner.set }
+                : owner?.kind === "light" && name === "shadowGenerator"
+                  ? lightShadowGenerator(owner.value)
+                  : owner?.kind === "runtime-mesh" && name === "material"
+                    ? {
+                          kind: "material",
+                          value: {
+                              kind: "material",
+                              cpp: "",
+                              ...carriedMaterialFacts({
+                                  kind: "mesh",
+                                  cpp: "",
+                              }),
+                          },
+                      }
+                    : owner?.kind === "render-target-texture"
+                      ? renderTargetTextureMember(owner, name)
+                      : owner?.kind !== "scene"
+                        ? undefined
+                        : name === "camera"
+                          ? owner.camera
+                          : name === "imageProcessing"
+                            ? { kind: "image-processing" }
+                            : name === "meshes"
+                              ? { kind: "runtime-meshes" }
+                              : undefined;
+    /** The material run order last stored on each scene mesh. */
+    const meshMaterials = new Map<number, Reached>();
+    /** The scene meshes a store out of run order gives a material, which run order then does not know. */
+    const unorderedMeshMaterials = new Set<number>();
+    /** The scene meshes whose material run order read. */
+    const readMeshMaterials = new Set<number>();
+    /** A scene mesh's material as run order stored it, unless a store out of run order gives it one. */
+    const meshMaterial = (mesh: number): Reached | undefined => {
+        if (unorderedMeshMaterials.has(mesh)) return undefined;
+        readMeshMaterials.add(mesh);
+        return meshMaterials.get(mesh);
+    };
     /**
      * What run order bound to a local: an array literal's elements only
      * while every read leaves them as they are (`unchangedLocal`).
@@ -3142,13 +3445,22 @@ export function engineReach(
             ? undefined
             : reached;
     };
-    /** What the reach knows of an element of what it reached, at a run-time index. */
-    const elementOf = (owner: Reached | undefined): Reached | undefined =>
+    /**
+     * What the reach knows of an element of what it reached, at a run-time
+     * index; `each` where a `for...of` takes every one in turn
+     * (`loopTakesEach`), each of an array literal's.
+     */
+    const elementOf = (
+        owner: Reached | undefined,
+        each = false,
+    ): Reached | undefined =>
         owner?.kind === "runtime-meshes"
             ? { kind: "runtime-mesh" }
             : owner?.kind === "asset-entities"
               ? { ...owner, kind: "asset-entity" }
-              : undefined;
+              : owner?.kind === "tuple" && each
+                ? { kind: "each", values: owner.values }
+                : undefined;
     /** The reactions the operand of the await being walked registered, run when it has (`then`). */
     let reactions: (() => void)[] | undefined;
 
@@ -3184,6 +3496,7 @@ export function engineReach(
                         ? helperHandleRead("engine", value.name, "", "")
                         : undefined;
                 if (helper?.feature) reachFeature(helper.feature, value.node);
+                taskTargetRead(owner, value);
                 return member(owner, value.name);
             }
             case "call": {
@@ -3304,7 +3617,13 @@ export function engineReach(
                                 );
                             return expression(argument.value);
                         });
+                        // A function literal called where it is written
+                        // (a settled `then` reaction) is called once.
+                        const literal =
+                            value.callee.kind === "value" &&
+                            unview(value.callee.value).kind === "closure";
                         if (
+                            !literal &&
                             !calledOnce(fn) &&
                             ((referenced.has(fn) && !calledDirectly.has(fn)) ||
                                 !needsRunOrder(fn.body))
@@ -3891,7 +4210,10 @@ export function engineReach(
         const initializer = localInitializer(read.local);
         if (initializer) return boundValue(initializer);
         const iterated = loopIterable(read.local);
-        return iterated && elementOf(boundValue(iterated));
+        return (
+            iterated &&
+            elementOf(boundValue(iterated), loopTakesEach(read.local))
+        );
     };
     /**
      * How an engine operation reaches out of run order: `whole`, as in run
@@ -3916,6 +4238,12 @@ export function engineReach(
             (name === "addToScene" &&
                 added !== undefined &&
                 (pinnedHandleKind(added.type) === "mesh" ||
+                    // Each light of an array literal a `for...of` takes
+                    // in turn: added in its order, as in run order.
+                    (entity?.kind === "each" &&
+                        entity.values.every(
+                            (value) => value?.kind === "light",
+                        )) ||
                     (entity?.kind === "asset-entity" &&
                         entity.asset !== undefined &&
                         gltfEntitiesSoleRoot(gltf, call.node, entity.asset) ===
@@ -4007,7 +4335,7 @@ export function engineReach(
             if (read.local.reassigned) return undefined;
             const iterable = loopIterable(read.local);
             return iterable
-                ? elementOf(runtimeValue(iterable))
+                ? elementOf(runtimeValue(iterable), loopTakesEach(read.local))
                 : (bound(read.local) ??
                       runtimeValue(localInitializer(read.local)));
         }
@@ -4236,13 +4564,17 @@ export function engineReach(
                     () => undefined,
                 );
     // The functions run order did not follow, each after the callers
-    // whose call sites bind its parameters.
+    // whose call sites bind its parameters. A function no run reaches
+    // (`runningFunctions`: a module's export the program does not use)
+    // never runs.
+    const runs = runningFunctions(program);
     const deferred = new Set(
         program.functions.filter(
             (fn) =>
                 fn !== program.entry &&
                 fn !== facts.entryWrapper &&
-                !followed.has(fn),
+                !followed.has(fn) &&
+                runs.has(fn),
         ),
     );
     for (;;) {
@@ -4368,6 +4700,8 @@ export function engineReach(
         preparedCalls,
         runtimeMeshes,
         storeSpellings,
+        taskTextures,
+        taskTargets,
         engineMsaaSamples,
         engineCreation,
         absorbed: absorbedFunctions(program, [
@@ -5150,6 +5484,9 @@ type PinnedEnumMember = (
     enumName: string,
 ) => string | undefined;
 
+/** A render target a task publishes, over the engine and the task's handle. */
+export type TaskTarget = (engine: string, task: string) => string;
+
 /** The texture options a post-process pass or composite binds after its source. */
 function postProcessTextures(name: string): readonly string[] {
     return (
@@ -5219,6 +5556,32 @@ function reachedTaskDescriptor(
                 value !== undefined && target !== undefined && target !== null
             );
         },
+        enumMember: (name, enumName) => {
+            const { value } = known(name);
+            return (
+                enumMember(value, enumName) ??
+                refuse(
+                    value.node,
+                    `A frame-graph task's ${name} is a member of the pin's ${enumName} generation knows here.`,
+                )
+            );
+        },
+        object: (name) => reachedTaskDescriptor(known(name).value, enumMember),
+        elements: (name) => {
+            const { value } = known(name);
+            const array = unview(value);
+            if (
+                array.kind !== "array" ||
+                array.elements.some((element) => element.spread)
+            )
+                return refuse(
+                    value.node,
+                    `A frame-graph task's ${name} is an array literal here.`,
+                );
+            return array.elements.map((element) =>
+                reachedTaskDescriptor(element.value, enumMember),
+            );
+        },
     };
 }
 
@@ -5281,18 +5644,20 @@ function knownOptionValue(
 
 /**
  * A frame-graph task's descriptor as emission spells it at run time
- * (`TaskSpellings`): `targets` the render-target options naming a target.
+ * (`TaskSpellings`): `targets` the render-target options naming a target,
+ * `known` the spellings the reach settled at generation.
  */
 function spelledTaskDescriptor(
     bag: SpelledField,
     targets: ReadonlySet<string>,
+    known: Partial<Pick<TaskSpellings, "sampleCount">> = {},
 ): TaskSpellings {
     const field = (name: string) =>
         bag.field?.(name) ?? bag.fail(`The task's ${name} is not spelled.`);
     const spelled = (spelling: string | undefined, name: string) =>
         spelling ?? bag.fail(`The task's ${name} is not spelled here.`);
     return {
-        texture: (name) => `bbl::render_target_texture(${field(name).cpp})`,
+        texture: (name) => renderTextureFieldCpp(field(name)),
         target: (name) =>
             targets.has(name) ? field(name).cpp : "bbl::RenderTargetHandle{}",
         sourceTarget: (name) => field(name).cpp,
@@ -5301,6 +5666,11 @@ function spelledTaskDescriptor(
         condition: (name) => spelled(field(name).boolean?.(), name),
         number: (name, lane) =>
             spelled(field(name).field?.(lane)?.number?.(), `${name}.${lane}`),
+        sampleCount:
+            known.sampleCount ??
+            ((name) =>
+                bag.fail(`The task's ${name} is a count generation knows.`)),
+        color4: (name) => taskClearColorCpp(field(name)),
     };
 }
 
@@ -6029,13 +6399,27 @@ function absorbedFunctions(
         walker((expression) => {
             inPrepared.add(expression);
         }).expression(argument);
-    const live = reachedFunctions(
+    const live = runningFunctions(program, (expression) =>
+        inPrepared.has(expression),
+    );
+    return new Set(program.functions.filter((fn) => !live.has(fn)));
+}
+
+/**
+ * The program functions a run reaches: its entry, the methods and
+ * constructors of its classes, and whatever those reference through calls
+ * and closures, the expressions `skipped` answers for aside.
+ */
+function runningFunctions(
+    program: IrProgram,
+    skipped?: (expression: IrExpression) => boolean,
+): Set<IrFunction> {
+    return reachedFunctions(
         program.functions.filter(
             (fn) => fn === program.entry || fn.owner !== undefined,
         ),
-        (expression) => inPrepared.has(expression),
+        skipped,
     );
-    return new Set(program.functions.filter((fn) => !live.has(fn)));
 }
 
 /** The features a realm program's frame reaches. */

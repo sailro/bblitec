@@ -1,5 +1,6 @@
 import type ts from "typescript";
-import type { StoreSpelling } from "./engine-reach.js";
+import type { StoreSpelling, TaskTarget } from "./engine-reach.js";
+import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineObjectCppType,
     type EngineObjectKind,
@@ -70,6 +71,7 @@ import {
     realmEngineStartCpp,
     engineOperation,
     meshMaterialAssignmentCpp,
+    postProcessParamCpp,
     postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
@@ -94,6 +96,7 @@ import type {
 } from "./model.js";
 import { refuse } from "./refusal.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
+import { holdsOnly } from "../compiler/type-facts.js";
 
 /**
  * Engine emission: how the IR's engine operations, engine object
@@ -150,11 +153,15 @@ export interface EngineEmission {
         node: ts.Node,
         operator?: IrBinaryOperator | IrLogicalOperator,
     ): readonly string[];
-    /** `object.<vector>.set(...)` on a handle-held object, as statements. */
+    /**
+     * `object.<vector>.set(...)` on a handle-held object, as statements:
+     * its arguments listed, or one array value spread (`set(...lanes)`),
+     * read lane by lane.
+     */
     vectorSet(
         object: EngineOperand,
         vector: string,
-        args: readonly EngineOperand[],
+        args: readonly EngineOperand[] | { readonly spread: EngineOperand },
         node: ts.Node,
     ): readonly string[];
     /**
@@ -167,6 +174,12 @@ export interface EngineEmission {
         name: string,
         kind: "color3" | "color4",
     ): string | undefined;
+    /**
+     * The read at `node` of a render texture the task `object` publishes
+     * (`EngineReach.taskTextures`): its reference, for a slot taking it;
+     * undefined for another read.
+     */
+    taskTexture(object: EngineOperand, node: ts.Node): string | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -210,6 +223,8 @@ export interface EngineOperand {
     readonly asBoolean?: () => string;
     /** A native colour field the operand reads (`scene.clearColor`), its location; undefined for another operand. */
     readonly color4?: () => string | undefined;
+    /** A render texture a task publishes that the operand reads (`EngineEmission.taskTexture`), its reference; undefined for another operand. */
+    readonly renderTexture?: () => string | undefined;
     /** The operand as a `double`, converted from the form it is held in (a number a value holds, checked). */
     readonly asNumber?: () => string;
     /**
@@ -291,6 +306,10 @@ export interface EngineEmissionOptions {
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** What the engine reach recorded for a store, by its node (`EngineReach.storeSpellings`). */
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
+    /** The render textures tasks publish, by the read's node (`EngineReach.taskTextures`). */
+    readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
+    /** The render targets tasks publish, by the read's node (`EngineReach.taskTargets`). */
+    readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
     readonly engineCreation: EngineCreationOptions;
     /** The engine's sample count (`knownEngineSampleCount`), which `engine.msaaSamples` reads. */
@@ -426,6 +445,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // `scene.camera`: the scene keeps the camera's handle.
             if (object.handle === "scene" && name === "camera")
                 return { cpp: `${object.cpp}.camera`, handle: "camera" };
+            // A camera's world matrix, the typed array the pin keeps it in,
+            // copied as the entry compiler copies it into data
+            // (`camera_world_matrix`, the single store the pin performs).
+            if (object.handle === "camera" && name === "worldMatrix")
+                return {
+                    cpp: `bbl::ir::typed_copy(bbl::upstream::camera_world_matrix(${recordAt(`${options.engine}.cameras`, object.cpp)}))`,
+                    value: true,
+                };
             if (object.handle === "engine") {
                 const counter = engineCounter(name, object.cpp);
                 if (counter) return { cpp: counter, primitive: "number" };
@@ -435,6 +462,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         primitive: "number",
                     };
             }
+            // A render target a task publishes (a pass's `outputTexture`).
+            const target = options.taskTargets.get(node);
+            if (target)
+                return {
+                    cpp: target(options.engine, object.cpp),
+                    handle: "render-target",
+                };
             // A barrier (`splat.firstSortReady`) is already passed: an
             // await of it waits on undefined.
             if (object.handle && isBarrierProperty(object.handle, name))
@@ -531,6 +565,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         name,
                     ),
                 );
+            // A plain post-process effect's settable option, into the
+            // parameter slot the engine reach resolved.
+            const param = options.storeSpellings.get(node);
+            if (
+                object.handle === "task" &&
+                param?.kind === "post-process-param"
+            )
+                return `${postProcessParamCpp(options.engine, object.cpp, param.slot)} = ${spellArgument({ kind: "number", precision: "double" }, value, name)};`;
             // A Standard material's diffuse texture, through the setter of
             // its storage the engine reach prepared: the IR holds a texture
             // as a `bbl::StoredTexture`, and the reach prepares only the file
@@ -750,9 +792,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
             return `${location} = ${spellArgument(parameter, value, name)};`;
         },
-        // A mesh's or a transform node's lane, read where it is, as the
-        // entry compiler reads it (no feature reached).
+        // A mesh's or a transform node's lane, or a camera's target's, read
+        // where it is, as the entry compiler reads it (no feature reached).
         vectorComponentRead: (object, vector, component) => {
+            if (
+                object.handle === "camera" &&
+                vector === "target" &&
+                ["x", "y", "z"].includes(component)
+            )
+                return {
+                    cpp: `${recordAt(`${options.engine}.cameras`, object.cpp)}.target.${component}`,
+                    primitive: "number",
+                };
             const transform = sceneNodeTransformDescriptor(vector);
             if (
                 !transform ||
@@ -896,6 +947,19 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 count: number,
                 precision: "float" | "double",
             ): string[] => {
+                if ("spread" in args) {
+                    const lanes =
+                        args.spread.lanes?.(count) ??
+                        refuse(
+                            args.spread.expression.node,
+                            `A spread argument of ${vector}.set is an array value here.`,
+                        );
+                    return lanes.map((lane) =>
+                        precision === "float"
+                            ? `static_cast<float>(${lane})`
+                            : lane,
+                    );
+                }
                 if (args.length !== count)
                     refuse(node, `${vector}.set takes ${count} numbers.`);
                 return args.map((arg) =>
@@ -941,6 +1005,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             object.handle && fieldValueKind(object.handle, name) === kind
                 ? fieldLocation(object.handle, name, object.cpp, options.engine)
                 : undefined,
+        taskTexture: (object, node) =>
+            options.taskTextures.get(node)?.cpp(object.cpp),
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>
             object.handle === "task" &&
@@ -1097,6 +1163,9 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
         ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
         ...(operand.color4 ? { color4: operand.color4 } : {}),
+        ...(operand.renderTexture
+            ? { renderTexture: operand.renderTexture }
+            : {}),
         ...(elements
             ? {
                   elements: () =>
@@ -1124,8 +1193,9 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
 
 /**
  * The supplied options of a builder's options argument, spelled in their
- * native forms (a two-lane option by lane, `name.0`); refuses options
- * generation does not know or the builder lacks.
+ * native forms (a two-lane option by lane, `name.0`), or its scalar
+ * dimension at run time; refuses options generation does not know or the
+ * builder lacks.
  */
 function optionSpellings(
     parameter: Extract<EngineArgument, { kind: "options" }>,
@@ -1135,6 +1205,25 @@ function optionSpellings(
     const node = operand.expression.node;
     const value = generationValue(operand.expression);
     const options = parameter.options;
+    // A scalar dimension generation does not know (a `number` form, which
+    // no geometry count reads) is the run's number, the builder's options
+    // otherwise its defaults.
+    const scalar = options.scalar;
+    if (
+        value === UNKNOWN_AT_GENERATION &&
+        scalar !== undefined &&
+        options.forms[scalar] === "number" &&
+        holdsOnly(operand.expression.type, ["number"]) &&
+        operand.asNumber &&
+        (options.required ?? []).every((name) => name === scalar)
+    ) {
+        const number = operand.asNumber();
+        const cpp =
+            parameter.precision === "float"
+                ? `static_cast<float>(${number})`
+                : number;
+        return (name) => (name === scalar ? cpp : undefined);
+    }
     const supplied =
         typeof value === "number" && options.scalar !== undefined
             ? { [options.scalar]: value }

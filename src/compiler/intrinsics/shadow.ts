@@ -155,6 +155,7 @@ function compileShadowGeneratorFactory(
         lightIndex: light.lightIdentity?.sceneLightIndex ?? -1,
         ...(light.lightIdentity ? { lightIdentity: light.lightIdentity } : {}),
         ...(spec.kind === "esm-directional" ? { esm: sizes } : {}),
+        site: call,
     });
     for (const feature of spec.features) {
         context.reachFeature(feature, call);

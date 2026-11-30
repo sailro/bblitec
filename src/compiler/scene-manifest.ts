@@ -192,6 +192,8 @@ export class SceneManifestRecorder {
             Omit<ShadowGeneratorManifest, "casters"> & {
                 casters: readonly ShadowCasterMeshManifest[];
                 lightIdentity?: NonNullable<Value["lightIdentity"]>;
+                /** The generator's creation, where an unresolved light refuses. */
+                site: ts.Node;
             }
         >
     > = emissionArray([]);
@@ -435,13 +437,14 @@ export class SceneManifestRecorder {
                     generator.lightIndex >= 0
                         ? generator.lightIndex
                         : this.dynamicShadowLightIndex(index);
-                if (lightIndex === undefined) {
-                    throw new Error(
+                if (lightIndex === undefined)
+                    this.context.fail(
+                        generator.site,
                         "A shadow generator's light was never added to the scene.",
                     );
-                }
-                const { lightIdentity, ...manifest } = generator;
+                const { lightIdentity, site, ...manifest } = generator;
                 void lightIdentity;
+                void site;
                 return {
                     ...manifest,
                     lightIndex,
@@ -1197,6 +1200,7 @@ export class SceneManifestRecorder {
     public recordShadowGenerator(
         entry: Omit<ShadowGeneratorManifest, "casters"> & {
             lightIdentity?: NonNullable<Value["lightIdentity"]>;
+            site: ts.Node;
         },
     ): number {
         this.shadowGenerators.push({ ...entry, casters: [] });

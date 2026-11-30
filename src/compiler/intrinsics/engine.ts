@@ -1,6 +1,8 @@
 import {
     ENGINE_OPERATIONS,
+    copyToTextureTaskCpp,
     frameGraphTaskFeatures,
+    geometryRendererTaskCpp,
     postProcessCompositeCpp,
     postProcessTaskCpp,
     sceneContextCreationCpp,
@@ -916,10 +918,11 @@ export function compileEngineIntrinsic(
             reachRenderer(context, call);
             return {
                 kind: "task",
-                cpp:
-                    `bbl::create_geometry_renderer_task(` +
-                    `${engine.cpp}, ${scene.cpp}, ` +
-                    `${compiled.cpp})`,
+                cpp: geometryRendererTaskCpp(
+                    engine.cpp,
+                    scene.cpp,
+                    compiled.cpp,
+                ),
                 engineCpp: engine.engineCpp ?? engine.cpp,
                 geometryTask: compiled.manifest,
             };
@@ -937,13 +940,12 @@ export function compileEngineIntrinsic(
             context.expectSameEngine(engine, scene, call);
             const options = context.intrinsicOptions.compileCopyTaskOptions(
                 argumentAt(call, 0),
+                engine.engineCpp ?? engine.cpp,
             );
             reachRenderer(context, call);
             return {
                 kind: "task",
-                cpp:
-                    `bbl::create_copy_to_texture_task(` +
-                    `${engine.cpp}, ${scene.cpp}, ${options})`,
+                cpp: copyToTextureTaskCpp(engine.cpp, scene.cpp, options),
                 engineCpp: engine.engineCpp ?? engine.cpp,
                 copyTask: true,
             };
