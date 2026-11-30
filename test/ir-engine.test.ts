@@ -965,6 +965,19 @@ main().catch(console.error);
         true,
     );
     assert.equal(mutable(""), false);
+    // The curve a scene selects is the pinned record composition splices.
+    const curve = JSON.stringify(
+        lowerIrSource(
+            program(
+                "scene.imageProcessing.toneMapping = StandardToneMapping;",
+            ).replace(
+                "registerScene, startEngine",
+                "registerScene, StandardToneMapping, startEngine",
+            ),
+            { fileName: "tone-mapping-curve.ts" },
+        ).parts.records([]),
+    );
+    assert.ok(curve.includes('"toneMapping":"StandardToneMapping"'), curve);
 });
 
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {

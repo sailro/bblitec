@@ -139,6 +139,7 @@ import type {
 import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
+import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { vectorLanes } from "./emit-engine.js";
 
 /**
@@ -1025,6 +1026,17 @@ export function engineReach(
             name === "toneMappingEnabled"
         ) {
             sceneManifest.recordToneMappingEnabledMutation();
+            return;
+        }
+        // The curve is one of the pin's `ToneMapping` records, whose WGSL
+        // composition splices into the PBR fragment; engine emission
+        // refuses any other value. (`exposure` and `contrast` writes
+        // record nothing: their TAA admission matters only with TAA,
+        // which the IR does not reach yet.)
+        if (owner?.kind === "image-processing" && name === "toneMapping") {
+            const curve = engineConstantName(stored);
+            if (curve !== undefined && toneMappingExportNames().includes(curve))
+                sceneManifest.selectToneMapping(curve, stored.node);
             return;
         }
         if (
@@ -2442,6 +2454,7 @@ const RECORDED_STORES: readonly string[] = [
     "camera",
     "material",
     "toneMappingEnabled",
+    "toneMapping",
 ];
 
 /** The functions running engine operations, and the await keeping each asynchronous one so. */
