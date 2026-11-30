@@ -2644,7 +2644,13 @@ export function engineReach(
                                 );
                             return expression(argument.value);
                         });
+                        // A function literal called where it is written
+                        // (a settled `then` reaction) is called once.
+                        const literal =
+                            value.callee.kind === "value" &&
+                            unview(value.callee.value).kind === "closure";
                         if (
+                            !literal &&
                             !calledOnce(fn) &&
                             ((referenced.has(fn) && !calledDirectly.has(fn)) ||
                                 !needsRunOrder(fn.body))

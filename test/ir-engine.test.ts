@@ -161,7 +161,7 @@ main().catch(console.error);
     assert.match(dump, /createArcRotateCamera/);
 });
 
-test("walks Promise.all's elements in run order and a then callback once its await's operand has run", () => {
+test("settles Promise.all over a then reaction that may run at once, its callback walked in run order", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createEngine, createHemisphericLight, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -186,6 +186,9 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("loader:gltf"));
     assert.match(cpp, /model\.glb/);
     assert.match(cpp, /other\.glb/);
+    // The reaction runs at once (`reactionOrderIsUnobservable`): the
+    // awaits settle, and the program is no realm application.
+    assert.doesNotMatch(cpp, /run_window_application/);
 });
 
 test("keeps an entry wrapper async where an await does not settle at generation: a realm program", () => {
@@ -1633,7 +1636,10 @@ main().catch(console.error);
 `,
         { fileName: "camera-reads.ts" },
     );
-    assert.match(cpp, /bbl::ir::typed_copy\(bbl::upstream::camera_world_matrix\(/);
+    assert.match(
+        cpp,
+        /bbl::ir::typed_copy\(bbl::upstream::camera_world_matrix\(/,
+    );
     assert.match(cpp, /\.target\.x/);
 });
 
