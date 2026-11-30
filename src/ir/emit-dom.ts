@@ -17,6 +17,7 @@ import {
     UI_SHORTHAND_RESETS,
     auditsUiStyleValue,
     cssStylePropertyName,
+    isCustomStyleProperty,
     nativeUiStyleProperty,
     rewrittenUiStyleValue,
     uiBackgroundShorthandCpp,
@@ -123,7 +124,20 @@ export function uiElementWrite(store: UiElementStore): string | false {
                   `A store of a value not held as a string to the DOM property ${name} is not spelled yet.`,
               );
     const view = viewOf(object);
-    if (view === "style") return styleWrite(store, text, refused);
+    const written = unview(value.expression);
+    if (view === "style")
+        return uiStyleWrite({
+            engine,
+            element: object.cpp,
+            property: name,
+            known:
+                written.kind === "constant" && typeof written.value === "string"
+                    ? written.value
+                    : undefined,
+            text,
+            important: false,
+            refused,
+        });
     if (view === "dataset") {
         if (isCanvasDataset(object))
             refused("A canvas's dataset is not spelled yet.");
@@ -158,48 +172,78 @@ export function uiElementWrite(store: UiElementStore): string | false {
     };`;
 }
 
+/** A style write's input (`uiStyleWrite`). */
+export interface UiStyleWriteInput {
+    readonly engine: string;
+    /** The element's handle. */
+    readonly element: string;
+    /** As a style declaration names it (`backgroundColor`) or as CSS does (`background-color`). */
+    readonly property: string;
+    /** The value, when generation knows it. */
+    readonly known: string | undefined;
+    /** The value's C++, held as a string; refuses another. */
+    readonly text: () => string;
+    readonly important: boolean;
+    readonly refused: (message: string) => never;
+}
+
 /**
- * `element.style.<property> = value`, as the entry compiler writes it
- * (`ui-style-properties.ts`): a property of the reviewed surface, its
- * value rewritten into RmlUi's grammar when the projection rewrites a
- * known one, a shorthand's omitted longhands reset first. What the entry
- * compiler audits or packages at generation, or records as degraded,
- * refuses.
+ * Why a style property (its CSS name) refuses by the reviewed retained-UI
+ * surface (`auditUiStylePropertyName`), or undefined where it passes.
  */
-function styleWrite(
-    store: UiElementStore,
-    text: () => string,
-    refused: (message: string) => never,
-): string {
-    const { object, name, value, engine } = store;
-    const css = cssStylePropertyName(name);
-    const native = nativeUiStyleProperty(name);
+export function uiStyleSurfaceRefusal(css: string): string | undefined {
+    if (isCustomStyleProperty(css)) return undefined;
     if (DEGRADED_UI_STYLE_PROPERTIES.has(css))
-        refused(
-            `The style property ${css}, which the entry compiler accepts degraded, is not spelled yet.`,
-        );
+        return `The style property ${css}, which the entry compiler accepts degraded, is not spelled yet.`;
     if (
         !INERT_UI_STYLE_PROPERTIES.has(css) &&
         !PROJECTED_UI_STYLE_PROPERTIES.has(css)
     )
-        refused(
-            `The style property ${css} is outside the reviewed retained-UI surface.`,
-        );
+        return `The style property ${css} is outside the reviewed retained-UI surface.`;
+    return undefined;
+}
+
+/**
+ * A style write, as statements, as the entry compiler
+ * writes it (`ui-style-properties.ts`): a property of the reviewed
+ * surface, its value rewritten into RmlUi's grammar when the projection
+ * rewrites a known one, a shorthand's omitted longhands reset first. What
+ * the entry compiler audits or packages at generation, or records as
+ * degraded, refuses.
+ */
+export function uiStyleWrite(input: UiStyleWriteInput): string {
+    const {
+        engine,
+        element: elementCpp,
+        property: name,
+        known,
+        text,
+        refused,
+    } = input;
+    const css = cssStylePropertyName(name);
+    const native = nativeUiStyleProperty(name);
+    const surface = uiStyleSurfaceRefusal(css);
+    if (surface) refused(surface);
+    // The PAL flags an important declaration's own properties; a custom
+    // property or the background shorthand's longhands it does not.
+    if (input.important && (native.startsWith("--") || name === "background"))
+        refused(`An important '${name}' declaration is not represented.`);
     if (native === "border-image" || UI_BORDER_IMAGE_LONGHANDS.has(native))
         refused(
             `A style write of ${css}, whose image is packaged, is not spelled yet.`,
         );
-    const written = unview(value.expression);
-    const known =
-        written.kind === "constant" && typeof written.value === "string"
-            ? written.value
-            : undefined;
     if (known !== undefined && known !== "" && auditsUiStyleValue(native))
         refused(
             `A known value of the style property ${css}, which the entry compiler audits at generation, is not spelled yet.`,
         );
     const style = (cpp: string): string =>
-        uiSetStylePropertyCpp(engine, object.cpp, stringLiteral(native), cpp);
+        uiSetStylePropertyCpp(
+            engine,
+            elementCpp,
+            stringLiteral(native),
+            cpp,
+            input.important,
+        );
     // A value the projection rewrites is rewritten when it is known.
     const spelled =
         known !== undefined && UI_LOWERED_STYLE_VALUES.has(native)
@@ -209,7 +253,7 @@ function styleWrite(
         const statements = (shorthand: string): string =>
             uiBackgroundShorthandCpp(
                 engine,
-                object.cpp,
+                elementCpp,
                 known,
                 shorthand,
                 stringLiteral,
@@ -224,7 +268,7 @@ function styleWrite(
     // evaluated, before it sets the ones it names.
     const resets = (UI_SHORTHAND_RESETS.get(name) ?? []).map(
         ([longhand, initial]) =>
-            `${uiSetStylePropertyCpp(engine, object.cpp, stringLiteral(nativeUiStyleProperty(longhand)), stringLiteral(initial))};`,
+            `${uiSetStylePropertyCpp(engine, elementCpp, stringLiteral(nativeUiStyleProperty(longhand)), stringLiteral(initial))};`,
     );
     if (resets.length === 0) return `${style(spelled)};`;
     return known === undefined
