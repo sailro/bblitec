@@ -790,6 +790,37 @@ main().catch(console.error);
     );
 });
 
+test("stores a scene's fixed delta and a camera's target through their shared owners", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.fixedDeltaMs = 16;
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    camera.target = { x: 1, y: 2, z: 3 };
+    scene.camera = camera;
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "scene-stores.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    assert.ok(
+        lines.some((line) => /^\w+\.fixed_delta_ms = 16\.0;$/.test(line)),
+        cpp,
+    );
+    assert.ok(
+        lines.some((line) =>
+            /\.cameras.*\.target = bbl::Vec3d\{1\.0, 2\.0, 3\.0\};$/.test(line),
+        ),
+        cpp,
+    );
+});
+
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

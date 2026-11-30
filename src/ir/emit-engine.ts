@@ -9,7 +9,10 @@ import {
     fieldValueKind,
 } from "../compiler/properties.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
-import { cameraScalarWrite } from "../compiler/camera-setters.js";
+import {
+    cameraScalarWrite,
+    cameraTargetWrite,
+} from "../compiler/camera-setters.js";
 import {
     directPropertyPrecision,
     lightProperties,
@@ -283,6 +286,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return refuse(
                     node,
                     "A compound store to an engine property is not spelled yet.",
+                );
+            if (object.handle === "camera" && name === "target")
+                return cameraTargetWrite(
+                    recordAt(`${options.engine}.cameras`, object.cpp),
+                    spellArgument(
+                        { kind: "vec3", precision: "double" },
+                        value,
+                        name,
+                    ),
                 );
             // A Standard material's diffuse texture, through the setter of
             // its storage the engine reach prepared: the IR holds a texture

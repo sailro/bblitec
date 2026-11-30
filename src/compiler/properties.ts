@@ -1982,6 +1982,14 @@ export const propertyRules: readonly PropertyRule[] = [
         field: "clear_color",
     },
     {
+        // The step each frame advances the scene's animation clock by,
+        // in place of the frame's own delta where positive.
+        owner: "scene",
+        property: "fixedDeltaMs",
+        value: "number",
+        field: "fixed_delta_ms",
+    },
+    {
         owner: "scene",
         property: "camera",
         value: "camera",

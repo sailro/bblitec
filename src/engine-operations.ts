@@ -968,6 +968,49 @@ const torusOptions = spelledOptions(TORUS_OPTIONS);
 const planeOptions = spelledOptions(PLANE_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
 
+/**
+ * `goToFrame` on a glTF animation group: the frame a double, as both
+ * seekers divide it by the clip's rate in JavaScript numbers. The pin's
+ * engine argument only lets a stopped group still pose, so what travels
+ * is whether the caller passed it.
+ */
+export function gltfGoToFrameCpp(
+    engine: string,
+    group: string,
+    frame: string,
+    withEngine: boolean,
+): string {
+    return `bbl::go_to_frame(${engine}, ${group}, ${frame}, ${withEngine ? "true" : "false"})`;
+}
+
+/** The pinned group operations and the native functions lowered from them. */
+export const ANIMATION_GROUP_NATIVES = {
+    playAnimation: "play_animation",
+    pauseAnimation: "pause_animation",
+    stopAnimation: "stop_animation",
+} as const;
+export type AnimationGroupOperation = keyof typeof ANIMATION_GROUP_NATIVES;
+
+/** A group operation on a glTF animation group, which the engine holds. */
+export function gltfGroupOperationCpp(
+    operation: AnimationGroupOperation,
+    engine: string,
+    group: string,
+): string {
+    return `bbl::${ANIMATION_GROUP_NATIVES[operation]}(${engine}, ${group})`;
+}
+
+const gltfGroupOperation = (
+    operation: AnimationGroupOperation,
+): EngineOperation => ({
+    features: ["animation:gltf-groups"],
+    parameters: [handle("animation-group")],
+    required: 1,
+    spell: (engine, [group]) =>
+        gltfGroupOperationCpp(operation, engine, group ?? ""),
+    synchronous: true,
+});
+
 const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
@@ -1492,6 +1535,26 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::on_scene_dispose(${scene}, ${callback})`,
         synchronous: true,
     },
+    goToFrame: {
+        features: ["animation:gltf-groups"],
+        parameters: [
+            handle("animation-group"),
+            { kind: "number", precision: "double" },
+            handle("engine"),
+        ],
+        required: 2,
+        spell: (engine, [group, frame, withEngine]) =>
+            gltfGoToFrameCpp(
+                engine,
+                group ?? "",
+                frame ?? "",
+                withEngine !== undefined,
+            ),
+        synchronous: true,
+    },
+    playAnimation: gltfGroupOperation("playAnimation"),
+    pauseAnimation: gltfGroupOperation("pauseAnimation"),
+    stopAnimation: gltfGroupOperation("stopAnimation"),
     onBeforeRender: {
         features: [],
         parameters: [handle("scene"), { kind: "frame-callback" }],

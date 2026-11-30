@@ -259,6 +259,8 @@ export function engineReach(
     };
     let registered = false;
     let started = false;
+    /** Whether the program creates a property animation group. */
+    let propertyGroups = false;
     const sceneManifest = new SceneManifestRecorder({
         fail: (node, message) => refuse(node, message),
         failAtFile: (message) => refuse(sourceFile, message),
@@ -601,6 +603,19 @@ export function engineReach(
                 return undefined;
             case "setSubtreeVisible":
                 subtreeVisible(call);
+                return undefined;
+            // The group operations the engine spells for a glTF group; a
+            // property group shares its pinned type, and its manager
+            // drives it.
+            case "goToFrame":
+            case "playAnimation":
+            case "pauseAnimation":
+            case "stopAnimation":
+                if (propertyGroups)
+                    refuse(
+                        call.node,
+                        `${name} in a program with property animation groups is not reached yet.`,
+                    );
                 return undefined;
             case "createPbrMaterial": {
                 const props = argument(call, 0);
@@ -1297,6 +1312,8 @@ export function engineReach(
     const referenced = new Set<IrFunction>();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
+            if (engineCallName(expression) === "createPropertyAnimationGroup")
+                propertyGroups = true;
             if (expression.kind === "closure")
                 referenced.add(expression.function);
             if (expression.kind !== "call") return;
