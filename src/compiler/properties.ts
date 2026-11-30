@@ -2308,6 +2308,44 @@ function readsWithoutMutableAlias(
     return ts.isExpression(use) && readonly(checker.getContextualType(use));
 }
 
+/**
+ * The material facts a read of a mesh's `material` carries from its owner
+ * (`carriesScenePbrMaterial`): the scene PBR material or the Standard
+ * family the mesh was given, else, on a mesh no scene record names, a
+ * loaded asset's PBR material.
+ */
+export function carriedMaterialFacts(
+    owner: Value,
+): Pick<
+    Value,
+    | "scenePbrMaterialIndex"
+    | "standardMaterial"
+    | "assetPbrMaterial"
+    | "assetWholeMeshList"
+> {
+    return {
+        ...(owner.scenePbrMaterialIndex !== undefined
+            ? { scenePbrMaterialIndex: owner.scenePbrMaterialIndex }
+            : {}),
+        ...(owner.standardMaterial ? { standardMaterial: true as const } : {}),
+        ...(owner.kind === "mesh" &&
+        owner.sceneMeshIndex === undefined &&
+        owner.scenePbrMaterialIndex === undefined &&
+        !owner.standardMaterial
+            ? {
+                  assetPbrMaterial: true as const,
+                  // The container a proven whole-list walk is visiting, when this
+                  // mesh came from one. A loaded material has no scene-side record
+                  // to stamp, so this is the only compile-time identity a setter
+                  // reaching it has: the document whose materials compose.
+                  ...(owner.assetWholeMeshList
+                      ? { assetWholeMeshList: owner.assetWholeMeshList }
+                      : {}),
+              }
+            : {}),
+    };
+}
+
 export function readProperty(
     context: PropertyContext,
     owner: Value,
@@ -2419,33 +2457,8 @@ export function readProperty(
                   ...(rule.value === "picked-node" && owner.pickingEngineKnown
                       ? { pickingEngineKnown: true as const }
                       : {}),
-                  ...(rule.carriesScenePbrMaterial &&
-                  owner.scenePbrMaterialIndex !== undefined
-                      ? {
-                            scenePbrMaterialIndex: owner.scenePbrMaterialIndex,
-                        }
-                      : {}),
-                  ...(rule.carriesScenePbrMaterial && owner.standardMaterial
-                      ? { standardMaterial: true as const }
-                      : {}),
-                  ...(rule.carriesScenePbrMaterial &&
-                  owner.kind === "mesh" &&
-                  owner.sceneMeshIndex === undefined &&
-                  owner.scenePbrMaterialIndex === undefined &&
-                  !owner.standardMaterial
-                      ? {
-                            assetPbrMaterial: true as const,
-                            // The container a proven whole-list walk is visiting, when this
-                            // mesh came from one. A loaded material has no scene-side record
-                            // to stamp, so this is the only compile-time identity a setter
-                            // reaching it has: the document whose materials compose.
-                            ...(owner.assetWholeMeshList
-                                ? {
-                                      assetWholeMeshList:
-                                          owner.assetWholeMeshList,
-                                  }
-                                : {}),
-                        }
+                  ...(rule.carriesScenePbrMaterial
+                      ? carriedMaterialFacts(owner)
                       : {}),
                   ...(rule.carriesShadowGenerator &&
                   shadowGeneratorIndex !== undefined

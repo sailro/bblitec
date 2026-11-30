@@ -798,8 +798,18 @@ template <typename T> [[nodiscard]] std::optional<T> present(const Value& value)
     return type_name(value);
 }
 
-/** An engine object held in a dynamic place: its handle boxed (`EngineObject`). */
+/**
+ * An engine object held in a dynamic place: its handle boxed (`EngineObject`).
+ * A handle slot nothing filled (`mesh.material` of a mesh the loader gave
+ * none) holds the handle type's default, `bbl::invalid_handle` (the largest
+ * id), which names no engine object: undefined.
+ */
 template <typename T> [[nodiscard]] Value box_engine(T handle) {
+    if constexpr (requires { handle.value == T{}.value; }) {
+        using Id = decltype(handle.value);
+        if (T{}.value == std::numeric_limits<Id>::max() && handle.value == T{}.value)
+            return Value();
+    }
     return Value(EngineObject(std::move(handle)));
 }
 
@@ -2073,14 +2083,17 @@ template <typename... T>
             std::optional<std::variant<js::TypedArray<T>...>> found;
             (
                 [&] {
-                    if (const auto* typed = std::get_if<js::TypedArray<T>>(numbers); typed && !found)
+                    if (const auto* typed = std::get_if<js::TypedArray<T>>(numbers);
+                        typed && !found)
                         found.emplace(std::in_place_type<js::TypedArray<T>>, *typed);
                 }(),
                 ...);
-            if (found) return *std::move(found);
+            if (found)
+                return *std::move(found);
         }
     std::string classes;
-    ((classes += (classes.empty() ? "" : " or a ") + std::string(detail::TypedClass<T>::table.name)),
+    ((classes +=
+      (classes.empty() ? "" : " or a ") + std::string(detail::TypedClass<T>::table.name)),
      ...);
     throw js::NamedError("TypeError", std::string(what) + " takes a " + classes + ".");
 }
@@ -2315,6 +2328,16 @@ private:
     }
     return Value(std::move(values));
 }
+
+namespace detail {
+/** Whether `value` is one an `Iteration` takes, its own iteration's values. */
+[[nodiscard]] inline bool iterable(const Value& value) {
+    if (const auto* collection = internal_of<Collection>(value))
+        return !collection->weak();
+    return internal_of<IteratorState>(value) || internal_of<GeneratorState>(value) ||
+           typed_values(value) || value.is<Array<Value>>() || value.is<std::string>();
+}
+} // namespace detail
 
 /** Every value an iteration gives, in an array. */
 [[nodiscard]] inline Array<Value> collect(const Value& iterable) {
@@ -2575,9 +2598,7 @@ inline Value typed_fill(const Value& typed, double value, double begin, double e
                              ? std::move(value)
                              : call(map, Value(), Array<Value>{std::move(value), index}));
     };
-    if (detail::internal_of<Collection>(iterable) || detail::internal_of<IteratorState>(iterable) ||
-        detail::internal_of<GeneratorState>(iterable) || detail::typed_values(iterable) ||
-        iterable.is<Array<Value>>() || iterable.is<std::string>()) {
+    if (detail::iterable(iterable)) {
         Iteration iteration(iterable);
         while (auto next = iteration.next())
             add(std::move(*next));
@@ -2880,17 +2901,43 @@ inline const Class search_params_class{"URLSearchParams",
     throw js::NamedError("TypeError", "this is not a URLSearchParams object.");
 }
 
+[[nodiscard]] inline Value object_entries(const Value& value, bool values_only);
+
 /**
- * `new URLSearchParams(init)`: a string's query, its `?` stripped, or none;
- * a record or a list of pairs is not supported yet.
+ * `new URLSearchParams(init)`, by the constructor's steps: another
+ * URLSearchParams's list or an iterable's pairs, each an iterable of
+ * exactly two values (the sequence step); an object's enumerable own
+ * properties in order (the record step); otherwise a string's query, its
+ * `?` stripped, or none.
  */
 [[nodiscard]] inline Value new_search_params(const Value& init = Value()) {
-    if (init.is<ObjectRef>() || init.is<Array<Value>>())
-        throw Unsupported(
-            "A URLSearchParams of a record or of a list of pairs is not supported yet.");
-    return detail::make_builtin(search_params_class,
-                                SearchParamsState{js::SearchParams(
-                                    init.is<Undefined>() ? std::string() : to_string(init))});
+    const auto built = [](js::SearchParams params) {
+        return detail::make_builtin(search_params_class, SearchParamsState{std::move(params)});
+    };
+    std::vector<std::array<std::string, 2>> pairs;
+    if (const auto* other = detail::internal_of<SearchParamsState>(init)) {
+        for (std::size_t index = 0; const auto* entry = other->params.entry_at(index); ++index)
+            pairs.push_back({entry->first, entry->second});
+    } else if (detail::iterable(init) && !init.is<std::string>()) {
+        Iteration iteration(init);
+        while (auto pair = iteration.next()) {
+            // A pair is an object: a string's code points are not one.
+            const auto items = pair->is<std::string>() ? Array<Value>() : collect(*pair);
+            if (items.size() != 2)
+                throw js::NamedError("TypeError",
+                                     "Each query pair must be an iterable [name, value] tuple");
+            pairs.push_back({to_string(items[0]), to_string(items[1])});
+        }
+    } else if (init.is<ObjectRef>() || init.is<Function>() || init.is<EngineObject>()) {
+        const Value entries = object_entries(init, false);
+        for (const auto& entry : *entries.get_if<Array<Value>>()) {
+            const auto& pair = *entry.get_if<Array<Value>>();
+            pairs.push_back({to_string(pair[0]), to_string(pair[1])});
+        }
+    } else {
+        return built(js::SearchParams(init.is<Undefined>() ? std::string() : to_string(init)));
+    }
+    return built(js::SearchParams::from_pairs(pairs));
 }
 
 /** `params.get(name)`: the first value of `name`, or null. */

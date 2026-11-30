@@ -489,6 +489,8 @@ struct LightHandle {
 
 struct CameraHandle {
     std::uint32_t value = invalid_handle;
+
+    [[nodiscard]] bool operator==(const CameraHandle&) const = default;
 };
 
 struct TransformNodeHandle {

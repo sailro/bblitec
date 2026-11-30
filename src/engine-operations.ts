@@ -2542,6 +2542,19 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::load_environment(${scene}, bbl::EnvironmentOptions{${options}})`,
         synchronous: true,
     },
+    /** Its candidate containers are the engine reach's (`compressedTextureLoadCpp`). */
+    loadKtxTexture2D: {
+        features: ["texture:compressed"],
+        parameters: [
+            handle("engine"),
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+        ],
+        required: 3,
+        spell: () => "",
+        result: "texture",
+        synchronous: true,
+    },
     /** The file, sampler and upload flags are `texture2DLoadSpelling`'s. */
     loadTexture2D: {
         features: ["texture:file"],

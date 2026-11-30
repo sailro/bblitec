@@ -717,6 +717,66 @@ main().catch(console.error);
         );
 });
 
+test("stores on a scene's meshes at run time: a material, and a field of the material each holds", () => {
+    const source = (body: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createSphere, createStandardMaterial, registerScene,
+} from "babylon-lite";
+import type { StandardMaterialProps } from "babylon-lite";
+
+function tinted(): StandardMaterialProps {
+    const material = createStandardMaterial();
+    material.specularColor = [0, 0, 0];
+    return material;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createSphere(engine));
+    addToScene(scene, createSphere(engine));
+    for (const mesh of scene.meshes) {
+${body}
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source(`        if (mesh.name === "a") mesh.material = tinted();
+        const mat = mesh.material as StandardMaterialProps | undefined;
+        if (mat) mat.alpha = 0.5;`),
+        { fileName: "scene-meshes-stores.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const pattern of [
+        // The material a helper returns, made at run time, on each mesh.
+        /^bbl::set_mesh_material\(l\d+_engine, l\d+_mesh, \w+\(\)\);$/,
+        // A mesh's material slot boxed: undefined where it holds none (`box_engine`).
+        /^\[\[maybe_unused\]\] bbl::ir::Value l\d+_mat = bbl::ir::box_engine\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
+        /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(l\d+_mat, "a material"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
+    ])
+        assert.ok(
+            lines.some((line) => pattern.test(line)),
+            `missing ${pattern} in:\n${cpp}`,
+        );
+    // Another store the reach records on such a mesh refuses at its site.
+    assert.throws(
+        () =>
+            compileIrSource(source("        mesh.receiveShadows = true;"), {
+                fileName: "scene-meshes-stores.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A store to the property receiveShadows of a scene's mesh at run time is not reached yet.",
+    );
+});
+
 test("holds an engine handle's type as the program's stored engine", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -1152,6 +1212,127 @@ main().catch(console.error);
             error instanceof CompileError &&
             error.detail ===
                 "A store to 'usePhysicalLightFalloff' requires a PBR material the engine reach knows.",
+    );
+});
+
+test("loads a KTX texture from its packaged candidates and stores a material's uvScale pair", () => {
+    const source = (suffixes: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createGround, createStandardMaterial, loadKtxTexture2D, registerScene } from "babylon-lite";
+
+const SUFFIXES = ["-astc.ktx"];
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const ground = createGround(engine, { width: 6, height: 6 });
+    const material = createStandardMaterial();
+    ground.material = material;
+    material.diffuseTexture = await loadKtxTexture2D(engine, "https://example.com/grid.png", ${suffixes});
+    material.uvScale = [2, 3];
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source('["-astc.ktx", "-dxt.ktx", "-etc2.ktx"]'),
+        {
+            fileName: "ktx-uv-scale.ts",
+        },
+    );
+    // The native-supported candidates (no ETC2), each packaged.
+    assert.match(
+        cpp,
+        /bbl::load_compressed_texture_variants\(\w+, \{bbl::asset_path\("\w+-grid-astc\.ktx"\), bbl::asset_path\("\w+-grid-dxt\.ktx"\)\}, false\)/,
+    );
+    assert.match(
+        cpp,
+        /\.diffuse_u_scale = static_cast<float>\(2\.0\); bbl::handle_at\(\w+\.materials, \w+\)\.diffuse_v_scale = static_cast<float>\(3\.0\);/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("SUFFIXES"), {
+                fileName: "ktx-suffixes-unknown.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A reached loadKtxTexture2D takes its suffixes as an array literal so generation can package the supported candidates.",
+    );
+});
+
+test("clears a scene's lights on a length store of zero, refusing another length", () => {
+    const source = (store: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createSphere(engine));
+${store}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("    scene.lights.length = 0;"), {
+        fileName: "scene-lights-clear.ts",
+    });
+    assert.match(cpp, /\w+_scene\.lights\.clear\(\);/);
+    assert.throws(
+        () =>
+            compileIrSource(source("    scene.lights.length = 1;"), {
+                fileName: "scene-lights-truncate.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "Reached scene light list assignment supports clearing to zero.",
+    );
+});
+
+test("adds a light pushed to a scene's lights as addToScene does, refusing a push whose length is read", () => {
+    const source = (push: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createDirectionalLight, createSphere, registerScene } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([-1, -2, -1], 1);
+${push}
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("    scene.lights.push(light);"), {
+        fileName: "scene-light-push.ts",
+    });
+    assert.match(cpp, /bbl::add_to_scene\(\w+_scene, \w+_light\)/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "    const count = scene.lights.push(light);\n    console.log(count);",
+                ),
+                { fileName: "scene-light-push-length.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            /a push to a scene's lights whose length is read/.test(
+                error.message,
+            ),
     );
 });
 

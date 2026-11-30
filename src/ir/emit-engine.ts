@@ -32,6 +32,8 @@ import {
     materialColorArrayCpp,
     receiveShadowsStoreCpp,
     recordNameStoreCpp,
+    SCENE_LIGHT_LIST_CLEAR_ONLY,
+    sceneLightListClearCpp,
     standardDiffuseTexture,
     materialRecordField,
     storedDiffuseOperand,
@@ -624,13 +626,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     colorArray,
                     options.engine,
                     object.cpp,
-                    `bbl::js::Array<double>{${colorArrayLanes(
+                    `bbl::js::Array<double>{${numberListLanes(
                         value,
                         colorArray.channels,
                         name,
                     ).join(", ")}}`,
                 );
-            // A material family's boolean or colour record field
+            // A material family's boolean, colour or number record field
             // (`materialRecordField`, the entry compiler's table; the
             // engine reach checked the family).
             const recordField =
@@ -638,7 +640,34 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ? materialRecordField(name)
                     : undefined;
             if (recordField) {
+                const record = recordAt(
+                    `${options.engine}.${recordField.collection}`,
+                    object.cpp,
+                );
+                // A field pair: one store per lane, at the field's width.
+                if (typeof recordField.field !== "string") {
+                    const float = recordField.precision === "float";
+                    const lanes = numberListLanes(
+                        value,
+                        recordField.field.length,
+                        name,
+                    );
+                    return recordField.field
+                        .map(
+                            (field, index) =>
+                                `${record}.${field} = ${float ? `static_cast<float>(${lanes[index]!})` : lanes[index]!};`,
+                        )
+                        .join(" ");
+                }
                 const known = generationValue(value.expression);
+                if (recordField.value === "number") {
+                    const number = spellArgument(
+                        { kind: "number", precision: "double" },
+                        value,
+                        name,
+                    );
+                    return `${record}.${recordField.field} = ${recordField.precision === "float" ? `static_cast<float>(${number})` : number};`;
+                }
                 const spelled =
                     recordField.value === "color3"
                         ? spellArgument({ kind: "color3" }, value, name)
@@ -649,7 +678,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                                 node,
                                 `A ${name} value not held as a boolean is not spelled yet.`,
                             ));
-                return `${recordAt(`${options.engine}.${recordField.collection}`, object.cpp)}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
+                return `${record}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
             }
             const location =
                 object.handle &&
@@ -764,6 +793,19 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         `${sceneImageProcessingNumberPlace(object.cpp, component)} = ${spellArgument({ kind: "number", precision: "float" }, value, component)};`,
                     ];
                 }
+            }
+            // `scene.lights.length = 0`, by the entry compiler's owner.
+            if (
+                object.handle === "scene" &&
+                vector === "lights" &&
+                component === "length"
+            ) {
+                if (
+                    operator !== undefined ||
+                    generationValue(value.expression) !== 0
+                )
+                    return refuse(node, SCENE_LIGHT_LIST_CLEAR_ONLY);
+                return [sceneLightListClearCpp(object.cpp)];
             }
             return refuse(
                 node,
@@ -1140,10 +1182,11 @@ function runtimeLanes(
 }
 
 /**
- * A colour array's `count` lanes: the numbers generation knows, else the
- * value's at run time (`runtimeLanes`); refuses another value.
+ * A number list's `count` lanes (a colour array, a record field pair):
+ * the numbers generation knows, else the value's at run time
+ * (`runtimeLanes`); refuses another value.
  */
-function colorArrayLanes(
+function numberListLanes(
     operand: EngineOperand,
     count: number,
     property: string,

@@ -958,7 +958,8 @@ export function regexpLiteralCpp(
 
 /**
  * URLSearchParams over the runtime's `js::SearchParams`, the entry
- * compiler's: a string's query, and the list's reads and writes.
+ * compiler's: its initializer (a string, a record, pairs) and the
+ * list's reads and writes.
  */
 function searchParamsRows(): [string, Speller][] {
     const params = (call: IntrinsicCall, spelling: IntrinsicSpelling) =>

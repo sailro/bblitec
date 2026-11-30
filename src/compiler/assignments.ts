@@ -137,21 +137,26 @@ export function gltfAnimationSpeedRatioCpp(
     return `bbl::set_animation_speed_ratio(${engine}, ${group}, ${ratio})`;
 }
 
-/** A material family's property stored as one record field (`materialRecordField`). */
+/** A material family's property stored in its record (`materialRecordField`). */
 export interface MaterialRecordField {
-    /** The family whose member the property is. */
-    readonly family: "standard" | "pbr";
+    /** The families whose member the property is (`materialFieldHolds`). */
+    readonly family: "standard" | "pbr" | "standard-or-pbr";
     readonly collection: "materials";
-    readonly field: string;
-    readonly value: "boolean" | "color3";
+    /** The record field, or the pair a two-number value writes lane by lane. */
+    readonly field: string | readonly [string, string];
+    readonly value: "boolean" | "color3" | "number" | "number2";
     readonly invert: boolean;
+    /** The width of a pair's lanes. */
+    readonly precision: "float" | "double";
 }
 
 /**
  * A Standard or PBR material's property the program writes as one record
- * field holding a boolean or a colour (`disableLighting`, `emissiveColor`,
- * `usePhysicalLightFalloff`), as the entry compiler's record-field
- * assignment stores it; undefined for any other.
+ * field holding a boolean, a colour or a number (`disableLighting`,
+ * `emissiveColor`, `alpha`), or as a field pair holding two numbers
+ * (`uvScale`), as the entry compiler's record-field assignment stores it;
+ * undefined for any other, and for a number the record also keeps as the
+ * program's own (`environmentIntensity`).
  */
 export function materialRecordField(
     property: string,
@@ -159,28 +164,48 @@ export function materialRecordField(
     const found = recordFieldAssignments.find(
         (each) => each.kind === "material" && each.property === property,
     );
-    return found?.kind === "material" &&
-        (found.materialFamily === "standard" ||
-            found.materialFamily === "pbr") &&
-        found.collection === "materials" &&
-        typeof found.field === "string" &&
-        (found.value === "boolean" || found.value === "color3")
-        ? {
+    if (
+        found?.kind !== "material" ||
+        found.materialFamily === "any" ||
+        found.source !== undefined ||
+        found.collection !== "materials"
+    )
+        return undefined;
+    const value =
+        typeof found.field === "string"
+            ? found.value === "boolean" ||
+              found.value === "color3" ||
+              found.value === "number"
+                ? found.value
+                : undefined
+            : found.value === "number2"
+              ? found.value
+              : undefined;
+    return value === undefined
+        ? undefined
+        : {
               family: found.materialFamily,
               collection: found.collection,
               field: found.field,
-              value: found.value,
+              value,
               invert: found.invert === true,
-          }
-        : undefined;
+              precision: found.scalarPrecision ?? "float",
+          };
 }
 
-/** A Standard material's record field (`materialRecordField` of the Standard family). */
-export function standardMaterialRecordField(
-    property: string,
-): MaterialRecordField | undefined {
-    const field = materialRecordField(property);
-    return field?.family === "standard" ? field : undefined;
+/**
+ * Whether a record field of `fieldFamily` is a member of a material of
+ * `family`, undefined where no family is known.
+ */
+export function materialFieldHolds(
+    fieldFamily: "standard" | "pbr" | "standard-or-pbr" | "any",
+    family: "standard" | "pbr" | undefined,
+): boolean {
+    return (
+        fieldFamily === "any" ||
+        (family !== undefined &&
+            (fieldFamily === "standard-or-pbr" || fieldFamily === family))
+    );
 }
 
 /** The properties `materialRecordField` answers for. */
@@ -922,13 +947,22 @@ function emitSceneLightListClear(
         !ts.isNumericLiteral(expression.right) ||
         Number(expression.right.text) !== 0
     ) {
-        context.fail(
-            expression.right,
-            "Reached scene light list assignment supports clearing to zero.",
-        );
+        context.fail(expression.right, SCENE_LIGHT_LIST_CLEAR_ONLY);
     }
-    context.emit({ kind: "expression", code: `${owner.cpp}.lights.clear();` });
+    context.emit({
+        kind: "expression",
+        code: sceneLightListClearCpp(owner.cpp),
+    });
     return true;
+}
+
+/** Why a scene light list length store other than `= 0` refuses. */
+export const SCENE_LIGHT_LIST_CLEAR_ONLY =
+    "Reached scene light list assignment supports clearing to zero.";
+
+/** `scene.lights.length = 0` on the scene `scene` spells. */
+export function sceneLightListClearCpp(scene: string): string {
+    return `${scene}.lights.clear();`;
 }
 
 /** The lane a TRS component name selects; `undefined` off the axes. */
@@ -3503,12 +3537,7 @@ function emitTargetPropertyAssignment(
                 );
                 return true;
             }
-            if (
-                recordField.materialFamily !== "any" &&
-                (!family ||
-                    (recordField.materialFamily !== "standard-or-pbr" &&
-                        recordField.materialFamily !== family))
-            ) {
+            if (!materialFieldHolds(recordField.materialFamily, family)) {
                 context.fail(
                     left,
                     `Material ${property} requires a ${recordField.materialFamily} material; ` +
@@ -4564,48 +4593,62 @@ function emitMaterialAssignment(
                     material.standardMaterialPluginIndex;
             }
         }
-        // The pair the caster list resolves against. Upstream reads
-        // `mesh.material` when the shadow pass builds, so a scene may
-        // name its casters before assigning their materials -- which is
-        // why the mesh's own Value does not carry the graph: this map is
-        // the one producer of the pair.
-        const meshProfile =
-            target.sceneMeshIndex ?? target.sceneMeshProfileIndex;
-        if (
-            meshProfile === undefined &&
-            !target.possibleSceneMeshProfiles?.length &&
-            (material.possibleSceneShaderVariants?.length ?? 0) > 1
-        ) {
-            context.fail(
-                expression,
-                "A runtime ShaderMaterial choice requires a known mesh composition profile.",
-            );
-        }
-        if (meshProfile !== undefined) {
-            recordMeshMaterial(context.sceneManifest, meshProfile, material);
-        }
-        if (
-            target.sceneMeshIndex === undefined &&
-            material.scenePbrMaterialIndex !== undefined
-        ) {
-            context.sceneManifest.recordUnknownSceneMeshMaterial(
-                material.scenePbrMaterialIndex,
-            );
-        }
-        if (meshProfile === undefined && material.standardMaterial) {
-            context.sceneManifest.recordUnknownStandardMeshMaterial();
-        }
-        recordMaterialDraw(
-            context,
-            material,
-            meshProfile === undefined
-                ? (target.possibleSceneMeshProfiles ?? [undefined])
-                : [],
-            meshProfile,
+        recordMeshMaterialStore(context, target, material, (reason) =>
+            context.fail(expression, reason),
         );
         return true;
     }
     return false;
+}
+
+/**
+ * What `mesh.material = material` records: on a mesh with a scene
+ * profile, the profile's material (`recordMeshMaterial`); on one
+ * without, a scene PBR or a Standard material drawn on a mesh generation
+ * does not know; and the material's draws (`recordMaterialDraw`).
+ */
+export function recordMeshMaterialStore(
+    context: Pick<LoweringServices, "sceneManifest">,
+    target: Pick<
+        Value,
+        "sceneMeshIndex" | "sceneMeshProfileIndex" | "possibleSceneMeshProfiles"
+    >,
+    material: Value,
+    fail: (reason: string) => never,
+): void {
+    // The pair the caster list resolves against. Upstream reads
+    // `mesh.material` when the shadow pass builds, so a scene may
+    // name its casters before assigning their materials -- which is
+    // why the mesh's own Value does not carry the graph: this map is
+    // the one producer of the pair.
+    const meshProfile = target.sceneMeshIndex ?? target.sceneMeshProfileIndex;
+    if (
+        meshProfile === undefined &&
+        !target.possibleSceneMeshProfiles?.length &&
+        (material.possibleSceneShaderVariants?.length ?? 0) > 1
+    )
+        fail(
+            "A runtime ShaderMaterial choice requires a known mesh composition profile.",
+        );
+    if (meshProfile !== undefined)
+        recordMeshMaterial(context.sceneManifest, meshProfile, material);
+    if (
+        target.sceneMeshIndex === undefined &&
+        material.scenePbrMaterialIndex !== undefined
+    )
+        context.sceneManifest.recordUnknownSceneMeshMaterial(
+            material.scenePbrMaterialIndex,
+        );
+    if (meshProfile === undefined && material.standardMaterial)
+        context.sceneManifest.recordUnknownStandardMeshMaterial();
+    recordMaterialDraw(
+        context,
+        material,
+        meshProfile === undefined
+            ? (target.possibleSceneMeshProfiles ?? [undefined])
+            : [],
+        meshProfile,
+    );
 }
 
 /**
