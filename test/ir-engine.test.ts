@@ -3231,6 +3231,112 @@ main().catch(console.error);
     assert.equal(cpp.match(/bbl::create_shader_material\(/g)?.length, 2, cpp);
 });
 
+test("follows a helper per call where each call names the material it stores", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createPlane, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Mesh, PbrMaterialProps, SceneContext, StandardMaterialProps } from "babylon-lite";
+function plane(engine: EngineContext, scene: SceneContext, x: number, material: StandardMaterialProps | PbrMaterialProps): Mesh {
+    const mesh = createPlane(engine, { width: 1, height: 1 });
+    mesh.position.set(x, 0, 0);
+    mesh.material = material;
+    addToScene(scene, mesh);
+    return mesh;
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const faded = (x: number, pbr: boolean): Mesh =>
+        plane(engine, scene, x, pbr ? createPbrMaterial({ baseColorFactor: [0.2, 0.4, 0.9, 1] }) : createStandardMaterial());
+    faded(-1, false);
+    faded(0, true);
+    faded(1, true);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "per-call-material.ts" },
+    );
+    // One creation each, which the run constructs at each call.
+    assert.equal(cpp.split("bbl::create_standard_material(").length, 2, cpp);
+});
+
+test("walks a for...of once per element where the element chooses a mesh's material", () => {
+    const source = (store: string) =>
+        `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createPlane, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+const ROWS = [
+    { family: "standard", y: 1 },
+    { family: "pbr", y: 0 },
+    { family: "pbr", y: -1 },
+] as const;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    for (const row of ROWS) {
+        const material = row.family === "standard" ? createStandardMaterial() : createPbrMaterial({ baseColorFactor: [0.2, 0.4, 0.9, 1] });
+        const mesh = createPlane(engine, { width: 1, height: 1 });
+        mesh.position.set(0, row.y, 0);
+        ${store}
+        addToScene(scene, mesh);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("mesh.material = material;"), {
+        fileName: "per-element-material.ts",
+    });
+    assert.equal(cpp.split("bbl::create_standard_material(").length, 2, cpp);
+    // A program storing through the loop's element leaves the loop out of run order.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "mesh.material = material; (row as { y: number }).y = 2;",
+                ),
+                { fileName: "stored-element.ts" },
+            ),
+        (error: unknown) => error instanceof CompileError,
+    );
+});
+
+test("settles an awaited async helper whose awaits all settle", () => {
+    const source = (call: string) =>
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+async function makeScene(engine: EngineContext): Promise<SceneContext> {
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    return scene;
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    ${call}
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source("const scene = await makeScene(engine); void scene;"),
+        { fileName: "awaited-helper.ts" },
+    );
+    assert.ok(cpp.includes("bbl::start_engine("), cpp);
+    // A call it does not await keeps the helper asynchronous.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("void makeScene(engine).then(() => undefined);"),
+                { fileName: "unawaited-helper.ts" },
+            ),
+        (error: unknown) => error instanceof CompileError,
+    );
+});
+
 test("erases a decoder base call, which generation consumes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, setDracoBaseUrl, setMeshoptBaseUrl, startEngine } from "babylon-lite";

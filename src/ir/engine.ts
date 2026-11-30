@@ -171,6 +171,7 @@ export function engineStage(
     }
     if (search !== undefined) foldPageSearch(program, search);
     foldPinnedConstants(program, checker);
+    const helpers = settleAwaitedHelpers(program, checker);
     // A top-level await settles in the entry itself.
     const topLevel = program.entry.async
         ? (settleAwaits(program.entry, checker) ?? [])
@@ -204,7 +205,7 @@ export function engineStage(
         engine,
         entryWrapper: wrapper?.function,
         realm,
-        settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
+        settledAwaits: [...helpers, ...topLevel, ...(wrapper?.settled ?? [])],
         erasedBrowser: [
             ...program.erasedBrowser,
             ...erasedHost,
@@ -285,20 +286,47 @@ const parameterArguments = new WeakMap<IrLocal, readonly IrExpression[]>();
 
 /** The locals `generationValue` is reading through, so a cycle is unknown. */
 const readingLocals = new Set<IrLocal>();
-/** The counters of the loops the engine reach unrolls, each at its iteration's value. */
-const unrolledCounters = new Map<IrLocal, number>();
+/**
+ * The locals the engine reach's walk of one path holds at a value: a loop's
+ * counter at its iteration's, a followed function's parameter at the
+ * primitive its argument has on that path.
+ */
+const pathValues = new Map<IrLocal, { readonly value: GenerationValue }>();
 
-/** Runs `run` with generation reading `counter` as `value` (a loop the engine reach unrolls). */
-export function withUnrolledCounter<T>(
-    counter: IrLocal,
-    value: number,
-    run: () => T,
-): T {
-    unrolledCounters.set(counter, value);
+/** Whether the walk of the current path holds `local` at a value (`withPathValues`). */
+export function holdsPathValue(local: IrLocal): boolean {
+    return pathValues.has(local);
+}
+
+/**
+ * Runs `run` with no local at a path's value: what the engine reach does
+ * once for every path (out of run order) knows none of them.
+ */
+export function withoutPathValues<T>(run: () => T): T {
+    const saved = [...pathValues];
+    pathValues.clear();
     try {
         return run();
     } finally {
-        unrolledCounters.delete(counter);
+        for (const [local, value] of saved) pathValues.set(local, value);
+    }
+}
+
+/** Runs `run` with generation reading each local of `bound` at its value (`pathValues`). */
+export function withPathValues<T>(
+    bound: ReadonlyMap<IrLocal, GenerationValue>,
+    run: () => T,
+): T {
+    const outer = [...bound.keys()].map(
+        (local) => [local, pathValues.get(local)] as const,
+    );
+    for (const [local, value] of bound) pathValues.set(local, { value });
+    try {
+        return run();
+    } finally {
+        for (const [local, value] of outer)
+            if (value) pathValues.set(local, value);
+            else pathValues.delete(local);
     }
 }
 /**
@@ -484,8 +512,8 @@ export function generationValue(
         case "view":
             return generationValue(expression.value);
         case "local": {
-            const counter = unrolledCounters.get(expression.local);
-            if (counter !== undefined) return counter;
+            const onPath = pathValues.get(expression.local);
+            if (onPath) return onPath.value;
             if (parameterArguments.has(expression.local)) {
                 const known = knownArgument(expression.local);
                 return known ? generationValue(known) : UNKNOWN_AT_GENERATION;
@@ -505,9 +533,32 @@ export function generationValue(
                 readingLocals.delete(expression.local);
             }
         }
-        case "property": {
-            // A property of a record the program only reads properties of.
+        case "element": {
+            // An element of an array a path holds a local at.
             const object = unview(expression.object);
+            const onPath =
+                object.kind === "local"
+                    ? pathValues.get(object.local)
+                    : undefined;
+            const index = generationValue(expression.index);
+            const array = onPath?.value;
+            return isGenerationList(array) &&
+                typeof index === "number" &&
+                Number.isInteger(index) &&
+                index >= 0 &&
+                index < array.length
+                ? array[index]
+                : UNKNOWN_AT_GENERATION;
+        }
+        case "property": {
+            const object = unview(expression.object);
+            // A property of a record a path holds a local at.
+            const onPath =
+                object.kind === "local"
+                    ? pathValues.get(object.local)
+                    : undefined;
+            if (onPath) return recordMember(onPath.value, expression.name);
+            // A property of a record the program only reads properties of.
             if (object.kind !== "local" || !readOnlyRecords.has(object.local))
                 return UNKNOWN_AT_GENERATION;
             const initializer = recordInitializer(object.local);
@@ -515,15 +566,10 @@ export function generationValue(
                 return UNKNOWN_AT_GENERATION;
             readingLocals.add(object.local);
             try {
-                const record = generationValue(initializer);
-                return typeof record === "object" &&
-                    record !== null &&
-                    !Array.isArray(record) &&
-                    Object.hasOwn(record, expression.name)
-                    ? (record as { readonly [key: string]: GenerationValue })[
-                          expression.name
-                      ]!
-                    : UNKNOWN_AT_GENERATION;
+                return recordMember(
+                    generationValue(initializer),
+                    expression.name,
+                );
             } finally {
                 readingLocals.delete(object.local);
             }
@@ -648,6 +694,26 @@ export function generationValue(
         default:
             return UNKNOWN_AT_GENERATION;
     }
+}
+
+/** Whether a value generation knows is an array of them. */
+export function isGenerationList(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+): value is readonly GenerationValue[] {
+    return Array.isArray(value);
+}
+
+/** A record's own property generation knows. */
+function recordMember(
+    record: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    name: string,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    return typeof record === "object" &&
+        record !== null &&
+        !Array.isArray(record) &&
+        Object.hasOwn(record, name)
+        ? (record as { readonly [key: string]: GenerationValue })[name]!
+        : UNKNOWN_AT_GENERATION;
 }
 
 /**
@@ -938,6 +1004,22 @@ function generationTruthy(value: GenerationValue): boolean {
 }
 
 /**
+ * Whether a test is true where generation settles it and evaluating it runs
+ * no code (`reads`: a property read may run a getter's); undefined where the
+ * run settles it.
+ */
+export function settledTest(
+    test: IrExpression,
+    reads: boolean,
+): boolean | undefined {
+    if (hasEffects(test, reads)) return undefined;
+    const value = generationValue(test);
+    return value === UNKNOWN_AT_GENERATION
+        ? undefined
+        : generationTruthy(value);
+}
+
+/**
  * Keeps only the branch an `if` or a conditional expression takes where
  * generation settles its condition and evaluating it runs no code, as the
  * entry compiler lowers a condition it settled: the other branch is
@@ -946,13 +1028,8 @@ function generationTruthy(value: GenerationValue): boolean {
  */
 function pruneSettledBranches(program: IrProgram): void {
     const reads = definesAccessors(program);
-    const settled = (test: IrExpression): boolean | undefined => {
-        if (hasEffects(test, reads)) return undefined;
-        const value = generationValue(test);
-        return value === UNKNOWN_AT_GENERATION
-            ? undefined
-            : generationTruthy(value);
-    };
+    const settled = (test: IrExpression): boolean | undefined =>
+        settledTest(test, reads);
     for (const fn of program.functions) {
         rewriteBlocks(fn.body, (statement) => {
             const taken =
@@ -1114,13 +1191,17 @@ function settledAwait(
     checker: ts.TypeChecker,
 ): IrExpression | undefined {
     if (expression.kind !== "await") return undefined;
+    // An engine operation the runtime completes before it returns, or a
+    // call of a program helper the stage made synchronous (`settledHelpers`).
     const settled = (value: IrExpression, type: ts.Type | undefined) => {
         const name = engineCallName(value);
-        return name !== undefined &&
-            type !== undefined &&
-            engineOperation(name)?.synchronous
-            ? { ...value, type }
-            : undefined;
+        const completes =
+            name !== undefined
+                ? engineOperation(name)?.synchronous === true
+                : value.kind === "call" &&
+                  value.callee.kind === "function" &&
+                  settledHelpers.has(value.callee.function);
+        return completes && type !== undefined ? { ...value, type } : undefined;
     };
     // `await Promise.all([op, ...])` over operations the runtime completes
     // before they return: the array of their results, in order; an element
@@ -1212,6 +1293,90 @@ function settledReaction(
               optional: false,
           }
         : undefined;
+}
+
+/** The async program helpers `settleAwaitedHelpers` made synchronous. */
+const settledHelpers = new WeakSet<IrFunction>();
+
+/**
+ * Makes synchronous each async program function (not the entry) whose every
+ * await settles (`settleAwaits`), every call of which the program awaits
+ * and none takes as a value, and none of whose returns hands back a promise:
+ * innermost first, so the awaits of its calls settle in turn
+ * (`settledAwait`). As the entry compiler's synchronous await, nothing
+ * else runs while one is pending. The awaits settled in them.
+ */
+function settleAwaitedHelpers(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): readonly ts.Node[] {
+    const settled: ts.Node[] = [];
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const fn of program.functions) {
+            if (
+                !fn.async ||
+                fn.generator ||
+                fn === program.entry ||
+                !onlyAwaited(program, fn) ||
+                returnsPromise(fn, checker)
+            )
+                continue;
+            const awaited = checker.getAwaitedType(fn.returnType);
+            if (!awaited) continue;
+            const inner = settleAwaits(fn, checker);
+            if (!inner) continue;
+            fn.returnType = awaited;
+            settledHelpers.add(fn);
+            settled.push(...inner);
+            changed = true;
+        }
+    }
+    return settled;
+}
+
+/** Whether the program calls `fn` by name at one site at least, each awaited, and takes it as a value nowhere. */
+function onlyAwaited(program: IrProgram, fn: IrFunction): boolean {
+    let calls = 0;
+    let awaited = 0;
+    for (const each of program.functions)
+        walkFunction(each, (expression) => {
+            if (expression.kind === "closure" && expression.function === fn)
+                calls = Number.POSITIVE_INFINITY;
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function" &&
+                expression.callee.function === fn
+            )
+                calls++;
+            const operand =
+                expression.kind === "await" ? expression.value : undefined;
+            if (
+                operand?.kind === "call" &&
+                operand.callee.kind === "function" &&
+                operand.callee.function === fn
+            )
+                awaited++;
+        });
+    return calls > 0 && calls === awaited;
+}
+
+/** Whether a return of `fn`'s own body hands back a value its awaiter would unwrap. */
+function returnsPromise(fn: IrFunction, checker: ts.TypeChecker): boolean {
+    let promise = false;
+    walker(
+        () => undefined,
+        (statement) => {
+            if (
+                statement.kind === "return" &&
+                statement.value &&
+                checker.getAwaitedType(statement.value.type) !==
+                    statement.value.type
+            )
+                promise = true;
+        },
+    ).block(fn.body);
+    return promise;
 }
 
 /**
@@ -1564,25 +1729,15 @@ function eraseBrowserHost(
                     erased.push(statement.value.node);
                     return null;
                 }
-                const value = withoutSurface(
-                    statement.value,
-                    canvases,
-                    checker,
-                    realm,
-                );
-                return value && { kind: "expression", value };
-            }
-            if (statement.kind === "declare" && statement.initializer) {
-                const initializer = withoutSurface(
-                    statement.initializer,
-                    canvases,
-                    checker,
-                    realm,
-                );
-                return initializer && { ...statement, initializer };
             }
             return undefined;
         });
+    // An engine operation's surface, wherever the operation is (a
+    // statement, an initializer, an argument of a call).
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) =>
+            withoutSurface(expression, canvases, checker, realm),
+        );
     // The canvas and the timings, once nothing reads them (an alias of the
     // canvas's dataset erased first frees the canvas); a closure that
     // captured one (for an erased write) captures it no more.
