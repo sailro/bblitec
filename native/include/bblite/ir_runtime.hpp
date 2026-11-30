@@ -781,6 +781,25 @@ template <typename T> [[nodiscard]] Value box_engine(T handle) {
     return Value(EngineObject(std::move(handle)));
 }
 
+/** An engine operation's tuple argument's element count; a TypeError for another value. */
+[[nodiscard]] inline double tuple_size(const Value& tuple) {
+    if (const auto* values = tuple.get_if<Array<Value>>())
+        return static_cast<double>(values->size());
+    throw js::NamedError("TypeError", type_of(tuple) + " is not an array");
+}
+
+/** Element `index` of an engine operation's tuple argument, a number lane; a TypeError otherwise. */
+[[nodiscard]] inline double tuple_number(const Value& tuple, std::size_t index) {
+    const auto* values = tuple.get_if<Array<Value>>();
+    if (!values)
+        throw js::NamedError("TypeError", type_of(tuple) + " is not an array");
+    const auto* number = index < values->size() ? (*values)[index].get_if<double>() : nullptr;
+    if (!number)
+        throw js::NamedError("TypeError",
+                             "Lane " + std::to_string(index) + " of a tuple is not a number");
+    return *number;
+}
+
 /** A native result that may be absent (`js::Nullable<T>`): null, or its handle boxed. */
 template <typename T> [[nodiscard]] Value nullable_engine(const js::Nullable<T>& value) {
     return value.has_value() ? box_engine(*value) : Value(Null{});

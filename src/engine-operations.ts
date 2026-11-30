@@ -32,8 +32,15 @@ import {
 export interface SpelledField {
     readonly cpp: string;
     readonly elements?: () => readonly SpelledField[];
-    /** The first `count` elements of an array value as native doubles, the value evaluated once. */
-    readonly lanes?: (count: number) => readonly string[] | undefined;
+    /**
+     * The first `count` elements of an array value as native doubles, the
+     * value evaluated once; `check` gets the C++ of its element count and
+     * gives a statement run before any lane is read.
+     */
+    readonly lanes?: (
+        count: number,
+        check?: (size: string) => string,
+    ) => readonly string[] | undefined;
     readonly field?: (name: string) => SpelledField | undefined;
     /** An object literal's field names, in source order. */
     readonly names?: readonly string[];
