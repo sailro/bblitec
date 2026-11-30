@@ -163,6 +163,7 @@ import {
 import type { WindowProperties } from "./window-properties.js";
 import type { EngineObjectProperties } from "./engine-object-properties.js";
 import { taskListRemoval } from "./frame-graph-task-list.js";
+import { RENDER_TARGET_FACADE_FEATURE } from "./render-target-options.js";
 
 /** A property the compiled surface deliberately does not serve. */
 interface RefusedProperty {
@@ -2148,6 +2149,8 @@ export const propertyRules: readonly PropertyRule[] = [
         helper,
         helperTakesEngine: true,
         helperReturnsFreshData: true,
+        // The grab's texture is a render target's facade.
+        feature: RENDER_TARGET_FACADE_FEATURE,
     })),
 ];
 

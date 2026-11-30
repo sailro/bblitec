@@ -29,6 +29,7 @@ import {
     materialColorArrayCpp,
     recordNameStoreCpp,
     standardDiffuseTexture,
+    standardMaterialRecordField,
     storedDiffuseOperand,
 } from "../compiler/assignments.js";
 import {
@@ -166,8 +167,24 @@ export interface EngineOperand {
         count: number,
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
+    /**
+     * A typed-array operand as the native `js::TypedArray` of `element`
+     * (`f32` a Float32Array, `u32` a Uint32Array), sharing the value's
+     * buffer, checked at run time to be one (a TypeError naming `what`, the
+     * operation); undefined when it is not held as a value.
+     */
+    readonly typedArray?: (
+        element: "f32" | "u32",
+        what: string,
+    ) => string | undefined;
     /** The operand as a `std::string`, converted from the form it is held in (a string a value holds, checked). */
     readonly text?: () => string;
+    /**
+     * The operand as the handle of `kind`, which the place it goes to
+     * fixes: a value held dynamically unboxed, checked to be one (a
+     * TypeError otherwise); refused where its form cannot hold one.
+     */
+    readonly asHandle?: (kind: EngineObjectKind) => string;
 }
 
 /**
@@ -259,6 +276,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 refuse(
                     node,
                     `${name} takes at most ${operation.parameters.length} argument(s).`,
+                );
+            if (operation.native)
+                options.native.define(
+                    operation.native.name,
+                    operation.native.lower,
                 );
             if (options.realm && name === "createEngine") {
                 const canvas = args[0];
@@ -450,8 +472,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     );
                 return `bbl::${standardDiffuseTexture(storage).setter}(${options.engine}, ${object.cpp}, ${storedDiffuseOperand(storage, `bbl::StoredTexture{${value.cpp}}`)});`;
             }
+            // A handle the native place holds, of the kind it fixes.
             if (object.handle === "scene" && name === "camera")
-                return sceneCameraAssignmentCpp(object.cpp, value.cpp);
+                return sceneCameraAssignmentCpp(
+                    object.cpp,
+                    spellArgument(
+                        { kind: "handle", handle: "camera" },
+                        value,
+                        "scene.camera",
+                    ),
+                );
             // A mesh's or a splat cloud's name, its record's.
             if (
                 (object.handle === "mesh" || object.handle === "splat-mesh") &&
@@ -471,7 +501,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return meshMaterialAssignmentCpp(
                     options.engine,
                     object.cpp,
-                    value.cpp,
+                    spellArgument(
+                        { kind: "handle", handle: "material" },
+                        value,
+                        "mesh.material",
+                    ),
                 );
             if (object.handle === "light") {
                 const kind = lightKind(object.expression);
@@ -526,6 +560,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         .map(doubleLiteral)
                         .join(", ")}}`,
                 );
+            // A Standard material's boolean or colour record field
+            // (`standardMaterialRecordField`, the entry compiler's table).
+            const recordField =
+                object.handle === "material"
+                    ? standardMaterialRecordField(name)
+                    : undefined;
+            if (recordField) {
+                const known = generationValue(value.expression);
+                const spelled =
+                    recordField.value === "color3"
+                        ? spellArgument({ kind: "color3" }, value, name)
+                        : typeof known === "boolean"
+                          ? String(known)
+                          : value.cpp;
+                return `${recordAt(`${options.engine}.${recordField.collection}`, object.cpp)}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
+            }
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -730,14 +780,17 @@ function spellArgument(
         case "surface":
             return "";
         case "handle":
-            // A handle the program holds boxed (a nullable engine object
-            // viewed as its type) is not one the native call takes.
-            if (operand.handle === undefined)
-                return refuse(
+            // The parameter fixes the handle's kind: one the program holds
+            // boxed (a nullable engine object, a value typed `any`) is
+            // unboxed to it, checked.
+            if (operand.handle !== undefined) return operand.cpp;
+            return (
+                operand.asHandle?.(parameter.handle) ??
+                refuse(
                     node,
                     `${operation}'s ${parameter.handle} is held as a dynamic value here, not as its handle.`,
-                );
-            return operand.cpp;
+                )
+            );
         case "number": {
             const value = generationValue(operand.expression);
             // A value generation knows; NaN and the infinities spelled as
@@ -781,6 +834,14 @@ function spellArgument(
         }
         case "bag":
             return parameter.spell(spelledField(operand, operation));
+        case "typed-array":
+            return (
+                operand.typedArray?.(parameter.element, operation) ??
+                refuse(
+                    node,
+                    `${operation}'s typed array is not held as a value here.`,
+                )
+            );
         case "options":
             return parameter.options.spell(
                 optionSpellings(parameter, operand, operation),

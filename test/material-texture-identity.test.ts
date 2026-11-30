@@ -231,3 +231,75 @@ int main() {
     ]);
     execFileSync(executable, [], { stdio: "pipe" });
 });
+
+test("a render target's texture held as data takes a Standard diffuse slot as the target", (t) => {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
+    }
+    const lowerer = new FactoryLowerer(new LoweringContext());
+    const standard = lowerer.lowerStandardMaterialSetters({
+        solid: false,
+        pixels: true,
+        diffuseFile: true,
+        diffuse: true,
+        emissive: false,
+        emissiveFile: false,
+        uvTransform: false,
+        plugins: false,
+        pluginTextures: false,
+    }).source;
+    const functions = [
+        cppFunction(
+            lowerer.lowerStandardMaterialFactory().source,
+            "MaterialHandle create_standard_material(",
+        ),
+        cppFunction(standard, "MaterialRecord& standard_slot_material("),
+        cppFunction(standard, "TextureData& take_standard_diffuse_slot("),
+        cppFunction(standard, "void set_standard_diffuse_pixels_texture("),
+        cppFunction(standard, "void set_standard_diffuse_file_texture("),
+        cppFunction(standard, "void set_standard_diffuse_render_texture("),
+    ].join("\n");
+    const directory = resolve("artifacts/test-material-render-texture-slot");
+    mkdirSync(directory, { recursive: true });
+    const input = resolve(directory, "check.cpp"),
+        executable = resolve(directory, "check.exe");
+    writeFileSync(
+        input,
+        `#include <bblite/runtime.hpp>
+#include <iostream>
+namespace bbl {
+${functions}
+}
+int main() {
+    bbl::Engine engine;
+    bbl::RenderTargetRecord target;
+    target.has_color = true;
+    target.samples = 1;
+    engine.render_targets.push_back(target);
+    bbl::RenderTextureRef reference;
+    reference.target = bbl::RenderTargetHandle{0};
+    // The facade a render target's texture is in a Texture2D's storage.
+    const bbl::FileTexture facade = bbl::retained_render_texture(engine, reference);
+    const auto material = bbl::create_standard_material(engine);
+    bbl::set_standard_diffuse_texture(engine, material, bbl::StoredTexture{facade});
+    const auto& record = engine.materials[material.value];
+    std::cout << record.has_diffuse_render_texture
+              << (record.diffuse_render_texture.target == reference.target)
+              << !record.base_color_texture.render_source << "\\n";
+}`,
+    );
+    runNativeFixtureCompiler(tools, [
+        "/Od",
+        // The program makes render-target textures (createRenderTargetTexture).
+        "/DBBLITE_STANDARD_DIFFUSE_RENDER_TEXTURE=1",
+        input,
+        `/Fe:${executable}`,
+        `/Fo:${resolve(directory, "check.obj")}`,
+    ]);
+    assert.equal(
+        execFileSync(executable, [], { encoding: "utf8" }).trim(),
+        "111",
+    );
+});

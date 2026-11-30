@@ -470,19 +470,17 @@ test("folds the page's query at generation in the engine stage, as the entry com
     console.log(literal);`),
             { fileName: "search-literal.ts", search: "?a=1" },
         ).cpp,
-        /SearchParams/,
+        /SearchParams|search_params/,
     );
-    // A query object read otherwise is built at run time, which the IR
-    // does not spell yet.
-    assert.throws(
-        () =>
-            compileIrSource(
-                engineProgram(`    const params = new URLSearchParams(location.search);
+    // A query object read otherwise is built at run time, over the
+    // runtime's URLSearchParams.
+    assert.match(
+        compileIrSource(
+            engineProgram(`    const params = new URLSearchParams(location.search);
     console.log(params.toString());`),
-                { fileName: "search-runtime.ts", search: "?a=1" },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal && /URLSearchParams/.test(error.message),
+            { fileName: "search-runtime.ts", search: "?a=1" },
+        ).cpp,
+        /bbl::ir::search_params_string\(/,
     );
 });
 

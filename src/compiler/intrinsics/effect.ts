@@ -18,7 +18,9 @@ import { argumentAt } from "../syntax.js";
 import {
     EFFECT_CLEAR_COLOR_DEFAULT,
     effectRendererOptionsCpp,
+    effectTaskOptionsCpp,
     ENGINE_OPERATIONS,
+    spriteClearColorCpp,
 } from "../../engine-operations.js";
 import {
     isStringValue,
@@ -107,16 +109,10 @@ function clearColor(
         : undefined;
     if (!value) return EFFECT_CLEAR_COLOR_DEFAULT;
     const record = context.expectObjectLiteral(value);
-    const channel = (name: string, fallback: string): string => {
+    return spriteClearColorCpp((name) => {
         const component = context.objectProperty(record, name);
-        return component
-            ? `static_cast<float>(${context.compileNumber(component, "float")})`
-            : fallback;
-    };
-    return (
-        `bbl::Color4{${channel("r", "0.0f")}, ${channel("g", "0.0f")}, ` +
-        `${channel("b", "0.0f")}, ${channel("a", "1.0f")}}`
-    );
+        return component && context.compileNumber(component, "float");
+    });
 }
 
 /** The pin's `clear` default is true; only an explicit false turns it off. */
@@ -586,10 +582,10 @@ export function compileEffectIntrinsic(
             }
             return {
                 kind: "void",
-                cpp:
-                    `bbl::set_effect_uniforms(` +
-                    `${context.requireEngine(wrapper, call)}, ` +
-                    `${wrapper.cpp}, ${data.cpp})`,
+                cpp: ENGINE_OPERATIONS.setEffectUniforms.spell(
+                    context.requireEngine(wrapper, call),
+                    [wrapper.cpp, data.cpp],
+                ),
             };
         }
 
@@ -755,14 +751,18 @@ export function compileEffectIntrinsic(
             );
             return {
                 kind: "task",
-                cpp:
-                    `bbl::create_effect_render_task(${engine}, ` +
-                    `bbl::EffectTaskOptions{` +
-                    `${context.cppString(
-                        context.compileStaticString(nameExpression),
-                    )}, ${wrapper.cpp}, ${target.cpp}, ` +
-                    `${clearFlag(context, object)}, ` +
-                    `${clearColor(context, object)}})`,
+                cpp: ENGINE_OPERATIONS.createEffectRenderTask.spell(engine, [
+                    effectTaskOptionsCpp(
+                        context.cppString(
+                            context.compileStaticString(nameExpression),
+                        ),
+                        wrapper.cpp,
+                        target.cpp,
+                        clearFlag(context, object),
+                        clearColor(context, object),
+                    ),
+                    engine,
+                ]),
                 engineCpp: engine,
                 effectTask: true,
             };

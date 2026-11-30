@@ -837,6 +837,74 @@ main().catch(console.error);
         );
 });
 
+test("unboxes a dynamic value into the handle slot that fixes its kind, checked", () => {
+    // `StandardMaterial` is no type the pin exports: the parameter is `any`,
+    // held as a value, and `mesh.material` takes a material handle.
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Mesh, SceneContext, StandardMaterial } from "babylon-lite";
+function addBox(engine: EngineContext, scene: SceneContext, material: StandardMaterial = createStandardMaterial()): Mesh {
+    const box = createBox(engine, 1);
+    box.material = material;
+    addToScene(scene, box);
+    return box;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addBox(engine, scene, undefined);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "dynamic-material.ts" },
+    );
+    assert.ok(
+        cpp.includes(
+            'bbl::set_mesh_material((*stored_engine), l3_box, bbl::ir::unbox_engine<bbl::MaterialHandle>(l2_material, "a material"));',
+        ),
+        cpp,
+    );
+});
+
+test("refuses an operand whose form holds no handle in a slot that takes one", () => {
+    const { ir } = staged(scene2);
+    const emission = engineEmission({
+        title: '"Refusal"',
+        width: 1280,
+        height: 720,
+        engine: "v_engine",
+        prepared: new Map(),
+        callbacks: new Set(),
+        preparedCalls: new Map(),
+        runtimeMeshes: new Map(),
+        engineCreation: {},
+        realm: false,
+        native: new NativeDefinitions(),
+    });
+    const main = ir.functions.find((fn) => fn.name === "main");
+    const first = main?.body.statements[0];
+    assert.ok(first?.kind === "declare" && first.initializer);
+    const expression = first.initializer;
+    // An operand neither held as a handle nor convertible to one.
+    assert.throws(
+        () =>
+            emission.write(
+                { cpp: "v_box", expression, handle: "mesh" },
+                "material",
+                { cpp: "v_value", expression },
+                expression.node,
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "mesh.material's material is held as a dynamic value here, not as its handle.",
+    );
+});
+
 test("runs a page without an engine as a realm program on the window's document", () => {
     const result = compileIrSource(
         `const panel = document.createElement("div");

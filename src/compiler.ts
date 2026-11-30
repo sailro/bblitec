@@ -205,6 +205,10 @@ import {
 } from "./compiler/browser-erasure.js";
 import { isCanvasElement } from "./compiler/browser-helper-call.js";
 import {
+    DEFAULT_RENDER_TASK_FUNCTION,
+    defaultRenderTaskFunction,
+} from "./compiler/default-render-task.js";
+import {
     moduleRelativeUrl,
     nativeModuleOrigin,
     nativeModuleUrl,
@@ -12519,41 +12523,8 @@ class Compiler implements LoweringServices {
         this.reachFeature("frame-graph:resources", node);
         this.reachFeature("frame-graph:target-disposal", node);
         if (!this.defaultRenderTaskAdapted) {
-            this.nativeEmission.registerNativeFunction(
-                "void bbl_ensure_default_render_task(bbl::Scene& scene);",
-                [
-                    "void bbl_ensure_default_render_task(bbl::Scene& scene) {",
-                    '    if (!scene.engine) throw std::runtime_error("A scene render task requires its owning engine.");',
-                    "    if (scene.state->default_render_task && scene.state->default_render_task_handle.value == bbl::invalid_handle) {",
-                    "        auto& engine = *scene.engine;",
-                    "        auto target = bbl::create_render_target(engine, " +
-                        "bbl::RenderTargetOptions{scene.state->default_render_task_samples, true, true, false, 0u, 0u});",
-                    "        auto resolve_target = bbl::create_render_target(engine, " +
-                        "bbl::RenderTargetOptions{1u, true, false, false, 0u, 0u});",
-                    `        ${recordAt("engine.render_targets", "target")}.surface_canvas = scene.surface_canvas;`,
-                    `        ${recordAt("engine.render_targets", "resolve_target")}.surface_canvas = scene.surface_canvas;`,
-                    "        // The readable attachments belong to the scene's default frame graph.",
-                    "        scene.disposables.emplace_back([owner = scene.engine, target, resolve_target] {",
-                    "            bbl::dispose_render_target(*owner, target);",
-                    "            bbl::dispose_render_target(*owner, resolve_target);",
-                    "        });",
-                    "        auto render_task = bbl::create_render_task(engine, scene, " +
-                        'bbl::RenderTaskOptions{"default-render-task", target, std::nullopt, true, ' +
-                        `${handleCppType("camera")}{}, false, true, true, true});`,
-                    "        bbl::add_task(scene, render_task);",
-                    "        auto resolve_task = bbl::create_copy_to_texture_task(engine, scene, " +
-                        'bbl::CopyTaskOptions{"default-resolve", bbl::render_target_texture(target), ' +
-                        "bbl::RenderTargetHandle{}, resolve_target, false, bbl::NormalizedViewport{}});",
-                    "        bbl::add_pass_after(*scene.state, resolve_task, render_task);",
-                    "        auto present_task = bbl::create_copy_to_texture_task(engine, scene, " +
-                        'bbl::CopyTaskOptions{"default-present", bbl::render_target_texture(resolve_target), ' +
-                        "bbl::swapchain_render_target(engine), bbl::RenderTargetHandle{}, false, bbl::NormalizedViewport{}});",
-                    "        bbl::add_pass_after(*scene.state, present_task, render_task);",
-                    "        scene.state->default_render_task_handle = render_task;",
-                    "    }",
-                    "}",
-                ],
-            );
+            const { prototype, lines } = defaultRenderTaskFunction();
+            this.nativeEmission.registerNativeFunction(prototype, lines);
             this.defaultRenderTaskAdapted = true;
         }
         const sceneCpp = this.allocateTemporaryCppName("default_scene");
@@ -12561,7 +12532,7 @@ class Compiler implements LoweringServices {
             sceneCpp,
             setup:
                 `auto ${sceneCpp} = ${scene.cpp};\n` +
-                `        bblscene::bbl_ensure_default_render_task(${sceneCpp})`,
+                `        bblscene::${DEFAULT_RENDER_TASK_FUNCTION}(${sceneCpp})`,
         };
     }
 

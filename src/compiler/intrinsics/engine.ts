@@ -782,7 +782,9 @@ export function compileEngineIntrinsic(
                     "A colorless render-target texture requires withSampledDepthTexture.",
                 );
             }
-            context.reachFeature("frame-graph:resources", call);
+            for (const feature of ENGINE_OPERATIONS.createRenderTargetTexture
+                .features)
+                context.reachFeature(feature, call);
             return {
                 kind: "render-target-texture",
                 cpp: ENGINE_OPERATIONS.createRenderTargetTexture.spell(
@@ -875,9 +877,11 @@ export function compileEngineIntrinsic(
             reachRenderer(context, call);
             return {
                 kind: "task",
-                cpp:
-                    `bbl::create_render_task(${engine.cpp}, ` +
-                    `${scene.cpp}, ${options.cpp})`,
+                cpp: ENGINE_OPERATIONS.createRenderTask.spell(engine.cpp, [
+                    options.cpp,
+                    engine.cpp,
+                    scene.cpp,
+                ]),
                 renderTask: true,
                 ...(options.singleSampleTarget
                     ? { singleSampleTarget: true as const }
