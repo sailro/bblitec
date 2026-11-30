@@ -33,6 +33,7 @@ import {
     type Value,
 } from "./types.js";
 import { UiProjection } from "./ui-projection.js";
+import { nativeUiStyleProperty } from "./ui-style-properties.js";
 import {
     uiAppendChildCpp,
     uiAppendTextCpp,
@@ -1543,7 +1544,7 @@ export class PlatformCalls {
                         name,
                         argumentAt(call, 0),
                     );
-                const property = this.ui.nativeUiStyleProperty(name);
+                const property = nativeUiStyleProperty(name);
                 this.ui.auditUiStylePropertyName(name, argumentAt(call, 0));
                 return {
                     kind: "string",

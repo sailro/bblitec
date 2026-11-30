@@ -15,6 +15,7 @@
 // `camera.target` synthesizes a three-component record. Those differ in
 // what they *do*, not in which field they name.
 import { readShaderMaterialFact } from "./shader-material-views.js";
+import { nativeUiStyleProperty } from "./ui-style-properties.js";
 import { EVENT_TYPE_MEMBER, foreignEventTypes } from "./dom-listeners.js";
 import { AbsentRecordProperties } from "./absent-record-properties.js";
 import { callbackFunction } from "./user-functions.js";
@@ -3768,9 +3769,7 @@ export class PropertyAccessLowerer {
             );
             if (element) {
                 const engine = this.context.requireEngine(element, expression);
-                const property = this.context.ui.nativeUiStyleProperty(
-                    expression.name.text,
-                );
+                const property = nativeUiStyleProperty(expression.name.text);
                 this.context.ui.auditUiStylePropertyName(
                     property,
                     expression.name,
