@@ -1,7 +1,8 @@
 /**
  * The texture props a PBR material holds, `createPbrMaterial`'s and their
  * assignments: each fills the native slot it names through
- * `bbl::set_pbr_texture`, from a texture of any storage.
+ * `bbl::set_pbr_texture`, from a texture of any storage. The refusal of a
+ * render target's texture names the slot that binds only texels of its own.
  */
 import type ts from "typescript";
 import type { Value } from "./types.js";
@@ -22,6 +23,14 @@ export function isStoredTextureHandle(texture: Value): boolean {
         texture.dataType?.kind === "handle" &&
         texture.dataType.handle === "texture"
     );
+}
+
+/** The Standard normal-map slot `setStandardBumpTexture` fills, as refusals name it. */
+export const STANDARD_BUMP_SLOT = "Standard bumpTexture";
+
+/** The refusal of a render target's texture where `slot` binds only a texture of its own texels. */
+export function renderTargetTextureRefusal(slot: string): string {
+    return `${slot} binds a texture of its own texels; a render target's texture does not bind there.`;
 }
 
 /** The file texture a `bbl::SolidTexture` uploads as, to be held where a `bbl::StoredTexture` is. */

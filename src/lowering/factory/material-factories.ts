@@ -24,6 +24,11 @@ import {
     lowerShaderUniformSnapshot,
 } from "../shader-uniforms.js";
 import { unwrapExpression } from "../../compiler/syntax.js";
+import {
+    renderTargetTextureRefusal,
+    STANDARD_BUMP_SLOT,
+} from "../../compiler/pbr-texture-slots.js";
+import { stringLiteral } from "../../cpp-literals.js";
 
 /**
  * The `SolidTexture` to `TextureData` normalization, emitted once per
@@ -2246,9 +2251,12 @@ void set_standard_lightmap_texture(Engine& engine, MaterialHandle material, cons
                     ? `
 // set-std-bump.ts: the normal-map slot the .babylon loader fills, from a
 // loaded image or null. Generation performs the extension registration.
+// Generation refuses a render target's texture it knows of; one held as
+// data (its facade) refuses here.
 void set_standard_bump_texture(Engine& engine, MaterialHandle material, const StoredTexture& texture) {
     auto& record = standard_slot_material(engine, material);
     if (!record.standard_material) throw std::runtime_error("Standard bump texture requires a Standard material.");
+    if (stored_render_texture(texture)) throw std::runtime_error(${stringLiteral(renderTargetTextureRefusal(STANDARD_BUMP_SLOT))});
     record.bump_texture = stored_texture_data(texture);
 }
 `

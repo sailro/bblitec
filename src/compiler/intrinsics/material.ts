@@ -80,6 +80,8 @@ import {
 import { compileSetParallaxOcclusion } from "./material-parallax.js";
 import {
     isStoredTextureHandle,
+    renderTargetTextureRefusal,
+    STANDARD_BUMP_SLOT,
     storedTextureCpp,
 } from "../pbr-texture-slots.js";
 import { shaderUniformSlots } from "../../shader-material-programs.js";
@@ -989,6 +991,11 @@ function compileSetStandardBumpTexture(
     context.expectKind(material, "material", argumentAt(call, 0));
     const texture = context.compileValue(argumentAt(call, 1));
     const empty = texture.kind === "json-null";
+    if (texture.kind === "render-texture")
+        context.fail(
+            argumentAt(call, 1),
+            renderTargetTextureRefusal(STANDARD_BUMP_SLOT),
+        );
     if (!empty && texture.kind === "texture")
         context.expectSameEngine(material, texture, call);
     // Standard composition reads the texture presence from the material.

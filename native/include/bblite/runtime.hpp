@@ -8978,6 +8978,12 @@ void add_material_plugin_file_texture(Engine& engine, MaterialHandle material,
 inline void add_material_plugin_texture(Engine& engine, MaterialHandle material,
                                         const StoredTexture& texture, std::string texture_name,
                                         std::string sampler_name) {
+    // Generation refuses a render target's texture it knows of; one held as
+    // data (its facade) refuses here.
+    if (stored_render_texture(texture))
+        throw std::runtime_error("MaterialPlugin texture " + texture_name +
+                                 " binds a texture of its own texels; a render target's "
+                                 "texture does not bind there.");
     std::visit(
         [&](const auto& source) {
             if constexpr (std::is_same_v<std::decay_t<decltype(source)>, FileTexture>) {
