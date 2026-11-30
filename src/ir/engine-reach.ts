@@ -12,6 +12,7 @@ import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
+import { sceneMaterialCreationCpp } from "../compiler/runtime-construction.js";
 import type {
     CompileAsset,
     CompiledNodeMaterial,
@@ -32,7 +33,6 @@ import {
     recordMeshMaterial,
     shaderUniformSlotWriteCpp,
     uniformComponentsFromBag,
-    rememberedSceneMaterialCpp,
     shaderMaterialCreationCpp,
     sprite2DLayerOptionsCpp,
     billboardSystemOptionsCpp,
@@ -671,7 +671,7 @@ export function engineReach(
                     options,
                 );
                 prepared.set(options, (engine) =>
-                    rememberedSceneMaterialCpp(
+                    sceneMaterialCreationCpp(
                         engine,
                         slot,
                         shaderMaterialCreationCpp(
@@ -679,6 +679,7 @@ export function engineReach(
                             `${id}u`,
                             transmissive,
                         ),
+                        false,
                     ),
                 );
                 return {

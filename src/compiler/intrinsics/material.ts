@@ -1,7 +1,6 @@
 import {
     ENGINE_OPERATIONS,
     nodeMaterialCreation,
-    rememberedSceneMaterialCpp,
     shaderMaterialCreationCpp,
     shaderUniformByNameCpp,
     shaderUniformSlotWriteCpp,
@@ -71,6 +70,7 @@ import type {
     ScenePbrLightmapManifest,
 } from "../types.js";
 import { recordAt } from "../record-access.js";
+import { sceneMaterialCreationCpp } from "../runtime-construction.js";
 import {
     pbrMaterialOptionsCpp,
     pbrMaterialSettings,
@@ -849,9 +849,12 @@ function compileCreateGridMaterial(
         kind: "declaration",
         type: "const auto",
         name: material,
-        initializer: runtimeProfile
-            ? creation
-            : `bbl::remember_scene_material(${engine}, ${materialSlot}u, ${creation})`,
+        initializer: sceneMaterialCreationCpp(
+            engine,
+            materialSlot,
+            creation,
+            runtimeProfile,
+        ),
     });
     // Each typed uniform carries the value the factory computed and the
     // material normalized to float32.
@@ -1171,9 +1174,12 @@ function shaderMaterialValue(
     ) {
         context.reachFeature("material:shader-external-texture", call);
     }
-    let materialCpp = runtimeProfile
-        ? creation
-        : rememberedSceneMaterialCpp(engine, materialSlot, creation);
+    let materialCpp = sceneMaterialCreationCpp(
+        engine,
+        materialSlot,
+        creation,
+        runtimeProfile,
+    );
     if (dynamicUniforms?.length) {
         const material = context.allocateTemporaryCppName("shader_material");
         context.emit({

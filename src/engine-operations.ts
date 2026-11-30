@@ -895,15 +895,6 @@ export function uniformLanesCpp(lanes: readonly string[]): string {
     return `std::array<double, ${lanes.length}>{${lanes.join(", ")}}`;
 }
 
-/** A material creation remembered in scene material slot `slot`. */
-export function rememberedSceneMaterialCpp(
-    engine: string,
-    slot: number,
-    creation: string,
-): string {
-    return `bbl::remember_scene_material(${engine}, ${slot}u, ${creation})`;
-}
-
 /** Whether a value of `kind` is a scene node other than a mesh, whose subtree `setSubtreeVisible` reaches. */
 export function isSubtreeNodeKind(kind: string): boolean {
     return (
