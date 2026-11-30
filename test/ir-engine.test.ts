@@ -1181,6 +1181,37 @@ main().catch(console.error);
     );
 });
 
+test("records a PBR alpha store's blending for composition, through the entry compiler's rule", () => {
+    const records = (store: string) =>
+        JSON.stringify(
+            lowerIrSource(
+                `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    const material = createPbrMaterial({ metallicFactor: 0.5 });
+    ${store}
+    sphere.material = material;
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+                { fileName: "pbr-alpha.ts" },
+            ).parts.records([]),
+        );
+    assert.doesNotMatch(records(""), /"alphaBelowOne"/);
+    assert.match(records("material.alpha = 0.5;"), /"alphaBelowOne":\[true\]/);
+    assert.match(
+        records("material.alpha = Math.random();"),
+        /"alphaBelowOne":\[true,false\]/,
+    );
+});
+
 test("records a scene's tone-mapping enable write for composition", () => {
     const program = (
         store: string,
