@@ -383,12 +383,23 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           options.engineCreation,
                       )
                     : options.engine;
+            // An operation spelling nothing is generation's, whose call the
+            // engine reach erases: one left here would emit no expression.
+            const spelledCall = (cpp: string): string =>
+                cpp === ""
+                    ? refuse(
+                          expression.node,
+                          `The engine operation ${name} spells nothing: generation consumes it, and the engine reach did not erase this call.`,
+                      )
+                    : cpp;
             const preparedCall = options.preparedCalls.get(expression);
             if (preparedCall)
                 return {
-                    cpp: preparedCall(
-                        engine,
-                        args.map((operand) => spelledField(operand, name)),
+                    cpp: spelledCall(
+                        preparedCall(
+                            engine,
+                            args.map((operand) => spelledField(operand, name)),
+                        ),
                     ),
                     ...(operation.result ? { handle: operation.result } : {}),
                 };
@@ -430,7 +441,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ? prepared(engine)
                     : prepared;
             });
-            const cpp = operation.spell(engine, spelled);
+            const cpp = spelledCall(operation.spell(engine, spelled));
             const profile = options.runtimeMeshes.get(expression);
             const finished =
                 profile === undefined

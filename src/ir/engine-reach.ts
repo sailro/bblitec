@@ -1970,6 +1970,7 @@ export function engineReach(
                     signature: descriptor.signature,
                 };
             }
+            // A packaging input generation consumes: the call is erased.
             case "setDracoBaseUrl":
             case "setMeshoptBaseUrl":
                 configureDecoderBase(
@@ -1978,6 +1979,7 @@ export function engineReach(
                     knownString(call, 0, name).url,
                     call.node,
                 );
+                generated.add(call);
                 return undefined;
             case "setShaderUniform":
                 uniformSlotWrite(call, args[0]);

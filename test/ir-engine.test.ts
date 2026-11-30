@@ -3231,6 +3231,27 @@ main().catch(console.error);
     assert.equal(cpp.match(/bbl::create_shader_material\(/g)?.length, 2, cpp);
 });
 
+test("erases a decoder base call, which generation consumes", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, setDracoBaseUrl, setMeshoptBaseUrl, startEngine } from "babylon-lite";
+function configureDecoders(base: string): void {
+    setDracoBaseUrl(base);
+    setMeshoptBaseUrl(base);
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    configureDecoders("https://assets.example.com/decoders/");
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "decoder-base.ts" },
+    );
+    assert.ok(!cpp.includes("static_cast<void>();"), cpp);
+});
+
 test("spells a mesh's opacity, in run order and in a frame callback", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, createStandardMaterial, onBeforeRender, registerScene, setMeshOpacity, startEngine } from "babylon-lite";
