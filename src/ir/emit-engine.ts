@@ -1,5 +1,5 @@
 import type ts from "typescript";
-import type { StoreSpelling } from "./engine-reach.js";
+import type { PbrSettings, StoreSpelling } from "./engine-reach.js";
 import {
     engineObjectCppType,
     type EngineObjectKind,
@@ -264,6 +264,8 @@ export interface EngineEmissionOptions {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared, by call. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
+    /** What finishes each created PBR material (`EngineReach.pbrSettings`), by its call. */
+    readonly pbrSettings: ReadonlyMap<IrExpression, PbrSettings>;
     /** The meshes the engine reach constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** What the engine reach recorded for a store, by its node (`EngineReach.storeSpellings`). */
@@ -392,7 +394,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const profile = options.runtimeMeshes.get(expression);
             const finished =
                 name === "createPbrMaterial"
-                    ? finishedPbrMaterial(cpp, args[0], engine)
+                    ? finishedPbrMaterial(
+                          cpp,
+                          args[0],
+                          engine,
+                          options.pbrSettings.get(expression) ??
+                              refuse(
+                                  node,
+                                  "createPbrMaterial's settings are not ones the engine reach decided.",
+                              ),
+                      )
                     : profile === undefined
                       ? cpp
                       : runtimeMeshCreationCpp(engine, profile, cpp);
@@ -1029,24 +1040,23 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
 /**
  * A created PBR material with its props' textures attached through their
  * slots (`pbrMaterialSettings`): the IR holds a texture as a
- * `bbl::StoredTexture`, which attaches after creation. The engine reach
- * refuses the props whose settings need more (an environment intensity read
- * back, a normal texture).
+ * `bbl::StoredTexture`, which attaches after creation, and what the engine
+ * reach decided of it (`decided`: an environment intensity read back). The
+ * engine reach refuses the props whose settings need more (a normal
+ * texture).
  */
 function finishedPbrMaterial(
     creation: string,
     props: EngineOperand | undefined,
     engine: string,
+    decided: PbrSettings,
 ): string {
     const texture = (name: string) => props?.field?.(name)?.cpp;
-    const settings = pbrMaterialSettings(
-        {},
-        {
-            baseColor: texture("baseColorTexture"),
-            orm: texture("ormTexture"),
-            normal: texture("normalTexture"),
-        },
-    );
+    const settings = pbrMaterialSettings(decided, {
+        baseColor: texture("baseColorTexture"),
+        orm: texture("ormTexture"),
+        normal: texture("normalTexture"),
+    });
     if (settings.length === 0) return creation;
     const material = "created_pbr_material";
     return `[&] { auto ${material} = ${creation}; ${settings.map((setting) => setting(engine, material)).join(" ")} return ${material}; }()`;

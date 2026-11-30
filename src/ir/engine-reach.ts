@@ -205,6 +205,7 @@ import {
     PBR_MATERIAL_OPTION_NAMES,
     PBR_WHITE_FALLBACK_CPP,
     pbrMaterialOptionsCpp,
+    type DecidedPbrMaterialOptions,
     type PbrMaterialOptionValues,
 } from "../compiler/intrinsics/material-options.js";
 import { tableEntry } from "../compiler/table-options.js";
@@ -267,6 +268,7 @@ import {
     staticIndexLoopShape,
 } from "../compiler/counted-loops.js";
 import { MAX_STATIC_ITERATIONS } from "../compiler/static-expansion.js";
+import { propertyNeverRead } from "../compiler/unread-properties.js";
 import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { vectorLanes } from "./emit-engine.js";
@@ -300,6 +302,8 @@ export interface EngineReach {
     readonly callbacks: ReadonlySet<IrFunction>;
     /** The calls whose whole spelling the reach prepared (`PreparedCall`). */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
+    /** What finishes each created PBR material (`pbrMaterialSettings`), by its `createPbrMaterial` call. */
+    readonly pbrSettings: ReadonlyMap<IrExpression, PbrSettings>;
     /**
      * The meshes constructed out of run order, by call: the runtime
      * profile each draws through (`runtimeMeshCreationCpp`).
@@ -529,6 +533,12 @@ function createdElementTag(expression: IrExpression): string | undefined {
         : undefined;
 }
 
+/** The decided options a created PBR material's settings read (`pbrMaterialSettings`), the textures aside. */
+export type PbrSettings = Pick<
+    DecidedPbrMaterialOptions,
+    "environmentIntensityProperty" | "normalTextureScale"
+>;
+
 /** What emission spells a recorded store from (`EngineReach.storeSpellings`). */
 export type StoreSpelling =
     | {
@@ -572,6 +582,10 @@ export function engineReach(
         probedCall,
     );
     const runtimeMeshes = new Map<IrExpression, number>();
+    const pbrSettings = new PathSpellings<IrExpression, PbrSettings>(
+        (each) => each.node,
+        (settings) => JSON.stringify(settings),
+    );
     const storeSpellings = new PathSpellings<ts.Node, StoreSpelling>(
         (node) => node,
         (spelling) => JSON.stringify(spelling),
@@ -1087,11 +1101,21 @@ export function engineReach(
         for (const name of ["baseColorTexture", "ormTexture"]) {
             const texture = field(name);
             // Held in a local, the texture is made before the material, as
-            // the props evaluate before the call.
+            // the props evaluate before the call; made in the props by an
+            // operation that records nothing per call, the reach took it
+            // with them (`constructAt`), and emission attaching it after
+            // the material changes nothing generation records.
+            const read = texture && unview(texture);
+            const made = read && engineCallName(read);
+            const operation = made !== undefined && engineOperation(made);
             if (
                 texture &&
-                (unview(texture).kind !== "local" ||
-                    expression(texture)?.kind !== "texture")
+                read &&
+                (read.kind === "local"
+                    ? expression(texture)?.kind !== "texture"
+                    : !operation ||
+                      !recordsNothingPerCall(operation) ||
+                      runtimeValue(texture)?.kind !== "texture")
             )
                 refuse(
                     texture.node,
@@ -1121,13 +1145,24 @@ export function engineReach(
             return known;
         };
         const doubleSided = flag("doubleSided");
+        // The props' own number is the material's property where the
+        // program reads it back (`propertyNeverRead`, the entry compiler's).
+        const environment = number("environmentIntensity");
         return {
             hasBaseColorTexture: field("baseColorTexture") !== undefined,
             metallicFactor: number("metallicFactor"),
             roughnessFactor: number("roughnessFactor"),
             directIntensity: number("directIntensity"),
-            environmentIntensity: undefined,
-            environmentIntensityProperty: undefined,
+            environmentIntensity: environment,
+            environmentIntensityProperty:
+                environment &&
+                !propertyNeverRead(
+                    compilerProgram,
+                    checker,
+                    "environmentIntensity",
+                )
+                    ? doubleLiteral(environment.value)
+                    : undefined,
             alpha: number("alpha"),
             alphaBlend: flag("alphaBlend") ?? false,
             reflectance: number("reflectance"),
@@ -1408,6 +1443,21 @@ export function engineReach(
                         mesh.sceneMeshIndex,
                     );
                 reachFeature("frame-graph:task-material-override", call.node);
+                return undefined;
+            }
+            // The pin's skybox setter stamps the material's composition row.
+            case "setPbrSkybox": {
+                const [material] = args;
+                const index =
+                    material?.kind === "material"
+                        ? material.value.scenePbrMaterialIndex
+                        : undefined;
+                if (index === undefined)
+                    return refuse(
+                        call.node,
+                        "setPbrSkybox takes a PBR material the engine reach knows.",
+                    );
+                sceneManifest.recordScenePbrSkybox(index);
                 return undefined;
             }
             case "createRenderTarget": {
@@ -1760,6 +1810,7 @@ export function engineReach(
                         texture("ormTexture"),
                     ),
                 );
+                pbrSettings.set(call, decided);
                 return {
                     kind: "material",
                     value: {
@@ -2416,33 +2467,47 @@ export function engineReach(
         owner: Reached | undefined,
         name: string,
     ): Reached | undefined =>
-        owner?.kind === "asset" && name === "entities"
-            ? {
-                  kind: "asset-entities",
-                  ...(owner.asset ? { asset: owner.asset } : {}),
-              }
-            : owner?.kind === "particle-set" && name === "systems"
-              ? { kind: "particle-systems", set: owner.set }
-              : owner?.kind === "runtime-mesh" && name === "material"
-                ? {
-                      kind: "material",
-                      value: {
-                          kind: "material",
-                          cpp: "",
-                          ...carriedMaterialFacts({ kind: "mesh", cpp: "" }),
-                      },
-                  }
-                : owner?.kind === "render-target-texture"
-                  ? renderTargetTextureMember(owner, name)
-                  : owner?.kind !== "scene"
-                    ? undefined
-                    : name === "camera"
-                      ? owner.camera
-                      : name === "imageProcessing"
-                        ? { kind: "image-processing" }
-                        : name === "meshes"
-                          ? { kind: "runtime-meshes" }
-                          : undefined;
+        owner?.kind === "mesh" && name === "material"
+            ? meshMaterial(owner.sceneMeshIndex)
+            : owner?.kind === "asset" && name === "entities"
+              ? {
+                    kind: "asset-entities",
+                    ...(owner.asset ? { asset: owner.asset } : {}),
+                }
+              : owner?.kind === "particle-set" && name === "systems"
+                ? { kind: "particle-systems", set: owner.set }
+                : owner?.kind === "runtime-mesh" && name === "material"
+                  ? {
+                        kind: "material",
+                        value: {
+                            kind: "material",
+                            cpp: "",
+                            ...carriedMaterialFacts({ kind: "mesh", cpp: "" }),
+                        },
+                    }
+                  : owner?.kind === "render-target-texture"
+                    ? renderTargetTextureMember(owner, name)
+                    : owner?.kind !== "scene"
+                      ? undefined
+                      : name === "camera"
+                        ? owner.camera
+                        : name === "imageProcessing"
+                          ? { kind: "image-processing" }
+                          : name === "meshes"
+                            ? { kind: "runtime-meshes" }
+                            : undefined;
+    /** The material run order last stored on each scene mesh. */
+    const meshMaterials = new Map<number, Reached>();
+    /** The scene meshes a store out of run order gives a material, which run order then does not know. */
+    const unorderedMeshMaterials = new Set<number>();
+    /** The scene meshes whose material run order read. */
+    const readMeshMaterials = new Set<number>();
+    /** A scene mesh's material as run order stored it, unless a store out of run order gives it one. */
+    const meshMaterial = (mesh: number): Reached | undefined => {
+        if (unorderedMeshMaterials.has(mesh)) return undefined;
+        readMeshMaterials.add(mesh);
+        return meshMaterials.get(mesh);
+    };
     /** What the reach knows of an element of what it reached, at a run-time index. */
     const elementOf = (owner: Reached | undefined): Reached | undefined =>
         owner?.kind === "runtime-meshes"
@@ -2674,16 +2739,23 @@ export function engineReach(
                     return undefined;
                 }
                 const stored = expression(value.value);
-                if (value.target.kind === "property")
+                if (value.target.kind === "property") {
+                    const owner = expression(value.target.object);
                     store(
-                        expression(value.target.object),
+                        owner,
                         value.target.name,
                         stored,
                         value.node,
                         value.value,
                         value.operator === undefined,
                     );
-                else if (value.target.kind === "local" && stored)
+                    if (
+                        owner?.kind === "mesh" &&
+                        value.target.name === "material" &&
+                        stored?.kind === "material"
+                    )
+                        meshMaterials.set(owner.sceneMeshIndex, stored);
+                } else if (value.target.kind === "local" && stored)
                     values.set(value.target.local, stored);
                 return stored;
             }
@@ -3353,6 +3425,19 @@ export function engineReach(
                         stored.node,
                         "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
                     );
+                // A mesh's material stored out of run order is none run
+                // order knows; one run order read already refuses.
+                if (
+                    owner.kind === "mesh" &&
+                    stored.target.name === "material"
+                ) {
+                    if (readMeshMaterials.has(owner.sceneMeshIndex))
+                        refuse(
+                            stored.node,
+                            "A mesh's material, read in run order, stored out of run order too, is not reached yet.",
+                        );
+                    unorderedMeshMaterials.add(owner.sceneMeshIndex);
+                }
                 store(
                     owner,
                     stored.target.name,
@@ -3639,6 +3724,7 @@ export function engineReach(
         prepared,
         callbacks,
         preparedCalls,
+        pbrSettings,
         runtimeMeshes,
         storeSpellings,
         engineMsaaSamples,
@@ -4313,14 +4399,13 @@ function texture2DSettings(
 
 /**
  * The `createPbrMaterial` props the IR's engine reach does not follow yet:
- * a run-time base colour factor's storage, the normal-map arm, the
- * environment intensity the program may read back, and plugins.
+ * a run-time base colour factor's storage, the normal-map arm, and
+ * plugins.
  */
 const PBR_OPTIONS_NOT_REACHED: readonly string[] = [
     "baseColorFactor",
     "normalTexture",
     "normalTextureScale",
-    "environmentIntensity",
     "plugins",
 ];
 

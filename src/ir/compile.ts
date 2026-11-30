@@ -46,6 +46,7 @@ import {
 import {
     engineReach,
     engineSamples,
+    type PbrSettings,
     type StoreSpelling,
 } from "./engine-reach.js";
 import {
@@ -84,6 +85,8 @@ export interface IrCompilation {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
+    /** What finishes each created PBR material, by its call. */
+    readonly pbrSettings: ReadonlyMap<IrExpression, PbrSettings>;
     /** The meshes constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
@@ -203,6 +206,7 @@ function lowerIr(
         prepared: reach.prepared,
         callbacks: reach.callbacks,
         preparedCalls: reach.preparedCalls,
+        pbrSettings: reach.pbrSettings,
         runtimeMeshes: reach.runtimeMeshes,
         storeSpellings: reach.storeSpellings,
         engineCreation: reach.engineCreation,
@@ -391,6 +395,7 @@ function engineProgram(
                     prepared: lowered.prepared,
                     callbacks: lowered.callbacks,
                     preparedCalls: lowered.preparedCalls,
+                    pbrSettings: lowered.pbrSettings,
                     runtimeMeshes: lowered.runtimeMeshes,
                     storeSpellings: lowered.storeSpellings,
                     engineCreation: lowered.engineCreation,

@@ -309,6 +309,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         storeSpellings: new Map(),
         engineCreation: {},
         engineSamples: 4,
+        pbrSettings: new Map(),
         realm: false,
         native: new NativeDefinitions(),
     });
@@ -1102,6 +1103,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         storeSpellings: new Map(),
         engineCreation: {},
         engineSamples: 4,
+        pbrSettings: new Map(),
         realm: false,
         native: new NativeDefinitions(),
     });
@@ -1606,6 +1608,34 @@ main().catch(console.error);
             }),
         /records per call/,
     );
+});
+
+test("creates a PBR skybox material with its environment intensity and textures made in its props", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, setPbrSkybox, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const skybox = createBox(engine, 50);
+    skybox.material = createPbrMaterial({
+        baseColorTexture: createSolidTexture2D(engine, 1, 1, 1),
+        environmentIntensity: 1.5,
+        directIntensity: 0,
+        doubleSided: true,
+    });
+    setPbrSkybox(skybox.material);
+    addToScene(scene, skybox);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "pbr-skybox.ts" },
+    );
+    assert.match(cpp, /\.environment_intensity = 1\.5f/);
+    assert.match(cpp, /bbl::set_pbr_skybox\(/);
+    assert.ok(manifest.features.includes("material:pbr"));
 });
 
 test("creates a render target sized by its extents or by the engine's surface", () => {

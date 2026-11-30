@@ -2256,6 +2256,16 @@ export const ENGINE_OPERATIONS = operations({
         result: "render-target-texture",
         synchronous: true,
     },
+    /** Stamps a created PBR material's composition row as a skybox (the engine reach's `setPbrSkybox`). */
+    setPbrSkybox: {
+        ordered: true,
+        features: ["material:pbr"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::set_pbr_skybox(${engine}, ${material})`,
+        synchronous: true,
+    },
     /** A render target alone: its descriptor prepared as `createRenderTargetTexture`'s. */
     createRenderTarget: {
         features: ["frame-graph:resources"],
