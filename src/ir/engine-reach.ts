@@ -1042,7 +1042,7 @@ export function engineReach(
                 ),
             );
         } else if (
-            checker.getNonNullableType(pixels.type).getSymbol()?.getName() !==
+            libraryName(checker.getNonNullableType(pixels.type)) !==
             "Uint8Array"
         )
             refuse(

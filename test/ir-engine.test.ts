@@ -3424,6 +3424,37 @@ main().catch(console.error);
     assert.ok(cpp.includes("bbl::ir::tuple_numbers("), cpp);
 });
 
+test("folds a shader source writing a known number's text", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+import { wgsl } from "babylon-lite/shader/wgsl.js";
+const SCALE = 2.5;
+const vertexSource = wgsl\`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  return out;
+}\`;
+const fragmentSource = wgsl\`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+const SCALE: f32 = \${SCALE.toFixed(1)};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> { return vec4<f32>(0.2 * SCALE, 0.3, 0.4, 1.0); }\`;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    box.material = createShaderMaterial({ name: "scaled", vertexSource, fragmentSource, attributes: ["position"], uniforms: ["worldViewProjection"] });
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "known-number-text.ts" },
+    );
+    assert.ok(!cpp.includes("toFixed"), cpp);
+});
+
 test("creates a pixels texture from a run-time Uint8Array", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, createTexture2DFromPixels, registerScene, startEngine } from "babylon-lite";

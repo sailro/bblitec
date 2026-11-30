@@ -718,8 +718,9 @@ function recordMember(
 
 /**
  * A library call generation answers, as the entry compiler's browser
- * evaluation does: `parseFloat` of a known string, and a read of a query
- * a `URLSearchParams` built from a known text holds (search-params.ts).
+ * evaluation does: a known number's `toFixed`, `toExponential` or
+ * `toPrecision`, `parseFloat` of a known string, and a read of a query a
+ * `URLSearchParams` built from a known text holds (search-params.ts).
  */
 function generationCall(
     call: IrExpression & { kind: "call" },
@@ -734,6 +735,29 @@ function generationCall(
     );
     const [first, second] = values;
     switch (call.callee.name) {
+        // A known number's text, as JavaScript writes it (`${x.toFixed(1)}`
+        // in a shader source); a digit count it refuses is unknown.
+        case "Number.prototype.toFixed":
+        case "Number.prototype.toExponential":
+        case "Number.prototype.toPrecision": {
+            const number =
+                call.callee.receiver && generationValue(call.callee.receiver);
+            if (
+                typeof number !== "number" ||
+                values.length > 1 ||
+                (first !== undefined && typeof first !== "number")
+            )
+                return UNKNOWN_AT_GENERATION;
+            try {
+                return call.callee.name === "Number.prototype.toFixed"
+                    ? number.toFixed(first)
+                    : call.callee.name === "Number.prototype.toExponential"
+                      ? number.toExponential(first)
+                      : number.toPrecision(first);
+            } catch {
+                return UNKNOWN_AT_GENERATION;
+            }
+        }
         case "parseFloat":
             return values.length === 1 && typeof first === "string"
                 ? parseFloat(first)
