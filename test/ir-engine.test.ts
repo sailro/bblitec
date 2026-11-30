@@ -162,7 +162,7 @@ main().catch(console.error);
     assert.match(dump, /createArcRotateCamera/);
 });
 
-test("walks Promise.all's elements in run order and a then callback once its await's operand has run", () => {
+test("settles Promise.all over a then reaction that may run at once, its callback walked in run order", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createEngine, createHemisphericLight, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -187,6 +187,9 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("loader:gltf"));
     assert.match(cpp, /model\.glb/);
     assert.match(cpp, /other\.glb/);
+    // The reaction runs at once (`reactionOrderIsUnobservable`): the
+    // awaits settle, and the program is no realm application.
+    assert.doesNotMatch(cpp, /run_window_application/);
 });
 
 test("keeps an entry wrapper async where an await does not settle at generation: a realm program", () => {
@@ -1881,6 +1884,27 @@ main().catch(console.error);
     assert.match(cpp, /model2\.glb/);
 });
 
+test("reaches nothing of a function no run of the program reaches", () => {
+    const { manifest } = compileIrSource(
+        `import { addToScene, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import type { SceneContext } from "babylon-lite";
+export function unused(scene: SceneContext): void {
+    addToScene(scene, createHemisphericLight([0, 1, 0], 1));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "unused-helper.ts" },
+    );
+    assert.ok(!manifest.features.includes("light:hemispheric"));
+});
+
 test("walks a try block without a handler in run order, then its finalizer", () => {
     const { manifest } = compileIrSource(
         `import { addToScene, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -1939,6 +1963,82 @@ main().catch(console.error);
             }),
         /records per call/,
     );
+});
+
+test("reads a camera's world matrix and its target's lanes", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 1, y: 2, z: 3 });
+    scene.camera = camera;
+    const box = createBox(engine, 1);
+    box.position.x = camera.target.x;
+    onBeforeRender(scene, () => {
+        const w = camera.worldMatrix;
+        box.position.set(w[12]!, w[13]!, w[14]!);
+    });
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "camera-reads.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::typed_copy\(bbl::upstream::camera_world_matrix\(/,
+    );
+    assert.match(cpp, /\.target\.x/);
+});
+
+test("sizes a box by a dimension only the run knows", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, createBox(engine, Math.random() + 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "runtime-box.ts" },
+    );
+    assert.match(cpp, /bbl::create_box\([^;]*random/);
+});
+
+test("creates a PBR skybox material with its environment intensity and textures made in its props", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, setPbrSkybox, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const skybox = createBox(engine, 50);
+    skybox.material = createPbrMaterial({
+        baseColorTexture: createSolidTexture2D(engine, 1, 1, 1),
+        environmentIntensity: 1.5,
+        directIntensity: 0,
+        doubleSided: true,
+    });
+    setPbrSkybox(skybox.material);
+    addToScene(scene, skybox);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "pbr-skybox.ts" },
+    );
+    assert.match(cpp, /\.environment_intensity = 1\.5f/);
+    assert.match(cpp, /bbl::set_pbr_skybox\(/);
+    assert.ok(manifest.features.includes("material:pbr"));
 });
 
 test("creates a render target sized by its extents or by the engine's surface", () => {

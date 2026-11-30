@@ -16,9 +16,15 @@ import {
 import { opensCanvasReadyGate } from "../compiler/ui-operations.js";
 import {
     CompilerSymbols,
+    libraryGlobal,
     libraryName,
     pinnedConstantProperty,
 } from "../compiler/symbols.js";
+import { reactionOrderIsUnobservable } from "../compiler/continuation-order.js";
+import { EvaluationOrder } from "../compiler/evaluation-order.js";
+import { ClassHierarchy } from "../compiler/class-members.js";
+import { engineBodies } from "../compiler/engine-bodies.js";
+import type { EntryOptions } from "../compiler/entry-options.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import {
@@ -134,7 +140,12 @@ export function engineStage(
     checker: ts.TypeChecker,
     canvas: PrimaryCanvasContext,
     search?: string,
+    order?: ReactionOrderContext,
 ): EngineFacts {
+    if (order)
+        reactionsAtOnce.set(checker, (call) =>
+            reactionOrderIsUnobservable(order, call),
+        );
     let engine = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
@@ -1112,7 +1123,8 @@ function settledAwait(
             : undefined;
     };
     // `await Promise.all([op, ...])` over operations the runtime completes
-    // before they return: the array of their results, in order.
+    // before they return: the array of their results, in order; an element
+    // `op.then(fn)` whose reaction runs at once, `fn`'s (`settledReaction`).
     const all = expression.value;
     if (
         all.kind === "call" &&
@@ -1126,18 +1138,80 @@ function settledAwait(
         if (list.kind !== "array") return undefined;
         const elements: IrArgument[] = [];
         for (const element of list.elements) {
+            const type = element.spread
+                ? undefined
+                : checker.getAwaitedType(element.value.type);
             const value = element.spread
                 ? undefined
-                : settled(
-                      element.value,
-                      checker.getAwaitedType(element.value.type),
-                  );
+                : (settled(element.value, type) ??
+                  settledReaction(element.value, type, checker, settled));
             if (!value) return undefined;
             elements.push({ spread: false, value });
         }
         return { ...list, type: expression.type, elements };
     }
     return settled(expression.value, expression.type);
+}
+
+/**
+ * Per program (by its checker), whether the reactions a `then` call
+ * registers may run at once, ahead of the code after it
+ * (`reactionOrderIsUnobservable`, the entry compiler's): the stage's
+ * `order`.
+ */
+const reactionsAtOnce = new WeakMap<
+    ts.TypeChecker,
+    (call: ts.CallExpression) => boolean
+>();
+
+/**
+ * `op(...).then(fn)` over an operation the runtime completes before it
+ * returns (`settle`), where its reaction may run at once
+ * (`reactionsAtOnce`), `fn` a function literal neither async nor a
+ * generator: the call of `fn` with what the operation settles, of the
+ * reaction's result `type`.
+ */
+function settledReaction(
+    value: IrExpression,
+    type: ts.Type | undefined,
+    checker: ts.TypeChecker,
+    settle: (
+        value: IrExpression,
+        type: ts.Type | undefined,
+    ) => IrExpression | undefined,
+): IrExpression | undefined {
+    const promise =
+        value.kind === "call" &&
+        value.callee.kind === "intrinsic" &&
+        value.callee.name === "Promise.prototype.then"
+            ? value.callee.receiver
+            : undefined;
+    const reaction =
+        value.kind === "call" &&
+        value.arguments.length === 1 &&
+        !value.arguments[0]!.spread
+            ? value.arguments[0]!.value
+            : undefined;
+    const fn = reaction && unview(reaction);
+    const settled =
+        promise && settle(promise, checker.getAwaitedType(promise.type));
+    return settled &&
+        type &&
+        reaction &&
+        fn?.kind === "closure" &&
+        !fn.function.async &&
+        !fn.function.generator &&
+        ts.isCallExpression(value.node) &&
+        reactionsAtOnce.get(checker)?.(value.node)
+        ? {
+              node: value.node,
+              type,
+              kind: "call",
+              callee: { kind: "value", value: reaction },
+              arguments: [{ spread: false, value: settled }],
+              optional: false,
+          }
+        : undefined;
 }
 
 /**
@@ -1309,8 +1383,20 @@ function settleStatement(
 ): IrStatement | undefined {
     if (statement.kind === "expression") {
         const value = settleIn(statement.value, settled, checker);
-        return value === statement.value
-            ? undefined
+        if (value === statement.value) return undefined;
+        // A discarded `await Promise.all([...])` settles to its elements,
+        // each a statement run in order, as the entry compiler emits them.
+        const discarded = unview(statement.value).kind === "await";
+        return discarded && value.kind === "array"
+            ? {
+                  kind: "block",
+                  body: {
+                      statements: value.elements.map((element) => ({
+                          kind: "expression",
+                          value: element.value,
+                      })),
+                  },
+              }
             : { kind: "expression", value };
     }
     if (statement.kind === "declare" && statement.initializer) {
@@ -1700,6 +1786,39 @@ function canvasLocals(program: IrProgram): Set<IrLocal> {
             if (libraryName(local.type) === "HTMLCanvasElement")
                 canvases.add(local);
     return canvases;
+}
+
+/** What `reactionOrderIsUnobservable` reads of a program. */
+export type ReactionOrderContext = Parameters<
+    typeof reactionOrderIsUnobservable
+>[0];
+
+/**
+ * What the entry compiler's reaction order reads of an IR program
+ * (`reactionOrderIsUnobservable`): its files, their symbols and the
+ * program's evaluation order (`EvaluationOrder.ofProgram`), its entry's
+ * options; the IR pipeline takes no host page.
+ */
+export function irReactionOrderContext(
+    program: ts.Program,
+    checker: ts.TypeChecker,
+    sourceFile: ts.SourceFile,
+    options: EntryOptions,
+): ReactionOrderContext {
+    return {
+        checker,
+        evaluationOrder: EvaluationOrder.ofProgram(
+            checker,
+            new ClassHierarchy(checker, program),
+            engineBodies,
+        ),
+        libraryGlobal: (expression) => libraryGlobal(checker, expression),
+        options,
+        sourceFile,
+        sourceFiles: () => program.getSourceFiles(),
+        symbols: new CompilerSymbols(checker),
+        unwrap: unwrapExpression,
+    };
 }
 
 /**

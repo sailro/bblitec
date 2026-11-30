@@ -53,6 +53,7 @@ import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-o
 import {
     engineStage,
     irPrimaryCanvasContext,
+    irReactionOrderContext,
     type EngineFacts,
 } from "./engine.js";
 import { lowerProgram } from "./frontend.js";
@@ -179,6 +180,7 @@ function lowerIr(
             checker,
             irPrimaryCanvasContext(program, checker, sourceFile),
             deploymentLocation(resolved, "search"),
+            irReactionOrderContext(program, checker, sourceFile, resolved),
         ),
     );
     const reach = refusalOrigin("engine", () =>
