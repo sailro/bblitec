@@ -23,6 +23,8 @@ import {
     nodeMaterialCreation,
     type PreparedCall,
     type PreparedSpelling,
+    EFFECT_CLEAR_COLOR_DEFAULT,
+    effectRendererOptionsCpp,
     recordMeshMaterial,
     shaderUniformSlotWriteCpp,
     uniformComponentsFromBag,
@@ -62,6 +64,11 @@ import {
 } from "../compiler/intrinsics/asset.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import { standardDiffuseTexture } from "../compiler/assignments.js";
+import {
+    effectBindings,
+    effectWrapperRecord,
+    type EffectBindingEntry,
+} from "../compiler/intrinsics/effect.js";
 import {
     reachSceneShaderProgram,
     reserveShaderDefine,
@@ -586,6 +593,25 @@ export function engineReach(
                         scenePbrMaterialIndex: decided.scenePbrMaterialIndex,
                     },
                 };
+            }
+            case "createEffectWrapper": {
+                const options = argument(call, 1);
+                if (!options)
+                    return refuse(
+                        call.node,
+                        "createEffectWrapper takes its descriptor.",
+                    );
+                const index = sceneManifest.recordEffect(
+                    effectWrapperDescriptor(options),
+                );
+                prepared.set(options, `${index}u`);
+                return undefined;
+            }
+            case "createEffectRenderer": {
+                const options = argument(call, 2);
+                if (options)
+                    prepared.set(options, effectRendererOptions(options));
+                return undefined;
             }
             case "createShaderMaterial": {
                 const options = argument(call, 0);
@@ -1409,8 +1435,8 @@ function sceneShaderMaterial(
         return fail("createShaderMaterial's attributes are a list of strings.");
     validateShaderAttributes(attributes, fail);
     const uniformDefaults: CompiledShaderUniformDefault[] = [];
-    const uniformList = known.uniforms ?? [];
-    if (!Array.isArray(uniformList))
+    const uniformList = knownList(known.uniforms ?? []);
+    if (!uniformList)
         return fail("createShaderMaterial's uniforms are a list.");
     const uniforms = uniformList.map((entry): string => {
         if (typeof entry === "string") return entry;
@@ -1550,6 +1576,143 @@ const SHADER_MATERIAL_OPTIONS_REACHED: readonly string[] = [
     "transmissive",
     "useThinInstanceColors",
 ];
+
+/**
+ * A `createEffectWrapper` descriptor's record from a descriptor generation
+ * knows (`effectWrapperRecord`, `effectBindings`); an explicit blend and a
+ * custom vertex stage refuse.
+ */
+function effectWrapperDescriptor(value: IrExpression) {
+    const site = value.node;
+    const fail = (message: string): never => refuse(site, message);
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return fail(
+            "createEffectWrapper's descriptor is not an object generation knows here.",
+        );
+    for (const name of Object.keys(known))
+        if (!["name", "fragmentWGSL", "bindings"].includes(name))
+            fail(`createEffectWrapper's '${name}' is not reached yet.`);
+    const { name, fragmentWGSL } = known;
+    const bindings = knownList(known.bindings ?? []);
+    if (name !== undefined && typeof name !== "string")
+        fail("createEffectWrapper's name takes a string.");
+    if (typeof fragmentWGSL !== "string")
+        return fail("createEffectWrapper requires 'fragmentWGSL'.");
+    if (!bindings)
+        return fail("createEffectWrapper 'bindings' is an array literal.");
+    const entries = bindings.map((entry): EffectBindingEntry => {
+        if (!isKnownRecord(entry))
+            return fail("An effect binding is an object literal.");
+        for (const field of Object.keys(entry))
+            if (
+                ![
+                    "name",
+                    "binding",
+                    "kind",
+                    "uniformByteLength",
+                    "textureBinding",
+                    "textureSampleType",
+                    "viewDimension",
+                    "samplerType",
+                ].includes(field)
+            )
+                fail(`An effect binding's '${field}' is not lowered.`);
+        const text = (field: string): string | undefined => {
+            const part = entry[field];
+            if (part === undefined || typeof part === "string") return part;
+            return fail(`An effect binding's ${field} takes a string.`);
+        };
+        const number = (field: string): number | undefined => {
+            const part = entry[field];
+            if (part === undefined || typeof part === "number") return part;
+            return fail(`An effect binding's ${field} takes a number.`);
+        };
+        const kind = text("kind");
+        const binding = number("binding");
+        if (kind === undefined || binding === undefined)
+            return fail("An effect binding declares 'binding' and 'kind'.");
+        const reference = entry.textureBinding;
+        if (
+            reference !== undefined &&
+            typeof reference !== "string" &&
+            typeof reference !== "number"
+        )
+            fail("An effect sampler's textureBinding is a name or a number.");
+        const optional = <Field extends string, Part>(
+            field: Field,
+            part: Part | undefined,
+        ) => (part === undefined ? {} : { [field]: part });
+        return {
+            ...optional("name", text("name")),
+            binding,
+            kind,
+            ...(kind === "uniform"
+                ? optional("uniformByteLength", number("uniformByteLength"))
+                : {}),
+            ...(kind === "texture"
+                ? {
+                      ...optional(
+                          "textureSampleType",
+                          text("textureSampleType"),
+                      ),
+                      ...optional("viewDimension", text("viewDimension")),
+                  }
+                : {}),
+            ...(kind === "sampler"
+                ? {
+                      ...optional("samplerType", text("samplerType")),
+                      ...optional("textureBinding", reference),
+                  }
+                : {}),
+            fail: (_field, message) => fail(message),
+        };
+    });
+    return effectWrapperRecord(
+        typeof name === "string" ? name : undefined,
+        fragmentWGSL,
+        effectBindings(entries),
+        undefined,
+        fail,
+    );
+}
+
+/** `createEffectRenderer`'s options struct from options generation knows. */
+function effectRendererOptions(value: IrExpression): string {
+    const site = value.node;
+    const fail = (message: string): never => refuse(site, message);
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return fail(
+            "createEffectRenderer's options are not an object generation knows here.",
+        );
+    for (const name of Object.keys(known))
+        if (!["name", "clear", "clearColor"].includes(name))
+            fail(
+                `createEffectRenderer's '${name}' is not reached yet: the per-frame 'update' callback is not lowered.`,
+            );
+    const { clear, clearColor } = known;
+    if (clear !== undefined && typeof clear !== "boolean")
+        fail("createEffectRenderer's clear takes a boolean.");
+    if (clearColor !== undefined && !isKnownRecord(clearColor))
+        return fail("createEffectRenderer's clearColor is an object.");
+    const channel = (name: string, fallback: string): string => {
+        const part = clearColor?.[name];
+        if (part === undefined) return fallback;
+        if (typeof part !== "number")
+            return fail(
+                `createEffectRenderer's clearColor.${name} takes a number.`,
+            );
+        return `static_cast<float>(${floatLiteral(part)})`;
+    };
+    return effectRendererOptionsCpp(
+        typeof clear === "boolean" ? String(clear) : "true",
+        clearColor === undefined
+            ? EFFECT_CLEAR_COLOR_DEFAULT
+            : `bbl::Color4{${channel("r", "0.0f")}, ${channel("g", "0.0f")}, ` +
+                  `${channel("b", "0.0f")}, ${channel("a", "1.0f")}}`,
+    );
+}
 
 /** `loadSpriteAtlas`'s options, as generation knows them; refuses others. */
 function spriteAtlasOptions(
@@ -1735,6 +1898,20 @@ const REALM_FEATURES: readonly Feature[] = [
     "platform:window",
     "ui:rml",
 ];
+
+/** Whether a value generation knows is a list (`Array.isArray` types it `any[]`). */
+function isKnownList(
+    value: GenerationValue,
+): value is readonly GenerationValue[] {
+    return Array.isArray(value);
+}
+
+/** A list generation knows, or undefined. */
+function knownList(
+    value: GenerationValue,
+): readonly GenerationValue[] | undefined {
+    return isKnownList(value) ? value : undefined;
+}
 
 /** A list of `count` numbers generation knows, or undefined. */
 function numberLanes(

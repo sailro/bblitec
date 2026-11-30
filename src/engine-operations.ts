@@ -895,6 +895,14 @@ export function rememberedSceneMaterialCpp(
     return `bbl::remember_scene_material(${engine}, ${slot}u, ${creation})`;
 }
 
+/** The opaque black an effect renderer clears to without a `clearColor`. */
+export const EFFECT_CLEAR_COLOR_DEFAULT = "bbl::Color4{0.0f, 0.0f, 0.0f, 1.0f}";
+
+/** `bbl::EffectRendererOptions`: whether it clears (the pin's default is true) and to what. */
+export function effectRendererOptionsCpp(clear: string, color: string): string {
+    return `bbl::EffectRendererOptions{${clear}, ${color}}`;
+}
+
 /** `registerScene(scene)`: the program's registration wrapper, which the entry defines. */
 export function sceneRegistrationCpp(scene: string): string {
     return `bblscene::bbl_register_scene(${scene})`;
@@ -1383,6 +1391,38 @@ export const ENGINE_OPERATIONS = operations({
                 name ?? "",
                 value ?? "",
             ),
+        synchronous: true,
+    },
+    /** Its descriptor, which generation records, is prepared as its index (`recordEffect`). */
+    createEffectWrapper: {
+        features: ["effect:wrapper"],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [engine, index]) =>
+            `bbl::create_effect_wrapper(${engine}, ${index})`,
+        result: "effect-wrapper",
+        synchronous: true,
+    },
+    /** Its options, known at generation, are `effectRendererOptionsCpp`'s; without any, the pin's. */
+    createEffectRenderer: {
+        features: ["effect:wrapper", "renderer:effect"],
+        parameters: [
+            handle("engine"),
+            handle("effect-wrapper"),
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: (_engine, [surface, wrapper, options]) =>
+            `bbl::create_effect_renderer(${surface}, ${wrapper}, ${options ?? effectRendererOptionsCpp("true", EFFECT_CLEAR_COLOR_DEFAULT)})`,
+        result: "effect-renderer",
+        synchronous: true,
+    },
+    registerEffectRenderer: {
+        features: ["renderer:effect"],
+        parameters: [handle("effect-renderer")],
+        required: 1,
+        spell: (engine, [renderer]) =>
+            `bbl::register_effect_renderer(${engine}, ${renderer})`,
         synchronous: true,
     },
     onBeforeRender: {
