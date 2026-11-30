@@ -22,6 +22,7 @@ import {
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
+import { pinnedMeshOptionDefault } from "./pinned-mesh-defaults.js";
 import {
     lightKindFacts,
     type Feature,
@@ -135,6 +136,12 @@ export interface EngineOperation {
     readonly features: readonly Feature[];
     /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
     readonly sceneMesh?: string;
+    /** The vertex streams of a data mesh's profile, where it records them. */
+    readonly sceneMeshStreams?: {
+        readonly hasUv2: boolean;
+        readonly hasTangents: boolean;
+        readonly hasColors: boolean;
+    };
     /**
      * The family facts of the material a call makes; making one records a
      * scene material slot (`SceneManifest.recordSceneMaterialSlot`).
@@ -287,6 +294,55 @@ export const GROUND_OPTIONS: EngineOptions<
     // The UV scale's lanes are a `bbl::Vec2`.
     initializer: ([width, height, subdivisions, u, v]) =>
         `${width}, ${height}, ${subdivisions}, bbl::Vec2{${u}, ${v}}`,
+};
+
+/**
+ * `CylinderOptions`: its height, the two ends (`diameter` the pin's
+ * shorthand for both, each end overriding it), tessellation and
+ * subdivisions, each default the factory's own `??` value; and whether
+ * the scene named a zero top, a question about the named option.
+ */
+export const CYLINDER_OPTIONS: EngineOptions<
+    [string, string, string, string, string, string]
+> = {
+    // In the order the entry compiler compiles them: the shorthand first.
+    names: [
+        "diameter",
+        "height",
+        "diameterTop",
+        "diameterBottom",
+        "tessellation",
+        "subdivisions",
+    ],
+    forms: {
+        height: "double",
+        diameter: "double",
+        diameterTop: "double",
+        diameterBottom: "double",
+        tessellation: "double",
+        subdivisions: "double",
+    },
+    fields: (option) => {
+        const pinned = (local: string): string =>
+            doubleLiteral(
+                pinnedMeshOptionDefault(
+                    "src/mesh/create-cylinder.ts",
+                    "createCylinderData",
+                    local,
+                ),
+            );
+        const diameter = option("diameter");
+        const top = option("diameterTop");
+        return [
+            option("height") ?? pinned("height"),
+            top ?? diameter ?? pinned("diameterTop"),
+            option("diameterBottom") ?? diameter ?? pinned("diameterBottom"),
+            option("tessellation") ?? pinned("tessellation"),
+            option("subdivisions") ?? pinned("subdivisions"),
+            top === undefined ? "false" : `(${top} == 0.0)`,
+        ];
+    },
+    initializer: joinedFields,
 };
 
 /** `PlaneOptions`: each side defaulting to `size`, which defaults to 1; floats. */
@@ -971,6 +1027,7 @@ const boxOptions = spelledOptions(BOX_OPTIONS);
 const groundOptions = spelledOptions(GROUND_OPTIONS);
 const torusOptions = spelledOptions(TORUS_OPTIONS);
 const planeOptions = spelledOptions(PLANE_OPTIONS);
+const cylinderOptions = spelledOptions(CYLINDER_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
 
 /**
@@ -1308,6 +1365,25 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (_engine, [engine, options]) =>
             `bbl::create_torus(${engine}, bbl::TorusOptions{${options ?? defaultOptionFields(TORUS_OPTIONS, "double")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    /** A data mesh: its profile records no second UV, tangents or colours. */
+    createCylinder: {
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
+        features: ["mesh:cylinder"],
+        parameters: [
+            handle("engine"),
+            { kind: "options", options: cylinderOptions, precision: "double" },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_cylinder(${engine}, bbl::CylinderOptions{${options ?? defaultOptionFields(CYLINDER_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
     },

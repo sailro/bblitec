@@ -573,6 +573,7 @@ export function engineReach(
                 kind: "mesh",
                 sceneMeshIndex: sceneManifest.recordSceneMesh(
                     reached.sceneMesh,
+                    reached.sceneMeshStreams && { ...reached.sceneMeshStreams },
                 ),
             };
         if (reached.material) {
@@ -1053,6 +1054,18 @@ export function engineReach(
             refuse(node, "A mesh material the engine reach does not know.");
     };
 
+    /**
+     * The program function a call calls: by name, or through a local
+     * declared once with one (`callbackFunction`).
+     */
+    const programCallee = (call: IrExpression): IrFunction | undefined =>
+        call.kind !== "call"
+            ? undefined
+            : call.callee.kind === "function"
+              ? call.callee.function
+              : call.callee.kind === "value"
+                ? callbackFunction(call.callee.value)
+                : undefined;
     /** What the reach knows of a member of what it reached: a scene's camera, its image processing. */
     const member = (
         owner: Reached | undefined,
@@ -1105,10 +1118,9 @@ export function engineReach(
                     // An asynchronous function running engine operations
                     // goes on after its first await kept; called without
                     // awaiting it, its caller's operations interleave.
+                    const called = programCallee(value);
                     const pending =
-                        value.callee.kind === "function"
-                            ? engineFunctions.pending.get(value.callee.function)
-                            : undefined;
+                        called && engineFunctions.pending.get(called);
                     if (pending && !awaited)
                         refuse(
                             value.node,
@@ -1119,11 +1131,8 @@ export function engineReach(
                     // parameters bound to what its arguments reached, when
                     // this is its one call; walked out of run order with
                     // its other call sites otherwise.
-                    if (
-                        value.callee.kind === "function" &&
-                        engineFunctions.running.has(value.callee.function)
-                    ) {
-                        const fn = value.callee.function;
+                    if (called && engineFunctions.running.has(called)) {
+                        const fn = called;
                         const args = value.arguments.map((argument) => {
                             if (argument.spread)
                                 refuse(
@@ -1295,14 +1304,29 @@ export function engineReach(
     };
     /** The arguments each call site out of run order passes a program function, which binds its parameters. */
     const bindings = new Map<IrFunction, (Reached | undefined)[][]>();
+    /**
+     * A call out of run order of a program function: its arguments bind
+     * its parameters (`reachUnorderedFunction`), and what it returns is
+     * what its one `return` reached at run time (`runtimeValue`), the same
+     * construction profile whichever call returns it.
+     */
     const bindAtRunTime = (
         fn: IrFunction,
         args: readonly (Reached | undefined)[],
-    ): undefined => {
+    ): Reached | undefined => {
         const sites = bindings.get(fn) ?? [];
         sites.push([...args]);
         bindings.set(fn, sites);
-        return undefined;
+        const returns: IrExpression[] = [];
+        walker(
+            () => undefined,
+            (statement) => {
+                if (statement.kind === "return" && statement.value)
+                    returns.push(statement.value);
+            },
+        ).block(fn.body);
+        const [returned] = returns;
+        return returns.length === 1 ? runtimeValue(returned) : undefined;
     };
     /**
      * A function walked out of run order, once: each parameter bound to
@@ -1399,13 +1423,10 @@ export function engineReach(
         const stores: IrExpression[] = [];
         const visit = (value: IrExpression): void => {
             const name = engineCallName(value);
+            const fn = programCallee(value);
             if (name !== undefined) calls.push({ name, call: value });
-            else if (
-                value.kind === "call" &&
-                value.callee.kind === "function" &&
-                engineFunctions.running.has(value.callee.function)
-            )
-                calls.push({ call: value, fn: value.callee.function });
+            else if (fn && engineFunctions.running.has(fn))
+                calls.push({ call: value, fn });
             else if (
                 value.kind === "assign" &&
                 value.target.kind === "property" &&

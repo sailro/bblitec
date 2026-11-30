@@ -1009,6 +1009,41 @@ main().catch(console.error);
         assert.match(cpp, pattern);
 });
 
+test("reaches what a helper called out of run order returns, through a local closure", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createCylinder, createEngine, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const col = () => {
+        const m = createStandardMaterial();
+        m.diffuseColor = [1, 0, 0];
+        return m;
+    };
+    const sphere = createSphere(engine);
+    sphere.material = col();
+    const box = createBox(engine);
+    box.material = col();
+    const cylinder = createCylinder(engine, { height: 2, diameter: 1 });
+    cylinder.material = col();
+    addToScene(scene, sphere);
+    addToScene(scene, box);
+    addToScene(scene, cylinder);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "helper-material.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_cylinder\(\w+, bbl::CylinderOptions\{2\.0, 1\.0, 1\.0, .+, false\}\)/,
+    );
+});
+
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

@@ -6,6 +6,7 @@ import {
     SPHERE_OPTIONS,
     subtreeVisibleCpp,
     TORUS_OPTIONS,
+    CYLINDER_OPTIONS,
     PLANE_OPTIONS,
 } from "../../engine-operations.js";
 import {
@@ -3162,86 +3163,43 @@ function compileCreateCylinder(
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));
     const options = cylinderOptionsCpp(context, call.arguments[1]);
-    context.reachFeature("mesh:cylinder", call);
+    const operation = ENGINE_OPERATIONS.createCylinder;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp: `bbl::create_cylinder(${engine.cpp}, ${options})`,
+        cpp: operation.spell(engine.cpp, [engine.cpp, options]),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
 }
 
 /**
- * The native `CylinderOptions` record of the pinned option set, with
- * `diameter` resolved here because the record carries the two ends the
- * builder actually reads. Each default is the factory's own `??` value.
+ * `CylinderOptions`' initializer from a scene's options (`CYLINDER_OPTIONS`):
+ * each named option compiled, the defaults and the shorthand the table's.
  */
 function cylinderOptionsCpp(
     context: MeshIntrinsicContext,
     optionsArgument: ts.Expression | undefined,
-): string {
-    const cylinderDefault = (local: string): string =>
-        doubleLiteral(
-            pinnedMeshOptionDefault(
-                "src/mesh/create-cylinder.ts",
-                "createCylinderData",
-                local,
-            ),
-        );
-    const emitted = [
-        "height",
-        "diameterTop",
-        "diameterBottom",
-        "tessellation",
-        "subdivisions",
-    ] as const;
-    const accepted = [...emitted, "diameter"] as const;
-    let topIsZero = "false";
-    const cylinderResolved: Record<string, string> = {
-        height: cylinderDefault("height"),
-        diameterTop: cylinderDefault("diameterTop"),
-        diameterBottom: cylinderDefault("diameterBottom"),
-        tessellation: cylinderDefault("tessellation"),
-        subdivisions: cylinderDefault("subdivisions"),
-    };
-    if (optionsArgument) {
-        const options = context.expectObjectLiteral(optionsArgument);
-        validateObjectProperties(
-            context,
-            options,
-            accepted,
-            "Reached cylinders name height, diameter (or its two " +
-                "ends), tessellation and subdivisions.",
-        );
-        // `diameter` is the pin's shorthand for both ends, and each
-        // end overrides it -- the `??` chain, in the order the
-        // factory writes it.
-        const diameter = context.objectProperty(options, "diameter");
-        if (diameter) {
-            const value = context.compileNumber(diameter, "double");
-            cylinderResolved["diameterTop"] = value;
-            cylinderResolved["diameterBottom"] = value;
-        }
-        for (const name of emitted) {
-            const expression = context.objectProperty(options, name);
-            if (!expression) continue;
-            cylinderResolved[name] = context.compileNumber(
-                expression,
-                "double",
-            );
-        }
-        // `options.diameterTop === 0` in the pin is a question
-        // about the NAMED option: absent answers no however the
-        // resolved value ends up, and a named one answers it at
-        // whatever width the scene wrote.
-        const top = context.objectProperty(options, "diameterTop");
-        if (top) {
-            topIsZero = `(${context.compileNumber(top, "double")} == 0.0)`;
-        }
+): string | undefined {
+    if (!optionsArgument) return undefined;
+    const options = context.expectObjectLiteral(optionsArgument);
+    validateObjectProperties(
+        context,
+        options,
+        CYLINDER_OPTIONS.names,
+        "Reached cylinders name height, diameter (or its two " +
+            "ends), tessellation and subdivisions.",
+    );
+    const compiled = new EmissionMap<string, string>();
+    for (const name of CYLINDER_OPTIONS.names) {
+        const expression = context.objectProperty(options, name);
+        if (expression)
+            compiled.set(name, context.compileNumber(expression, "double"));
     }
-    return `bbl::CylinderOptions{${emitted
-        .map((name) => cylinderResolved[name])
-        .join(", ")}, ${topIsZero}}`;
+    return CYLINDER_OPTIONS.initializer(
+        CYLINDER_OPTIONS.fields((name) => compiled.get(name), "double"),
+    );
 }
 
 function compileCreateCapsule(
