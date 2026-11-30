@@ -93,7 +93,10 @@ import {
     type DataType,
 } from "./data-types.js";
 import { EmissionMap, writable } from "./emission-transaction.js";
-import { engineSampleCountCpp } from "./engine-samples.js";
+import {
+    engineSampleCountCpp,
+    knownEngineSampleCount,
+} from "./engine-samples.js";
 import { httpResponseProperty } from "./http.js";
 import { webPlatformProperty } from "./web-platform.js";
 import { webAudioMemberRead } from "../lowering/web-platform-schema.js";
@@ -5025,7 +5028,8 @@ export class PropertyAccessLowerer {
             };
         }
         if (owner.kind === "engine" && expression.name.text === "msaaSamples") {
-            if (owner.msaaSamples === "runtime")
+            const count = knownEngineSampleCount(owner);
+            if (count === undefined)
                 return {
                     kind: "number",
                     cpp: engineSampleCountCpp(owner),
@@ -5033,8 +5037,8 @@ export class PropertyAccessLowerer {
                 };
             return {
                 kind: "number",
-                cpp: `${owner.msaaSamples ?? 4}.0f`,
-                staticNumber: owner.msaaSamples ?? 4,
+                cpp: `${count}.0f`,
+                staticNumber: count,
             };
         }
         if (

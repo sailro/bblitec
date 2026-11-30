@@ -43,7 +43,11 @@ import {
     type EngineEmission,
     type EngineEmissionOptions,
 } from "./emit-engine.js";
-import { engineReach, type StoreSpelling } from "./engine-reach.js";
+import {
+    engineReach,
+    engineSamples,
+    type StoreSpelling,
+} from "./engine-reach.js";
 import {
     engineStage,
     irPrimaryCanvasContext,
@@ -390,6 +394,9 @@ function engineProgram(
                     runtimeMeshes: lowered.runtimeMeshes,
                     storeSpellings: lowered.storeSpellings,
                     engineCreation: lowered.engineCreation,
+                    engineSamples: engineSamples(
+                        lowered.parts.engineMsaaSamples,
+                    ),
                     realm: lowered.facts.realm,
                     native,
                 },

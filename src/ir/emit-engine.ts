@@ -270,6 +270,8 @@ export interface EngineEmissionOptions {
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
     readonly engineCreation: EngineCreationOptions;
+    /** The engine's sample count (`knownEngineSampleCount`), which `engine.msaaSamples` reads. */
+    readonly engineSamples: 1 | 4 | undefined;
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
     readonly callbacks: ReadonlySet<IrFunction>;
     /**
@@ -353,7 +355,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 if (!operand || parameter.kind === "absorbed") return undefined;
                 if (
                     parameter.kind === "frame-callback" ||
-                    parameter.kind === "callback"
+                    parameter.kind === "callback" ||
+                    parameter.kind === "event-callback"
                 ) {
                     const callback = callbackFunction(operand.expression);
                     if (!callback || !options.callbacks.has(callback))
@@ -366,6 +369,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             operand.expression.node,
                             "A callback is not spelled yet.",
                         );
+                    // The function value the runtime calls with each event
+                    // record, as the program's value.
+                    if (parameter.kind === "event-callback")
+                        return `bbl::ir::event_callback<${parameter.event}>(${operand.cpp}, [](const ${parameter.event}& record) { return ${parameter.value("record")}; })`;
                     // The function value the runtime calls each frame with its delta.
                     return `bbl::ir::frame_callback(${operand.cpp})`;
                 }
@@ -401,6 +408,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (object.handle === "engine") {
                 const counter = engineCounter(name, object.cpp);
                 if (counter) return { cpp: counter, primitive: "number" };
+                if (name === "msaaSamples" && options.engineSamples)
+                    return {
+                        cpp: doubleLiteral(options.engineSamples),
+                        primitive: "number",
+                    };
             }
             // A barrier (`splat.firstSortReady`) is already passed: an
             // await of it waits on undefined.
@@ -967,6 +979,7 @@ function spellArgument(
         case "absorbed":
         case "frame-callback":
         case "callback":
+        case "event-callback":
             return refuse(
                 node,
                 `${operation}'s argument is spelled by its call alone.`,

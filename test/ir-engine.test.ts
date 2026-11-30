@@ -123,6 +123,71 @@ test("settles the entry wrapper's engine awaits and erases the canvas and its in
     );
 });
 
+test("follows an entry helper called with options, which generation reads through its parameter", () => {
+    const source = `import { createEngine, createSceneContext, createArcRotateCamera, registerScene, startEngine } from "babylon-lite";
+interface Options { precise: boolean }
+async function run(options: Options): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement, {
+        useHighPrecisionMatrix: options.precise,
+    });
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+run({ precise: true }).catch(console.error);
+`;
+    const { facts } = staged(source);
+    assert.equal(facts.entryWrapper?.name, "run");
+    assert.equal(facts.realm, false);
+    const { manifest } = compileIrSource(source, {
+        fileName: "entry-helper.ts",
+    });
+    assert.ok(manifest.features.includes("renderer:high-precision-matrix"));
+});
+
+test("keeps only the branch of a conditional expression generation settles", () => {
+    const { dump } =
+        staged(`import { createEngine, createFreeCamera, createArcRotateCamera, createSceneContext } from "babylon-lite";
+const WIDE = false;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = WIDE ? createFreeCamera({ x: 0, y: 0, z: -5 }, { x: 0, y: 0, z: 0 }) : createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+}
+main().catch(console.error);
+`);
+    assert.doesNotMatch(dump, /createFreeCamera|conditional\(/);
+    assert.match(dump, /createArcRotateCamera/);
+});
+
+test("walks Promise.all's elements in run order and a then callback once its await's operand has run", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createEngine, createHemisphericLight, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await Promise.all([
+        loadGltf(engine, "https://example.com/model.glb").then((asset) => {
+            addToScene(scene, asset);
+            addToScene(scene, createHemisphericLight([0, 1, 0], 1));
+        }),
+        loadGltf(engine, "https://example.com/other.glb"),
+    ]);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "promise-all-then.ts" },
+    );
+    assert.ok(manifest.features.includes("light:hemispheric"));
+    assert.ok(manifest.features.includes("loader:gltf"));
+    assert.match(cpp, /model\.glb/);
+    assert.match(cpp, /other\.glb/);
+});
+
 test("keeps an entry wrapper async where an await does not settle at generation: a realm program", () => {
     const { facts, dump } = staged(`import { createEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -243,6 +308,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
         engineCreation: {},
+        engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
     });
@@ -1237,6 +1303,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
         engineCreation: {},
+        engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
     });
@@ -1623,16 +1690,183 @@ main().catch(console.error);
         { fileName: "runtime-constructions.ts" },
     );
     assert.equal(cpp.match(/begin_scene_mesh_profile\(/g)?.length, 2, cpp);
-    // A light counts in the scene's lights, which run order settles.
+    // A light counts in the scene's lights, which run order settles: a
+    // counted loop is walked once per iteration, the loop kept; a loop
+    // whose count only the run knows refuses.
+    const counted = compileIrSource(
+        program(`for (let i = 0; i < 2; i++)
+        addToScene(scene, createDirectionalLight([0, -1, 0]));`),
+        { fileName: "runtime-light.ts" },
+    );
+    assert.match(counted.cpp, /for \(/);
     assert.throws(
         () =>
             compileIrSource(
-                program(`for (let i = 0; i < 2; i++)
+                program(`while (Math.random() < 0.5)
         addToScene(scene, createDirectionalLight([0, -1, 0]));`),
                 { fileName: "runtime-light.ts" },
             ),
         /records per call/,
     );
+});
+
+test("reads a template literal of values generation knows as the string it joins", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+const BASE = "https://example.com/";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, await loadGltf(engine, \`\${BASE}model\${2}.glb\`));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "template-url.ts" },
+    );
+    assert.match(cpp, /model2\.glb/);
+});
+
+test("walks a try block without a handler in run order, then its finalizer", () => {
+    const { manifest } = compileIrSource(
+        `import { addToScene, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    try {
+        addToScene(scene, createHemisphericLight([0, 1, 0], 1));
+    } finally {
+        addToScene(scene, createHemisphericLight([0, -1, 0], 0.5));
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "try-finally.ts" },
+    );
+    assert.ok(manifest.features.includes("light:hemispheric"));
+});
+
+test("adds a glTF container's entities out of run order where they are its root alone", () => {
+    const source = `import { addToScene, createEngine, createSceneContext, createArcRotateCamera, loadGltf, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "https://example.com/model.glb");
+    for (const entity of container.entities) {
+        addToScene(scene, entity);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const document = (extensions: object) => () =>
+        new TextEncoder().encode(
+            JSON.stringify({ asset: { version: "2.0" }, extensions }),
+        );
+    const lowered = lowerIrSource(source, {
+        fileName: "entities.ts",
+        readAssetBytes: document({}),
+    });
+    assert.ok(lowered.parts.features.has("loader:gltf"));
+    // A punctual light is an entity too, which the scene's lights count.
+    assert.throws(
+        () =>
+            lowerIrSource(source, {
+                fileName: "entities.ts",
+                readAssetBytes: document({
+                    KHR_lights_punctual: { lights: [{ type: "point" }] },
+                }),
+            }),
+        /records per call/,
+    );
+});
+
+test("creates a render target sized by its extents or by the engine's surface", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createRenderTarget, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const samples = engine.msaaSamples as 1 | 4;
+    createRenderTarget({ lbl: "surface", format: engine.format, dFormat: "depth24plus-stencil8", samples, size: engine });
+    createRenderTarget({ lbl: "fixed", format: "rgba8unorm", samples: 1, size: { width: 64, height: 32 } });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "render-targets.ts" },
+    );
+    assert.equal(cpp.match(/bbl::create_render_target\(/g)?.length, 2, cpp);
+    assert.ok(manifest.features.includes("frame-graph:resources"));
+});
+
+test("walks an engine operation that records per call once per call path: each iteration, each call", () => {
+    const program = (body: string, helpers = "") => `import {
+    addToScene, createArcRotateCamera, createCylinder, createEngine, createHemisphericLight,
+    createSceneContext, loadGltf, onBeforeRender, registerScene, startEngine,
+} from "babylon-lite";
+import type { SceneContext } from "babylon-lite";
+function lamp(scene: SceneContext): void {
+    addToScene(scene, createHemisphericLight([0, 1, 0], 0.5));
+}
+${helpers}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    // A factory without a runtime profile in nested counted loops, and a
+    // function adding a light called twice in run order.
+    const { cpp, manifest } = compileIrSource(
+        program(`for (let row = 0; row < 2; row++)
+        for (let column = 0; column < 3; column++) {
+            const cylinder = createCylinder(engine, { diameter: 1, height: 2 });
+            cylinder.position.set(column * 2, 0, row * 2);
+            addToScene(scene, cylinder);
+        }
+    lamp(scene);
+    lamp(scene);
+    const glow = (intensity: number) => addToScene(scene, createHemisphericLight([0, -1, 0], intensity));
+    glow(0.1);
+    glow(0.2);`),
+        { fileName: "call-paths.ts" },
+    );
+    assert.ok(manifest.features.includes("mesh:cylinder"));
+    assert.equal(cpp.match(/create_cylinder\(/g)?.length, 1, cpp);
+    for (const [body, detail] of [
+        // What generation prepares differs between the iterations.
+        [
+            `for (let i = 0; i < 2; i++)
+        addToScene(scene, await loadGltf(engine, "https://example.com/model" + i + ".glb"));`,
+            /spelled differently on them/,
+        ],
+        // A call out of run order reaches the function through none of them.
+        [
+            `lamp(scene);
+    onBeforeRender(scene, () => lamp(scene));`,
+            /called in run order and out of it/,
+        ],
+    ] as const)
+        assert.throws(
+            () => compileIrSource(program(body), { fileName: "call-paths.ts" }),
+            detail,
+        );
 });
 
 test("stores a scene's fixed delta and a camera's target through their shared owners", () => {
@@ -1774,6 +2008,34 @@ main().catch(console.error);
         assert.match(cpp, pattern);
     // The frame callback's canvas write is erased, and so is its capture.
     assert.doesNotMatch(cpp, /canvas/);
+});
+
+test("reaches a physics collision handler through the runtime's event callback", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createEngine, createHavokWorld, createSceneContext, createSphere, onPhysicsCollision, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createSphere(engine));
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    onPhysicsCollision(world, (info) => {
+        console.log(info.type, info.impulse);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "collision.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::on_physics_collision\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsCollisionInfo>\(.+, \[\]\(const bbl::upstream::PhysicsCollisionInfo& record\) \{ return bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"type", "point"/,
+    );
 });
 
 test("reaches physics shapes, bodies and aggregates wherever they run, their options spelled at run time", () => {

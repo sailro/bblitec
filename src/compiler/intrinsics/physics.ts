@@ -58,6 +58,7 @@ import {
     ENGINE_OPERATIONS,
     havokWorldCpp,
     physicsContainerShapeCpp,
+    PHYSICS_COLLISION_INFO_FIELDS,
     physicsEnumValueCpp,
     physicsMeshShapeCpp,
     physicsPrimitiveShapeCpp,
@@ -500,27 +501,28 @@ export function physicsEventInfoValue(
             recordProperties: { type: type("physics_trigger_type_name") },
         });
     }
-    const vec3 = (member: string): Value => vec3Record(`${cpp}.${member}`);
     return retained({
         kind: "record",
         cpp: "",
-        recordProperties: {
-            type: type("physics_collision_type_name"),
-            point: vec3("point"),
-            normal: vec3("normal"),
-            impulse: { kind: "number", cpp: `${cpp}.impulse` },
-            collider: { kind: "physics-body", cpp: `${cpp}.collider` },
-            colliderIndex: { kind: "number", cpp: `${cpp}.collider_index` },
-            collidedAgainst: {
-                kind: "physics-body",
-                cpp: `${cpp}.collided_against`,
-            },
-            collidedAgainstIndex: {
-                kind: "number",
-                cpp: `${cpp}.collided_against_index`,
-            },
-            distance: { kind: "number", cpp: `${cpp}.distance` },
-        },
+        recordProperties: Object.fromEntries(
+            PHYSICS_COLLISION_INFO_FIELDS.map(
+                ([name, kind, member]): [string, Value] => {
+                    const field = member(cpp);
+                    return [
+                        name,
+                        kind === "string"
+                            ? {
+                                  kind: "data",
+                                  cpp: field,
+                                  dataType: { kind: "string" },
+                              }
+                            : kind === "vec3"
+                              ? vec3Record(field)
+                              : { kind, cpp: field },
+                    ];
+                },
+            ),
+        ),
     });
 }
 
@@ -1777,9 +1779,12 @@ function compileOnPhysicsCollision(
     context.expectKind(world, "physics-world", argumentAt(call, 0));
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::on_physics_collision(` +
-            `${world.cpp}, ${context.callbacks.compilePhysicsCollisionCallback(argumentAt(call, 1))})`,
+        cpp: ENGINE_OPERATIONS.onPhysicsCollision.spell(world.cpp, [
+            world.cpp,
+            context.callbacks.compilePhysicsCollisionCallback(
+                argumentAt(call, 1),
+            ),
+        ]),
     };
 }
 

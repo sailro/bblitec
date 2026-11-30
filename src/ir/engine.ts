@@ -284,7 +284,8 @@ export function withUnrolledCounter<T>(
  * The locals never reassigned the program only reads properties of
  * (`INFO.cellWidthPx`): no store, call, alias or escape reaches their
  * object, so a property of the object literal they were declared with
- * keeps its value.
+ * keeps its value; so does a parameter's, of the object literal its one
+ * call site passes (`recordInitializer`).
  */
 const readOnlyRecords = new WeakSet<IrLocal>();
 
@@ -390,7 +391,7 @@ function recordLocalInitializers(program: IrProgram): void {
         if (!local.reassigned && reads.get(local) === count)
             unchangedLocals.add(local);
     for (const [local, count] of propertyReads) {
-        const initializer = localInitializers.get(local);
+        const initializer = recordInitializer(local);
         if (
             reads.get(local) === count &&
             initializer &&
@@ -398,6 +399,18 @@ function recordLocalInitializers(program: IrProgram): void {
         )
             readOnlyRecords.add(local);
     }
+}
+
+/**
+ * The literal a record local holds from its start: its initializer, or the
+ * argument of a parameter's one call site (`parameterArguments`).
+ */
+function recordInitializer(local: IrLocal): IrExpression | undefined {
+    const passed = parameterArguments.get(local);
+    return (
+        localInitializers.get(local) ??
+        (passed?.length === 1 ? passed[0] : undefined)
+    );
 }
 
 /**
@@ -417,32 +430,9 @@ export function generationDocument(
 }
 
 /**
- * A template's text at generation, a template literal's or the pin's
- * `wgsl` tag's alike: its strings joined with `String` of each value,
- * each a string, a number or a boolean generation knows.
- */
-function joinedTemplate(
-    strings: readonly string[],
-    values: readonly IrExpression[],
-): string | typeof UNKNOWN_AT_GENERATION {
-    let text = strings[0] ?? "";
-    for (const [index, part] of values.entries()) {
-        const value = generationValue(part);
-        if (
-            typeof value !== "string" &&
-            typeof value !== "number" &&
-            typeof value !== "boolean"
-        )
-            return UNKNOWN_AT_GENERATION;
-        text += String(value) + (strings[index + 1] ?? "");
-    }
-    return text;
-}
-
-/**
  * The value an expression has at generation: the partial evaluator's
- * answer over constants, arithmetic and templates of them, array and
- * object literals of them, reads of primitive locals never reassigned (`localInitializers`)
+ * answer over constants, arithmetic and template literals of them, array and object literals of
+ * them, reads of primitive locals never reassigned (`localInitializers`)
  * and properties of records only read (`readOnlyRecords`);
  * `UNKNOWN_AT_GENERATION` for anything else.
  */
@@ -481,7 +471,7 @@ export function generationValue(
             const object = unview(expression.object);
             if (object.kind !== "local" || !readOnlyRecords.has(object.local))
                 return UNKNOWN_AT_GENERATION;
-            const initializer = localInitializers.get(object.local);
+            const initializer = recordInitializer(object.local);
             if (!initializer || readingLocals.has(object.local))
                 return UNKNOWN_AT_GENERATION;
             readingLocals.add(object.local);
@@ -513,10 +503,11 @@ export function generationValue(
                       : undefined;
             if (tag === undefined || !PINNED_WGSL_TAG.includes(tag))
                 return UNKNOWN_AT_GENERATION;
-            return joinedTemplate(expression.strings, expression.values);
+            return generationTemplate(expression.strings, expression.values);
         }
+        // A template literal joins its strings with `String` of each value.
         case "template":
-            return joinedTemplate(expression.strings, expression.values);
+            return generationTemplate(expression.strings, expression.values);
         case "unary": {
             const operand = generationValue(expression.operand);
             if (expression.operator === "!")
@@ -880,30 +871,78 @@ function foldQueries(program: IrProgram): void {
         );
 }
 
+/**
+ * Cooked template strings joined with `String` of each value, where
+ * generation knows each as a primitive `String` writes as JavaScript does.
+ */
+function generationTemplate(
+    strings: readonly string[],
+    values: readonly IrExpression[],
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    let joined = strings[0] ?? "";
+    for (const [index, part] of values.entries()) {
+        const value = generationValue(part);
+        if (
+            typeof value !== "string" &&
+            typeof value !== "number" &&
+            typeof value !== "boolean"
+        )
+            return UNKNOWN_AT_GENERATION;
+        joined += String(value) + (strings[index + 1] ?? "");
+    }
+    return joined;
+}
+
 /** Whether a value generation knows is truthy, as JavaScript's `Boolean` reads it. */
 function generationTruthy(value: GenerationValue): boolean {
     return (typeof value === "object" && value !== null) || Boolean(value);
 }
 
 /**
- * Keeps only the branch an `if` takes where generation settles its
- * condition and evaluating it runs no code, as the entry compiler lowers a
- * condition it settled: the other branch is unreachable, and its machinery
- * (an import, an engine operation) is not reached.
+ * Keeps only the branch an `if` or a conditional expression takes where
+ * generation settles its condition and evaluating it runs no code, as the
+ * entry compiler lowers a condition it settled: the other branch is
+ * unreachable, and its machinery (an import, an engine operation) is not
+ * reached. A pruned conditional is its branch viewed at its type.
  */
 function pruneSettledBranches(program: IrProgram): void {
     const reads = definesAccessors(program);
-    for (const fn of program.functions)
+    const settled = (test: IrExpression): boolean | undefined => {
+        if (hasEffects(test, reads)) return undefined;
+        const value = generationValue(test);
+        return value === UNKNOWN_AT_GENERATION
+            ? undefined
+            : generationTruthy(value);
+    };
+    for (const fn of program.functions) {
         rewriteBlocks(fn.body, (statement) => {
-            if (statement.kind !== "if" || hasEffects(statement.test, reads))
+            const taken =
+                statement.kind === "if" ? settled(statement.test) : undefined;
+            if (statement.kind !== "if" || taken === undefined)
                 return undefined;
-            const value = generationValue(statement.test);
-            if (value === UNKNOWN_AT_GENERATION) return undefined;
-            const taken = generationTruthy(value)
-                ? statement.then
-                : statement.otherwise;
-            return taken ? { kind: "block", body: taken } : null;
+            const branch = taken ? statement.then : statement.otherwise;
+            return branch ? { kind: "block", body: branch } : null;
         });
+        // A pruned branch may hold another settled conditional: until none.
+        for (let pruned = true; pruned;) {
+            pruned = false;
+            rewriteFunction(fn, (expression) => {
+                const taken =
+                    expression.kind === "conditional"
+                        ? settled(expression.test)
+                        : undefined;
+                if (expression.kind !== "conditional" || taken === undefined)
+                    return undefined;
+                pruned = true;
+                return {
+                    node: expression.node,
+                    type: expression.type,
+                    kind: "view",
+                    value: taken ? expression.then : expression.otherwise,
+                };
+            });
+        }
+    }
 }
 
 /**
@@ -1102,7 +1141,9 @@ function settleAwaits(
 
 /**
  * `main().catch(handler)`, `main();` or `void main();` at the top level,
- * made synchronous when its awaits all settle.
+ * made synchronous when its awaits all settle; as the entry compiler's
+ * `entryReporterPromise`, the entry may be a helper called with arguments
+ * (`runScene(options).catch(handler)`), none spread.
  */
 function settleEntryWrapper(
     program: IrProgram,
@@ -1126,7 +1167,7 @@ function settleEntryWrapper(
             !call ||
             call.kind !== "call" ||
             call.callee.kind !== "function" ||
-            call.arguments.length > 0
+            call.arguments.some((argument) => argument.spread)
         )
             continue;
         const fn = call.callee.function;

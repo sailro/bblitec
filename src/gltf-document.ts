@@ -201,6 +201,17 @@ export function parseGlbJson(path: string): JsonRecord {
 }
 
 /**
+ * Whether a document declares punctual lights (`KHR_lights_punctual`): the
+ * only entities a glTF load appends beside its synthetic root.
+ */
+export function declaresPunctualLights(document: JsonRecord): boolean {
+    const lights = asObject(
+        asObject(document.extensions)?.["KHR_lights_punctual"],
+    )?.lights;
+    return Array.isArray(lights) && lights.length > 0;
+}
+
+/**
  * The `KHR_materials_variants` names a document declares, in the index order
  * its primitives' `mappings` refer to.
  */
