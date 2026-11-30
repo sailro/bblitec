@@ -119,6 +119,14 @@ export function engineIntervalCpp(
     return `bbl::set_interval(${engine}, ${callback}, ${period})`;
 }
 
+/** An engine's `requestAnimationFrame(callback)`: the callback runs once, at its next frame. */
+export function engineAnimationFrameCpp(
+    engine: string,
+    callback: string,
+): string {
+    return `bbl::request_animation_frame(${engine}, ${callback})`;
+}
+
 /** An engine's `clearTimeout(id)` or `clearInterval(id)`. */
 export function engineCancelCpp(
     kind: "timeout" | "interval",

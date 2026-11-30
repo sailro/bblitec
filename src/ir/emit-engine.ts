@@ -7,6 +7,7 @@ import {
     cameraRecordField,
     engineCounter,
     fieldLocation,
+    isBarrierProperty,
     fieldPrimitive,
     handleCollectionLocation,
     fieldValueKind,
@@ -382,6 +383,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 const counter = engineCounter(name, object.cpp);
                 if (counter) return { cpp: counter, primitive: "number" };
             }
+            // A barrier (`splat.firstSortReady`) is already passed: an
+            // await of it waits on undefined.
+            if (object.handle && isBarrierProperty(object.handle, name))
+                return { cpp: "bbl::ir::Value()", value: true };
             // A render target's texture enters a Texture2D's storage as the
             // facade that keeps its identity, as the entry compiler's does.
             if (object.handle === "render-target-texture" && name === "texture")

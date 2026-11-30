@@ -748,6 +748,8 @@ struct EffectRendererHandle {
 
 struct SplatMeshHandle {
     std::uint32_t value = invalid_handle;
+
+    [[nodiscard]] bool operator==(const SplatMeshHandle&) const = default;
 };
 
 struct ShadowGeneratorHandle {

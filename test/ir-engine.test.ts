@@ -559,6 +559,28 @@ main().catch(console.error);
     );
 });
 
+test("runs an animation frame request on the engine's frame, in a realm program too", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, startEngine } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await startEngine(engine);
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    canvas.dataset.ready = "true";
+}
+
+main().catch(console.error);
+`,
+        { fileName: "animation-frame.ts" },
+    );
+    assert.match(
+        cpp,
+        /static_cast<double>\(bbl::request_animation_frame\(\(\*(?:stored_engine|l\d+_engine)\), bbl::ir::frame_callback\(/,
+    );
+});
+
 test("boxes an engine object into dynamic places by its handle, and refuses a dynamic access of one known statically", () => {
     const source = (use: string) => `import {
     addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,

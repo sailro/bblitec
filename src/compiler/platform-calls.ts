@@ -1,5 +1,9 @@
 import { domRectSnapshotCpp } from "./dom-rects.js";
-import { engineCancelCpp, engineIntervalCpp } from "./schedulers.js";
+import {
+    engineAnimationFrameCpp,
+    engineCancelCpp,
+    engineIntervalCpp,
+} from "./schedulers.js";
 import { domPointOrigin, domScreenCtm } from "./dom-geometry.js";
 import { compileWebPlatformCall } from "./web-platform.js";
 import { journaled } from "./emission-transaction.js";
@@ -988,7 +992,7 @@ export class PlatformCalls {
         if (!recurring) {
             return {
                 kind: "void",
-                cpp: `bbl::request_animation_frame(${engine}, ${callback})`,
+                cpp: engineAnimationFrameCpp(engine, callback),
             };
         }
         this.requireCompatibleFrameConductor("persistent", call);

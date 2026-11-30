@@ -64,6 +64,7 @@ import {
 import {
     CANCELS,
     SCHEDULERS,
+    engineAnimationFrameCpp,
     engineCancelCpp,
     engineIntervalCpp,
     engineTimeout,
@@ -4606,7 +4607,8 @@ class ProgramEmitter {
      * A timer of an engine program: on the engine's queues, as the entry
      * compiler runs it (`engineTimeout` and the engine calls of
      * schedulers.ts); undefined for another call, or without an engine,
-     * where the realm's event loop runs timers.
+     * where the realm's event loop runs timers. An animation frame is the
+     * engine's frame, a realm's too.
      */
     private engineTimer(
         name: string,
@@ -4615,10 +4617,32 @@ class ProgramEmitter {
         node: ts.Node,
     ): Spelled | undefined {
         const engineLocal = this.engineProgram?.facts.engineLocal;
-        // A realm application's timers are its loop's (`set_timer`).
-        if (this.engineProgram?.facts.realm) return undefined;
         const cancel = CANCELS.get(name);
         const kind = cancel ?? SCHEDULERS.get(name);
+        if (engineLocal && kind === "frame" && !cancel)
+            return this.intrinsicCall(
+                name,
+                undefined,
+                args,
+                scope,
+                node,
+                (call, spelling) => {
+                    const [callback] = call.arguments;
+                    if (call.arguments.length !== 1 || callback?.spread)
+                        spelling.refuse(
+                            `'${name}' on an engine takes a callback.`,
+                        );
+                    return {
+                        cpp: `static_cast<double>(${engineAnimationFrameCpp(
+                            this.hostEngineReference(engineLocal, scope, node),
+                            `bbl::ir::frame_callback(${spelling.convert(callback!, "value")})`,
+                        )})`,
+                        held: "number",
+                    };
+                },
+            );
+        // A realm application's timers are its loop's (`set_timer`).
+        if (this.engineProgram?.facts.realm) return undefined;
         if (!engineLocal || (kind !== "timeout" && kind !== "interval"))
             return undefined;
         const engine = this.hostEngineReference(engineLocal, scope, node);
