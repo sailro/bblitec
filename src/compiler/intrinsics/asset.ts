@@ -1386,21 +1386,15 @@ function compileAddDdsEnvironmentBackground(
     context.expectArgumentCount(call, 2, 2);
     const scene = context.compileValue(argumentAt(call, 0));
     context.expectKind(scene, "scene", argumentAt(call, 0));
-    const options =
+    const options = ddsEnvironmentBackgroundOptionsCpp(
+        context.assetRegistry,
         context.intrinsicOptions.compileDdsEnvironmentBackgroundOptions(
             argumentAt(call, 1),
-        );
-    const groundAsset = context.assetRegistry.registerAsset(
-        options.groundTextureUrl,
-        "texture",
+        ),
     );
-    const skyboxAsset = context.assetRegistry.registerAsset(
-        options.skyboxUrl,
-        "texture",
-    );
-    context.reachFeature("background:dds-environment", call);
-    context.reachFeature("background:ground", call);
-    context.reachFeature("background:skybox", call);
+    const operation = ENGINE_OPERATIONS.addDdsEnvironmentBackground;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     if (scene.sceneEnvironmentState!.rotationSet) {
         context.fail(
             call,
@@ -1410,14 +1404,34 @@ function compileAddDdsEnvironmentBackground(
     writable(scene.sceneEnvironmentState!).hasTexturedSkybox = true;
     return {
         kind: "void",
-        cpp:
-            `bbl::add_dds_environment_background(${scene.cpp}, ` +
-            `bbl::DdsEnvironmentBackgroundOptions{` +
-            `${assetPathCpp(groundAsset.output)}, ` +
-            `${assetPathCpp(skyboxAsset.output)}, ` +
-            `${options.skyboxSize}, ` +
-            `${options.enableNoise ? "true" : "false"}})`,
+        cpp: operation.spell(scene.cpp, [scene.cpp, options]),
     };
+}
+
+/**
+ * `addDdsEnvironmentBackground`'s options as the native call takes them:
+ * its two textures registered as the package's assets, the skybox size
+ * (C++) and the noise flag.
+ */
+export function ddsEnvironmentBackgroundOptionsCpp(
+    assetRegistry: Pick<AssetRegistry, "registerAsset">,
+    options: {
+        readonly groundTextureUrl: string;
+        readonly skyboxUrl: string;
+        readonly skyboxSize: string;
+        readonly enableNoise: boolean;
+    },
+): string {
+    const ground = assetRegistry.registerAsset(
+        options.groundTextureUrl,
+        "texture",
+    );
+    const skybox = assetRegistry.registerAsset(options.skyboxUrl, "texture");
+    return (
+        `bbl::DdsEnvironmentBackgroundOptions{` +
+        `${assetPathCpp(ground.output)}, ${assetPathCpp(skybox.output)}, ` +
+        `${options.skyboxSize}, ${options.enableNoise ? "true" : "false"}}`
+    );
 }
 
 function compileLoadDdsEnvironment(

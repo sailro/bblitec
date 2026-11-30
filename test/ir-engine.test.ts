@@ -1465,6 +1465,38 @@ main().catch(console.error);
     );
 });
 
+test("reaches the frame graph's transmission store and a DDS environment background through the entry compiler's owners", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, getFrameGraph, registerScene, startEngine, type RenderTask } from "babylon-lite";
+import { addDdsEnvironmentBackground } from "babylon-lite/material/pbr/background-dds-environment.js";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    (getFrameGraph(scene)._tasks[0] as RenderTask)._config.transmission = { copyCount: 1 };
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addDdsEnvironmentBackground(scene, { groundTextureUrl: "ground.png", skyboxUrl: "sky.dds", skyboxSize: 1000, enableNoise: false });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "transmission.ts" },
+    );
+    for (const pattern of [
+        /bbl::enable_scene_transmission\(\w+\)/,
+        /bbl::add_dds_environment_background\(\w+, bbl::DdsEnvironmentBackgroundOptions\{.+, .+, 1000\.0, false\}\)/,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of [
+        "renderer:transmission",
+        "background:dds-environment",
+        "background:skybox",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+    assert.doesNotMatch(cpp, /_tasks|_config/);
+});
+
 test("reaches enableMirroredMeshes through the operations table", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableMirroredMeshes, registerScene, startEngine } from "babylon-lite";

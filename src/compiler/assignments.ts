@@ -487,57 +487,81 @@ const recordFieldAssignments: readonly RecordFieldAssignment[] = [
     },
 ];
 
-function emitFrameGraphTransmission(
-    context: AssignmentContext,
+/**
+ * The frame graph's transmission store,
+ * `getFrameGraph(scene)._tasks[i]._config.transmission = options`: its
+ * `getFrameGraph` call, or undefined for another store. The task's
+ * intermediate objects are generation-only, so the store is recognized from
+ * its whole source structure.
+ */
+export function frameGraphTransmissionStore(
+    context: {
+        unwrap(expression: ts.Expression): ts.Expression;
+        importedName(node: ts.Expression): string | undefined;
+    },
     expression: ts.BinaryExpression,
-    left: ts.PropertyAccessExpression,
-): boolean {
+): ts.CallExpression | undefined {
+    const left = context.unwrap(expression.left);
     if (
+        !ts.isPropertyAccessExpression(left) ||
         left.name.text !== "transmission" ||
         !ts.isPropertyAccessExpression(left.expression) ||
         left.expression.name.text !== "_config"
-    ) {
-        return false;
-    }
+    )
+        return undefined;
     const task = context.unwrap(left.expression.expression);
     if (
         !ts.isElementAccessExpression(task) ||
         !ts.isPropertyAccessExpression(task.expression) ||
         task.expression.name.text !== "_tasks"
-    ) {
-        return false;
-    }
+    )
+        return undefined;
     const frameGraph = context.unwrap(task.expression.expression);
-    if (
-        !ts.isCallExpression(frameGraph) ||
-        !ts.isIdentifier(frameGraph.expression) ||
-        context.importedName(frameGraph.expression) !== "getFrameGraph" ||
-        frameGraph.arguments.length !== 1
-    ) {
-        return false;
-    }
+    return ts.isCallExpression(frameGraph) &&
+        ts.isIdentifier(frameGraph.expression) &&
+        context.importedName(frameGraph.expression) === "getFrameGraph" &&
+        frameGraph.arguments.length === 1
+        ? frameGraph
+        : undefined;
+}
+
+/**
+ * What the frame graph's transmission store reaches: the one copy the
+ * reached slice lowers (`copyCount: 1`), its features, and the scene's
+ * native opt-in.
+ */
+export const FRAME_GRAPH_TRANSMISSION = {
+    options: "Frame-graph transmission requires an options object.",
+    copyCount: "Reached frame-graph transmission requires copyCount: 1.",
+    features: [
+        "renderer:scene",
+        "renderer:transmission",
+        "material:pbr-linear-image-processing",
+    ],
+    cpp: (scene: string): string => `bbl::enable_scene_transmission(${scene})`,
+} as const;
+
+function emitFrameGraphTransmission(
+    context: AssignmentContext,
+    expression: ts.BinaryExpression,
+): boolean {
+    const frameGraph = frameGraphTransmissionStore(context, expression);
+    if (!frameGraph) return false;
     const options = context.unwrap(expression.right);
     if (!ts.isObjectLiteralExpression(options)) {
-        context.fail(
-            expression.right,
-            "Frame-graph transmission requires an options object.",
-        );
+        context.fail(expression.right, FRAME_GRAPH_TRANSMISSION.options);
     }
     const copyCount = context.objectProperty(options, "copyCount");
     if (!copyCount || context.compileNumber(copyCount, "float") !== "1.0f") {
-        context.fail(
-            options,
-            "Reached frame-graph transmission requires copyCount: 1.",
-        );
+        context.fail(options, FRAME_GRAPH_TRANSMISSION.copyCount);
     }
     const scene = context.compileValue(argumentAt(frameGraph, 0));
     context.expectKind(scene, "scene", argumentAt(frameGraph, 0));
-    context.reachFeature("renderer:scene", expression);
-    context.reachFeature("renderer:transmission", expression);
-    context.reachFeature("material:pbr-linear-image-processing", expression);
+    for (const feature of FRAME_GRAPH_TRANSMISSION.features)
+        context.reachFeature(feature, expression);
     context.emit({
         kind: "expression",
-        code: `bbl::enable_scene_transmission(${scene.cpp});`,
+        code: `${FRAME_GRAPH_TRANSMISSION.cpp(scene.cpp)};`,
     });
     return true;
 }
@@ -553,11 +577,7 @@ export function emitStructuralPropertyAssignment(
     context: AssignmentContext,
     expression: ts.BinaryExpression,
 ): boolean {
-    const left = context.unwrap(expression.left);
-    return (
-        ts.isPropertyAccessExpression(left) &&
-        emitFrameGraphTransmission(context, expression, left)
-    );
+    return emitFrameGraphTransmission(context, expression);
 }
 
 const commonLightProperties: Readonly<
