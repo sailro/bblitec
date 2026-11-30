@@ -435,6 +435,31 @@ main().catch(console.error);
     );
 });
 
+test("reads the window's size as the engine's surface size outside a realm", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, createArcRotateCamera, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, window.innerHeight / 720, innerWidth / 256, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "window-size.ts" },
+    );
+    assert.ok(
+        cpp.includes("static_cast<double>(l1_engine.options.height)"),
+        cpp,
+    );
+    assert.ok(
+        cpp.includes("static_cast<double>(l1_engine.options.width)"),
+        cpp,
+    );
+});
+
 test("spells a frame callback over on_before_render, keeping the locals only it writes", () => {
     const { cpp } = compileIrSource(
         `import {

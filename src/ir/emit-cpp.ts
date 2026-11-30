@@ -11,7 +11,11 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import ts from "typescript";
-import { canvasSizeAxis, canvasSizeCpp } from "../compiler/canvas.js";
+import {
+    canvasSizeAxis,
+    canvasSizeCpp,
+    windowViewportAxis,
+} from "../compiler/canvas.js";
 import {
     isEngineObjectKind,
     type EngineObjectKind,
@@ -3523,6 +3527,18 @@ class ProgramEmitter {
         if (value) return value(this.intrinsicSpelling(node, scope));
         const known = this.globalValues.get(name);
         if (known) return { cpp: known, held: "value" };
+        // Outside a realm, the window's size is the engine's surface's, as
+        // the entry compiler reads it (`windowViewportValue`).
+        const axis = windowViewportAxis(name);
+        const engineLocal = this.engineProgram?.facts.engineLocal;
+        if (axis && engineLocal && !this.engineProgram?.facts.realm)
+            return {
+                cpp: canvasSizeCpp(
+                    this.hostEngineReference(engineLocal, scope, node),
+                    { axis, client: false },
+                ),
+                held: "number",
+            };
         const arity = IR_GLOBAL_FUNCTIONS.get(name);
         const speller = IR_INTRINSICS.get(name);
         if (arity === undefined || !speller)
