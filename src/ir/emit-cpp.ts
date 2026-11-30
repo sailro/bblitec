@@ -877,6 +877,15 @@ class ProgramEmitter {
                     return spelledValue().cpp;
                 },
                 expression,
+                text: () => {
+                    const spelled = spelledValue();
+                    return this.convert(
+                        spelled.cpp,
+                        spelled.held,
+                        "string",
+                        expression.node,
+                    );
+                },
                 // An array value read lane by lane: bound once, before the call.
                 ...(bindings
                     ? {

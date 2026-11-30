@@ -4057,6 +4057,19 @@ function emitRenderOrderAssignment(
     return false;
 }
 
+/**
+ * `node.name = name` on a mesh or a splat cloud (`collection`), held as
+ * `owner` in the engine `engine`: its record's name, as a statement.
+ */
+export function recordNameStoreCpp(
+    engine: string,
+    collection: "meshes" | "splat_meshes",
+    owner: string,
+    name: string,
+): string {
+    return `${recordAt(`${engine}.${collection}`, owner)}.name = ${name};`;
+}
+
 function emitNameAssignment(
     context: AssignmentContext,
     state: TargetPropertyAssignment,
@@ -4077,7 +4090,12 @@ function emitNameAssignment(
         context.expectKind(name, "string", expression.right);
         context.emit({
             kind: "expression",
-            code: `${recordAt(`${context.requireEngine(target, expression)}.${collection}`, target.cpp)}.name = ${name.cpp};`,
+            code: recordNameStoreCpp(
+                context.requireEngine(target, expression),
+                collection,
+                target.cpp,
+                name.cpp,
+            ),
         });
         return true;
     }

@@ -27,6 +27,7 @@ import {
     lightSetterCpp,
     materialColorArray,
     materialColorArrayCpp,
+    recordNameStoreCpp,
     standardDiffuseTexture,
     storedDiffuseOperand,
 } from "../compiler/assignments.js";
@@ -164,6 +165,8 @@ export interface EngineOperand {
         count: number,
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
+    /** The operand as a `std::string`, converted from the form it is held in (a string a value holds, checked). */
+    readonly text?: () => string;
 }
 
 /**
@@ -446,6 +449,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             }
             if (object.handle === "scene" && name === "camera")
                 return sceneCameraAssignmentCpp(object.cpp, value.cpp);
+            // A mesh's or a splat cloud's name, its record's.
+            if (
+                (object.handle === "mesh" || object.handle === "splat-mesh") &&
+                name === "name"
+            )
+                return recordNameStoreCpp(
+                    options.engine,
+                    object.handle === "mesh" ? "meshes" : "splat_meshes",
+                    object.cpp,
+                    value.text?.() ??
+                        refuse(
+                            node,
+                            "A name not held as a string is not spelled yet.",
+                        ),
+                );
             if (object.handle === "mesh" && name === "material")
                 return meshMaterialAssignmentCpp(
                     options.engine,
