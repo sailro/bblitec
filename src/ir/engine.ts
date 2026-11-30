@@ -124,6 +124,12 @@ export interface EngineFacts {
      * reads it.
      */
     readonly surfaceCanvases: ReadonlySet<IrLocal>;
+    /**
+     * In a realm, the locals holding the page's canvas, the engine's: a
+     * retained UI canvas whose client box is the engine surface's
+     * (`canvasSizeAxis`), as the entry compiler reads a primary canvas's.
+     */
+    readonly realmCanvases: ReadonlySet<IrLocal>;
 }
 
 /** Whether the program holds a DOM element (a retained UI element) anywhere. */
@@ -169,6 +175,7 @@ export function engineStage(
             canvasReadyGate: false,
             engineLocal: undefined,
             surfaceCanvases: new Set(),
+            realmCanvases: new Set(),
         };
     }
     if (search !== undefined) foldPageSearch(program, search);
@@ -222,6 +229,7 @@ export function engineStage(
         canvasReadyGate: realm && writesCanvasReady(program, canvases),
         engineLocal: engine_,
         surfaceCanvases: surfaces,
+        realmCanvases: realm ? canvases : new Set(),
     };
 }
 

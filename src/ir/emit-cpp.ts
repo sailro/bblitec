@@ -845,9 +845,25 @@ class ProgramEmitter {
     ): Spelled | undefined {
         const facts = this.engineProgram?.facts;
         const owner = unview(expression.object);
-        if (owner.kind !== "local" || !facts?.surfaceCanvases.has(owner.local))
-            return undefined;
+        if (owner.kind !== "local" || !facts) return undefined;
         const property = canvasSizeAxis(expression.name);
+        // A realm's canvas is a retained UI canvas, which owns its backing
+        // extent; its client box is the engine surface's.
+        if (facts.realmCanvases.has(owner.local)) {
+            if (!property?.client || !facts.engineLocal) return undefined;
+            return {
+                cpp: canvasSizeCpp(
+                    this.hostEngineReference(
+                        facts.engineLocal,
+                        scope,
+                        expression.node,
+                    ),
+                    property,
+                ),
+                held: "number",
+            };
+        }
+        if (!facts.surfaceCanvases.has(owner.local)) return undefined;
         if (!property || !facts.engineLocal)
             return refuseEngine(
                 expression.node,

@@ -692,6 +692,31 @@ main().catch(console.error);
     );
 });
 
+test("reads and writes a realm canvas's backing size as a retained UI canvas, its client box the surface's", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, startEngine } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await startEngine(engine);
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    canvas.height = canvas.width / 2;
+    canvas.dataset.box = String(canvas.clientWidth);
+    canvas.dataset.ready = "true";
+}
+
+main().catch(console.error);
+`,
+        { fileName: "realm-canvas.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ui_canvas_set_height\(\S+, l\d+_canvas, [^;]*bbl::ui_canvas_width\(\S+, l\d+_canvas\)/,
+    );
+    // Its client box is the engine surface's.
+    assert.match(cpp, /\(\*\w+\)\.canvas_client_width/);
+});
 test("boxes an engine object into dynamic places by its handle, and refuses a dynamic access of one known statically", () => {
     const source = (use: string) => `import {
     addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
@@ -1695,12 +1720,13 @@ test("spells a colour's and a camera target's lanes at run time where generation
     const source = (color: string) =>
         `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createBox, createStandardMaterial, registerScene } from "babylon-lite";
 
-const TARGET = { x: 1, y: 2, z: 3 };
+const TARGET = { x: 1, y: 2, z: 0 };
 
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
     const scene = createSceneContext(engine);
+    TARGET.z = 3;
     scene.camera = createArcRotateCamera(0, 1, 5, TARGET);
     const paint = (color: ${color}): void => {
         const box = createBox(engine, 1);

@@ -17,6 +17,7 @@
 import { readShaderMaterialFact } from "./shader-material-views.js";
 import { nativeUiStyleProperty } from "./ui-style-properties.js";
 import {
+    uiCanvasSizeCpp,
     uiDatasetAttribute,
     uiDatasetValueCpp,
     uiDocumentRootCpp,
@@ -4270,7 +4271,7 @@ export class PropertyAccessLowerer {
             const engine = this.context.requireEngine(owner, expression);
             return {
                 kind: "number",
-                cpp: `bbl::ui_canvas_${property}(${engine}, ${owner.cpp})`,
+                cpp: uiCanvasSizeCpp(engine, owner.cpp, property),
                 dataType: { kind: "number" },
             };
         }

@@ -2,6 +2,8 @@ import type ts from "typescript";
 import {
     UI_IDL_ATTRIBUTES,
     UI_REFLECTED_ATTRIBUTES,
+    uiCanvasSizeCpp,
+    uiCanvasSizeWriteCpp,
     uiDatasetAttribute,
     uiDatasetValueCpp,
     uiSetAttributeCpp,
@@ -51,6 +53,21 @@ function viewOf(object: EngineOperand): "element" | "style" | "dataset" {
           : "element";
 }
 
+/**
+ * The backing dimension a canvas element's `name` is (`width`, `height`),
+ * a retained UI canvas's, as the entry compiler reads and writes it
+ * (`uiCanvasSizeCpp`); undefined for another element or property.
+ */
+function canvasBackingAxis(
+    object: EngineOperand,
+    name: string,
+): "width" | "height" | undefined {
+    return (name === "width" || name === "height") &&
+        libraryName(object.expression.type.getSymbol()) === "HTMLCanvasElement"
+        ? name
+        : undefined;
+}
+
 /** Whether a dataset view is a canvas's, whose dataset is the capture handshake. */
 function isCanvasDataset(object: EngineOperand): boolean {
     const view = unview(object.expression);
@@ -77,6 +94,12 @@ export function uiElementRead(
         (name === "classList" || name === "style" || name === "dataset")
     )
         return { cpp: object.cpp, handle: "ui-element" };
+    const backing = view === "element" && canvasBackingAxis(object, name);
+    if (backing)
+        return {
+            cpp: uiCanvasSizeCpp(engine, object.cpp, backing),
+            primitive: "number",
+        };
     if (view === "dataset") {
         if (!realm && isCanvasDataset(object))
             refuseDom(node, "A canvas's dataset is not spelled yet.");
@@ -158,6 +181,17 @@ export function uiElementWrite(store: UiElementStore): string | false {
             refused("A canvas's dataset is not spelled yet.");
         return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)), text())};`;
     }
+    const backing = view === "element" && canvasBackingAxis(object, name);
+    if (backing)
+        return `${uiCanvasSizeWriteCpp(
+            engine,
+            object.cpp,
+            backing,
+            value.asNumber?.() ??
+                refused(
+                    `A store of a value not held as a number to a canvas's ${name} is not spelled yet.`,
+                ),
+        )};`;
     if (name === "textContent" || name === "innerText")
         return [
             ...(store.styleSheet?.(engine, object.cpp) ?? []),

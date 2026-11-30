@@ -30,6 +30,7 @@ import {
     uiSetAttributeCpp,
     uiSetDeclaredAttributeCpp,
     uiSetTextCpp,
+    uiCanvasSizeWriteCpp,
     uiPrimaryCanvasCpp,
     UPDATE_WINDOW_DOCUMENT_CPP,
     WINDOW_DOCUMENT_ENGINE_CPP,
@@ -4646,9 +4647,7 @@ export class UiProjection {
         ) {
             this.context.emit({
                 kind: "expression",
-                code:
-                    `bbl::ui_canvas_set_${property}(${engine}, ${element.cpp}, ` +
-                    `${this.assignedNumber(assigned)});`,
+                code: `${uiCanvasSizeWriteCpp(engine, element.cpp, property, this.assignedNumber(assigned))};`,
             });
             return;
         }
