@@ -12,6 +12,33 @@ export const CAMERA_LIMIT_PROPERTIES = [
 ] as const;
 
 /**
+ * `setCameraLimits`' limits as the native write takes them: the present
+ * mask (a bit per limit passed, in `CAMERA_LIMIT_PROPERTIES` order) and
+ * each limit's double, `std::nullopt` for one not passed.
+ */
+export function cameraLimitsCpp(
+    limits: readonly (string | undefined)[],
+): string {
+    let present = 0;
+    const values = CAMERA_LIMIT_PROPERTIES.map((_, index) => {
+        const value = limits[index];
+        if (value === undefined) return "std::nullopt";
+        present |= 1 << index;
+        return value;
+    });
+    return `${present}u, std::array<std::optional<double>, 6>{${values.join(", ")}}`;
+}
+
+/** `setCameraLimits`' native write of `limits` (`cameraLimitsCpp`) to an ArcRotate camera. */
+export function cameraLimitsWrite(
+    engine: string,
+    camera: string,
+    limits: string,
+): string {
+    return `bbl::write_camera_limits(${engine}, ${camera}, ${limits})`;
+}
+
+/**
  * A call to the generated camera scalar setter, which versions the camera
  * on a changed value. `qualified` spells it from outside namespace `bbl`.
  */

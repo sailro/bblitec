@@ -175,7 +175,8 @@ export interface EngineReach {
 type Reached =
     | { readonly kind: "engine" }
     | { readonly kind: "scene"; readonly value: Value; camera?: Reached }
-    | { readonly kind: "camera" }
+    /** A camera, by the factory that made it. */
+    | { readonly kind: "camera"; readonly factory: string }
     | { readonly kind: "light"; readonly value: Value }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     | { readonly kind: "material"; readonly value: Value }
@@ -593,7 +594,7 @@ export function engineReach(
             case "createArcRotateCamera":
             case "createFreeCamera":
             case "createDefaultCamera":
-                return { kind: "camera" };
+                return { kind: "camera", factory: name };
             case "loadGltf": {
                 if (features.has("loader:gltf-cameras"))
                     refuse(
@@ -658,6 +659,32 @@ export function engineReach(
             case "setSubtreeVisible":
                 subtreeVisible(call);
                 return undefined;
+            // An ArcRotate camera's limits, each a number; a limit typed
+            // optional (the entry compiler's nullable arm) is not spelled.
+            case "setCameraLimits": {
+                const [camera] = args;
+                if (
+                    camera?.kind === "camera" &&
+                    camera.factory === "createFreeCamera"
+                )
+                    refuse(
+                        call.node,
+                        "setCameraLimits requires an ArcRotateCamera.",
+                    );
+                const limits = argument(call, 1);
+                const fields = limits && unview(limits);
+                if (fields?.kind === "object")
+                    for (const field of fields.fields)
+                        if (
+                            generationValue(field) !== undefined &&
+                            !holdsOnly(field.type, ["number"])
+                        )
+                            refuse(
+                                field.node,
+                                "A camera limit is reached as a number only.",
+                            );
+                return undefined;
+            }
             // The group operations the engine spells for a glTF group; a
             // property group shares its pinned type, and its manager
             // drives it.

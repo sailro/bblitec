@@ -13,6 +13,11 @@ import type { EngineObjectKind } from "./compiler/data-types/handles.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
 import { solidTextureFileCpp } from "./compiler/pbr-texture-slots.js";
 import {
+    CAMERA_LIMIT_PROPERTIES,
+    cameraLimitsCpp,
+    cameraLimitsWrite,
+} from "./compiler/camera-setters.js";
+import {
     billboardSystemDefaults,
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
@@ -1081,6 +1086,31 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [camera, , scene]) =>
             attachControlCpp(engine, camera ?? "", scene ?? ""),
+        synchronous: true,
+    },
+    /** Its limits' types are the engine reach's to check: each a number. */
+    setCameraLimits: {
+        features: ["camera:arc-rotate"],
+        parameters: [
+            handle("camera"),
+            {
+                kind: "bag",
+                spell: (limits) => {
+                    if (!limits.names || !limits.field)
+                        return limits.fail(
+                            "setCameraLimits takes its limits as an object literal.",
+                        );
+                    const field = limits.field;
+                    return cameraLimitsCpp(
+                        CAMERA_LIMIT_PROPERTIES.map((name) => field(name)?.cpp),
+                    );
+                },
+            },
+            handle("scene"),
+        ],
+        required: 2,
+        spell: (engine, [camera, limits]) =>
+            cameraLimitsWrite(engine, camera ?? "", limits ?? ""),
         synchronous: true,
     },
     attachFreeControl: {

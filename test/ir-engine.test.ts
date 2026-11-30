@@ -853,7 +853,9 @@ main().catch(console.error);
 });
 
 test("reaches loadBabylon through the entry compiler's load and refuses an option it does not take", () => {
-    const program = (options: string) => `import { addToScene, createEngine, createSceneContext, loadBabylon, registerScene, startEngine } from "babylon-lite";
+    const program = (
+        options: string,
+    ) => `import { addToScene, createEngine, createSceneContext, loadBabylon, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -876,6 +878,31 @@ main().catch(console.error);
                 fileName: "load-babylon-max.ts",
             }),
         /maxMeshes truncates/,
+    );
+});
+
+test("writes an ArcRotate camera's limits through the shared native write", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, setCameraLimits, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const span = 2;
+    setCameraLimits(camera, { upperBetaLimit: 1.5, lowerRadiusLimit: span * 2 }, scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "camera-limits.ts" },
+    );
+    // upperBetaLimit is bit 3, lowerRadiusLimit bit 4.
+    assert.match(
+        cpp,
+        /bbl::write_camera_limits\(\w+, \w+, 24u, std::array<std::optional<double>, 6>\{std::nullopt, std::nullopt, std::nullopt, 1\.5, .+, std::nullopt\}\)/,
     );
 });
 
