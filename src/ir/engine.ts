@@ -1,7 +1,12 @@
 import type ts from "typescript";
 import { engineOperation } from "../engine-operations.js";
 import { opensCanvasReadyGate } from "../compiler/ui-operations.js";
-import { libraryName } from "../compiler/symbols.js";
+import { CompilerSymbols, libraryName } from "../compiler/symbols.js";
+import { unwrapExpression } from "../compiler/syntax.js";
+import {
+    implicitEngineCanvasIds,
+    type PrimaryCanvasContext,
+} from "../compiler/browser-erasure.js";
 import { PINNED_PACKAGE } from "./frontend.js";
 import type {
     IrArgument,
@@ -56,9 +61,8 @@ export interface EngineFacts {
     /** The canvas lookups and instrumentation writes the stage erased. */
     readonly erasedBrowser: readonly ts.Node[];
     /**
-     * A realm program's primary canvas ids: those of the
-     * `document.getElementById` lookups whose element `createEngine`
-     * renders into, which the realm main creates in the window document
+     * A realm program's primary canvas ids (`implicitEngineCanvasIds`):
+     * the engine canvas the realm main creates in the window document
      * before the entry runs. At most one; none outside a realm.
      */
     readonly primaryCanvasIds: readonly string[];
@@ -78,6 +82,7 @@ export interface EngineFacts {
 export function engineStage(
     program: IrProgram,
     checker: ts.TypeChecker,
+    canvas: PrimaryCanvasContext,
 ): EngineFacts {
     let engine = false;
     for (const fn of program.functions)
@@ -110,7 +115,11 @@ export function engineStage(
         realm,
         settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
         erasedBrowser: eraseBrowserHost(program, checker, realm, canvases),
-        primaryCanvasIds: realm ? primaryCanvasIds(program) : [],
+        primaryCanvasIds: realm
+            ? implicitEngineCanvasIds(canvas, new Set(), (message) =>
+                  refuse(canvas.sourceFile, message),
+              )
+            : [],
         canvasReadyGate: realm && writesCanvasReady(program, canvases),
         engineLocal: engineLocal(program),
     };
@@ -866,61 +875,23 @@ function canvasLocals(program: IrProgram): Set<IrLocal> {
 }
 
 /**
- * The ids of the `document.getElementById` lookups whose element
- * `createEngine` renders into, through the locals never reassigned that
- * hold it; refuses an id generation does not know, a canvas found any
- * other way, and more than one id.
+ * What the engine canvas ids read of an IR program (`engineCanvasIds`):
+ * its files and their symbols; the IR pipeline takes no host page.
  */
-function primaryCanvasIds(program: IrProgram): string[] {
-    const ids = new Set<string>();
-    const lookup = (value: IrExpression): void => {
-        const read = unview(value);
-        const initializer =
-            read.kind === "local"
-                ? localInitializers.get(read.local)
-                : undefined;
-        if (initializer) return lookup(initializer);
-        const id =
-            read.kind === "call" &&
-            read.callee.kind === "intrinsic" &&
-            DOCUMENT_ID_LOOKUPS.includes(read.callee.name)
-                ? read.arguments[0]
-                : undefined;
-        if (!id || id.spread)
-            return refuse(
-                value.node,
-                "A realm program's engine canvas is reached as a document.getElementById lookup only.",
-            );
-        const known = generationValue(id.value);
-        if (typeof known !== "string")
-            return refuse(
-                id.value.node,
-                "A realm program's engine canvas is found by an id generation knows only.",
-            );
-        ids.add(known);
+export function irPrimaryCanvasContext(
+    program: ts.Program,
+    checker: ts.TypeChecker,
+    sourceFile: ts.SourceFile,
+): PrimaryCanvasContext {
+    return {
+        checker,
+        sourceFile,
+        sourceFiles: () => program.getSourceFiles(),
+        symbols: new CompilerSymbols(checker),
+        unwrap: unwrapExpression,
+        options: {},
     };
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (engineCallName(expression) !== "createEngine") return;
-            const canvas =
-                expression.kind === "call"
-                    ? expression.arguments[0]
-                    : undefined;
-            if (canvas && !canvas.spread) lookup(canvas.value);
-        });
-    if (ids.size > 1)
-        refuse(
-            program.entry.declaration,
-            "Multiple implicit engine canvases require explicit host elements.",
-        );
-    return [...ids];
 }
-
-/** The library lookups that find a document element by its id. */
-const DOCUMENT_ID_LOOKUPS: readonly string[] = [
-    "document.getElementById",
-    "Document.prototype.getElementById",
-];
 
 /** Whether the program writes a canvas's `dataset.ready`. */
 function writesCanvasReady(

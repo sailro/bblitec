@@ -30,7 +30,11 @@ import {
     type EngineEmissionOptions,
 } from "./emit-engine.js";
 import { engineReach } from "./engine-reach.js";
-import { engineStage, type EngineFacts } from "./engine.js";
+import {
+    engineStage,
+    irPrimaryCanvasContext,
+    type EngineFacts,
+} from "./engine.js";
 import { lowerProgram } from "./frontend.js";
 import type {
     IrExpression,
@@ -139,7 +143,13 @@ function lowerIr(
 ): IrCompilation {
     const fileName = entryFileName(options);
     // What generation knows of the browser host and the engine.
-    const facts = refusalOrigin("engine", () => engineStage(ir, checker));
+    const facts = refusalOrigin("engine", () =>
+        engineStage(
+            ir,
+            checker,
+            irPrimaryCanvasContext(program, checker, sourceFile),
+        ),
+    );
     const resolved = entryOptions(options, fileName);
     const reach = refusalOrigin("engine", () =>
         engineReach(ir, facts, sourceFile, resolved, checker, program),

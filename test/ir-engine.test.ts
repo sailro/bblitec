@@ -7,7 +7,11 @@ import { CompileError } from "../src/compiler/compile-error.js";
 import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
-import { engineCallName, engineStage } from "../src/ir/engine.js";
+import {
+    engineCallName,
+    engineStage,
+    irPrimaryCanvasContext,
+} from "../src/ir/engine.js";
 import {
     engineEmission,
     type EngineEmission,
@@ -67,7 +71,11 @@ function staged(source: string): {
         "ir-engine.ts",
     );
     const ir = lowerProgram(program, checker, sourceFile);
-    const facts = engineStage(ir, checker);
+    const facts = engineStage(
+        ir,
+        checker,
+        irPrimaryCanvasContext(program, checker, sourceFile),
+    );
     return { ir, checker, facts, dump: printProgram(ir, checker) };
 }
 
@@ -712,7 +720,7 @@ main().catch(console.error);
         assert.ok(lowered.parts.features.has(feature), feature);
 });
 
-test("refuses a realm program's engine canvas found other than by one known id", () => {
+test("finds a realm program's engine canvas as the entry compiler does", () => {
     const realm = (
         lookup: string,
     ) => `import { createEngine, startEngine } from "babylon-lite";
@@ -723,24 +731,24 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `;
-    for (const [lookup, message] of [
-        [
-            `const id = String(Math.random()); const engine = await createEngine(document.getElementById(id) as HTMLCanvasElement);`,
-            /found by an id generation knows only/,
-        ],
-        [
+    // A bare canvas query selects the host's own canvas.
+    const bare = lowerIrSource(
+        realm(
             `const engine = await createEngine(document.querySelector("canvas") as HTMLCanvasElement);`,
-            /document\.getElementById lookup only/,
-        ],
-        [
-            `const engine = await createEngine(document.getElementById("a") as HTMLCanvasElement); await createEngine(document.getElementById("b") as HTMLCanvasElement);`,
-            /Multiple implicit engine canvases/,
-        ],
-    ] as const)
-        assert.throws(
-            () => lowerIrSource(realm(lookup), { fileName: "realm-lookup.ts" }),
-            message,
-        );
+        ),
+        { fileName: "realm-bare-canvas.ts" },
+    );
+    assert.deepEqual(bare.facts.primaryCanvasIds, ["renderCanvas"]);
+    assert.throws(
+        () =>
+            lowerIrSource(
+                realm(
+                    `const engine = await createEngine(document.getElementById("a") as HTMLCanvasElement); await createEngine(document.getElementById("b") as HTMLCanvasElement);`,
+                ),
+                { fileName: "realm-two-canvases.ts" },
+            ),
+        /Multiple implicit engine canvases/,
+    );
 });
 
 test("constructs out of run order through the run-time consequences both pipelines share", () => {
