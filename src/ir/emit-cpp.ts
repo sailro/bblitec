@@ -814,19 +814,27 @@ class ProgramEmitter {
                 },
             };
         }
-        const spelled = this.spell(expression, scope);
+        // Spelled once, where engine emission spells the operand: one it reads
+        // only at generation (a pinned constant's name) refuses nothing.
+        let spelledOnce: Spelled | undefined;
+        const spelledValue = (): Spelled =>
+            (spelledOnce ??= this.spell(expression, scope));
         const handle = this.engineTypeOf(expression);
         if (!handle)
             return {
-                cpp: spelled.cpp,
+                get cpp() {
+                    return spelledValue().cpp;
+                },
                 expression,
                 // An array value read lane by lane: bound once, before the call.
-                ...(bindings && spelled.held === "value"
+                ...(bindings
                     ? {
                           lanes: (
                               count: number,
                               check?: (size: string) => string,
                           ) => {
+                              const spelled = spelledValue();
+                              if (spelled.held !== "value") return undefined;
                               const tuple = this.temporary();
                               bindings.push({
                                   expression,
@@ -859,6 +867,7 @@ class ProgramEmitter {
                 expression,
                 handle,
             };
+        const spelled = spelledValue();
         const cpp = this.convert(
             spelled.cpp,
             spelled.held,
@@ -875,15 +884,17 @@ class ProgramEmitter {
 
     /**
      * The engine object an expression is: its handle as storage holds it,
-     * or, held in a dynamic place, the one its checked type is under any
-     * type assertion (storage's `engineHandleKind`), which a read unboxes
-     * checked.
+     * or, held in a dynamic place, the one its type names (storage's
+     * `engineHandleKind`), which a read unboxes checked: a type assertion's
+     * (`scene.camera as FreeCamera`, where the read's own type is a union),
+     * else the type under it.
      */
     private engineTypeOf(
         expression: IrExpression,
     ): EngineObjectKind | undefined {
         return (
             handleOf(held(this.storage.representation(expression))) ??
+            engineHandleKind(expression.type) ??
             engineHandleKind(unview(expression).type)
         );
     }

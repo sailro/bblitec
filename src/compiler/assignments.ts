@@ -14,6 +14,12 @@ import { refuseRealmHostWrite } from "./host-globals.js";
 import { shadowCasterMaterialWrite } from "./shadow-caster-material.js";
 import { emitEngineRenderFunctionWrite } from "./engine-render-function.js";
 import {
+    SCENE_IMAGE_PROCESSING_PROPERTIES,
+    sceneImageProcessingNumberPlace,
+    sceneToneMappingCpp,
+    sceneToneMappingEnabledCpp,
+} from "./scene-image-processing.js";
+import {
     compositeScalarAccessors,
     compositeScalarFunction,
 } from "../lowering/post-process-accessors.js";
@@ -1866,14 +1872,7 @@ export function emitPropertyAssignment(
         const scene = context.bindings.lookup(left.expression.expression);
         context.expectKind(scene, "scene", left.expression.expression);
         const property = left.name.text;
-        if (
-            ![
-                "exposure",
-                "contrast",
-                "toneMapping",
-                "toneMappingEnabled",
-            ].includes(property)
-        ) {
+        if (!SCENE_IMAGE_PROCESSING_PROPERTIES.includes(property)) {
             context.fail(
                 left.name,
                 `Unsupported image-processing property '${property}'.`,
@@ -1907,7 +1906,7 @@ export function emitPropertyAssignment(
             );
             context.emit({
                 kind: "expression",
-                code: `${scene.cpp}.environment.tone_mapping = ${stringLiteral(value.staticString)};`,
+                code: sceneToneMappingCpp(scene.cpp, value.staticString),
             });
             return;
         }
@@ -1920,7 +1919,10 @@ export function emitPropertyAssignment(
             context.sceneManifest.recordToneMappingEnabledMutation();
             context.emit({
                 kind: "expression",
-                code: `${scene.cpp}.environment.tone_mapping_enabled = ${context.compileBoolean(expression.right)};`,
+                code: sceneToneMappingEnabledCpp(
+                    scene.cpp,
+                    context.compileBoolean(expression.right),
+                ),
             });
             return;
         }
@@ -1931,7 +1933,7 @@ export function emitPropertyAssignment(
         );
         context.emit({
             kind: "expression",
-            code: `${numericFieldStore(context, `${scene.cpp}.environment.${property}`, operator, expression.right, "float")};`,
+            code: `${numericFieldStore(context, sceneImageProcessingNumberPlace(scene.cpp, property), operator, expression.right, "float")};`,
         });
         return;
     }

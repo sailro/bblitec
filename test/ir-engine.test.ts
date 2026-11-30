@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
 import { compileSource } from "../src/compiler.js";
 import { CompileError } from "../src/compiler/compile-error.js";
@@ -1124,4 +1125,225 @@ main().catch(console.error);
             error instanceof CompileError &&
             error.detail === "A callback is not spelled yet.",
     );
+});
+
+test("folds a module-relative asset helper's call against import.meta.url to the package path", () => {
+    const { ir, dump } =
+        staged(`import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+function demoAssetUrl(path: string, moduleUrl: string): string {
+    const url = new URL(path, moduleUrl);
+    url.pathname = url.pathname.replace("/lite/bundle/demos/", "/bundle/demos/");
+    return url.href;
+}
+const base = import.meta.url;
+const MODEL = demoAssetUrl("./models/ship.glb", base);
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    console.log(MODEL, demoAssetUrl("https://example.com/a.png", import.meta.url), demoAssetUrl("./b.png", "https://other.invalid/"));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+export {};
+`);
+    for (const pattern of [
+        // Through a local declared with import.meta.url, as the entry compiler's binding.
+        /declare MODEL#\d+ = constant\("\/models\/ship\.glb"\)/,
+        // An absolute URL is itself.
+        /constant\("https:\/\/example\.com\/a\.png"\)/,
+        // Against another base, the call stays.
+        /call\(function\(demoAssetUrl@\d+\), constant\("\.\/b\.png"\), constant\("https:\/\/other\.invalid\/"\)\)/,
+    ])
+        assert.match(dump, pattern);
+    assert.ok(ir.functions.some((fn) => fn.name === "demoAssetUrl"));
+    // Where every call folds, no call reaches the helper: it is absorbed, so
+    // emission spells none of its body (`new URL`).
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+function demoAssetUrl(path: string, moduleUrl: string): string {
+    const url = new URL(path, moduleUrl);
+    return url.href;
+}
+const MODEL = demoAssetUrl("./models/ship.glb", import.meta.url);
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    console.log(MODEL);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+export {};
+`,
+        { fileName: "asset-fold.ts" },
+    );
+    assert.ok(cpp.includes('"/models/ship.glb"'), cpp);
+    assert.ok(!cpp.includes("demoAssetUrl"), cpp);
+});
+
+test("reads a parameter as the argument every call site passes, as the entry compiler's inlined call does", () => {
+    const program = (
+        calls: string,
+    ) => `import { addToScene, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+function addBox(engine: Parameters<typeof createBox>[0], scene: ReturnType<typeof createSceneContext>, size: number): void {
+    addToScene(scene, createBox(engine, { size }));
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+${calls}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        program("    addBox(engine, scene, 2);\n    addBox(engine, scene, 2);"),
+        { fileName: "parameter-argument.ts" },
+    );
+    assert.match(cpp, /bbl::BoxOptions\{2\.0f, 2\.0f, 2\.0f\}/);
+    // Call sites passing different values leave the parameter a run-time one.
+    assert.throws(
+        () =>
+            compileIrSource(
+                program(
+                    "    addBox(engine, scene, 2);\n    addBox(engine, scene, 3);",
+                ),
+                { fileName: "parameter-arguments.ts" },
+            ),
+        /generation knows/,
+    );
+});
+
+test("folds a module-relative asset through a parameter only where every call site passes import.meta.url", () => {
+    const program = (
+        calls: string,
+    ) => `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+function demoAssetUrl(path: string, moduleUrl: string): string {
+    const url = new URL(path, moduleUrl);
+    return url.href;
+}
+function configure(moduleUrl: string): void {
+    const base = demoAssetUrl("./", moduleUrl);
+    console.log(base);
+}
+${calls}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+export {};
+`;
+    assert.match(
+        staged(program("configure(import.meta.url);")).dump,
+        /declare base#\d+ = constant\("\/"\)/,
+    );
+    // A string equal to the module URL is not one: provenance, not value;
+    // and a parameter no call site passes is not one either.
+    for (const calls of [
+        `configure(import.meta.url);\nconfigure(${JSON.stringify(nativeModuleUrl)});`,
+        "",
+    ])
+        assert.doesNotMatch(
+            staged(program(calls)).dump,
+            /declare base#\d+ = constant/,
+        );
+});
+
+test("unboxes an engine operand under a type assertion by the asserted type, checked", () => {
+    // `scene.camera` is a union (`Camera | null`) set by no store of the
+    // program: the assertion names the handle the native call takes.
+    const { cpp } = compileIrSource(
+        `import { attachFreeControl, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import type { FreeCamera } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    attachFreeControl(scene.camera as FreeCamera, canvas, scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "asserted-camera.ts" },
+    );
+    assert.ok(
+        cpp.includes(
+            'bbl::attach_free_control(l1_engine, bbl::ir::unbox_engine<bbl::CameraHandle>(bbl::ir::box_engine(l2_scene.camera), "a camera"), l2_scene)',
+        ),
+        cpp,
+    );
+});
+
+test("stores a scene's image processing as the entry compiler does", () => {
+    const source = (
+        store: string,
+    ) => `import { createEngine, createSceneContext, registerScene, startEngine, StandardToneMapping } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    ${store}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source(`scene.imageProcessing.toneMappingEnabled = false;
+    scene.imageProcessing.exposure = 0.85;
+    scene.imageProcessing.contrast = 1.15;
+    scene.imageProcessing.toneMapping = StandardToneMapping;`),
+        { fileName: "image-processing.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        "l2_scene.environment.tone_mapping_enabled = false;",
+        "l2_scene.environment.exposure = 0.85f;",
+        "l2_scene.environment.contrast = 1.15f;",
+        'l2_scene.environment.tone_mapping = "StandardToneMapping";',
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
+    for (const [store, detail] of [
+        [
+            "scene.imageProcessing.toneMappingEnabled = Math.random() > 2;",
+            "imageProcessing.toneMappingEnabled takes a boolean generation knows here.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(store), {
+                    fileName: "image-processing.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
 });

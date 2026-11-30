@@ -115,6 +115,36 @@ export function pixelsTextureOptionFields(
     ];
 }
 
+/**
+ * The options a pixels factory call named, each as its pinned literal
+ * (`srgb` as "true" or "false"), from the values generation knows of
+ * them: a string, or `srgb`'s boolean; refuses any other.
+ */
+export function pixelsTextureNamedOptions(
+    options: readonly (readonly [string, string | boolean | undefined])[],
+    fail: (message: string) => never,
+    factory: PixelsTextureFactory,
+): Record<string, string> {
+    const named: Record<string, string> = {};
+    for (const [field, value] of options) {
+        if (field === "srgb") {
+            if (typeof value !== "boolean")
+                fail(`${factory} srgb must be a boolean literal.`);
+            named[field] = value ? "true" : "false";
+            continue;
+        }
+        if (!pixelsTextureOptionFields(factory).includes(field))
+            fail(
+                `${factory} '${field}' is not lowered; ` +
+                    "the reached slice is its sampler and sRGB options.",
+            );
+        if (typeof value !== "string")
+            fail(`${factory} ${field} is one of the pinned string literals.`);
+        named[field] = value;
+    }
+    return named;
+}
+
 export const pixelsTexture2DOptionFields: readonly string[] =
     pixelsTextureOptionFields("createTexture2DFromPixels");
 

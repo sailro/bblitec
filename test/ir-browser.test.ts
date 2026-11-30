@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
 import { RefusalInventory } from "../src/ir/inventory.js";
@@ -449,8 +451,7 @@ test("folds the page's query at generation in the engine stage, as the entry com
     const shouldFreeze = params.has("freeze");
     const seekTimeParam = parseFloat(params.get("seekTime") || "");
     const missing = params.get("missing");
-    const literal = new URLSearchParams("a=1").get("a");
-    console.log(shouldFreeze, seekTimeParam, missing, literal);`),
+    console.log(shouldFreeze, seekTimeParam, missing);`),
         { fileName: "search-fold.ts", search: "?seekTime=1.5&freeze" },
     );
     // The reads are their values, the query objects never built.
@@ -459,19 +460,106 @@ test("folds the page's query at generation in the engine stage, as the entry com
         /bool \w+shouldFreeze = true;/,
         /double \w+seekTimeParam = 1\.5;/,
         /\w+missing = bbl::ir::Value\(bbl::js::Null\{\}\);/,
-        /\w+literal = [^;]*"1"/,
     ])
         assert.match(cpp, pattern);
-    // A query object read otherwise is built at run time, which the IR
+    // A query object read otherwise, or a read whose receiver runs code
+    // (`hasEffects`: a construction), is built at run time, which the IR
     // does not spell yet.
+    for (const read of [
+        `    const params = new URLSearchParams(location.search);
+    console.log(params.toString());`,
+        `    const literal = new URLSearchParams("a=1").get("a");
+    console.log(literal);`,
+    ])
+        assert.throws(
+            () =>
+                compileIrSource(engineProgram(read), {
+                    fileName: "search-runtime.ts",
+                    search: "?a=1",
+                }),
+            (error: unknown) =>
+                error instanceof IrRefusal &&
+                /URLSearchParams/.test(error.message),
+        );
+});
+
+test("erases a browser-only helper call as the entry compiler does, with its result's method calls", () => {
+    const directory = resolve("artifacts/ir-browser-helpers");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+        join(directory, "progress.ts"),
+        `export interface Handle { done(): void }
+function label(bytes: number): string { return (bytes / 1048576).toFixed(1) + " MB"; }
+export function installProgress(canvas: HTMLElement, options: { estimatedBytes?: number } = {}): Handle {
+    const original = globalThis.fetch;
+    globalThis.fetch = async (input, init) => original.call(globalThis, input, init);
+    canvas.dataset.loadingSize = label(options.estimatedBytes ?? 0);
+    return {
+        done(): void {
+            globalThis.fetch = original;
+            canvas.dataset.progress = "100";
+        },
+    };
+}
+`,
+    );
+    const entry = (
+        read: string,
+    ) => `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import { installProgress } from "./progress.js";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const progress = installProgress(canvas, { estimatedBytes: 1_900_000 });
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    ${read}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(entry("progress.done();"), {
+        fileName: join(directory, "entry.ts"),
+    });
+    assert.doesNotMatch(cpp, /installProgress|fetch|loadingSize|toFixed/);
+    // The adaptations count the call and the method call erased, and the
+    // canvas lookup, as the entry compiler's do.
+    assert.match(
+        manifest.adaptations.find(
+            (adaptation) => adaptation.id === "browser-setup-erasure",
+        )?.sourceSemantics ?? "",
+        /^3 DOM/,
+    );
+    // Any other read of the erased result refuses.
     assert.throws(
         () =>
-            compileIrSource(
-                engineProgram(`    const params = new URLSearchParams(location.search);
-    console.log(params.toString());`),
-                { fileName: "search-runtime.ts", search: "?a=1" },
-            ),
+            compileIrSource(entry("console.log(progress);"), {
+                fileName: join(directory, "entry-read.ts"),
+            }),
         (error: unknown) =>
-            error instanceof IrRefusal && /URLSearchParams/.test(error.message),
+            error instanceof IrRefusal &&
+            error.message.includes(
+                "a read of an erased browser helper's result",
+            ),
     );
+});
+
+test("runs an engine program's window timers on the engine's queues, as its global ones", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    let ticks = 0;
+    window.setTimeout(() => {
+        ticks++;
+    }, 0);
+    const id = window.setTimeout(() => {
+        ticks++;
+    }, 16);
+    window.clearTimeout(id);`),
+        { fileName: "engine-window-timers.ts" },
+    );
+    assert.match(cpp, /bbl::defer_callback\(/);
+    assert.match(cpp, /bbl::set_timeout\(/);
+    assert.match(cpp, /bbl::clear_timeout\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::set_timer/);
 });

@@ -5,6 +5,7 @@ import {
 } from "../compiler/analysis-walk.js";
 import { isStaticMember } from "../compiler/class-members.js";
 import { nativeModuleUrl } from "../compiler/deployment.js";
+import { isImportMetaUrlSyntax } from "../compiler/module-relative-assets.js";
 import {
     IrRefusal,
     refusalUnit,
@@ -78,6 +79,7 @@ import {
     type PatternSlot,
 } from "../compiler/syntax.js";
 import { isRuntimeImport } from "../module-imports.js";
+import { BrowserHelperErasure } from "./browser-helpers.js";
 import type {
     IrAccessor,
     IrArgument,
@@ -256,6 +258,8 @@ class Frontend {
     private nextLabel = 0;
     private nextLocal = 0;
     private current!: FunctionState;
+    /** The browser-only helper calls lowered to nothing, as the entry compiler erases them. */
+    private browserHelpers!: BrowserHelperErasure;
 
     public constructor(
         private readonly program: ts.Program,
@@ -264,6 +268,11 @@ class Frontend {
 
     public lower(entry: ts.SourceFile): IrProgram {
         const modules = this.moduleOrder(entry);
+        this.browserHelpers = new BrowserHelperErasure(
+            this.checker,
+            this.program,
+            modules,
+        );
         for (const file of modules) this.findFunctionValues(file);
         const state = this.state(
             this.shell("entry", entry, {
@@ -301,6 +310,7 @@ class Frontend {
             functions: this.functions,
             classes: this.classes,
             layouts: this.layouts,
+            erasedBrowser: this.browserHelpers.erased,
         };
     }
 
@@ -659,7 +669,8 @@ class Frontend {
             if (
                 !ts.isFunctionDeclaration(statement) ||
                 !statement.body ||
-                hasDeclareModifier(statement)
+                hasDeclareModifier(statement) ||
+                this.browserHelpers.erasesFunction(statement)
             )
                 continue;
             const fn = this.functionOf(statement);
@@ -833,6 +844,7 @@ class Frontend {
         expression: ts.Expression,
         out: IrStatement[],
     ): void {
+        if (this.browserHelpers.erasesStatement(expression)) return;
         const assignment = unwrapExpression(expression);
         if (
             ts.isBinaryExpression(assignment) &&
@@ -855,6 +867,13 @@ class Frontend {
     ): void {
         const scoped = isBlockScopedVariable(list);
         for (const declaration of list.declarations) {
+            if (
+                this.browserHelpers.erasesResult(
+                    declaration,
+                    (node, construct) => this.fail(node, construct),
+                )
+            )
+                continue;
             const value = declaration.initializer
                 ? (this.boundClass(declaration, out) ??
                   this.expression(declaration.initializer))
@@ -2342,6 +2361,8 @@ class Frontend {
     }
 
     private identifier(node: ts.Identifier): IrExpression {
+        if (this.browserHelpers.readsErasedResult(node))
+            this.fail(node, "a read of an erased browser helper's result");
         if (absentLiteral(this.checker, node) === "undefined")
             return this.constant(node, undefined);
         const symbol = valueSymbolOf(this.checker, node);
@@ -2639,12 +2660,7 @@ class Frontend {
         if (enumValue !== undefined) return this.constant(node, enumValue);
         // `import.meta.url`: natively a module's URL is the package's public
         // root, as the entry compiler reads it (`nativeModuleUrl`).
-        if (
-            ts.isPropertyAccessExpression(node) &&
-            ts.isMetaProperty(node.expression) &&
-            node.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
-            node.name.text === "url"
-        )
+        if (isImportMetaUrlSyntax(node))
             return this.constant(node, nativeModuleUrl);
         const math = mathConstantAccess(node, globals, members);
         if (math) return this.constant(node, math.value);
@@ -2654,7 +2670,8 @@ class Frontend {
         if (library)
             return this.at(node, {
                 kind: "global",
-                name: `${library.owner}.${library.name}`,
+                // A member of the global object is the global it names.
+                name: globals(node) ?? `${library.owner}.${library.name}`,
             });
         const member = members(node);
         const irClass = this.namedClass(node.expression);
@@ -2933,7 +2950,11 @@ class Frontend {
             return {
                 callee: {
                     kind: "intrinsic",
-                    name: `${statics.owner}.${statics.name}`,
+                    // A member of the global object (`window.setTimeout`)
+                    // is the global it names (`libraryGlobal`).
+                    name:
+                        libraryGlobal(this.checker, callee) ??
+                        `${statics.owner}.${statics.name}`,
                     optional: false,
                 },
                 optional: false,

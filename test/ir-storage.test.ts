@@ -217,6 +217,7 @@ test("layouts flow through parameters, fields, array elements and callbacks", ()
             functions: [entry, reader, mapper],
             classes: [],
             layouts: [layoutA, layoutB, layoutHolder],
+            erasedBrowser: [],
         },
         checker,
     );

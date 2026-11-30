@@ -26,6 +26,12 @@ export interface IrProgram {
     readonly classes: readonly IrClass[];
     /** Every object layout a creation site defines: literals, classes, closures' environments. */
     readonly layouts: readonly IrLayout[];
+    /**
+     * The browser expressions the frontend lowered to nothing (an erased
+     * browser helper's call, its result's method calls), which the
+     * adaptations count as the entry compiler's do.
+     */
+    readonly erasedBrowser: readonly ts.Node[];
 }
 
 /**

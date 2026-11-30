@@ -32,7 +32,7 @@ import {
 import { retainedOptions, emitPresentOption } from "./retained-options.js";
 import {
     addressModeCppByPin,
-    pixelsTextureOptionFields,
+    pixelsTextureNamedOptions,
     pixelsTextureOptionsCpp,
     textureFilterCppByPin,
     type PixelsTextureFactory,
@@ -365,46 +365,36 @@ function pixelsSamplerOptions(
     context: SpriteIntrinsicContext,
     expression: ts.Expression | undefined,
     factory: PixelsTextureFactory,
-): { cpp: string; named: Record<string, string> } {
+): { cpp: string; options?: string; named: Record<string, string> } {
     if (!expression) {
         return { cpp: "", named: {} };
     }
     const options = optionsRecord(context, expression, factory);
-    const named: Record<string, string> = {};
-    for (const [field, value] of Object.entries(
-        options?.recordProperties ?? {},
-    )) {
-        if (field === "srgb") {
-            if (value.kind !== "boolean" || value.staticBoolean === undefined) {
-                context.fail(
-                    expression,
-                    `${factory} srgb must be a boolean literal.`,
-                );
-            }
-            named[field] = value.staticBoolean ? "true" : "false";
-            continue;
-        }
-        if (!pixelsTextureOptionFields(factory).includes(field)) {
-            context.fail(
-                expression,
-                `${factory} '${field}' is not lowered; ` +
-                    "the reached slice is its sampler and sRGB options.",
-            );
-        }
-        if (value.staticString === undefined) {
-            context.fail(
-                expression,
-                `${factory} ${field} is one of the pinned string literals.`,
-            );
-        }
-        named[field] = value.staticString;
-    }
+    const named = pixelsTextureNamedOptions(
+        Object.entries(options?.recordProperties ?? {}).map(
+            ([field, value]) =>
+                [
+                    field,
+                    field === "srgb"
+                        ? value.kind === "boolean"
+                            ? value.staticBoolean
+                            : undefined
+                        : value.staticString,
+                ] as const,
+        ),
+        (message) => context.fail(expression, message),
+        factory,
+    );
     const cpp = pixelsTextureOptionsCpp(
         named,
         (message) => context.fail(expression, message),
         factory,
     );
-    return { cpp: cpp ? `, ${cpp}` : "", named };
+    return {
+        cpp: cpp ? `, ${cpp}` : "",
+        ...(cpp ? { options: cpp } : {}),
+        named,
+    };
 }
 
 /**
@@ -414,7 +404,7 @@ function pixelsSamplerOptions(
  * that pair is what `writeInstance` branches on: the add arm turns an unnamed
  * field into its documented default and the update arm turns it into the
  * value already in the slot. So the two entry points read the same options
- * here rather than each resolving defaults its own way — which they cannot
+ * here rather than each resolving defaults its own way - which they cannot
  * do, since only the native writer can see the previous instance.
  *
  * `positionPx` is the one field the two disagree about: `addSprite2DIndex`
@@ -490,8 +480,8 @@ function sprite2DPropsCpp(
  * for one it keeps as a number.
  *
  * A tuple written in place is already a list of compiled values. One that
- * arrives from the plain-data model — `color: getGridTint(index)` returns a
- * `Tuple<4>` — is a single native expression instead, so it binds to a local
+ * arrives from the plain-data model - `color: getGridTint(index)` returns a
+ * `Tuple<4>` - is a single native expression instead, so it binds to a local
  * first: reading four components must not call the function four times.
  */
 function tupleOption(
@@ -1958,7 +1948,12 @@ function compileCreateTexture2DFromPixels(
     context: SpriteIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    context.expectArgumentCount(call, 4, 5);
+    const operation = ENGINE_OPERATIONS.createTexture2DFromPixels;
+    context.expectArgumentCount(
+        call,
+        operation.required,
+        operation.parameters.length,
+    );
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));
     const pixels = pixelsData(context, call, "createTexture2DFromPixels");
@@ -1978,14 +1973,18 @@ function compileCreateTexture2DFromPixels(
         staticNumberValue(context, argumentAt(call, 2)),
         staticNumberValue(context, argumentAt(call, 3)),
     ];
-    context.reachFeature("texture:pixels", call);
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "texture",
         textureStorage: "pixels",
-        cpp:
-            `bbl::create_texture_2d_from_pixels(${engine.cpp}, ` +
-            `${pixels.cpp}, ${width}, ${height}` +
-            `${sampler.cpp})`,
+        cpp: operation.spell(engine.cpp, [
+            engine.cpp,
+            pixels.cpp,
+            width,
+            height,
+            sampler.options,
+        ]),
         engineCpp: engine.engineCpp ?? engine.cpp,
         // A node-particle system's texture is assigned in scene
         // code, and the bake driver has to build the same one to

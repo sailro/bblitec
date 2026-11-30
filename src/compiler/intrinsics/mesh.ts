@@ -5,6 +5,7 @@ import {
     isSubtreeNodeKind,
     SPHERE_OPTIONS,
     subtreeVisibleCpp,
+    TORUS_KNOT_OPTIONS,
     TORUS_OPTIONS,
     CYLINDER_OPTIONS,
     PLANE_OPTIONS,
@@ -29,11 +30,7 @@ import {
     type ObjectValidationContext,
     type PositiveIntegerContext,
 } from "../option-helpers.js";
-import {
-    transformNodeDefaults,
-    type TransformNodeParameter,
-} from "../../pinned-mesh-defaults.js";
-import { doubleLiteral, floatLiteral } from "../../cpp-literals.js";
+import { doubleLiteral } from "../../cpp-literals.js";
 import {
     pinnedMeshOptionDefault,
     pinnedMeshOptionFlag,
@@ -2393,15 +2390,14 @@ function compileCreateTransformNode(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    // src/scene/transform-node.ts: a SceneNode with a TRS. Every
-    // argument past the name is optional and the pin gives each a
-    // default, so an omitted one is read off the pinned
-    // declaration rather than restated here.
-    // The pin's factory takes no engine: a node is plain data
-    // upstream, as a light is. This port keeps one record
-    // collection per engine, so the node resolves the scene's
-    // engine the way every light factory does.
-    context.expectArgumentCount(call, 1, 11);
+    // src/scene/transform-node.ts: a SceneNode with a TRS, each number
+    // past the name optional (the shared createTransformNode operation).
+    const operation = ENGINE_OPERATIONS.createTransformNode;
+    context.expectArgumentCount(
+        call,
+        operation.required,
+        operation.parameters.length,
+    );
     const engine = context.requireDefaultEngine(call);
     const name = context.compileValue(argumentAt(call, 0));
     if (!isStringValue(name)) {
@@ -2410,41 +2406,17 @@ function compileCreateTransformNode(
             `TransformNode names must be strings, received ${name.kind}.`,
         );
     }
-    const defaults = transformNodeDefaults();
-    const argument = (
-        index: number,
-        parameter: TransformNodeParameter,
-        precision: "float" | "double",
-    ): string => {
-        const supplied = call.arguments[index];
-        return supplied
-            ? context.compileNumber(supplied, precision)
-            : precision === "double"
-              ? doubleLiteral(defaults.get(parameter)!)
-              : floatLiteral(defaults.get(parameter)!);
-    };
-    // The position is a JavaScript number upstream and reaches a
-    // matrix column, so it keeps the pin's width the way a mesh's
-    // own translation does.
-    const position =
-        `bbl::Vec3d{${argument(1, "px", "double")}, ` +
-        `${argument(2, "py", "double")}, ` +
-        `${argument(3, "pz", "double")}}`;
-    const rotation =
-        `bbl::Vec4{${argument(4, "qx", "float")}, ` +
-        `${argument(5, "qy", "float")}, ` +
-        `${argument(6, "qz", "float")}, ` +
-        `${argument(7, "qw", "float")}}`;
-    const scaling =
-        `bbl::Vec3{${argument(8, "sx", "float")}, ` +
-        `${argument(9, "sy", "float")}, ` +
-        `${argument(10, "sz", "float")}}`;
-    context.reachFeature("mesh:transform-node", call);
+    const numbers = operation.parameters.slice(1).map((parameter, index) => {
+        const supplied = call.arguments[index + 1];
+        return supplied && parameter.kind === "number"
+            ? context.compileNumber(supplied, parameter.precision)
+            : undefined;
+    });
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "transform-node",
-        cpp:
-            `bbl::create_transform_node(${engine}, ` +
-            `${name.cpp}, ${position}, ${rotation}, ${scaling})`,
+        cpp: operation.spell(engine, [name.cpp, ...numbers]),
         engineCpp: engine,
     };
 }
@@ -3326,64 +3298,43 @@ function compileCreateTorusKnot(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    // The whole pinned option set: the curve's radius and tube, its
-    // two segment counts, and the (p, q) winding pair. Each default
-    // is the factory's own `??` value folded at generation, the way
-    // the rest of the grown-array family resolves one, so an
-    // omitted option is the pin's answer rather than one restated
-    // here. The mesh arrives through `create_mesh_from_data`, so it
-    // carries no primitive of its own.
-    const sceneMeshIndex = context.sceneManifest.recordSceneMesh("from-data", {
-        hasUv2: false,
-        hasTangents: false,
-        hasColors: false,
-    });
+    // The shared createTorusKnot operation and its TORUS_KNOT_OPTIONS.
+    const operation = ENGINE_OPERATIONS.createTorusKnot;
+    const sceneMeshIndex = context.sceneManifest.recordSceneMesh(
+        operation.sceneMesh,
+        operation.sceneMeshStreams,
+    );
     context.expectArgumentCount(call, 1, 2);
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));
-    const fields = [
-        "radius",
-        "tube",
-        "radialSegments",
-        "tubularSegments",
-        "p",
-        "q",
-    ] as const;
-    const resolved: Record<string, string> = Object.fromEntries(
-        fields.map((name) => [
-            name,
-            doubleLiteral(
-                pinnedMeshOptionDefault(
-                    "src/mesh/create-torus-knot.ts",
-                    "createTorusKnotData",
-                    name,
-                ),
-            ),
-        ]),
-    );
+    let initializer: string | undefined;
     if (call.arguments[1]) {
         const options = context.expectObjectLiteral(call.arguments[1]);
         validateObjectProperties(
             context,
             options,
-            fields,
+            TORUS_KNOT_OPTIONS.names,
             "Reached torus knots name their radius, tube, " +
                 "segment counts and (p, q) winding.",
         );
-        for (const name of fields) {
-            const expression = context.objectProperty(options, name);
-            if (!expression) continue;
-            resolved[name] = context.compileNumber(expression, "double");
-        }
+        const supplied = new Map(
+            TORUS_KNOT_OPTIONS.names.flatMap((name) => {
+                const expression = context.objectProperty(options, name);
+                return expression
+                    ? [[name, context.compileNumber(expression, "double")]]
+                    : [];
+            }),
+        );
+        initializer = TORUS_KNOT_OPTIONS.initializer(
+            TORUS_KNOT_OPTIONS.fields((name) => supplied.get(name), "double"),
+        );
     }
-    context.reachFeature("mesh:torus-knot", call);
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp:
-            `bbl::create_torus_knot(${engine.cpp}, ` +
-            `bbl::TorusKnotOptions{` +
-            `${fields.map((name) => resolved[name]).join(", ")}})`,
+        cpp: operation.spell(engine.cpp, [engine.cpp, initializer]),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
 }
