@@ -1199,6 +1199,7 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
               }
             : {}),
         ...(lanes ? { lanes } : {}),
+        ...(operand.numberList ? { numberList: operand.numberList } : {}),
         ...(field
             ? {
                   field: (name: string) => {

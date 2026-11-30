@@ -9,6 +9,7 @@ import {
     moduleRelativeAssetHelper,
 } from "../compiler/module-relative-assets.js";
 import { definesAccessors, hasEffects } from "./effects.js";
+import { splitShaderMaterialCases } from "./case-split.js";
 import {
     isEffectFunction,
     passedArgument,
@@ -185,6 +186,7 @@ export function engineStage(
     recordLocalInitializers(program);
     foldQueries(program);
     pruneSettledBranches(program);
+    splitShaderMaterialCases(program, checker);
     const generationOnly = nodeBlockLoaderFunctions(program);
     const realm = program.functions.some(
         (fn) => fn.async && !generationOnly.has(fn),
@@ -552,11 +554,8 @@ export function generationValue(
         }
         case "property": {
             const object = unview(expression.object);
-            // A property of a record a path holds a local at.
-            const onPath =
-                object.kind === "local"
-                    ? pathValues.get(object.local)
-                    : undefined;
+            // A member of a record a path holds a local at, at any depth.
+            const onPath = pathMember(object);
             if (onPath) return recordMember(onPath.value, expression.name);
             // A property of a record the program only reads properties of.
             if (object.kind !== "local" || !readOnlyRecords.has(object.local))
@@ -655,6 +654,17 @@ export function generationValue(
                     return UNKNOWN_AT_GENERATION;
             }
         }
+        // The branch a known test takes.
+        case "conditional": {
+            const test = generationValue(expression.test);
+            return test === UNKNOWN_AT_GENERATION
+                ? test
+                : generationValue(
+                      generationTruthy(test)
+                          ? expression.then
+                          : expression.otherwise,
+                  );
+        }
         case "logical": {
             const left = generationValue(expression.left);
             if (left === UNKNOWN_AT_GENERATION) return left;
@@ -694,6 +704,21 @@ export function generationValue(
         default:
             return UNKNOWN_AT_GENERATION;
     }
+}
+
+/**
+ * What a path holds a local at (`withPathValues`), or a member chain of it
+ * (`opts.tone`); undefined for another expression.
+ */
+function pathMember(
+    expression: IrExpression,
+): { readonly value: GenerationValue } | undefined {
+    if (expression.kind === "local") return pathValues.get(expression.local);
+    if (expression.kind !== "property") return undefined;
+    const owner = pathMember(unview(expression.object));
+    if (!owner) return undefined;
+    const value = recordMember(owner.value, expression.name);
+    return value === UNKNOWN_AT_GENERATION ? undefined : { value };
 }
 
 /** Whether a value generation knows is an array of them. */
@@ -2346,6 +2371,29 @@ function nodeBlockLoaderFunctions(program: IrProgram): Set<IrFunction> {
             if (called) loaders.add(called);
         });
     return loaders;
+}
+
+/** The locals the stores in `blocks` reach through (`a.b[i].c = v`: `a`). */
+export function localsStoredThrough(blocks: Iterable<IrBlock>): Set<IrLocal> {
+    const stored = new Set<IrLocal>();
+    const root = (value: IrExpression): void => {
+        const read = unview(value);
+        if (read.kind === "local") stored.add(read.local);
+        else if (read.kind === "property" || read.kind === "element")
+            root(read.object);
+    };
+    const visit = walker((value) => {
+        const place =
+            value.kind === "assign" ||
+            value.kind === "update" ||
+            value.kind === "delete"
+                ? value.target
+                : undefined;
+        if (place?.kind === "property" || place?.kind === "element")
+            root(place.object);
+    });
+    for (const block of blocks) visit.block(block);
+    return stored;
 }
 
 /** `expression` through its views. */

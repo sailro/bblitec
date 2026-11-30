@@ -82,6 +82,8 @@ export interface SpelledField {
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
     readonly field?: (name: string) => SpelledField | undefined;
+    /** The value's first `count` number lanes, read once (`EngineOperand.numberList`). */
+    readonly numberList?: (count: number) => string | undefined;
     /** An object literal's field names, in source order. */
     readonly names?: readonly string[];
     readonly fail: (message: string) => never;
@@ -1193,6 +1195,31 @@ export function uniformComponentsFromBag(
             `A ${count}-lane shader uniform value is spelled from an array literal of its lanes only.`,
         );
     return lanes.map((lane) => `static_cast<float>(${lane.cpp})`);
+}
+
+/**
+ * A uniform value of `components` lanes the run gives, as the native
+ * writer by name reads it (`shaderUniformByNameCpp`): a number, an array
+ * literal of its lanes, or a value read once as its number lanes.
+ */
+export function runtimeUniformValueCpp(
+    value: SpelledField,
+    components: number,
+): string {
+    if (components === 1)
+        return (
+            value.number?.() ??
+            value.fail("A one-lane shader uniform value is a number.")
+        );
+    const lanes = value.elements?.();
+    if (lanes)
+        return uniformLanesCpp(uniformComponentsFromBag(value, components));
+    return (
+        value.numberList?.(components) ??
+        value.fail(
+            `A ${components}-lane shader uniform value is a list of its lanes.`,
+        )
+    );
 }
 
 /** A literal list of numeric lanes, as the native uniform writers read one. */

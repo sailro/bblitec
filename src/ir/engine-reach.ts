@@ -53,6 +53,8 @@ import {
     effectRendererOptionsCpp,
     shaderStoredTextureCpp,
     shaderUniformSlotWriteCpp,
+    shaderUniformByNameCpp,
+    runtimeUniformValueCpp,
     uniformComponentsFromBag,
     shaderMaterialCreationCpp,
     sprite2DLayerOptionsCpp,
@@ -95,6 +97,7 @@ import {
     withoutPathValues,
     holdsPathValue,
     isGenerationList,
+    localsStoredThrough,
     reachedFunctions,
     unsettledAwait,
     unview,
@@ -206,7 +209,10 @@ import {
     validateShaderAttributes,
 } from "../compiler/shader-material.js";
 import { keepsShaderCreations } from "../compiler/shader-derivations.js";
-import { shaderVariantFacts } from "../compiler/values/model.js";
+import {
+    shaderVariantFacts,
+    shaderVariantsOf,
+} from "../compiler/values/model.js";
 import {
     booleanOptions,
     GRID_MATERIAL_OPTIONS_REFUSAL,
@@ -2636,12 +2642,13 @@ export function engineReach(
                         "A shader material whose creation options the program reads back or derives from is not reached yet.",
                     );
                 const slot = sceneManifest.recordSceneMaterialSlot();
-                const { name, id, transmissive } = sceneShaderMaterial(
-                    sceneManifest,
-                    options,
-                    accessorReads,
-                );
-                prepared.set(options, (engine) =>
+                const {
+                    name: variant,
+                    id,
+                    transmissive,
+                    runtimeDefaults,
+                } = sceneShaderMaterial(sceneManifest, options, accessorReads);
+                const creation = (engine: string): string =>
                     sceneMaterialCreationCpp(
                         engine,
                         slot,
@@ -2651,14 +2658,46 @@ export function engineReach(
                             transmissive,
                         ),
                         atRunTime,
-                    ),
-                );
+                    );
+                if (runtimeDefaults.length === 0)
+                    prepared.set(options, creation);
+                // A default only the run knows is written once the material
+                // is made, as the pin's creation stores it.
+                else
+                    preparedCalls.set(call, (engine, operands) => {
+                        const uniforms = spelledOperand(
+                            call,
+                            name,
+                            operands,
+                        )(0).field?.("uniforms");
+                        const entries = uniforms?.elements?.();
+                        const writes = runtimeDefaults.map((uniform) => {
+                            const value =
+                                entries?.[uniform.index]?.field?.(
+                                    "defaultValue",
+                                ) ??
+                                refuse(
+                                    options.node,
+                                    `Shader uniform default '${uniform.name}' is not spelled here.`,
+                                );
+                            return `${shaderUniformByNameCpp(
+                                engine,
+                                "material",
+                                stringLiteral(uniform.name),
+                                runtimeUniformValueCpp(
+                                    value,
+                                    uniform.components,
+                                ),
+                            )};`;
+                        });
+                        return `[&]() { const auto material = ${creation(engine)}; ${writes.join(" ")} return material; }()`;
+                    });
                 return {
                     kind: "material",
                     value: {
                         kind: "material",
                         cpp: "",
-                        ...shaderVariantFacts([name]),
+                        ...shaderVariantFacts([variant]),
                         ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
                     },
                 };
@@ -3846,7 +3885,7 @@ export function engineReach(
                 const taken = settledTest(value.test, accessorReads);
                 if (taken === undefined) {
                     reachUnordered(value);
-                    return undefined;
+                    return runtimeValue(value);
                 }
                 return expression(
                     taken ? value.then : value.otherwise,
@@ -4189,30 +4228,11 @@ export function engineReach(
         return isGenerationList(value) ? value : undefined;
     };
     let stored: Set<IrLocal> | undefined;
-    /** The locals a store's place reaches through (`a.b[i].c = v`: `a`). */
-    const storedThrough = (): ReadonlySet<IrLocal> => {
-        if (stored) return stored;
-        const found = new Set<IrLocal>();
-        const root = (value: IrExpression): void => {
-            const read = unview(value);
-            if (read.kind === "local") found.add(read.local);
-            else if (read.kind === "property" || read.kind === "element")
-                root(read.object);
-        };
-        for (const fn of program.functions)
-            walkFunction(fn, (value) => {
-                const place =
-                    value.kind === "assign" ||
-                    value.kind === "update" ||
-                    value.kind === "delete"
-                        ? value.target
-                        : undefined;
-                if (place?.kind === "property" || place?.kind === "element")
-                    root(place.object);
-            });
-        stored = found;
-        return found;
-    };
+    /** The locals a store of the program reaches through (`localsStoredThrough`). */
+    const storedThrough = (): ReadonlySet<IrLocal> =>
+        (stored ??= localsStoredThrough(
+            program.functions.map((fn) => fn.body),
+        ));
     /** What `recordDeterministicRandomArrow` reads of the program. */
     const randomContext = {
         libraryGlobal: (expression: ts.Expression) =>
@@ -4739,6 +4759,11 @@ export function engineReach(
             return member(runtimeValue(read.object), read.name);
         if (read.kind === "element")
             return elementOf(runtimeValue(read.object));
+        if (read.kind === "conditional")
+            return selectedMaterial(
+                runtimeValue(read.then),
+                runtimeValue(read.otherwise),
+            );
         const called = programCallee(read);
         if (called && engineFunctions.running.has(called))
             return runtimeReturn(called);
@@ -5313,6 +5338,12 @@ function sceneShaderMaterial(
     readonly name: string;
     readonly id: number;
     readonly transmissive: boolean;
+    /** The typed uniforms whose default only the run knows: their place in the uniforms literal, their name and lane count. */
+    readonly runtimeDefaults: readonly {
+        readonly index: number;
+        readonly name: string;
+        readonly components: number;
+    }[];
 } {
     const site = value.node;
     const object = unview(value);
@@ -5323,11 +5354,21 @@ function sceneShaderMaterial(
         );
     const fail = (message: string): never => refuse(site, message);
     const known: Record<string, GenerationValue> = {};
+    /** The uniforms literal's entries whose `defaultValue` only the run knows. */
+    const runtimeDefaultEntries = new Set<number>();
     for (const [index, field] of object.layout.fields.entries()) {
         const part = object.fields[index];
         if (!part) continue;
         if (!SHADER_MATERIAL_OPTIONS_REACHED.includes(field.name))
             fail(`createShaderMaterial's '${field.name}' is not reached yet.`);
+        const uniforms =
+            field.name === "uniforms"
+                ? runtimeDefaultUniforms(part, runtimeDefaultEntries)
+                : undefined;
+        if (uniforms) {
+            known[field.name] = uniforms;
+            continue;
+        }
         const knownPart = generationValue(part);
         // The pin carries a name onto the material without reading it
         // back: one generation does not know names the program by its
@@ -5378,10 +5419,15 @@ function sceneShaderMaterial(
         return fail("createShaderMaterial's attributes are a list of strings.");
     validateShaderAttributes(attributes, fail);
     const uniformDefaults: CompiledShaderUniformDefault[] = [];
+    const runtimeDefaults: {
+        index: number;
+        name: string;
+        components: number;
+    }[] = [];
     const uniformList = knownList(known.uniforms ?? []);
     if (!uniformList)
         return fail("createShaderMaterial's uniforms are a list.");
-    const uniforms = uniformList.map((entry): string => {
+    const uniforms = uniformList.map((entry, index): string => {
         if (typeof entry === "string") return entry;
         if (!isKnownRecord(entry))
             return fail(
@@ -5395,13 +5441,15 @@ function sceneShaderMaterial(
         const { name, type, defaultValue } = entry;
         if (typeof name !== "string" || typeof type !== "string")
             return fail("Typed shader uniforms require name and type.");
+        const runtimeDefault = runtimeDefaultEntries.has(index);
         const { signature, components } = typedShaderUniform(
             name,
             type,
-            defaultValue !== undefined,
+            defaultValue !== undefined || runtimeDefault,
             fail,
         );
-        if (defaultValue !== undefined) {
+        if (runtimeDefault) runtimeDefaults.push({ index, name, components });
+        else if (defaultValue !== undefined) {
             const lanes = Array.isArray(defaultValue)
                 ? defaultValue
                 : [defaultValue];
@@ -5551,7 +5599,85 @@ function sceneShaderMaterial(
         site,
         { name: fail, uniforms: fail },
     );
-    return { ...reached, transmissive: flag("transmissive", false) };
+    return {
+        ...reached,
+        transmissive: flag("transmissive", false),
+        runtimeDefaults,
+    };
+}
+
+/**
+ * A `uniforms` array literal generation knows but for typed entries'
+ * `defaultValue`, which the run gives (each index added to `runtime`):
+ * its entries, those typed ones without their default; undefined when
+ * generation knows it whole or it is another value.
+ */
+function runtimeDefaultUniforms(
+    value: IrExpression,
+    runtime: Set<number>,
+): GenerationValue | undefined {
+    const list = unview(value);
+    if (
+        list.kind !== "array" ||
+        list.elements.some((element) => element.spread) ||
+        generationValue(list) !== UNKNOWN_AT_GENERATION
+    )
+        return undefined;
+    const entries: GenerationValue[] = [];
+    for (const [index, element] of list.elements.entries()) {
+        const known = generationValue(element.value);
+        if (known !== UNKNOWN_AT_GENERATION) {
+            entries.push(known);
+            continue;
+        }
+        const entry = unview(element.value);
+        if (entry.kind !== "object") return undefined;
+        const fields: Record<string, GenerationValue> = {};
+        for (const [at, field] of entry.layout.fields.entries()) {
+            const part = entry.fields[at];
+            if (!part) continue;
+            if (field.name === "defaultValue") continue;
+            const value = generationValue(part);
+            if (value === UNKNOWN_AT_GENERATION) return undefined;
+            fields[field.name] = value;
+        }
+        if (!entry.layout.fields.some((field) => field.name === "defaultValue"))
+            return undefined;
+        runtime.add(index);
+        entries.push(fields);
+    }
+    return entries;
+}
+
+/**
+ * What a run-time selection between two materials gives (a case split's
+ * creations, `splitShaderMaterialCases`): for two shader materials of
+ * variants generation knows, the material drawing any of them; undefined
+ * for any other pair.
+ */
+function selectedMaterial(
+    left: Reached | undefined,
+    right: Reached | undefined,
+): Reached | undefined {
+    if (left?.kind !== "material" || right?.kind !== "material")
+        return undefined;
+    const variants = [left.value, right.value].map((value) =>
+        value.sceneMaterialSlot === undefined &&
+        value.scenePbrMaterialIndex === undefined &&
+        value.nodeMaterialIndex === undefined &&
+        !value.standardMaterial
+            ? shaderVariantsOf(value)
+            : undefined,
+    );
+    if (!variants[0] || !variants[1]) return undefined;
+    return {
+        kind: "material",
+        value: {
+            kind: "material",
+            cpp: "",
+            ...shaderVariantFacts([...variants[0], ...variants[1]]),
+        },
+    };
 }
 
 /** The `createShaderMaterial` options the IR's engine reach follows. */
