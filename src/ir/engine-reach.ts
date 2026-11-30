@@ -79,6 +79,7 @@ import {
     generationDocument,
     localInitializer,
     loopIterable,
+    unchangedField,
     unchangedLocal,
     rewriteBlocks,
     withUnrolledCounter,
@@ -561,6 +562,11 @@ type Reached =
     | {
           readonly kind: "tuple";
           readonly values: readonly (Reached | undefined)[];
+      }
+    /** An object literal's fields, by name. */
+    | {
+          readonly kind: "record";
+          readonly fields: ReadonlyMap<string, Reached | undefined>;
       };
 
 /** The intrinsics creating an element of a tag. */
@@ -3134,40 +3140,44 @@ export function engineReach(
         owner: Reached | undefined,
         name: string,
     ): Reached | undefined =>
-        owner?.kind === "mesh" && name === "material"
-            ? meshMaterial(owner.sceneMeshIndex)
-            : owner?.kind === "asset" && name === "entities"
-              ? {
-                    kind: "asset-entities",
-                    ...(owner.asset ? { asset: owner.asset } : {}),
-                }
-              : owner?.kind === "particle-set" && name === "systems"
-                ? { kind: "particle-systems", set: owner.set }
-                : owner?.kind === "light" && name === "shadowGenerator"
-                  ? lightShadowGenerator(owner.value)
-                  : owner?.kind === "runtime-mesh" && name === "material"
-                    ? {
-                          kind: "material",
-                          value: {
-                              kind: "material",
-                              cpp: "",
-                              ...carriedMaterialFacts({
-                                  kind: "mesh",
-                                  cpp: "",
-                              }),
-                          },
-                      }
-                    : owner?.kind === "render-target-texture"
-                      ? renderTargetTextureMember(owner, name)
-                      : owner?.kind !== "scene"
-                        ? undefined
-                        : name === "camera"
-                          ? owner.camera
-                          : name === "imageProcessing"
-                            ? { kind: "image-processing" }
-                            : name === "meshes"
-                              ? { kind: "runtime-meshes" }
-                              : undefined;
+        owner?.kind === "record"
+            ? unchangedField(program, name)
+                ? owner.fields.get(name)
+                : undefined
+            : owner?.kind === "mesh" && name === "material"
+              ? meshMaterial(owner.sceneMeshIndex)
+              : owner?.kind === "asset" && name === "entities"
+                ? {
+                      kind: "asset-entities",
+                      ...(owner.asset ? { asset: owner.asset } : {}),
+                  }
+                : owner?.kind === "particle-set" && name === "systems"
+                  ? { kind: "particle-systems", set: owner.set }
+                  : owner?.kind === "light" && name === "shadowGenerator"
+                    ? lightShadowGenerator(owner.value)
+                    : owner?.kind === "runtime-mesh" && name === "material"
+                      ? {
+                            kind: "material",
+                            value: {
+                                kind: "material",
+                                cpp: "",
+                                ...carriedMaterialFacts({
+                                    kind: "mesh",
+                                    cpp: "",
+                                }),
+                            },
+                        }
+                      : owner?.kind === "render-target-texture"
+                        ? renderTargetTextureMember(owner, name)
+                        : owner?.kind !== "scene"
+                          ? undefined
+                          : name === "camera"
+                            ? owner.camera
+                            : name === "imageProcessing"
+                              ? { kind: "image-processing" }
+                              : name === "meshes"
+                                ? { kind: "runtime-meshes" }
+                                : undefined;
     /** The material run order last stored on each scene mesh. */
     const meshMaterials = new Map<number, Reached>();
     /** The scene meshes a store out of run order gives a material, which run order then does not know. */
@@ -3402,8 +3412,15 @@ export function engineReach(
                 };
             // So do an object literal's fields, in creation order.
             case "object":
-                for (const field of value.fields) expression(field);
-                return undefined;
+                return {
+                    kind: "record",
+                    fields: new Map(
+                        value.fields.map((field, index) => [
+                            value.layout.fields[index]!.name,
+                            expression(field),
+                        ]),
+                    ),
+                };
             case "element": {
                 const owner = expression(value.object);
                 const index = generationValue(value.index);
@@ -3540,16 +3557,38 @@ export function engineReach(
         loop: IrStatement & { kind: "loop" },
         counted: CountedLoop,
     ): void => {
-        walkedIterations += counted.iterations;
-        if (walkedIterations > MAX_STATIC_ITERATIONS)
-            refuse(
-                loop.test?.node ?? sourceFile,
-                `The engine reach walks ${MAX_STATIC_ITERATIONS} static loop iterations at most.`,
-            );
+        budgetIterations(counted.iterations, loop.test?.node ?? sourceFile);
         for (let index = 0; index < counted.iterations; index++)
             withUnrolledCounter(counted.counter, counted.start + index, () => {
                 for (const inner of loop.body.statements) statement(inner);
             });
+    };
+    /** Counts `count` more loop iterations walked, within the compilation's budget (`MAX_STATIC_ITERATIONS`). */
+    const budgetIterations = (count: number, site: ts.Node): void => {
+        walkedIterations += count;
+        if (walkedIterations > MAX_STATIC_ITERATIONS)
+            refuse(
+                site,
+                `The engine reach walks ${MAX_STATIC_ITERATIONS} static loop iterations at most.`,
+            );
+    };
+    /**
+     * A `for...of` whose body the reach walks once per iteration
+     * (`iterable`): its iterable runs once, in order; over a tuple the
+     * reach knows unchanged (an array literal a local or a field holds,
+     * `unchangedLocal`, `unchangedField`; what `Promise.all` settles), the
+     * body is walked once per element, the loop's binding bound to it; over
+     * anything else, out of run order.
+     */
+    const iterateElements = (loop: IrStatement & { kind: "for-of" }): void => {
+        const list = expression(loop.iterable);
+        if (list?.kind !== "tuple") return reachUnordered(loop.body);
+        budgetIterations(list.values.length, loop.iterable.node);
+        for (const element of list.values) {
+            if (element) values.set(loop.local, element);
+            else values.delete(loop.local);
+            for (const inner of loop.body.statements) statement(inner);
+        }
     };
     /**
      * A counted loop of generation steps, walked once per iteration
@@ -3578,15 +3617,14 @@ export function engineReach(
         unrolled.add(loop);
     };
     /**
-     * A loop whose body runs an engine operation that reaches no other way
-     * out of run order (`needsRunOrder`), counted (`countedLoop`) and
-     * left by no jump: walked once per iteration, the loop kept, each
+     * Whether a loop's body runs an engine operation that reaches no other
+     * way out of run order (`needsRunOrder`), no jump leaving an iteration
+     * early: the reach walks it once per iteration, the loop kept, each
      * spelling the walk prepares the same on every iteration
-     * (`PathSpellings`). Whether it was; any other loop is walked out of
-     * run order.
+     * (`PathSpellings`).
      */
-    const iterate = (loop: IrStatement & { kind: "loop" }): boolean => {
-        if (!needsRunOrder(loop.body)) return false;
+    const iterable = (body: IrBlock): boolean => {
+        if (!needsRunOrder(body)) return false;
         let jumps = false;
         walker(
             () => undefined,
@@ -3598,8 +3636,16 @@ export function engineReach(
                 )
                     jumps = true;
             },
-        ).block(loop.body);
-        const counted = jumps ? undefined : countedLoop(loop);
+        ).block(body);
+        return !jumps;
+    };
+    /**
+     * A counted loop (`countedLoop`) the reach walks once per iteration
+     * (`iterable`); whether it was. Any other loop is walked out of run
+     * order.
+     */
+    const iterate = (loop: IrStatement & { kind: "loop" }): boolean => {
+        const counted = iterable(loop.body) ? countedLoop(loop) : undefined;
         if (!counted) return false;
         walkIterations(loop, counted);
         return true;
@@ -3751,7 +3797,9 @@ export function engineReach(
                 if (finished) return finished;
             }
             return result;
-        } else if (each.kind !== "loop" || !iterate(each))
+        } else if (each.kind === "for-of" && !each.await && iterable(each.body))
+            iterateElements(each);
+        else if (each.kind !== "loop" || !iterate(each))
             reachUnordered({ statements: [each] });
         return undefined;
     };

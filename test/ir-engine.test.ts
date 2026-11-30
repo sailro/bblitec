@@ -1961,6 +1961,45 @@ main().catch(console.error);
     );
 });
 
+test("walks a for-of over an array literal an unchanged field holds once per element", () => {
+    const source = (extra: string) => `import { addToScene, createDirectionalLight, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+function buildLighting() {
+    const ambient = createHemisphericLight([0, 1, 0], 0.5);
+    const sun = createDirectionalLight([0, -1, 0], 1);
+    return { lights: [ambient, sun], sun };
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const lighting = buildLighting();
+    ${extra}
+    for (const light of lighting.lights) {
+        addToScene(scene, light);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { manifest } = compileIrSource(source(""), {
+        fileName: "record-lights.ts",
+    });
+    for (const feature of ["light:hemispheric", "light:directional"] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    // A field a read may change holds no list run order knows.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "lighting.lights.push(createDirectionalLight([1, 0, 0], 1));",
+                ),
+                { fileName: "record-lights.ts" },
+            ),
+        /records per call/,
+    );
+});
+
 test("reads a camera's world matrix and its target's lanes", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

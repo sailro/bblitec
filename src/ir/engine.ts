@@ -257,6 +257,17 @@ const unchangedLocals = new WeakSet<IrLocal>();
 export function unchangedLocal(local: IrLocal): boolean {
     return unchangedLocals.has(local);
 }
+/**
+ * Per program, the property names no store, `delete` or
+ * `Object.assign` writes and every read of which leaves the value as it is
+ * (`unchangedLocals`' reads): what run order bound to such a field of an
+ * object literal is what each read of it sees.
+ */
+const unchangedFields = new WeakMap<IrProgram, ReadonlySet<string>>();
+/** Whether every read of a property named `name` leaves it as it is and nothing writes one (`unchangedFields`). */
+export function unchangedField(program: IrProgram, name: string): boolean {
+    return unchangedFields.get(program)?.has(name) ?? false;
+}
 const loopIterables = new WeakMap<IrLocal, IrExpression>();
 /** What a `for...of` local the program never reassigns takes each value of (`loopIterables`). */
 export function loopIterable(local: IrLocal): IrExpression | undefined {
@@ -360,18 +371,46 @@ function recordLocalInitializers(program: IrProgram): void {
     const reads = new Map<IrLocal, number>();
     const propertyReads = new Map<IrLocal, number>();
     const unchangingReads = new Map<IrLocal, number>();
-    const count = (counts: Map<IrLocal, number>, local: IrLocal) =>
-        counts.set(local, (counts.get(local) ?? 0) + 1);
+    const fieldReads = new Map<string, number>();
+    const unchangingFieldReads = new Map<string, number>();
+    const writtenFields = new Set<string>();
+    // `Object.assign` of a source other than an object literal may write
+    // any name: no field is unchanged then.
+    let assignsAny = false;
+    const count = <K>(counts: Map<K, number>, key: K) =>
+        counts.set(key, (counts.get(key) ?? 0) + 1);
     const unchanging = (value: IrExpression): void => {
         const read = unview(value);
         if (read.kind === "local") count(unchangingReads, read.local);
+        else if (read.kind === "property")
+            count(unchangingFieldReads, read.name);
     };
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expression) => {
                 if (expression.kind === "local") count(reads, expression.local);
-                else if (expression.kind === "property") {
+                else if (
+                    (expression.kind === "assign" ||
+                        expression.kind === "delete") &&
+                    expression.target.kind === "property"
+                )
+                    writtenFields.add(expression.target.name);
+                else if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic" &&
+                    expression.callee.name === "Object.assign"
+                )
+                    for (const source of expression.arguments.slice(1)) {
+                        const object = unview(source.value);
+                        if (source.spread || object.kind !== "object")
+                            assignsAny = true;
+                        else
+                            for (const field of object.layout.fields)
+                                writtenFields.add(field.name);
+                    }
+                if (expression.kind === "property") {
+                    count(fieldReads, expression.name);
                     const object = unview(expression.object);
                     if (object.kind === "local")
                         count(propertyReads, object.local);
@@ -395,13 +434,28 @@ function recordLocalInitializers(program: IrProgram): void {
                         statement.local,
                         statement.initializer,
                     );
-                else if (
-                    statement.kind === "for-of" &&
-                    !statement.local.reassigned
-                )
-                    loopIterables.set(statement.local, statement.iterable);
+                else if (statement.kind === "for-of") {
+                    // Iterating a value leaves it as it is.
+                    unchanging(statement.iterable);
+                    if (!statement.local.reassigned)
+                        loopIterables.set(statement.local, statement.iterable);
+                }
             },
         );
+    unchangedFields.set(
+        program,
+        new Set(
+            assignsAny
+                ? []
+                : [...fieldReads]
+                      .filter(
+                          ([name, total]) =>
+                              !writtenFields.has(name) &&
+                              unchangingFieldReads.get(name) === total,
+                      )
+                      .map(([name]) => name),
+        ),
+    );
     for (const [local, count] of unchangingReads)
         if (!local.reassigned && reads.get(local) === count)
             unchangedLocals.add(local);
