@@ -84,6 +84,7 @@ import {
     imageSkyboxFacesCpp,
     NO_ENVIRONMENT_OPTIONS,
     registerBabylonLoad,
+    gltfEntitiesSoleRoot,
     registerGltfContainer,
     texture2DLoadSpelling,
     textureAddressMode,
@@ -474,6 +475,11 @@ type Reached =
           readonly kind: "particle-system";
           readonly set: number;
           readonly system: number;
+      }
+    /** A glTF container's `entities`, and one of them, by its container's asset. */
+    | {
+          readonly kind: "asset-entities" | "asset-entity";
+          readonly asset?: CompileAsset;
       }
     /** An array literal's elements (what `await Promise.all([...])` settles into). */
     | {
@@ -2347,22 +2353,27 @@ export function engineReach(
               : call.callee.kind === "value"
                 ? callbackFunction(call.callee.value)
                 : undefined;
-    /** What the reach knows of a member of what it reached: a scene's camera, its image processing. */
+    /** What the reach knows of a member of what it reached: a scene's camera, its image processing, a container's entities. */
     const member = (
         owner: Reached | undefined,
         name: string,
     ): Reached | undefined =>
-        owner?.kind === "particle-set" && name === "systems"
-            ? { kind: "particle-systems", set: owner.set }
-            : owner?.kind === "render-target-texture"
-              ? renderTargetTextureMember(owner, name)
-              : owner?.kind !== "scene"
-                ? undefined
-                : name === "camera"
-                  ? owner.camera
-                  : name === "imageProcessing"
-                    ? { kind: "image-processing" }
-                    : undefined;
+        owner?.kind === "asset" && name === "entities"
+            ? {
+                  kind: "asset-entities",
+                  ...(owner.asset ? { asset: owner.asset } : {}),
+              }
+            : owner?.kind === "particle-set" && name === "systems"
+              ? { kind: "particle-systems", set: owner.set }
+              : owner?.kind === "render-target-texture"
+                ? renderTargetTextureMember(owner, name)
+                : owner?.kind !== "scene"
+                  ? undefined
+                  : name === "camera"
+                    ? owner.camera
+                    : name === "imageProcessing"
+                      ? { kind: "image-processing" }
+                      : undefined;
     /** The reactions the operand of the await being walked registered, run when it has (`then`). */
     let reactions: (() => void)[] | undefined;
     const expression = (
@@ -3020,6 +3031,26 @@ export function engineReach(
      */
     const atRunTime = new Map<IrExpression, Reached | undefined>();
     /**
+     * What run order bound a value to, read without reaching anything: a
+     * local's bound value, else its initializer's, else, for a `for...of`
+     * binding over a container's entities, one of them; a member of those.
+     */
+    const boundValue = (value: IrExpression): Reached | undefined => {
+        const read = unview(value);
+        if (read.kind === "property")
+            return member(boundValue(read.object), read.name);
+        if (read.kind !== "local") return undefined;
+        const bound = values.get(read.local);
+        if (bound || read.local.reassigned) return bound;
+        const initializer = localInitializer(read.local);
+        if (initializer) return boundValue(initializer);
+        const iterated = forOfIterables.get(read.local);
+        const list = iterated && boundValue(iterated);
+        return list?.kind === "asset-entities"
+            ? { ...list, kind: "asset-entity" }
+            : undefined;
+    };
+    /**
      * How an engine operation reaches out of run order: `whole`, as in run
      * order, where it records nothing per call (`recordsNothingPerCall`, a
      * mesh's `addToScene`); `profile` where a factory with a runtime
@@ -3031,14 +3062,21 @@ export function engineReach(
         call: IrExpression,
         operation: EngineOperation,
     ): "whole" | "profile" | undefined => {
-        // A mesh added to a scene records nothing; a light adds to the
-        // scene's lights, which run order counts.
+        // A mesh added to a scene records nothing, nor does an entity of a
+        // glTF container whose entities are its root alone
+        // (`gltfEntitiesSoleRoot`); a light adds to the scene's lights,
+        // which run order counts.
         const added = argument(call, 1);
+        const entity = added && boundValue(added);
         if (
             recordsNothingPerCall(operation) ||
             (name === "addToScene" &&
                 added !== undefined &&
-                pinnedHandleKind(added.type) === "mesh")
+                (pinnedHandleKind(added.type) === "mesh" ||
+                    (entity?.kind === "asset-entity" &&
+                        entity.asset !== undefined &&
+                        gltfEntitiesSoleRoot(gltf, call.node, entity.asset) ===
+                            true)))
         )
             return "whole";
         return runtimeProfileConstructionIntrinsics.has(name)
@@ -3232,6 +3270,8 @@ export function engineReach(
     const localReads = new Map<IrLocal, number>();
     const calleeReads = new Map<IrLocal, IrExpression[]>();
     const declaredWith = new Map<IrLocal, IrFunction>();
+    /** The iterable each `for...of` binding takes its values from. */
+    const forOfIterables = new Map<IrLocal, IrExpression>();
     const speedRatioStores: (IrExpression & { kind: "assign" })[] = [];
     for (const fn of program.functions)
         walkFunction(
@@ -3303,6 +3343,8 @@ export function engineReach(
                     initializer?.kind === "closure"
                 )
                     declaredWith.set(statement.local, initializer.function);
+                if (statement.kind === "for-of")
+                    forOfIterables.set(statement.local, statement.iterable);
             },
         );
     // A function a local never reassigned is declared with, every read of

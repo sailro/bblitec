@@ -1349,6 +1349,44 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("light:hemispheric"));
 });
 
+test("adds a glTF container's entities out of run order where they are its root alone", () => {
+    const source = `import { addToScene, createEngine, createSceneContext, createArcRotateCamera, loadGltf, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "https://example.com/model.glb");
+    for (const entity of container.entities) {
+        addToScene(scene, entity);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const document = (extensions: object) => () =>
+        new TextEncoder().encode(
+            JSON.stringify({ asset: { version: "2.0" }, extensions }),
+        );
+    const lowered = lowerIrSource(source, {
+        fileName: "entities.ts",
+        readAssetBytes: document({}),
+    });
+    assert.ok(lowered.parts.features.has("loader:gltf"));
+    // A punctual light is an entity too, which the scene's lights count.
+    assert.throws(
+        () =>
+            lowerIrSource(source, {
+                fileName: "entities.ts",
+                readAssetBytes: document({
+                    KHR_lights_punctual: { lights: [{ type: "point" }] },
+                }),
+            }),
+        /records per call/,
+    );
+});
+
 test("creates a render target sized by its extents or by the engine's surface", () => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createRenderTarget, createSceneContext, registerScene, startEngine } from "babylon-lite";
