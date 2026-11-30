@@ -6,6 +6,7 @@ import {
     SPHERE_OPTIONS,
     subtreeVisibleCpp,
     TORUS_OPTIONS,
+    PLANE_OPTIONS,
 } from "../../engine-operations.js";
 import {
     EmissionSet,
@@ -2511,23 +2512,11 @@ function compileCreatePlane(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    const sceneMeshIndex = context.sceneManifest.recordSceneMesh("plane");
-    context.expectArgumentCount(call, 1, 2);
-    const engine = context.compileValue(argumentAt(call, 0));
-    context.expectKind(engine, "engine", argumentAt(call, 0));
-    const options = call.arguments[1]
-        ? context.intrinsicOptions.compilePlaneOptions(call.arguments[1])
-        : ["1.0f", "1.0f"];
-    context.reachFeature("mesh:plane", call);
-    return {
-        kind: "mesh",
-        sceneMeshIndex,
-        cpp:
-            `bbl::create_plane(${engine.cpp}, ` +
-            `bbl::PlaneOptions{${options.join(", ")}})`,
-        engineCpp: engine.engineCpp ?? engine.cpp,
-        directMorphCompatible: true,
-    };
+    return createdMesh(context, call, "createPlane", (options) =>
+        PLANE_OPTIONS.initializer(
+            context.intrinsicOptions.compilePlaneOptions(options),
+        ),
+    );
 }
 
 function compileCreateSphere(
@@ -2549,7 +2538,12 @@ function compileCreateSphere(
 function createdMesh(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
-    name: "createBox" | "createGround" | "createSphere" | "createTorus",
+    name:
+        | "createBox"
+        | "createGround"
+        | "createPlane"
+        | "createSphere"
+        | "createTorus",
     options: (argument: ts.Expression) => string,
 ): Value {
     const operation = ENGINE_OPERATIONS[name];

@@ -284,6 +284,17 @@ export const GROUND_OPTIONS: EngineOptions<
         `${width}, ${height}, ${subdivisions}, bbl::Vec2{${u}, ${v}}`,
 };
 
+/** `PlaneOptions`: each side defaulting to `size`, which defaults to 1; floats. */
+export const PLANE_OPTIONS: EngineOptions<[string, string]> = {
+    names: ["size", "width", "height"],
+    forms: { size: "float", width: "float", height: "float" },
+    fields: (option) => {
+        const size = option("size") ?? "1.0f";
+        return [option("width") ?? size, option("height") ?? size];
+    },
+    initializer: joinedFields,
+};
+
 /** `TorusOptions`: diameter 1, thickness 0.5, 16 segments; lengths are doubles. */
 export const TORUS_OPTIONS: EngineOptions<[string, string, string]> = {
     names: ["diameter", "thickness", "tessellation"],
@@ -954,6 +965,7 @@ const sphereOptions = spelledOptions(SPHERE_OPTIONS);
 const boxOptions = spelledOptions(BOX_OPTIONS);
 const groundOptions = spelledOptions(GROUND_OPTIONS);
 const torusOptions = spelledOptions(TORUS_OPTIONS);
+const planeOptions = spelledOptions(PLANE_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
 
 const handle = (kind: EngineObjectKind): EngineArgument => ({
@@ -1150,6 +1162,19 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (_engine, [engine, options]) =>
             `bbl::create_torus(${engine}, bbl::TorusOptions{${options ?? defaultOptionFields(TORUS_OPTIONS, "double")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    createPlane: {
+        sceneMesh: "plane",
+        features: ["mesh:plane"],
+        parameters: [
+            handle("engine"),
+            { kind: "options", options: planeOptions, precision: "float" },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_plane(${engine}, bbl::PlaneOptions{${options ?? defaultOptionFields(PLANE_OPTIONS, "float")}})`,
         result: "mesh",
         synchronous: true,
     },
