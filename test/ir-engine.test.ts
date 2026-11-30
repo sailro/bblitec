@@ -18,6 +18,7 @@ import type { IrExpression, IrProgram, IrStatement } from "../src/ir/model.js";
 import { printProgram } from "../src/ir/print.js";
 import { representationOf } from "../src/ir/storage.js";
 import { compileIrSource } from "../src/ir/compile.js";
+import { IrRefusal } from "../src/ir/refusal.js";
 
 /** Scene 2 of the registry (Directional Light Sphere), as the lab writes it. */
 const scene2 = `import {
@@ -113,7 +114,7 @@ test("settles the entry wrapper's engine awaits and erases the canvas and its in
     );
 });
 
-test("keeps an entry wrapper async where an await does not settle at generation", () => {
+test("keeps an entry wrapper async where an await does not settle at generation: a realm program", () => {
     const { facts, dump } = staged(`import { createEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
@@ -122,7 +123,10 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `);
-    assert.equal(facts.entryWrapper, undefined);
+    assert.equal(facts.entryWrapper?.name, "main");
+    assert.equal(facts.realm, true);
+    // The engine created behind the kept await is the program's engine.
+    assert.equal(facts.engineLocal?.name, "engine");
     assertLines(dump, ["function main@1() -> Promise<void> async"]);
 });
 
@@ -524,11 +528,11 @@ main().catch(console.error);
     for (const [use, detail] of [
         [
             "console.log(Object.keys(meshes[0]!));",
-            "Object.keys of an engine object (mesh) is not spelled: its properties are the engine's.",
+            "A call of 'Object.keys' on an engine object (mesh) is not spelled: its properties are the engine's.",
         ],
         [
             "delete (meshes[0]! as { name?: string }).name;",
-            "A delete of an engine object (mesh) is not spelled: its properties are the engine's.",
+            "A delete on an engine object (mesh) is not spelled: its properties are the engine's.",
         ],
     ] as const)
         assert.throws(
@@ -538,4 +542,36 @@ main().catch(console.error);
                 error.detail === detail &&
                 error.line === 14,
         );
+});
+
+test("refuses an engine handle's type at the value it types", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+type Engine = Awaited<ReturnType<typeof createEngine>>;
+
+function same(engine: Engine): Engine {
+    return engine;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(same(engine));
+}
+
+main().catch(console.error);
+`,
+                { fileName: "engine-parameter.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            /An engine held outside/.test(error.message) &&
+            // `same`, whose result holds the engine; not the entry's start.
+            error.line === 5 &&
+            error.column === 1,
+    );
 });

@@ -48,6 +48,15 @@ export class CompileError extends Error {
     }
 }
 
+/** A refusal message's class, its shape: names, numbers and parenthesised detail elided. */
+export function refusalClass(message: string): string {
+    return message
+        .replace(/'[^']*'/g, "'…'")
+        .replace(/"[^"]*"/g, '"…"')
+        .replace(/\([^()]*\)/g, "(…)")
+        .replace(/\b\d+(?:\.\d+)?\b/g, "N");
+}
+
 /** `attempt`'s result, or nothing where it refuses (other errors propagate). */
 export function unlessRefused<T>(attempt: () => T): T | undefined {
     try {

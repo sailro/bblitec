@@ -597,6 +597,27 @@ export function aliasTarget(
 }
 
 /**
+ * A symbol and each alias it stands for in turn, through every import and
+ * re-export to the binding: the declarations a use passes on its way.
+ */
+export function aliasChain(
+    checker: ts.TypeChecker,
+    symbol: ts.Symbol | undefined,
+): ts.Symbol[] {
+    const chain: ts.Symbol[] = [];
+    for (
+        let each = symbol;
+        each && !chain.includes(each);
+        each =
+            (each.flags & ts.SymbolFlags.Alias) !== 0
+                ? checker.getImmediateAliasedSymbol(each)
+                : undefined
+    )
+        chain.push(each);
+    return chain;
+}
+
+/**
  * The symbol a name resolves to: {@link declaredSymbol} with an import
  * alias followed to the binding it imports, and a property access read as
  * its member. The one resolver for a checker-only reader;

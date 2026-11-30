@@ -12,7 +12,7 @@ import type {
     IrStatement,
 } from "./model.js";
 import { walkFunction, walker } from "./walk.js";
-import { refuse } from "./refusal.js";
+import { refuse, refusalUnit } from "./refusal.js";
 
 /**
  * The generation stage of an engine program, between the frontend and
@@ -35,8 +35,19 @@ import { refuse } from "./refusal.js";
 export interface EngineFacts {
     /** Whether the program calls the pinned package's engine. */
     readonly engine: boolean;
-    /** The browser entry wrapper the entry now calls synchronously, when there was one. */
+    /**
+     * The browser entry wrapper (`main().catch(handler)`), when there is
+     * one: the entry calls it synchronously once its awaits settle, and as
+     * written in a realm program.
+     */
     readonly entryWrapper: IrFunction | undefined;
+    /**
+     * Whether the program keeps asynchronous functions after settling (an
+     * await of something other than an engine operation the runtime
+     * completes before it returns): it runs as a realm application, on
+     * an event loop.
+     */
+    readonly realm: boolean;
     /** The awaits of engine operations the stage settled. */
     readonly settledAwaits: readonly ts.Node[];
     /** The canvas lookups and instrumentation writes the stage erased. */
@@ -62,6 +73,7 @@ export function engineStage(
         return {
             engine,
             entryWrapper: undefined,
+            realm: false,
             settledAwaits: [],
             erasedBrowser: [],
             engineLocal: undefined,
@@ -75,6 +87,7 @@ export function engineStage(
     return {
         engine,
         entryWrapper: wrapper?.function,
+        realm: program.functions.some((fn) => fn.async),
         settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
         erasedBrowser: eraseBrowserHost(program),
         engineLocal: engineLocal(program),
@@ -283,7 +296,21 @@ export function engineCallName(expression: IrExpression): string | undefined {
     return module === PINNED_PACKAGE ? name : undefined;
 }
 
-/** The local `createEngine`'s result is declared in; refuses a second engine. */
+/** The pinned export an engine constant reads (`spriteBlendAlpha`), or undefined for any other expression. */
+export function engineConstantName(
+    expression: IrExpression,
+): string | undefined {
+    const read = unview(expression);
+    if (read.kind !== "global") return undefined;
+    const [module, name] = read.name.split("#");
+    return module === PINNED_PACKAGE ? name : undefined;
+}
+
+/**
+ * The local `createEngine`'s result is declared in, its await settled or
+ * not (a realm program creates its engine behind one); refuses a second
+ * engine.
+ */
 function engineLocal(program: IrProgram): IrLocal | undefined {
     let found: IrLocal | undefined;
     for (const fn of program.functions)
@@ -291,17 +318,27 @@ function engineLocal(program: IrProgram): IrLocal | undefined {
             fn,
             () => undefined,
             (statement) => {
+                if (statement.kind !== "declare" || !statement.initializer)
+                    return;
+                const created = unview(statement.initializer);
                 if (
-                    statement.kind !== "declare" ||
-                    !statement.initializer ||
-                    engineCallName(unview(statement.initializer)) !==
-                        "createEngine"
+                    engineCallName(
+                        created.kind === "await"
+                            ? unview(created.value)
+                            : created,
+                    ) !== "createEngine"
                 )
                     return;
+                const site = statement.initializer.node;
                 if (found)
-                    refuse(
-                        statement.initializer.node,
-                        "A program creating a second engine is not spelled yet.",
+                    return refusalUnit(
+                        undefined,
+                        () =>
+                            refuse(
+                                site,
+                                "A program creating a second engine is not spelled yet.",
+                            ),
+                        () => undefined,
                     );
                 found = statement.local;
             },
@@ -436,9 +473,10 @@ function settleEntryWrapper(
         const fn = call.callee.function;
         if (!fn.async || fn.generator || calledElsewhere(program, fn, call))
             continue;
-        // Every await must settle, or none is: the function stays async.
+        // Every await must settle, or none is: the function stays async,
+        // its call as written (a realm program).
         const settled = settleAwaits(fn, checker);
-        if (!settled) return undefined;
+        if (!settled) return { function: fn, settled: [] };
         // Its call yields what its promise held (`Promise<void>` is `void`).
         const awaited = checker.getAwaitedType(fn.returnType);
         if (!awaited)
@@ -464,49 +502,50 @@ function dropUnreachedFunctions(
     program: IrProgram,
     dropped: IrExpression,
 ): void {
-    const referenced =
-        (visit: (each: IrExpression) => void) => (expression: IrExpression) => {
-            if (expression.kind === "closure") visit(expression);
-            if (
-                expression.kind === "call" &&
-                expression.callee.kind === "function"
-            )
-                visit(expression);
-        };
-    const functionOf = (expression: IrExpression): IrFunction | undefined =>
-        expression.kind === "closure"
-            ? expression.function
-            : expression.kind === "call" &&
-                expression.callee.kind === "function"
-              ? expression.callee.function
-              : undefined;
-    const reach = (from: IrFunction[], seen: Set<IrFunction>): void => {
-        for (let fn = from.pop(); fn; fn = from.pop()) {
-            if (seen.has(fn)) continue;
-            seen.add(fn);
-            walkFunction(
-                fn,
-                referenced((expression) => {
-                    const target = functionOf(expression);
-                    if (target) from.push(target);
-                }),
-            );
-        }
-    };
-    const kept = new Set<IrFunction>();
-    reach([program.entry], kept);
+    const kept = reachedFunctions([program.entry]);
     const handlers: IrFunction[] = [];
-    walker(
-        referenced((expression) => {
-            const target = functionOf(expression);
-            if (target) handlers.push(target);
-        }),
-    ).expression(dropped);
-    const gone = new Set<IrFunction>();
-    reach(handlers, gone);
+    walker((expression) => {
+        const target = referencedFunction(expression);
+        if (target) handlers.push(target);
+    }).expression(dropped);
+    const gone = reachedFunctions(handlers);
     program.functions = program.functions.filter(
         (fn) => kept.has(fn) || !gone.has(fn),
     );
+}
+
+/** The function a call by name or a closure references, if it is one. */
+export function referencedFunction(
+    expression: IrExpression,
+): IrFunction | undefined {
+    return expression.kind === "closure"
+        ? expression.function
+        : expression.kind === "call" && expression.callee.kind === "function"
+          ? expression.callee.function
+          : undefined;
+}
+
+/**
+ * The functions `roots` reach, themselves included, through the calls by
+ * name and the closures their bodies hold, the expressions `skipped`
+ * answers for aside.
+ */
+export function reachedFunctions(
+    roots: Iterable<IrFunction>,
+    skipped?: (expression: IrExpression) => boolean,
+): Set<IrFunction> {
+    const reached = new Set<IrFunction>();
+    const pending = [...roots];
+    for (let fn = pending.pop(); fn; fn = pending.pop()) {
+        if (reached.has(fn)) continue;
+        reached.add(fn);
+        walkFunction(fn, (expression) => {
+            if (skipped?.(expression)) return;
+            const target = referencedFunction(expression);
+            if (target && !reached.has(target)) pending.push(target);
+        });
+    }
+    return reached;
 }
 
 /** Whether anything but `call` reaches `fn`: another call, a closure of it. */

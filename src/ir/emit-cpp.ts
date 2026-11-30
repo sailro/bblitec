@@ -11,8 +11,10 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import ts from "typescript";
-import type { HandleKind } from "../compiler/data-types/model.js";
-import { isHandleKind } from "../compiler/data-types/handles.js";
+import {
+    isEngineObjectKind,
+    type EngineObjectKind,
+} from "../compiler/data-types/handles.js";
 import {
     exponentiationCall,
     jsBitwiseCall,
@@ -49,7 +51,7 @@ import type {
     IrStorage,
     IrUnaryOperator,
 } from "./model.js";
-import { refuse } from "./refusal.js";
+import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
     engineCallName,
     generationValue,
@@ -76,6 +78,8 @@ import { engineHandleKind } from "./storage.js";
  */
 export interface EngineProgram {
     readonly facts: EngineFacts;
+    /** The functions only generation runs (`absorbedFunctions`): not spelled. */
+    readonly absorbed: ReadonlySet<IrFunction>;
     readonly emission: (engine: string) => EngineEmission;
     readonly frame: {
         /** What precedes the IR runtime: the includes and the scene registration wrapper. */
@@ -113,6 +117,8 @@ function held(representation: Representation): Held {
             return representation.kind;
         case "handle":
             return `handle:${representation.handle}`;
+        case "resource":
+            return `handle:${representation.resource}`;
         default:
             return "value";
     }
@@ -152,9 +158,11 @@ function strictCode(declaration: ts.Node): boolean {
 }
 
 /** The engine object a value held as `kind` is the handle of, if it is one. */
-function handleOf(kind: Held): HandleKind | undefined {
+function handleOf(kind: Held): EngineObjectKind | undefined {
     const handle = kind.startsWith("handle:") ? kind.slice(7) : undefined;
-    return handle !== undefined && isHandleKind(handle) ? handle : undefined;
+    return handle !== undefined && isEngineObjectKind(handle)
+        ? handle
+        : undefined;
 }
 
 /** A C++ identifier fragment of a source name. */
@@ -332,6 +340,15 @@ function condition(cpp: string): string {
     return cpp.slice(1, -1);
 }
 
+/** The smallest source node holding every operand: the operation they are operands of. */
+function commonAncestor(operands: readonly Operand[]): ts.Node {
+    const [first, ...rest] = operands.map((operand) => operand.node);
+    if (!first) throw new Error("An operation without operands.");
+    const holds = (node: ts.Node): boolean =>
+        rest.every((each) => node.pos <= each.pos && each.end <= node.end);
+    return ts.findAncestor(first, holds) ?? first.getSourceFile();
+}
+
 function indent(lines: readonly string[]): string[] {
     return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
 }
@@ -427,6 +444,9 @@ class ProgramEmitter {
     /** The last `await` spelled: the one an enclosing lambda refuses. */
     private lastAwait: ts.Node | undefined;
 
+    /** In collect mode, the functions, classes and globals a refusal skipped. */
+    private readonly refused = new Set<IrFunction | IrClass | IrLocal>();
+
     /** The engine spelling of an engine program, over its engine's local. */
     private readonly engineSpellings = new Map<string, EngineEmission>();
 
@@ -446,9 +466,11 @@ class ProgramEmitter {
             );
             if (cls.construct) this.constructors.add(cls.construct);
             if (cls.keyedMethods.length > 0)
-                refuse(
-                    cls.declaration,
-                    "A method of a computed key is not spelled yet.",
+                this.lines(cls, () =>
+                    refuse(
+                        cls.declaration,
+                        "A method of a computed key is not spelled yet.",
+                    ),
                 );
             for (const local of cls.statics.values()) {
                 this.globals.add(local);
@@ -486,27 +508,38 @@ class ProgramEmitter {
         if (entry.parameters.length > 0)
             refuse(entry.declaration, "The entry takes no parameters.");
         const functions = this.program.functions.filter(
-            (fn) => fn !== entry && !this.constructors.has(fn),
+            (fn) =>
+                fn !== entry &&
+                !this.constructors.has(fn) &&
+                !this.engineProgram?.absorbed.has(fn),
         );
-        for (const fn of [entry, ...functions, ...this.constructors]) {
-            // The engine frame runs no event loop (`standaloneMainCpp`).
-            if (fn.async && this.engineProgram)
-                refuse(
-                    fn.declaration,
-                    "An async function in an engine program is not spelled yet.",
-                );
-            if (fn.generator)
-                refuse(
-                    fn.declaration,
-                    "A generator function is not spelled yet.",
-                );
-        }
+        for (const fn of [entry, ...functions, ...this.constructors])
+            this.lines(fn, () => {
+                // The engine frame runs no event loop (`standaloneMainCpp`).
+                if (fn.async && this.engineProgram)
+                    refuseEngine(
+                        fn.declaration,
+                        "An async function in an engine program is not spelled yet.",
+                    );
+                if (fn.generator)
+                    refuse(
+                        fn.declaration,
+                        "A generator function is not spelled yet.",
+                    );
+                return [];
+            });
         const classes = this.classOrder();
         const definitions = [
-            ...functions.map((fn) => this.functionDefinition(fn)),
-            ...classes.map((cls) => this.constructorDefinition(cls)),
-            ...classes.map((cls) => this.constructionThunk(cls)),
-            this.entryDefinition(),
+            ...functions.map((fn) =>
+                this.lines(fn, () => this.functionDefinition(fn)),
+            ),
+            ...classes.map((cls) =>
+                this.lines(cls, () => this.constructorDefinition(cls)),
+            ),
+            ...classes.map((cls) =>
+                this.lines(cls, () => this.constructionThunk(cls)),
+            ),
+            this.lines(entry, () => this.entryDefinition()),
         ];
         const frame = this.engineProgram?.frame;
         return [
@@ -525,10 +558,12 @@ class ProgramEmitter {
                         .map((field) => stringLiteral(field.name))
                         .join(", ")}});`,
             ),
-            ...[...this.globals].map((local) =>
-                this.statics.has(local)
-                    ? `${this.storedType(this.storage.representation(local))} ${this.localName(local)}{};`
-                    : `bbl::ir::Binding<${this.storedType(this.storage.representation(local))}> ${this.localName(local)};`,
+            ...[...this.globals].flatMap((local) =>
+                this.lines(local, () => [
+                    this.statics.has(local)
+                        ? `${this.storedType(this.storage.representation(local), local.declaration)} ${this.localName(local)}{};`
+                        : `bbl::ir::Binding<${this.storedType(this.storage.representation(local), local.declaration)}> ${this.localName(local)};`,
+                ]),
             ),
             ...(this.engineProgram?.facts.engineLocal
                 ? [`bbl::StoredEngine ${storedEngine};`]
@@ -536,15 +571,22 @@ class ProgramEmitter {
             ...this.caches,
             ...this.globalDefinitions,
             "",
-            ...functions.map((fn) => `${this.functionHead(fn)};`),
-            ...classes.map((cls) => `${this.constructorHead(cls)};`),
-            ...classes.map(
-                (cls) =>
+            ...functions.flatMap((fn) =>
+                this.lines(fn, () => [`${this.functionHead(fn)};`]),
+            ),
+            ...classes.flatMap((cls) =>
+                this.lines(cls, () => [
+                    `${this.constructorHead(cls)};`,
                     `bbl::ir::Value ${this.constructorNames.get(cls)!}_new(bbl::js::Array<bbl::ir::Value> arguments);`,
+                ]),
             ),
             "",
-            ...classes.flatMap((cls) => this.classDefinition(cls)),
-            ...classes.flatMap((cls) => this.privateDefinitionsOf(cls)),
+            ...classes.flatMap((cls) =>
+                this.lines(cls, () => this.classDefinition(cls)),
+            ),
+            ...classes.flatMap((cls) =>
+                this.lines(cls, () => this.privateDefinitionsOf(cls)),
+            ),
             ...definitions.flat(),
             "} // namespace bbl_program",
             frame
@@ -554,6 +596,21 @@ class ProgramEmitter {
     }
 
     // ── classes ───────────────────────────────────────────────────────
+
+    /**
+     * The lines `spell` spells for a function, class or global; in collect
+     * mode, none once one of its spellings refused (`refusalUnit`).
+     */
+    private lines(
+        owner: IrFunction | IrClass | IrLocal,
+        spell: () => string[],
+    ): string[] {
+        if (this.refused.has(owner)) return [];
+        return refusalUnit(owner.declaration, spell, () => {
+            this.refused.add(owner);
+            return [];
+        });
+    }
 
     /** The classes, each after its base: a class table names its base's. */
     private classOrder(): IrClass[] {
@@ -712,13 +769,16 @@ class ProgramEmitter {
     private engine(node: ts.Node, scope?: Scope): EngineEmission {
         const program = this.engineProgram;
         if (!program?.facts.engine)
-            return refuse(
+            return refuseEngine(
                 node,
                 "An engine object in a program that reaches no engine operation is not spelled.",
             );
         const local = program.facts.engineLocal;
         if (!local)
-            return refuse(node, "An engine program without createEngine.");
+            return refuseEngine(
+                node,
+                "An engine program without createEngine.",
+            );
         const engine = this.engineReference(local, scope);
         let spelling = this.engineSpellings.get(engine);
         if (!spelling) {
@@ -742,17 +802,28 @@ class ProgramEmitter {
 
     /**
      * An operand of an engine operation: its C++ as held, its IR, its
-     * handle. An object literal's (an options bag, whose fields the engine
-     * reach admits only as values generation knows or locals) is spelled
-     * field by field, when engine emission asks.
+     * handle. An object or array literal's (an options bag, a tuple) is
+     * spelled whole, field by field or element by element, when engine
+     * emission asks.
      */
     private engineOperand(
         expression: IrExpression,
         scope: Scope,
     ): EngineOperand {
         const object = unview(expression);
+        const spell = () => this.spell(expression, scope).cpp;
+        if (object.kind === "array" && !object.elements.some((e) => e.spread))
+            return {
+                get cpp() {
+                    return spell();
+                },
+                expression,
+                elements: () =>
+                    object.elements.map((element) =>
+                        this.engineOperand(element.value, scope),
+                    ),
+            };
         if (object.kind === "object") {
-            const spell = () => this.spell(expression, scope).cpp;
             return {
                 get cpp() {
                     return spell();
@@ -788,7 +859,9 @@ class ProgramEmitter {
      * type assertion (storage's `engineHandleKind`), which a read unboxes
      * checked.
      */
-    private engineTypeOf(expression: IrExpression): HandleKind | undefined {
+    private engineTypeOf(
+        expression: IrExpression,
+    ): EngineObjectKind | undefined {
         return (
             handleOf(held(this.storage.representation(expression))) ??
             engineHandleKind(unview(expression).type)
@@ -808,9 +881,9 @@ class ProgramEmitter {
     ): void {
         const handle = this.engineTypeOf(receiver);
         if (handle)
-            refuse(
+            refuseEngine(
                 node,
-                `${access} of an engine object (${handle}) is not spelled: its properties are the engine's.`,
+                `${access} on an engine object (${handle}) is not spelled: its properties are the engine's.`,
             );
     }
 
@@ -820,7 +893,7 @@ class ProgramEmitter {
      * is a statement.
      */
     private engineResult(
-        spelled: { readonly cpp: string; readonly handle?: HandleKind },
+        spelled: { readonly cpp: string; readonly handle?: EngineObjectKind },
         held: Held,
     ): Spelled {
         return {
@@ -838,7 +911,7 @@ class ProgramEmitter {
         const node = expression.node;
         const args = expression.arguments.map((argument) => {
             if (argument.spread)
-                refuse(
+                refuseEngine(
                     argument.value.node,
                     "A spread argument of an engine operation is not spelled.",
                 );
@@ -846,7 +919,7 @@ class ProgramEmitter {
         });
         const call = this.engine(node, scope).call(name, args, node);
         if (!call)
-            return refuse(
+            return refuseEngine(
                 node,
                 `The engine operation ${name} is not spelled yet.`,
             );
@@ -913,7 +986,7 @@ class ProgramEmitter {
             vector.name,
             value.arguments.map((argument) => {
                 if (argument.spread)
-                    refuse(
+                    refuseEngine(
                         argument.value.node,
                         "A spread argument of an engine vector's set is not spelled.",
                     );
@@ -925,28 +998,29 @@ class ProgramEmitter {
 
     // ── conversions ───────────────────────────────────────────────────
 
-    /** The C++ type of a value held as `kind`: an engine handle's is the engine spelling's. */
-    private heldType(kind: Held): string {
+    /**
+     * The C++ type of a value held as `kind` at `site` (the value, or the
+     * local, parameter or function holding it): an engine handle's is the
+     * engine spelling's.
+     */
+    private heldType(kind: Held, site: ts.Node): string {
         const handle = handleOf(kind);
         // The engine lives in the local its creation is declared in (`declaration`).
         if (handle === "engine")
-            return refuse(
-                this.program.entry.declaration,
+            return refuseEngine(
+                site,
                 "An engine held outside the local createEngine's result is declared in is not spelled yet.",
             );
-        if (handle)
-            return this.engine(this.program.entry.declaration).handleType(
-                handle,
-            );
+        if (handle) return this.engine(site).handleType(handle);
         return kind === "void"
             ? "void"
             : (unboxedTypes.get(kind) ?? "bbl::ir::Value");
     }
 
     /** The C++ type of a stored value (a local, a parameter): `void` stores as a `Value`. */
-    private storedType(representation: Representation): string {
+    private storedType(representation: Representation, site: ts.Node): string {
         const kind = held(representation);
-        return this.heldType(kind === "void" ? "value" : kind);
+        return this.heldType(kind === "void" ? "value" : kind, site);
     }
 
     /** `cpp`, held as `from`, as `to`: boxed or unboxed at the boundary; no implicit JavaScript conversion. */
@@ -963,22 +1037,22 @@ class ProgramEmitter {
         const toHandle = handleOf(to);
         if (fromHandle || toHandle) {
             if (fromHandle === "engine" || toHandle === "engine")
-                return refuse(
+                return refuseEngine(
                     node,
                     "The engine held in a dynamic place is not spelled; another function reaches it through the program's stored engine.",
                 );
             if (fromHandle && to === "value")
                 return `bbl::ir::box_engine(${cpp})`;
             if (toHandle && from === "value")
-                return `bbl::ir::unbox_engine<${this.heldType(to)}>(${cpp}, ${stringLiteral(`a ${toHandle}`)})`;
-            return refuse(
+                return `bbl::ir::unbox_engine<${this.heldType(to, node)}>(${cpp}, ${stringLiteral(`a ${toHandle}`)})`;
+            return refuseEngine(
                 node,
                 `An engine object (${from}) is used as a ${to}.`,
             );
         }
         if (to === "value") return `bbl::ir::box(${cpp})`;
         if (from === "value")
-            return `bbl::ir::unbox<${this.heldType(to)}>(${cpp})`;
+            return `bbl::ir::unbox<${this.heldType(to, node)}>(${cpp})`;
         return refuse(
             node,
             `A ${from} is used as a ${to}; the IR states no conversion.`,
@@ -1260,7 +1334,10 @@ class ProgramEmitter {
     private parameterType(parameter: IrParameter): string {
         const type = parameter.rest
             ? "bbl::ir::Value"
-            : this.heldType(this.localHeld(parameter.local));
+            : this.heldType(
+                  this.localHeld(parameter.local),
+                  parameter.local.declaration,
+              );
         return parameter.initializer ? `std::optional<${type}>` : type;
     }
 
@@ -1272,7 +1349,7 @@ class ProgramEmitter {
     }
 
     private cellType(local: IrLocal): string {
-        return `bbl::js::Ref<bbl::ir::Binding<${this.heldType(this.localHeld(local))}>>`;
+        return `bbl::js::Ref<bbl::ir::Binding<${this.heldType(this.localHeld(local), local.declaration)}>>`;
     }
 
     /** A function's parameter list: its cells, its receiver, its parameters. */
@@ -1292,7 +1369,7 @@ class ProgramEmitter {
     }
 
     private functionHead(fn: IrFunction): string {
-        return `${this.heldType(held(this.resultRepresentation(fn)))} ${this.functionNames.get(fn)!}(${this.parameterList(fn)})`;
+        return `${this.heldType(held(this.resultRepresentation(fn)), fn.declaration)} ${this.functionNames.get(fn)!}(${this.parameterList(fn)})`;
     }
 
     private scopeOf(fn: IrFunction, result: Held): Scope {
@@ -1322,7 +1399,7 @@ class ProgramEmitter {
             const kind = parameter.rest ? "value" : this.localHeld(local);
             const input = this.parameterName(parameter);
             const value = parameter.initializer
-                ? `${input}.has_value() ? std::move(*${input}) : ${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`
+                ? `${input}.has_value() ? std::move(*${input}) : ${this.heldType(kind, local.declaration)}(${this.expression(parameter.initializer, kind, scope)})`
                 : `std::move(${input})`;
             return [this.declaration(local, value)];
         });
@@ -1341,13 +1418,13 @@ class ProgramEmitter {
         // the engine's operations take by reference (`engineReference`).
         if (local === this.engineProgram?.facts.engineLocal) {
             if (!value)
-                refuse(
+                refuseEngine(
                     local.declaration,
                     "The engine held in a local declared without createEngine's result is not spelled yet.",
                 );
             return `auto ${name} = ${value}; ${storedEngine} = bbl::StoredEngine(${name});`;
         }
-        const type = this.heldType(this.localHeld(local));
+        const type = this.heldType(this.localHeld(local), local.declaration);
         if (this.globals.has(local))
             return this.statics.has(local)
                 ? `${name} = ${value ?? `${type}{}`};`
@@ -1449,7 +1526,13 @@ class ProgramEmitter {
                 : [],
         );
         const spelled = (statements: readonly IrStatement[]): string[] =>
-            statements.flatMap((statement) => this.statement(statement, scope));
+            statements.flatMap((statement) =>
+                refusalUnit(
+                    statementUnit(statement),
+                    () => this.statement(statement, scope),
+                    () => [],
+                ),
+            );
         const start = block.statements.findIndex(
             (statement) =>
                 statement.kind === "expression" &&
@@ -1519,7 +1602,7 @@ class ProgramEmitter {
                 // A captured local's cell is its block's (`block`).
                 if (this.celled(local))
                     return [
-                        `${this.localName(local)}->init(${value ?? `${this.heldType(this.localHeld(local))}{}`});`,
+                        `${this.localName(local)}->init(${value ?? `${this.heldType(this.localHeld(local), local.declaration)}{}`});`,
                     ];
                 return [this.declaration(local, value)];
             }
@@ -1937,7 +2020,9 @@ class ProgramEmitter {
             `std::exception_ptr ${pending};`,
             ...(completes ? [`int ${frame.completion} = 0;`] : []),
             ...(frame.returns && kind !== "void"
-                ? [`std::optional<${this.heldType(kind)}> ${frame.returned};`]
+                ? [
+                      `std::optional<${this.heldType(kind, scope.function.declaration)}> ${frame.returned};`,
+                  ]
                 : []),
             "try {",
             ...indent(inner),
@@ -2089,7 +2174,7 @@ class ProgramEmitter {
         const combined = combine(names);
         return {
             cpp: this.immediate(
-                this.heldType(combined.held),
+                this.heldType(combined.held, commonAncestor(operands)),
                 `${declarations.join(" ")} return ${combined.cpp};`,
             ),
             held: combined.held,
@@ -2547,7 +2632,7 @@ class ProgramEmitter {
                 return {
                     prelude: [
                         `const bbl::ir::Value ${holder} = ${this.expression(target.object, "value", scope)};`,
-                        `const ${this.heldType(keyHeld)} ${key} = ${this.convert(index.cpp, index.held, keyHeld, node)};`,
+                        `const ${this.heldType(keyHeld, node)} ${key} = ${this.convert(index.cpp, index.held, keyHeld, node)};`,
                     ],
                     read: `bbl::ir::element(${holder}, ${key})`,
                     write: (value) =>
@@ -2559,9 +2644,14 @@ class ProgramEmitter {
     }
 
     /** A place's operands, then `body`, as a lambda returning `kind`. */
-    private placeLambda(place: SpelledPlace, kind: Held, body: string): string {
+    private placeLambda(
+        place: SpelledPlace,
+        kind: Held,
+        node: ts.Node,
+        body: string,
+    ): string {
         return this.immediate(
-            this.heldType(kind),
+            this.heldType(kind, node),
             [...place.prelude, body].join(" "),
         );
     }
@@ -2594,6 +2684,7 @@ class ProgramEmitter {
                 cpp: this.placeLambda(
                     place,
                     kind,
+                    node,
                     `auto ${stored} = ${value.cpp}; ${store({ cpp: stored, held: value.held })}`,
                 ),
                 held: kind,
@@ -2621,6 +2712,7 @@ class ProgramEmitter {
                 cpp: this.placeLambda(
                     place,
                     kind,
+                    node,
                     `${read} if (${keep}) return ${this.convert(old, place.held, kind, node)}; auto ${right} = ${value.cpp}; ${store({ cpp: right, held: value.held })}`,
                 ),
                 held: kind,
@@ -2638,6 +2730,7 @@ class ProgramEmitter {
             cpp: this.placeLambda(
                 place,
                 kind,
+                node,
                 `${read} auto ${combined} = ${result.cpp}; ${store({ cpp: combined, held: result.held })}`,
             ),
             held: kind,
@@ -2658,6 +2751,7 @@ class ProgramEmitter {
             cpp: this.placeLambda(
                 place,
                 kind,
+                node,
                 `const double ${old} = ${this.numeric({ cpp: place.read, held: place.held }, node)}; const double ${next} = ${old} ${step} 1.0; ${place.write(
                     this.convert(next, "number", place.held, node),
                 )} return ${this.convert(expression.prefix ? next : old, "number", kind, node)};`,
@@ -2973,7 +3067,7 @@ class ProgramEmitter {
                   : `!(${this.nullish(holder, "nullish")})`;
         return {
             cpp: this.immediate(
-                this.heldType(kind),
+                this.heldType(kind, node),
                 `auto ${name} = ${left.cpp}; if (${keep}) return ${this.convert(name, left.held, kind, node)}; return ${this.convert(right.cpp, right.held, kind, node)};`,
             ),
             held: kind,
@@ -3180,7 +3274,7 @@ class ProgramEmitter {
             if (!scope.visible.has(local) || !this.celled(local))
                 refuse(
                     node,
-                    `'${local.name}', which ${fn.name || "a function"} captures, is not in scope here.`,
+                    `'${local.name}', which '${fn.name || "a function"}' captures, is not in scope here.`,
                 );
             return this.localName(local);
         });
@@ -3206,7 +3300,7 @@ class ProgramEmitter {
             const kind = this.localHeld(parameter.local);
             const value = `bbl::ir::argument(${values}, ${index})`;
             return parameter.initializer
-                ? `bbl::ir::present<${this.heldType(kind)}>(${value})`
+                ? `bbl::ir::present<${this.heldType(kind, parameter.local.declaration)}>(${value})`
                 : this.convert(
                       value,
                       "value",
@@ -3296,7 +3390,7 @@ class ProgramEmitter {
                 continue;
             }
             const kind = this.localHeld(parameter.local);
-            const type = this.heldType(kind);
+            const type = this.heldType(kind, parameter.local.declaration);
             const argument = args[next++];
             if (argument?.spread)
                 return refuse(
@@ -3463,7 +3557,7 @@ class ProgramEmitter {
                     ].join(", ")})`;
                     return {
                         cpp: this.immediate(
-                            this.heldType(result),
+                            this.heldType(result, node),
                             `bbl::js::Array<bbl::ir::Value> ${values} = ${array(operands.map((operand) => operand.cpp))}; ${result === "void" ? `${invoke};` : `return ${invoke};`}`,
                         ),
                         held: result,
@@ -3903,7 +3997,7 @@ class ProgramEmitter {
         const result = this.chainLink(value, kind, scope, statements);
         return {
             cpp: this.immediate(
-                this.heldType(kind),
+                this.heldType(kind, node),
                 `${statements.join(" ")} return ${this.convert(result.cpp, result.held, kind, node)};`,
             ),
             held: kind,
@@ -4125,7 +4219,7 @@ class ProgramEmitter {
                     operands.length !== (cancel ? 1 : 2)
                 )
                     spelling.refuse(
-                        `${name} on an engine takes ${cancel ? "a timer's id" : "a callback and a delay"}.`,
+                        `'${name}' on an engine takes ${cancel ? "a timer's id" : "a callback and a delay"}.`,
                     );
                 if (cancel)
                     return {
@@ -4171,7 +4265,11 @@ class ProgramEmitter {
     ): Spelled {
         if (PROPERTY_READING_INTRINSICS.has(name))
             for (const argument of args)
-                this.dynamicReceiver(argument.value, name, argument.value.node);
+                this.dynamicReceiver(
+                    argument.value,
+                    `A call of '${name}'`,
+                    argument.value.node,
+                );
         if (!speller)
             return refuse(
                 node,

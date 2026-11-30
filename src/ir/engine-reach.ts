@@ -21,12 +21,16 @@ import {
     type EngineOperation,
     nodeMaterialCreation,
     recordMeshMaterial,
+    sprite2DLayerOptionsCpp,
+    billboardSystemOptionsCpp,
     recordSceneLight,
 } from "../engine-operations.js";
 import {
     engineCallName,
     generationValue,
+    engineConstantName,
     generationDocument,
+    reachedFunctions,
     unsettledAwait,
     unview,
     UNKNOWN_AT_GENERATION,
@@ -51,13 +55,20 @@ import {
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import { standardDiffuseTexture } from "../compiler/assignments.js";
 import {
+    blendModeCpp,
+    pinnedDefaultBlendCpp,
+    spriteDepthMode,
     spriteAtlasAddressMode,
     spriteAtlasLoadOptionsCpp,
     spriteAtlasSampling,
     type SpriteAtlasLoadOptions,
 } from "../compiler/intrinsics/sprite.js";
 import { spriteAtlasAssetSource } from "../executed-module-assets.js";
-import { loadSpriteAtlasDefaults } from "../lowering/pinned-factory-defaults.js";
+import {
+    billboardSystemDefaults,
+    loadSpriteAtlasDefaults,
+    sprite2DLayerDefaults,
+} from "../lowering/pinned-factory-defaults.js";
 import {
     decidePbrMaterialOptions,
     PBR_MATERIAL_OPTION_NAMES,
@@ -65,10 +76,9 @@ import {
     pbrMaterialOptionsCpp,
     type PbrMaterialOptionValues,
 } from "../compiler/intrinsics/material-options.js";
-import { floatLiteral } from "../cpp-literals.js";
 import { tableEntry } from "../compiler/table-options.js";
 import { loadTexture2DOptionFields } from "../pinned-address-modes.js";
-import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
+import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import type {
     IrBlock,
     IrExpression,
@@ -77,7 +87,7 @@ import type {
     IrProgram,
     IrStatement,
 } from "./model.js";
-import { refuse } from "./refusal.js";
+import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
 
 /**
@@ -106,6 +116,8 @@ export interface EngineReach {
      * (`recordsNothingPerCall`): emission spells no other as one.
      */
     readonly frameCallbacks: ReadonlySet<IrFunction>;
+    /** The functions only prepared arguments reach (`absorbedFunctions`), which emission spells none of. */
+    readonly absorbed: ReadonlySet<IrFunction>;
     /** The program's adaptations for its ordered features. */
     adaptations(features: readonly Feature[]): CompileAdaptation[];
 }
@@ -119,7 +131,8 @@ type Reached =
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     | { readonly kind: "material"; readonly value: Value }
     | { readonly kind: "asset" }
-    | { readonly kind: "texture"; readonly storage: "file" };
+    | { readonly kind: "texture"; readonly storage: "file" }
+    | { readonly kind: "sprite-layer"; readonly depth: string };
 
 export function engineReach(
     program: IrProgram,
@@ -534,6 +547,76 @@ export function engineReach(
                     },
                 };
             }
+            case "createSprite2DLayer": {
+                const options = argument(call, 1);
+                if (!options)
+                    return refuse(
+                        call.node,
+                        "createSprite2DLayer without options is not reached yet.",
+                    );
+                const layer = sprite2DLayerOptions(options);
+                prepared.set(options, layer.cpp);
+                sceneManifest.recordPlainSpriteProgram("sprite");
+                return { kind: "sprite-layer", depth: layer.depth };
+            }
+            case "createSpriteRenderer": {
+                const options = argument(call, 1);
+                if (!options) return undefined;
+                // A depth-enabled layer draws inside a scene pass, never in
+                // the standalone renderer pass, which has no depth attachment.
+                const layers = objectField(options, "layers");
+                const listed = layers && unview(layers);
+                if (listed?.kind !== "array")
+                    return refuse(
+                        options.node,
+                        "createSpriteRenderer's layers are an array literal here.",
+                    );
+                for (const element of listed.elements) {
+                    const layer = element.spread
+                        ? undefined
+                        : expression(element.value);
+                    if (layer?.kind !== "sprite-layer")
+                        refuse(
+                            element.value.node,
+                            "A sprite renderer layer the engine reach does not know.",
+                        );
+                    if (layer.depth !== "none")
+                        refuse(
+                            element.value.node,
+                            'SpriteRenderer layers require depth: "none"; attach depth-enabled layers to a scene.',
+                        );
+                }
+                const clearValue = objectField(options, "clearValue");
+                const color = clearValue && generationValue(clearValue);
+                if (
+                    clearValue &&
+                    (!isKnownRecord(color) ||
+                        !Object.values(color).every(
+                            (channel) => typeof channel === "number",
+                        ))
+                )
+                    refuse(
+                        clearValue.node,
+                        "A sprite clear colour generation does not know is not reached yet.",
+                    );
+                sceneManifest.recordPureSpriteVertex();
+                return undefined;
+            }
+            case "createFacingBillboardSystem":
+            case "createAxisLockedBillboardSystem": {
+                const options = argument(
+                    call,
+                    name === "createAxisLockedBillboardSystem" ? 2 : 1,
+                );
+                if (!options)
+                    return refuse(
+                        call.node,
+                        `${name} without options is not reached yet.`,
+                    );
+                prepared.set(options, billboardSystemOptions(options, name));
+                sceneManifest.recordPlainSpriteProgram("billboard");
+                return undefined;
+            }
             case "loadSpriteAtlas": {
                 const source = argument(call, 1);
                 const options = argument(call, 2);
@@ -641,10 +724,17 @@ export function engineReach(
             refuse(node, "A mesh material the engine reach does not know.");
     };
 
-    const expression = (value: IrExpression): Reached | undefined => {
+    const expression = (
+        value: IrExpression,
+        awaited = false,
+    ): Reached | undefined => {
         switch (value.kind) {
             case "view":
-                return expression(value.value);
+                return expression(value.value, awaited);
+            // An await a realm program keeps: the function goes on, in
+            // order, once what it awaits settles.
+            case "await":
+                return expression(value.value, true);
             case "local":
                 return values.get(value.local);
             case "property": {
@@ -656,13 +746,37 @@ export function engineReach(
             case "call": {
                 const name = engineCallName(value);
                 if (name === undefined) {
+                    // The entry wrapper a realm program keeps asynchronous,
+                    // `main().catch(handler)`: `main` runs in order, the
+                    // handler out of order.
+                    const caught =
+                        value.callee.kind === "intrinsic" &&
+                        value.callee.name === "Promise.prototype.catch"
+                            ? value.callee.receiver
+                            : undefined;
+                    const wrapper = caught ?? value;
                     if (
-                        value.callee.kind === "function" &&
-                        value.callee.function === facts.entryWrapper
+                        wrapper.kind === "call" &&
+                        wrapper.callee.kind === "function" &&
+                        wrapper.callee.function === facts.entryWrapper
                     ) {
-                        body(value.callee.function);
+                        body(wrapper.callee.function);
+                        for (const argument of caught ? value.arguments : [])
+                            reachUnordered(argument.value);
                         return undefined;
                     }
+                    // An asynchronous function running engine operations
+                    // goes on after its first await kept; called without
+                    // awaiting it, its caller's operations interleave.
+                    const pending =
+                        value.callee.kind === "function"
+                            ? engineFunctions.pending.get(value.callee.function)
+                            : undefined;
+                    if (pending && !awaited)
+                        refuse(
+                            value.node,
+                            "An asynchronous function running engine operations, called without awaiting it, is not reached yet.",
+                        );
                     // A program function running engine operations, called
                     // here in the order the program runs: followed, its
                     // parameters bound to what its arguments reached.
@@ -727,7 +841,11 @@ export function engineReach(
     const body = (fn: IrFunction): Reached | undefined => {
         const statements = fn.body.statements;
         for (const [index, each] of statements.entries()) {
-            const result = statement(each);
+            const result = refusalUnit(
+                statementUnit(each),
+                () => statement(each),
+                () => undefined,
+            );
             if (!result) continue;
             if (index !== statements.length - 1)
                 reachUnordered({ statements: statements.slice(index + 1) });
@@ -814,40 +932,53 @@ export function engineReach(
         };
         if ("node" in at) walker(visit).expression(at);
         else walker(visit).block(at);
+        // Each call and store refuses once, in collect mode the others still reached.
+        const refused = new Set<IrExpression>();
+        const reach = (site: IrExpression, run: () => void): void =>
+            refusalUnit(undefined, run, () => {
+                refused.add(site);
+            });
         for (const { name, call } of calls)
             if (name !== undefined && !engineOperation(name))
-                refuseUnknownOperation(name, call);
-        for (const { fn } of calls) {
+                reach(call, () => refuseUnknownOperation(name, call));
+        for (const { fn, call } of calls) {
             // An asynchronous function running engine operations: what keeps it so.
             const pending = fn && engineFunctions.pending.get(fn);
-            if (pending?.kind !== "await") continue;
-            const awaited = engineCallName(pending.value);
-            if (awaited !== undefined && !engineOperation(awaited))
-                refuseUnknownOperation(awaited, pending.value);
-            refuse(
-                pending.node,
-                "An await of something other than an engine operation the runtime completes before it returns, in a function running engine operations, is not reached yet.",
-            );
+            if (pending?.kind !== "await" || refused.has(call)) continue;
+            reach(call, () => {
+                const awaited = engineCallName(pending.value);
+                if (awaited !== undefined && !engineOperation(awaited))
+                    refuseUnknownOperation(awaited, pending.value);
+                refuse(
+                    pending.node,
+                    "An await of something other than an engine operation the runtime completes before it returns, in a function running engine operations, is not reached yet.",
+                );
+            });
         }
         for (const { name, call, fn } of calls) {
+            if (refused.has(call)) continue;
             if (fn) {
                 reachUnorderedFunction(fn);
                 continue;
             }
-            const operation =
-                name === undefined ? undefined : engineOperation(name);
-            if (!operation || !recordsNothingPerCall(operation))
-                refuse(
-                    call.node,
-                    "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
-                );
-            for (const feature of operation.features)
-                reachFeature(feature, call.node);
+            reach(call, () => {
+                const operation =
+                    name === undefined ? undefined : engineOperation(name);
+                if (!operation || !recordsNothingPerCall(operation))
+                    refuse(
+                        call.node,
+                        "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
+                    );
+                for (const feature of operation.features)
+                    reachFeature(feature, call.node);
+            });
         }
         for (const store of stores)
-            refuse(
-                store.node,
-                "A store the engine reach records, where it does not follow the order it runs in, is not reached yet.",
+            reach(store, () =>
+                refuse(
+                    store.node,
+                    "A store the engine reach records, where it does not follow the order it runs in, is not reached yet.",
+                ),
             );
     };
     body(program.entry);
@@ -871,6 +1002,7 @@ export function engineReach(
         assetPayloads,
         prepared,
         frameCallbacks,
+        absorbed: absorbedFunctions(program, prepared),
         adaptations: (ordered) =>
             compileAdaptations(
                 {
@@ -898,6 +1030,161 @@ export function engineReach(
     };
 }
 
+/**
+ * `createSprite2DLayer`'s options struct from options generation knows,
+ * over the pin's defaults; a blend mode, a custom shader or a view refuses.
+ */
+function sprite2DLayerOptions(value: IrExpression): {
+    readonly cpp: string;
+    readonly depth: string;
+} {
+    const site = value.node;
+    const fail = (message: string): never => refuse(site, message);
+    const { known, blend } = spriteFactoryOptions(
+        value,
+        "createSprite2DLayer",
+        "sprite",
+        ["capacity", "opacity", "visible", "order", "depth", "layerZ", "pivot"],
+    );
+    const number = (
+        name: "capacity" | "opacity" | "order" | "layerZ",
+        precision: "float" | "double",
+    ) => {
+        const field = known[name];
+        if (field === undefined) return {};
+        if (typeof field !== "number")
+            return fail(`createSprite2DLayer's ${name} takes a number.`);
+        return {
+            [name]:
+                precision === "float"
+                    ? floatLiteral(field)
+                    : doubleLiteral(field),
+        };
+    };
+    const visible = known.visible;
+    if (visible !== undefined && typeof visible !== "boolean")
+        fail("createSprite2DLayer's visible takes a boolean.");
+    const pivot =
+        known.pivot === undefined ? undefined : numberLanes(known.pivot, 2);
+    if (known.pivot !== undefined && !pivot)
+        fail("createSprite2DLayer's pivot takes two numbers.");
+    const defaults = sprite2DLayerDefaults();
+    const depth = known.depth ?? defaults.depth;
+    if (typeof depth !== "string")
+        return fail("createSprite2DLayer's depth takes a string.");
+    const cpp = sprite2DLayerOptionsCpp({
+        ...number("capacity", "double"),
+        blend:
+            blend ?? pinnedDefaultBlendCpp("sprite", defaults.blendMode, fail),
+        ...number("opacity", "float"),
+        ...(typeof visible === "boolean" ? { visible: String(visible) } : {}),
+        ...number("order", "float"),
+        depth: tableEntry(
+            { fail: (_node, message) => fail(message) },
+            spriteDepthMode,
+            depth,
+            site,
+        ),
+        ...number("layerZ", "double"),
+        ...(pivot ? { pivot: pivot.map(doubleLiteral) } : {}),
+        program: "0u",
+        textures: "{}",
+        textureNames: "{}",
+    });
+    return { cpp, depth };
+}
+
+/**
+ * A sprite or billboard factory's options: a `blendMode` naming one of
+ * the pin's `family` descriptor exports, and the `names` options as
+ * values generation knows; any other option refuses.
+ */
+function spriteFactoryOptions(
+    value: IrExpression,
+    operation: string,
+    family: "sprite" | "billboard",
+    names: readonly string[],
+): { known: Record<string, GenerationValue>; blend?: string } {
+    const site = value.node;
+    const object = unview(value);
+    if (object.kind !== "object")
+        return refuse(
+            site,
+            `${operation}'s options are an object literal here.`,
+        );
+    const fail = (message: string): never => refuse(site, message);
+    let blend: string | undefined;
+    const known: Record<string, GenerationValue> = {};
+    for (const [index, field] of object.layout.fields.entries()) {
+        const part = object.fields[index];
+        if (!part) continue;
+        if (field.name === "blendMode") {
+            const name = engineConstantName(part);
+            blend =
+                name === undefined
+                    ? fail(
+                          `${operation}'s blendMode names a pinned descriptor here.`,
+                      )
+                    : blendModeCpp(family, name, fail);
+            continue;
+        }
+        if (!names.includes(field.name))
+            fail(`${operation}'s '${field.name}' is not reached yet.`);
+        const knownPart = generationValue(part);
+        if (knownPart === UNKNOWN_AT_GENERATION)
+            return fail(
+                `${operation}'s ${field.name} is not a value generation knows here.`,
+            );
+        known[field.name] = knownPart;
+    }
+    return { known, ...(blend === undefined ? {} : { blend }) };
+}
+
+/**
+ * A billboard system factory's options struct from options generation
+ * knows, over the pin's defaults; a custom shader refuses.
+ */
+function billboardSystemOptions(
+    value: IrExpression,
+    operation: string,
+): string {
+    const site = value.node;
+    const fail = (message: string): never => refuse(site, message);
+    const { known, blend } = spriteFactoryOptions(
+        value,
+        operation,
+        "billboard",
+        ["capacity", "opacity", "visible", "order", "alphaCutoff"],
+    );
+    const number = (name: "capacity" | "opacity" | "order" | "alphaCutoff") => {
+        const field = known[name];
+        if (field === undefined) return {};
+        if (typeof field !== "number")
+            return fail(`${operation}'s ${name} takes a number.`);
+        return { [name]: floatLiteral(field) };
+    };
+    const visible = known.visible;
+    if (visible !== undefined && typeof visible !== "boolean")
+        fail(`${operation}'s visible takes a boolean.`);
+    return billboardSystemOptionsCpp({
+        ...number("capacity"),
+        blend:
+            blend ??
+            pinnedDefaultBlendCpp(
+                "billboard",
+                billboardSystemDefaults().blendMode,
+                fail,
+            ),
+        ...number("opacity"),
+        ...(typeof visible === "boolean" ? { visible: String(visible) } : {}),
+        ...number("order"),
+        ...number("alphaCutoff"),
+        program: "0u",
+        textures: "{}",
+        textureNames: "{}",
+    });
+}
+
 /** `loadSpriteAtlas`'s options, as generation knows them; refuses others. */
 function spriteAtlasOptions(
     value: IrExpression,
@@ -922,12 +1209,8 @@ function spriteAtlasOptions(
             ].includes(name)
         )
             refuse(site, `loadSpriteAtlas's '${name}' is not reached yet.`);
-    const grid = known.gridSize;
-    if (
-        !Array.isArray(grid) ||
-        grid.length !== 2 ||
-        !grid.every((lane) => typeof lane === "number")
-    )
+    const grid = numberLanes(known.gridSize, 2);
+    if (!grid)
         return refuse(
             site,
             "loadSpriteAtlas takes a [width, height] gridSize generation knows.",
@@ -958,8 +1241,8 @@ function spriteAtlasOptions(
     if (sampling !== undefined && typeof sampling !== "string")
         refuse(site, "loadSpriteAtlas's sampling takes a string.");
     return {
-        cellWidth: floatLiteral(grid[0] as number),
-        cellHeight: floatLiteral(grid[1] as number),
+        cellWidth: floatLiteral(grid[0]!),
+        cellHeight: floatLiteral(grid[1]!),
         ...(typeof sampling === "string"
             ? {
                   sampling: tableEntry(
@@ -1053,6 +1336,43 @@ function objectField(
         (field) => field.name === name,
     );
     return object.fields[index];
+}
+
+/**
+ * The program functions no run of the program reaches: only through a
+ * prepared argument (a drawn sprite atlas's factory, which generation runs
+ * and bakes) or not at all. The program runs its entry, the methods and
+ * constructors of its classes, and whatever those reference outside the
+ * prepared arguments.
+ */
+function absorbedFunctions(
+    program: IrProgram,
+    prepared: ReadonlyMap<IrExpression, string>,
+): Set<IrFunction> {
+    const inPrepared = new Set<IrExpression>();
+    for (const argument of prepared.keys())
+        walker((expression) => {
+            inPrepared.add(expression);
+        }).expression(argument);
+    const live = reachedFunctions(
+        program.functions.filter(
+            (fn) => fn === program.entry || fn.owner !== undefined,
+        ),
+        (expression) => inPrepared.has(expression),
+    );
+    return new Set(program.functions.filter((fn) => !live.has(fn)));
+}
+
+/** A list of `count` numbers generation knows, or undefined. */
+function numberLanes(
+    value: GenerationValue | undefined,
+    count: number,
+): number[] | undefined {
+    if (!Array.isArray(value) || value.length !== count) return undefined;
+    const lanes = value.filter(
+        (lane): lane is number => typeof lane === "number",
+    );
+    return lanes.length === count ? lanes : undefined;
 }
 
 /** A parsed JSON object. */

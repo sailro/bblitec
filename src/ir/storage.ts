@@ -22,7 +22,10 @@ import type {
     IrStored,
 } from "./model.js";
 import { walker, walkFunction } from "./walk.js";
-import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
+import {
+    pinnedHandleKind,
+    pinnedResourceValueKind,
+} from "../compiler/data-types/pinned-handles.js";
 import type { HandleKind } from "../compiler/data-types/model.js";
 import { declaredIn } from "../compiler/symbols.js";
 
@@ -932,6 +935,13 @@ export function representationOf(
                 ? "undefined"
                 : "none";
     if (present.length === 0) return { kind: "dynamic" };
+    // A resource value is its native value, whatever its members.
+    const resources = new Set(
+        present.map((member) => pinnedResourceValueKind(member)),
+    );
+    const resource = [...resources][0];
+    if (resources.size === 1 && resource !== undefined)
+        return { kind: "resource", resource, absent };
     // An engine object is its native handle, whatever its members.
     const handles = new Set(present.map((member) => engineHandleKind(member)));
     const handle = [...handles][0];

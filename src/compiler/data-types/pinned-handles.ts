@@ -7,6 +7,7 @@ import ts from "typescript";
 import { isPinnedSource } from "../../pinned-program.js";
 import { declaredIn } from "../symbols.js";
 import type { HandleKind } from "./model.js";
+import { pinnedResourceKind, type ResourceKind } from "./handles.js";
 
 /** The pinned type name each handle kind is declared as. */
 const pinnedHandleTypes: Record<string, HandleKind> = {
@@ -164,6 +165,18 @@ function pinnedHandle(
                 )))
         ? kind
         : undefined;
+}
+
+/**
+ * The resource value kind of a pinned type (`pinnedResourceKind`), gated on
+ * the pinned typings as `pinnedHandleKind` is.
+ */
+export function pinnedResourceValueKind(
+    type: ts.Type,
+): ResourceKind | undefined {
+    const symbol = type.aliasSymbol ?? type.symbol;
+    const kind = symbol ? pinnedResourceKind(symbol.name) : undefined;
+    return kind && declaredIn(symbol, "babylon") ? kind : undefined;
 }
 
 /** The pinned type names whose values are `kind` handles. */

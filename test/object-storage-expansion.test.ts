@@ -7,7 +7,7 @@ import { createCompilerProgram } from "../src/compiler/program.js";
 import { DataTypeRegistry } from "../src/compiler/data-types.js";
 import { ClassHierarchy } from "../src/compiler/class-members.js";
 import { mergeNativeRecordStorage } from "../src/compiler/native-record-storage.js";
-import { refusalClass } from "../src/compiler/survey.js";
+import { refusalClass } from "../src/compiler/compile-error.js";
 import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
