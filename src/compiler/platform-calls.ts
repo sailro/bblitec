@@ -34,6 +34,15 @@ import {
 } from "./types.js";
 import { UiProjection } from "./ui-projection.js";
 import {
+    uiAppendChildCpp,
+    uiAppendTextCpp,
+    uiClassCpp,
+    uiCreateElementCpp,
+    uiClassNameRefusal,
+    uiElementTagRefusal,
+    uiSetAttributeCpp,
+} from "./ui-operations.js";
+import {
     computedStyleElement,
     documentEngine,
     documentVisibilityAvailable,
@@ -67,11 +76,11 @@ import {
 } from "./option-helpers.js";
 import { compileCustomEventDispatch } from "./custom-events.js";
 import { compilePointerCapture } from "./pointer-capture.js";
+import { compileDateParse, compileDateUtc } from "./dates.js";
 import {
-    compileDateParse,
-    compileDateUtc,
     EPOCH_MILLISECONDS_CPP,
-} from "./dates.js";
+    PERFORMANCE_MILLISECONDS_CPP,
+} from "./clocks.js";
 import { uiSelectorId } from "../ui-selector.js";
 import {
     classifyUiQuerySelector,
@@ -727,7 +736,7 @@ export class PlatformCalls {
         ) {
             return {
                 kind: "number",
-                cpp: "bbl::pal::performance_milliseconds()",
+                cpp: PERFORMANCE_MILLISECONDS_CPP,
                 impure: true,
             };
         }
@@ -1676,18 +1685,8 @@ export class PlatformCalls {
                     call,
                     `Native SVG element '${tag}' is outside the bounded svg/shape/text/image subset.`,
                 );
-            if (!/^[a-z][a-z0-9-]*$/i.test(tag)) {
-                this.context.fail(
-                    argumentAt(call, 0),
-                    `Native UI element tag '${tag}' is not valid.`,
-                );
-            }
-            if (UiProjection.UI_IMPLEMENTATION_TAGS.has(normalizedTag)) {
-                this.context.fail(
-                    argumentAt(call, 0),
-                    `Native UI element tag '${tag}' is reserved for the retained projection.`,
-                );
-            }
+            const tagRefusal = uiElementTagRefusal(tag, "Native UI element");
+            if (tagRefusal) this.context.fail(argumentAt(call, 0), tagRefusal);
             if (!svg && normalizedTag === "video")
                 this.ui.requireRetainedVideo(call);
             if (!svg && normalizedTag === "caption")
@@ -1700,7 +1699,11 @@ export class PlatformCalls {
             this.ui.uiStaticIdsByCreation.set(call, uiStaticId);
             return {
                 kind: "ui-element",
-                cpp: `bbl::ui_create_${svg ? "svg_" : ""}element(${engine}, ${this.context.cppString(normalizedTag)})`,
+                cpp: uiCreateElementCpp(
+                    engine,
+                    this.context.cppString(normalizedTag),
+                    svg,
+                ),
                 engineCpp: engine,
                 uiTag: normalizedTag,
                 uiStaticId,
@@ -2437,10 +2440,12 @@ export class PlatformCalls {
             }
             return {
                 kind: "void",
-                cpp:
-                    `bbl::ui_set_attribute(${engine}, ${element.cpp}, ` +
-                    `${this.context.cppString(sourceName)}, ` +
-                    `${value})`,
+                cpp: uiSetAttributeCpp(
+                    engine,
+                    element.cpp,
+                    this.context.cppString(sourceName),
+                    value,
+                ),
             };
         }
         if (element && callee.name === "insertBefore") {
@@ -2607,7 +2612,7 @@ export class PlatformCalls {
                 ...child,
                 cpp: element.uiRoot
                     ? `bbl::ui_append_to_root(${engine}, ${child.cpp})`
-                    : `bbl::ui_append_child(${engine}, ${element.cpp}, ${child.cpp})`,
+                    : uiAppendChildCpp(engine, element.cpp, child.cpp),
                 engineCpp: engine,
             };
         }
@@ -2697,8 +2702,7 @@ export class PlatformCalls {
                         call,
                     );
                     this.ui.recordUiStaticRootAppend(child);
-                    if (text)
-                        return `bbl::ui_append_text(${engine}, {}, ${value.cpp})`;
+                    if (text) return uiAppendTextCpp(engine, "{}", value.cpp);
                     return `bbl::ui_append_to_root(${engine}, ${child.cpp})`;
                 }
                 this.context.expectSameEngine(receiver, child, call);
@@ -2708,8 +2712,8 @@ export class PlatformCalls {
                         ? `bbl::ui_insert_text(${engine}, ${receiver.cpp}, ${value.cpp}, ${reference})`
                         : `bbl::ui_insert_child(${engine}, ${receiver.cpp}, ${child.cpp}, ${reference})`;
                 if (text)
-                    return `bbl::ui_append_text(${engine}, ${receiver.cpp}, ${value.cpp})`;
-                return `bbl::ui_append_child(${engine}, ${receiver.cpp}, ${child.cpp})`;
+                    return uiAppendTextCpp(engine, receiver.cpp, value.cpp);
+                return uiAppendChildCpp(engine, receiver.cpp, child.cpp);
             };
             const operations: string[] = [];
             if (replace) {
@@ -2738,7 +2742,7 @@ export class PlatformCalls {
                 ).cpp;
                 const append = receiver.uiRoot
                     ? `bbl::ui_append_to_root(${engine}, ${node})`
-                    : `bbl::ui_append_child(${engine}, ${receiver.cpp}, ${node})`;
+                    : uiAppendChildCpp(engine, receiver.cpp, node);
                 operations.push(
                     `[&] { for (const auto& ${child} : ${value.spread}) static_cast<void>(${append}); }()`,
                 );
@@ -2894,12 +2898,8 @@ export class PlatformCalls {
                         });
                         return { argument, cpp: name };
                     }
-                    if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(token)) {
-                        this.context.fail(
-                            argument,
-                            `Native UI class name '${token}' is not valid.`,
-                        );
-                    }
+                    const refusal = uiClassNameRefusal(token);
+                    if (refusal) this.context.fail(argument, refusal);
                     return {
                         argument,
                         token,
@@ -2944,12 +2944,14 @@ export class PlatformCalls {
                 }
                 const engine = this.context.requireEngine(classElement, call);
                 const elementCpp = classElement.cpp;
-                // add and remove run the token list's update steps; a toggle
-                // changes the list only with the class's presence.
-                const toggle = (token: { cpp: string }): string =>
-                    `bbl::${method === "toggle" ? "ui_toggle_class" : "ui_set_class"}(${engine}, ${elementCpp}, ${token.cpp}`;
-                const toggles = names.map(
-                    (token) => `${toggle(token)}, ${enabled})`,
+                const toggles = names.map((token) =>
+                    uiClassCpp(
+                        engine,
+                        elementCpp,
+                        token.cpp,
+                        method === "toggle",
+                        enabled,
+                    ),
                 );
                 return forced
                     ? {
@@ -2964,7 +2966,7 @@ export class PlatformCalls {
                     : this.elementBoolean(
                           presenceFlagCpp(classElement),
                           call,
-                          `${toggle(name)})`,
+                          uiClassCpp(engine, elementCpp, name.cpp, true),
                       );
             }
         }
