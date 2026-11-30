@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compileIrSource } from "../src/ir/compile.js";
+import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
+import { RefusalInventory } from "../src/ir/inventory.js";
 import { IrRefusal } from "../src/ir/refusal.js";
 import {
     optionalNativeFixtureTools,
@@ -124,4 +125,31 @@ test("refuses the element operations the entry compiler lowers by what it knows 
                 error instanceof IrRefusal && error.message.endsWith(message),
             body,
         );
+});
+
+test("groups an element property the IR does not spell as browser work", () => {
+    let refused: IrRefusals | undefined;
+    try {
+        compileIrSource(
+            engineProgram(`    const label = document.createElement("span");
+    label.textContent = "score";`),
+            { fileName: "dom-property.ts" },
+            "collect",
+        );
+    } catch (error) {
+        if (!(error instanceof IrRefusals)) throw error;
+        refused = error;
+    }
+    assert.ok(refused);
+    const inventory = new RefusalInventory(".");
+    inventory.add("dom-property.ts", refused);
+    assert.deepEqual(
+        inventory.report().classes.map((each) => [each.construct, each.group]),
+        [
+            [
+                "A store to the DOM property textContent of an element is not spelled yet.",
+                "browser/DOM",
+            ],
+        ],
+    );
 });

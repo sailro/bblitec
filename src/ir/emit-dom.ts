@@ -1,6 +1,6 @@
 import type ts from "typescript";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
-import { refuse } from "./refusal.js";
+import { refuse, refusalOrigin } from "./refusal.js";
 
 /**
  * A property read of a retained UI element (a DOM node the program
@@ -14,9 +14,11 @@ export function uiElementRead(
 ): EngineSpelled | undefined {
     if (object.handle !== "ui-element") return undefined;
     if (name === "classList") return { cpp: object.cpp, handle: "ui-element" };
-    return refuse(
-        node,
-        `The DOM property ${name} of an element is not spelled yet.`,
+    return refusalOrigin("browser", () =>
+        refuse(
+            node,
+            `The DOM property ${name} of an element is not spelled yet.`,
+        ),
     );
 }
 
@@ -27,8 +29,10 @@ export function uiElementWrite(
     node: ts.Node,
 ): false {
     if (object.handle !== "ui-element") return false;
-    return refuse(
-        node,
-        `A store to the DOM property ${name} of an element is not spelled yet.`,
+    return refusalOrigin("browser", () =>
+        refuse(
+            node,
+            `A store to the DOM property ${name} of an element is not spelled yet.`,
+        ),
     );
 }
