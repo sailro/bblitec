@@ -26,6 +26,7 @@ import {
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
 import { recordAt } from "./compiler/record-access.js";
+import { splatContainerByLoader } from "./compiler/assets.js";
 import { PARTICLE_REGISTRATION_FEATURES } from "./compiler/intrinsics/particle.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
 import {
@@ -1369,6 +1370,28 @@ const handle = (kind: EngineObjectKind): EngineArgument => ({
     handle: kind,
 });
 
+/** A container loader's call, by its row (`splatContainerByLoader`). */
+function splatContainerLoad(loader: string): EngineOperation {
+    const row = splatContainerByLoader(loader)!;
+    return splatLoad(row.entryPoint, [row.feature]);
+}
+
+/** A splat loader's call over its scene and the asset path the reach prepared. */
+function splatLoad(
+    entryPoint: string,
+    features: readonly Feature[],
+): EngineOperation {
+    return {
+        features: ["loader:splat", ...features, "renderer:scene"],
+        parameters: [handle("scene"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [scene, url]) =>
+            `bbl::${entryPoint}(${scene}, ${url})`,
+        result: "splat-mesh",
+        synchronous: true,
+    };
+}
+
 /**
  * `createTransformNode`'s numbers after its name, in order, each at its
  * native width: the position keeps the pin's double width, as a mesh's
@@ -1934,6 +1957,30 @@ export const ENGINE_OPERATIONS = operations({
     startParticleSystem: generationStep(1),
     stopParticleSystem: generationStep(1),
     animateParticleSystem: generationStep(2),
+    /**
+     * The splat loaders: the cloud's asset the reach registers and prepares
+     * (`SPLAT_CONTAINERS` for the containers), the native entry point the
+     * loader's row names; `loadSplat`'s shader fragments are generation's.
+     */
+    loadSplat: {
+        ...splatLoad("load_splat", []),
+        parameters: [
+            handle("scene"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+        ],
+    },
+    loadSPZ: splatContainerLoad("loadSPZ"),
+    loadSOG: splatContainerLoad("loadSOG"),
+    /** The cloud's TRS baked into its rows, the lowered pinned bake's entry point. */
+    bakeCurrentTransformIntoVertices: {
+        features: ["loader:splat-bake"],
+        parameters: [handle("splat-mesh")],
+        required: 1,
+        spell: (engine, [splat]) =>
+            `bbl::bake_current_transform_into_vertices(${engine}, ${splat})`,
+        synchronous: true,
+    },
     /**
      * The text family's static path: generation loads the font and shapes
      * each default text data (`recordTextData`), which native creates by

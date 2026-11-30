@@ -371,6 +371,12 @@ export function withPathValues<T>(
  * primitive field of it, or of an element literal of it, keeps its value.
  */
 let readOnlyLiterals = new WeakSet<IrLocal>();
+/**
+ * The read-only literals (`readOnlyLiterals`) only engine operations read,
+ * as operands: no read hands a nested object of them out, so generation
+ * knows the whole literal, nested records included.
+ */
+let wholeLiterals = new WeakSet<IrLocal>();
 
 /**
  * The array or object literal an expression is at generation, where no
@@ -535,6 +541,8 @@ function recordLocalInitializers(program: IrProgram): void {
     // element reads of each local.
     const readElements = new Set<IrExpression>();
     const elementReads = new Map<IrLocal, number>();
+    // The reads that are an engine operation's operand (`wholeLiterals`).
+    const operandReads = new Map<IrLocal, number>();
     // A store, an update or a delete through a property or an element of
     // a local, at any depth, changes its literal.
     const stored = new Set<IrLocal>();
@@ -593,8 +601,24 @@ function recordLocalInitializers(program: IrProgram): void {
                         if (!argument.spread) {
                             unchanging(argument.value);
                             const read = unview(argument.value);
-                            if (read.kind === "local")
-                                count(literalReads, read.local);
+                            // An operation's argument, or an element of
+                            // an array literal it takes, which it reads.
+                            const locals =
+                                read.kind === "local"
+                                    ? [read.local]
+                                    : read.kind === "array"
+                                      ? read.elements.flatMap((element) => {
+                                            const each = unview(element.value);
+                                            return !element.spread &&
+                                                each.kind === "local"
+                                                ? [each.local]
+                                                : [];
+                                        })
+                                      : [];
+                            for (const local of locals) {
+                                count(literalReads, local);
+                                count(operandReads, local);
+                            }
                         }
                 if (
                     expression.kind === "assign" ||
@@ -688,6 +712,11 @@ function recordLocalInitializers(program: IrProgram): void {
             }
     }
     readOnlyLiterals = new WeakSet(candidates);
+    wholeLiterals = new WeakSet(
+        [...candidates].filter(
+            (local) => (reads.get(local) ?? 0) === operandReads.get(local),
+        ),
+    );
 }
 
 /**
@@ -752,6 +781,7 @@ export function generationValue(
                 // (`readOnlyLiterals`).
                 return typeof value !== "object" ||
                     value === null ||
+                    wholeLiterals.has(expression.local) ||
                     (readOnlyLiterals.has(expression.local) &&
                         Object.values(value).every(
                             (field) =>

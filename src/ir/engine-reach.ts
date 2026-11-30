@@ -3,7 +3,9 @@ import { CompilerSymbols } from "../compiler/symbols.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import { holdsOnly } from "../compiler/type-facts.js";
 import {
+    assetPathCpp,
     executedModuleReference,
+    splatContainerByLoader,
     type ExecutedModuleReferenceContext,
 } from "../compiler/assets.js";
 import { isSupportedFunction, unwrapExpression } from "../compiler/syntax.js";
@@ -37,6 +39,7 @@ import type {
     GeometryOutputTaskManifest,
     NodeShadowLight,
     PixelsTextureSource,
+    SplatFragmentManifest,
     Value,
 } from "../compiler/types.js";
 
@@ -103,7 +106,6 @@ import {
     type GenerationValue,
 } from "./engine.js";
 import { AssetRegistry } from "../compiler/asset-registry.js";
-import { assetPathCpp } from "../compiler/assets.js";
 import { configureDecoderBase } from "../compiler/asset-decoders.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
 import {
@@ -342,6 +344,8 @@ import {
     textDataCreationCpp,
 } from "../compiler/intrinsics/text.js";
 import type { StaticTextLayout } from "../pinned-text-data.js";
+import { sceneSplatFragmentManifest } from "../compiler/intrinsics/asset.js";
+import { isSplatFragmentExport } from "../pinned-splat-fragments.js";
 import {
     isDeterministicRandomRead,
     recordDeterministicRandomArrow,
@@ -970,6 +974,37 @@ export function engineReach(
         frameCallbackDepth: 0,
         runtimeControlFlowDepth: 0,
     });
+    /**
+     * `loadSplat`'s shader fragments, which generation splices into the
+     * scene's one composed splat module: each a pinned fragment export,
+     * by its name, or a record of strings generation knows
+     * (`sceneSplatFragmentManifest`).
+     */
+    const splatFragments = (fragments: IrExpression, site: ts.Node): void => {
+        const list = unview(fragments);
+        if (list.kind !== "array" || list.elements.some((each) => each.spread))
+            return refuse(
+                fragments.node,
+                "Splat fragments require a generation-known list.",
+            );
+        sceneManifest.recordSplatFragments(
+            list.elements.map(({ value }): SplatFragmentManifest => {
+                const exported = engineConstantName(value);
+                if (exported !== undefined && isSplatFragmentExport(exported))
+                    return { kind: "pinned", exportName: exported };
+                const known = generationValue(value);
+                return isPlainRecord(known)
+                    ? sceneSplatFragmentManifest(known, (message) =>
+                          refuse(value.node, message),
+                      )
+                    : refuse(
+                          value.node,
+                          "A splat fragment is a pinned fragment export or a record generation knows.",
+                      );
+            }),
+            site,
+        );
+    };
     /** What the text records read of the compilation (`TextRecordContext`). */
     const textRecords = {
         assetRegistry,
@@ -1876,6 +1911,23 @@ export function engineReach(
                 );
                 prepared.set(value, assetPathCpp(asset.output));
                 return { kind: "asset", asset };
+            }
+            // A splat cloud's asset: a plain `.splat`, or a container its
+            // row names (`SPLAT_CONTAINERS`).
+            case "loadSplat":
+            case "loadSPZ":
+            case "loadSOG": {
+                const { value, url } = knownString(call, 1, name);
+                const asset = assetRegistry.registerAsset(
+                    url,
+                    name === "loadSplat"
+                        ? "splat"
+                        : splatContainerByLoader(name)!.kind,
+                );
+                prepared.set(value, assetPathCpp(asset.output));
+                const fragments = argument(call, 2);
+                if (fragments) splatFragments(fragments, call.node);
+                return undefined;
             }
             case "loadBabylon": {
                 const { value, url } = knownString(call, 1, name);

@@ -3342,6 +3342,44 @@ main().catch(console.error);
         /Text pipeline\/order changes require definite initialization before text attachment/,
     );
 });
+test("loads a splat cloud with the shader fragments generation splices, its position a float store", () => {
+    const source = (
+        fragments: string,
+    ) => `import { createArcRotateCamera, createEngine, createSceneContext, gsLinearDepthFragment, loadSplat, registerScene, startEngine } from "babylon-lite";
+const PLUGIN = { id: "tint", fragmentSlots: { GS_FRAGMENT_MAIN_END: "finalColor = vec4<f32>(1.0);" } };
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const splat = await loadSplat(scene, "https://example.com/cloud.splat", ${fragments});
+    splat.position.y += 3;
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("[gsLinearDepthFragment, PLUGIN]"),
+        { fileName: "splat.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::load_splat\(\w+, bbl::asset_path\("[^"]*cloud\.splat"\)\)/,
+    );
+    assert.match(
+        cpp,
+        /\.splat_meshes[^;]*\.position\.y = static_cast<float>\(static_cast<double>\([^;]*\.position\.y\) \+ 3\.0\);/,
+    );
+    assert.ok(manifest.features.includes("loader:splat"));
+    assert.throws(
+        () =>
+            compileIrSource(source("[Math.random() > 0.5 ? PLUGIN : PLUGIN]"), {
+                fileName: "splat-runtime.ts",
+            }),
+        /A splat fragment is a pinned fragment export or a record generation knows\./,
+    );
+});
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

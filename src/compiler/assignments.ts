@@ -2457,7 +2457,7 @@ export function emitPropertyAssignment(
                 kind: "expression",
                 code: `${numericFieldStore(
                     context,
-                    `${recordAt(`${engine}.splat_meshes`, mesh.cpp)}.${trsVector.nativeField}.${component}`,
+                    `${sceneNodeVectorCpp("splat-mesh", mesh.cpp, engine, trsVector)}.${component}`,
                     operator,
                     expression.right,
                     "float",
@@ -3018,6 +3018,7 @@ import {
     isTrsVectorName,
     meshTransformComponentCpp,
     sceneNodeTransformDescriptor,
+    sceneNodeVectorCpp,
 } from "../scene-node-transform-descriptor.js";
 import { lightKindFacts } from "./types.js";
 import type { AssetMeshWalk, Feature, LightKind, Value } from "./types.js";

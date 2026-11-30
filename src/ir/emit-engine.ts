@@ -943,6 +943,24 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
                 if (statements) return statements;
             }
+            // A splat cloud's lane, a float store into its record, which
+            // `build_splat_world` composes each frame: nothing to mark (the
+            // entry compiler's splat write).
+            if (
+                object.handle === "splat-mesh" &&
+                transform &&
+                transform.components.some((each) => each === component)
+            ) {
+                const place = `${sceneNodeVectorCpp("splat-mesh", object.cpp, options.engine, transform)}.${component}`;
+                const number = spellArgument(
+                    { kind: "number", precision: "double" },
+                    value,
+                    vector,
+                );
+                return [
+                    `${place} = static_cast<float>(${operator === undefined ? number : `static_cast<double>(${place}) ${arithmetic(operator, node)} ${number}`});`,
+                ];
+            }
             // The scene's image processing, by the entry compiler's owner.
             if (object.handle === "scene" && vector === "imageProcessing") {
                 if (!SCENE_IMAGE_PROCESSING_PROPERTIES.includes(component))

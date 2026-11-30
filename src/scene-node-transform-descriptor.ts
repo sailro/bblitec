@@ -104,7 +104,7 @@ export function sceneNodeTransformDescriptor(
 
 /**
  * The native place of a scene node's lane (`node.position`), for an owner
- * of `kind` (`mesh`, `transform-node`, `scene-node`, `asset-root`)
+ * of `kind` (`mesh`, `transform-node`, `splat-mesh`, `scene-node`, `asset-root`)
  * held as `owner` in the engine `engine`: its components are read off it.
  */
 export function sceneNodeVectorCpp(
@@ -119,7 +119,7 @@ export function sceneNodeVectorCpp(
             : `${recordAt(`${engine}.assets`, owner)}.root_${transform.nativeField}`
         : kind === "scene-node"
           ? `bbl::scene_node_${transform.nativeField}(${engine}, ${owner})`
-          : `${recordAt(`${engine}.${kind === "mesh" ? "meshes" : "transform_nodes"}`, owner)}.${transform.nativeField}`;
+          : `${recordAt(`${engine}.${kind === "mesh" ? "meshes" : kind === "splat-mesh" ? "splat_meshes" : "transform_nodes"}`, owner)}.${transform.nativeField}`;
 }
 
 /**

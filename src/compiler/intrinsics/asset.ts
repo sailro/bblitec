@@ -322,39 +322,67 @@ function compileSplatFragments(
     });
 }
 
-/** One `{ id, helperFunctions?, fragmentSlots }` a scene declared. */
+/** One `{ id, helperFunctions?, fragmentSlots }` a scene declared, its fields as generation knows them. */
 function sceneSplatFragment(
     context: AssetIntrinsicContext,
     value: Value,
     site: ts.Expression,
 ): SplatFragmentManifest {
     const fields = knownDescriptorProperties(context, value, site);
-    for (const name of Object.keys(fields))
+    const helper = fields.helperFunctions;
+    const slots = fields.fragmentSlots;
+    return sceneSplatFragmentManifest(
+        {
+            ...Object.fromEntries(
+                Object.keys(fields).map((name) => [name, true]),
+            ),
+            id: fields.id?.staticString,
+            helperFunctions:
+                helper && absenceOf(helper) !== "undefined"
+                    ? (helper.staticString ?? null)
+                    : undefined,
+            fragmentSlots: slots
+                ? Object.fromEntries(
+                      Object.entries(
+                          knownDescriptorProperties(context, slots, site),
+                      ).map(([slot, code]) => [slot, code.staticString]),
+                  )
+                : undefined,
+        },
+        (message) => context.fail(site, message),
+    );
+}
+
+/**
+ * A scene's `GsShaderFragment` record from what generation knows of its
+ * fields: `id` and each slot's code strings, `helperFunctions` a string
+ * where present (null where present but not known); no other field.
+ */
+export function sceneSplatFragmentManifest(
+    record: Readonly<Record<string, unknown>>,
+    fail: (message: string) => never,
+): SplatFragmentManifest {
+    for (const name of Object.keys(record))
         if (!["id", "helperFunctions", "fragmentSlots"].includes(name))
-            context.fail(
-                site,
+            fail(
                 "A reached GsShaderFragment carries id, helperFunctions and fragmentSlots only.",
             );
-    const string = (value: Value | undefined): string => {
-        if (value?.staticString === undefined)
-            return context.fail(
-                site,
-                "Splat fragments require generation-known strings.",
-            );
-        return value.staticString;
-    };
-    const slots = fields.fragmentSlots;
-    if (!slots)
-        context.fail(site, "A GsShaderFragment requires id and fragmentSlots.");
-    const helper = fields.helperFunctions;
-    const hasHelper = helper && !(absenceOf(helper) === "undefined");
+    const string = (value: unknown): string =>
+        typeof value === "string"
+            ? value
+            : fail("Splat fragments require generation-known strings.");
+    const slots = record["fragmentSlots"];
+    if (slots === undefined || slots === null || typeof slots !== "object")
+        return fail("A GsShaderFragment requires id and fragmentSlots.");
+    const helper = record["helperFunctions"];
     return {
         kind: "scene",
-        id: string(fields.id),
-        ...(hasHelper ? { helperFunctions: string(helper) } : {}),
-        fragmentSlots: Object.entries(
-            knownDescriptorProperties(context, slots, site),
-        ).map(([slot, code]) => ({ slot, code: string(code) })),
+        id: string(record["id"]),
+        ...(helper !== undefined ? { helperFunctions: string(helper) } : {}),
+        fragmentSlots: Object.entries(slots).map(([slot, code]) => ({
+            slot,
+            code: string(code),
+        })),
     };
 }
 
@@ -945,12 +973,12 @@ function compileBakeCurrentTransformIntoVertices(
     context.expectArgumentCount(call, 1, 1);
     const splat = context.compileValue(argumentAt(call, 0));
     context.expectKind(splat, "splat-mesh", argumentAt(call, 0));
-    context.reachFeature("loader:splat-bake", call);
+    const operation = ENGINE_OPERATIONS.bakeCurrentTransformIntoVertices;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::bake_current_transform_into_vertices(` +
-            `${context.requireEngine(splat, call)}, ${splat.cpp})`,
+        cpp: operation.spell(context.requireEngine(splat, call), [splat.cpp]),
     };
 }
 
