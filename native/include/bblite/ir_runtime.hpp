@@ -771,6 +771,11 @@ template <typename T> [[nodiscard]] Value box_engine(T handle) {
     return Value(EngineObject(std::move(handle)));
 }
 
+/** A native result that may be absent (`js::Nullable<T>`): null, or its handle boxed. */
+template <typename T> [[nodiscard]] Value nullable_engine(const js::Nullable<T>& value) {
+    return value.has_value() ? box_engine(*value) : Value(Null{});
+}
+
 /** The engine object a dynamic place holds, as its handle of a `T`; a TypeError for another value. */
 template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const char* kind) {
     if (const auto* object = value.get_if<EngineObject>())
