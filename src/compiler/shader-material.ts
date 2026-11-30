@@ -56,7 +56,7 @@ import {
 } from "./shader-derivations.js";
 
 /** A shader material's depth comparison, which its pipeline reads at generation. */
-const shaderDepthCompare: TableOption = {
+export const shaderDepthCompare: TableOption = {
     table: depthCompareByPin,
     refusal: (compare) => `Unsupported shader depthCompare '${compare}'.`,
     name: "shader depthCompare",
@@ -136,10 +136,9 @@ function absentShaderOption(
 }
 
 /** Constructor checks apply even when no draw compiles the material's stages. */
-function validateShaderAttributes(
-    context: ShaderMaterialContext,
-    expression: ts.Expression,
+export function validateShaderAttributes(
     attributes: readonly string[],
+    fail: (message: string) => never,
 ): void {
     const pinned = sharedPinnedContext();
     const file = pinned.sourceFile("src/material/shader/shader-vb-support.ts");
@@ -169,23 +168,14 @@ function validateShaderAttributes(
     }
     const seen = new Set<string>();
     for (const attribute of attributes) {
-        if (!supported.has(attribute)) {
-            context.fail(
-                expression,
-                `Unsupported shader attribute '${attribute}'.`,
-            );
-        }
-        if (seen.has(attribute)) {
-            context.fail(
-                expression,
-                `Duplicate shader attribute '${attribute}'.`,
-            );
-        }
+        if (!supported.has(attribute))
+            fail(`Unsupported shader attribute '${attribute}'.`);
+        if (seen.has(attribute))
+            fail(`Duplicate shader attribute '${attribute}'.`);
         seen.add(attribute);
     }
-    if (!seen.has("position")) {
-        context.fail(expression, "Shader attributes must include 'position'.");
-    }
+    if (!seen.has("position"))
+        fail("Shader attributes must include 'position'.");
 }
 
 /** The variant a `createShaderMaterial` options object compiles to. */
@@ -272,7 +262,9 @@ export function compileShaderMaterialOptions(
         );
     }
     const attributes = compileStaticStringArray(context, attributesExpression);
-    validateShaderAttributes(context, attributesExpression, attributes);
+    validateShaderAttributes(attributes, (message) =>
+        context.fail(attributesExpression, message),
+    );
     // Where generation keeps the creation's options, the material keeps
     // the numbers a run-time default holds, which `uniformDecls` copies.
     const keepsCreation = keepsShaderCreations(context);
@@ -403,117 +395,55 @@ export function compileShaderMaterialOptions(
         const expression = context.objectProperty(object, option);
         if (!expression) continue;
         const value = context.compileValue(expression);
-        const number = value.kind === "json-null" ? 0 : value.staticNumber;
-        if (
-            number === undefined ||
-            !Number.isFinite(number) ||
-            (option === "depthBias"
-                ? !Number.isInteger(number) ||
-                  number < -2147483648 ||
-                  number > 2147483647
-                : !Number.isFinite(Math.fround(number)))
-        ) {
-            context.fail(
-                expression,
-                `Shader ${option} requires a static ${option === "depthBias" ? "signed 32-bit integer" : "finite float32 number"}.`,
-            );
-        }
-        depthBiasOptions[option] = number;
+        depthBiasOptions[option] = shaderDepthBias(
+            option,
+            value.kind === "json-null" ? 0 : value.staticNumber,
+            (message) => context.fail(expression, message),
+        );
     }
 
-    // Scene-local variant: the entry file's own WGSL compiles through
-    // the typed shader IR instead of matching a predeclared program.
-    // The pin's `name` is optional and it carries the string onto the
-    // material without reading it back -- nothing upstream composes from
-    // it. The identity is this port's own, so a scene that names nothing
-    // takes the position the reach order gives it, which is what a name
-    // generation cannot settle already took.
     const nameExpression = context.objectProperty(object, "name");
-    // An absent name has no node of its own, so the options object is what
-    // a refusal about the name points at.
-    const nameNode = nameExpression ?? object;
     const staticName = nameExpression
         ? context.compileValue(nameExpression).staticString
         : undefined;
-    const slug =
-        staticName !== undefined
-            ? staticName
-                  .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
-                  .replace(/[^A-Za-z0-9]+/g, "-")
-                  .replace(/^-+|-+$/g, "")
-                  .toLowerCase()
-            : `scene-shader-${context.sceneManifest.reachedShaderPrograms.length}`;
-    if (slug.length === 0) {
-        context.fail(
-            nameNode,
-            "Scene-local shader material names must contain letters or digits.",
-        );
-    }
-    // The shared system table owns the supported names and their layouts.
-    for (const signature of uniforms) {
-        if (!signature.includes(":") && !isShaderSystemMatrix(signature)) {
-            context.fail(
-                uniformsNode,
-                `Reached scene-local shader materials support the ${shaderSystemMatrices.join("/")} system uniforms, received '${signature}'.`,
-            );
-        }
-    }
-    const sceneProgram: CompiledShaderProgram = {
-        name: slug,
-        vertexSource,
-        fragmentSource,
-        attributes,
-        uniforms,
-        ...(dynamicSourceUniforms.length > 0
-            ? { liftedUniforms: dynamicSourceUniforms.length }
-            : {}),
-        uniformDefaults,
-        samplers,
-        samplerDeclarations,
-        ...(externalTextures.length > 0 ? { externalTextures } : {}),
-        storageBuffers,
-        defines,
-        needAlphaBlending,
-        blendMode,
-        ...(blend ? { blend } : {}),
-        needAlphaTesting,
-        backFaceCulling,
-        depthWrite,
-        ...(depthCompare === undefined ? {} : { depthCompare }),
-        ...(depthOnlyFragmentExpression ? { depthOnlyFragment } : {}),
-        ...(thinInstanceColorOption === undefined
-            ? {}
-            : { thinInstanceColorOption }),
-        ...depthBiasOptions,
-    };
-    for (const entry of uniformDefaults) {
-        const declared = uniforms.find((signature) =>
-            signature.startsWith(`${entry.name}:`),
-        );
-        if (!declared) {
-            context.fail(
-                uniformsNode,
-                `Shader uniform default '${entry.name}' has no typed declaration.`,
-            );
-        }
-        const componentCount = typeComponents(
-            declared.slice(declared.indexOf(":") + 1),
-        );
-        if (componentCount === 0) {
-            context.fail(
-                uniformsNode,
-                `Shader uniform default '${entry.name}' has an unsupported type.`,
-            );
-        }
-        if (entry.values.length !== componentCount) {
-            context.fail(
-                uniformsNode,
-                `Shader uniform default '${entry.name}' expects ${componentCount} component(s).`,
-            );
-        }
-    }
-    const reached = reachShaderProgram(context, sceneProgram);
-    context.sceneManifest.recordShaderMaterialSource(reached.name, object);
+    const reached = reachSceneShaderProgram(
+        context,
+        staticName,
+        {
+            vertexSource,
+            fragmentSource,
+            attributes,
+            uniforms,
+            ...(dynamicSourceUniforms.length > 0
+                ? { liftedUniforms: dynamicSourceUniforms.length }
+                : {}),
+            uniformDefaults,
+            samplers,
+            samplerDeclarations,
+            ...(externalTextures.length > 0 ? { externalTextures } : {}),
+            storageBuffers,
+            defines,
+            needAlphaBlending,
+            blendMode,
+            ...(blend ? { blend } : {}),
+            needAlphaTesting,
+            backFaceCulling,
+            depthWrite,
+            ...(depthCompare === undefined ? {} : { depthCompare }),
+            ...(depthOnlyFragmentExpression ? { depthOnlyFragment } : {}),
+            ...(thinInstanceColorOption === undefined
+                ? {}
+                : { thinInstanceColorOption }),
+            ...depthBiasOptions,
+        },
+        object,
+        {
+            // An absent name has no node of its own, so the options object
+            // is what a refusal about the name points at.
+            name: (message) => context.fail(nameExpression ?? object, message),
+            uniforms: (message) => context.fail(uniformsNode, message),
+        },
+    );
     const valueLayout = shaderUniformValueLayout(uniforms);
     const transmissive = compileOptionalStaticBoolean(
         context,
@@ -815,19 +745,13 @@ function compileShaderDefines(
             );
         }
         const name = context.propertyName(property.name);
-        if (!name || !WGSL_IDENTIFIER.test(name)) {
+        if (!name)
             context.fail(
                 property,
-                `Shader material define '${name ?? property.name.getText()}' is not a valid WGSL identifier.`,
+                `Shader material define '${property.name.getText()}' is not a valid WGSL identifier.`,
             );
-        }
-        if (used.has(name)) {
-            context.fail(
-                property,
-                `Shader material define '${name}' collides with another generated identifier.`,
-            );
-        }
-        used.add(name);
+        const fail = (message: string) => context.fail(property, message);
+        reserveShaderDefine(name, used, fail);
         const resolved = context.resolveStaticExpression(property.initializer);
         const value =
             resolved.kind === ts.SyntaxKind.TrueKeyword
@@ -837,10 +761,34 @@ function compileShaderDefines(
                   : expectStaticNumber(context, resolved);
         defines.push({ name, value });
     }
-    // src/material/shader/shader-material.ts sorts the normalized set the
-    // same way before storing it, and the prelude emits it in that order.
-    defines.sort((left, right) => left.name.localeCompare(right.name));
-    return defines;
+    return sortShaderDefines(defines);
+}
+
+/** A define's name: a WGSL identifier, unique among the generated names. */
+export function reserveShaderDefine(
+    name: string,
+    used: Set<string>,
+    fail: (message: string) => never,
+): void {
+    if (!WGSL_IDENTIFIER.test(name))
+        fail(
+            `Shader material define '${name}' is not a valid WGSL identifier.`,
+        );
+    if (used.has(name))
+        fail(
+            `Shader material define '${name}' collides with another generated identifier.`,
+        );
+    used.add(name);
+}
+
+/**
+ * The defines in the order src/material/shader/shader-material.ts sorts
+ * the normalized set before storing it, which the prelude emits.
+ */
+export function sortShaderDefines(
+    defines: CompiledShaderDefine[],
+): CompiledShaderDefine[] {
+    return defines.sort((left, right) => left.name.localeCompare(right.name));
 }
 
 function compileShaderUniformSignatures(
@@ -901,26 +849,16 @@ function compileShaderUniformSignatures(
                 resolved,
                 "defaultValue",
             );
-            // The pin's pipeline files a declaration under the system
-            // uniforms by its name (`_isShaderSystemUniform`), so a system
-            // matrix declared with its own type is that system uniform, as
-            // `uniformDecls` spells the ones a material declared by name.
-            if (
-                !defaultExpression &&
-                isShaderSystemMatrix(uniformName) &&
-                uniformType === "mat4x4<f32>"
-            )
-                return uniformName;
+            const { signature, components: componentCount } =
+                typedShaderUniform(
+                    uniformName,
+                    uniformType,
+                    defaultExpression !== undefined,
+                    (message) => context.fail(type, message),
+                );
             if (defaultExpression) {
                 const resolvedDefault =
                     context.resolveStaticExpression(defaultExpression);
-                const componentCount = typeComponents(uniformType);
-                if (componentCount === 0) {
-                    context.fail(
-                        type,
-                        `Shader uniform default '${uniformName}' has an unsupported type.`,
-                    );
-                }
                 const candidates = ts.isArrayLiteralExpression(resolvedDefault)
                     ? [...resolvedDefault.elements]
                     : [resolvedDefault];
@@ -956,10 +894,119 @@ function compileShaderUniformSignatures(
                     });
                 }
             }
-            return `${uniformName}:${uniformType}`;
+            return signature;
         }),
     );
     return { signatures, defaults, dynamicDefaults };
+}
+
+/**
+ * A typed `uniforms` entry's signature, and the lane count a default
+ * fills (0 without one). The pin's pipeline files a declaration under the
+ * system uniforms by its name (`_isShaderSystemUniform`), so a system
+ * matrix declared with its own type is that system uniform, as
+ * `uniformDecls` spells the ones a material declared by name.
+ */
+export function typedShaderUniform(
+    name: string,
+    type: string,
+    hasDefault: boolean,
+    fail: (message: string) => never,
+): { readonly signature: string; readonly components: number } {
+    if (!hasDefault && isShaderSystemMatrix(name) && type === "mat4x4<f32>")
+        return { signature: name, components: 0 };
+    const components = hasDefault ? typeComponents(type) : 0;
+    if (hasDefault && components === 0)
+        fail(`Shader uniform default '${name}' has an unsupported type.`);
+    return { signature: `${name}:${type}`, components };
+}
+
+/** A scene-local program's options, as each pipeline reads them (`reachSceneShaderProgram`). */
+export type SceneShaderProgramOptions = Omit<CompiledShaderProgram, "name">;
+
+/**
+ * A scene-local `createShaderMaterial` program, the entry compiler's and
+ * the IR's engine reach alike: the entry file's own WGSL compiles through
+ * the typed shader IR instead of matching a predeclared program. The pin's
+ * `name` is optional and it carries the string onto the material without
+ * reading it back -- nothing upstream composes from it. The identity is
+ * this port's own, so a scene that names nothing takes the position the
+ * reach order gives it, which is what a name generation cannot settle
+ * already took. `site` is the options the program's derivations read.
+ */
+export function reachSceneShaderProgram(
+    context: Pick<ShaderMaterialContext, "sceneManifest">,
+    staticName: string | undefined,
+    program: SceneShaderProgramOptions,
+    site: ts.Node,
+    fail: {
+        readonly name: (message: string) => never;
+        readonly uniforms: (message: string) => never;
+    },
+): { name: string; id: number } {
+    const slug =
+        staticName !== undefined
+            ? staticName
+                  .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+                  .replace(/[^A-Za-z0-9]+/g, "-")
+                  .replace(/^-+|-+$/g, "")
+                  .toLowerCase()
+            : `scene-shader-${context.sceneManifest.reachedShaderPrograms.length}`;
+    if (slug.length === 0)
+        fail.name(
+            "Scene-local shader material names must contain letters or digits.",
+        );
+    // The shared system table owns the supported names and their layouts.
+    for (const signature of program.uniforms) {
+        if (!signature.includes(":") && !isShaderSystemMatrix(signature))
+            fail.uniforms(
+                `Reached scene-local shader materials support the ${shaderSystemMatrices.join("/")} system uniforms, received '${signature}'.`,
+            );
+    }
+    for (const entry of program.uniformDefaults) {
+        const declared = program.uniforms.find((signature) =>
+            signature.startsWith(`${entry.name}:`),
+        );
+        if (!declared)
+            fail.uniforms(
+                `Shader uniform default '${entry.name}' has no typed declaration.`,
+            );
+        const componentCount = typeComponents(
+            declared.slice(declared.indexOf(":") + 1),
+        );
+        if (componentCount === 0)
+            fail.uniforms(
+                `Shader uniform default '${entry.name}' has an unsupported type.`,
+            );
+        if (entry.values.length !== componentCount)
+            fail.uniforms(
+                `Shader uniform default '${entry.name}' expects ${componentCount} component(s).`,
+            );
+    }
+    const reached = reachShaderProgram(context, { name: slug, ...program });
+    context.sceneManifest.recordShaderMaterialSource(reached.name, site);
+    return reached;
+}
+
+/** A `depthBias` or `depthBiasSlopeScale` option's static number, which the pipeline reads at generation. */
+export function shaderDepthBias(
+    option: "depthBias" | "depthBiasSlopeScale",
+    number: number | undefined,
+    fail: (message: string) => never,
+): number {
+    if (
+        number === undefined ||
+        !Number.isFinite(number) ||
+        (option === "depthBias"
+            ? !Number.isInteger(number) ||
+              number < -2147483648 ||
+              number > 2147483647
+            : !Number.isFinite(Math.fround(number)))
+    )
+        fail(
+            `Shader ${option} requires a static ${option === "depthBias" ? "signed 32-bit integer" : "finite float32 number"}.`,
+        );
+    return number;
 }
 
 /**
@@ -1072,24 +1119,40 @@ export function resolveShaderUniform(
             "Shader uniform writes require a shader material.",
         );
     }
-    const program = context.sceneManifest.reachedShaderProgram(
+    return shaderUniformSlot(
+        context.sceneManifest,
         material.shaderVariant,
+        compiledName ?? context.compileStringLiteral(nameExpression),
+        expectedCounts,
         nameExpression,
+        (message) => context.fail(nameExpression, message),
     );
-    const name = compiledName ?? context.compileStringLiteral(nameExpression);
+}
+
+/**
+ * The slot a uniform name generation knows writes in a shader variant's
+ * value layout, the entry compiler's and the IR's engine reach alike: the
+ * pin looks the name up at run time; here the layout is settled at
+ * generation, so the write lowers to an offset.
+ */
+export function shaderUniformSlot(
+    sceneManifest: ShaderMaterialContext["sceneManifest"],
+    variant: string,
+    name: string,
+    expectedCounts: readonly number[],
+    site: ts.Node,
+    fail: (message: string) => never,
+): ShaderUniformSlot {
+    const program = sceneManifest.reachedShaderProgram(variant, site);
     const entry = shaderUniformValueLayout(program.uniforms).get(name);
-    if (!entry) {
-        context.fail(
-            nameExpression,
+    if (!entry)
+        fail(
             `Shader variant '${program.name}' declares no custom uniform '${name}'.`,
         );
-    }
-    if (!expectedCounts.includes(entry.count)) {
-        context.fail(
-            nameExpression,
+    if (!expectedCounts.includes(entry.count))
+        fail(
             `Shader uniform '${name}' has ${entry.count} component(s); this setter expects ${expectedCounts.join(" or ")}.`,
         );
-    }
     const signature = program.uniforms.find((uniform) =>
         uniform.startsWith(`${name}:`),
     );

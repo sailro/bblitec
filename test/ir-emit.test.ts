@@ -1553,6 +1553,43 @@ console.log(order.join(", "));
     );
 });
 
+test("regular expressions test, replace and construct as JavaScript does", (t) => {
+    const source = `
+const words = /b(an)+a/i;
+console.log(words.test("BANANA"), words.test("apple"), words.source, words.flags, words.global);
+console.log(String(/a\\/b/g), typeof words, words instanceof RegExp);
+const global = /o/g;
+console.log(global.test("foo"), global.lastIndex, global.test("foo"), global.lastIndex, global.test("foo"), global.lastIndex);
+global.lastIndex = 0;
+console.log("hello world".replace(/o/g, "0"), "abc".replace(/(b)/, "[$1]"));
+console.log("abc".replace(/b/g, (match: string) => match.toUpperCase()));
+console.log("a1b22c".replace(/(\\d+)/g, (match: string, digits: string, offset: number) => "<" + digits.length + "@" + offset + ">"));
+console.log("aba".replace("a", (match: string, offset: number) => match + offset));
+const sources = ["(b)"];
+sources.push("(c)");
+let text = "abc";
+for (const pattern of sources) text = text.replace(new RegExp(pattern, "g"), (match: string, group: string) => group.toUpperCase());
+console.log(text, new RegExp("x", "i").test("X"), String(new RegExp("")));
+try {
+    "aa".replaceAll(/a/, "b");
+} catch (error) {
+    console.log((error as Error).name);
+}
+`;
+    const { cpp } = compileIrSource(source, { fileName: "regexps.ts" });
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/regexps", cpp, {
+                expectedOutput: expected.stdout,
+            });
+        },
+    );
+});
+
 test("emission refuses what it does not spell at the IR node's site", () => {
     const source = `
 function* wait(): Generator<number> { yield 1; }

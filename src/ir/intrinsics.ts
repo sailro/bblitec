@@ -23,6 +23,7 @@ import {
     uiSetAttributeCpp,
 } from "../compiler/ui-operations.js";
 import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
+import { regexpConstruction } from "../compiler/regexp-unicode.js";
 import {
     cssPropertyName,
     cssStylePropertyName,
@@ -639,6 +640,76 @@ function promiseRows(): [string, Speller][] {
         ),
         ["globalThis.close", dynamicFunction("close_realm", 0, 0, "void")],
     ];
+}
+
+/**
+ * RegExp: a construction of known pattern and flags is a literal's
+ * (`regexpConstruction`, the entry compiler's); another is made at run
+ * time, where the `u` flag's rewrite is not.
+ */
+function regexpRows(): [string, Speller][] {
+    return [
+        [
+            "RegExp",
+            (call, spelling) => {
+                const [pattern, flags] = plainArguments(call, spelling, 0, 2);
+                const known = (operand: IntrinsicOperand | undefined) =>
+                    operand === undefined
+                        ? ""
+                        : typeof operand.constant?.value === "string"
+                          ? operand.constant.value
+                          : undefined;
+                const source = known(pattern);
+                const given = known(flags);
+                if (source !== undefined && given !== undefined)
+                    return {
+                        cpp: regexpLiteralCpp(
+                            source,
+                            given,
+                            `bbl::ir::regexp_source(${cppStringLiteral(source)})`,
+                            "constructors",
+                            spelling,
+                        ),
+                        held: "value",
+                    };
+                if (given?.includes("u"))
+                    spelling.refuse(
+                        "A RegExp made at run time with the u flag is not spelled: its pattern is rewritten at compile time.",
+                    );
+                return {
+                    cpp: `bbl::ir::new_regexp(${pattern ? spelling.convert(pattern, "value") : "bbl::ir::Value()"}, ${flags ? spelling.convert(flags, "value") : "bbl::ir::Value()"})`,
+                    held: "value",
+                };
+            },
+        ],
+        [
+            "RegExp.prototype.test",
+            (call, spelling) => {
+                const [text] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::ir::regexp_test(${receiver(call, spelling, "value")}, ${spelling.string(text!)})`,
+                    held: "boolean",
+                };
+            },
+        ],
+    ];
+}
+
+/**
+ * A RegExp of a known pattern and flags (`regexpConstruction`, the entry
+ * compiler's), a literal's or a known construction's, `source` the C++ of
+ * its `source`; refuses where that does.
+ */
+export function regexpLiteralCpp(
+    pattern: string,
+    flags: string,
+    source: string,
+    site: "literals" | "constructors",
+    spelling: Pick<IntrinsicSpelling, "refuse">,
+): string {
+    const construction = regexpConstruction(pattern, flags, site);
+    if ("refusal" in construction) return spelling.refuse(construction.refusal);
+    return `bbl::ir::make_regexp(${construction.cpp}, ${source}, ${cppStringLiteral(flags)})`;
 }
 
 /** Map, Set, WeakMap and WeakSet: their constructions and methods. */
@@ -1273,12 +1344,17 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         `String.prototype.${method}`,
         (call, spelling) => {
             const [search, replacement] = plainArguments(call, spelling, 2, 2);
-            if (search!.held !== "string" || replacement!.held !== "string")
-                spelling.refuse(
-                    `String.prototype.${method} is spelled for a string pattern and a string replacement only.`,
-                );
+            // A RegExp pattern or a function replacement: the runtime's dispatch.
+            const helper =
+                search!.held === "string" && replacement!.held === "string"
+                    ? "bbl::js::string_replace"
+                    : "bbl::ir::string_replace";
+            const operand = (value: IntrinsicOperand): string =>
+                helper === "bbl::js::string_replace"
+                    ? value.cpp
+                    : spelling.convert(value, "value");
             return {
-                cpp: `bbl::js::string_replace(${receiver(call, spelling, "string")}, ${search!.cpp}, ${replacement!.cpp}, ${method === "replaceAll"})`,
+                cpp: `${helper}(${receiver(call, spelling, "string")}, ${operand(search!)}, ${operand(replacement!)}, ${method === "replaceAll"})`,
                 held: "string",
             };
         },
@@ -1371,6 +1447,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...promiseRows(),
     ...uiRows(),
     ...collectionRows(),
+    ...regexpRows(),
     ...typedArrayRows(),
     [
         "ArrayBuffer",
@@ -1444,6 +1521,7 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
             ["Map", "bbl::ir::map_class"],
             ["Promise", "bbl::ir::promise_class"],
             ["Set", "bbl::ir::set_class"],
+            ["RegExp", "bbl::ir::regexp_class"],
             ["WeakMap", "bbl::ir::weak_map_class"],
             ["WeakSet", "bbl::ir::weak_set_class"],
             ["ArrayBuffer", "bbl::ir::array_buffer_class"],
