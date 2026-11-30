@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
@@ -1003,6 +1004,128 @@ main().catch(console.error);
             error instanceof CompileError &&
             error.detail ===
                 "Shader variant 'picture' declares no sampler 'picture'.",
+    );
+});
+
+test("passes a node material's textures under the binding names the call keys them by", () => {
+    const file = resolve("corpus/babylon-lite/lab/lite/src/lite/scene81.ts");
+    const { cpp } = compileIrSource(readFileSync(file, "utf8"), {
+        fileName: file,
+        publicDir: resolve("corpus/babylon-lite/lab/public"),
+    });
+    for (const name of ["AtlasUV", "TriAtlas", "BiAtlas"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `bbl::node_material_texture\\("${name}", l\\d+_atlas\\)`,
+            ),
+        );
+});
+
+test("composes a node material's block selection, its factory absorbed by generation", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createNodeMaterialBlockLoader, createPlane, createSceneContext, nodeFragmentOutputBlock, nodeInputBlock, nodeTransformBlock, nodeVertexOutputBlock, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+function createBlockLoader() {
+    return createNodeMaterialBlockLoader([nodeFragmentOutputBlock, nodeInputBlock, nodeTransformBlock, nodeVertexOutputBlock]);
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, blockLoader: createBlockLoader() });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-block-loader.ts" },
+    );
+    assert.doesNotMatch(cpp, /createBlockLoader/);
+    assert.match(cpp, /bbl::create_node_material\(\w+, 0u, \{\}\)/);
+    const [material] = manifest.nodeMaterials ?? [];
+    assert.deepEqual(
+        material?.blockEmitters?.map((emitter) => emitter.className),
+        [
+            "FragmentOutputBlock",
+            "InputBlock",
+            "TransformBlock",
+            "VertexOutputBlock",
+        ],
+    );
+});
+
+test("composes a node material's closed switch block loader, which no run spells", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+async function loadBlock(className: string): Promise<unknown> {
+    switch (className) {
+        case "InputBlock":
+            return (await import("babylon-lite/material/node/blocks/input-block.js")).emitter;
+        default:
+            throw new Error(className);
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, blockLoader: loadBlock });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-switch-loader.ts" },
+    );
+    assert.doesNotMatch(cpp, /loadBlock|input-block|create_realm_engine/);
+    assert.deepEqual(manifest.nodeMaterials?.[0]?.blockEmitters, [
+        {
+            className: "InputBlock",
+            module: "material/node/blocks/input-block.js",
+        },
+    ]);
+});
+
+test("pairs a node material's shadow generators with their lights' slots", () => {
+    const source = (indices: string) =>
+        `import { addToScene, createArcRotateCamera, createDirectionalLight, createEngine, createEsmDirectionalShadowGenerator, createGround, createHemisphericLight, createSceneContext, parseNodeMaterialFromSnippet, registerSceneWithShadowSupport, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 8, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createHemisphericLight([0, 1, 0], 0.2));
+    const light = createDirectionalLight([-1, -2, -1], 1);
+    addToScene(scene, light);
+    const ground = createGround(engine, { width: 10, height: 10 });
+    ground.receiveShadows = true;
+    light.shadowGenerator = createEsmDirectionalShadowGenerator(engine, light, { mapSize: 512 });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, shadowGenerators: [light.shadowGenerator]${indices} });
+    ground.material = material;
+    addToScene(scene, ground);
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { manifest } = compileIrSource(source(""), {
+        fileName: "node-shadow-generators.ts",
+    });
+    assert.deepEqual(manifest.nodeMaterials?.[0]?.shadowLights, [
+        { lightIndex: 1, generatorIndex: 0 },
+    ]);
+    assert.throws(
+        () =>
+            compileIrSource(source(", shadowLightIndices: [0]"), {
+                fileName: "node-shadow-light-indices.ts",
+            }),
+        /names light 0 for a shadow generator built on light 1/,
     );
 });
 
@@ -2970,6 +3093,69 @@ main().catch(console.error);
             error instanceof CompileError &&
             error.detail === "A callback is not spelled yet.",
     );
+});
+
+test("records a linear-depth material as the entry compiler does", () => {
+    const fileName = "linear-depth.ts";
+    const source = `import { addToScene, createArcRotateCamera, createBox, createEngine, createGround, createLinearDepthMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 10, { x: 0, y: 0, z: 0 });
+    const depth = createLinearDepthMaterial({ near: 0.5, far: 20 });
+    const box = createBox(engine, 2);
+    box.material = depth;
+    addToScene(scene, box);
+    const ground = createGround(engine, { width: 6, height: 6 });
+    ground.material = createLinearDepthMaterial();
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const current = compileSource(source, { fileName });
+    const lowered = lowerIrSource(source, { fileName });
+    const result = projectCompileResult({
+        ...lowered.parts,
+        render: () => ({
+            cpp: "",
+            files: new Map(),
+            sourceUnits: [{ source: fileName, path: "main.cpp" }],
+        }),
+    });
+    result.manifest.inputs = lowered.inputs;
+    assert.deepEqual(result.manifest, current.manifest);
+    const { cpp } = compileIrSource(source, { fileName });
+    assert.equal(cpp.match(/bbl::create_shader_material\(/g)?.length, 2, cpp);
+});
+
+test("spells a mesh's opacity, in run order and in a frame callback", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, createStandardMaterial, onBeforeRender, registerScene, setMeshOpacity, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    sphere.material = createStandardMaterial();
+    setMeshOpacity(sphere, 0.5);
+    addToScene(scene, sphere);
+    let frame = 0;
+    onBeforeRender(scene, () => {
+        frame += 1;
+        if (frame === 3) setMeshOpacity(sphere, 1);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "mesh-opacity.ts" },
+    );
+    assert.equal(cpp.match(/bbl::set_mesh_opacity\(/g)?.length, 2, cpp);
+    assert.ok(manifest.features.includes("mesh:opacity"));
 });
 
 test("folds a module-relative asset helper's call against import.meta.url to the package path", () => {

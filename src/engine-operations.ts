@@ -1341,8 +1341,8 @@ const gltfGroupOperation = (
 });
 
 /**
- * An operation generation consumes whole (a node-particle build or step):
- * its arguments absorbed, its call spelling nothing, which the engine
+ * An operation generation consumes whole (a node-particle build or step, a
+ * node material's block selection): its arguments absorbed, its call spelling nothing, which the engine
  * reach erases.
  */
 function generationStep(
@@ -1877,6 +1877,19 @@ export const ENGINE_OPERATIONS = operations({
      * and its uniform writes whole (`gridUniformWritesCpp`).
      */
     createGridMaterial: {
+        features: ["material:shader", "renderer:scene"],
+        parameters: [{ kind: "prepared" }],
+        required: 0,
+        spell: (_engine, [creation]) => creation ?? "",
+        result: "material",
+        synchronous: true,
+    },
+    /**
+     * The pin's linear-depth ShaderMaterial, its program folded from the
+     * plane pair generation knows (`linearDepthPlanes`): the engine reach
+     * spells its creation whole.
+     */
+    createLinearDepthMaterial: {
         features: ["material:shader", "renderer:scene"],
         parameters: [{ kind: "prepared" }],
         required: 0,
@@ -2710,6 +2723,21 @@ export const ENGINE_OPERATIONS = operations({
      * options' graph, registered at generation, is the variant index
      * `nodeMaterialCreation` spells.
      */
+    /**
+     * The pin's per-mesh opacity, lowered whole (`lowering/mesh-opacity.ts`);
+     * composition decorates the targets a call can reach
+     * (`recordMeshOpacityTarget`).
+     */
+    setMeshOpacity: {
+        features: ["mesh:opacity"],
+        parameters: [handle("mesh"), { kind: "number", precision: "double" }],
+        required: 2,
+        spell: (engine, [mesh, opacity]) =>
+            `bbl::set_mesh_opacity(${engine}, ${mesh}, ${opacity})`,
+        synchronous: true,
+    },
+    /** Its selection the node material's emitters (`selectedBlockEmitters`). */
+    createNodeMaterialBlockLoader: generationStep(1),
     parseNodeMaterialFromSnippet: {
         features: ["material:node", "renderer:scene"],
         parameters: [

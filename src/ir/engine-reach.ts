@@ -6,8 +6,18 @@ import {
     executedModuleReference,
     type ExecutedModuleReferenceContext,
 } from "../compiler/assets.js";
-import { unwrapExpression } from "../compiler/syntax.js";
-import { registerNodeMaterial } from "../compiler/node-material.js";
+import { isSupportedFunction, unwrapExpression } from "../compiler/syntax.js";
+import {
+    LINEAR_DEPTH_OPTIONS,
+    linearDepthPlanes,
+    reachLinearDepthMaterialProgram,
+} from "../compiler/linear-depth-material.js";
+import {
+    closedSwitchBlockEmitters,
+    nodeShadowLight,
+    registerNodeMaterial,
+    selectedBlockEmitters,
+} from "../compiler/node-material.js";
 import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
@@ -25,6 +35,7 @@ import type {
     CompiledShaderUniformDefault,
     Feature,
     GeometryOutputTaskManifest,
+    NodeShadowLight,
     Value,
 } from "../compiler/types.js";
 
@@ -541,6 +552,13 @@ type Reached =
     | { readonly kind: "runtime-meshes" }
     | { readonly kind: "runtime-mesh" }
     | { readonly kind: "material"; readonly value: Value }
+    /** A node material's block selection, the emitters generation composes (`selectedBlockEmitters`). */
+    | {
+          readonly kind: "node-block-loader";
+          readonly blockEmitters: NonNullable<
+              CompiledNodeMaterial["blockEmitters"]
+          >;
+      }
     /** A loaded container: a glTF one's packaged asset, whose generation facts the program's calls record. */
     | { readonly kind: "asset"; readonly asset?: CompileAsset }
     | {
@@ -672,12 +690,19 @@ export function engineReach(
     let engineCreation: EngineCreationOptions = {};
     /**
      * What generation consumes whole (a node-particle build or step, the
-     * Math.random seed of a bake): the statements holding them, the locals
-     * holding what they made and the loops unrolled for them, which the
-     * reach erases once it has walked the program.
+     * Math.random seed of a bake, a block loader's function): the
+     * statements holding them, the locals holding what they made and the
+     * loops unrolled for them, which the reach erases once it has walked
+     * the program.
      */
     const generated = new Set<IrExpression>();
     const generationLocals = new Set<IrLocal>();
+    /**
+     * The option values generation consumes whole, which no run spells (a
+     * node material's block loader): the program functions only they
+     * reach are absorbed (`absorbedFunctions`).
+     */
+    const consumedOptions = new Set<IrExpression>();
     const unrolled = new Set<IrStatement>();
     /**
      * `setShaderUniform` on a shader material the reach knows, by a name
@@ -1476,9 +1501,11 @@ export function engineReach(
     };
     /**
      * A node material's graph from its options: an inline JSON string, or
-     * the module export generation runs (`executedModuleReference`). The
-     * options the reach does not follow yet (textures, shadow generators,
-     * a block loader) refuse.
+     * the module export generation runs (`executedModuleReference`); its
+     * `textures`, an object literal of Texture2D storage keyed by the
+     * binding names the graph reads them under; its `blockLoader`
+     * (`nodeBlockEmitters`), which generation consumes; its shadow
+     * generators (`nodeMaterialShadowLights`). Any other option refuses.
      */
     const nodeMaterialDocument = (
         bag: IrExpression | undefined,
@@ -1492,10 +1519,23 @@ export function engineReach(
             );
         let json: IrExpression | undefined;
         let hasInstances: boolean | undefined;
+        let blockEmitters: CompiledNodeMaterial["blockEmitters"];
+        let shadowGenerators: IrExpression | undefined;
+        let shadowLightIndices: IrExpression | undefined;
+        const textureNames: string[] = [];
         for (const [index, field] of object.layout.fields.entries()) {
             const value = object.fields[index];
             if (!value) continue;
             if (field.name === "json") json = value;
+            else if (field.name === "textures")
+                textureNames.push(...nodeMaterialTextureNames(value));
+            else if (field.name === "blockLoader") {
+                blockEmitters = nodeBlockEmitters(value);
+                consumedOptions.add(value);
+            } else if (field.name === "shadowGenerators")
+                shadowGenerators = value;
+            else if (field.name === "shadowLightIndices")
+                shadowLightIndices = value;
             else if (field.name === "hasInstances") {
                 const known = generationValue(value);
                 if (typeof known !== "boolean")
@@ -1516,8 +1556,12 @@ export function engineReach(
                 "A node material requires its graph through 'json'.",
             );
         const common = {
-            textureNames: [],
-            shadowLights: [],
+            textureNames,
+            shadowLights: nodeMaterialShadowLights(
+                shadowGenerators,
+                shadowLightIndices,
+            ),
+            ...(blockEmitters ? { blockEmitters } : {}),
             ...(hasInstances === undefined ? {} : { hasInstances }),
         };
         const document = generationDocument(json);
@@ -1542,6 +1586,116 @@ export function engineReach(
         return { kind: "module", ...reference, ...common };
     };
 
+    /**
+     * A node material's `shadowGenerators`, an array literal of the
+     * generators the reach knows, each paired with its light's slot
+     * (`nodeShadowLight`), checked against the `shadowLightIndices` a
+     * call names.
+     */
+    const nodeMaterialShadowLights = (
+        generators: IrExpression | undefined,
+        indices: IrExpression | undefined,
+    ): NodeShadowLight[] => {
+        if (!generators) {
+            if (indices)
+                refuse(
+                    indices.node,
+                    "A node material's shadowLightIndices names the lights of its shadowGenerators, which this call does not pass.",
+                );
+            return [];
+        }
+        const list = unview(generators);
+        if (
+            list.kind !== "array" ||
+            list.elements.some((element) => element.spread)
+        )
+            return refuse(
+                generators.node,
+                "A node material's shadowGenerators requires a generation-known generator list.",
+            );
+        const known = indices && generationValue(indices);
+        const named =
+            known === undefined || known === UNKNOWN_AT_GENERATION
+                ? undefined
+                : knownList(known);
+        if (indices && named?.length !== list.elements.length)
+            refuse(
+                indices.node,
+                "A node material's shadowLightIndices must name one light per shadow generator.",
+            );
+        return list.elements.map((element, position) => {
+            const generator = runtimeValue(element.value);
+            if (generator?.kind !== "shadow-generator")
+                return refuse(
+                    element.value.node,
+                    "A node material's shadowGenerators takes the generator a filter factory returned.",
+                );
+            const lightIndex = named?.[position];
+            if (lightIndex !== undefined && typeof lightIndex !== "number")
+                refuse(
+                    indices?.node ?? generators.node,
+                    "A node material's shadowLightIndices are compile-time numbers: the composed fragment names its bindings by the light's slot.",
+                );
+            return nodeShadowLight(
+                sceneManifest,
+                generator.index,
+                generators.node,
+                lightIndex,
+                (message) => refuse(indices?.node ?? generators.node, message),
+            );
+        });
+    };
+    /**
+     * A node material's `blockLoader`: a selection
+     * `createNodeMaterialBlockLoader` made, or a program function that is a
+     * closed switch over pinned block modules (`closedSwitchBlockEmitters`).
+     */
+    const nodeBlockEmitters = (
+        loader: IrExpression,
+    ): NonNullable<CompiledNodeMaterial["blockEmitters"]> => {
+        const selection = runtimeValue(loader);
+        if (selection?.kind === "node-block-loader")
+            return selection.blockEmitters;
+        const declaration = callbackFunction(loader)?.declaration;
+        if (declaration && isSupportedFunction(declaration)) {
+            // The local a function declaration binds goes with it: only
+            // generation reads it (`eraseGenerated`).
+            const read = unview(loader);
+            if (read.kind === "local") generationLocals.add(read.local);
+            return closedSwitchBlockEmitters(checker, declaration, refuse);
+        }
+        return refuse(
+            loader.node,
+            "A node material's blockLoader is a selection createNodeMaterialBlockLoader made or a closed switch over pinned block modules.",
+        );
+    };
+    /**
+     * A node material's `textures`: an object literal's names, each a
+     * texture held as Texture2D storage, as the entry compiler admits them;
+     * pixel buffers and render attachments refuse.
+     */
+    const nodeMaterialTextureNames = (textures: IrExpression): string[] => {
+        const object = unview(textures);
+        if (object.kind !== "object")
+            return refuse(
+                textures.node,
+                "A node material's 'textures' value must be a static record of named texture properties.",
+            );
+        return object.layout.fields.map((field, index) => {
+            const texture = object.fields[index];
+            const reached = texture && runtimeValue(texture);
+            if (
+                !texture ||
+                pinnedHandleKind(texture.type) !== "texture" ||
+                (reached?.kind === "texture" && reached.storage !== "file")
+            )
+                refuse(
+                    texture?.node ?? textures.node,
+                    "Reached node-material textures come from loadTexture2D or createSolidTexture2D.",
+                );
+            return field.name;
+        });
+    };
     /** The argument at `index` of an engine call, when it is passed. */
     const argument = (
         call: IrExpression,
@@ -1816,6 +1970,15 @@ export function engineReach(
             case "setShaderTexture":
                 textureSlotWrite(call, args[0]);
                 return undefined;
+            // Composition decorates the meshes a call can reach; one the
+            // reach does not name can be any.
+            case "setMeshOpacity": {
+                const [mesh] = args;
+                sceneManifest.recordMeshOpacityTarget(
+                    mesh?.kind === "mesh" ? mesh.sceneMeshIndex : undefined,
+                );
+                return undefined;
+            }
             case "setSubtreeVisible":
                 subtreeVisible(call);
                 return undefined;
@@ -2324,6 +2487,31 @@ export function engineReach(
                     },
                 };
             }
+            case "createNodeMaterialBlockLoader": {
+                const selection = argument(call, 0);
+                const blocks = selection && unview(selection);
+                if (blocks?.kind !== "array")
+                    return refuse(
+                        selection?.node ?? call.node,
+                        "A node block loader requires one selection array.",
+                    );
+                const names = blocks.elements.map((element) => {
+                    const name =
+                        !element.spread && engineConstantName(element.value);
+                    return name
+                        ? name
+                        : refuse(
+                              element.value.node,
+                              "A node block selection must name an exported block descriptor.",
+                          );
+                });
+                return {
+                    kind: "node-block-loader",
+                    blockEmitters: selectedBlockEmitters(names, (message) =>
+                        refuse(call.node, message),
+                    ),
+                };
+            }
             case "parseNodeMaterialFromSnippet": {
                 sceneManifest.recordSceneMaterialSlot();
                 if (generationValue(argument(call, 1) ?? call) !== "")
@@ -2331,13 +2519,37 @@ export function engineReach(
                         call.node,
                         "A node material snippet id fetches the graph from the snippet server at load; pass the graph through 'json' instead.",
                     );
-                const options = argument(call, 2);
-                const index = registerNodeMaterial(
-                    sceneManifest,
-                    nodeMaterialDocument(options, call.node),
+                const material = nodeMaterialDocument(
+                    argument(call, 2),
+                    call.node,
                 );
-                if (options)
-                    prepared.set(options, nodeMaterialCreation(index, ""));
+                const index = registerNodeMaterial(sceneManifest, material);
+                // The textures travel under the names the call keyed them
+                // by, the join the pin performs (the entry compiler's).
+                preparedCalls.set(call, (engine, [owner, , options]) =>
+                    reached.spell(engine, [
+                        owner?.cpp ??
+                            refuse(call.node, `${name} takes its engine.`),
+                        undefined,
+                        nodeMaterialCreation(
+                            index,
+                            material.textureNames
+                                .map(
+                                    (texture) =>
+                                        `bbl::node_material_texture(${stringLiteral(texture)}, ${
+                                            options
+                                                ?.field?.("textures")
+                                                ?.field?.(texture)?.cpp ??
+                                            refuse(
+                                                call.node,
+                                                `${name}'s texture '${texture}' is not spelled.`,
+                                            )
+                                        })`,
+                                )
+                                .join(", "),
+                        ),
+                    ]),
+                );
                 return {
                     kind: "material",
                     value: {
@@ -2564,6 +2776,71 @@ export function engineReach(
                         kind: "material",
                         cpp: "",
                         ...shaderVariantFacts([grid.name]),
+                        ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
+                    },
+                };
+            }
+            // The pin's linear-depth material, folded from its planes.
+            case "createLinearDepthMaterial": {
+                const options = argument(call, 0);
+                const object = options && unview(options);
+                if (options && object?.kind !== "object")
+                    refuse(
+                        options.node,
+                        "createLinearDepthMaterial's options are an object literal here.",
+                    );
+                const fields =
+                    object?.kind === "object" ? object.layout.fields : [];
+                if (
+                    fields.some(
+                        (field) => !LINEAR_DEPTH_OPTIONS.includes(field.name),
+                    )
+                )
+                    refuse(
+                        call.node,
+                        "Reached linear-depth materials support near and far.",
+                    );
+                const slot = sceneManifest.recordSceneMaterialSlot();
+                const variant = reachLinearDepthMaterialProgram(
+                    { sceneManifest, fail: refuse },
+                    call.node,
+                    linearDepthPlanes((name) => {
+                        const index = fields.findIndex(
+                            (field) => field.name === name,
+                        );
+                        const value =
+                            object?.kind === "object"
+                                ? object.fields[index]
+                                : undefined;
+                        if (!value) return undefined;
+                        const known = generationValue(value);
+                        return {
+                            known:
+                                typeof known === "number" ? known : undefined,
+                            fail: (message) => refuse(value.node, message),
+                        };
+                    }),
+                );
+                preparedCalls.set(call, (engine) =>
+                    sceneMaterialCreationCpp(
+                        engine,
+                        slot,
+                        shaderMaterialCreationCpp(
+                            engine,
+                            `${variant.id}u`,
+                            false,
+                        ),
+                        atRunTime,
+                    ),
+                );
+                // A pinned factory's program, as the entry compiler holds
+                // it: no scene-local variant for the mesh to record.
+                return {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        shaderVariant: variant.name,
                         ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
                     },
                 };
@@ -3334,6 +3611,10 @@ export function engineReach(
                         expression(element.value),
                     ),
                 };
+            // So do an object literal's fields, in creation order.
+            case "object":
+                for (const field of value.fields) expression(field);
+                return undefined;
             case "element": {
                 const owner = expression(value.object);
                 const index = generationValue(value.index);
@@ -3599,12 +3880,25 @@ export function engineReach(
                 }
                 return undefined;
             });
+        // A closure captures an erased local no more.
+        for (const fn of program.functions) {
+            const kept = fn.captures.filter(
+                (local) => !generationLocals.has(local),
+            );
+            fn.captures.splice(0, fn.captures.length, ...kept);
+        }
+        // A consumed option is read at generation only.
+        const inConsumedOptions = new Set<IrExpression>();
+        for (const option of consumedOptions)
+            walker((each) => {
+                inConsumedOptions.add(each);
+            }).expression(option);
         for (const fn of program.functions)
             walkFunction(fn, (value) => {
-                if (consumed(value))
+                if (consumed(value) && !inConsumedOptions.has(value))
                     refuse(
                         value.node,
-                        "A value a node-particle bake consumed is read at run time.",
+                        "A value generation consumed is read at run time.",
                     );
             });
         if (
@@ -3613,7 +3907,10 @@ export function engineReach(
             )
         )
             return;
-        const absorbed = absorbedFunctions(program, prepared);
+        const absorbed = absorbedFunctions(program, [
+            ...prepared.keys(),
+            ...consumedOptions,
+        ]);
         for (const fn of program.functions)
             if (!absorbed.has(fn))
                 walkFunction(fn, (value) => {
@@ -4349,7 +4646,10 @@ export function engineReach(
         taskTargets,
         engineMsaaSamples,
         engineCreation,
-        absorbed: absorbedFunctions(program, prepared),
+        absorbed: absorbedFunctions(program, [
+            ...prepared.keys(),
+            ...consumedOptions,
+        ]),
         adaptations: (ordered) =>
             compileAdaptations(
                 {
@@ -6026,18 +6326,18 @@ function objectField(
 }
 
 /**
- * The program functions no run of the program reaches: only through a
- * prepared argument (a drawn sprite atlas's factory, which generation runs
- * and bakes) or not at all. The program runs its entry, the methods and
- * constructors of its classes, and whatever those reference outside the
- * prepared arguments.
+ * The program functions no run of the program reaches: only through what
+ * generation consumes (a prepared argument, a drawn sprite atlas's factory,
+ * which generation runs and bakes; a consumed option) or not at all. The
+ * program runs its entry, the methods and constructors of its classes, and
+ * whatever those reference outside what generation consumes.
  */
 function absorbedFunctions(
     program: IrProgram,
-    prepared: ReadonlyMap<IrExpression, PreparedSpelling>,
+    consumed: readonly IrExpression[],
 ): Set<IrFunction> {
     const inPrepared = new Set<IrExpression>();
-    for (const argument of prepared.keys())
+    for (const argument of consumed)
         walker((expression) => {
             inPrepared.add(expression);
         }).expression(argument);

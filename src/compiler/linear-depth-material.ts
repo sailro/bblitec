@@ -37,20 +37,45 @@ function linearDepthLowerer(): LinearDepthLowerer {
     return cached;
 }
 
-/** The pin's own plane defaults, for a call that names neither. */
-export function linearDepthDefaultPlanes(): {
-    near: number;
-    far: number;
-} {
+/**
+ * The options a reached call takes. `name` refuses rather than being
+ * accepted and dropped: the pin names every one of these materials
+ * `linearDepth` and this port's variant identity is the plane pair, so a
+ * caller's name could not reach anything.
+ */
+export const LINEAR_DEPTH_OPTIONS: readonly string[] = ["near", "far"];
+
+/**
+ * A call's plane pair: each plane the option `plane` finds, a number
+ * generation knows (`known`), or the pin's own default where the call
+ * names none. The entry compiler's and the IR's engine reach alike.
+ */
+export function linearDepthPlanes(
+    plane: (name: "near" | "far") =>
+        | {
+              readonly known: number | undefined;
+              readonly fail: (message: string) => never;
+          }
+        | undefined,
+): LinearDepthMaterialOptions {
     const lowerer = linearDepthLowerer();
-    return {
-        near: lowerer.defaultPlane("near"),
-        far: lowerer.defaultPlane("far"),
+    const read = (name: "near" | "far"): number => {
+        const option = plane(name);
+        if (!option) return lowerer.defaultPlane(name);
+        return (
+            option.known ??
+            option.fail(
+                `A linear-depth material's ${name} plane is a ` +
+                    "compile-time number: it is the uniform default " +
+                    "the composed variant carries.",
+            )
+        );
     };
+    return { near: read("near"), far: read("far") };
 }
 
 export function reachLinearDepthMaterialProgram(
-    context: ShaderMaterialContext,
+    context: Pick<ShaderMaterialContext, "sceneManifest" | "fail">,
     node: ts.Node,
     options: LinearDepthMaterialOptions,
 ): { name: string; id: number } {
