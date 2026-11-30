@@ -241,6 +241,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         callbacks: new Set(),
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
+        storeSpellings: new Map(),
         engineCreation: {},
         realm: false,
         native: new NativeDefinitions(),
@@ -881,6 +882,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         callbacks: new Set(),
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
+        storeSpellings: new Map(),
         engineCreation: {},
         realm: false,
         native: new NativeDefinitions(),
@@ -903,6 +905,43 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
             error.detail ===
                 "mesh.material's material is held as a dynamic value here, not as its handle.",
     );
+});
+
+test("stores a mesh's receiveShadows lane as the entry compiler does, a run-time value's function still spelled", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
+
+function isOn(): boolean { return Math.random() < 2; }
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    sphere.receiveShadows = true;
+    sphere.receiveShadows = false;
+    sphere.receiveShadows = isOn();
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "receive-shadows.ts" },
+    );
+    const stores = cpp
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.includes(".receives_shadows"));
+    // A known false on a profiled mesh stores nothing: its composed
+    // variant already answers.
+    assert.deepEqual(stores, [
+        "bbl::handle_at(l1_engine.meshes, l3_sphere).receives_shadows = true;",
+        "bbl::handle_at(l1_engine.meshes, l3_sphere).receives_shadows = f1_isOn();",
+    ]);
+    // The function only the stored value calls is the program's.
+    assert.match(cpp, /bool f1_isOn\(\) \{/);
 });
 
 test("runs a page without an engine as a realm program on the window's document", () => {
@@ -1453,6 +1492,55 @@ main().catch(console.error);
         /bbl::pause_animation\(\w+, \w+\)/,
     ])
         assert.match(cpp, pattern);
+});
+
+test("stores a glTF group's speed ratio through its writer, refusing where the program has property groups", () => {
+    const source = (body: string, extra = "") =>
+        `import { addToScene, createEngine, createSceneContext, loadGltf, registerScene, startEngine${extra} } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, await loadGltf(engine, "https://example.com/model.glb"));
+${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source(
+            "    for (const g of scene.animationGroups) g.speedRatio = 0.5;",
+        ),
+        { fileName: "speed-ratio.ts" },
+    );
+    assert.match(cpp, /bbl::set_animation_speed_ratio\(\w+, \w+, 0\.5\);/);
+    for (const feature of [
+        "animation:gltf-groups",
+        "animation:gltf-group-speed",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    for (const [body, extra, detail] of [
+        [
+            "    for (const g of scene.animationGroups) g.speedRatio *= 2;",
+            "",
+            "Compound assignment is not supported for speedRatio.",
+        ],
+        [
+            `    createPropertyAnimationGroup(scene, "group");
+    for (const g of scene.animationGroups) g.speedRatio = 0.5;`,
+            ", createPropertyAnimationGroup",
+            "speedRatio in a program with property animation groups is not reached yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(body, extra), {
+                    fileName: "speed-ratio.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
 });
 
 test("reaches what a helper called out of run order returns, through a local closure", () => {

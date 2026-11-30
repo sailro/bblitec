@@ -107,6 +107,7 @@ import {
 } from "../physics-shape-parameters.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import {
+    GLTF_GROUP_SPEED_RATIO_FEATURES,
     materialValueFamily,
     recordMaterialDraw,
     recordMaterialFieldStore,
@@ -255,6 +256,13 @@ export interface EngineReach {
      * profile each draws through (`runtimeMeshCreationCpp`).
      */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
+    /**
+     * What emission spells a store the reach records from, by the store's
+     * node: the diffuse texture's storage, whether a `receiveShadows`
+     * mesh has a scene profile. Keyed by the store, not its value: a value
+     * stays the program's (`prepared` would take it as generation's).
+     */
+    readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
     /** The engine's sample count `createEngine` names, the manifest's (`engineMsaaSamples`). */
     readonly engineMsaaSamples: 1 | 4 | undefined;
     /** What `createEngine`'s options set of the native engine's creation. */
@@ -310,6 +318,14 @@ type Reached =
           readonly values: readonly (Reached | undefined)[];
       };
 
+/** What emission spells a recorded store from (`EngineReach.storeSpellings`). */
+export type StoreSpelling =
+    | {
+          readonly kind: "diffuse-texture";
+          readonly storage: Parameters<typeof standardDiffuseTexture>[0];
+      }
+    | { readonly kind: "receive-shadows"; readonly profiled: boolean };
+
 export function engineReach(
     program: IrProgram,
     facts: EngineFacts,
@@ -326,6 +342,7 @@ export function engineReach(
     const prepared = new Map<IrExpression, PreparedSpelling>();
     const preparedCalls = new Map<IrExpression, PreparedCall>();
     const runtimeMeshes = new Map<IrExpression, number>();
+    const storeSpellings = new Map<ts.Node, StoreSpelling>();
     let engineMsaaSamples: 1 | 4 | undefined;
     let engineCreation: EngineCreationOptions = {};
     /**
@@ -1732,10 +1749,14 @@ export function engineReach(
                 owner.sceneMeshIndex,
                 typeof known === "boolean" ? known : undefined,
             );
+            storeSpellings.set(node, {
+                kind: "receive-shadows",
+                profiled: owner.sceneMeshIndex !== undefined,
+            });
             return;
         }
         // A Standard material's diffuse slot takes the texture through the
-        // setter of its storage, which emission spells (`prepared`).
+        // setter of its storage, which emission spells (`storeSpellings`).
         if (owner?.kind === "material" && name === "diffuseTexture") {
             if (value?.kind !== "texture")
                 refuse(
@@ -1749,7 +1770,7 @@ export function engineReach(
                 value.storage === "render" ? "stored" : value.storage;
             const { features: reached } = standardDiffuseTexture(storage);
             for (const feature of reached) reachFeature(feature, node);
-            prepared.set(stored, storage);
+            storeSpellings.set(node, { kind: "diffuse-texture", storage });
             return;
         }
         if (owner?.kind === "scene" && name === "camera") {
@@ -2474,10 +2495,19 @@ export function engineReach(
     // each program function's callers.
     const callers = new Map<IrFunction, IrFunction[]>();
     const referenced = new Set<IrFunction>();
+    const speedRatioStores: (IrExpression & { kind: "assign" })[] = [];
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             if (engineCallName(expression) === "createPropertyAnimationGroup")
                 propertyGroups = true;
+            if (
+                expression.kind === "assign" &&
+                expression.target.kind === "property" &&
+                expression.target.name === "speedRatio" &&
+                pinnedHandleKind(expression.target.object.type) ===
+                    "animation-group"
+            )
+                speedRatioStores.push(expression);
             if (expression.kind === "closure")
                 referenced.add(expression.function);
             if (
@@ -2500,6 +2530,28 @@ export function engineReach(
                 [])
                 reachFeature(feature, expression.node);
         });
+    // A glTF group's speed ratio, wherever it is stored (the writer runs
+    // at run time): a property group's is its manager's, which the reach
+    // does not tell apart by its pinned type.
+    for (const stored of speedRatioStores)
+        refusalUnit(
+            undefined,
+            () => {
+                if (stored.operator !== undefined)
+                    refuse(
+                        stored.node,
+                        "Compound assignment is not supported for speedRatio.",
+                    );
+                if (propertyGroups)
+                    refuse(
+                        stored.node,
+                        "speedRatio in a program with property animation groups is not reached yet.",
+                    );
+                for (const feature of GLTF_GROUP_SPEED_RATIO_FEATURES)
+                    reachFeature(feature, stored.node);
+            },
+            () => undefined,
+        );
     /** Whether the program calls `fn` at one site, and takes it as a value nowhere. */
     const calledOnce = (fn: IrFunction): boolean =>
         callers.get(fn)?.length === 1 && !referenced.has(fn);
@@ -2551,6 +2603,7 @@ export function engineReach(
         callbacks,
         preparedCalls,
         runtimeMeshes,
+        storeSpellings,
         engineMsaaSamples,
         engineCreation,
         absorbed: absorbedFunctions(program, prepared),
