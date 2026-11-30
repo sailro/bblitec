@@ -1527,6 +1527,27 @@ main().catch(console.error);
     assert.match(cpp, /model2\.glb/);
 });
 
+test("reaches nothing of a function no run of the program reaches", () => {
+    const { manifest } = compileIrSource(
+        `import { addToScene, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import type { SceneContext } from "babylon-lite";
+export function unused(scene: SceneContext): void {
+    addToScene(scene, createHemisphericLight([0, 1, 0], 1));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "unused-helper.ts" },
+    );
+    assert.ok(!manifest.features.includes("light:hemispheric"));
+});
+
 test("walks a try block without a handler in run order, then its finalizer", () => {
     const { manifest } = compileIrSource(
         `import { addToScene, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";

@@ -3505,13 +3505,17 @@ export function engineReach(
                     () => undefined,
                 );
     // The functions run order did not follow, each after the callers
-    // whose call sites bind its parameters.
+    // whose call sites bind its parameters. A function no run reaches
+    // (`runningFunctions`: a module's export the program does not use)
+    // never runs.
+    const runs = runningFunctions(program);
     const deferred = new Set(
         program.functions.filter(
             (fn) =>
                 fn !== program.entry &&
                 fn !== facts.entryWrapper &&
-                !followed.has(fn),
+                !followed.has(fn) &&
+                runs.has(fn),
         ),
     );
     for (;;) {
@@ -4767,9 +4771,8 @@ function objectField(
 /**
  * The program functions no run of the program reaches: only through a
  * prepared argument (a drawn sprite atlas's factory, which generation runs
- * and bakes) or not at all. The program runs its entry, the methods and
- * constructors of its classes, and whatever those reference outside the
- * prepared arguments.
+ * and bakes) or not at all (`runningFunctions`, the prepared arguments
+ * aside).
  */
 function absorbedFunctions(
     program: IrProgram,
@@ -4780,13 +4783,27 @@ function absorbedFunctions(
         walker((expression) => {
             inPrepared.add(expression);
         }).expression(argument);
-    const live = reachedFunctions(
+    const live = runningFunctions(program, (expression) =>
+        inPrepared.has(expression),
+    );
+    return new Set(program.functions.filter((fn) => !live.has(fn)));
+}
+
+/**
+ * The program functions a run reaches: its entry, the methods and
+ * constructors of its classes, and whatever those reference through calls
+ * and closures, the expressions `skipped` answers for aside.
+ */
+function runningFunctions(
+    program: IrProgram,
+    skipped?: (expression: IrExpression) => boolean,
+): Set<IrFunction> {
+    return reachedFunctions(
         program.functions.filter(
             (fn) => fn === program.entry || fn.owner !== undefined,
         ),
-        (expression) => inPrepared.has(expression),
+        skipped,
     );
-    return new Set(program.functions.filter((fn) => !live.has(fn)));
 }
 
 /** The features a realm program's frame reaches. */
