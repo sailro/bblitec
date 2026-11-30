@@ -544,8 +544,18 @@ struct PrivateName;
 using PrivateSlots = std::vector<std::pair<const PrivateName*, Value>>;
 
 /** What an object holds besides its properties (JavaScript's internal slots). */
+/**
+ * A RegExp: its expression and lastIndex (`js::RegExp`), with the source and
+ * flags it was made of, which `source`, `flags` and its string form read.
+ */
+struct RegExpState {
+    js::RegExp regexp;
+    std::string source;
+    std::string flags;
+};
+
 using Internal = std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer,
-                              IteratorState, js::Promise<Value>>;
+                              IteratorState, js::Promise<Value>, RegExpState>;
 
 namespace detail {
 /** A typed array's elements, where `internal` holds a typed array. */
@@ -851,6 +861,8 @@ namespace detail {
                              : std::string(detail::library_error_class(held->shape->owner())->name),
                         message ? to_string(held->slots[*message]) : "");
                 }
+                if (const auto* regexp = std::get_if<RegExpState>(&held->internal))
+                    return "/" + regexp->source + "/" + regexp->flags;
                 return "[object Object]";
             } else if constexpr (std::is_same_v<Held, EngineObject>)
                 return "[object Object]";
@@ -1701,6 +1713,8 @@ namespace detail {
 [[nodiscard]] inline Value construct_weak_map(Array<Value> arguments);
 [[nodiscard]] inline Value construct_weak_set(Array<Value> arguments);
 [[nodiscard]] inline Value construct_array_buffer(Array<Value> arguments);
+[[nodiscard]] inline Value construct_regexp(Array<Value> arguments);
+[[nodiscard]] inline Value regexp_test_method(const Value& self, Array<Value> arguments);
 template <typename T> [[nodiscard]] Value construct_typed(Array<Value> arguments);
 /** `Float32Array.from(values, map)` and `Float32Array.of(...values)` on the class's value. */
 template <typename T>
@@ -1769,6 +1783,8 @@ inline const Class weak_set_class{"WeakSet",
                                   {}};
 inline const Class array_buffer_class{
     "ArrayBuffer", nullptr, {}, {}, &detail::construct_array_buffer, {}};
+inline const Class regexp_class{
+    "RegExp", nullptr, {{"test", &detail::regexp_test_method}}, {}, &detail::construct_regexp, {}};
 
 namespace detail {
 /** A typed array class's table, by its element type. */
@@ -1870,6 +1886,19 @@ template <typename T> [[nodiscard]] T& receiver_of(const Value& value, const cha
             return Value(static_cast<double>(collection->index.size()));
         return std::nullopt;
     }
+    if (const auto* regexp = std::get_if<RegExpState>(&target.internal)) {
+        if (key == "lastIndex")
+            return Value(regexp->regexp.last_index());
+        if (key == "source")
+            return Value(regexp->source);
+        if (key == "flags")
+            return Value(regexp->flags);
+        if (key == "global" || key == "ignoreCase" || key == "unicode")
+            return Value(regexp->flags.find(key == "global"       ? 'g'
+                                            : key == "ignoreCase" ? 'i'
+                                                                  : 'u') != std::string::npos);
+        return std::nullopt;
+    }
     if (const auto* buffer = std::get_if<js::ArrayBuffer>(&target.internal))
         if (key == "byteLength")
             return Value(static_cast<double>(buffer->byte_length()));
@@ -1877,6 +1906,12 @@ template <typename T> [[nodiscard]] T& receiver_of(const Value& value, const cha
 }
 
 inline bool internal_set(Object& target, std::string_view key, const Value& value) {
+    if (const auto* regexp = std::get_if<RegExpState>(&target.internal)) {
+        if (key != "lastIndex")
+            return false;
+        regexp->regexp.last_index() = to_number(value);
+        return true;
+    }
     auto* numbers = detail::typed_numbers_of(target.internal);
     if (!numbers)
         return false;
@@ -2342,6 +2377,129 @@ inline Value construct_weak_set(Array<Value>) { return make_weak_set(); }
 inline Value construct_array_buffer(Array<Value> arguments) {
     return make_array_buffer(to_number(argument(arguments, 0)));
 }
+
+/** The RegExp `value` is, for `method`; a TypeError for another value. */
+[[nodiscard]] inline const RegExpState& regexp_of(const Value& value, std::string_view method) {
+    if (const auto* state = internal_of<RegExpState>(value))
+        return *state;
+    throw js::NamedError("TypeError", "Method RegExp.prototype." + std::string(method) +
+                                          " called on incompatible receiver " + to_string(value));
+}
+} // namespace detail
+
+/** A RegExp of an expression `bbl::js::RegExp` constructs, made of `source` and `flags`. */
+[[nodiscard]] inline Value make_regexp(js::RegExp regexp, std::string source, std::string flags) {
+    return detail::make_builtin(
+        regexp_class, RegExpState{std::move(regexp), std::move(source), std::move(flags)});
+}
+
+/** `regexp.test(text)`. */
+[[nodiscard]] inline bool regexp_test(const Value& regexp, const std::string& text) {
+    return detail::regexp_of(regexp, "test").regexp.test(text);
+}
+
+/**
+ * `text.replace(pattern, replacement)` and `replaceAll`: a RegExp or a
+ * string pattern, a function replacement called with the match, its
+ * captures, its offset and the text, or a string replacement's
+ * substitutions, over bbl::js's owners.
+ */
+[[nodiscard]] inline std::string string_replace(std::string text, const Value& pattern,
+                                                const Value& replacement, bool all) {
+    // `text` is a snapshot: a replacement callback may write the variable it was read from.
+    if (const auto* state = detail::internal_of<RegExpState>(pattern)) {
+        const bool global = state->flags.find('g') != std::string::npos;
+        if (all && !global)
+            throw js::NamedError("TypeError", "replaceAll must be called with a global RegExp");
+        if (replacement.is<Function>())
+            return state->regexp.replace_with(text, [&](const js::RegExpReplacement& match) {
+                Array<Value> arguments;
+                for (const auto& group : match.groups)
+                    arguments.push_back(group.has_value() ? Value(*group) : Value());
+                arguments.push_back(Value(match.offset));
+                arguments.push_back(Value(text));
+                return to_string(call(replacement, Value(), std::move(arguments)));
+            });
+        return state->regexp.replace(text, to_string(replacement));
+    }
+    const std::string search = to_string(pattern);
+    if (replacement.is<Function>())
+        return js::string_replace_with(
+            text, search,
+            [&](const std::string& match, double offset, const std::string& input) {
+                return to_string(call(replacement, Value(),
+                                      Array<Value>{Value(match), Value(offset), Value(input)}));
+            },
+            all);
+    return js::string_replace(text, search, to_string(replacement), all);
+}
+
+/**
+ * A RegExp's `source` from a pattern (EscapeRegExpPattern): a `/` neither
+ * escaped nor in a class is escaped, an empty pattern is `(?:)`.
+ */
+[[nodiscard]] inline std::string regexp_source(const std::string& pattern) {
+    if (pattern.empty())
+        return "(?:)";
+    std::string source;
+    bool escaped = false;
+    bool in_class = false;
+    for (const char character : pattern) {
+        if (!escaped && !in_class && character == '/')
+            source += '\\';
+        source += character;
+        if (escaped)
+            escaped = false;
+        else if (character == '\\')
+            escaped = true;
+        else if (character == '[')
+            in_class = true;
+        else if (character == ']')
+            in_class = false;
+    }
+    return source;
+}
+
+namespace detail {
+/**
+ * `new RegExp(pattern, flags)` made at run time: a RegExp's source or the
+ * pattern's string, and the g and i flags. A `u` pattern is rewritten over
+ * UTF-16 units only at compile time (`regexpConstruction`).
+ */
+inline Value construct_regexp(Array<Value> arguments) {
+    const Value pattern = argument(arguments, 0);
+    const Value given = argument(arguments, 1);
+    const auto* from = internal_of<RegExpState>(pattern);
+    std::string source = from ? from->source : pattern.is<Undefined>() ? "" : to_string(pattern);
+    const std::string flags = !given.is<Undefined>() ? to_string(given) : from ? from->flags : "";
+    for (std::size_t index = 0; index < flags.size(); ++index) {
+        if (flags.find(flags[index], index + 1) != std::string::npos ||
+            (flags[index] != 'g' && flags[index] != 'i' && flags[index] != 'u'))
+            throw js::NamedError("SyntaxError",
+                                 "Invalid flags supplied to RegExp constructor '" + flags + "'");
+        if (flags[index] == 'u')
+            throw Unsupported("A RegExp made at run time with the u flag is not represented: its "
+                              "pattern is rewritten over UTF-16 units at compile time.");
+    }
+    try {
+        js::RegExp regexp(source, flags.find('g') != std::string::npos,
+                          flags.find('i') != std::string::npos);
+        return make_regexp(std::move(regexp), from ? from->source : regexp_source(source), flags);
+    } catch (const std::regex_error&) {
+        throw js::NamedError("SyntaxError", "Invalid regular expression: /" + source + "/" + flags);
+    }
+}
+inline Value regexp_test_method(const Value& self, Array<Value> arguments) {
+    return Value(regexp_test(self, to_string(argument(arguments, 0))));
+}
+} // namespace detail
+
+/** `new RegExp(pattern, flags)` made at run time (`detail::construct_regexp`). */
+[[nodiscard]] inline Value new_regexp(const Value& pattern, const Value& flags) {
+    return detail::construct_regexp(Array<Value>{pattern, flags});
+}
+
+namespace detail {
 template <typename T> Value construct_typed(Array<Value> arguments) {
     return make_typed<T>(argument(arguments, 0), argument(arguments, 1), argument(arguments, 2));
 }
@@ -3838,6 +3996,8 @@ namespace detail {
 [[nodiscard]] inline std::string format_builtin(Inspection& context, const Object& object,
                                                 std::size_t recurse_times) {
     const std::string name(object.shape->owner()->name);
+    if (const auto* regexp = std::get_if<RegExpState>(&object.internal))
+        return "/" + regexp->source + "/" + regexp->flags;
     const auto* collection = std::get_if<Collection>(&object.internal);
     const auto* numbers = detail::typed_numbers_of(object.internal);
     if (!collection && !numbers)
