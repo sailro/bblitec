@@ -165,10 +165,13 @@ import {
 } from "../lowering/pinned-factory-defaults.js";
 import {
     decidePbrMaterialOptions,
+    type DecidedPbrMaterialOptions,
     PBR_MATERIAL_OPTION_NAMES,
     PBR_WHITE_FALLBACK_CPP,
     pbrMaterialOptionsCpp,
+    pbrMaterialSettings,
     type PbrMaterialOptionValues,
+    type PbrSlotTextures,
 } from "../compiler/intrinsics/material-options.js";
 import { tableEntry } from "../compiler/table-options.js";
 import {
@@ -840,14 +843,17 @@ export function engineReach(
             },
         };
     };
+    let pbrMaterialCalls = 0;
     /**
-     * `createPbrMaterial`'s props as values generation knows: its textures
-     * the program's own, attached after creation; the props whose settings
-     * the emission does not finish yet refuse.
+     * `createPbrMaterial`'s props: the values generation knows, and the
+     * ones emission evaluates at run time (`PbrRunTimeProps`): the textures,
+     * the program's own, attached after creation, and an array literal's
+     * base colour channels. The props the emission does not finish yet
+     * refuse.
      */
     const pbrMaterialValues = (
         props: IrExpression,
-    ): PbrMaterialOptionValues => {
+    ): { options: PbrMaterialOptionValues; runTime: PbrRunTimeProps } => {
         const object = unview(props);
         if (object.kind !== "object")
             return refuse(
@@ -871,19 +877,35 @@ export function engineReach(
                     `createPbrMaterial's '${option.name}' is not reached by the IR pipeline yet.`,
                 );
         }
-        for (const name of ["baseColorTexture", "ormTexture"]) {
+        // Locals of the creation's own block, one set per call.
+        const prefix = `pbr_props_${pbrMaterialCalls++}`;
+        const bindings: PbrRunTimeProps["bindings"] = [];
+        const textures: PbrSlotTextures = {
+            baseColor: undefined,
+            orm: undefined,
+            normal: undefined,
+        };
+        const slots = [
+            ["baseColorTexture", "baseColor"],
+            ["ormTexture", "orm"],
+            ["normalTexture", "normal"],
+        ] as const;
+        for (const [name, slot] of slots) {
             const texture = field(name);
-            // Held in a local, the texture is made before the material, as
-            // the props evaluate before the call.
-            if (
-                texture &&
-                (unview(texture).kind !== "local" ||
-                    expression(texture)?.kind !== "texture")
-            )
+            if (!texture) continue;
+            // The slot takes the texture whole, whatever made it
+            // (`set_pbr_texture`); an absent one is the pin's white.
+            if (pinnedHandleKind(texture.type) !== "texture")
                 refuse(
                     texture.node,
-                    `createPbrMaterial's ${name} is a texture the engine reach does not know.`,
+                    `createPbrMaterial's ${name} is a texture here.`,
                 );
+            const local = `${prefix}_${name}`;
+            bindings.push({
+                field: name,
+                statement: (value) => `const auto& ${local} = ${value.cpp};`,
+            });
+            textures[slot] = local;
         }
         const number = (name: string) => {
             const value = field(name);
@@ -908,13 +930,31 @@ export function engineReach(
             return known;
         };
         const doubleSided = flag("doubleSided");
-        return {
+        const environmentIntensity = number("environmentIntensity");
+        const normalTextureScale = number("normalTextureScale");
+        const baseColorFactor = pbrBaseColorFactor(
+            field("baseColorFactor"),
+            prefix,
+            bindings,
+        );
+        const options: PbrMaterialOptionValues = {
             hasBaseColorTexture: field("baseColorTexture") !== undefined,
+            ...(field("normalTexture")
+                ? {
+                      normalTexture: normalTextureScale
+                          ? { scale: normalTextureScale.cpp }
+                          : {},
+                  }
+                : {}),
+            ...(baseColorFactor ? { baseColorFactor } : {}),
             metallicFactor: number("metallicFactor"),
             roughnessFactor: number("roughnessFactor"),
             directIntensity: number("directIntensity"),
-            environmentIntensity: undefined,
-            environmentIntensityProperty: undefined,
+            environmentIntensity,
+            // The props' own number, which the material keeps for a read.
+            environmentIntensityProperty:
+                environmentIntensity &&
+                doubleLiteral(environmentIntensity.value),
             alpha: number("alpha"),
             alphaBlend: flag("alphaBlend") ?? false,
             reflectance: number("reflectance"),
@@ -929,6 +969,7 @@ export function engineReach(
             enableSpecularAA: flag("enableSpecularAA") ?? false,
             usePhysicalLightFalloff: flag("usePhysicalLightFalloff") ?? true,
         };
+        return { options, runTime: { bindings, textures } };
     };
     /**
      * A node material's graph from its options: an inline JSON string, or
@@ -1515,20 +1556,18 @@ export function engineReach(
                         call.node,
                         "createPbrMaterial takes its props.",
                     );
+                const { options, runTime } = pbrMaterialValues(props);
                 const decided = decidePbrMaterialOptions(
                     sceneManifest,
-                    pbrMaterialValues(props),
+                    options,
                 );
-                const texture = (name: string) =>
-                    objectField(props, name) === undefined
-                        ? PBR_WHITE_FALLBACK_CPP
-                        : undefined;
-                prepared.set(
-                    props,
-                    pbrMaterialOptionsCpp(
+                preparedCalls.set(call, (engine, operands) =>
+                    createdPbrMaterialCpp(
+                        engine,
                         decided,
-                        texture("baseColorTexture"),
-                        texture("ormTexture"),
+                        runTime,
+                        spelledOperand(call, name, operands)(0),
+                        (struct) => reached.spell(engine, [struct]),
                     ),
                 );
                 return {
@@ -3437,18 +3476,128 @@ function texture2DSettings(
     return settings;
 }
 
+/** The `createPbrMaterial` props the IR's engine reach does not follow yet. */
+const PBR_OPTIONS_NOT_REACHED: readonly string[] = ["plugins"];
+
 /**
- * The `createPbrMaterial` props the IR's engine reach does not follow yet:
- * a run-time base colour factor's storage, the normal-map arm, the
- * environment intensity the program may read back, and plugins.
+ * The `createPbrMaterial` props emission evaluates at run time: each a
+ * statement binding a local of the creation's block from the field, in
+ * the props' source order, and the bound textures by slot.
  */
-const PBR_OPTIONS_NOT_REACHED: readonly string[] = [
-    "baseColorFactor",
-    "normalTexture",
-    "normalTextureScale",
-    "environmentIntensity",
-    "plugins",
-];
+interface PbrRunTimeProps {
+    readonly bindings: {
+        readonly field: string;
+        readonly statement: (value: SpelledField) => string;
+    }[];
+    readonly textures: PbrSlotTextures;
+}
+
+/**
+ * `createPbrMaterial`'s `baseColorFactor`: four channels generation knows,
+ * or an array literal's four channels, each bound at run time. The pin
+ * keeps the array by identity; a fresh literal is reachable only through
+ * the material, so its channels are the factor. Another array, which the
+ * program may go on writing, is not reached yet.
+ */
+function pbrBaseColorFactor(
+    factor: IrExpression | undefined,
+    prefix: string,
+    bindings: PbrRunTimeProps["bindings"],
+): PbrMaterialOptionValues["baseColorFactor"] {
+    if (!factor) return undefined;
+    const literal = unview(factor);
+    if (
+        literal.kind !== "array" ||
+        literal.elements.length !== 4 ||
+        literal.elements.some((element) => element.spread)
+    )
+        return refuse(
+            factor.node,
+            "createPbrMaterial's baseColorFactor is an array literal of four channels here.",
+        );
+    const color = (channels: readonly string[]) =>
+        `bbl::Color4{${channels.join(", ")}}`;
+    const value = generationValue(factor);
+    const known =
+        value === UNKNOWN_AT_GENERATION ? undefined : numberLanes(value, 4);
+    if (known && isFourChannels(known) && known.every(Number.isFinite))
+        return {
+            cpp: color(known.map(floatLiteral)),
+            storageCpp: "{}",
+            value: known,
+        };
+    const local = `${prefix}_baseColorFactor`;
+    bindings.push({
+        field: "baseColorFactor",
+        statement: (value) =>
+            (
+                value.elements?.() ??
+                value.fail("The base colour factor is not an array literal.")
+            )
+                .map(
+                    (channel, index) =>
+                        `const double ${local}_${index} = ${channel.number?.() ?? channel.fail("A base colour channel is not a number here.")};`,
+                )
+                .join(" "),
+    });
+    return {
+        cpp: color(
+            [0, 1, 2, 3].map(
+                (index) => `static_cast<float>(${local}_${index})`,
+            ),
+        ),
+        storageCpp: "{}",
+    };
+}
+
+/** Four lanes: a colour's channels. */
+function isFourChannels(
+    lanes: readonly number[],
+): lanes is [number, number, number, number] {
+    return lanes.length === 4;
+}
+
+/**
+ * A created PBR material: the props emission evaluates at run time bound
+ * first, in source order, as the props evaluate before the call; the
+ * creation from the decided options, a slot whose texture attaches after
+ * it taking the neutral white (`pbrMaterialOptionsCpp`); then its textures
+ * attached and its own settings (`pbrMaterialSettings`).
+ */
+function createdPbrMaterialCpp(
+    engine: string,
+    decided: DecidedPbrMaterialOptions,
+    runTime: PbrRunTimeProps,
+    props: SpelledField,
+    create: (options: string) => string,
+): string {
+    const { textures } = runTime;
+    const creation = create(
+        pbrMaterialOptionsCpp(
+            decided,
+            textures.baseColor === undefined
+                ? PBR_WHITE_FALLBACK_CPP
+                : undefined,
+            textures.orm === undefined ? PBR_WHITE_FALLBACK_CPP : undefined,
+        ),
+    );
+    const bindings = (props.names ?? []).flatMap((name) =>
+        runTime.bindings
+            .filter((binding) => binding.field === name)
+            .map((binding) =>
+                binding.statement(
+                    props.field?.(name) ??
+                        props.fail(
+                            `createPbrMaterial's ${name} is not spelled.`,
+                        ),
+                ),
+            ),
+    );
+    const settings = pbrMaterialSettings(decided, textures);
+    if (bindings.length === 0 && settings.length === 0) return creation;
+    const material = "created_pbr_material";
+    return `[&] { ${bindings.join(" ")} auto ${material} = ${creation}; ${settings.map((setting) => setting(engine, material)).join(" ")} return ${material}; }()`;
+}
 
 /**
  * `createEngine`'s options, an object literal of values generation knows:

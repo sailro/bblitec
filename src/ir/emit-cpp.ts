@@ -941,6 +941,15 @@ class ProgramEmitter {
                         expression.node,
                     );
                 },
+                asNumber: () => {
+                    const spelled = spelledValue();
+                    return this.convert(
+                        spelled.cpp,
+                        spelled.held,
+                        "number",
+                        expression.node,
+                    );
+                },
                 asHandle: (kind) => {
                     const spelled = spelledValue();
                     return this.convert(

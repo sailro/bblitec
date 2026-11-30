@@ -52,6 +52,8 @@ import {
  */
 export interface SpelledField {
     readonly cpp: string;
+    /** The value as a `double`, converted from the form it is held in. */
+    readonly number?: () => string;
     readonly elements?: () => readonly SpelledField[];
     /**
      * The first `count` elements of an array value as native doubles, the
@@ -2625,7 +2627,8 @@ export const ENGINE_OPERATIONS = operations({
     },
     /**
      * The props are the options struct `pbrMaterialOptionsCpp` spells from
-     * `decidePbrMaterialOptions`; their textures attach after creation
+     * `decidePbrMaterialOptions`, in the IR's engine reach's prepared call
+     * (`createdPbrMaterialCpp`); their textures attach after creation
      * (`pbrMaterialSettings`).
      */
     createPbrMaterial: {

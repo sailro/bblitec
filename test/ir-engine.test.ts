@@ -1475,6 +1475,79 @@ main().catch(console.error);
     );
 });
 
+test("creates a PBR material from props evaluated at run time, in source order, before the creation", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const channel = canvas.width > 0 ? 0.25 : 0.75;
+    const box = createBox(engine);
+    box.material = createPbrMaterial({
+        baseColorTexture: createSolidTexture2D(engine, 0.2, 0.6, 1, 1),
+        baseColorFactor: [channel, 0.4, 0.9, 1],
+        environmentIntensity: 0.5,
+    });
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "pbr-props.ts" },
+    );
+    const texture = cpp.indexOf(
+        "const auto& pbr_props_0_baseColorTexture = bbl::solid_texture_file(bbl::create_solid_texture(",
+    );
+    const channel = cpp.indexOf(
+        "const double pbr_props_0_baseColorFactor_0 = l3_channel;",
+    );
+    const creation = cpp.indexOf("bbl::create_pbr_material(");
+    assert.ok(texture >= 0 && texture < channel && channel < creation, cpp);
+    assert.ok(
+        cpp.includes(
+            ".base_color_factor = bbl::Color4{static_cast<float>(pbr_props_0_baseColorFactor_0), ",
+        ),
+        cpp,
+    );
+    assert.ok(cpp.includes(".environment_intensity = 0.5f"), cpp);
+    assert.ok(cpp.includes(".source_environment_intensity = 0.5;"), cpp);
+    assert.ok(
+        cpp.includes(
+            "bbl::MaterialTextureSlot::base_color, pbr_props_0_baseColorTexture);",
+        ),
+        cpp,
+    );
+});
+
+test("refuses a PBR base colour factor the program keeps an array of", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const color = [1, 0, 0, 1];
+    const box = createBox(engine);
+    box.material = createPbrMaterial({ baseColorFactor: color });
+    color[1] = 1;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+                { fileName: "pbr-kept-factor.ts" },
+            ),
+        /baseColorFactor is an array literal of four channels here/,
+    );
+});
+
 test("reaches a mesh's thin-instance pool and its colors through the entry compiler's records", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableThinInstanceGpuCulling, registerScene, setThinInstanceColors, setThinInstances, startEngine } from "babylon-lite";

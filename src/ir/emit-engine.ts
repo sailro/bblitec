@@ -87,7 +87,6 @@ import type {
 } from "./model.js";
 import { refuse } from "./refusal.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
-import { pbrMaterialSettings } from "../compiler/intrinsics/material-options.js";
 
 /**
  * Engine emission: how the IR's engine operations, engine object
@@ -185,6 +184,8 @@ export interface EngineOperand {
     readonly text?: () => string;
     /** The operand as a `bool`, converted from the form it is held in (a boolean a value holds, checked). */
     readonly asBoolean?: () => string;
+    /** The operand as a `double`, converted from the form it is held in (a number a value holds, checked). */
+    readonly asNumber?: () => string;
     /**
      * The operand as the handle of `kind`, which the place it goes to
      * fixes: a value held dynamically unboxed, checked to be one (a
@@ -372,11 +373,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const cpp = operation.spell(engine, spelled);
             const profile = options.runtimeMeshes.get(expression);
             const finished =
-                name === "createPbrMaterial"
-                    ? finishedPbrMaterial(cpp, args[0], engine)
-                    : profile === undefined
-                      ? cpp
-                      : runtimeMeshCreationCpp(engine, profile, cpp);
+                profile === undefined
+                    ? cpp
+                    : runtimeMeshCreationCpp(engine, profile, cpp);
             return {
                 cpp: operation.held ? operation.held(finished) : finished,
                 ...(operation.result ? { handle: operation.result } : {}),
@@ -924,6 +923,7 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         get cpp() {
             return operand.cpp;
         },
+        ...(operand.asNumber ? { number: operand.asNumber } : {}),
         ...(elements
             ? {
                   elements: () =>
@@ -947,32 +947,6 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         fail: (message) =>
             refuse(operand.expression.node, `${operation}: ${message}`),
     };
-}
-
-/**
- * A created PBR material with its props' textures attached through their
- * slots (`pbrMaterialSettings`): the IR holds a texture as a
- * `bbl::StoredTexture`, which attaches after creation. The engine reach
- * refuses the props whose settings need more (an environment intensity read
- * back, a normal texture).
- */
-function finishedPbrMaterial(
-    creation: string,
-    props: EngineOperand | undefined,
-    engine: string,
-): string {
-    const texture = (name: string) => props?.field?.(name)?.cpp;
-    const settings = pbrMaterialSettings(
-        {},
-        {
-            baseColor: texture("baseColorTexture"),
-            orm: texture("ormTexture"),
-            normal: texture("normalTexture"),
-        },
-    );
-    if (settings.length === 0) return creation;
-    const material = "created_pbr_material";
-    return `[&] { auto ${material} = ${creation}; ${settings.map((setting) => setting(engine, material)).join(" ")} return ${material}; }()`;
 }
 
 /**
