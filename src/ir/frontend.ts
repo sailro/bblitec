@@ -5,6 +5,7 @@ import {
 } from "../compiler/analysis-walk.js";
 import { isStaticMember } from "../compiler/class-members.js";
 import { nativeModuleUrl } from "../compiler/deployment.js";
+import { isImportMetaUrlSyntax } from "../compiler/module-relative-assets.js";
 import {
     IrRefusal,
     refusalUnit,
@@ -2659,12 +2660,7 @@ class Frontend {
         if (enumValue !== undefined) return this.constant(node, enumValue);
         // `import.meta.url`: natively a module's URL is the package's public
         // root, as the entry compiler reads it (`nativeModuleUrl`).
-        if (
-            ts.isPropertyAccessExpression(node) &&
-            ts.isMetaProperty(node.expression) &&
-            node.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
-            node.name.text === "url"
-        )
+        if (isImportMetaUrlSyntax(node))
             return this.constant(node, nativeModuleUrl);
         const math = mathConstantAccess(node, globals, members);
         if (math) return this.constant(node, math.value);

@@ -205,6 +205,10 @@ import {
     nativeModuleOrigin,
     nativeModuleUrl,
 } from "./compiler/deployment.js";
+import {
+    isImportMetaUrlSyntax,
+    moduleRelativeAssetHelper,
+} from "./compiler/module-relative-assets.js";
 import { browserGeneratedString } from "./compiler/browser-generated-string.js";
 import { compileBrowserTextureFunctionCall } from "./compiler/browser-texture-function.js";
 import { compileExecutedUrlFunctionCall } from "./compiler/executed-url-function.js";
@@ -368,13 +372,11 @@ import { homeObjectMembers } from "./compiler/home-object-methods.js";
 import {
     argumentAt,
     heldIdentifiers,
-    identifierText,
     isAssignmentExpression,
     isDeclaredInside,
     literalMember,
     isUpdateExpression,
     sourceFunctionName,
-    stringLiteralText,
     unwrappedIdentifier,
     writeSites,
     type WriteSite,
@@ -5153,27 +5155,8 @@ class Compiler implements LoweringServices {
         const declaration = this.symbols
             .valueSymbol(resolved.expression)
             ?.declarations?.find(ts.isFunctionDeclaration);
-        if (
-            !declaration?.body ||
-            functionKind(declaration) !== "plain" ||
-            declaration.parameters.length !== 2 ||
-            declaration.parameters.some((parameter) => parameter.dotDotDotToken)
-        ) {
-            return undefined;
-        }
-        const pathParameter = declaration.parameters[0]!.name;
-        const moduleParameter = declaration.parameters[1]!.name;
-        if (
-            !ts.isIdentifier(pathParameter) ||
-            !ts.isIdentifier(moduleParameter)
-        ) {
-            return undefined;
-        }
-        const replacements = this.moduleUrlPathReplacements(
-            declaration.body,
-            pathParameter.text,
-            moduleParameter.text,
-        );
+        const replacements =
+            declaration && moduleRelativeAssetHelper(this.checker, declaration);
         return replacements
             ? { path: argumentAt(resolved, 0), replacements }
             : undefined;
@@ -5263,97 +5246,7 @@ class Compiler implements LoweringServices {
             const value = this.bindings.lookupOptional(unwrapped)?.browserValue;
             return value?.kind === "object" && value.moduleUrl === true;
         }
-        return (
-            ts.isPropertyAccessExpression(unwrapped) &&
-            unwrapped.name.text === "url" &&
-            ts.isMetaProperty(unwrapped.expression) &&
-            unwrapped.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
-            unwrapped.expression.name.text === "meta"
-        );
-    }
-
-    private moduleUrlPathReplacements(
-        body: ts.Block,
-        pathParameter: string,
-        moduleParameter: string,
-    ): readonly (readonly [string, string])[] | undefined {
-        const [declarationStatement, ...tail] = body.statements;
-        const returned = tail.at(-1);
-        if (
-            !declarationStatement ||
-            !ts.isVariableStatement(declarationStatement) ||
-            declarationStatement.declarationList.declarations.length !== 1 ||
-            !returned ||
-            !ts.isReturnStatement(returned) ||
-            !returned.expression
-        ) {
-            return undefined;
-        }
-        const declaration =
-            declarationStatement.declarationList.declarations[0]!;
-        if (
-            !ts.isIdentifier(declaration.name) ||
-            !declaration.initializer ||
-            !ts.isNewExpression(declaration.initializer) ||
-            this.libraryGlobal(declaration.initializer.expression) !== "URL" ||
-            declaration.initializer.arguments?.length !== 2 ||
-            identifierText(argumentAt(declaration.initializer, 0)) !==
-                pathParameter ||
-            identifierText(argumentAt(declaration.initializer, 1)) !==
-                moduleParameter
-        ) {
-            return undefined;
-        }
-        const urlVariable = declaration.name.text;
-        if (
-            !ts.isPropertyAccessExpression(returned.expression) ||
-            !ts.isIdentifier(returned.expression.expression) ||
-            returned.expression.expression.text !== urlVariable ||
-            returned.expression.name.text !== "href"
-        ) {
-            return undefined;
-        }
-        const replacements: [string, string][] = [];
-        for (const statement of tail.slice(0, -1)) {
-            if (
-                !ts.isExpressionStatement(statement) ||
-                !ts.isBinaryExpression(statement.expression) ||
-                statement.expression.operatorToken.kind !==
-                    ts.SyntaxKind.EqualsToken
-            ) {
-                return undefined;
-            }
-            const assignment = statement.expression;
-            const left = namedMember(this.checker, assignment.left);
-            const call = assignment.right;
-            const replace = ts.isCallExpression(call)
-                ? namedMember(this.checker, call.expression)
-                : undefined;
-            const read =
-                replace && namedMember(this.checker, replace.expression);
-            if (
-                !left ||
-                !ts.isIdentifier(left.expression) ||
-                left.expression.text !== urlVariable ||
-                left.name !== "pathname" ||
-                !ts.isCallExpression(call) ||
-                replace?.name !== "replace" ||
-                !read ||
-                !ts.isIdentifier(read.expression) ||
-                read.expression.text !== urlVariable ||
-                read.name !== "pathname" ||
-                call.arguments.length !== 2
-            ) {
-                return undefined;
-            }
-            const from = stringLiteralText(argumentAt(call, 0));
-            const to = stringLiteralText(argumentAt(call, 1));
-            if (from === undefined || to === undefined) {
-                return undefined;
-            }
-            replacements.push([from, to]);
-        }
-        return replacements;
+        return isImportMetaUrlSyntax(unwrapped);
     }
 
     public importedCall(
