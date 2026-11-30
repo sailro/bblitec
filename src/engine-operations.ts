@@ -1092,6 +1092,19 @@ export function shaderUniformByNameCpp(
 }
 
 /**
+ * `setShaderTexture` on a sampler `slot`: the Texture2D storage the stored
+ * setter binds, its file, pixels or render-target facade alike.
+ */
+export function shaderStoredTextureCpp(
+    engine: string,
+    material: string,
+    slot: string,
+    texture: string,
+): string {
+    return `bbl::set_shader_pixels_texture(${engine}, ${material}, ${slot}, ${texture})`;
+}
+
+/**
  * A uniform write to the slot generation resolved (`shaderUniformSlot`):
  * through the material's scene slot when it has one, guarded the way the
  * scene slot write is, else the material's own; more than four lanes go
@@ -2657,6 +2670,24 @@ export const ENGINE_OPERATIONS = operations({
                 name ?? "",
                 value ?? "",
             ),
+        synchronous: true,
+    },
+    /**
+     * Its sampler by name: the slot the material's program declares it at
+     * where the engine reach knows the program and the name (prepared,
+     * `shaderTextureSlot`), else the pin's run-time lookup; its texture
+     * held as Texture2D storage, which the stored setter binds.
+     */
+    setShaderTexture: {
+        features: ["material:shader"],
+        parameters: [
+            handle("material"),
+            { kind: "bag", spell: (name) => name.cpp },
+            handle("texture"),
+        ],
+        required: 3,
+        spell: (engine, [material, name, texture]) =>
+            `[&](const bbl::MaterialHandle material) { ${shaderStoredTextureCpp(engine, "material", `bbl::shader_texture_slot_by_name(${engine}, material, ${name}, false)`, texture ?? "")}; }(${material})`,
         synchronous: true,
     },
     /** Its descriptor, which generation records, is prepared as its index (`recordEffect`). */

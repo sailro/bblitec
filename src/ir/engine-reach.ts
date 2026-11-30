@@ -21,6 +21,7 @@ import type {
     CompileAsset,
     CompiledBlendState,
     CompiledNodeMaterial,
+    CompiledShaderSampler,
     CompiledShaderUniformDefault,
     Feature,
     Value,
@@ -38,6 +39,7 @@ import {
     isSubtreeNodeKind,
     subtreeVisibleCpp,
     effectRendererOptionsCpp,
+    shaderStoredTextureCpp,
     shaderUniformSlotWriteCpp,
     uniformComponentsFromBag,
     shaderMaterialCreationCpp,
@@ -150,7 +152,12 @@ import {
 } from "../compiler/intrinsics/effect.js";
 import {
     reachSceneShaderProgram,
+    checkShaderSamplerCount,
+    reserveSamplerPair,
+    shaderTextureSlot,
     reserveShaderDefine,
+    shaderSamplerSampleType,
+    shaderSamplerViewDimension,
     shaderDepthBias,
     shaderUniformSlot,
     shaderDepthCompare,
@@ -484,6 +491,38 @@ export function engineReach(
                 value
                     ? uniformComponentsFromBag(value, slot.count)
                     : refuse(call.node, "setShaderUniform takes a value."),
+            ),
+        );
+    };
+    /**
+     * `setShaderTexture` on a shader material whose program the reach
+     * knows, by a name generation knows: the sampler slot its program
+     * declares the name at (`shaderTextureSlot`), the entry compiler's;
+     * otherwise the operation's run-time lookup by name.
+     */
+    const textureSlotWrite = (
+        call: IrExpression,
+        material: Reached | undefined,
+    ): void => {
+        const name = argument(call, 1);
+        const known = name && generationValue(name);
+        if (material?.kind !== "material") return;
+        const variant = material.value.shaderVariant;
+        if (variant === undefined || typeof known !== "string") return;
+        const slot = shaderTextureSlot(
+            sceneManifest,
+            variant,
+            known,
+            call.node,
+            (message) => refuse(call.node, message),
+        );
+        preparedCalls.set(call, (engine, [target, , texture]) =>
+            shaderStoredTextureCpp(
+                engine,
+                target?.cpp ?? "",
+                `${slot}u`,
+                texture?.cpp ??
+                    refuse(call.node, "setShaderTexture takes a texture."),
             ),
         );
     };
@@ -1275,6 +1314,9 @@ export function engineReach(
                 return undefined;
             case "setShaderUniform":
                 uniformSlotWrite(call, args[0]);
+                return undefined;
+            case "setShaderTexture":
+                textureSlotWrite(call, args[0]);
                 return undefined;
             case "setSubtreeVisible":
                 subtreeVisible(call);
@@ -3557,6 +3599,61 @@ function sceneShaderMaterial(
             return separator < 1 ? signature : signature.slice(0, separator);
         }),
     );
+    // Each sampler a name or a typed declaration, as the entry compiler
+    // reads them (`shaderSamplerSampleType`, `shaderSamplerViewDimension`).
+    const samplerList = knownList(known.samplers ?? []);
+    if (!samplerList)
+        return fail("createShaderMaterial's samplers are a list.");
+    const samplerDeclarations = samplerList.map(
+        (entry): CompiledShaderSampler => {
+            const declaration =
+                typeof entry === "string" ? { name: entry } : entry;
+            if (!isKnownRecord(declaration))
+                return fail(
+                    "Shader samplers must be names or declaration object literals.",
+                );
+            for (const key of Object.keys(declaration))
+                if (
+                    ![
+                        "name",
+                        "sampleType",
+                        "viewDimension",
+                        "comparison",
+                    ].includes(key)
+                )
+                    fail(
+                        `Shader sampler declaration does not support '${key}'.`,
+                    );
+            const { name, sampleType, viewDimension, comparison } = declaration;
+            if (typeof name !== "string")
+                return fail("Shader sampler declaration requires a name.");
+            if (
+                (sampleType !== undefined && typeof sampleType !== "string") ||
+                (viewDimension !== undefined &&
+                    typeof viewDimension !== "string") ||
+                (comparison !== undefined && typeof comparison !== "boolean")
+            )
+                return fail(
+                    "A shader sampler declaration's sampleType and viewDimension are strings, its comparison a boolean.",
+                );
+            reserveSamplerPair("sampler", name, generatedNames, fail);
+            return {
+                name,
+                sampleType:
+                    sampleType === undefined
+                        ? comparison
+                            ? "depth"
+                            : "float"
+                        : shaderSamplerSampleType(sampleType, fail),
+                viewDimension:
+                    viewDimension === undefined
+                        ? "2d"
+                        : shaderSamplerViewDimension(viewDimension, fail),
+                comparison: comparison ?? false,
+            };
+        },
+    );
+    checkShaderSamplerCount(samplerDeclarations.length, fail);
     const declaredDefines = known.defines ?? {};
     if (!isKnownRecord(declaredDefines))
         return fail("createShaderMaterial's defines are an object.");
@@ -3604,8 +3701,8 @@ function sceneShaderMaterial(
             attributes,
             uniforms,
             uniformDefaults,
-            samplers: [],
-            samplerDeclarations: [],
+            samplers: samplerDeclarations.map(({ name }) => name),
+            samplerDeclarations,
             storageBuffers: [],
             defines,
             needAlphaBlending,
@@ -3640,6 +3737,7 @@ const SHADER_MATERIAL_OPTIONS_REACHED: readonly string[] = [
     "fragmentSource",
     "attributes",
     "uniforms",
+    "samplers",
     "defines",
     "needAlphaBlending",
     "blendMode",

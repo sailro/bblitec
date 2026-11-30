@@ -853,6 +853,66 @@ main().catch(console.error);
     );
 });
 
+test("binds a shader material's texture at the sampler slot its program declares", () => {
+    const source = (sampler: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createBox, createShaderMaterial, createSolidTexture2D, registerScene, setShaderTexture,
+} from "babylon-lite";
+
+const VERTEX = \`struct VertexOutput{@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,};
+@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);out.uv=input.uv;return out;}\`;
+const FRAGMENT = \`struct VertexOutput{@builtin(position) position:vec4<f32>,@location(0) uv:vec2<f32>,};
+@fragment fn mainFragment(input:VertexOutput)->@location(0) vec4<f32>{return textureSample(picture, pictureSampler, input.uv);}\`;
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createShaderMaterial({
+        name: "picture",
+        vertexSource: VERTEX,
+        fragmentSource: FRAGMENT,
+        attributes: ["position", "uv"],
+        uniforms: ["worldViewProjection"],
+        samplers: [${sampler}],
+    });
+    setShaderTexture(material, "picture", createSolidTexture2D(engine, 0.25, 0.5, 1, 1));
+    const box = createBox(engine);
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    for (const sampler of [
+        `"picture"`,
+        `{ name: "picture", sampleType: "float" }`,
+    ]) {
+        const { cpp } = compileIrSource(source(sampler), {
+            fileName: "shader-texture.ts",
+        });
+        assert.match(
+            cpp,
+            /bbl::set_shader_pixels_texture\([^,]+, \w+, 0u, /,
+            sampler,
+        );
+    }
+    // A name the program does not declare refuses where it binds.
+    assert.throws(
+        () =>
+            compileIrSource(source(`"other"`), {
+                fileName: "shader-texture.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "Shader variant 'picture' declares no sampler 'picture'.",
+    );
+});
+
 test("holds an engine handle's type as the program's stored engine", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
