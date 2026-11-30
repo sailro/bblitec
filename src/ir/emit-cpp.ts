@@ -26,6 +26,7 @@ import {
     IR_GLOBAL_CLASSES,
     IR_GLOBAL_FUNCTIONS,
     IR_INTRINSICS,
+    regexpLiteralCpp,
     type Held,
     type IntrinsicConstant,
     type IntrinsicOperand,
@@ -2291,7 +2292,21 @@ class ProgramEmitter {
                     node,
                 );
             case "regexp":
-                return refuse(node, "A regular expression is not spelled yet.");
+                return {
+                    cpp: regexpLiteralCpp(
+                        expression.pattern,
+                        expression.flags,
+                        // A literal's source is its text between its slashes.
+                        stringLiteral(
+                            node
+                                .getText()
+                                .slice(1, node.getText().lastIndexOf("/")),
+                        ),
+                        "literals",
+                        { refuse: (message) => refuse(node, message) },
+                    ),
+                    held: "value",
+                };
             case "tagged-template":
                 return refuse(node, "A tagged template is not spelled yet.");
             case "yield":

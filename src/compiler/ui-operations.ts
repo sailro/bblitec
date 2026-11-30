@@ -99,6 +99,20 @@ export function uiSetTextCpp(
     return `bbl::ui_set_text(${engine}, ${element}, ${text})`;
 }
 
+/** The data attribute a dataset member is (`dataset.fooBar` is `data-foo-bar`). */
+export function uiDatasetAttribute(property: string): string {
+    return `data-${property.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+}
+
+/** A dataset member's value: its data attribute's, absent where it has none. */
+export function uiDatasetValueCpp(
+    engine: string,
+    element: string,
+    attribute: string,
+): string {
+    return `bbl::ui_dataset_value(${engine}, ${element}, ${attribute})`;
+}
+
 /** `element.setAttribute(name, value)`. */
 export function uiSetAttributeCpp(
     engine: string,

@@ -262,7 +262,7 @@ function engineOriginated(
         call: (name, args, node, expression) =>
             engine(() => emission.call(name, args, node, expression)),
         read: (object, name, node) =>
-            uiElementRead(object, name, node) ??
+            uiElementRead(object, name, options.engine, node) ??
             engine(() => emission.read(object, name, node)),
         write: (object, name, value, node, operator) =>
             uiElementWrite({

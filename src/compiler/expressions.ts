@@ -212,7 +212,7 @@ import {
 import { templateParts } from "./tagged-templates.js";
 import { compileSymbolCall } from "./symbol-values.js";
 import { compileBigIntUpdate, compileBigIntValue } from "./bigint-values.js";
-import { unicodeUnitPattern } from "./regexp-unicode.js";
+import { regexpConstruction } from "./regexp-unicode.js";
 import {
     foldMathCall,
     mathConstantAccess,
@@ -8133,7 +8133,7 @@ export class ExpressionLowerer {
 
     /**
      * A RegExp of a known pattern. A `u` pattern is rewritten over UTF-16
-     * units (`unicodeUnitPattern`), its case folding included.
+     * units, its case folding included (`regexpConstruction`, the IR's too).
      */
     private compileRegExp(
         pattern: string,
@@ -8141,36 +8141,20 @@ export class ExpressionLowerer {
         node: ts.Node,
         site: "literals" | "constructors",
     ): Value {
-        for (const flag of flags) {
-            if (flag !== "g" && flag !== "i" && flag !== "u") {
-                this.context.fail(
-                    node,
-                    `Reached RegExp ${site} support the g, i and u flags, not '${flag}'.`,
-                );
-            }
-        }
-        const unicode = flags.includes("u");
-        const ignoreCase = flags.includes("i");
-        const translated = unicode
-            ? unicodeUnitPattern(pattern, ignoreCase)
-            : { pattern };
-        if ("refusal" in translated)
-            return this.context.fail(node, translated.refusal);
+        const construction = regexpConstruction(pattern, flags, site);
+        if ("refusal" in construction)
+            return this.context.fail(node, construction.refusal);
         this.context.reachJsData();
         return {
             kind: "data",
             dataType: { kind: "regexp" },
             regexpLayout: {
-                captureCount: regexpCaptureCount(translated.pattern),
-                unicode,
-                global: flags.includes("g"),
+                captureCount: regexpCaptureCount(construction.pattern),
+                unicode: construction.unicode,
+                global: construction.global,
                 optionalCaptures: regexpCapturesMayBeUnmatched(pattern),
             },
-            cpp:
-                `bbl::js::RegExp(${this.context.cppString(translated.pattern)}, ` +
-                `${flags.includes("g") ? "true" : "false"}, ` +
-                `${ignoreCase && !unicode ? "true" : "false"}` +
-                `${unicode ? ", true" : ""})`,
+            cpp: construction.cpp,
         };
     }
 
