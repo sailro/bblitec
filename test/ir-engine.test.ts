@@ -1327,6 +1327,28 @@ main().catch(console.error);
     );
 });
 
+test("walks a try block without a handler in run order, then its finalizer", () => {
+    const { manifest } = compileIrSource(
+        `import { addToScene, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    try {
+        addToScene(scene, createHemisphericLight([0, 1, 0], 1));
+    } finally {
+        addToScene(scene, createHemisphericLight([0, -1, 0], 0.5));
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "try-finally.ts" },
+    );
+    assert.ok(manifest.features.includes("light:hemispheric"));
+});
+
 test("creates a render target sized by its extents or by the engine's surface", () => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createRenderTarget, createSceneContext, registerScene, startEngine } from "babylon-lite";

@@ -2839,7 +2839,21 @@ export function engineReach(
         else if (each.kind === "loop" && unrollable(each)) unroll(each);
         else if (each.kind === "return")
             return { returned: each.value && expression(each.value) };
-        else if (each.kind !== "loop" || !iterate(each))
+        // A `try` without a handler runs its block in order, then its
+        // finalizer, a `return` of the block included; a handler runs only
+        // when something throws, which run order does not walk.
+        else if (each.kind === "try" && !each.handler) {
+            let result: { returned: Reached | undefined } | undefined;
+            for (const inner of each.body.statements) {
+                result = statement(inner);
+                if (result) break;
+            }
+            for (const inner of each.finalizer?.statements ?? []) {
+                const finished = statement(inner);
+                if (finished) return finished;
+            }
+            return result;
+        } else if (each.kind !== "loop" || !iterate(each))
             reachUnordered({ statements: [each] });
         return undefined;
     };
