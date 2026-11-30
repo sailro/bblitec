@@ -106,6 +106,13 @@ export interface UiElementStore {
     readonly realm: boolean;
     readonly node: ts.Node;
     readonly compound: boolean;
+    /**
+     * Where the element is a created `<style>` and the store its text, the
+     * statements that replace its rules with its sheet's (the reach's).
+     */
+    readonly styleSheet:
+        | ((engine: string, element: string) => readonly string[])
+        | undefined;
 }
 
 /**
@@ -150,7 +157,10 @@ export function uiElementWrite(store: UiElementStore): string | false {
         return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)), text())};`;
     }
     if (name === "textContent" || name === "innerText")
-        return `${uiSetTextCpp(engine, object.cpp, text())};`;
+        return [
+            ...(store.styleSheet?.(engine, object.cpp) ?? []),
+            `${uiSetTextCpp(engine, object.cpp, text())};`,
+        ].join(" ");
     const reflected = UI_REFLECTED_ATTRIBUTES.get(name);
     // A link's navigation and an input's type are the entry compiler's,
     // by what it knows of the element.

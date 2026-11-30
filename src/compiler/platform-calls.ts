@@ -2447,7 +2447,7 @@ export class PlatformCalls {
             const value =
                 staticValue !== undefined
                     ? this.context.cppString(
-                          this.ui.lowerUiAttributeLiteral(
+                          this.ui.styles.lowerUiAttributeLiteral(
                               name,
                               staticValue,
                               argumentAt(call, 1),

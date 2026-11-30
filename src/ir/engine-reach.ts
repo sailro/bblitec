@@ -197,6 +197,7 @@ import type {
 } from "./model.js";
 import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
+import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
 import type { NodeParticleGraphSource } from "../pinned-node-particle.js";
 import {
@@ -319,13 +320,49 @@ type Reached =
           readonly values: readonly (Reached | undefined)[];
       };
 
+/** The intrinsics creating an element of a tag. */
+const CREATE_ELEMENT: readonly string[] = [
+    "document.createElement",
+    "Document.prototype.createElement",
+];
+
+/**
+ * The tag, in lower case, of the element a local never reassigned holds
+ * from its creation (`const sheet = document.createElement("style")`);
+ * undefined for another value.
+ */
+function createdElementTag(expression: IrExpression): string | undefined {
+    const read = unview(expression);
+    const created = read.kind === "local" ? localInitializer(read.local) : undefined;
+    const call = created && unview(created);
+    if (
+        call?.kind !== "call" ||
+        call.callee.kind !== "intrinsic" ||
+        !CREATE_ELEMENT.includes(call.callee.name)
+    )
+        return undefined;
+    const [tag] = call.arguments;
+    const known = tag && !tag.spread ? unview(tag.value) : undefined;
+    return known?.kind === "constant" && typeof known.value === "string"
+        ? known.value.toLowerCase()
+        : undefined;
+}
+
 /** What emission spells a recorded store from (`EngineReach.storeSpellings`). */
 export type StoreSpelling =
     | {
           readonly kind: "diffuse-texture";
           readonly storage: Parameters<typeof standardDiffuseTexture>[0];
       }
-    | { readonly kind: "receive-shadows"; readonly profiled: boolean };
+    | { readonly kind: "receive-shadows"; readonly profiled: boolean }
+    /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
+    | {
+          readonly kind: "style-sheet";
+          readonly statements: (
+              engine: string,
+              element: string,
+          ) => readonly string[];
+      };
 
 export function engineReach(
     program: IrProgram,
@@ -559,6 +596,19 @@ export function engineReach(
         fail,
         reachFeature,
     };
+    /** The retained style lowering the entry compiler's UI lowers with (`UiStyleLowering`). */
+    const uiStyles = new UiStyleLowering({
+        assetRegistry,
+        // The IR takes no host page: no sheet of its file, no URL its
+        // document resolves.
+        attributeRefusalsTo: (_site, materialize) => materialize(),
+        cppString: stringLiteral,
+        fail,
+        failAtFile: (message) => refuse(sourceFile, message),
+        options: {},
+        reachFeature,
+        sourceFile,
+    });
     const values = new Map<IrLocal, Reached>();
     let scenes = 0;
     /** What `executedModuleReference` reads: the program's symbols and its file. */
@@ -2609,6 +2659,68 @@ export function engineReach(
         reachUnorderedFunction(next);
     }
 
+    // A created <style> element's text is its sheet, lowered at generation
+    // as the entry compiler lowers it (`UiStyleLowering`): the element held
+    // in a local from its creation, which its text's stores name.
+    const heldCreations = new Set<IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    !statement.local.reassigned
+                )
+                    heldCreations.add(unview(statement.initializer));
+            },
+        );
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "intrinsic" &&
+                CREATE_ELEMENT.includes(expression.callee.name) &&
+                !heldCreations.has(expression)
+            ) {
+                const [tag] = expression.arguments;
+                const known = tag && !tag.spread ? unview(tag.value) : undefined;
+                if (
+                    known?.kind === "constant" &&
+                    typeof known.value === "string" &&
+                    known.value.toLowerCase() === "style"
+                )
+                    refuse(
+                        expression.node,
+                        "A created <style> element held other than in a local from its creation is not reached yet.",
+                    );
+            }
+            if (
+                expression.kind !== "assign" ||
+                expression.target.kind !== "property" ||
+                (expression.target.name !== "textContent" &&
+                    expression.target.name !== "innerText") ||
+                createdElementTag(expression.target.object) !== "style"
+            )
+                return;
+            const sheet =
+                expression.operator === undefined
+                    ? generationValue(expression.value)
+                    : undefined;
+            if (typeof sheet !== "string")
+                refuse(
+                    expression.value.node,
+                    "A <style> element's text is a sheet generation knows here, stored whole.",
+                );
+            const lowered = uiStyles.lowerUiStyleSheet(sheet, expression.node);
+            storeSpellings.set(expression.node, {
+                kind: "style-sheet",
+                statements: (engine, element) =>
+                    uiStyles.uiStyleSheetCpp(engine, element, lowered),
+            });
+        });
+
     eraseGenerated();
     sceneManifest.settle();
 
@@ -2645,10 +2757,7 @@ export function engineReach(
                     options: {},
                     assets,
                     sceneManifest,
-                    ui: {
-                        uiDegradedStyleProperties: new Set(),
-                        uiScopedSheetSelectors: new Set(),
-                    },
+                    ui: { styles: uiStyles },
                 },
                 ordered,
             ),

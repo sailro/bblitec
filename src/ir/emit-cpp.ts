@@ -4740,12 +4740,18 @@ class ProgramEmitter {
             operand: Operand,
             cpp: string,
             argument: IrArgument | undefined,
-        ): IntrinsicOperand => ({
-            cpp,
-            held: operand.held,
-            spread: argument?.spread ?? false,
-            constant: argument ? constantOf(argument.value) : undefined,
-        });
+        ): IntrinsicOperand => {
+            const closure = argument && unview(argument.value);
+            return {
+                cpp,
+                held: operand.held,
+                spread: argument?.spread ?? false,
+                constant: argument ? constantOf(argument.value) : undefined,
+                ...(closure?.kind === "closure"
+                    ? { closureParameters: closure.function.parameters.length }
+                    : {}),
+            };
+        };
         return this.sequenced(
             receiver ? [receiver, ...operands] : operands,
             (values) => {

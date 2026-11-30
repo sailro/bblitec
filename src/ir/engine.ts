@@ -138,7 +138,10 @@ export function engineStage(
         });
     // A page without an engine runs on the window's document: as the entry
     // compiler's, a program holding one of its elements is a realm program.
-    if (!engine)
+    // What generation reads of its locals (a created element's tag, a
+    // style sheet's text) is their initializers.
+    if (!engine) {
+        recordLocalInitializers(program);
         return {
             engine,
             entryWrapper: undefined,
@@ -150,6 +153,7 @@ export function engineStage(
             engineLocal: undefined,
             surfaceCanvases: new Set(),
         };
+    }
     if (search !== undefined) foldPageSearch(program, search);
     foldPinnedConstants(program, checker);
     // A top-level await settles in the entry itself.

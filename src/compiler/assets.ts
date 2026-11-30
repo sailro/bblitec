@@ -301,8 +301,13 @@ export function registerUiImageAsset(
  * src) names: a host page resolves it as the browser does
  * (`hostPageDocumentAsset`); without one it is the URL as written.
  */
+/** What a document-relative asset URL resolves against: the host page, if any. */
+export interface DocumentAssetContext {
+    readonly options: Pick<LoweringServices["options"], "hostPage">;
+}
+
 export function documentAssetSource(
-    context: Pick<LoweringServices, "options">,
+    context: DocumentAssetContext,
     url: string,
 ): string {
     const page = context.options.hostPage;

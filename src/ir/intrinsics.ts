@@ -19,6 +19,11 @@ import {
 import type { Feature } from "../compiler/types.js";
 import { CAPTION_ELEMENT_REFUSAL } from "../compiler/dom-lowerings.js";
 import {
+    domListenerEventCpp,
+    domListenerFamily,
+    domListenerOnCpp,
+} from "../compiler/dom-listeners.js";
+import {
     UI_PROJECTED_ATTRIBUTES,
     uiAppendChildCpp,
     uiAppendTextCpp,
@@ -76,6 +81,8 @@ export interface IntrinsicOperand {
     readonly spread: boolean;
     /** Its value where it is a constant. */
     readonly constant: { readonly value: IntrinsicConstant } | undefined;
+    /** Its function's parameter count where it is a closure the call creates. */
+    readonly closureParameters?: number;
 }
 
 export interface IntrinsicCall {
@@ -368,9 +375,10 @@ function uiRows(): [string, Speller][] {
         if (lower === "video")
             spelling.refuse("A created video element is not spelled yet.");
         if (lower === "caption") spelling.refuse(CAPTION_ELEMENT_REFUSAL);
-        // Their text is a style sheet or a script, which the IR does not lower.
-        if (lower === "style" || lower === "script")
-            spelling.refuse(`A created <${lower}> element is not spelled yet.`);
+        // Its text is a script, which does not run natively; a style
+        // element's sheet is its text's store (`uiStyleSheetCpp`).
+        if (lower === "script")
+            spelling.refuse("A created <script> element is not spelled yet.");
         return {
             cpp: uiCreateElementCpp(engine(spelling), cppStringLiteral(lower)),
             held: "handle:ui-element",
@@ -745,13 +753,80 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
     ]),
 );
 
+/**
+ * `element.addEventListener(type, listener)` on a retained element, through
+ * the entry compiler's DOM listener families (`dom-listeners.ts`): a type an
+ * element's family dispatches, generation knowing it, no options, and a
+ * listener the call creates that declares no parameter, which the event
+ * it is called with is not passed to.
+ */
+function domListenerRows(): [string, Speller][] {
+    const add: Speller = (call, spelling) => {
+        const [type, listener] = plainArguments(call, spelling, 2, 2);
+        const known = type?.constant?.value;
+        const name =
+            typeof known === "string"
+                ? known
+                : spelling.refuse(
+                      "A DOM listener's type is a string generation knows.",
+                  );
+        const named = domListenerFamily(name);
+        // An element's load and error are its resource's, its resize, focus
+        // and blur the entry compiler's by what it knows of the target.
+        const family =
+            named &&
+            named !== "custom" &&
+            !["load", "error", "resize", "focus", "blur"].includes(name)
+                ? named
+                : spelling.refuse(
+                      `A DOM listener for '${name}' on an element is not spelled yet.`,
+                  );
+        if (listener?.closureParameters !== 0)
+            spelling.refuse(
+                "A DOM listener other than a function the call creates, declaring no parameter, is not spelled yet.",
+            );
+        const element =
+            call.receiver?.held === "handle:ui-element" ||
+            call.receiver?.held === "value"
+                ? spelling.convert(call.receiver, "handle:ui-element")
+                : spelling.refuse("A DOM listener's target is not a DOM element the IR holds.");
+        const engine =
+            spelling.engine() ??
+            spelling.refuse(
+                "A DOM operation in a program without its engine is not spelled yet.",
+            );
+        const prefix = `${engine}, bbl::DomEventTarget::node(element.value), ${cppStringLiteral(name)}`;
+        const addition = domListenerOnCpp(
+            family,
+            prefix,
+            "bbl::ir::listener_identity(listener)",
+            `bbl::ir::event_listener<std::remove_cvref_t<${domListenerEventCpp(family)}>>(listener)`,
+            {
+                capture: "false",
+                once: "false",
+                passive: `bbl::dom_listener_passive_default(${prefix})`,
+            },
+        );
+        // The element and the listener evaluate once, in order.
+        return {
+            cpp: `[&](const bbl::UiElementHandle element, const bbl::ir::Value listener) { static_cast<void>(${addition}); }(${element}, ${spelling.convert(listener!, "value")})`,
+            held: "void",
+        };
+    };
+    return [["EventTarget.prototype.addEventListener", add]];
+}
+
 /** The features an intrinsic's native operations need, reached where it is called. */
 export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
-    new Map(
-        [...uiRows().map(([name]) => name), ...IR_GLOBAL_VALUES.keys()].map(
+    new Map([
+        ...[...uiRows().map(([name]) => name), ...IR_GLOBAL_VALUES.keys()].map(
             (name): [string, readonly Feature[]] => [name, ["ui:rml"]],
         ),
-    );
+        ...domListenerRows().map(([name]): [string, readonly Feature[]] => [
+            name,
+            ["ui:rml", "input:dom"],
+        ]),
+    ]);
 
 /** Promises, timers and the realm's end. */
 function promiseRows(): [string, Speller][] {
@@ -1827,6 +1902,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ["Array.isArray", valueFunction("is_array", "boolean")],
     ...promiseRows(),
     ...uiRows(),
+    ...domListenerRows(),
     ...collectionRows(),
     ...regexpRows(),
     ...dateRows(),
