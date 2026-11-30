@@ -417,6 +417,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // `scene.camera`: the scene keeps the camera's handle.
             if (object.handle === "scene" && name === "camera")
                 return { cpp: `${object.cpp}.camera`, handle: "camera" };
+            // A camera's world matrix, the typed array the pin keeps it in,
+            // copied as the entry compiler copies it into data
+            // (`camera_world_matrix`, the single store the pin performs).
+            if (object.handle === "camera" && name === "worldMatrix")
+                return {
+                    cpp: `bbl::ir::typed_copy(bbl::upstream::camera_world_matrix(${recordAt(`${options.engine}.cameras`, object.cpp)}))`,
+                    value: true,
+                };
             if (object.handle === "engine") {
                 const counter = engineCounter(name, object.cpp);
                 if (counter) return { cpp: counter, primitive: "number" };
@@ -712,9 +720,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
             return `${location} = ${spellArgument(parameter, value, name)};`;
         },
-        // A mesh's or a transform node's lane, read where it is, as the
-        // entry compiler reads it (no feature reached).
+        // A mesh's or a transform node's lane, or a camera's target's, read
+        // where it is, as the entry compiler reads it (no feature reached).
         vectorComponentRead: (object, vector, component) => {
+            if (
+                object.handle === "camera" &&
+                vector === "target" &&
+                ["x", "y", "z"].includes(component)
+            )
+                return {
+                    cpp: `${recordAt(`${options.engine}.cameras`, object.cpp)}.target.${component}`,
+                    primitive: "number",
+                };
             const transform = sceneNodeTransformDescriptor(vector);
             if (
                 !transform ||

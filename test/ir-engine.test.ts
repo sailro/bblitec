@@ -1610,6 +1610,33 @@ main().catch(console.error);
     );
 });
 
+test("reads a camera's world matrix and its target's lanes", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 1, y: 2, z: 3 });
+    scene.camera = camera;
+    const box = createBox(engine, 1);
+    box.position.x = camera.target.x;
+    onBeforeRender(scene, () => {
+        const w = camera.worldMatrix;
+        box.position.set(w[12]!, w[13]!, w[14]!);
+    });
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "camera-reads.ts" },
+    );
+    assert.match(cpp, /bbl::ir::typed_copy\(bbl::upstream::camera_world_matrix\(/);
+    assert.match(cpp, /\.target\.x/);
+});
+
 test("sizes a box by a dimension only the run knows", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
