@@ -4384,6 +4384,15 @@ function emitPluginsAssignment(
     return false;
 }
 
+/** `light.shadowGenerator = generator`: the light's record keeps the generator. */
+export function lightShadowGeneratorStoreCpp(
+    engine: string,
+    light: string,
+    generator: string,
+): string {
+    return `${recordAt(`${engine}.lights`, light)}.shadow_generator = ${generator};`;
+}
+
 function emitShadowGeneratorAssignment(
     context: AssignmentContext,
     state: TargetPropertyAssignment,
@@ -4396,7 +4405,11 @@ function emitShadowGeneratorAssignment(
         context.expectSameEngine(target, generator, expression);
         context.emit({
             kind: "expression",
-            code: `${recordAt(`${context.requireEngine(target, expression)}.lights`, target.cpp)}.shadow_generator = ${generator.cpp};`,
+            code: lightShadowGeneratorStoreCpp(
+                context.requireEngine(target, expression),
+                target.cpp,
+                generator.cpp,
+            ),
         });
         // The pin's `ShadowTask` walks `scene.lights` and its receiver
         // slots come from the same walk, so the generator has to be

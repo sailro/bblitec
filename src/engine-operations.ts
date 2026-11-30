@@ -32,6 +32,7 @@ import {
     defaultRenderTaskFunction,
 } from "./compiler/default-render-task.js";
 import { nullablePhysicsLaneCpp } from "./physics-shape-parameters.js";
+import { SHADOW_GENERATOR_FACTORIES } from "./compiler/shadow-generator-factories.js";
 import {
     pinnedMeshOptionDefault,
     pinnedParameterFlag,
@@ -54,6 +55,8 @@ export interface SpelledField {
     readonly cpp: string;
     /** The value as a `double`, converted from the form it is held in. */
     readonly number?: () => string;
+    /** The value as a `bool`, converted from the form it is held in. */
+    readonly boolean?: () => string;
     readonly elements?: () => readonly SpelledField[];
     /**
      * The first `count` elements of an array value as native doubles, the
@@ -1184,6 +1187,22 @@ export function effectRendererOptionsCpp(clear: string, color: string): string {
     return `bbl::EffectRendererOptions{${clear}, ${color}}`;
 }
 
+/**
+ * `createSceneContext`'s scene from its creation: the pin's
+ * `options?.defaultRenderTask !== false` (`known` where generation
+ * decides it) and the engine surface's sample count its default render
+ * task takes, configured unless both are the defaults.
+ */
+export function sceneContextCreationCpp(
+    creation: string,
+    defaultRenderTask: { readonly cpp: string; readonly known?: boolean },
+    samples: string,
+): string {
+    return defaultRenderTask.known === true && samples === "4u"
+        ? creation
+        : `bbl::configure_scene_render_defaults(${creation}, ${defaultRenderTask.cpp}, ${samples})`;
+}
+
 /** `registerScene(scene)`: the program's registration wrapper, which the entry defines. */
 export function sceneRegistrationCpp(scene: string): string {
     return `bblscene::bbl_register_scene(${scene})`;
@@ -1518,6 +1537,25 @@ function sceneTaskAdd(atStart: boolean): EngineOperation {
     };
 }
 
+/**
+ * A shadow generator factory of its row (`SHADOW_GENERATOR_FACTORIES`):
+ * the engine, the light, then the options struct the engine reach
+ * prepares from the row; a call records its generator.
+ */
+function shadowGeneratorFactory(name: string): EngineOperation {
+    const spec = SHADOW_GENERATOR_FACTORIES[name];
+    if (!spec) throw new Error(`${name} has no shadow generator row.`);
+    return {
+        features: spec.features,
+        parameters: [handle("engine"), handle("light"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [, light, options]) =>
+            `${spec.factory}(${engine}, ${light}, ${options})`,
+        result: "shadow-generator",
+        synchronous: true,
+    };
+}
+
 /** The engine operations by pinned export name (`createSphere`). */
 export const ENGINE_OPERATIONS = operations({
     /**
@@ -1535,10 +1573,15 @@ export const ENGINE_OPERATIONS = operations({
         result: "engine",
         synchronous: true,
     },
+    /**
+     * The scene, configured where its default render task's choice or its
+     * engine's samples are not the defaults (`sceneContextCreationCpp`):
+     * the engine reach prepares its options.
+     */
     createSceneContext: {
         ordered: true,
         features: [],
-        parameters: [handle("engine")],
+        parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
         required: 1,
         spell: (_engine, [engine]) => `bbl::create_scene_context(${engine})`,
         result: "scene",
@@ -2655,6 +2698,56 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [handle("scene")],
         required: 1,
         spell: (_engine, [scene]) => sceneRegistrationCpp(scene ?? ""),
+        synchronous: true,
+    },
+    createPcfSpotlightShadowGenerator: shadowGeneratorFactory(
+        "createPcfSpotlightShadowGenerator",
+    ),
+    createPcfDirectionalShadowGenerator: shadowGeneratorFactory(
+        "createPcfDirectionalShadowGenerator",
+    ),
+    createCsmDirectionalShadowGenerator: shadowGeneratorFactory(
+        "createCsmDirectionalShadowGenerator",
+    ),
+    createEsmDirectionalShadowGenerator: shadowGeneratorFactory(
+        "createEsmDirectionalShadowGenerator",
+    ),
+    /**
+     * The pin keeps the caster list as a lazy task input; what the call
+     * decides is which materials compose a no-colour view: the caster
+     * pass draws each mesh through its material's own one.
+     */
+    setShadowTaskCasterMeshes: {
+        features: ["material:no-color-view"],
+        parameters: [handle("shadow-generator"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [generator, casters]) =>
+            `bbl::set_shadow_task_caster_meshes(${engine}, ${generator}, ${casters})`,
+        synchronous: true,
+    },
+    /**
+     * `registerScene` plus the scene-owned `ShadowTask`, unshifted ahead
+     * of the render task the scene carries: a scene that reaches one has
+     * a frame graph, its default render task built first
+     * (`defaultRenderTaskFunction`), as `addTask` builds it.
+     */
+    registerSceneWithShadowSupport: {
+        ordered: true,
+        features: [
+            "shadow:task",
+            "frame-graph:resources",
+            "renderer:scene",
+            "renderer:geometry-output",
+            "frame-graph:target-disposal",
+        ],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) =>
+            `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); bbl::register_scene_with_shadow_support(default_scene); }(${scene})`,
+        native: {
+            name: DEFAULT_RENDER_TASK_FUNCTION,
+            lower: defaultRenderTaskFunction,
+        },
         synchronous: true,
     },
     startEngine: {

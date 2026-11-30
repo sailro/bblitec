@@ -1548,6 +1548,107 @@ main().catch(console.error);
     );
 });
 
+test("configures a scene's default render task and its samples as the entry compiler does", () => {
+    const scene = (engineOptions: string, options: string) =>
+        compileIrSource(
+            `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas${engineOptions});
+    const keep = canvas.width > 0;
+    const scene = createSceneContext(engine${options});
+    void keep;
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine, 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "scene-defaults.ts" },
+        ).cpp;
+    assert.ok(
+        !scene("", "").includes("configure_scene_render_defaults"),
+        scene("", ""),
+    );
+    assert.ok(
+        scene("", ", { defaultRenderTask: false }").includes(
+            "bbl::configure_scene_render_defaults(bbl::create_scene_context(l1_engine), false, 4u)",
+        ),
+    );
+    assert.ok(
+        scene(", { msaaSamples: 1 }", "").includes(
+            "bbl::configure_scene_render_defaults(bbl::create_scene_context(l1_engine), true, 1u)",
+        ),
+    );
+    assert.match(
+        scene("", ", { defaultRenderTask: keep }"),
+        /configure_scene_render_defaults\(bbl::create_scene_context\(l1_engine\), l\d+_keep, 4u\)/,
+    );
+});
+
+test("creates a shadow generator on its light from its factory's row, its casters recorded", () => {
+    const source = (
+        casters: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createGround, createPcfSpotlightShadowGenerator, createSceneContext, createSpotLight, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    camera.nearPlane = 1;
+    scene.camera = camera;
+    const ground = createGround(engine, { width: 10, height: 10 });
+    ground.receiveShadows = true;
+    addToScene(scene, ground);
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const light = createSpotLight([0, 5, 0], [0, -1, 0], 1.2, 2);
+    addToScene(scene, light);
+    light.shadowGenerator = createPcfSpotlightShadowGenerator(engine, light, { mapSize: 512, near: camera.nearPlane });
+    ${casters}
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source("setShadowTaskCasterMeshes(light.shadowGenerator, [box]);"),
+        { fileName: "spot-shadow.ts" },
+    );
+    assert.ok(
+        cpp.includes(
+            ".shadow_generator = [&] { const auto shadow_options_0_near = ",
+        ),
+        cpp,
+    );
+    assert.ok(
+        cpp.includes(
+            "return bbl::create_pcf_spotlight_shadow_generator(l1_engine, l6_light, ",
+        ),
+        cpp,
+    );
+    assert.ok(cpp.includes("bbl::PcfSpotShadowOptions{512u, "), cpp);
+    assert.ok(cpp.includes("std::vector<bbl::MeshHandle>{l5_box}"), cpp);
+    assert.ok(cpp.includes("bbl::register_scene_with_shadow_support("), cpp);
+    const records = (casters: string) =>
+        JSON.stringify(
+            lowerIrSource(source(casters), {
+                fileName: "spot-shadow.ts",
+            }).parts.records([]),
+        );
+    assert.match(
+        records("setShadowTaskCasterMeshes(light.shadowGenerator, [box]);"),
+        /"shadowGenerators":\[\{"kind":"pcf-spot","lightIndex":0,"casters":\[\{"meshIndex":1,/,
+    );
+    assert.match(
+        records(
+            "const casters = [box]; setShadowTaskCasterMeshes(light.shadowGenerator, casters);",
+        ),
+        /"dynamicCasters":true/,
+    );
+});
+
 test("reaches a mesh's thin-instance pool and its colors through the entry compiler's records", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableThinInstanceGpuCulling, registerScene, setThinInstanceColors, setThinInstances, startEngine } from "babylon-lite";

@@ -844,6 +844,22 @@ template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const cha
     throw js::NamedError("TypeError", type_of(value) + " is not " + kind);
 }
 
+/**
+ * An array of boxed engine objects as the native list of their handles of a `T` an operation
+ * takes (`engine_array`'s inverse); a TypeError for another value or element.
+ */
+template <typename T>
+[[nodiscard]] std::vector<T> engine_handles(const Value& values, const char* kind) {
+    const auto* array = values.get_if<Array<Value>>();
+    if (!array)
+        throw js::NamedError("TypeError", type_of(values) + " is not an array");
+    std::vector<T> handles;
+    handles.reserve(array->size());
+    for (const auto& value : *array)
+        handles.push_back(unbox_engine<T>(value, kind));
+    return handles;
+}
+
 [[nodiscard]] inline std::string to_string(const Value& value);
 
 /** ToNumber. */

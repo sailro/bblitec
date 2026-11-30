@@ -1,4 +1,7 @@
-import { ENGINE_OPERATIONS } from "../../engine-operations.js";
+import {
+    ENGINE_OPERATIONS,
+    sceneContextCreationCpp,
+} from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { engineSampleCountCpp } from "../engine-samples.js";
@@ -594,7 +597,6 @@ export function compileEngineIntrinsic(
                     "implicit default scene passes",
                     "always",
                 );
-            const samples = engine.msaaSamples ?? 4;
             const create = ENGINE_OPERATIONS.createSceneContext.spell(
                 engine.cpp,
                 [engine.cpp],
@@ -607,10 +609,11 @@ export function compileEngineIntrinsic(
                 ...(engine.surfaceCanvas
                     ? { surfaceCanvas: true as const }
                     : {}),
-                cpp:
-                    defaultRenderTask.known === true && samples === 4
-                        ? create
-                        : `bbl::configure_scene_render_defaults(${create}, ${defaultRenderTask.cpp}, ${engineSampleCountCpp(engine)})`,
+                cpp: sceneContextCreationCpp(
+                    create,
+                    defaultRenderTask,
+                    engineSampleCountCpp(engine),
+                ),
                 sceneEnvironmentState: {
                     rotationSet: false,
                     hasTexturedSkybox: false,

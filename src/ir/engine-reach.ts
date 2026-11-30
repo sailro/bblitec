@@ -51,6 +51,7 @@ import {
     physicsPrimitiveShapeCpp,
     madeMaterialFacts,
     requiredLimitsCpp,
+    sceneContextCreationCpp,
     thinInstanceGpuCullingDefault,
     type EngineCreationOptions,
     type SpelledField,
@@ -175,6 +176,15 @@ import {
 } from "../compiler/intrinsics/material-options.js";
 import { tableEntry } from "../compiler/table-options.js";
 import {
+    recordShadowTaskCasters,
+    SHADOW_GENERATOR_FACTORIES,
+    shadowGeneratorOptionCpp,
+    type ShadowGeneratorFactory,
+    type ShadowOptionSource,
+} from "../compiler/shadow-generator-factories.js";
+import { positiveCountLiteral } from "../compiler/option-helpers.js";
+import { writable } from "../compiler/emission-transaction.js";
+import {
     RENDER_TARGET_OPTION_NAMES,
     RENDER_TARGET_OPTIONS_REFUSAL,
     renderTargetColorFormat,
@@ -293,6 +303,8 @@ type Reached =
     /** A camera, by the factory that made it. */
     | { readonly kind: "camera"; readonly factory: string }
     | { readonly kind: "light"; readonly value: Value }
+    /** A shadow generator, by its record (`SceneManifest.recordShadowGenerator`). */
+    | { readonly kind: "shadow-generator"; readonly index: number }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     | { readonly kind: "material"; readonly value: Value }
     | { readonly kind: "asset" }
@@ -1130,7 +1142,31 @@ export function engineReach(
                 }
                 return { kind: "engine" };
             }
-            case "createSceneContext":
+            case "createSceneContext": {
+                const choice = sceneDefaultRenderTask(argument(call, 1));
+                const samples = `${engineMsaaSamples ?? 4}u`;
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const creation = reached.spell(engine, [at(0).cpp]);
+                    if (choice !== undefined)
+                        return sceneContextCreationCpp(
+                            creation,
+                            { cpp: String(choice), known: choice },
+                            samples,
+                        );
+                    const field = at(1).field?.("defaultRenderTask");
+                    return sceneContextCreationCpp(
+                        creation,
+                        {
+                            cpp:
+                                field?.boolean?.() ??
+                                at(1).fail(
+                                    "createSceneContext's defaultRenderTask is not spelled.",
+                                ),
+                        },
+                        samples,
+                    );
+                });
                 return {
                     kind: "scene",
                     value: {
@@ -1139,6 +1175,7 @@ export function engineReach(
                         sceneTopologyState: { lights: [] },
                     },
                 };
+            }
             case "createArcRotateCamera":
             case "createFreeCamera":
             case "createDefaultCamera":
@@ -1579,6 +1616,116 @@ export function engineReach(
                     },
                 };
             }
+            // A shadow generator of its factory's row, on its light: the
+            // options a generated artifact or the record's flag takes are
+            // generation's, the rest spelled at run time.
+            case "createPcfSpotlightShadowGenerator":
+            case "createPcfDirectionalShadowGenerator":
+            case "createCsmDirectionalShadowGenerator":
+            case "createEsmDirectionalShadowGenerator": {
+                const spec = SHADOW_GENERATOR_FACTORIES[name];
+                const light = args[1];
+                if (!spec || light?.kind !== "light")
+                    return refuse(
+                        call.node,
+                        `${name} takes a light the engine reach knows.`,
+                    );
+                if (light.value.lightKind !== spec.lightKind)
+                    refuse(
+                        call.node,
+                        `${spec.article} takes a ${spec.lightKind} light, received a ${light.value.lightKind ?? "unknown"} light.`,
+                    );
+                const options = shadowGeneratorOptions(spec, argument(call, 2));
+                // The row the generator's recorded resources sit at.
+                const esmIndex =
+                    spec.kind === "esm-directional"
+                        ? `${sceneManifest.esmGeneratorOrdinal()}u`
+                        : undefined;
+                const { lightIdentity } = light.value;
+                const index = sceneManifest.recordShadowGenerator({
+                    kind: spec.kind,
+                    // A generator made before its light joins a scene is
+                    // patched to the light's slot when it does.
+                    lightIndex: lightIdentity?.sceneLightIndex ?? -1,
+                    ...(lightIdentity ? { lightIdentity } : {}),
+                    ...(spec.kind === "esm-directional"
+                        ? { esm: options.sizes }
+                        : {}),
+                });
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return shadowGeneratorCpp(
+                        spec,
+                        options,
+                        operands[2],
+                        esmIndex,
+                        `shadow_options_${index}`,
+                        (struct) =>
+                            reached.spell(engine, ["", at(1).cpp, struct]),
+                    );
+                });
+                return { kind: "shadow-generator", index };
+            }
+            // The casters of a generator the reach knows, or of one the run
+            // selects (`recordShadowTaskCasters`): an array literal's
+            // meshes, or a list the run builds.
+            case "setShadowTaskCasterMeshes": {
+                const [generator, list] = args;
+                const generatorArgument = argument(call, 0);
+                const casters = argument(call, 1);
+                if (!generatorArgument || !casters)
+                    return refuse(
+                        call.node,
+                        "setShadowTaskCasterMeshes takes its generator and its casters.",
+                    );
+                if (
+                    generator?.kind !== "shadow-generator" &&
+                    pinnedHandleKind(generatorArgument.type) !==
+                        "shadow-generator"
+                )
+                    refuse(
+                        generatorArgument.node,
+                        "A shadow generator the engine reach does not know.",
+                    );
+                const literal = unview(casters);
+                if (literal.kind === "array")
+                    for (const element of literal.elements)
+                        if (
+                            !element.spread &&
+                            pinnedHandleKind(element.value.type) !== "mesh"
+                        )
+                            refuse(
+                                element.value.node,
+                                "A shadow generator's caster is a mesh here.",
+                            );
+                recordShadowTaskCasters(
+                    sceneManifest,
+                    generator?.kind === "shadow-generator"
+                        ? generator.index
+                        : undefined,
+                    literal.kind === "array" && list?.kind === "tuple"
+                        ? list.values.map((each) =>
+                              each?.kind === "mesh"
+                                  ? each.sceneMeshIndex
+                                  : undefined,
+                          )
+                        : undefined,
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const meshes = at(1);
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        meshes.elements
+                            ? `std::vector<bbl::MeshHandle>{${meshes
+                                  .elements()
+                                  .map((mesh) => mesh.cpp)
+                                  .join(", ")}}`
+                            : `bbl::ir::engine_handles<bbl::MeshHandle>(${meshes.cpp}, "a mesh")`,
+                    ]);
+                });
+                return undefined;
+            }
             case "createEffectWrapper": {
                 const options = argument(call, 1);
                 if (!options)
@@ -1812,6 +1959,7 @@ export function engineReach(
                 return undefined;
             }
             case "registerScene":
+            case "registerSceneWithShadowSupport":
                 registered = true;
                 return undefined;
             case "startEngine":
@@ -1898,6 +2046,25 @@ export function engineReach(
             if (value) owner.camera = value;
             return;
         }
+        // The pin's `ShadowTask` walks `scene.lights` and its receiver
+        // slots come from the same walk, so the generator is reachable from
+        // the light, where a later `setShadowTaskCasterMeshes(light.
+        // shadowGenerator, ...)` reads it back.
+        if (owner?.kind === "light" && name === "shadowGenerator") {
+            if (!plain)
+                refuse(node, "A light's shadowGenerator takes a plain store.");
+            if (
+                value?.kind !== "shadow-generator" ||
+                !owner.value.lightIdentity
+            )
+                return refuse(
+                    node,
+                    "A light's shadow generator the engine reach does not know.",
+                );
+            writable(owner.value.lightIdentity).shadowGeneratorIndex =
+                value.index;
+            return;
+        }
         // Composition keeps both tone-mapping states once a scene writes it.
         if (
             owner?.kind === "image-processing" &&
@@ -1950,15 +2117,17 @@ export function engineReach(
     ): Reached | undefined =>
         owner?.kind === "particle-set" && name === "systems"
             ? { kind: "particle-systems", set: owner.set }
-            : owner?.kind === "render-target-texture"
-              ? renderTargetTextureMember(owner, name)
-              : owner?.kind !== "scene"
-                ? undefined
-                : name === "camera"
-                  ? owner.camera
-                  : name === "imageProcessing"
-                    ? { kind: "image-processing" }
-                    : undefined;
+            : owner?.kind === "light" && name === "shadowGenerator"
+              ? lightShadowGenerator(owner.value)
+              : owner?.kind === "render-target-texture"
+                ? renderTargetTextureMember(owner, name)
+                : owner?.kind !== "scene"
+                  ? undefined
+                  : name === "camera"
+                    ? owner.camera
+                    : name === "imageProcessing"
+                      ? { kind: "image-processing" }
+                      : undefined;
     const expression = (
         value: IrExpression,
         awaited = false,
@@ -3474,6 +3643,183 @@ function texture2DSettings(
         settings[name] = field;
     }
     return settings;
+}
+
+/**
+ * Whether `createSceneContext`'s options keep its default render task, the
+ * pin's `options?.defaultRenderTask !== false`: generation's choice, or
+ * undefined for a boolean the run decides. Options other than an object
+ * literal, or a choice of another type, are not reached yet.
+ */
+function sceneDefaultRenderTask(
+    options: IrExpression | undefined,
+): boolean | undefined {
+    if (!options) return true;
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "createSceneContext's options are an object literal here.",
+        );
+    for (const field of object.layout.fields)
+        if (field.name !== "defaultRenderTask")
+            refuse(
+                options.node,
+                `createSceneContext has no option '${field.name}'.`,
+            );
+    const choice = objectField(options, "defaultRenderTask");
+    if (!choice) return true;
+    const known = generationValue(choice);
+    if (known === undefined) return true;
+    if (typeof known === "boolean") return known;
+    if (known !== UNKNOWN_AT_GENERATION || !holdsOnly(choice.type, ["boolean"]))
+        refuse(
+            choice.node,
+            "createSceneContext's defaultRenderTask is a boolean here.",
+        );
+    return undefined;
+}
+
+/** The light's shadow generator, where a store gave it one. */
+function lightShadowGenerator(light: Value): Reached | undefined {
+    const index = light.lightIdentity?.shadowGeneratorIndex;
+    return index === undefined
+        ? undefined
+        : { kind: "shadow-generator", index };
+}
+
+/**
+ * A shadow generator factory's options (an object literal of its row's
+ * names) as the reach decides them: what generation knows of each, and the
+ * sizes of the artifacts generation makes from them, which their row
+ * decides (`shadowGeneratorOptionCpp`).
+ */
+interface ShadowGeneratorOptions {
+    readonly known: ReadonlyMap<
+        string,
+        GenerationValue | typeof UNKNOWN_AT_GENERATION
+    >;
+    readonly sizes: Record<string, number>;
+}
+
+function shadowGeneratorOptions(
+    spec: ShadowGeneratorFactory,
+    options: IrExpression | undefined,
+): ShadowGeneratorOptions {
+    const known = new Map<
+        string,
+        GenerationValue | typeof UNKNOWN_AT_GENERATION
+    >();
+    const sizes: Record<string, number> = {};
+    if (!options) return { known, sizes };
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            `${spec.article}'s options are an object literal here.`,
+        );
+    const names = [...spec.options, ...(spec.unread ?? [])];
+    for (const field of object.layout.fields) {
+        if (!names.includes(field.name))
+            refuse(
+                options.node,
+                `${spec.article} has no option '${field.name}'.`,
+            );
+        const value = objectField(options, field.name);
+        if (!value) continue;
+        const generation = generationValue(value);
+        known.set(field.name, generation);
+        // What generation decides, decided now; the rest is the run's.
+        if (
+            spec.generationResolved.includes(field.name) ||
+            field.name === "forceRefreshEveryFrame"
+        )
+            shadowGeneratorOptionCpp(
+                spec,
+                field.name,
+                shadowOptionSource(generation, (message) =>
+                    refuse(value.node, message),
+                ),
+                sizes,
+            );
+    }
+    return { known, sizes };
+}
+
+/**
+ * A shadow generator option for its row's spelling: what generation knows
+ * of it, and its run-time spellings from `field`, the operand emission
+ * spells (none where the reach decides it).
+ */
+function shadowOptionSource(
+    known: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    fail: (message: string) => never,
+    field?: SpelledField,
+): ShadowOptionSource {
+    const run = (spelling: (() => string) | undefined) =>
+        spelling?.() ?? fail("This option is not spelled at run time here.");
+    return {
+        knownBoolean: () => (typeof known === "boolean" ? known : undefined),
+        knownNumber: () => (typeof known === "number" ? known : undefined),
+        count: () =>
+            typeof known === "number"
+                ? positiveCountLiteral(known, fail)
+                : fail("Expected a positive integer literal."),
+        number: () => run(field?.number),
+        condition: () => run(field?.boolean),
+        fail,
+    };
+}
+
+/**
+ * A shadow generator's creation: its options' struct over the row's
+ * defaults, an option generation does not know bound first, in source
+ * order, as the options evaluate before the call; one the factory never
+ * reads evaluated and dropped.
+ */
+function shadowGeneratorCpp(
+    spec: ShadowGeneratorFactory,
+    options: ShadowGeneratorOptions,
+    bag: SpelledField | undefined,
+    esmIndex: string | undefined,
+    prefix: string,
+    create: (struct: string) => string,
+): string {
+    const resolved = new Map(Object.entries(spec.defaults));
+    if (esmIndex !== undefined) resolved.set("esmIndex", esmIndex);
+    const bindings: string[] = [];
+    for (const name of bag?.names ?? []) {
+        const field = bag?.field?.(name);
+        const known = options.known.get(name);
+        if (!field || known === undefined) continue;
+        const runTime = known === UNKNOWN_AT_GENERATION;
+        if (spec.unread?.includes(name)) {
+            if (runTime) bindings.push(`static_cast<void>(${field.cpp});`);
+            continue;
+        }
+        const spelled = shadowGeneratorOptionCpp(
+            spec,
+            name,
+            shadowOptionSource(known, field.fail, field),
+            {},
+        );
+        const local = `${prefix}_${name}`;
+        if (runTime) bindings.push(`const auto ${local} = ${spelled};`);
+        resolved.set(name, runTime ? local : spelled);
+    }
+    const struct = `${spec.optionsStruct}{${spec.emitted
+        .map((name) => {
+            // Every option has its row's default; the ESM row's ordinal is set above.
+            const spelled = resolved.get(name);
+            if (spelled === undefined)
+                throw new Error(`${spec.article} has no default for ${name}.`);
+            return spelled;
+        })
+        .join(", ")}}`;
+    const creation = create(struct);
+    return bindings.length === 0
+        ? creation
+        : `[&] { ${bindings.join(" ")} return ${creation}; }()`;
 }
 
 /** The `createPbrMaterial` props the IR's engine reach does not follow yet. */

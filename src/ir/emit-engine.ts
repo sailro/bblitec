@@ -29,6 +29,7 @@ import {
     lightSetterCpp,
     materialColorArray,
     gltfAnimationSpeedRatioCpp,
+    lightShadowGeneratorStoreCpp,
     materialColorArrayCpp,
     receiveShadowsStoreCpp,
     recordNameStoreCpp,
@@ -556,6 +557,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         "mesh.material",
                     ),
                 );
+            if (object.handle === "light" && name === "shadowGenerator")
+                return lightShadowGeneratorStoreCpp(
+                    options.engine,
+                    object.cpp,
+                    spellArgument(
+                        { kind: "handle", handle: "shadow-generator" },
+                        value,
+                        "light.shadowGenerator",
+                    ),
+                );
             if (object.handle === "light") {
                 const kind = lightKind(object.expression);
                 const light: Value | undefined = kind && {
@@ -850,9 +861,12 @@ function spellArgument(
                     : Number.isFinite(value)
                       ? floatLiteral(value)
                       : `static_cast<float>(${doubleCpp(value)})`;
+            // One the program holds boxed (a destructured tuple's lane)
+            // converted, checked a number.
+            const number = operand.asNumber?.() ?? operand.cpp;
             return parameter.precision === "float"
-                ? `static_cast<float>(${operand.cpp})`
-                : operand.cpp;
+                ? `static_cast<float>(${number})`
+                : number;
         }
         case "color4": {
             const lanes = colorLanes(generationValue(operand.expression));
@@ -924,6 +938,7 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
             return operand.cpp;
         },
         ...(operand.asNumber ? { number: operand.asNumber } : {}),
+        ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
         ...(elements
             ? {
                   elements: () =>
