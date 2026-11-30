@@ -2670,7 +2670,8 @@ class Frontend {
         if (library)
             return this.at(node, {
                 kind: "global",
-                name: `${library.owner}.${library.name}`,
+                // A member of the global object is the global it names.
+                name: globals(node) ?? `${library.owner}.${library.name}`,
             });
         const member = members(node);
         const irClass = this.namedClass(node.expression);
@@ -2949,7 +2950,11 @@ class Frontend {
             return {
                 callee: {
                     kind: "intrinsic",
-                    name: `${statics.owner}.${statics.name}`,
+                    // A member of the global object (`window.setTimeout`)
+                    // is the global it names (`libraryGlobal`).
+                    name:
+                        libraryGlobal(this.checker, callee) ??
+                        `${statics.owner}.${statics.name}`,
                     optional: false,
                 },
                 optional: false,

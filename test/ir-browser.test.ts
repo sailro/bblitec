@@ -545,3 +545,21 @@ main().catch(console.error);
             ),
     );
 });
+
+test("runs an engine program's window timers on the engine's queues, as its global ones", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    let ticks = 0;
+    window.setTimeout(() => {
+        ticks++;
+    }, 0);
+    const id = window.setTimeout(() => {
+        ticks++;
+    }, 16);
+    window.clearTimeout(id);`),
+        { fileName: "engine-window-timers.ts" },
+    );
+    assert.match(cpp, /bbl::defer_callback\(/);
+    assert.match(cpp, /bbl::set_timeout\(/);
+    assert.match(cpp, /bbl::clear_timeout\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::set_timer/);
+});
