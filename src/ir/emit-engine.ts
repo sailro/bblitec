@@ -27,11 +27,13 @@ import {
     lightSetterCpp,
     materialColorArray,
     materialColorArrayCpp,
+    recordNameStoreCpp,
     standardDiffuseTexture,
     storedDiffuseOperand,
 } from "../compiler/assignments.js";
 import {
     meshTransformComponentCpp,
+    sceneNodeVectorCpp,
     meshTransformSetCpp,
     sceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
@@ -117,6 +119,15 @@ export interface EngineEmission {
         operator?: IrBinaryOperator | IrLogicalOperator,
     ): string;
     /**
+     * `object.<vector>.<component>` read on a handle-held object; undefined
+     * where the vector is no lane of the object.
+     */
+    vectorComponentRead(
+        object: EngineOperand,
+        vector: string,
+        component: string,
+    ): EngineSpelled | undefined;
+    /**
      * `object.<vector>.<component> = value` on a handle-held object, as
      * statements; a compound one (`+=`) applies `operator` to the component.
      */
@@ -155,6 +166,8 @@ export interface EngineOperand {
         count: number,
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
+    /** The operand as a `std::string`, converted from the form it is held in (a string a value holds, checked). */
+    readonly text?: () => string;
 }
 
 /**
@@ -439,6 +452,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             }
             if (object.handle === "scene" && name === "camera")
                 return sceneCameraAssignmentCpp(object.cpp, value.cpp);
+            // A mesh's or a splat cloud's name, its record's.
+            if (
+                (object.handle === "mesh" || object.handle === "splat-mesh") &&
+                name === "name"
+            )
+                return recordNameStoreCpp(
+                    options.engine,
+                    object.handle === "mesh" ? "meshes" : "splat_meshes",
+                    object.cpp,
+                    value.text?.() ??
+                        refuse(
+                            node,
+                            "A name not held as a string is not spelled yet.",
+                        ),
+                );
             if (object.handle === "mesh" && name === "material")
                 return meshMaterialAssignmentCpp(
                     options.engine,
@@ -517,6 +545,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     `A store to the engine property ${name} of a ${object.handle ?? "value"} is not spelled yet.`,
                 );
             return `${location} = ${spellArgument(parameter, value, name)};`;
+        },
+        // A mesh's or a transform node's lane, read where it is, as the
+        // entry compiler reads it (no feature reached).
+        vectorComponentRead: (object, vector, component) => {
+            const transform = sceneNodeTransformDescriptor(vector);
+            if (
+                !transform ||
+                (object.handle !== "mesh" &&
+                    object.handle !== "transform-node") ||
+                !transform.components.some((each) => each === component)
+            )
+                return undefined;
+            return {
+                cpp: `${sceneNodeVectorCpp(object.handle, object.cpp, options.engine, transform)}.${component}`,
+                primitive: "number",
+            };
         },
         vectorComponentWrite: (
             object,

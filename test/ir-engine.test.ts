@@ -777,6 +777,66 @@ main().catch(console.error);
     );
 });
 
+test("reads a lane's component of a mesh where it is, as the entry compiler reads it", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    sphere.position.x = sphere.position.y + sphere.scaling.x;
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "lane-read.ts" },
+    );
+    // The double lane and the float lane, each read off the mesh record.
+    for (const read of [
+        "bbl::handle_at(l1_engine.meshes, l3_sphere).position.y",
+        "bbl::handle_at(l1_engine.meshes, l3_sphere).scaling.x",
+    ])
+        assert.ok(cpp.includes(read), `missing read:\n${read}\nin:\n${cpp}`);
+});
+
+test("stores a mesh's name in its record, a string as it is held", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    sphere.name = "ball";
+    for (let i = 0; i < 2; i++) sphere.name = "ball" + i;
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "mesh-name.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        'bbl::handle_at(l1_engine.meshes, l3_sphere).name = std::string("ball");',
+        'bbl::handle_at(l1_engine.meshes, l3_sphere).name = bbl::js::concat(std::string("ball"), bbl::js::NumberPart(l4_i));',
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
+});
+
 test("runs a page without an engine as a realm program on the window's document", () => {
     const result = compileIrSource(
         `const panel = document.createElement("div");

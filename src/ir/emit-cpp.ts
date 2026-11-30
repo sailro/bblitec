@@ -877,6 +877,15 @@ class ProgramEmitter {
                     return spelledValue().cpp;
                 },
                 expression,
+                text: () => {
+                    const spelled = spelledValue();
+                    return this.convert(
+                        spelled.cpp,
+                        spelled.held,
+                        "string",
+                        expression.node,
+                    );
+                },
                 // An array value read lane by lane: bound once, before the call.
                 ...(bindings
                     ? {
@@ -1078,6 +1087,29 @@ class ProgramEmitter {
             this.engineOperand(value.value, scope),
             value.node,
             value.operator,
+        );
+    }
+
+    /** `object.<vector>.<component>` read on a handle-held object, held as storage holds it; undefined for another read. */
+    private engineVectorComponentRead(
+        expression: IrExpression & { kind: "property" },
+        scope: Scope,
+    ): Spelled | undefined {
+        const vector = expression.object;
+        if (vector.kind !== "property" || !this.engineTypeOf(vector.object))
+            return undefined;
+        const read = this.engine(expression.node, scope).vectorComponentRead(
+            this.engineOperand(vector.object, scope),
+            vector.name,
+            expression.name,
+        );
+        return (
+            read &&
+            this.engineResult(
+                read,
+                held(this.storage.representation(expression)),
+                expression.node,
+            )
         );
     }
 
@@ -2602,6 +2634,9 @@ class ProgramEmitter {
                         cpp: this.localName(field),
                         held: this.localHeld(field),
                     };
+                // A lane's component of an engine object (`mesh.position.y`).
+                const lane = this.engineVectorComponentRead(expression, scope);
+                if (lane) return lane;
                 // An engine object's property is the engine's.
                 if (this.engineTypeOf(expression.object))
                     return this.engineResult(
