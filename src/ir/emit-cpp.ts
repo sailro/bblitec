@@ -2490,6 +2490,8 @@ class ProgramEmitter {
                     node,
                     "A read of a global nothing provides is not spelled yet.",
                 );
+            case "dynamic-import":
+                return refuse(node, "A dynamic import is not spelled yet.");
             case "global":
                 return this.globalValue(expression.name, node, scope);
             case "class":
