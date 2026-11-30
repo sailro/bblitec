@@ -1121,6 +1121,41 @@ main().catch(console.error);
     );
 });
 
+test("records a mesh's receiveShadows store for composition, through the entry compiler's rule", () => {
+    const records = (store: string) =>
+        JSON.stringify(
+            lowerIrSource(
+                `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    ${store}
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+                { fileName: "receive-shadows.ts" },
+            ).parts.records([]),
+        );
+    assert.match(
+        records("sphere.receiveShadows = false;"),
+        /"shadowReceiverMeshes":\[\],"dynamicShadowReceivers":false/,
+    );
+    assert.match(
+        records("sphere.receiveShadows = true;"),
+        /"shadowReceiverMeshes":\[0\],"dynamicShadowReceivers":false/,
+    );
+    assert.match(
+        records("sphere.receiveShadows = Math.random() > 0.5;"),
+        /"shadowReceiverMeshes":\[\],"dynamicShadowReceivers":true/,
+    );
+});
+
 test("records a PBR alpha store's blending for composition, through the entry compiler's rule", () => {
     const records = (store: string) =>
         JSON.stringify(
