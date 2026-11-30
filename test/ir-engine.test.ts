@@ -1247,6 +1247,41 @@ main().catch(console.error);
     );
 });
 
+test("keeps only the branch an if takes where generation settles its condition", () => {
+    const program = (
+        condition: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, setSubtreeVisible, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const debug = new URLSearchParams(window.location.search).get("debug") === "1";
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    if (${condition}) {
+        await import("./debug-helpers.js");
+    } else {
+        setSubtreeVisible(box, false);
+    }
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    for (const condition of [
+        "debug",
+        'location.search === "?debug"',
+        "!(2 > 1)",
+    ]) {
+        // The import's branch is gone; the other is taken.
+        const { manifest } = compileIrSource(program(condition), {
+            fileName: "prune.ts",
+        });
+        assert.ok(manifest.features.includes("mesh:visible"), condition);
+    }
+});
+
 test("records a scene's tone-mapping enable write for composition", () => {
     const program = (
         store: string,

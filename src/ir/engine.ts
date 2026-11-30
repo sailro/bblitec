@@ -150,6 +150,7 @@ export function engineStage(
     // The folds replaced initializers: what follows reads the folded ones.
     recordLocalInitializers(program);
     foldQueries(program);
+    pruneSettledBranches(program);
     const realm = program.functions.some((fn) => fn.async);
     const canvases = canvasLocals(program);
     return {
@@ -426,6 +427,10 @@ export function generationValue(
         }
         case "unary": {
             const operand = generationValue(expression.operand);
+            if (expression.operator === "!")
+                return operand === UNKNOWN_AT_GENERATION
+                    ? operand
+                    : !generationTruthy(operand);
             if (typeof operand !== "number") return UNKNOWN_AT_GENERATION;
             return expression.operator === "-"
                 ? -operand
@@ -448,6 +453,17 @@ export function generationValue(
                 part(right)
             )
                 return String(left) + String(right);
+            // A strict comparison of two primitives generation knows.
+            const primitive = (value: typeof left) =>
+                value === null ||
+                (value !== UNKNOWN_AT_GENERATION && typeof value !== "object");
+            if (
+                (expression.operator === "===" ||
+                    expression.operator === "!==") &&
+                primitive(left) &&
+                primitive(right)
+            )
+                return (left === right) === (expression.operator === "===");
             if (typeof left !== "number" || typeof right !== "number")
                 return UNKNOWN_AT_GENERATION;
             switch (expression.operator) {
@@ -459,6 +475,14 @@ export function generationValue(
                     return left * right;
                 case "/":
                     return left / right;
+                case "<":
+                    return left < right;
+                case "<=":
+                    return left <= right;
+                case ">":
+                    return left > right;
+                case ">=":
+                    return left >= right;
                 default:
                     return UNKNOWN_AT_GENERATION;
             }
@@ -583,13 +607,22 @@ function queryReads(expression: IrExpression): IrExpression[] {
     return reads;
 }
 
-/** Whether a call's receiver and arguments run no code (`hasEffects`). */
+/**
+ * Whether a call's receiver and arguments run no code (`hasEffects`): a
+ * receiver may also be a query generation builds from a known text
+ * (`generationQuery`), whose construction runs none.
+ */
 function operandsRunNoCode(call: IrExpression, reads: boolean): boolean {
     if (call.kind !== "call") return false;
     const receiver =
         call.callee.kind === "intrinsic" ? call.callee.receiver : undefined;
+    const built = receiver && unview(receiver);
+    const queryBuilt =
+        built?.kind === "new-intrinsic" &&
+        generationQuery(built) !== undefined &&
+        built.arguments.every((argument) => !hasEffects(argument.value, reads));
     return (
-        (!receiver || !hasEffects(receiver, reads)) &&
+        (!receiver || queryBuilt || !hasEffects(receiver, reads)) &&
         call.arguments.every((argument) => !hasEffects(argument.value, reads))
     );
 }
@@ -753,6 +786,32 @@ function foldQueries(program: IrProgram): void {
                 ? null
                 : undefined,
         );
+}
+
+/** Whether a value generation knows is truthy, as JavaScript's `Boolean` reads it. */
+function generationTruthy(value: GenerationValue): boolean {
+    return (typeof value === "object" && value !== null) || Boolean(value);
+}
+
+/**
+ * Keeps only the branch an `if` takes where generation settles its
+ * condition and evaluating it runs no code, as the entry compiler lowers a
+ * condition it settled: the other branch is unreachable, and its machinery
+ * (an import, an engine operation) is not reached.
+ */
+function pruneSettledBranches(program: IrProgram): void {
+    const reads = definesAccessors(program);
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "if" || hasEffects(statement.test, reads))
+                return undefined;
+            const value = generationValue(statement.test);
+            if (value === UNKNOWN_AT_GENERATION) return undefined;
+            const taken = generationTruthy(value)
+                ? statement.then
+                : statement.otherwise;
+            return taken ? { kind: "block", body: taken } : null;
+        });
 }
 
 /**

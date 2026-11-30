@@ -462,25 +462,28 @@ test("folds the page's query at generation in the engine stage, as the entry com
         /\w+missing = bbl::ir::Value\(bbl::js::Null\{\}\);/,
     ])
         assert.match(cpp, pattern);
-    // A query object read otherwise, or a read whose receiver runs code
-    // (`hasEffects`: a construction), is built at run time, which the IR
+    // A read of a query built in place from a known text folds as well,
+    // its construction running no code.
+    assert.doesNotMatch(
+        compileIrSource(
+            engineProgram(`    const literal = new URLSearchParams("a=1").get("a");
+    console.log(literal);`),
+            { fileName: "search-literal.ts", search: "?a=1" },
+        ).cpp,
+        /SearchParams/,
+    );
+    // A query object read otherwise is built at run time, which the IR
     // does not spell yet.
-    for (const read of [
-        `    const params = new URLSearchParams(location.search);
-    console.log(params.toString());`,
-        `    const literal = new URLSearchParams("a=1").get("a");
-    console.log(literal);`,
-    ])
-        assert.throws(
-            () =>
-                compileIrSource(engineProgram(read), {
-                    fileName: "search-runtime.ts",
-                    search: "?a=1",
-                }),
-            (error: unknown) =>
-                error instanceof IrRefusal &&
-                /URLSearchParams/.test(error.message),
-        );
+    assert.throws(
+        () =>
+            compileIrSource(
+                engineProgram(`    const params = new URLSearchParams(location.search);
+    console.log(params.toString());`),
+                { fileName: "search-runtime.ts", search: "?a=1" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal && /URLSearchParams/.test(error.message),
+    );
 });
 
 test("erases a browser-only helper call as the entry compiler does, with its result's method calls", () => {
