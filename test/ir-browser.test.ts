@@ -176,7 +176,9 @@ test("writes an element's text and the string attributes it reflects through the
 });
 
 test("lowers a created <style> element's sheet and an element's click listener as the entry compiler does", () => {
-    const page = (body: string) => `const sheet = document.createElement("style");
+    const page = (
+        body: string,
+    ) => `const sheet = document.createElement("style");
 ${body}
 document.head.append(sheet);
 const button = document.createElement("button");
@@ -214,7 +216,10 @@ document.body.append(button);
     assert.throws(
         () =>
             compileIrSource(
-                page("").replace("() => {", "(event: MouseEvent) => { void event;"),
+                page("").replace(
+                    "() => {",
+                    "(event: MouseEvent) => { void event;",
+                ),
                 { fileName: "dom-sheet.ts" },
             ),
         (error: unknown) =>

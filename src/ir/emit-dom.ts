@@ -111,8 +111,7 @@ export interface UiElementStore {
      * statements that replace its rules with its sheet's (the reach's).
      */
     readonly styleSheet:
-        | ((engine: string, element: string) => readonly string[])
-        | undefined;
+        ((engine: string, element: string) => readonly string[]) | undefined;
 }
 
 /**

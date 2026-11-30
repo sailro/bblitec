@@ -3222,7 +3222,8 @@ class Frontend {
                 "a library constructor's member called on a value",
                 `${interfaceName}.${name}`,
             );
-        if (EVENT_TARGET_METHODS.has(name)) return `EventTarget.prototype.${name}`;
+        if (EVENT_TARGET_METHODS.has(name))
+            return `EventTarget.prototype.${name}`;
         return `${PROTOTYPE_VIEWS.get(interfaceName) ?? interfaceName}.prototype.${name}`;
     }
 

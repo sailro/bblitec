@@ -789,7 +789,9 @@ function domListenerRows(): [string, Speller][] {
             call.receiver?.held === "handle:ui-element" ||
             call.receiver?.held === "value"
                 ? spelling.convert(call.receiver, "handle:ui-element")
-                : spelling.refuse("A DOM listener's target is not a DOM element the IR holds.");
+                : spelling.refuse(
+                      "A DOM listener's target is not a DOM element the IR holds.",
+                  );
         const engine =
             spelling.engine() ??
             spelling.refuse(

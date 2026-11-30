@@ -333,7 +333,8 @@ const CREATE_ELEMENT: readonly string[] = [
  */
 function createdElementTag(expression: IrExpression): string | undefined {
     const read = unview(expression);
-    const created = read.kind === "local" ? localInitializer(read.local) : undefined;
+    const created =
+        read.kind === "local" ? localInitializer(read.local) : undefined;
     const call = created && unview(created);
     if (
         call?.kind !== "call" ||
@@ -2685,7 +2686,8 @@ export function engineReach(
                 !heldCreations.has(expression)
             ) {
                 const [tag] = expression.arguments;
-                const known = tag && !tag.spread ? unview(tag.value) : undefined;
+                const known =
+                    tag && !tag.spread ? unview(tag.value) : undefined;
                 if (
                     known?.kind === "constant" &&
                     typeof known.value === "string" &&
