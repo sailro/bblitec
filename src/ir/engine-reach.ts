@@ -24,6 +24,9 @@ import type {
     Feature,
     Value,
 } from "../compiler/types.js";
+
+/** A render target descriptor's signature, which the passes that render into it read. */
+type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
 import {
     engineOperation,
     type EngineOperation,
@@ -133,6 +136,16 @@ import {
 } from "../compiler/intrinsics/material-options.js";
 import { tableEntry } from "../compiler/table-options.js";
 import {
+    RENDER_TARGET_OPTION_NAMES,
+    RENDER_TARGET_OPTIONS_REFUSAL,
+    renderTargetColorFormat,
+    renderTargetDepthCompare,
+    renderTargetDepthFormat,
+    renderTargetOptionsCpp,
+} from "../compiler/render-target-options.js";
+import { pinnedDepthClearValue } from "../lowering/pinned-depth-state.js";
+import { sharedPinnedContext } from "../lowering/context.js";
+import {
     loadTexture2DOptionFields,
     pixelsTextureNamedOptions,
     pixelsTextureOptionsCpp,
@@ -224,7 +237,20 @@ type Reached =
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     | { readonly kind: "material"; readonly value: Value }
     | { readonly kind: "asset" }
-    | { readonly kind: "texture"; readonly storage: "file" | "pixels" }
+    | {
+          readonly kind: "texture";
+          readonly storage: "file" | "pixels" | "render";
+      }
+    /** `createRenderTargetTexture`'s result: its descriptor's signature. */
+    | {
+          readonly kind: "render-target-texture";
+          readonly signature: RenderTargetSignature;
+      }
+    /** A render target, its descriptor's signature. */
+    | {
+          readonly kind: "render-target";
+          readonly signature: RenderTargetSignature;
+      }
     | { readonly kind: "sprite-layer"; readonly depth: string }
     /** A scene's `imageProcessing`. */
     | { readonly kind: "image-processing" }
@@ -573,6 +599,129 @@ export function engineReach(
         );
     };
     /**
+     * A render target's descriptor generation knows, as the entry compiler
+     * spells it (`renderTargetOptionsCpp` over the shared tables): fixed
+     * extents and a sample count of 1 or 4 generation knows, a colour format
+     * named or the engine's own (`engine.format`), a depth format.
+     */
+    const renderTargetDescriptor = (
+        bag: IrExpression,
+    ): { cpp: string; signature: RenderTargetSignature } => {
+        const object = unview(bag);
+        if (object.kind !== "object")
+            return refuse(
+                bag.node,
+                "A render target's descriptor is not an object literal here.",
+            );
+        for (const option of object.layout.fields)
+            if (!RENDER_TARGET_OPTION_NAMES.includes(option.name))
+                refuse(bag.node, RENDER_TARGET_OPTIONS_REFUSAL);
+        const tables = {
+            fail: (node: ts.Node, message: string) => refuse(node, message),
+        };
+        const field = (name: string) => objectField(bag, name);
+        const text = (name: string) => {
+            const value = field(name);
+            if (!value) return undefined;
+            const known = generationValue(value);
+            if (typeof known !== "string")
+                refuse(
+                    value.node,
+                    `A render target's ${name} is a string generation knows here.`,
+                );
+            return { key: known, node: value.node };
+        };
+        const compare = text("depthCompare");
+        const clear = field("depthClearValue");
+        if (
+            clear &&
+            generationValue(clear) !==
+                pinnedDepthClearValue(sharedPinnedContext())
+        )
+            refuse(
+                clear.node,
+                "Render targets require the pinned default depthClearValue.",
+            );
+        const samplesField = field("samples");
+        const count = samplesField ? generationValue(samplesField) : 1;
+        if (count !== 1 && count !== 4)
+            return refuse(
+                samplesField?.node ?? bag.node,
+                "A render target's sample count is 1 or 4 generation knows here.",
+            );
+        const size = field("size");
+        const sized = size && unview(size);
+        const fixed =
+            sized?.kind === "object" &&
+            sized.layout.fields.every(
+                (each) => each.name === "width" || each.name === "height",
+            );
+        const extent = (name: "width" | "height"): string => {
+            const lane = fixed && size ? objectField(size, name) : undefined;
+            const value = lane && generationValue(lane);
+            if (
+                typeof value !== "number" ||
+                !Number.isInteger(value) ||
+                value <= 0 ||
+                value > 0xffff_ffff
+            )
+                return refuse(
+                    size?.node ?? bag.node,
+                    "A render target's size is { width, height } generation knows here.",
+                );
+            return `${value}u`;
+        };
+        const format = field("format");
+        const read = format && unview(format);
+        const owner =
+            read?.kind === "property" && read.name === "format"
+                ? unview(read.object)
+                : undefined;
+        const surfaceFormat =
+            owner?.kind === "local" &&
+            values.get(owner.local)?.kind === "engine";
+        const color = format && !surfaceFormat ? text("format") : undefined;
+        const depth = text("dFormat");
+        return {
+            cpp: renderTargetOptionsCpp({
+                samples: `${count}u`,
+                hasColor: format !== undefined,
+                hasDepth: depth !== undefined,
+                width: extent("width"),
+                height: extent("height"),
+                depthCompare:
+                    compare &&
+                    tableEntry(
+                        tables,
+                        renderTargetDepthCompare(),
+                        compare.key,
+                        compare.node,
+                    ),
+                colorFormat:
+                    color &&
+                    tableEntry(
+                        tables,
+                        renderTargetColorFormat,
+                        color.key,
+                        color.node,
+                    ),
+                depthFormat:
+                    depth &&
+                    tableEntry(
+                        tables,
+                        renderTargetDepthFormat,
+                        depth.key,
+                        depth.node,
+                    ),
+            }),
+            signature: {
+                hasColor: format !== undefined,
+                ...(depth ? { depthFormat: depth.key } : {}),
+                samples: count,
+            },
+        };
+    };
+    /**
      * `createPbrMaterial`'s props as values generation knows: its textures
      * the program's own, attached after creation; the props whose settings
      * the emission does not finish yet refuse.
@@ -865,6 +1014,25 @@ export function engineReach(
             case "createTexture2DFromPixels":
                 pixelsTexture(call);
                 return { kind: "texture", storage: "pixels" };
+            case "createRenderTargetTexture": {
+                const options = argument(call, 1);
+                if (!options)
+                    return refuse(
+                        call.node,
+                        "createRenderTargetTexture takes its descriptor.",
+                    );
+                const descriptor = renderTargetDescriptor(options);
+                if (!descriptor.signature.hasColor)
+                    refuse(
+                        call.node,
+                        "A colorless render-target texture requires withSampledDepthTexture.",
+                    );
+                prepared.set(options, descriptor.cpp);
+                return {
+                    kind: "render-target-texture",
+                    signature: descriptor.signature,
+                };
+            }
             case "setDracoBaseUrl":
             case "setMeshoptBaseUrl":
                 configureDecoderBase(
@@ -1326,17 +1494,14 @@ export function engineReach(
                     node,
                     "A diffuse texture the engine reach does not know.",
                 );
-            // Emission holds the diffuse texture as the file one it reads.
-            if (value.storage !== "file")
-                refuse(
-                    node,
-                    "A diffuse texture made from pixels is not reached yet.",
-                );
-            const { setter, features: reached } = standardDiffuseTexture(
-                value.storage,
-            );
+            // The IR holds a texture as a `bbl::StoredTexture`; a render
+            // target's is the file facade there, which the stored setter
+            // dispatches to (`storedDiffuseOperand`).
+            const storage =
+                value.storage === "render" ? "stored" : value.storage;
+            const { features: reached } = standardDiffuseTexture(storage);
             for (const feature of reached) reachFeature(feature, node);
-            prepared.set(stored, setter);
+            prepared.set(stored, storage);
             return;
         }
         if (owner?.kind === "scene" && name === "camera") {
@@ -1395,13 +1560,15 @@ export function engineReach(
     ): Reached | undefined =>
         owner?.kind === "particle-set" && name === "systems"
             ? { kind: "particle-systems", set: owner.set }
-            : owner?.kind !== "scene"
-              ? undefined
-              : name === "camera"
-                ? owner.camera
-                : name === "imageProcessing"
-                  ? { kind: "image-processing" }
-                  : undefined;
+            : owner?.kind === "render-target-texture"
+              ? renderTargetTextureMember(owner, name)
+              : owner?.kind !== "scene"
+                ? undefined
+                : name === "camera"
+                  ? owner.camera
+                  : name === "imageProcessing"
+                    ? { kind: "image-processing" }
+                    : undefined;
     const expression = (
         value: IrExpression,
         awaited = false,
@@ -2996,6 +3163,18 @@ function recordsNothingPerCall(operation: EngineOperation): boolean {
                 parameter.kind === "prepared" || parameter.kind === "absorbed",
         )
     );
+}
+
+/** A render-target texture's `rt` and `texture`: its target, and the texture it renders. */
+function renderTargetTextureMember(
+    owner: Extract<Reached, { kind: "render-target-texture" }>,
+    name: string,
+): Reached | undefined {
+    return name === "rt"
+        ? { kind: "render-target", signature: owner.signature }
+        : name === "texture"
+          ? { kind: "texture", storage: "render" }
+          : undefined;
 }
 
 /** The engine object properties whose stores the reach records (`store`). */

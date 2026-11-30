@@ -21,6 +21,8 @@ import {
     lightSetterCpp,
     materialColorArray,
     materialColorArrayCpp,
+    standardDiffuseTexture,
+    storedDiffuseOperand,
 } from "../compiler/assignments.js";
 import {
     meshTransformComponentCpp,
@@ -46,6 +48,7 @@ import {
     engineCreationCpp,
     engineOperation,
     meshMaterialAssignmentCpp,
+    retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
     type EngineArgument,
     type PreparedCall,
@@ -255,6 +258,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // `scene.camera`: the scene keeps the camera's handle.
             if (object.handle === "scene" && name === "camera")
                 return { cpp: `${object.cpp}.camera`, handle: "camera" };
+            // A render target's texture enters a Texture2D's storage as the
+            // facade that keeps its identity, as the entry compiler's does.
+            if (object.handle === "render-target-texture" && name === "texture")
+                return {
+                    cpp: retainedRenderTextureCpp(
+                        options.engine,
+                        `${object.cpp}.texture`,
+                    ),
+                    handle: "texture",
+                };
             // A collection of engine objects (`scene.animationGroups`): an
             // array of their handles, boxed.
             const collection =
@@ -322,13 +335,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // as a `bbl::StoredTexture`, and the reach prepares only the file
             // one, which it holds.
             if (object.handle === "material" && name === "diffuseTexture") {
-                const setter = options.prepared.get(value.expression);
-                if (typeof setter !== "string")
+                const storage = options.prepared.get(value.expression);
+                if (
+                    storage !== "file" &&
+                    storage !== "pixels" &&
+                    storage !== "stored"
+                )
                     return refuse(
                         node,
                         "A diffuse texture the engine reach did not prepare.",
                     );
-                return `bbl::${setter}(${options.engine}, ${object.cpp}, std::get<bbl::FileTexture>(bbl::StoredTexture{${value.cpp}}));`;
+                return `bbl::${standardDiffuseTexture(storage).setter}(${options.engine}, ${object.cpp}, ${storedDiffuseOperand(storage, `bbl::StoredTexture{${value.cpp}}`)});`;
             }
             if (object.handle === "scene" && name === "camera")
                 return sceneCameraAssignmentCpp(object.cpp, value.cpp);
