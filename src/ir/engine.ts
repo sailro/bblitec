@@ -843,6 +843,17 @@ export function generationValue(
                     return UNKNOWN_AT_GENERATION;
             }
         }
+        // A conditional whose test generation knows is its branch's value.
+        case "conditional": {
+            const test = generationValue(expression.test);
+            return test === UNKNOWN_AT_GENERATION
+                ? test
+                : generationValue(
+                      generationTruthy(test)
+                          ? expression.then
+                          : expression.otherwise,
+                  );
+        }
         case "logical": {
             const left = generationValue(expression.left);
             if (left === UNKNOWN_AT_GENERATION) return left;

@@ -3256,6 +3256,45 @@ main().catch(console.error);
         /This node-particle set is already registered/,
     );
 });
+test("replays the scene's arc-rotate camera in a flow-map node-particle build, and refuses a camera write after it", () => {
+    const source = (
+        after: string,
+    ) => `import { buildNodeParticleSetWithFlowMaps, createArcRotateCamera, createEngine, createSceneContext, parseNodeParticleSource, registerNodeParticleSet, registerScene, startEngine } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(-Math.PI / 2, 1.2, 10, { x: 0, y: 1, z: 0 });
+    camera.nearPlane = 0.1;
+    scene.camera = camera;
+    const set = await buildNodeParticleSetWithFlowMaps(engine, scene, parseNodeParticleSource(GRAPH));
+    ${after}
+    registerNodeParticleSet(scene, set);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { nodeParticles } = compileIrSource(source(""), {
+        fileName: "flow-map.ts",
+    });
+    assert.deepEqual(nodeParticles?.sets[0]?.camera, {
+        kind: "arc-rotate",
+        alpha: -Math.PI / 2,
+        beta: 1.2,
+        radius: 10,
+        target: [0, 1, 0],
+        properties: [["nearPlane", 0.1]],
+    });
+    assert.throws(
+        () =>
+            compileIrSource(source("camera.radius = 4;"), {
+                fileName: "flow-map-late.ts",
+            }),
+        /A camera a flow-map node-particle build replayed, written after the build/,
+    );
+});
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

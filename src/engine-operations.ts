@@ -1928,6 +1928,7 @@ export const ENGINE_OPERATIONS = operations({
     parseNodeParticleSource: generationStep(1),
     buildNodeParticleSet: generationStep(4, 3),
     buildNodeParticleSetWithBlendModes: generationStep(4, 3),
+    buildNodeParticleSetWithFlowMaps: generationStep(4, 3),
     buildNodeParticleSetWithNoiseTextures: generationStep(4, 3),
     enableNodeParticleBlendModes: generationStep(1),
     startParticleSystem: generationStep(1),

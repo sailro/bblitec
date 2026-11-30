@@ -299,6 +299,7 @@ import type {
     IrExpression,
     IrFunction,
     IrLocal,
+    IrPlace,
     IrProgram,
     IrStatement,
 } from "./model.js";
@@ -308,7 +309,10 @@ import { engineHandleKind } from "./storage.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
-import type { NodeParticleGraphSource } from "../pinned-node-particle.js";
+import type {
+    NodeParticleCamera,
+    NodeParticleGraphSource,
+} from "../pinned-node-particle.js";
 import {
     PARTICLE_BUILD_OPTIONS,
     PARTICLE_BUILD_OPTIONS_REFUSAL,
@@ -829,9 +833,19 @@ export function engineReach(
             return { kind: "literal", graph };
         }
         const read = unview(source);
+        // A factory's arguments, the static JSON generation knows of each
+        // (the entry compiler's `staticArgumentJson`).
+        const args =
+            read.kind === "call"
+                ? read.arguments.map((argument) =>
+                      argument.spread
+                          ? UNKNOWN_AT_GENERATION
+                          : generationValue(argument.value),
+                  )
+                : undefined;
         const reference =
             read.kind === "call"
-                ? read.arguments.length === 0
+                ? args?.every((each) => each !== UNKNOWN_AT_GENERATION)
                     ? executedModule(read)
                     : undefined
                 : ts.isExpression(read.node)
@@ -846,7 +860,7 @@ export function engineReach(
             kind: "module",
             module: reference.module,
             exportName: reference.exportName,
-            ...(read.kind === "call" ? { args: [] } : {}),
+            ...(args ? { args } : {}),
         };
     };
     /** A build's emitter and texture base URL, values generation knows. */
@@ -1818,8 +1832,12 @@ export function engineReach(
             }
             case "createArcRotateCamera":
             case "createFreeCamera":
-            case "createDefaultCamera":
-                return { kind: "camera", factory: name };
+            case "createDefaultCamera": {
+                const camera: Reached = { kind: "camera", factory: name };
+                if (name === "createArcRotateCamera")
+                    cameraPrograms.set(camera, arcRotateProgram(call) ?? null);
+                return camera;
+            }
             case "loadGltf": {
                 if (features.has("loader:gltf-cameras"))
                     refuse(
@@ -2010,6 +2028,7 @@ export function engineReach(
             }
             case "buildNodeParticleSet":
             case "buildNodeParticleSetWithBlendModes":
+            case "buildNodeParticleSetWithFlowMaps":
             case "buildNodeParticleSetWithNoiseTextures": {
                 const graph = args[2];
                 if (graph?.kind !== "particle-graph")
@@ -2020,7 +2039,14 @@ export function engineReach(
                 requireOneParticleKind(particleBake, false, call.node);
                 const options = particleBuildOptions(argument(call, 3));
                 const sets = sceneManifest.reachedNodeParticles.sets;
-                sets.push({ graph: graph.graph, builder: name, ...options });
+                sets.push({
+                    graph: graph.graph,
+                    builder: name,
+                    ...options,
+                    ...(name === "buildNodeParticleSetWithFlowMaps"
+                        ? { camera: flowMapCamera(args[1], call.node) }
+                        : {}),
+                });
                 generated.add(call);
                 return { kind: "particle-set", set: sets.length - 1 };
             }
@@ -3353,6 +3379,150 @@ export function engineReach(
      * camera out of run order, which run order settles.
      */
     /**
+     * Each arc-rotate camera's construction and the scalar stores run
+     * order made on it, while generation knows them all (the entry
+     * compiler's `arcRotateProgram` and `noteCameraRecordWrite`): what a
+     * flow-map node-particle build replays. Null once a write it cannot
+     * replay reached the camera.
+     */
+    const cameraPrograms = new WeakMap<Reached, NodeParticleCamera | null>();
+    /** The cameras a flow-map build replayed, which a later write would make stale. */
+    const replayedCameras = new WeakSet<Reached>();
+    const flowMapBuilds: ts.Node[] = [];
+    const unorderedCameraWrites: ts.Node[] = [];
+    /** `createArcRotateCamera`'s construction where generation knows every argument (a target's missing axis is 0). */
+    const arcRotateProgram = (
+        call: IrExpression,
+    ): NodeParticleCamera | undefined => {
+        const scalar = (index: number): number | undefined => {
+            const value = argument(call, index);
+            const known = value && generationValue(value);
+            return typeof known === "number" ? known : undefined;
+        };
+        const [alpha, beta, radius] = [scalar(0), scalar(1), scalar(2)];
+        const target = argument(call, 3);
+        const known = target && generationValue(target);
+        const axis = (name: "x" | "y" | "z"): number | undefined => {
+            if (!isPlainRecord(known)) return undefined;
+            const lane = known[name];
+            return lane === undefined
+                ? 0
+                : typeof lane === "number"
+                  ? lane
+                  : undefined;
+        };
+        const [x, y, z] = [axis("x"), axis("y"), axis("z")];
+        return alpha === undefined ||
+            beta === undefined ||
+            radius === undefined ||
+            x === undefined ||
+            y === undefined ||
+            z === undefined
+            ? undefined
+            : {
+                  kind: "arc-rotate",
+                  alpha,
+                  beta,
+                  radius,
+                  target: [x, y, z],
+                  properties: [],
+              };
+    };
+    /** The camera an object chain reaches (`camera`, `camera.target`); undefined for another. */
+    const chainCamera = (
+        start: IrExpression | undefined,
+    ): Reached | undefined => {
+        let object = start;
+        while (object) {
+            const reached = boundValue(object);
+            if (reached?.kind === "camera") return reached;
+            const read = unview(object);
+            object =
+                read.kind === "property" || read.kind === "element"
+                    ? read.object
+                    : undefined;
+        }
+        return undefined;
+    };
+    /**
+     * A write in run order through a camera: a plain store of a number
+     * generation knows to the camera's own property joins its program; any
+     * other drops it. One after a flow-map build replayed the camera
+     * refuses: the bake saw the camera before it.
+     */
+    const cameraWrite = (
+        target: IrPlace,
+        plain: IrExpression | undefined,
+        node: ts.Node,
+    ): void => {
+        const camera = chainCamera(
+            target.kind === "property" || target.kind === "element"
+                ? target.object
+                : undefined,
+        );
+        if (!camera) return;
+        const program = cameraPrograms.get(camera);
+        if (replayedCameras.has(camera) || !program)
+            return cameraTouched(camera, node);
+        const own =
+            target.kind === "property" && boundValue(target.object) === camera;
+        const known = own && plain ? generationValue(plain) : undefined;
+        if (target.kind === "property" && typeof known === "number")
+            program.properties.push([target.name, known]);
+        else cameraPrograms.set(camera, null);
+    };
+    /**
+     * The scene's camera a flow-map build replays (its view-projection
+     * derives from it during the build), as it stands at the build; one
+     * the reach cannot replay refuses rather than baking another.
+     */
+    const flowMapCamera = (
+        scene: Reached | undefined,
+        node: ts.Node,
+    ): NodeParticleCamera => {
+        const camera = scene?.kind === "scene" ? scene.camera : undefined;
+        const program = camera && cameraPrograms.get(camera);
+        if (!camera || !program)
+            return refuse(
+                node,
+                "A flow-map node-particle build reads the scene's camera; this scene's camera is not a static arc-rotate construction.",
+            );
+        if (unorderedCameraWrites.length > 0)
+            refuse(
+                unorderedCameraWrites[0]!,
+                "A camera written out of run order, in a program whose flow-map node-particle build replays the scene's camera, is not reached yet.",
+            );
+        replayedCameras.add(camera);
+        flowMapBuilds.push(node);
+        return { ...program, properties: [...program.properties] };
+    };
+    /** A write in run order through `camera` it cannot replay: its program goes; after a flow-map build replayed it, it refuses. */
+    const cameraTouched = (
+        camera: Reached | undefined,
+        node: ts.Node,
+    ): void => {
+        if (!camera) return;
+        if (replayedCameras.has(camera))
+            refuse(
+                node,
+                "A camera a flow-map node-particle build replayed, written after the build, is not reached yet.",
+            );
+        cameraPrograms.set(camera, null);
+    };
+    /**
+     * A write the reach walks out of run order through a value typed as a
+     * camera, or a method call on one or on a member of one: a flow-map
+     * build cannot tell whether it ran before it.
+     */
+    const unorderedCameraWrite = (node: ts.Node): void => {
+        unorderedCameraWrites.push(node);
+        if (flowMapBuilds.length > 0)
+            refuse(
+                node,
+                "A camera written out of run order, in a program whose flow-map node-particle build replays the scene's camera, is not reached yet.",
+            );
+    };
+    /**
      * A store to a node-particle system in run order: a scalar the bake
      * replays as a step (`recordParticleScalar`), or its texture
      * (`recordParticleTexture`), each the entry compiler's record.
@@ -3623,6 +3793,12 @@ export function engineReach(
                 return member(owner, value.name);
             }
             case "call": {
+                // A method of a camera or of a member of one may write it.
+                if (value.callee.kind === "method")
+                    cameraTouched(
+                        chainCamera(value.callee.receiver),
+                        value.node,
+                    );
                 const name = engineCallName(value);
                 if (name === undefined) {
                     // \`Promise.all([...])\` a realm program keeps: its
@@ -3856,6 +4032,12 @@ export function engineReach(
                     value.target.kind === "property"
                         ? expression(value.target.object)
                         : undefined;
+                if (value.target.kind !== "local")
+                    cameraWrite(
+                        value.target,
+                        value.operator === undefined ? value.value : undefined,
+                        value.node,
+                    );
                 if (
                     owner?.kind === "particle-system" &&
                     value.target.kind === "property"
@@ -4495,6 +4677,7 @@ export function engineReach(
             [];
         const stores: IrExpression[] = [];
         const visit = (value: IrExpression): void => {
+            if (writesCameraType(value)) unorderedCameraWrite(value.node);
             const name = engineCallName(value);
             const fn = programCallee(value);
             if (name !== undefined) calls.push({ name, call: value });
@@ -6764,6 +6947,34 @@ interface EngineFunctions {
 }
 
 /** The functions that run engine operations, themselves or through the program functions they call. */
+/**
+ * Whether an expression writes through a value typed as a camera: a store,
+ * update or delete whose place's object chain holds one, or a method call
+ * on one or on a member of one (`camera.target.set(...)`).
+ */
+function writesCameraType(expression: IrExpression): boolean {
+    let object =
+        expression.kind === "assign" ||
+        expression.kind === "update" ||
+        expression.kind === "delete"
+            ? expression.target.kind === "property" ||
+              expression.target.kind === "element"
+                ? expression.target.object
+                : undefined
+            : expression.kind === "call" && expression.callee.kind === "method"
+              ? expression.callee.receiver
+              : undefined;
+    while (object) {
+        if (engineHandleKind(object.type) === "camera") return true;
+        const read = unview(object);
+        object =
+            read.kind === "property" || read.kind === "element"
+                ? read.object
+                : undefined;
+    }
+    return false;
+}
+
 /**
  * A store whose place in run order the engine's state reads: a mesh's id
  * or a light's include set, which join when the set is stored
