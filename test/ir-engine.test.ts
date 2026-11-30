@@ -613,3 +613,28 @@ main().catch(console.error);
     for (const write of writes)
         assert.match(write, /set_scene_shader_uniform_value\(/);
 });
+
+test("keeps a realm program's canvas for its engine and reaches its window application", () => {
+    const lowered = lowerIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "realm-canvas.ts" },
+    );
+    assert.equal(lowered.facts.realm, true);
+    // The canvas lookup stays: the realm engine renders into it.
+    assert.deepEqual(lowered.facts.erasedBrowser, []);
+    for (const feature of [
+        "platform:workers",
+        "platform:window",
+        "ui:rml",
+    ] as const)
+        assert.ok(lowered.parts.features.has(feature), feature);
+});

@@ -236,7 +236,8 @@ export function engineReach(
         reachFeatureIn(
             { features, featureSites },
             {
-                workers: false,
+                // A realm program runs in an application realm.
+                workers: facts.realm,
                 entry: sourceFile,
                 entryName: fileName,
                 fail: (node, message) => refuse(node ?? sourceFile, message),
@@ -1112,6 +1113,15 @@ export function engineReach(
             ) ?? [])
                 reachFeature(feature, expression.node);
         });
+    // A realm program runs as the entry compiler's window application:
+    // its event loop and workers, the window its engine renders into, and
+    // the RmlUi document that window hosts.
+    if (facts.realm)
+        for (const feature of REALM_FEATURES)
+            reachFeature(
+                feature,
+                facts.entryWrapper?.declaration ?? sourceFile,
+            );
     body(program.entry);
     for (const fn of program.functions)
         if (
@@ -1703,6 +1713,13 @@ function absorbedFunctions(
     );
     return new Set(program.functions.filter((fn) => !live.has(fn)));
 }
+
+/** The features a realm program's frame reaches. */
+const REALM_FEATURES: readonly Feature[] = [
+    "platform:workers",
+    "platform:window",
+    "ui:rml",
+];
 
 /** A list of `count` numbers generation knows, or undefined. */
 function numberLanes(

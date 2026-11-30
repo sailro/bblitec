@@ -85,12 +85,13 @@ export function engineStage(
     const wrapper = settleEntryWrapper(program, checker);
     recordLocalInitializers(program);
     foldShaderSources(program);
+    const realm = program.functions.some((fn) => fn.async);
     return {
         engine,
         entryWrapper: wrapper?.function,
-        realm: program.functions.some((fn) => fn.async),
+        realm,
         settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
-        erasedBrowser: eraseBrowserHost(program, checker),
+        erasedBrowser: eraseBrowserHost(program, checker, realm),
         engineLocal: engineLocal(program),
     };
 }
@@ -754,13 +755,15 @@ const INSTRUMENTATION_CALLS: ReadonlySet<string> = new Set([
  * The canvas and the instrumentation around it: the canvas's place in an
  * engine operation becomes `undefined` (the PAL surface stands in), its
  * `dataset` writes are erased, and so are the canvas and the timings once
- * nothing reads them. Returns what the adaptations count of it
- * (`browser-setup-erasure`): the canvas lookups and the instrumentation
- * writes it erased.
+ * nothing reads them. A realm program's engine renders into the window's
+ * canvas, so `createEngine` keeps it there. Returns what the adaptations
+ * count of it (`browser-setup-erasure`): the canvas lookups and the
+ * instrumentation writes it erased.
  */
 function eraseBrowserHost(
     program: IrProgram,
     checker: ts.TypeChecker,
+    realm: boolean,
 ): ts.Node[] {
     const canvases = new Set<IrLocal>();
     for (const fn of program.functions)
@@ -784,6 +787,7 @@ function eraseBrowserHost(
                     statement.value,
                     canvases,
                     checker,
+                    realm,
                 );
                 return value && { kind: "expression", value };
             }
@@ -792,6 +796,7 @@ function eraseBrowserHost(
                     statement.initializer,
                     canvases,
                     checker,
+                    realm,
                 );
                 return initializer && { ...statement, initializer };
             }
@@ -935,11 +940,13 @@ function withoutSurface(
     value: IrExpression,
     canvases: ReadonlySet<IrLocal>,
     checker: ts.TypeChecker,
+    realm: boolean,
 ): IrExpression | undefined {
     const call = unview(value);
     const name = engineCallName(call);
     const operation = name === undefined ? undefined : engineOperation(name);
     if (!operation || call.kind !== "call") return undefined;
+    if (realm && name === "createEngine") return undefined;
     let replaced = false;
     const args = call.arguments.map((argument, index) => {
         const read = unview(argument.value);
