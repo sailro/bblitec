@@ -988,6 +988,14 @@ export function gltfGoToFrameCpp(
     return `bbl::go_to_frame(${engine}, ${group}, ${frame}, ${withEngine ? "true" : "false"})`;
 }
 
+/** `createHavokWorld`'s world over `scene`, its gravity the pin's default where omitted. */
+export function havokWorldCpp(
+    scene: string,
+    gravity: string | undefined,
+): string {
+    return `bbl::upstream::create_havok_world(${scene}, ${gravity ?? "bbl::upstream::pinned_default_gravity()"})`;
+}
+
 /** `loadBabylon` of the packaged file at `path`, its options as `babylonLoadOptionsCpp` spells them. */
 export function babylonLoadCpp(
     engine: string,
@@ -1086,6 +1094,54 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [camera, , scene]) =>
             attachControlCpp(engine, camera ?? "", scene ?? ""),
+        synchronous: true,
+    },
+    /**
+     * The physics engine module a scene loads (`await HavokPhysics(...)`)
+     * carries nothing: a native build reaches its solver through the PAL.
+     */
+    createHavokWorld: {
+        features: ["physics:world"],
+        parameters: [
+            handle("scene"),
+            { kind: "absorbed" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [scene, , gravity]) =>
+            havokWorldCpp(scene ?? "", gravity),
+        result: "physics-world",
+        synchronous: true,
+    },
+    /** The pin's own end of the render loop: a flag the frame conductor reads. */
+    stopEngine: {
+        features: [],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: (_engine, [engine]) => `bbl::stop_engine(${engine})`,
+        synchronous: true,
+    },
+    onPhysicsAfterStep: {
+        features: [],
+        parameters: [handle("physics-world"), { kind: "frame-callback" }],
+        required: 2,
+        spell: (_engine, [world, callback]) =>
+            `bbl::upstream::on_physics_after_step(${world}, ${callback})`,
+        synchronous: true,
+    },
+    /** Its shape type and options are the engine reach's to prepare. */
+    createPhysicsAggregate: {
+        features: ["physics:aggregate"],
+        parameters: [
+            handle("physics-world"),
+            handle("mesh"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 4,
+        spell: (_engine, [world, mesh, shape, options]) =>
+            `bbl::upstream::create_physics_aggregate(${world}, ${mesh}, bbl::upstream::PhysicsShapeType::${shape}, ${options})`,
+        result: "physics-aggregate",
         synchronous: true,
     },
     /** Its limits' types are the engine reach's to check: each a number. */

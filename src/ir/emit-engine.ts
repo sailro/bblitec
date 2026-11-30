@@ -783,7 +783,7 @@ function vectorLanes2(
 }
 
 /** A three-lane value's lanes: `[x, y, z]` or `{ x, y, z }`. */
-function vectorLanes(
+export function vectorLanes(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
 ): readonly number[] | undefined {
     if (value === UNKNOWN_AT_GENERATION || value === null) return undefined;

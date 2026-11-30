@@ -75,6 +75,15 @@ import {
     type EnvironmentLoadOptions,
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
+import {
+    AGGREGATE_OPTIONS,
+    nullablePhysicsLaneCpp,
+    PHYSICS_AGGREGATE_OPTIONS_REFUSAL,
+    physicsAggregateOptionsCpp,
+    physicsShapeTypeMember,
+    pinnedShapeTypeName,
+    SHAPE_PARAMETERS,
+} from "../compiler/intrinsics/physics.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import { standardDiffuseTexture } from "../compiler/assignments.js";
 import {
@@ -130,6 +139,7 @@ import type {
 import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
+import { vectorLanes } from "./emit-engine.js";
 
 /**
  * What an IR engine program reaches: its features (with their first sites)
@@ -659,6 +669,33 @@ export function engineReach(
             case "setSubtreeVisible":
                 subtreeVisible(call);
                 return undefined;
+            // A primitive physics aggregate: its pinned shape type by name,
+            // its options numbers generation knows.
+            case "createPhysicsAggregate": {
+                const shape = argument(call, 2);
+                const options = argument(call, 3);
+                if (!shape || !options)
+                    return refuse(
+                        call.node,
+                        "createPhysicsAggregate takes its shape type and options.",
+                    );
+                const known = generationValue(shape);
+                const member = ts.isExpression(shape.node)
+                    ? pinnedShapeTypeName(
+                          moduleReferences.symbols,
+                          shape.node,
+                          typeof known === "number" ? known : undefined,
+                      )
+                    : undefined;
+                prepared.set(
+                    shape,
+                    physicsShapeTypeMember(member, false, (message) =>
+                        refuse(shape.node, message),
+                    ),
+                );
+                prepared.set(options, physicsAggregateOptions(options));
+                return undefined;
+            }
             // An ArcRotate camera's limits, each a number; a limit typed
             // optional (the entry compiler's nullable arm) is not spelled.
             case "setCameraLimits": {
@@ -2155,6 +2192,75 @@ const PBR_OPTIONS_NOT_REACHED: readonly string[] = [
     "environmentIntensity",
     "plugins",
 ];
+
+/**
+ * `createPhysicsAggregate`'s options from values generation knows
+ * (`physicsAggregateOptionsCpp`): its mass, friction, restitution and
+ * whether it starts asleep; a shape or a geometry override is not reached
+ * yet.
+ */
+function physicsAggregateOptions(options: IrExpression): string {
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "createPhysicsAggregate's options are an object literal here.",
+        );
+    const names: readonly string[] = AGGREGATE_OPTIONS;
+    for (const field of object.layout.fields)
+        if (!names.includes(field.name))
+            refuse(options.node, PHYSICS_AGGREGATE_OPTIONS_REFUSAL);
+    if (objectField(options, "shape"))
+        refuse(
+            options.node,
+            "createPhysicsAggregate's shape is not reached yet.",
+        );
+    const number = (name: string): string | undefined => {
+        const field = objectField(options, name);
+        if (!field) return undefined;
+        const value = generationValue(field);
+        return typeof value === "number"
+            ? doubleLiteral(value)
+            : refuse(
+                  field.node,
+                  `createPhysicsAggregate's ${name} is a number generation knows here.`,
+              );
+    };
+    const asleep = objectField(options, "startAsleep");
+    const startAsleep = asleep && generationValue(asleep);
+    if (asleep && typeof startAsleep !== "boolean")
+        refuse(
+            asleep.node,
+            "createPhysicsAggregate's startAsleep is a boolean generation knows here.",
+        );
+    return physicsAggregateOptionsCpp({
+        mass:
+            number("mass") ??
+            refuse(
+                options.node,
+                "createPhysicsAggregate's options name its mass.",
+            ),
+        friction: nullablePhysicsLaneCpp("number", number("friction")),
+        restitution: nullablePhysicsLaneCpp("number", number("restitution")),
+        // Each geometry override a number or an { x, y, z } generation knows.
+        geometry: SHAPE_PARAMETERS.map(([pinned, , shape]) => {
+            if (shape === "number")
+                return nullablePhysicsLaneCpp(shape, number(pinned));
+            const field = objectField(options, pinned);
+            const lanes = field && vectorLanes(generationValue(field));
+            if (field && !lanes)
+                refuse(
+                    field.node,
+                    `createPhysicsAggregate's ${pinned} is an { x, y, z } generation knows here.`,
+                );
+            return nullablePhysicsLaneCpp(
+                shape,
+                lanes && `bbl::Vec3d{${lanes.map(doubleLiteral).join(", ")}}`,
+            );
+        }),
+        startAsleep: String(startAsleep === true),
+    });
+}
 
 /** An object literal's field `name`, through views; undefined when it has none. */
 function objectField(

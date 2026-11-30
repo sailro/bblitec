@@ -753,7 +753,9 @@ export function compileSceneIntrinsic(
             context.expectKind(engine, "engine", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp: `bbl::stop_engine(${engine.cpp})`,
+                cpp: ENGINE_OPERATIONS.stopEngine.spell(engine.cpp, [
+                    engine.cpp,
+                ]),
             };
         }
 

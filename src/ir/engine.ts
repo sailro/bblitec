@@ -1,7 +1,11 @@
-import type ts from "typescript";
+import ts from "typescript";
 import { engineOperation } from "../engine-operations.js";
 import { opensCanvasReadyGate } from "../compiler/ui-operations.js";
-import { CompilerSymbols, libraryName } from "../compiler/symbols.js";
+import {
+    CompilerSymbols,
+    libraryName,
+    pinnedConstantProperty,
+} from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import {
     implicitEngineCanvasIds,
@@ -106,6 +110,7 @@ export function engineStage(
             engineLocal: undefined,
         };
     if (search !== undefined) foldPageSearch(program, search);
+    foldPinnedConstants(program, checker);
     // A top-level await settles in the entry itself.
     const topLevel = program.entry.async
         ? (settleAwaits(program.entry, checker) ?? [])
@@ -465,6 +470,35 @@ function readsQuery(expression: IrExpression): boolean {
             reads = true;
     }).expression(expression);
     return reads;
+}
+
+/**
+ * Reads a pinned constant's member (`PhysicsShapeType.SPHERE`) as the
+ * constant it is (`pinnedConstantProperty`), as the entry compiler reads
+ * one: the pin declares no object holding it.
+ */
+function foldPinnedConstants(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "property" ||
+                engineConstantName(expression.object) === undefined ||
+                !ts.isPropertyAccessExpression(expression.node)
+            )
+                return undefined;
+            const value = pinnedConstantProperty(checker, expression.node);
+            return value === undefined
+                ? undefined
+                : {
+                      node: expression.node,
+                      type: expression.type,
+                      kind: "constant",
+                      value,
+                  };
+        });
 }
 
 /**
@@ -1003,8 +1037,10 @@ function eraseBrowserHost(
             }
             return undefined;
         });
-    // The canvas and the timings, once nothing reads them.
+    // The canvas and the timings, once nothing reads them; a closure that
+    // captured one (for an erased write) captures it no more.
     const reads = localReads(program);
+    const gone = new Set<IrLocal>();
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind !== "declare" || reads.has(statement.local))
@@ -1012,14 +1048,22 @@ function eraseBrowserHost(
             if (canvases.has(statement.local)) {
                 if (statement.initializer)
                     erased.push(statement.initializer.node);
+                gone.add(statement.local);
                 return null;
             }
-            return statement.initializer !== undefined &&
-                !statement.local.reassigned &&
-                isInstrumentation(statement.initializer)
-                ? null
-                : undefined;
+            if (
+                statement.initializer === undefined ||
+                statement.local.reassigned ||
+                !isInstrumentation(statement.initializer)
+            )
+                return undefined;
+            gone.add(statement.local);
+            return null;
         });
+    for (const fn of program.functions) {
+        const kept = fn.captures.filter((local) => !gone.has(local));
+        fn.captures.splice(0, fn.captures.length, ...kept);
+    }
     return erased;
 }
 

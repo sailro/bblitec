@@ -906,6 +906,39 @@ main().catch(console.error);
     );
 });
 
+test("reaches a Havok world and its primitive aggregates through the entry compiler's owners", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, createSphere, onBeforeRender, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    onBeforeRender(scene, () => {
+        canvas.dataset.drawCalls = String(engine.drawCallCount);
+    });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    createPhysicsAggregate(world, sphere, PhysicsShapeType.SPHERE, { mass: 1, restitution: 0.75 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "havok-aggregate.ts" },
+    );
+    for (const pattern of [
+        /bbl::upstream::create_havok_world\(\w+, bbl::Vec3d\{0\.0, -9\.8, 0\.0\}\)/,
+        /bbl::upstream::create_physics_aggregate\(\w+, \w+, bbl::upstream::PhysicsShapeType::SPHERE, bbl::upstream::PhysicsAggregateOptions\{1\.0, bbl::js::Nullable<double>\{\}, bbl::js::Nullable<double>\{0\.75\}, /,
+    ])
+        assert.match(cpp, pattern);
+    // The frame callback's canvas write is erased, and so is its capture.
+    assert.doesNotMatch(cpp, /canvas/);
+});
+
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
