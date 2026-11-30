@@ -15,6 +15,7 @@
 // ranks the classes by the scenes they block (the first refusal of each). An
 // entry the stages crash on (anything but a refusal) is reported and makes the
 // exit code 1.
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -109,7 +110,7 @@ const targets = values.registry
               dropped: () => [],
           };
       });
-/** @typedef {{ entry: string, seconds: number, outcome: "refused" | "compiled" | "crashed", dropped: string[], crash?: string }} EntryRun */
+/** @typedef {{ entry: string, seconds: number, outcome: "refused" | "compiled" | "crashed", dropped: string[], output?: string, crash?: string }} EntryRun */
 /** @type {EntryRun[]} */
 const runs = [];
 const started = performance.now();
@@ -121,13 +122,25 @@ for (const target of targets) {
     let crash;
     /** @type {string[]} */
     let dropped = [];
+    /** @type {string | undefined} */
+    let output;
     try {
         dropped = target.dropped();
-        compileIrSource(
+        const result = compileIrSource(
             readFileSync(target.file, "utf8"),
             target.options(),
             "collect",
         );
+        // What a compiled entry generates: its C++ files and manifest.
+        const digest = createHash("sha256");
+        for (const [name, cpp] of [...result.cppFiles].sort(([left], [right]) =>
+            left.localeCompare(right),
+        ))
+            digest.update(name).update(cpp);
+        output = digest
+            .update(JSON.stringify(result.manifest))
+            .digest("hex")
+            .slice(0, 16);
     } catch (error) {
         if (error instanceof IrRefusals) {
             outcome = "refused";
@@ -146,6 +159,7 @@ for (const target of targets) {
         seconds,
         outcome,
         dropped,
+        ...(output ? { output } : {}),
         ...(crash ? { crash } : {}),
     });
     console.error(`${target.entry}: ${outcome} in ${seconds.toFixed(1)} s`);
