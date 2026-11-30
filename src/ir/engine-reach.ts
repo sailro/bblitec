@@ -48,6 +48,8 @@ import {
     physicsContainerShapeCpp,
     physicsMeshShapeCpp,
     physicsPrimitiveShapeCpp,
+    requiredLimitsCpp,
+    type EngineCreationOptions,
     type SpelledField,
 } from "../engine-operations.js";
 import {
@@ -102,9 +104,12 @@ import {
 } from "../physics-shape-parameters.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import {
-    ENGINE_PRECISION_OPTIONS,
+    ENGINE_OPTIONS,
+    ENGINE_OPTIONS_REFUSAL,
     enginePrecisionFeatures,
     enginePrecisionPolicy,
+    engineSampleCount,
+    windowPixelRatioCapCpp,
 } from "../compiler/intrinsics/engine-options.js";
 import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
 import { standardDiffuseTexture } from "../compiler/assignments.js";
@@ -237,6 +242,10 @@ export interface EngineReach {
      * profile each draws through (`runtimeMeshCreationCpp`).
      */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
+    /** The engine's sample count `createEngine` names, the manifest's (`engineMsaaSamples`). */
+    readonly engineMsaaSamples: 1 | 4 | undefined;
+    /** What `createEngine`'s options set of the native engine's creation. */
+    readonly engineCreation: EngineCreationOptions;
     /** The functions only prepared arguments reach (`absorbedFunctions`), which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The program's adaptations for its ordered features. */
@@ -304,6 +313,8 @@ export function engineReach(
     const prepared = new Map<IrExpression, PreparedSpelling>();
     const preparedCalls = new Map<IrExpression, PreparedCall>();
     const runtimeMeshes = new Map<IrExpression, number>();
+    let engineMsaaSamples: 1 | 4 | undefined;
+    let engineCreation: EngineCreationOptions = {};
     /**
      * What generation consumes whole (a node-particle build or step, the
      * Math.random seed of a bake): the statements holding them, the locals
@@ -971,11 +982,15 @@ export function engineReach(
         switch (name) {
             case "createEngine": {
                 const options = argument(call, 1);
-                if (options)
+                if (options) {
+                    const reached = engineOptions(options);
                     for (const feature of enginePrecisionFeatures(
-                        enginePrecision(options),
+                        reached.precision,
                     ))
                         reachFeature(feature, call.node);
+                    engineMsaaSamples = reached.samples;
+                    engineCreation = reached.creation;
+                }
                 return { kind: "engine" };
             }
             case "createSceneContext":
@@ -2394,6 +2409,8 @@ export function engineReach(
         callbacks,
         preparedCalls,
         runtimeMeshes,
+        engineMsaaSamples,
+        engineCreation,
         absorbed: absorbedFunctions(program, prepared),
         adaptations: (ordered) =>
             compileAdaptations(
@@ -3064,21 +3081,28 @@ const PBR_OPTIONS_NOT_REACHED: readonly string[] = [
 ];
 
 /**
- * `createEngine`'s precision policy (`enginePrecisionPolicy`), from an
- * object literal of its two flags, each a boolean generation knows; its
- * other options are not reached yet.
+ * `createEngine`'s options, an object literal of values generation knows:
+ * its precision policy (`enginePrecisionPolicy`), its sample count
+ * (`engineSampleCount`, the manifest's), and what the native engine's
+ * creation takes (`EngineCreationOptions`): the window's pixel ratio cap
+ * (`windowPixelRatioCapCpp`) and the `requiredLimits` it names, an
+ * undefined member requesting nothing.
  */
-function enginePrecision(options: IrExpression) {
+function engineOptions(options: IrExpression): {
+    precision: ReturnType<typeof enginePrecisionPolicy>;
+    samples: 1 | 4 | undefined;
+    creation: EngineCreationOptions;
+} {
     const object = unview(options);
-    const names: readonly string[] = ENGINE_PRECISION_OPTIONS;
-    if (
-        object.kind !== "object" ||
-        object.layout.fields.some((field) => !names.includes(field.name))
-    )
+    const names: readonly string[] = ENGINE_OPTIONS;
+    if (object.kind !== "object")
         return refuse(
             options.node,
-            `createEngine's options are reached as an object literal of ${names.join(" and ")} only.`,
+            "createEngine's options are an object literal here.",
         );
+    for (const field of object.layout.fields)
+        if (!names.includes(field.name))
+            refuse(options.node, ENGINE_OPTIONS_REFUSAL);
     const flag = (name: string): boolean => {
         const field = objectField(options, name);
         const value = field && generationValue(field);
@@ -3089,11 +3113,68 @@ function enginePrecision(options: IrExpression) {
             );
         return value === true;
     };
-    return enginePrecisionPolicy(
+    const number = (
+        owner: IrExpression,
+        name: string,
+        label: string,
+    ): number | undefined => {
+        const field = objectField(owner, name);
+        if (!field) return undefined;
+        const value = generationValue(field);
+        return typeof value === "number"
+            ? value
+            : refuse(
+                  field.node,
+                  `createEngine's ${label} is a number generation knows here.`,
+              );
+    };
+    const precision = enginePrecisionPolicy(
         flag("useHighPrecisionMatrix"),
         flag("useFloatingOrigin"),
         (message) => refuse(options.node, message),
     );
+    const sampleCount = number(options, "msaaSamples", "msaaSamples");
+    const samples =
+        sampleCount === undefined
+            ? undefined
+            : engineSampleCount(sampleCount, (message) =>
+                  refuse(options.node, message),
+              );
+    const cap = number(options, "maxDevicePixelRatio", "maxDevicePixelRatio");
+    const pixelRatioCap = windowPixelRatioCapCpp(cap);
+    if (cap !== undefined && pixelRatioCap === undefined)
+        refuse(
+            options.node,
+            "createEngine's maxDevicePixelRatio below 1 is applied by an application realm's DOM canvas, which the IR does not reach yet.",
+        );
+    const limits = objectField(options, "requiredLimits");
+    const limitsObject = limits && unview(limits);
+    if (limits && limitsObject?.kind !== "object")
+        refuse(
+            limits.node,
+            "createEngine's requiredLimits are an object literal here.",
+        );
+    const requiredLimits =
+        limits && limitsObject?.kind === "object"
+            ? limitsObject.layout.fields.flatMap(({ name }) => {
+                  const field = objectField(limits, name);
+                  if (field && generationValue(field) === undefined) return [];
+                  const value = number(limits, name, `requiredLimits.${name}`);
+                  return value === undefined
+                      ? []
+                      : [[stringLiteral(name), doubleLiteral(value)] as const];
+              })
+            : [];
+    return {
+        precision,
+        samples,
+        creation: {
+            ...(pixelRatioCap !== undefined ? { pixelRatioCap } : {}),
+            ...(requiredLimits.length > 0
+                ? { requiredLimits: requiredLimitsCpp(requiredLimits) }
+                : {}),
+        },
+    };
 }
 
 /** A prepared call's operand `index` as emission spells it; a call that passes none refuses. */

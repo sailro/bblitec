@@ -1,6 +1,7 @@
 import {
     ENGINE_OPERATIONS,
     engineCreationCpp,
+    engineOptionsCpp,
     sceneRegistrationCpp,
     sceneRegistrationDefinition,
 } from "./engine-operations.js";
@@ -223,14 +224,16 @@ import { compileExecutedGltfFunctionCall } from "./compiler/executed-gltf-functi
 import {
     compileEnginePixelRatioCap,
     compileEnginePrecisionPolicy,
+    ENGINE_OPTIONS,
+    ENGINE_OPTIONS_REFUSAL,
     enginePrecisionFeatures,
+    engineSampleCount,
 } from "./compiler/intrinsics/engine-options.js";
 import {
     compileRegisteredConstant,
     compileRegisteredIntrinsic,
 } from "./compiler/intrinsics/registry.js";
 import {
-    isSampleCount,
     selectedStaticExpression,
     selectedStaticNumberValue,
     type StaticSelectionContext,
@@ -5359,15 +5362,8 @@ class Compiler implements LoweringServices {
             validateObjectProperties(
                 this,
                 options,
-                [
-                    "maxDevicePixelRatio",
-                    "msaaSamples",
-                    "requiredLimits",
-                    "useHighPrecisionMatrix",
-                    "useFloatingOrigin",
-                ],
-                "Reached engine options support maxDevicePixelRatio, msaaSamples, " +
-                    "requiredLimits, useHighPrecisionMatrix and useFloatingOrigin.",
+                ENGINE_OPTIONS,
+                ENGINE_OPTIONS_REFUSAL,
             );
             pixelRatioCap = compileEnginePixelRatioCap(this, options);
             // Both flags reach generation: the pin's `_setHpmAllocator`
@@ -5386,14 +5382,12 @@ class Compiler implements LoweringServices {
                         () => false,
                     );
                 if (staticSamples !== undefined) {
-                    if (!isSampleCount(staticSamples))
-                        this.fail(
-                            samples,
-                            "Native engine lowering supports explicit msaaSamples: 1 or 4 only.",
-                        );
+                    const count = engineSampleCount(staticSamples, (message) =>
+                        this.fail(samples, message),
+                    );
                     this.emitDiscardedValue(value);
-                    msaaSamples = staticSamples;
-                    this.engineMsaaSamples = staticSamples;
+                    msaaSamples = count;
+                    this.engineMsaaSamples = count;
                 } else {
                     const represented =
                         this.dataLowerer.compileKnownValueForSink(
@@ -5421,34 +5415,34 @@ class Compiler implements LoweringServices {
                 "The prototype currently supports one engine per entry point.",
             );
         }
-        const engineOptions = [
+        let engineOptions = engineOptionsCpp(
             this.cppString(this.options.title),
-            String(this.options.width),
-            String(this.options.height),
-        ];
-        if (sampleOverride || pixelRatioCap !== undefined)
-            engineOptions.push(sampleOverride ?? "0");
-        if (pixelRatioCap !== undefined) engineOptions.push(pixelRatioCap);
-        let engineOptionsCpp = `bbl::EngineOptions{${engineOptions.join(", ")}}`;
+            this.options.width,
+            this.options.height,
+            {
+                ...(sampleOverride ? { samples: sampleOverride } : {}),
+                ...(pixelRatioCap !== undefined ? { pixelRatioCap } : {}),
+            },
+        );
         if (requiredLimits) {
             const named = this.allocateTemporaryCppName("engine_options");
             this.emit({
                 kind: "declaration",
                 type: "bbl::EngineOptions",
                 name: named,
-                initializer: engineOptionsCpp,
+                initializer: engineOptions,
             });
             this.emit({
                 kind: "expression",
                 code: `${named}.required_limits = std::move(${requiredLimits});`,
             });
-            engineOptionsCpp = `std::move(${named})`;
+            engineOptions = `std::move(${named})`;
         }
         this.emit({
             kind: "declaration",
             type: "auto",
             name: cppName,
-            initializer: `${this.options.workers ? "bbl::pal::create_realm_engine" : "bbl::create_engine"}(${engineOptionsCpp}${canvasArgument})`,
+            initializer: `${this.options.workers ? "bbl::pal::create_realm_engine" : "bbl::create_engine"}(${engineOptions}${canvasArgument})`,
         });
         const engine = this.realmEngine(cppName);
         this.registerNativeBindingType(cppName, engine.type);

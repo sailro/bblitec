@@ -241,6 +241,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         callbacks: new Set(),
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
+        engineCreation: {},
         realm: false,
         native: new NativeDefinitions(),
     });
@@ -1061,6 +1062,42 @@ main().catch(console.error);
         /bbl::upstream::set_physics_body_motion_type\(\w+, .+, static_cast<bbl::upstream::PhysicsMotionType>\(/,
     ])
         assert.match(cpp, pattern);
+});
+
+test("reaches createEngine's sample count, pixel ratio cap and required limits through the entry compiler's rules", () => {
+    const result = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas, { msaaSamples: 1, maxDevicePixelRatio: 2, requiredLimits: { maxColorAttachmentBytesPerSample: 64, maxBindGroups: undefined } });
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "engine-options.ts" },
+    );
+    assert.equal(result.manifest.engineMsaaSamples, 1);
+    assert.match(
+        result.cpp,
+        /bbl::create_engine\(bbl::EngineOptions\{"[^"]*", 1280, 720, 0, 2, std::vector<std::pair<std::string, double>>\{\{"maxColorAttachmentBytesPerSample", 64\.0\}\}\}\)/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    await createEngine(canvas, { msaaSamples: 2 });
+}
+main().catch(console.error);
+`,
+                { fileName: "engine-samples.ts" },
+            ),
+        /msaaSamples: 1 or 4 only/,
+    );
 });
 
 test("refuses an engine's floating origin without its high-precision matrix, as the pin does", () => {
