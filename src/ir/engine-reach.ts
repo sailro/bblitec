@@ -35,6 +35,7 @@ import {
 import {
     engineCallName,
     generationValue,
+    callbackFunction,
     engineConstantName,
     generationDocument,
     reachedFunctions,
@@ -497,18 +498,7 @@ export function engineReach(
         if (!reached) return refuseUnknownOperation(name, call);
         for (const feature of reached.features)
             reachFeature(feature, call.node);
-        for (const [index, parameter] of reached.parameters.entries()) {
-            if (parameter.kind !== "frame-callback") continue;
-            const callback = argument(call, index);
-            const closure = callback && unview(callback);
-            if (closure?.kind !== "closure")
-                return refuse(
-                    callback?.node ?? call.node,
-                    `${name}'s frame callback is reached as a function literal only.`,
-                );
-            frameCallbacks.add(closure.function);
-            reachUnorderedFunction(closure.function);
-        }
+        reachFrameCallbacks(name, call, reached);
         if (reached.sceneMesh !== undefined)
             return {
                 kind: "mesh",
@@ -1022,6 +1012,29 @@ export function engineReach(
      */
     const unordered = new Set<IrFunction>();
     const frameCallbacks = new Set<IrFunction>();
+    /**
+     * An operation's frame callbacks, wherever the operation runs: each the
+     * function its argument is (`callbackFunction`), which runs each frame,
+     * walked out of order and marked for emission.
+     */
+    const reachFrameCallbacks = (
+        name: string,
+        call: IrExpression,
+        operation: EngineOperation,
+    ): void => {
+        for (const [index, parameter] of operation.parameters.entries()) {
+            if (parameter.kind !== "frame-callback") continue;
+            const callback = argument(call, index);
+            const fn = callback && callbackFunction(callback);
+            if (!fn)
+                refuse(
+                    callback?.node ?? call.node,
+                    `${name}'s frame callback is reached as a function literal or a local declared with one only.`,
+                );
+            frameCallbacks.add(fn);
+            reachUnorderedFunction(fn);
+        }
+    };
     const reachUnorderedFunction = (fn: IrFunction): void => {
         if (unordered.has(fn)) return;
         unordered.add(fn);
@@ -1090,6 +1103,8 @@ export function engineReach(
                     reachFeature(feature, call.node);
                 if (name === "setShaderUniform")
                     uniformSlotWrite(call, declaredValue(argument(call, 0)));
+                if (name !== undefined)
+                    reachFrameCallbacks(name, call, operation);
             });
         }
         for (const store of stores)

@@ -639,3 +639,28 @@ main().catch(console.error);
     ] as const)
         assert.ok(lowered.parts.features.has(feature), feature);
 });
+
+test("walks a frame callback a local names, and one an operation out of run order takes", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    let frames = 0;
+    function tick(): void { frames += 1; }
+    const tock = (): void => { frames += 2; };
+    onBeforeRender(scene, tick);
+    for (let i = 0; i < 2; i++) onBeforeRender(scene, tock);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "named-frame-callbacks.ts" },
+    );
+    const callbacks = cpp
+        .split("\n")
+        .filter((line) => line.includes("bbl::ir::frame_callback("));
+    assert.equal(callbacks.length, 2, cpp);
+});

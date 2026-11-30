@@ -42,6 +42,7 @@ import {
     type SpelledField,
 } from "../engine-operations.js";
 import {
+    callbackFunction,
     generationValue,
     unview,
     UNKNOWN_AT_GENERATION,
@@ -190,11 +191,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 const operand = args[index];
                 if (!operand || parameter.kind === "absorbed") return undefined;
                 if (parameter.kind === "frame-callback") {
-                    const closure = unview(operand.expression);
-                    if (
-                        closure.kind !== "closure" ||
-                        !options.frameCallbacks.has(closure.function)
-                    )
+                    const callback = callbackFunction(operand.expression);
+                    if (!callback || !options.frameCallbacks.has(callback))
                         refuse(
                             operand.expression.node,
                             `${name}'s frame callback is not one the engine reach walked.`,
