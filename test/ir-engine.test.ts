@@ -18,7 +18,6 @@ import type { IrExpression, IrProgram, IrStatement } from "../src/ir/model.js";
 import { printProgram } from "../src/ir/print.js";
 import { representationOf } from "../src/ir/storage.js";
 import { compileIrSource } from "../src/ir/compile.js";
-import { IrRefusal } from "../src/ir/refusal.js";
 
 /** Scene 2 of the registry (Directional Light Sphere), as the lab writes it. */
 const scene2 = `import {
@@ -544,11 +543,9 @@ main().catch(console.error);
         );
 });
 
-test("refuses an engine handle's type at the value it types", () => {
-    assert.throws(
-        () =>
-            compileIrSource(
-                `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+test("holds an engine handle's type as the program's stored engine", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 
 type Engine = Awaited<ReturnType<typeof createEngine>>;
 
@@ -565,13 +562,17 @@ async function main(): Promise<void> {
 
 main().catch(console.error);
 `,
-                { fileName: "engine-parameter.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            /An engine held outside/.test(error.message) &&
-            // `same`, whose result holds the engine; not the entry's start.
-            error.line === 5 &&
-            error.column === 1,
+        { fileName: "engine-parameter.ts" },
     );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        // The engine anywhere but its creating local is a `bbl::StoredEngine`,
+        // which an operation dereferences.
+        "bbl::StoredEngine f1_same([[maybe_unused]] bbl::StoredEngine l0_engine) {",
+        "static_cast<void>(bbl::start_engine((*f1_same(stored_engine))));",
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
 });
