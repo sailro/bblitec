@@ -200,3 +200,61 @@ test("refuses the element writes the entry compiler lowers by what it knows of t
             body,
         );
 });
+
+test("writes an element's style as the entry compiler's style rules write it", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const box = document.createElement("div");
+    const shade: string = String(0.5);
+    box.style.color = "red";
+    box.style.opacity = shade;
+    box.style.borderTop = "solid 1px red";
+    box.style.border = shade;
+    box.style.background = "none";
+    box.style.background = shade;`),
+        { fileName: "dom-style.ts" },
+    );
+    for (const pattern of [
+        /bbl::ui_set_style_property\(\w+, \w+box, "color", std::string\("red"\)\);/,
+        /bbl::ui_set_style_property\(\w+, \w+box, "opacity", \w+shade\);/,
+        // A known border line, rewritten in RmlUi's width, style, color order.
+        /bbl::ui_set_style_property\(\w+, \w+box, "border-top", "1px solid red"\);/,
+        // A shorthand resets what it omits, once its value is evaluated.
+        /\[&\]\(const std::string& value\) \{ bbl::ui_set_style_property\(\w+, \w+box, "border-image", "none"\); bbl::ui_set_style_property\(\w+, \w+box, "border", value\); \}\(\w+shade\);/,
+        /bbl::ui_set_background\(\w+, \w+box, std::string\("none"\)\);/,
+        /\[&\]\(const std::string& background\) \{ [^}]*bbl::ui_background_longhand\(background, "[^"]*"\)[^}]*bbl::ui_set_background\(\w+, \w+box, background\); \}\(\w+shade\);/,
+    ])
+        assert.match(cpp, pattern);
+});
+
+test("refuses the style writes the entry compiler audits, packages or degrades", () => {
+    for (const [body, message] of [
+        [
+            'box.style.backdropFilter = "blur(2px)";',
+            "The style property backdrop-filter, which the entry compiler accepts degraded, is not spelled yet.",
+        ],
+        [
+            'box.style.display = "grid";',
+            "A known value of the style property display, which the entry compiler audits at generation, is not spelled yet.",
+        ],
+        [
+            'box.style.borderImage = "url(a.png) 30";',
+            "A style write of border-image, whose image is packaged, is not spelled yet.",
+        ],
+        [
+            'box.style.textIndent = "2px";',
+            "The style property text-indent is outside the reviewed retained-UI surface.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(
+                    engineProgram(
+                        `    const box = document.createElement("div");\n    ${body}`,
+                    ),
+                    { fileName: "dom-style-refusals.ts" },
+                ),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.endsWith(message),
+            body,
+        );
+});

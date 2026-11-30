@@ -115,10 +115,16 @@ function held(representation: Representation): Held {
         case "bigint":
         case "void":
             return representation.kind;
+        // An engine object that may be absent is a dynamic value: null,
+        // undefined, or its handle boxed (`bbl::ir::EngineObject`).
         case "handle":
-            return `handle:${representation.handle}`;
+            return representation.absent === "none"
+                ? `handle:${representation.handle}`
+                : "value";
         case "resource":
-            return `handle:${representation.resource}`;
+            return representation.absent === "none"
+                ? `handle:${representation.resource}`
+                : "value";
         default:
             return "value";
     }
@@ -841,13 +847,24 @@ class ProgramEmitter {
         const spelled = this.spell(expression, scope);
         const handle = this.engineTypeOf(expression);
         if (!handle) return { cpp: spelled.cpp, expression };
+        // The program's engine itself: its local where it is created, else its stored engine.
+        const read = unview(expression);
+        const engineLocal = this.engineProgram?.facts.engineLocal;
+        if (read.kind === "local" && engineLocal && read.local === engineLocal)
+            return {
+                cpp: this.engineReference(engineLocal, scope),
+                expression,
+                handle,
+            };
+        const cpp = this.convert(
+            spelled.cpp,
+            spelled.held,
+            `handle:${handle}`,
+            expression.node,
+        );
+        // An engine value is a `bbl::StoredEngine`; an operation takes the engine.
         return {
-            cpp: this.convert(
-                spelled.cpp,
-                spelled.held,
-                `handle:${handle}`,
-                expression.node,
-            ),
+            cpp: handle === "engine" ? `(*${cpp})` : cpp,
             expression,
             handle,
         };
@@ -1009,13 +1026,9 @@ class ProgramEmitter {
      * engine spelling's.
      */
     private heldType(kind: Held, site: ts.Node): string {
+        // The engine anywhere but the local its creation is declared in is a
+        // `bbl::StoredEngine` (its handle type), which an operation dereferences.
         const handle = handleOf(kind);
-        // The engine lives in the local its creation is declared in (`declaration`).
-        if (handle === "engine")
-            return refuseEngine(
-                site,
-                "An engine held outside the local createEngine's result is declared in is not spelled yet.",
-            );
         if (handle) return this.engine(site).handleType(handle);
         return kind === "void"
             ? "void"
@@ -1041,15 +1054,10 @@ class ProgramEmitter {
         const fromHandle = handleOf(from);
         const toHandle = handleOf(to);
         if (fromHandle || toHandle) {
-            if (fromHandle === "engine" || toHandle === "engine")
-                return refuseEngine(
-                    node,
-                    "The engine held in a dynamic place is not spelled; another function reaches it through the program's stored engine.",
-                );
             if (fromHandle && to === "value")
                 return `bbl::ir::box_engine(${cpp})`;
             if (toHandle && from === "value")
-                return `bbl::ir::unbox_engine<${this.heldType(to, node)}>(${cpp}, ${stringLiteral(`a ${toHandle}`)})`;
+                return `bbl::ir::unbox_engine<${this.heldType(to, node)}>(${cpp}, ${stringLiteral(`${/^[aeiou]/.test(toHandle) ? "an" : "a"} ${toHandle}`)})`;
             return refuseEngine(
                 node,
                 `An engine object (${from}) is used as a ${to}.`,
@@ -1149,8 +1157,9 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): string {
+        // The program's engine read as a value: its stored engine, set at its creation.
         if (local === this.engineProgram?.facts.engineLocal)
-            return this.engineReference(local, scope);
+            return storedEngine;
         const name = this.localName(local);
         if (this.globals.has(local))
             return this.statics.has(local)
@@ -2305,27 +2314,17 @@ class ProgramEmitter {
                         cpp: this.localName(field),
                         held: this.localHeld(field),
                     };
-                const object = this.spell(expression.object, scope);
-                const handle = this.engineTypeOf(expression.object);
                 // An engine object's property is the engine's.
-                if (handle)
+                if (this.engineTypeOf(expression.object))
                     return this.engineResult(
                         this.engine(node, scope).read(
-                            {
-                                cpp: this.convert(
-                                    object.cpp,
-                                    object.held,
-                                    `handle:${handle}`,
-                                    node,
-                                ),
-                                expression: expression.object,
-                                handle,
-                            },
+                            this.engineOperand(expression.object, scope),
                             expression.name,
                             node,
                         ),
                         held(this.storage.representation(expression)),
                     );
+                const object = this.spell(expression.object, scope);
                 return this.propertyRead(object, expression.name, node);
             }
             case "element": {
