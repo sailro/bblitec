@@ -74,6 +74,7 @@ import {
     generationDocument,
     localInitializer,
     loopIterable,
+    loopTakesEach,
     unchangedLocal,
     rewriteBlocks,
     withUnrolledCounter,
@@ -579,6 +580,11 @@ type Reached =
     /** An array literal's elements (what `await Promise.all([...])` settles into). */
     | {
           readonly kind: "tuple";
+          readonly values: readonly (Reached | undefined)[];
+      }
+    /** Each element of an array literal in turn: a `for...of` local taking every one (`loopTakesEach`). */
+    | {
+          readonly kind: "each";
           readonly values: readonly (Reached | undefined)[];
       };
 
@@ -2157,6 +2163,7 @@ export function engineReach(
                     ...(spec.kind === "esm-directional"
                         ? { esm: options.sizes }
                         : {}),
+                    site: call.node,
                 });
                 preparedCalls.set(call, (engine, operands) => {
                     const at = spelledOperand(call, name, operands);
@@ -2682,6 +2689,11 @@ export function engineReach(
             }
             case "addToScene": {
                 const [scene, resource] = args;
+                if (resource?.kind === "each") {
+                    for (const light of resource.values)
+                        operation(name, call, [scene, light], atRunTime);
+                    return undefined;
+                }
                 if (resource?.kind !== "light") return undefined;
                 if (scene?.kind !== "scene")
                     return refuse(
@@ -3108,13 +3120,22 @@ export function engineReach(
             ? undefined
             : reached;
     };
-    /** What the reach knows of an element of what it reached, at a run-time index. */
-    const elementOf = (owner: Reached | undefined): Reached | undefined =>
+    /**
+     * What the reach knows of an element of what it reached, at a run-time
+     * index; `each` where a `for...of` takes every one in turn
+     * (`loopTakesEach`), each of an array literal's.
+     */
+    const elementOf = (
+        owner: Reached | undefined,
+        each = false,
+    ): Reached | undefined =>
         owner?.kind === "runtime-meshes"
             ? { kind: "runtime-mesh" }
             : owner?.kind === "asset-entities"
               ? { ...owner, kind: "asset-entity" }
-              : undefined;
+              : owner?.kind === "tuple" && each
+                ? { kind: "each", values: owner.values }
+                : undefined;
     /** The reactions the operand of the await being walked registered, run when it has (`then`). */
     let reactions: (() => void)[] | undefined;
 
@@ -3838,7 +3859,10 @@ export function engineReach(
         const initializer = localInitializer(read.local);
         if (initializer) return boundValue(initializer);
         const iterated = loopIterable(read.local);
-        return iterated && elementOf(boundValue(iterated));
+        return (
+            iterated &&
+            elementOf(boundValue(iterated), loopTakesEach(read.local))
+        );
     };
     /**
      * How an engine operation reaches out of run order: `whole`, as in run
@@ -3863,6 +3887,12 @@ export function engineReach(
             (name === "addToScene" &&
                 added !== undefined &&
                 (pinnedHandleKind(added.type) === "mesh" ||
+                    // Each light of an array literal a `for...of` takes
+                    // in turn: added in its order, as in run order.
+                    (entity?.kind === "each" &&
+                        entity.values.every(
+                            (value) => value?.kind === "light",
+                        )) ||
                     (entity?.kind === "asset-entity" &&
                         entity.asset !== undefined &&
                         gltfEntitiesSoleRoot(gltf, call.node, entity.asset) ===
@@ -3954,7 +3984,7 @@ export function engineReach(
             if (read.local.reassigned) return undefined;
             const iterable = loopIterable(read.local);
             return iterable
-                ? elementOf(runtimeValue(iterable))
+                ? elementOf(runtimeValue(iterable), loopTakesEach(read.local))
                 : (bound(read.local) ??
                       runtimeValue(localInitializer(read.local)));
         }

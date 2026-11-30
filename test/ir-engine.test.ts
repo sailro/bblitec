@@ -2404,6 +2404,50 @@ main().catch(console.error);
     );
 });
 
+test("adds the lights of an array literal through a for...of in run order, a shadow generator's light among them", () => {
+    const source = (
+        added: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createPcfSpotlightShadowGenerator, createSceneContext, createSpotLight, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const ambient = createHemisphericLight([0, 1, 0], 0.5);
+    const spot = createSpotLight([0, 5, 0], [0, -1, 0], 1.2, 2);
+    const lights = [ambient, spot] as const;
+    ${added}
+    spot.shadowGenerator = createPcfSpotlightShadowGenerator(engine, spot, { mapSize: 512 });
+    setShadowTaskCasterMeshes(spot.shadowGenerator, [box]);
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    assert.match(
+        JSON.stringify(
+            lowerIrSource(
+                source("for (const light of lights) addToScene(scene, light);"),
+                { fileName: "lights.ts" },
+            ).parts.records([]),
+        ),
+        /"shadowGenerators":\[\{"kind":"pcf-spot","lightIndex":1,/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("addToScene(scene, ambient);"), {
+                fileName: "lights.ts",
+            }),
+        (error: Error) =>
+            error.name === "CompileError" &&
+            /lights\.ts:\d+:\d+: A shadow generator's light was never added to the scene\./.test(
+                error.message,
+            ),
+    );
+});
+
 test("reaches the frame graph's transmission store and a DDS environment background through the entry compiler's owners", () => {
     const { cpp, manifest } = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, getFrameGraph, registerScene, startEngine, type RenderTask } from "babylon-lite";

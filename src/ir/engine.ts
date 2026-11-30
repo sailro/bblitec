@@ -247,6 +247,12 @@ const loopIterables = new WeakMap<IrLocal, IrExpression>();
 export function loopIterable(local: IrLocal): IrExpression | undefined {
     return loopIterables.get(local);
 }
+/** The `for...of` locals whose loop body no jump leaves (`break`, `continue`, `return`): each takes every value once, in order. */
+const eachValueLoops = new WeakSet<IrLocal>();
+/** Whether a `for...of` local takes every value of its iterable once, in order (`eachValueLoops`). */
+export function loopTakesEach(local: IrLocal): boolean {
+    return eachValueLoops.has(local);
+}
 /** The pin's `wgsl` tag, through the package entry or its own module. */
 const PINNED_WGSL_TAG: readonly string[] = [
     `${PINNED_PACKAGE}#wgsl`,
@@ -385,6 +391,24 @@ function recordLocalInitializers(program: IrProgram): void {
                     !statement.local.reassigned
                 )
                     loopIterables.set(statement.local, statement.iterable);
+                // A `for...of` over an array reads its elements and leaves
+                // them as they are.
+                if (statement.kind === "for-of" && !statement.await) {
+                    unchanging(statement.iterable);
+                    let jumps = false;
+                    walker(
+                        () => undefined,
+                        (inner) => {
+                            if (
+                                inner.kind === "break" ||
+                                inner.kind === "continue" ||
+                                inner.kind === "return"
+                            )
+                                jumps = true;
+                        },
+                    ).block(statement.body);
+                    if (!jumps) eachValueLoops.add(statement.local);
+                }
             },
         );
     for (const [local, count] of unchangingReads)
