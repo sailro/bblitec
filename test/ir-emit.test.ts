@@ -1899,6 +1899,37 @@ int main() {
     },
 );
 
+test(
+    "an engine operation's typed-array argument of several element types is the view the value holds",
+    { skip: !native },
+    () => {
+        const output = runGeneratedProgram(
+            native!,
+            "ir-emit/typed-array-of-bridge",
+            `#include <bblite/ir_runtime.hpp>
+#include <cstdio>
+
+int main() {
+    const bbl::js::Array<bbl::ir::Value> lanes{bbl::ir::Value(1.0), bbl::ir::Value(2.0)};
+    for (const auto& value : {bbl::ir::make_typed<float>(bbl::ir::Value(lanes)), bbl::ir::make_typed<double>(bbl::ir::Value(lanes))}) {
+        const auto matrices = bbl::ir::typed_array_of<float, double>(value, "setThinInstances");
+        std::printf("%zu ", matrices.index());
+    }
+    try {
+        static_cast<void>(bbl::ir::typed_array_of<float, double>(bbl::ir::make_typed<std::uint8_t>(bbl::ir::Value(lanes)), "setThinInstances"));
+    } catch (const bbl::js::NamedError& error) {
+        std::printf("%s: %s\\n", error.name.c_str(), error.what());
+    }
+}
+`,
+        );
+        assert.equal(
+            output.replaceAll("\r\n", "\n"),
+            "0 1 TypeError: setThinInstances takes a Float32Array or a Float64Array.\n",
+        );
+    },
+);
+
 test("refuses a dynamic import emission still reaches, at its site", () => {
     assert.throws(
         () =>

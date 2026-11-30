@@ -9,6 +9,7 @@ import {
     TORUS_OPTIONS,
     CYLINDER_OPTIONS,
     PLANE_OPTIONS,
+    thinInstanceGpuCullingDefault,
 } from "../../engine-operations.js";
 import {
     EmissionSet,
@@ -34,7 +35,6 @@ import { doubleLiteral } from "../../cpp-literals.js";
 import {
     pinnedMeshOptionDefault,
     pinnedMeshOptionFlag,
-    pinnedParameterFlag,
 } from "../../pinned-mesh-defaults.js";
 import {
     pinnedPolyhedron,
@@ -2039,7 +2039,9 @@ function compileSetThinInstances(
         ),
     });
     const count = context.compileNumber(argumentAt(call, 2), "double");
-    context.reachFeature("mesh:thin-instances", call);
+    const operation = ENGINE_OPERATIONS.setThinInstances;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     const creation = creationInSegment(context, argumentAt(call, 0), call);
     context.sceneManifest.recordThinInstanceMesh(
         mesh.sceneMeshIndex ??
@@ -2049,9 +2051,11 @@ function compileSetThinInstances(
     );
     return {
         kind: "void",
-        cpp:
-            `bbl::set_thin_instances(${context.requireEngine(mesh, call)}, ` +
-            `${mesh.cpp}, ${matrices}, ${count})`,
+        cpp: operation.spell(context.requireEngine(mesh, call), [
+            mesh.cpp,
+            matrices,
+            count,
+        ]),
     };
 }
 
@@ -2066,7 +2070,9 @@ function compileSetThinInstanceColors(
         argumentAt(call, 1),
         "f32array",
     );
-    context.reachFeature("mesh:thin-instance-colors", call);
+    const operation = ENGINE_OPERATIONS.setThinInstanceColors;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     // The pin's ShaderMaterial reads this stream's presence off the
     // mesh to decide its instanced prelude, so the record notes it.
     const creation = creationInSegment(context, argumentAt(call, 0), call);
@@ -2077,9 +2083,10 @@ function compileSetThinInstanceColors(
     );
     return {
         kind: "void",
-        cpp:
-            `bbl::set_thin_instance_colors(${context.requireEngine(mesh, call)}, ` +
-            `${mesh.cpp}, ${colors})`,
+        cpp: operation.spell(context.requireEngine(mesh, call), [
+            mesh.cpp,
+            colors,
+        ]),
     };
 }
 
@@ -2338,52 +2345,77 @@ function compileEnableThinInstanceGpuCulling(
     context.expectKind(mesh, "mesh", argumentAt(call, 0));
     const enabled = call.arguments[1]
         ? context.conditions.compileCondition(call.arguments[1])
-        : pinnedParameterFlag(
-                "src/mesh/thin-instance.ts",
-                "enableThinInstanceGpuCulling",
-                "enabled",
-            )
-          ? "true"
-          : "false";
-    context.reachFeature("mesh:thin-instances", call);
-    // The pin reads `mesh.thinInstances` and throws without one, so
-    // a mesh generation resolved and never bound a pool on fails at
-    // its own line -- the same failure, at the same call. A mesh
-    // arriving as a runtime handle keeps the emitted call's own.
-    if (!context.sceneManifest.meshHasThinInstancePool(mesh)) {
-        context.fail(
-            call,
+        : undefined;
+    const operation = ENGINE_OPERATIONS.enableThinInstanceGpuCulling;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
+    if (
+        !reachThinInstanceGpuCulling(
+            context.sceneManifest,
+            mesh,
+            enabled === undefined
+                ? thinInstanceGpuCullingDefault()
+                : knownCondition(enabled),
+            (feature) => context.reachFeature(feature, call),
+            (message) => context.fail(call, message),
+        )
+    )
+        return { kind: "void", cpp: "" };
+    return {
+        kind: "void",
+        cpp: operation.spell(context.requireEngine(mesh, call), [
+            mesh.cpp,
+            enabled,
+        ]),
+    };
+}
+
+/**
+ * What an `enableThinInstanceGpuCulling` call on `mesh` reaches, `enabled`
+ * the flag generation knows (undefined for one the run decides); whether
+ * the call spells anything.
+ *
+ * The pin reads `mesh.thinInstances` and throws without one, so a mesh
+ * generation resolved and never bound a pool on fails at its own line --
+ * the same failure, at the same call. A mesh arriving as a runtime handle
+ * keeps the emitted call's own.
+ *
+ * A known `false` where nothing reached so far on this mesh could have set
+ * `_gpuCullingEnabled` (it starts false) is the pinned body's own
+ * idempotent return: there is no culler to omit and no flag to move.
+ * Reaching the feature anyway would emit the runtime helper AND record the
+ * omitted-culler adaptation against a scene that never asked for the
+ * culler, a fidelity entry naming a divergence that does not exist.
+ */
+export function reachThinInstanceGpuCulling(
+    sceneManifest: Pick<
+        LoweringServices["sceneManifest"],
+        | "meshHasThinInstancePool"
+        | "meshMayHaveThinInstanceGpuCulling"
+        | "recordThinInstanceGpuCulling"
+    >,
+    mesh: Value,
+    enabled: boolean | undefined,
+    reach: (feature: "mesh:thin-instance-gpu-culling") => void,
+    fail: (message: string) => never,
+): boolean {
+    if (!sceneManifest.meshHasThinInstancePool(mesh))
+        fail(
             "enableThinInstanceGpuCulling requires a " +
                 "thin-instance pool this mesh never establishes; " +
                 "bind one with setThinInstances or " +
                 "addThinInstance first.",
         );
-    }
     if (
-        knownCondition(enabled) === false &&
-        !context.sceneManifest.meshMayHaveThinInstanceGpuCulling(mesh)
-    ) {
-        // `_gpuCullingEnabled` starts false and nothing reached so
-        // far on this mesh could have set it, so the pinned body
-        // returns at its own idempotence test: there is no culler
-        // to omit and no flag to move. Reaching the feature anyway
-        // would emit the runtime helper AND record the
-        // omitted-culler adaptation against a scene that never
-        // asked for the culler, which is a fidelity entry naming a
-        // divergence that does not exist.
-        return { kind: "void", cpp: "" };
-    }
-    context.reachFeature("mesh:thin-instance-gpu-culling", call);
-    context.sceneManifest.recordThinInstanceGpuCulling(
+        enabled === false &&
+        !sceneManifest.meshMayHaveThinInstanceGpuCulling(mesh)
+    )
+        return false;
+    reach("mesh:thin-instance-gpu-culling");
+    sceneManifest.recordThinInstanceGpuCulling(
         mesh.sceneMeshIndex ?? mesh.sceneMeshProfileIndex,
     );
-    return {
-        kind: "void",
-        cpp:
-            `bbl::enable_thin_instance_gpu_culling(` +
-            `${context.requireEngine(mesh, call)}, ${mesh.cpp}, ` +
-            `${enabled})`,
-    };
+    return true;
 }
 
 function compileCreateTransformNode(

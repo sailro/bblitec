@@ -1247,6 +1247,41 @@ main().catch(console.error);
     );
 });
 
+test("reaches a mesh's thin-instance pool and its colors through the entry compiler's records", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableThinInstanceGpuCulling, registerScene, setThinInstanceColors, setThinInstances, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    const matrices = new Float32Array(32);
+    setThinInstances(box, matrices, 2);
+    setThinInstanceColors(box, new Float32Array(8));
+    enableThinInstanceGpuCulling(box);
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "thin-instances.ts" },
+    );
+    for (const pattern of [
+        /bbl::set_thin_instances\(\w+, \w+, bbl::ir::typed_array_of<float, double>\(\w+, "setThinInstances"\), 2\.0\)/,
+        /bbl::set_thin_instance_colors\(\w+, \w+, bbl::ir::typed_array<float>\(.+, "setThinInstanceColors"\)\)/,
+        /bbl::enable_thin_instance_gpu_culling\(\w+, \w+, true\)/,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of [
+        "mesh:thin-instances",
+        "mesh:thin-instance-colors",
+        "mesh:thin-instance-gpu-culling",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
 test("keeps only the branch an if takes where generation settles its condition", () => {
     const program = (
         condition: string,

@@ -50,6 +50,7 @@ import {
     physicsPrimitiveShapeCpp,
     madeMaterialFacts,
     requiredLimitsCpp,
+    thinInstanceGpuCullingDefault,
     type EngineCreationOptions,
     type SpelledField,
 } from "../engine-operations.js";
@@ -113,6 +114,7 @@ import {
     windowPixelRatioCapCpp,
 } from "../compiler/intrinsics/engine-options.js";
 import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
+import { reachThinInstanceGpuCulling } from "../compiler/intrinsics/mesh.js";
 import {
     materialValueFamily,
     recordMaterialFieldStore,
@@ -1269,6 +1271,55 @@ export function engineReach(
                     const at = spelledOperand(call, name, operands);
                     return shape(at(0).cpp, at(1));
                 });
+                return undefined;
+            }
+            // A mesh's thin-instance pool and its streams, as the entry
+            // compiler records them; a pool attached out of run order
+            // (whether a frame draws the mesh without it is the run's)
+            // is not reached yet.
+            case "setThinInstances":
+            case "setThinInstanceColors":
+            case "enableThinInstanceGpuCulling": {
+                const mesh = args[0];
+                if (mesh?.kind !== "mesh")
+                    return refuse(
+                        call.node,
+                        `${name} takes a mesh the engine reach knows.`,
+                    );
+                if (name === "setThinInstances") {
+                    if (atRunTime)
+                        refuse(
+                            call.node,
+                            "A thin-instance pool attached out of run order is not reached yet.",
+                        );
+                    sceneManifest.recordThinInstanceMesh(mesh.sceneMeshIndex);
+                } else if (name === "setThinInstanceColors")
+                    sceneManifest.recordThinInstanceColorMesh(
+                        mesh.sceneMeshIndex,
+                    );
+                else {
+                    const flag = argument(call, 1);
+                    const known = flag
+                        ? generationValue(flag)
+                        : thinInstanceGpuCullingDefault();
+                    if (
+                        !reachThinInstanceGpuCulling(
+                            sceneManifest,
+                            {
+                                kind: "mesh",
+                                cpp: "",
+                                sceneMeshIndex: mesh.sceneMeshIndex,
+                            },
+                            typeof known === "boolean" ? known : undefined,
+                            (feature) => reachFeature(feature, call.node),
+                            (message) => refuse(call.node, message),
+                        )
+                    )
+                        refuse(
+                            call.node,
+                            "An enableThinInstanceGpuCulling the pin returns early from is not spelled yet.",
+                        );
+                }
                 return undefined;
             }
             // A body enum argument, a value of its pinned enum, narrows at

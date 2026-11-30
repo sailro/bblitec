@@ -2017,19 +2017,39 @@ inline bool internal_set(Object& target, std::string_view key, const Value& valu
 } // namespace detail
 
 /**
- * An engine operation's typed-array argument (`setEffectUniforms`'s
- * Float32Array): the value's native `js::TypedArray<T>`, sharing its
- * buffer; a TypeError naming `what` for another value, or a typed array of
- * another element type.
+ * An engine operation's typed-array argument of one of several element
+ * types (`setThinInstances`' Float32Array or Float64Array, which the pin
+ * retains either way): the value's native `js::TypedArray<T>`, sharing its
+ * buffer; a TypeError naming `what` and the classes it takes for another
+ * value, or a typed array of another element type.
+ */
+template <typename... T>
+[[nodiscard]] std::variant<js::TypedArray<T>...> typed_array_of(const Value& value,
+                                                                const char* what) {
+    if (const auto* reference = value.get_if<ObjectRef>())
+        if (const auto* numbers = detail::typed_numbers_of((**reference).internal)) {
+            std::optional<std::variant<js::TypedArray<T>...>> found;
+            (
+                [&] {
+                    if (const auto* typed = std::get_if<js::TypedArray<T>>(numbers); typed && !found)
+                        found.emplace(std::in_place_type<js::TypedArray<T>>, *typed);
+                }(),
+                ...);
+            if (found) return *std::move(found);
+        }
+    std::string classes;
+    ((classes += (classes.empty() ? "" : " or a ") + std::string(detail::TypedClass<T>::table.name)),
+     ...);
+    throw js::NamedError("TypeError", std::string(what) + " takes a " + classes + ".");
+}
+
+/**
+ * An engine operation's typed-array argument of one element type
+ * (`setEffectUniforms`'s Float32Array), as `typed_array_of` reads it.
  */
 template <typename T>
 [[nodiscard]] js::TypedArray<T> typed_array(const Value& value, const char* what) {
-    if (const auto* reference = value.get_if<ObjectRef>())
-        if (const auto* numbers = detail::typed_numbers_of((**reference).internal))
-            if (const auto* typed = std::get_if<js::TypedArray<T>>(numbers))
-                return *typed;
-    throw js::NamedError("TypeError", std::string(what) + " takes a " +
-                                          std::string(detail::TypedClass<T>::table.name) + ".");
+    return std::get<0>(typed_array_of<T>(value, what));
 }
 
 // ── iteration ─────────────────────────────────────────────────────────
