@@ -160,6 +160,9 @@ export function uiElementWrite(store: UiElementStore): string | false {
             : refused(
                   `A store of a value not held as a string to the DOM property ${name} is not spelled yet.`,
               );
+    // A data or reflected attribute takes the value's ToString.
+    const attributeText = (): string =>
+        store.string ? value.cpp : `bbl::ir::to_string(${value.cpp})`;
     const view = viewOf(object);
     const written = unview(value.expression);
     if (view === "style")
@@ -179,7 +182,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
     if (view === "dataset") {
         if (!store.realm && isCanvasDataset(object))
             refused("A canvas's dataset is not spelled yet.");
-        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)), text())};`;
+        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)), attributeText())};`;
     }
     const backing = view === "element" && canvasBackingAxis(object, name);
     if (backing)
@@ -218,9 +221,9 @@ export function uiElementWrite(store: UiElementStore): string | false {
                   reflected.tags.map((tag) => stringLiteral(tag)),
                   stringLiteral(name),
                   attribute,
-                  text(),
+                  attributeText(),
               )
-            : uiSetAttributeCpp(engine, object.cpp, attribute, text())
+            : uiSetAttributeCpp(engine, object.cpp, attribute, attributeText())
     };`;
 }
 
