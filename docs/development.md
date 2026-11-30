@@ -160,7 +160,8 @@ The IR pipeline's equivalent is `node tools/ir-inventory.mjs [--out <dir>] [--ro
 `npm run build`; default `artifacts/inventory/`): each entry runs through every IR stage, emission included, with
 refusals collected (`compileIrSource(..., "collect")`, which never yields output from a program it refused). Each
 refusal skips the smallest unit holding it (statement, function body or declaration) and the stages go on. It
-writes `inventory.json` (every refusal, its unit and cascade cause; per-module lines) and `inventory.md`: classes
+writes `inventory.json` (every refusal, its unit and cascade cause; per-module lines; each compiled entry's
+`measured.runs[].output`, a digest of its C++ files and manifest) and `inventory.md`: classes
 ranked by weight (the lines of their skipped units, each line counted once, a cascade's for its cause), grouped as
 engine/platform when the engine stage, reach or spelling refused, browser/DOM when the document's spelling did
 (`IrRefusal.origin`), else as language,
