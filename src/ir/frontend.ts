@@ -77,6 +77,7 @@ import {
     type PatternSlot,
 } from "../compiler/syntax.js";
 import { isRuntimeImport } from "../module-imports.js";
+import { BrowserHelperErasure } from "./browser-helpers.js";
 import type {
     IrAccessor,
     IrArgument,
@@ -255,6 +256,8 @@ class Frontend {
     private nextLabel = 0;
     private nextLocal = 0;
     private current!: FunctionState;
+    /** The browser-only helper calls lowered to nothing, as the entry compiler erases them. */
+    private browserHelpers!: BrowserHelperErasure;
 
     public constructor(
         private readonly program: ts.Program,
@@ -263,6 +266,11 @@ class Frontend {
 
     public lower(entry: ts.SourceFile): IrProgram {
         const modules = this.moduleOrder(entry);
+        this.browserHelpers = new BrowserHelperErasure(
+            this.checker,
+            this.program,
+            modules,
+        );
         for (const file of modules) this.findFunctionValues(file);
         const state = this.state(
             this.shell("entry", entry, {
@@ -300,6 +308,7 @@ class Frontend {
             functions: this.functions,
             classes: this.classes,
             layouts: this.layouts,
+            erasedBrowser: this.browserHelpers.erased,
         };
     }
 
@@ -658,7 +667,8 @@ class Frontend {
             if (
                 !ts.isFunctionDeclaration(statement) ||
                 !statement.body ||
-                hasDeclareModifier(statement)
+                hasDeclareModifier(statement) ||
+                this.browserHelpers.erasesFunction(statement)
             )
                 continue;
             const fn = this.functionOf(statement);
@@ -832,6 +842,7 @@ class Frontend {
         expression: ts.Expression,
         out: IrStatement[],
     ): void {
+        if (this.browserHelpers.erasesStatement(expression)) return;
         const assignment = unwrapExpression(expression);
         if (
             ts.isBinaryExpression(assignment) &&
@@ -854,6 +865,13 @@ class Frontend {
     ): void {
         const scoped = isBlockScopedVariable(list);
         for (const declaration of list.declarations) {
+            if (
+                this.browserHelpers.erasesResult(
+                    declaration,
+                    (node, construct) => this.fail(node, construct),
+                )
+            )
+                continue;
             const value = declaration.initializer
                 ? (this.boundClass(declaration, out) ??
                   this.expression(declaration.initializer))
@@ -2341,6 +2359,8 @@ class Frontend {
     }
 
     private identifier(node: ts.Identifier): IrExpression {
+        if (this.browserHelpers.readsErasedResult(node))
+            this.fail(node, "a read of an erased browser helper's result");
         if (absentLiteral(this.checker, node) === "undefined")
             return this.constant(node, undefined);
         const symbol = valueSymbolOf(this.checker, node);

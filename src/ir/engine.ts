@@ -80,7 +80,7 @@ export function engineStage(
             entryWrapper: undefined,
             realm: false,
             settledAwaits: [],
-            erasedBrowser: [],
+            erasedBrowser: program.erasedBrowser,
             engineLocal: undefined,
         };
     if (search !== undefined) foldPageSearch(program, search);
@@ -98,7 +98,10 @@ export function engineStage(
         entryWrapper: wrapper?.function,
         realm,
         settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
-        erasedBrowser: eraseBrowserHost(program, checker, realm),
+        erasedBrowser: [
+            ...program.erasedBrowser,
+            ...eraseBrowserHost(program, checker, realm),
+        ],
         engineLocal: engineLocal(program),
     };
 }

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
 import { RefusalInventory } from "../src/ir/inventory.js";
@@ -473,5 +475,68 @@ test("folds the page's query at generation in the engine stage, as the entry com
             ),
         (error: unknown) =>
             error instanceof IrRefusal && /URLSearchParams/.test(error.message),
+    );
+});
+
+test("erases a browser-only helper call as the entry compiler does, with its result's method calls", () => {
+    const directory = resolve("artifacts/ir-browser-helpers");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+        join(directory, "progress.ts"),
+        `export interface Handle { done(): void }
+function label(bytes: number): string { return (bytes / 1048576).toFixed(1) + " MB"; }
+export function installProgress(canvas: HTMLElement, options: { estimatedBytes?: number } = {}): Handle {
+    const original = globalThis.fetch;
+    globalThis.fetch = async (input, init) => original.call(globalThis, input, init);
+    canvas.dataset.loadingSize = label(options.estimatedBytes ?? 0);
+    return {
+        done(): void {
+            globalThis.fetch = original;
+            canvas.dataset.progress = "100";
+        },
+    };
+}
+`,
+    );
+    const entry = (
+        read: string,
+    ) => `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import { installProgress } from "./progress.js";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const progress = installProgress(canvas, { estimatedBytes: 1_900_000 });
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    ${read}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(entry("progress.done();"), {
+        fileName: join(directory, "entry.ts"),
+    });
+    assert.doesNotMatch(cpp, /installProgress|fetch|loadingSize|toFixed/);
+    // The adaptations count the call and the method call erased, and the
+    // canvas lookup, as the entry compiler's do.
+    assert.match(
+        manifest.adaptations.find(
+            (adaptation) => adaptation.id === "browser-setup-erasure",
+        )?.sourceSemantics ?? "",
+        /^3 DOM/,
+    );
+    // Any other read of the erased result refuses.
+    assert.throws(
+        () =>
+            compileIrSource(entry("console.log(progress);"), {
+                fileName: join(directory, "entry-read.ts"),
+            }),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.includes(
+                "a read of an erased browser helper's result",
+            ),
     );
 });

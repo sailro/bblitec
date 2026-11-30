@@ -337,6 +337,7 @@ class IrBuilder {
             functions: this.functions,
             classes: this.classes,
             layouts: this.layouts,
+            erasedBrowser: [],
         };
     }
 

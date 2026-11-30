@@ -32,6 +32,11 @@ import {
 import { cancelledSchedulerOf, schedulerOf } from "./schedulers.js";
 import { forEachAnalysisNode } from "./analysis-walk.js";
 import {
+    isBrowserOnlyHelperCall,
+    isBrowserUtilitySource,
+    type BrowserHelperFacts,
+} from "./browser-helper-call.js";
+import {
     argumentAt,
     identifierText,
     isAssignmentExpression,
@@ -57,10 +62,7 @@ import {
     picksElementMembers,
     windowInterfaceTypeof,
 } from "./dom-targets.js";
-import {
-    hasOnlyReportingEffects,
-    writesUnobservedCanvasMetadata,
-} from "./canvas-instrumentation.js";
+import { hasOnlyReportingEffects } from "./canvas-instrumentation.js";
 import { isStaticMember, staticClassMember } from "./class-members.js";
 import { isTouchListType, platformHandleKind } from "./data-types.js";
 import { isInputSnapshotHandleKind } from "./data-types/handles.js";
@@ -104,7 +106,6 @@ import {
     isNullable,
     presentMembers,
     isVoid,
-    callSignatures,
     holdsOnly,
     inheritsFrom,
     isEmptyObjectType,
@@ -739,44 +740,31 @@ export class BrowserErasure {
                 this.isBrowserOnlyExpression(expression),
         });
     }
-    /**
-     * An imported helper with no route to Babylon and no native input can
-     * only observe or mutate browser state. Erasing the call as one unit is
-     * both safer and more faithful than trying to lower implementation
-     * details such as fetch wrappers, streams, timers, and DOM progress UI.
-     *
-     * The two guards are deliberately conservative: every explicit argument
-     * must be a browser value or literal configuration, and the declaration's
-     * entire module must reach no Babylon import. A helper receiving an engine,
-     * mesh, runtime data, or callback therefore stays on the ordinary inliner.
-     */
+    /** See {@link isBrowserOnlyHelperCall}: over the entry compiler's bindings and lowered values. */
     public isBrowserOnlyLocalCall(call: ts.CallExpression): boolean {
-        // A helper receiving retained controls has native effects even when
-        // its returned interface consists entirely of void methods (focus,
-        // navigation, click). Do not erase that interface as browser chrome.
-        let writesOnlyCanvasMetadata = false;
-        if (
-            call.arguments.some((argument, index) => {
-                const global = this.context.libraryGlobal(argument);
-                if (global === "document" || global === "window") return true;
-                if (
-                    this.context.isCanvasElement(argument) &&
-                    writesUnobservedCanvasMetadata(
-                        this.context.checker,
-                        this.context.sourceFiles(),
-                        call,
-                        index,
-                        this.context.options.hostPage?.hostUi,
-                    )
-                ) {
-                    writesOnlyCanvasMetadata = true;
-                    return false;
-                }
-                if (this.context.isNativeUiValueExpression(argument))
-                    return true;
-                const value = this.context.unwrap(argument);
+        return isBrowserOnlyHelperCall(this.helperFacts, call);
+    }
+
+    /** What the entry compiler knows of a helper call's arguments (`BrowserHelperFacts`). */
+    private get helperFacts(): BrowserHelperFacts {
+        const context = this.context;
+        return {
+            checker: context.checker,
+            sourceFiles: context.sourceFiles(),
+            hostUi: context.options.hostPage?.hostUi,
+            unwrap: (expression) => context.unwrap(expression),
+            libraryGlobal: (expression) => context.libraryGlobal(expression),
+            valueSymbol: (identifier) =>
+                context.symbols.valueSymbol(identifier),
+            importedName: (identifier) =>
+                context.symbols.importedName(identifier),
+            isCanvasElement: (expression) =>
+                context.isCanvasElement(expression),
+            holdsNativeState: (argument) => {
+                if (context.isNativeUiValueExpression(argument)) return true;
+                const value = context.unwrap(argument);
                 const type = ts.isIdentifier(value)
-                    ? this.context.bindings.lookupOptional(value)?.dataType
+                    ? context.bindings.lookupOptional(value)?.dataType
                     : undefined;
                 return (
                     type?.kind === "event-target" ||
@@ -784,122 +772,26 @@ export class BrowserErasure {
                         type.element.kind === "handle" &&
                         type.element.handle === "ui-element")
                 );
-            })
-        )
-            return false;
-        const callee = this.context.unwrap(call.expression);
-        if (
-            namedMember(this.context.checker, callee) &&
-            this.isBrowserOnlyNullableClassFactoryCall(call)
-        ) {
-            return true;
-        }
-        if (!ts.isIdentifier(callee)) return false;
-        const declaration = this.context.symbols
-            .valueSymbol(callee)
-            ?.declarations?.find(ts.isFunctionDeclaration);
-        if (!declaration?.body) return false;
-        const resultType = this.context.checker.getTypeAtLocation(call);
-        // An async browser setup helper exposes `Promise<void>` at the call
-        // site, but its observable result after the surrounding `await` is
-        // still void. Inspect the promised value rather than rejecting the
-        // Promise object's own `then`/`catch` surface as native application
-        // data.
-        const observableResult =
-            this.context.checker.getAwaitedType(resultType) ?? resultType;
-        if ((observableResult.flags & ts.TypeFlags.Object) !== 0) {
-            const directlyDom =
-                declaredInDomLibrary(observableResult.symbol) ||
-                declaredInDomLibrary(observableResult.aliasSymbol);
-            if (!directlyDom) {
-                const carriesNativeData = observableResult
-                    .getProperties()
-                    .some((property) => {
-                        const declaration =
-                            property.valueDeclaration ??
-                            property.declarations?.[0];
-                        if (!declaration) return false;
-                        const propertyType =
-                            this.context.checker.getTypeOfSymbolAtLocation(
-                                property,
-                                declaration,
-                            );
-                        return (
-                            callSignatures(
-                                this.context.checker,
-                                propertyType,
-                                "exact",
-                            ).length === 0 &&
-                            this.context.dataTypes.fromTsType(
-                                propertyType,
-                                declaration,
-                            ) !== undefined
-                        );
-                    });
-                if (carriesNativeData) {
-                    // A DOM-using helper may still return an application
-                    // record whose native fields are polled later (the
-                    // platformer input controller). Erase its DOM statements
-                    // individually rather than tainting the whole object.
-                    return false;
-                }
-                // A void method signature does not prove its effects are
-                // browser-only. Only the existing whole-body metadata proof
-                // permits erasing an otherwise represented method record.
-                if (
-                    writesOnlyCanvasMetadata &&
-                    observableResult.getProperties().length > 0 &&
-                    observableResult.getProperties().every((property) => {
-                        const site =
-                            property.valueDeclaration ??
-                            property.declarations?.[0];
-                        if (!site) return false;
-                        const signatures = callSignatures(
-                            this.context.checker,
-                            this.context.checker.getTypeOfSymbolAtLocation(
-                                property,
-                                site,
-                            ),
-                            "exact",
-                        );
-                        return (
-                            signatures.length > 0 &&
-                            signatures.every((signature) =>
-                                isVoid(
-                                    this.context.checker.getReturnTypeOfSignature(
-                                        signature,
-                                    ),
-                                ),
-                            )
-                        );
-                    })
-                )
-                    return true;
-            }
-        }
-        const hasBrowserInput = call.arguments.some((argument) => {
-            if (!this.isBrowserOnlyExpression(argument)) return false;
-            const value = this.evaluateBrowserValue(argument);
-            // A query-resolved primitive is ordinary input to a helper,
-            // including helpers in modules with no Babylon imports.
-            return (
-                !value ||
-                (!isPrimitiveBrowserValue(value) &&
-                    value.kind !== "search-params")
-            );
-        });
-        const returnsVoid = isVoid(observableResult);
-        if (
-            !hasBrowserInput ||
-            (!returnsVoid &&
-                !call.arguments.every((argument) =>
-                    this.isBrowserHelperArgument(argument),
-                ))
-        ) {
-            return false;
-        }
-        const source = declaration.getSourceFile();
-        return this.isBrowserUtilitySource(source);
+            },
+            isNativeData: (type, declaration) =>
+                context.dataTypes.fromTsType(type, declaration) !== undefined,
+            isBrowserInput: (argument) => {
+                if (!this.isBrowserOnlyExpression(argument)) return false;
+                const value = this.evaluateBrowserValue(argument);
+                // A query-resolved primitive is ordinary input to a helper,
+                // including helpers in modules with no Babylon imports.
+                return (
+                    !value ||
+                    (!isPrimitiveBrowserValue(value) &&
+                        value.kind !== "search-params")
+                );
+            },
+            isHelperArgument: (argument) =>
+                this.isBrowserHelperArgument(argument),
+            isNullableClassFactoryCall: (call) =>
+                this.isBrowserOnlyNullableClassFactoryCall(call),
+            utilitySources: this.browserUtilitySources,
+        };
     }
 
     /**
@@ -1009,24 +901,7 @@ export class BrowserErasure {
     }
 
     private isBrowserUtilitySource(source: ts.SourceFile): boolean {
-        const cached = this.browserUtilitySources.get(source);
-        if (cached !== undefined) return cached;
-        let reachesBabylon = false;
-        const visit = (root: ts.Node): void =>
-            forEachAnalysisNode(root, (node) => {
-                if (reachesBabylon) return "skip";
-                if (
-                    ts.isIdentifier(node) &&
-                    this.context.symbols.importedName(node) !== undefined
-                ) {
-                    reachesBabylon = true;
-                    return "skip";
-                }
-            });
-        visit(source);
-        const browserOnly = !reachesBabylon;
-        this.browserUtilitySources.set(source, browserOnly);
-        return browserOnly;
+        return isBrowserUtilitySource(this.helperFacts, source);
     }
 
     private isBrowserHelperArgument(expression: ts.Expression): boolean {
