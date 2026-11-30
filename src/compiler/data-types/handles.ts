@@ -330,6 +330,10 @@ const resourceValues = {
         cppType: "bbl::LightGizmoHandle",
         pinnedType: "LightGizmo",
     },
+    "effect-renderer": {
+        cppType: "bbl::EffectRendererHandle",
+        pinnedType: "EffectRenderer",
+    },
     "asset-root": { cppType: "bbl::AssetHandle" },
     "frame-graph": { cppType: "bbl::Scene", pinnedType: "FrameGraph" },
 } as const satisfies Record<

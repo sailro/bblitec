@@ -61,8 +61,8 @@ export interface IrCompilation {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
-    /** The functions the engine reach walked as frame callbacks. */
-    readonly frameCallbacks: ReadonlySet<IrFunction>;
+    /** The functions the engine reach walked as callbacks the engine calls. */
+    readonly callbacks: ReadonlySet<IrFunction>;
     /** The functions only prepared arguments reach, which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
 }
@@ -74,7 +74,7 @@ export interface IrCompilation {
  * pipeline does not lower yet reads (`location.search`, `import.meta`),
  * refusing at its site. Any other option refuses.
  */
-const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
+export const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
     "fileName",
     "title",
     "width",
@@ -159,7 +159,7 @@ function lowerIr(
         inputs: localFiles,
         options: resolved,
         prepared: reach.prepared,
-        frameCallbacks: reach.frameCallbacks,
+        callbacks: reach.callbacks,
         preparedCalls: reach.preparedCalls,
         absorbed: reach.absorbed,
     };
@@ -317,7 +317,7 @@ function engineProgram(
                     height: window.height,
                     engine: engineCpp,
                     prepared: lowered.prepared,
-                    frameCallbacks: lowered.frameCallbacks,
+                    callbacks: lowered.callbacks,
                     preparedCalls: lowered.preparedCalls,
                 },
                 lowered.storage,

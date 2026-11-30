@@ -351,3 +351,94 @@ test("looks an element up by id as the element or null, held boxed", () => {
             ),
     );
 });
+
+test("queries the document and elements by literal selectors as retained queries parse them", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const panel = document.createElement("div");
+    const first = document.querySelector(".card > span");
+    const inner = panel.querySelector("[data-x='1']");
+    const near = panel.closest("section");
+    console.log(panel.matches(".open"), first, inner, near);`),
+        { fileName: "dom-queries.ts" },
+    );
+    for (const pattern of [
+        /bbl::ir::Value \w+first = bbl::ir::nullable_engine\(bbl::ui_query_element\(\w+, \{\}, \{\{\{bbl::UiSelectorRelation::/,
+        /bbl::ir::Value \w+inner = bbl::ir::nullable_engine\(bbl::ui_query_element\(\w+, \w+panel, \{/,
+        /bbl::ui_query_element\(\w+, \w+panel, \{[^;]*"section"[^;]*, bbl::UiQueryMode::Closest\)/,
+        /bbl::ui_matches_element\(\w+, \w+panel, \{[^;]*"open"/,
+    ])
+        assert.match(cpp, pattern);
+    assert.throws(
+        () =>
+            compileIrSource(
+                engineProgram(`    const selector: string = String(".x");
+    console.log(document.querySelector(selector));`),
+                { fileName: "dom-query-runtime.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "A query selector generation does not know is not spelled yet.",
+            ),
+    );
+});
+
+test("removes a node, or a parent's child, as the entry compiler does", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const list = document.createElement("ul");
+    const item = document.createElement("li");
+    list.appendChild(item);
+    list.removeChild(item);
+    item.remove();`),
+        { fileName: "dom-removal.ts" },
+    );
+    assert.match(cpp, /bbl::ui_remove_child\(\w+, \w+list, \w+item\)/);
+    assert.match(cpp, /bbl::ui_remove\(\w+, \w+item\)/);
+});
+
+test("the window's timers are the IR's timers", (t) => {
+    const { cpp } = compileIrSource(
+        `const cancelled = window.setTimeout(() => console.log("cancelled"), 0);
+window.clearTimeout(cancelled);
+window.setTimeout(() => console.log("ran"), 0);
+`,
+        { fileName: "window-timers.ts" },
+    );
+    assert.match(cpp, /bbl::ir::set_timer\(/);
+    return t.test("runs natively", { skip: !native }, () => {
+        runGeneratedProgram(native!, "ir-browser/window-timers", cpp, {
+            expectedOutput: "ran\n",
+            flags: OBSERVE_CONSOLE_FLAGS,
+        });
+    });
+});
+
+test("appends to the document's body, and spread nodes in order", () => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(`    const items = [document.createElement("li"), document.createElement("li")];
+    const list = document.createElement("ul");
+    list.append("items: ", ...items);
+    document.body.appendChild(list);`),
+        { fileName: "dom-body.ts" },
+    );
+    for (const pattern of [
+        /for \(const auto& node : .*\) \{ if \(const auto\* text = node\.get_if<std::string>\(\)\) bbl::ui_append_text\(\w+, parent, \*text\); else static_cast<void>\(bbl::ui_append_child\(\w+, parent, bbl::ir::unbox_engine<bbl::UiElementHandle>\(node, "a DOM node"\)\)\); \} \}\(\w+list\)/,
+        /bbl::ui_append_child\(\w+, bbl::ui_document_root\(\w+, bbl::UiDocumentPart::Body\), \w+list\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("ui:rml"));
+});
+
+test("queries every element a literal selector matches, as an array of them boxed", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const panel = document.createElement("div");
+    for (const card of document.querySelectorAll(".card")) card.remove();
+    console.log(panel.querySelectorAll("span").length);`),
+        { fileName: "dom-query-all.ts" },
+    );
+    for (const pattern of [
+        /bbl::ir::engine_array\(bbl::ui_query_elements\(\w+, \{\}, \{/,
+        /bbl::ir::engine_array\(bbl::ui_query_elements\(\w+, \w+panel, \{/,
+    ])
+        assert.match(cpp, pattern);
+});

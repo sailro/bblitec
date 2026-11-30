@@ -25,6 +25,8 @@ import {
     symbolPropertyKey,
     accessedPropertySymbol,
     aliasChain,
+    isPhysicsEngineModuleImport,
+    physicsEngineModulePackage,
     declarationInDefaultLibrary,
     declaredInDefaultLibrary,
     declaredSymbol,
@@ -360,6 +362,13 @@ class Frontend {
     private importedModule(
         specifier: ts.Expression,
     ): ts.SourceFile | undefined {
+        // The physics engine module is the browser's solver, which a native
+        // build does not load: nothing of it runs (`isPhysicsEngineModuleImport`).
+        if (
+            ts.isStringLiteral(specifier) &&
+            specifier.text === physicsEngineModulePackage
+        )
+            return undefined;
         const module = declaredSymbol(
             this.checker,
             specifier,
@@ -2294,6 +2303,10 @@ class Frontend {
             });
         }
         if (ts.isAwaitExpression(node)) {
+            // The physics engine module's load reaches nothing, its await
+            // included: no event loop is needed for it.
+            if (this.physicsEngineModuleCall(node.expression))
+                return this.expression(node.expression);
             if (this.current.ir.declaration.kind === ts.SyntaxKind.SourceFile)
                 this.current.ir.async = true;
             return this.at(node, {
@@ -2842,6 +2855,10 @@ class Frontend {
         }
         if (callee.kind === ts.SyntaxKind.ImportKeyword)
             this.fail(node, "a dynamic import");
+        // `HavokPhysics(...)`: a native build reaches its solver through the
+        // PAL, so the call reaches nothing and its value is undefined.
+        if (this.physicsEngineModuleCall(node))
+            return this.constant(node, undefined);
         const target = this.callee(node, callee);
         return this.at(node, {
             kind: "call",
@@ -2849,6 +2866,17 @@ class Frontend {
             arguments: this.arguments(node.arguments),
             optional: target.optional,
         });
+    }
+
+    /** Whether an expression calls the physics engine module's import (`isPhysicsEngineModuleImport`). */
+    private physicsEngineModuleCall(node: ts.Expression): boolean {
+        const call = unwrapExpression(node);
+        if (!ts.isCallExpression(call)) return false;
+        const callee = unwrapExpression(call.expression);
+        return (
+            ts.isIdentifier(callee) &&
+            isPhysicsEngineModuleImport(this.checker, callee)
+        );
     }
 
     /**

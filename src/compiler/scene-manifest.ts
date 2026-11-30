@@ -112,7 +112,7 @@ interface SsaoTaskReach {
 }
 
 /** How many composition records existed when a caller started to watch. */
-interface CompositionMark {
+export interface CompositionMark {
     meshes: number;
     materials: number;
     shaders: number;

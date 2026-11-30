@@ -822,6 +822,15 @@ template <typename T> [[nodiscard]] Value nullable_engine(const js::Nullable<T>&
     return value.has_value() ? box_engine(*value) : Value(Null{});
 }
 
+/** A native list of engine handles (`ui_query_elements`'s) as an array of boxed engine objects. */
+template <typename Handles> [[nodiscard]] Value engine_array(const Handles& handles) {
+    Array<Value> values;
+    values.reserve(handles.size());
+    for (const auto& handle : handles)
+        values.push_back(box_engine(handle));
+    return Value(std::move(values));
+}
+
 /** The engine object a dynamic place holds, as its handle of a `T`; a TypeError for another value. */
 template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const char* kind) {
     if (const auto* object = value.get_if<EngineObject>())

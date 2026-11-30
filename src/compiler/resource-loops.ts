@@ -1,5 +1,9 @@
 import { EmissionSet, EmissionMap } from "./emission-transaction.js";
 import {
+    runtimeProfileConstructionIntrinsics,
+    runtimeProfileMeshFactories as meshFactories,
+} from "./runtime-construction.js";
+import {
     firstNodeFrom,
     someAnalysisNode,
     sourceFileNodes,
@@ -1152,36 +1156,6 @@ export interface ParameterizedResourceLoop {
 }
 
 export type ResourceLoop = ts.ForStatement | ts.ForOfStatement;
-
-// These factories record only an attribute shape and emit native construction.
-// Counts that the existing option lowerers require at generation stay invariant;
-// dimensions and transforms remain ordinary runtime numeric expressions.
-const meshFactories: ReadonlyMap<string, readonly string[]> = new EmissionMap([
-    ["createBox", []],
-    ["createPlane", []],
-    ["createGround", ["subdivisions"]],
-    ["createSphere", ["segments"]],
-    ["createTorus", ["tessellation"]],
-    ["createTorusKnot", []],
-]);
-/** These native factories have a closed call-site profile, not a baked body. */
-export const runtimeProfileConstructionIntrinsics: ReadonlySet<string> =
-    new EmissionSet([
-        ...meshFactories.keys(),
-        "createMeshFromData",
-        // A line system is a data mesh over its line material.
-        "createLineSystem",
-        "createLines",
-        "cloneTransformNode",
-        "createStandardMaterial",
-        "createPbrMaterial",
-        "createShaderMaterial",
-        // A shader or standard material's no-color view is created from its
-        // source alone; a PBR view keeps a generation-known record.
-        "createShaderNoColorMaterialView",
-        "createStandardNoColorMaterialView",
-        "parseNodeMaterialFromSnippet",
-    ]);
 
 function runtimeProfileCall(
     context: ResourceLoopContext,
