@@ -26,6 +26,7 @@ import {
     lightSetter,
     lightSetterCpp,
     materialColorArray,
+    gltfAnimationSpeedRatioCpp,
     materialColorArrayCpp,
     recordNameStoreCpp,
     standardDiffuseTexture,
@@ -457,6 +458,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return `bbl::${standardDiffuseTexture(storage).setter}(${options.engine}, ${object.cpp}, ${storedDiffuseOperand(storage, `bbl::StoredTexture{${value.cpp}}`)});`;
             }
             // A handle the native place holds, of the kind it fixes.
+            // A glTF group's speed ratio (the reach refuses a property group's).
+            if (object.handle === "animation-group" && name === "speedRatio")
+                return `${gltfAnimationSpeedRatioCpp(
+                    options.engine,
+                    object.cpp,
+                    spellArgument(
+                        { kind: "number", precision: "double" },
+                        value,
+                        name,
+                    ),
+                )};`;
             if (object.handle === "scene" && name === "camera")
                 return sceneCameraAssignmentCpp(
                     object.cpp,

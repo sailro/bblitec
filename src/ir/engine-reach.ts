@@ -114,6 +114,7 @@ import {
 } from "../compiler/intrinsics/engine-options.js";
 import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
 import {
+    GLTF_GROUP_SPEED_RATIO_FEATURES,
     materialValueFamily,
     recordMaterialFieldStore,
     recordReceiveShadowsStore,
@@ -2375,10 +2376,19 @@ export function engineReach(
     // each program function's callers.
     const callers = new Map<IrFunction, IrFunction[]>();
     const referenced = new Set<IrFunction>();
+    const speedRatioStores: (IrExpression & { kind: "assign" })[] = [];
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             if (engineCallName(expression) === "createPropertyAnimationGroup")
                 propertyGroups = true;
+            if (
+                expression.kind === "assign" &&
+                expression.target.kind === "property" &&
+                expression.target.name === "speedRatio" &&
+                pinnedHandleKind(expression.target.object.type) ===
+                    "animation-group"
+            )
+                speedRatioStores.push(expression);
             if (expression.kind === "closure")
                 referenced.add(expression.function);
             if (
@@ -2401,6 +2411,28 @@ export function engineReach(
                 [])
                 reachFeature(feature, expression.node);
         });
+    // A glTF group's speed ratio, wherever it is stored (the writer runs
+    // at run time): a property group's is its manager's, which the reach
+    // does not tell apart by its pinned type.
+    for (const stored of speedRatioStores)
+        refusalUnit(
+            undefined,
+            () => {
+                if (stored.operator !== undefined)
+                    refuse(
+                        stored.node,
+                        "Compound assignment is not supported for speedRatio.",
+                    );
+                if (propertyGroups)
+                    refuse(
+                        stored.node,
+                        "speedRatio in a program with property animation groups is not reached yet.",
+                    );
+                for (const feature of GLTF_GROUP_SPEED_RATIO_FEATURES)
+                    reachFeature(feature, stored.node);
+            },
+            () => undefined,
+        );
     /** Whether the program calls `fn` at one site, and takes it as a value nowhere. */
     const calledOnce = (fn: IrFunction): boolean =>
         callers.get(fn)?.length === 1 && !referenced.has(fn);

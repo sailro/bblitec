@@ -119,6 +119,24 @@ const MATERIAL_COLOR_ARRAYS: ReadonlyMap<
     ]),
 );
 
+/** The features a glTF animation group's `speedRatio` store reaches. */
+export const GLTF_GROUP_SPEED_RATIO_FEATURES = [
+    "animation:gltf-groups",
+    "animation:gltf-group-speed",
+] as const satisfies readonly Feature[];
+
+/**
+ * `group.speedRatio = ratio` on a glTF animation group: the writer that
+ * pushes it onto the group's controller, whose tick scales its delta by it.
+ */
+export function gltfAnimationSpeedRatioCpp(
+    engine: string,
+    group: string,
+    ratio: string,
+): string {
+    return `bbl::set_animation_speed_ratio(${engine}, ${group}, ${ratio})`;
+}
+
 /** A material colour the record keeps as a whole numeric array, or undefined. */
 export function materialColorArray(
     property: string,
@@ -2197,14 +2215,15 @@ export function emitPropertyAssignment(
             return;
         }
         requireGltfGroupSource(context, group, left, "speedRatio");
-        context.reachFeature("animation:gltf-groups", left);
-        context.reachFeature("animation:gltf-group-speed", left);
+        for (const feature of GLTF_GROUP_SPEED_RATIO_FEATURES)
+            context.reachFeature(feature, left);
         context.emit({
             kind: "expression",
-            code: `bbl::set_animation_speed_ratio(${context.requireEngine(
-                group,
-                expression,
-            )}, ${group.cpp}, ${context.compileNumber(expression.right, "double")});`,
+            code: `${gltfAnimationSpeedRatioCpp(
+                context.requireEngine(group, expression),
+                group.cpp,
+                context.compileNumber(expression.right, "double"),
+            )};`,
         });
         return;
     }

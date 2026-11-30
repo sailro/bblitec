@@ -1385,6 +1385,55 @@ main().catch(console.error);
         assert.match(cpp, pattern);
 });
 
+test("stores a glTF group's speed ratio through its writer, refusing where the program has property groups", () => {
+    const source = (body: string, extra = "") =>
+        `import { addToScene, createEngine, createSceneContext, loadGltf, registerScene, startEngine${extra} } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, await loadGltf(engine, "https://example.com/model.glb"));
+${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source(
+            "    for (const g of scene.animationGroups) g.speedRatio = 0.5;",
+        ),
+        { fileName: "speed-ratio.ts" },
+    );
+    assert.match(cpp, /bbl::set_animation_speed_ratio\(\w+, \w+, 0\.5\);/);
+    for (const feature of [
+        "animation:gltf-groups",
+        "animation:gltf-group-speed",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    for (const [body, extra, detail] of [
+        [
+            "    for (const g of scene.animationGroups) g.speedRatio *= 2;",
+            "",
+            "Compound assignment is not supported for speedRatio.",
+        ],
+        [
+            `    createPropertyAnimationGroup(scene, "group");
+    for (const g of scene.animationGroups) g.speedRatio = 0.5;`,
+            ", createPropertyAnimationGroup",
+            "speedRatio in a program with property animation groups is not reached yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(body, extra), {
+                    fileName: "speed-ratio.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
+});
+
 test("reaches what a helper called out of run order returns, through a local closure", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createCylinder, createEngine, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
