@@ -482,9 +482,14 @@ void set_effect_texture(
     EffectWrapperHandle effect,
     const EffectBindingKey& key,
     const StoredTexture& texture) {
-    // A render-target facade that passed through plain data keeps its owner.
+    // A render-target or solid texture facade that passed through plain
+    // data keeps its source.
     if (const auto* target = stored_render_texture(texture)) {
         set_effect_texture(engine, effect, key, *target);
+        return;
+    }
+    if (const auto* solid = stored_solid_texture(texture)) {
+        set_effect_texture(engine, effect, key, *solid);
         return;
     }
     const auto* pixels = std::get_if<PixelsTexture>(&texture);

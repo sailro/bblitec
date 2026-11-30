@@ -162,7 +162,13 @@ import {
     isNativeWorkerExpression,
     isRuntimeLocationMember,
 } from "./compiler/workers.js";
-import { compileCanvasValue, emitCanvasAssignment } from "./compiler/canvas.js";
+import {
+    canvasSizeAxis,
+    canvasSizeCpp,
+    compileCanvasValue,
+    emitCanvasAssignment,
+    type CanvasSizeProperty,
+} from "./compiler/canvas.js";
 import {
     compileWindowIdentity,
     emitWindowLocationAssignment,
@@ -494,18 +500,6 @@ export type {
     PostProcessTaskManifest,
 } from "./compiler/types.js";
 
-/**
- * A canvas size read, and which of the engine's two dimensions answers it.
- *
- * `clientWidth`/`clientHeight` are the logical window box rather than the
- * backing store, and the pin reads both: pointer mapping scales a client
- * coordinate by `backingWidth / clientWidth`. The PAL retains both sizes so
- * Windows display scaling and interactive resize keep that ratio faithful.
- */
-interface CanvasSizeProperty {
-    axis: "width" | "height";
-    client: boolean;
-}
 interface ResourceConstructionCheckpoint {
     state: ResourceConstructionState;
     callbackDepth: number;
@@ -527,13 +521,6 @@ function resourceConstructionStatesEqual(
         )
     );
 }
-
-const CANVAS_SIZE_AXES = new EmissionMap<string, CanvasSizeProperty>([
-    ["width", { axis: "width", client: false }],
-    ["height", { axis: "height", client: false }],
-    ["clientWidth", { axis: "width", client: true }],
-    ["clientHeight", { axis: "height", client: true }],
-]);
 
 /**
  * The resources a nullable name holds as optional native storage beyond the
@@ -10828,7 +10815,7 @@ class Compiler implements LoweringServices {
         if (!ts.isPropertyAccessExpression(unwrapped)) {
             return undefined;
         }
-        const axis = CANVAS_SIZE_AXES.get(unwrapped.name.text);
+        const axis = canvasSizeAxis(unwrapped.name.text);
         if (!axis) {
             return undefined;
         }
@@ -10853,7 +10840,7 @@ class Compiler implements LoweringServices {
         if (
             !this.defaultEngineCpp &&
             ts.isPropertyAccessExpression(unwrapped) &&
-            CANVAS_SIZE_AXES.has(unwrapped.name.text)
+            canvasSizeAxis(unwrapped.name.text)
         ) {
             const owner = this.browserErasure.evaluateBrowserValue(
                 unwrapped.expression,
@@ -10866,11 +10853,10 @@ class Compiler implements LoweringServices {
         return property
             ? {
                   kind: "number",
-                  cpp: property.client
-                      ? `${this.requireDefaultEngine(expression)}.canvas_client_${property.axis}`
-                      : `static_cast<double>(${this.requireDefaultEngine(
-                            expression,
-                        )}.options.${property.axis})`,
+                  cpp: canvasSizeCpp(
+                      this.requireDefaultEngine(expression),
+                      property,
+                  ),
                   dataType: { kind: "number" },
               }
             : undefined;

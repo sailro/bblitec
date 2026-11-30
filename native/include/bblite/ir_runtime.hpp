@@ -1103,6 +1103,33 @@ template <typename... Args> struct ProgramCallback {
     return ProgramCallback<>{std::move(function)};
 }
 
+/**
+ * A DOM listener (`addEventListener`'s): the program's function, which
+ * emission admits only where it declares no parameter, so it is called
+ * without its event.
+ */
+template <typename Event> struct EventListenerCallback {
+    Value function;
+    void operator()(const Event&) const {
+        static_cast<void>(call(function, Value(), Array<Value>{}));
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
+};
+
+/** `listener` as a DOM family's callback (`EventListenerCallback`). */
+template <typename Event>
+[[nodiscard]] js::Callback<void(const Event&)> event_listener(Value listener) {
+    return js::Callback<void(const Event&)>(EventListenerCallback<Event>{std::move(listener)});
+}
+
+/** A DOM listener's identity, its function's: a second addition of it is a duplicate. */
+[[nodiscard]] inline std::size_t listener_identity(const Value& listener) {
+    const auto* function = listener.get_if<Function>();
+    if (!function)
+        throw Unsupported("A DOM listener that is no function is not represented.");
+    return function->identity();
+}
+
 /** The function value a read of a class method yields: one per method, so it keeps one identity. */
 [[nodiscard]] inline Value method_value(const Method& method) {
     static std::map<const Method*, Value> made;

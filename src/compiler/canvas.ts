@@ -100,6 +100,41 @@ export function readMediaQueryProperty(
     };
 }
 
+/**
+ * A canvas size read, and which of the engine's two dimensions answers it.
+ *
+ * `clientWidth`/`clientHeight` are the logical window box rather than the
+ * backing store, and the pin reads both: pointer mapping scales a client
+ * coordinate by `backingWidth / clientWidth`. The PAL retains both sizes so
+ * Windows display scaling and interactive resize keep that ratio faithful.
+ */
+export interface CanvasSizeProperty {
+    readonly axis: "width" | "height";
+    readonly client: boolean;
+}
+
+const CANVAS_SIZE_AXES: ReadonlyMap<string, CanvasSizeProperty> = new Map([
+    ["width", { axis: "width", client: false }],
+    ["height", { axis: "height", client: false }],
+    ["clientWidth", { axis: "width", client: true }],
+    ["clientHeight", { axis: "height", client: true }],
+]);
+
+/** The engine dimension a read of the surface canvas's `name` answers; undefined for another property. */
+export function canvasSizeAxis(name: string): CanvasSizeProperty | undefined {
+    return CANVAS_SIZE_AXES.get(name);
+}
+
+/** A read of the surface canvas's size over `engine`: its client box or its backing extent, as a double. */
+export function canvasSizeCpp(
+    engine: string,
+    property: CanvasSizeProperty,
+): string {
+    return property.client
+        ? `${engine}.canvas_client_${property.axis}`
+        : `static_cast<double>(${engine}.options.${property.axis})`;
+}
+
 /** The window size dimension `innerWidth` or `innerHeight` reads, bare or as a member of the global object. */
 export function windowViewportDimension(
     context: Pick<LoweringServices, "libraryGlobal">,
@@ -143,7 +178,10 @@ export function windowViewportValue(
     if (!context.options.workers)
         return {
             kind: "number",
-            cpp: `static_cast<double>(${context.requireDefaultEngine(node)}.options.${dimension})`,
+            cpp: canvasSizeCpp(context.requireDefaultEngine(node), {
+                axis: dimension,
+                client: false,
+            }),
             dataType: { kind: "number" },
         };
     requireWindowHost(context, node);

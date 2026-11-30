@@ -216,6 +216,17 @@ const PROTOTYPE_VIEWS: ReadonlyMap<string, string> = new Map([
     ["ReadonlySet", "Set"],
 ]);
 
+/**
+ * The methods EventTarget declares, which the DOM's interfaces declare
+ * again only to type their event maps: a call runs
+ * `EventTarget.prototype.addEventListener` whichever declares its overload.
+ */
+const EVENT_TARGET_METHODS: ReadonlySet<string> = new Set([
+    "addEventListener",
+    "removeEventListener",
+    "dispatchEvent",
+]);
+
 /** Each syntax kind's own name, for the refusal of a construct the frontend has no rule for. */
 const SYNTAX_KIND_NAMES: ReadonlyMap<number, string> = (() => {
     const names = new Map<number, string>();
@@ -3211,6 +3222,8 @@ class Frontend {
                 "a library constructor's member called on a value",
                 `${interfaceName}.${name}`,
             );
+        if (EVENT_TARGET_METHODS.has(name))
+            return `EventTarget.prototype.${name}`;
         return `${PROTOTYPE_VIEWS.get(interfaceName) ?? interfaceName}.prototype.${name}`;
     }
 

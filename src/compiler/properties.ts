@@ -503,6 +503,20 @@ export function fieldLocation(
 }
 
 /**
+ * Whether a rule claims `owner.property` as a barrier (`barrier`): a
+ * property that reads and produces nothing, which an await waits on.
+ */
+export function isBarrierProperty(owner: string, property: string): boolean {
+    return propertyRules.some(
+        (rule) =>
+            rule.owner === owner &&
+            rule.property === property &&
+            "barrier" in rule &&
+            rule.barrier === true,
+    );
+}
+
+/**
  * The engine's counter `engine.property` (`drawCallCount`) read as a
  * JavaScript number, for an engine held as `engineCpp`; undefined for
  * another property. Both pipelines read the engine's counters through it.

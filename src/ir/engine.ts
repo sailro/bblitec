@@ -20,6 +20,7 @@ import {
     pinnedConstantProperty,
 } from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
+import { canvasSizeAxis } from "../compiler/canvas.js";
 import {
     implicitEngineCanvasIds,
     type PrimaryCanvasContext,
@@ -53,11 +54,16 @@ import { refuse, refusalUnit } from "./refusal.js";
  *   becomes a synchronous `main()`; its exceptions reach the native
  *   uncaught-error report, the handler's job in the browser.
  * - The canvas a program finds is the PAL surface: an engine operation's
- *   canvas argument becomes `undefined`, its `dataset` instrumentation
- *   writes are erased, and so is the canvas itself, and the timings
+ *   canvas argument becomes `undefined`, its `dataset` writes are erased
+ *   where they write instrumentation or the program reads none back, and
+ *   so is the canvas itself, and the timings
  *   (`performance.now()`), once nothing else reads them. A realm
  *   program's canvas is the window document's primary canvas instead:
- *   `createEngine` keeps it, and so do its `dataset` writes.
+ *   `createEngine` keeps it, and so do its `dataset` writes. Outside a
+ *   realm, the canvas an engine operation takes as its surface, and a
+ *   parameter every call site passes it to, is the surface itself
+ *   (`EngineFacts.surfaceCanvases`): the parameter and its arguments go,
+ *   its lookup is erased, and its size reads are the engine's.
  * - A module-relative asset helper's call against the module's own URL
  *   (`demoAssetUrl("./model.glb", import.meta.url)`), its path known,
  *   is the package path the entry compiler folds it to.
@@ -102,6 +108,13 @@ export interface EngineFacts {
      * refuses.
      */
     readonly engineLocal: IrLocal | undefined;
+    /**
+     * Outside a realm, the canvases that are the engine's surface
+     * (`surfaceCanvasLocals`): no storage holds one, and a read of its
+     * size is the engine's (`canvasSizeAxis`), as the entry compiler
+     * reads it.
+     */
+    readonly surfaceCanvases: ReadonlySet<IrLocal>;
 }
 
 /** Whether the program holds a DOM element (a retained UI element) anywhere. */
@@ -128,7 +141,10 @@ export function engineStage(
         });
     // A page without an engine runs on the window's document: as the entry
     // compiler's, a program holding one of its elements is a realm program.
-    if (!engine)
+    // What generation reads of its locals (a created element's tag, a
+    // style sheet's text) is their initializers.
+    if (!engine) {
+        recordLocalInitializers(program);
         return {
             engine,
             entryWrapper: undefined,
@@ -138,7 +154,9 @@ export function engineStage(
             primaryCanvasIds: [],
             canvasReadyGate: false,
             engineLocal: undefined,
+            surfaceCanvases: new Set(),
         };
+    }
     if (search !== undefined) foldPageSearch(program, search);
     foldPinnedConstants(program, checker);
     // A top-level await settles in the entry itself.
@@ -156,6 +174,17 @@ export function engineStage(
     pruneSettledBranches(program);
     const realm = program.functions.some((fn) => fn.async);
     const canvases = canvasLocals(program);
+    const surfaces = realm
+        ? new Set<IrLocal>()
+        : surfaceCanvasLocals(program, canvases);
+    if (dropSurfaceParameters(program, surfaces))
+        recordLocalInitializers(program);
+    const erasedHost = eraseBrowserHost(
+        program,
+        checker,
+        realm,
+        new Set([...canvases, ...surfaces]),
+    );
     return {
         engine,
         entryWrapper: wrapper?.function,
@@ -163,7 +192,8 @@ export function engineStage(
         settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
         erasedBrowser: [
             ...program.erasedBrowser,
-            ...eraseBrowserHost(program, checker, realm, canvases),
+            ...erasedHost,
+            ...eraseSurfaceCanvases(program, surfaces),
         ],
         primaryCanvasIds: realm
             ? implicitEngineCanvasIds(canvas, new Set(), (message) =>
@@ -172,6 +202,7 @@ export function engineStage(
             : [],
         canvasReadyGate: realm && writesCanvasReady(program, canvases),
         engineLocal: engineLocal(program),
+        surfaceCanvases: surfaces,
     };
 }
 
@@ -240,10 +271,8 @@ export function withUnrolledCounter<T>(
  */
 const readOnlyRecords = new WeakSet<IrLocal>();
 
-function recordParameterArguments(
-    program: IrProgram,
-    checker: ts.TypeChecker,
-): void {
+/** The call sites of each function the program only calls directly, never taking it as a value. */
+function directCalls(program: IrProgram): Map<IrFunction, IrExpression[]> {
     const calls = new Map<IrFunction, IrExpression[]>();
     const values = new Set<IrFunction>();
     for (const fn of program.functions)
@@ -258,9 +287,17 @@ function recordParameterArguments(
                 calls.set(expression.callee.function, list);
             }
         });
-    for (const [fn, list] of calls) {
+    for (const fn of values) calls.delete(fn);
+    return calls;
+}
+
+function recordParameterArguments(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    for (const [fn, list] of directCalls(program)) {
         const declaration = fn.declaration;
-        if (values.has(fn) || !isEffectFunction(declaration)) continue;
+        if (!isEffectFunction(declaration)) continue;
         fn.parameters.forEach((parameter, index) => {
             const source = declaration.parameters[index];
             if (
@@ -1303,13 +1340,18 @@ function eraseBrowserHost(
 ): ts.Node[] {
     if (canvases.size === 0) return [];
     const expandoReads = globalExpandoReads(program);
+    const datasetRead = readsCanvasDataset(program, canvases);
     const erased: ts.Node[] = [];
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind === "expression") {
                 if (
                     (!realm &&
-                        isInstrumentationWrite(statement.value, canvases)) ||
+                        isInstrumentationWrite(
+                            statement.value,
+                            canvases,
+                            datasetRead,
+                        )) ||
                     isUnreadGlobalExpando(statement.value, expandoReads)
                 ) {
                     erased.push(statement.value.node);
@@ -1361,6 +1403,169 @@ function eraseBrowserHost(
     }
     for (const fn of program.functions) {
         const kept = fn.captures.filter((local) => !gone.has(local));
+        fn.captures.splice(0, fn.captures.length, ...kept);
+    }
+    return erased;
+}
+
+/**
+ * The canvases that are the engine's surface (`EngineFacts.surfaceCanvases`):
+ * the canvas locals, never reassigned, an engine operation takes as its
+ * surface (`createEngine`'s, `attachControl`'s), and the parameters, never
+ * reassigned, of a function the program only calls directly, every call
+ * site passing one of them (`directCalls`).
+ */
+function surfaceCanvasLocals(
+    program: IrProgram,
+    canvases: ReadonlySet<IrLocal>,
+): Set<IrLocal> {
+    const surfaces = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const name = engineCallName(expression);
+            const operation =
+                name === undefined ? undefined : engineOperation(name);
+            if (!operation || expression.kind !== "call") return;
+            expression.arguments.forEach((argument, index) => {
+                const read = unview(argument.value);
+                if (
+                    operation.parameters[index]?.kind === "surface" &&
+                    !argument.spread &&
+                    read.kind === "local" &&
+                    canvases.has(read.local) &&
+                    !read.local.reassigned
+                )
+                    surfaces.add(read.local);
+            });
+        });
+    const isSurface = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return read.kind === "local" && surfaces.has(read.local);
+    };
+    const calls = directCalls(program);
+    for (let growing = surfaces.size > 0; growing;) {
+        growing = false;
+        for (const [fn, list] of calls)
+            fn.parameters.forEach((parameter, index) => {
+                if (
+                    surfaces.has(parameter.local) ||
+                    parameter.rest ||
+                    parameter.initializer ||
+                    parameter.local.reassigned
+                )
+                    return;
+                const passed = list.every((call) => {
+                    if (call.kind !== "call") return false;
+                    const preceding = call.arguments.slice(0, index + 1);
+                    const argument = call.arguments[index];
+                    return (
+                        argument !== undefined &&
+                        preceding.every((each) => !each.spread) &&
+                        isSurface(argument.value)
+                    );
+                });
+                if (passed) {
+                    surfaces.add(parameter.local);
+                    growing = true;
+                }
+            });
+    }
+    return surfaces;
+}
+
+/**
+ * Drops the surface canvas parameters (`surfaceCanvasLocals`) and the
+ * argument each call site passes them; whether any went.
+ */
+function dropSurfaceParameters(
+    program: IrProgram,
+    surfaces: ReadonlySet<IrLocal>,
+): boolean {
+    const dropped = new Map<IrFunction, readonly number[]>();
+    for (const fn of program.functions) {
+        const indices = fn.parameters.flatMap((parameter, index) =>
+            surfaces.has(parameter.local) ? [index] : [],
+        );
+        if (indices.length === 0) continue;
+        dropped.set(fn, indices);
+        const kept = fn.parameters.filter(
+            (parameter) => !surfaces.has(parameter.local),
+        );
+        fn.parameters.splice(0, fn.parameters.length, ...kept);
+    }
+    if (dropped.size === 0) return false;
+    // A call rebuilt here is not entered: a call to a dropping function in
+    // its arguments is rebuilt by the next pass, each call once.
+    const rebuilt = new Set<ts.Node>();
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const fn of program.functions)
+            rewriteFunction(fn, (expression) => {
+                if (
+                    expression.kind !== "call" ||
+                    expression.callee.kind !== "function" ||
+                    rebuilt.has(expression.node)
+                )
+                    return undefined;
+                const indices = dropped.get(expression.callee.function);
+                if (!indices) return undefined;
+                rebuilt.add(expression.node);
+                changed = true;
+                return {
+                    ...expression,
+                    arguments: expression.arguments.filter(
+                        (_, index) => !indices.includes(index),
+                    ),
+                };
+            });
+    }
+    return true;
+}
+
+/**
+ * The surface canvases' lookups (`surfaceCanvasLocals`), erased once the
+ * host's erasure ran (`eraseBrowserHost`): what still reads one is a size
+ * read (`canvasSizeAxis`), which emission spells over the engine; any
+ * other use refuses. Returns the erased lookups.
+ */
+function eraseSurfaceCanvases(
+    program: IrProgram,
+    surfaces: ReadonlySet<IrLocal>,
+): ts.Node[] {
+    if (surfaces.size === 0) return [];
+    const sized = new Set<IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind !== "property") return;
+            const owner = unview(expression.object);
+            if (
+                owner.kind === "local" &&
+                surfaces.has(owner.local) &&
+                canvasSizeAxis(expression.name)
+            )
+                sized.add(owner);
+        });
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "local" &&
+                surfaces.has(expression.local) &&
+                !sized.has(expression)
+            )
+                refuse(
+                    expression.node,
+                    "The canvas that is the engine's surface is read here other than as an engine operation's surface, a dataset instrumentation write or its size.",
+                );
+        });
+    const erased: ts.Node[] = [];
+    for (const fn of program.functions) {
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "declare" || !surfaces.has(statement.local))
+                return undefined;
+            if (statement.initializer) erased.push(statement.initializer.node);
+            return null;
+        });
+        const kept = fn.captures.filter((local) => !surfaces.has(local));
         fn.captures.splice(0, fn.captures.length, ...kept);
     }
     return erased;
@@ -1442,13 +1647,38 @@ function canvasDatasetWrites(
 }
 
 /**
- * `canvas.dataset.key = value` or `Object.assign(canvas.dataset, {...})`,
- * its values instrumentation: erased.
+ * Whether the program reads a member of a canvas's dataset back (the
+ * entry compiler's `readsCanvasDataset`): a store is a place, not a read.
+ */
+function readsCanvasDataset(
+    program: IrProgram,
+    canvases: ReadonlySet<IrLocal>,
+): boolean {
+    let read = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "property" &&
+                isCanvasDataset(expression.object, canvases)
+            )
+                read = true;
+        });
+    return read;
+}
+
+/**
+ * `canvas.dataset.key = value` or `Object.assign(canvas.dataset, {...})`:
+ * erased where its values are instrumentation, and, as the entry compiler
+ * erases write-only dataset instrumentation, wherever the program reads no
+ * member of a canvas's dataset back (`datasetRead`).
  */
 function isInstrumentationWrite(
     value: IrExpression,
     canvases: ReadonlySet<IrLocal>,
+    datasetRead: boolean,
 ): boolean {
+    const erasable = (written: IrExpression): boolean =>
+        !datasetRead || isInstrumentation(written);
     if (
         value.kind === "call" &&
         value.callee.kind === "intrinsic" &&
@@ -1460,9 +1690,7 @@ function isInstrumentationWrite(
             target !== undefined &&
             !target.spread &&
             isCanvasDataset(target.value, canvases) &&
-            sources.every(
-                (source) => !source.spread && isInstrumentation(source.value),
-            )
+            sources.every((source) => !source.spread && erasable(source.value))
         );
     }
     if (value.kind !== "assign" || value.operator !== undefined) return false;
@@ -1470,7 +1698,7 @@ function isInstrumentationWrite(
     return (
         target.kind === "property" &&
         isCanvasDataset(target.object, canvases) &&
-        isInstrumentation(value.value)
+        erasable(value.value)
     );
 }
 
