@@ -29,8 +29,10 @@ export interface AdaptationContext extends Pick<
         "reachedShaderPrograms" | "geometryOutputTasks"
     >;
     readonly ui: {
-        readonly uiDegradedStyleProperties: ReadonlySet<string>;
-        readonly uiScopedSheetSelectors: ReadonlySet<string>;
+        readonly styles: {
+            readonly uiDegradedStyleProperties: ReadonlySet<string>;
+            readonly uiScopedSheetSelectors: ReadonlySet<string>;
+        };
     };
 }
 
@@ -1075,8 +1077,10 @@ function appendUiAdaptations(
     adaptations: CompileAdaptation[],
 ): void {
     if (features.includes("ui:rml")) {
-        const degraded = [...context.ui.uiDegradedStyleProperties].sort();
-        const scoped = [...context.ui.uiScopedSheetSelectors].sort();
+        const degraded = [
+            ...context.ui.styles.uiDegradedStyleProperties,
+        ].sort();
+        const scoped = [...context.ui.styles.uiScopedSheetSelectors].sort();
         adaptations.push({
             id: "substituted-ui-runtime",
             category: "platform",

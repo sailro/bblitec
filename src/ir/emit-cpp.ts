@@ -11,6 +11,7 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import ts from "typescript";
+import { canvasSizeAxis, canvasSizeCpp } from "../compiler/canvas.js";
 import {
     isEngineObjectKind,
     type EngineObjectKind,
@@ -63,6 +64,7 @@ import {
 import {
     CANCELS,
     SCHEDULERS,
+    engineAnimationFrameCpp,
     engineCancelCpp,
     engineIntervalCpp,
     engineTimeout,
@@ -824,6 +826,39 @@ class ProgramEmitter {
                 "A host operation before the program's createEngine runs is not spelled.",
             );
         return this.engineReference(engine, scope);
+    }
+
+    /**
+     * A size read of a canvas that is the engine's surface
+     * (`EngineFacts.surfaceCanvases`): the engine's dimension
+     * (`canvasSizeCpp`), as the entry compiler reads it; undefined for
+     * another read.
+     */
+    private surfaceCanvasRead(
+        expression: Extract<IrExpression, { kind: "property" }>,
+        scope: Scope,
+    ): Spelled | undefined {
+        const facts = this.engineProgram?.facts;
+        const owner = unview(expression.object);
+        if (owner.kind !== "local" || !facts?.surfaceCanvases.has(owner.local))
+            return undefined;
+        const property = canvasSizeAxis(expression.name);
+        if (!property || !facts.engineLocal)
+            return refuseEngine(
+                expression.node,
+                `The surface canvas's ${expression.name} is not spelled.`,
+            );
+        return {
+            cpp: canvasSizeCpp(
+                this.hostEngineReference(
+                    facts.engineLocal,
+                    scope,
+                    expression.node,
+                ),
+                property,
+            ),
+            held: "number",
+        };
     }
 
     /**
@@ -2676,6 +2711,8 @@ class ProgramEmitter {
                         cpp: this.localName(field),
                         held: this.localHeld(field),
                     };
+                const surface = this.surfaceCanvasRead(expression, scope);
+                if (surface) return surface;
                 // A lane's component of an engine object (`mesh.position.y`).
                 const lane = this.engineVectorComponentRead(expression, scope);
                 if (lane) return lane;
@@ -4597,7 +4634,8 @@ class ProgramEmitter {
      * A timer of an engine program: on the engine's queues, as the entry
      * compiler runs it (`engineTimeout` and the engine calls of
      * schedulers.ts); undefined for another call, or without an engine,
-     * where the realm's event loop runs timers.
+     * where the realm's event loop runs timers. An animation frame is the
+     * engine's frame, a realm's too.
      */
     private engineTimer(
         name: string,
@@ -4606,10 +4644,32 @@ class ProgramEmitter {
         node: ts.Node,
     ): Spelled | undefined {
         const engineLocal = this.engineProgram?.facts.engineLocal;
-        // A realm application's timers are its loop's (`set_timer`).
-        if (this.engineProgram?.facts.realm) return undefined;
         const cancel = CANCELS.get(name);
         const kind = cancel ?? SCHEDULERS.get(name);
+        if (engineLocal && kind === "frame" && !cancel)
+            return this.intrinsicCall(
+                name,
+                undefined,
+                args,
+                scope,
+                node,
+                (call, spelling) => {
+                    const [callback] = call.arguments;
+                    if (call.arguments.length !== 1 || callback?.spread)
+                        spelling.refuse(
+                            `'${name}' on an engine takes a callback.`,
+                        );
+                    return {
+                        cpp: `static_cast<double>(${engineAnimationFrameCpp(
+                            this.hostEngineReference(engineLocal, scope, node),
+                            `bbl::ir::frame_callback(${spelling.convert(callback!, "value")})`,
+                        )})`,
+                        held: "number",
+                    };
+                },
+            );
+        // A realm application's timers are its loop's (`set_timer`).
+        if (this.engineProgram?.facts.realm) return undefined;
         if (!engineLocal || (kind !== "timeout" && kind !== "interval"))
             return undefined;
         const engine = this.hostEngineReference(engineLocal, scope, node);
@@ -4698,12 +4758,18 @@ class ProgramEmitter {
             operand: Operand,
             cpp: string,
             argument: IrArgument | undefined,
-        ): IntrinsicOperand => ({
-            cpp,
-            held: operand.held,
-            spread: argument?.spread ?? false,
-            constant: argument ? constantOf(argument.value) : undefined,
-        });
+        ): IntrinsicOperand => {
+            const closure = argument && unview(argument.value);
+            return {
+                cpp,
+                held: operand.held,
+                spread: argument?.spread ?? false,
+                constant: argument ? constantOf(argument.value) : undefined,
+                ...(closure?.kind === "closure"
+                    ? { closureParameters: closure.function.parameters.length }
+                    : {}),
+            };
+        };
         return this.sequenced(
             receiver ? [receiver, ...operands] : operands,
             (values) => {

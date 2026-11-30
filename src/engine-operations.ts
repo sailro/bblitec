@@ -2282,6 +2282,23 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::set_effect_uniforms(${engine}, ${effect}, ${data})`,
         synchronous: true,
     },
+    /**
+     * Its binding a name or number generation knows (`effectBindingKeyCpp`,
+     * prepared); its texture held as Texture2D storage, whose solid or
+     * render-target facade the native setter binds as its source.
+     */
+    setEffectTexture: {
+        features: [],
+        parameters: [
+            handle("effect-wrapper"),
+            { kind: "prepared" },
+            handle("texture"),
+        ],
+        required: 3,
+        spell: (engine, [effect, key, texture]) =>
+            `bbl::set_effect_texture(${engine}, ${effect}, ${key}, ${texture})`,
+        synchronous: true,
+    },
     /** Its options a bag (`renderTaskOptionsFromBag`). */
     createRenderTask: {
         features: ["renderer:scene", "renderer:geometry-output"],

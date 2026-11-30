@@ -28,6 +28,7 @@ import { standardBuiltinBindingNames } from "../pinned-standard-variants.js";
 import type { Value } from "./types.js";
 import { materialPluginOrder } from "../pinned-material-plugins.js";
 import { recordFieldIsWritten } from "./record-observations.js";
+import { renderTargetTextureRefusal } from "./pbr-texture-slots.js";
 
 /** Which family's bind path the material a plugin attaches to takes. */
 type MaterialPluginFamily = "standard" | "pbr";
@@ -1488,6 +1489,11 @@ function foldPluginTexture(
         );
     }
     const compiled = knownValue ?? context.compileValue(node);
+    if (compiled.kind === "render-texture")
+        context.fail(
+            node,
+            renderTargetTextureRefusal(`MaterialPlugin "${plugin}" ${member}`),
+        );
     const value: Value =
         compiled.kind === "texture" &&
         compiled.dataType?.kind === "handle" &&
