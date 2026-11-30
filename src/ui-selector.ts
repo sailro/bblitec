@@ -495,3 +495,33 @@ export function uiSelectorSequenceCpp(
         ? `[${capturing ? "&" : ""}] { ${locals.join(" ")} return std::vector<bbl::UiSelectorStep>${top}; }()`
         : top;
 }
+
+/**
+ * A retained query's literal selector list, each selector parsed as
+ * queries parse them (names preserved), or why it is not lowered.
+ */
+export function uiQuerySelectorList(
+    source: string,
+): UiSelectorStep[][] | { readonly refusal: string } {
+    const sequences: UiSelectorStep[][] = [];
+    for (const part of splitUiSelectorList(source)) {
+        const sequence = parseUiSelectorSequence(part, { preserveNames: true });
+        if (!sequence)
+            return {
+                refusal: `Retained DOM query selector '${part}' is not lowered.`,
+            };
+        sequences.push(sequence);
+    }
+    return sequences.length
+        ? sequences
+        : { refusal: "Retained DOM query requires a selector." };
+}
+
+/** A selector list as the C++ a query takes (`std::vector<std::vector<UiSelectorStep>>`). */
+export function uiSelectorListCpp(
+    sequences: readonly (readonly UiSelectorStep[])[],
+    quote: (value: string) => string,
+    capturing = false,
+): string {
+    return `{${sequences.map((sequence) => uiSelectorSequenceCpp(sequence, quote, capturing)).join(", ")}}`;
+}
