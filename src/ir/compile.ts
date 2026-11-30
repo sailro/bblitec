@@ -45,12 +45,12 @@ import {
 } from "./emit-engine.js";
 import {
     engineReach,
-    engineSamples,
     type StoreSpelling,
     type TaskTarget,
 } from "./engine-reach.js";
 import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
+    engineSamples,
     engineStage,
     irPrimaryCanvasContext,
     irReactionOrderContext,
@@ -373,6 +373,7 @@ function engineOriginated(
             engine(() => emission.colorField(object, name, kind)),
         taskTexture: (object, node) =>
             engine(() => emission.taskTexture(object, node)),
+        styleAttribute: (node) => emission.styleAttribute(node),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),
     };

@@ -1,4 +1,4 @@
-import type ts from "typescript";
+import ts from "typescript";
 import {
     UI_IDL_ATTRIBUTES,
     UI_REFLECTED_ATTRIBUTES,
@@ -25,6 +25,7 @@ import {
 } from "../compiler/ui-style-properties.js";
 import { UI_BORDER_IMAGE_LONGHANDS } from "../ui-border-image.js";
 import { stringLiteral } from "../cpp-literals.js";
+import { isNullable } from "../compiler/type-facts.js";
 import { unview } from "./engine.js";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
 import { refuse, refusalOrigin } from "./refusal.js";
@@ -131,12 +132,21 @@ export function uiElementWrite(store: UiElementStore): string | false {
         refused(
             `A compound store to the DOM property ${name} is not spelled yet.`,
         );
+    // A DOMString setter stores the value's ToString; one that may be null
+    // or undefined (which `textContent` takes as empty) refuses.
     const text = (): string =>
         store.string
             ? value.cpp
-            : refused(
-                  `A store of a value not held as a string to the DOM property ${name} is not spelled yet.`,
-              );
+            : value.stringified &&
+                !(
+                    value.expression.type.flags &
+                    (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
+                ) &&
+                !isNullable(value.expression.type)
+              ? value.stringified()
+              : refused(
+                    `A store of a value not held as a string, which may be null or undefined, to the DOM property ${name} is not spelled yet.`,
+                );
     const view = viewOf(object);
     const written = unview(value.expression);
     if (view === "style")

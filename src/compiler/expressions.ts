@@ -1,4 +1,5 @@
 import { requireWindowHost, windowInputEngine } from "./window-events.js";
+import { SPLAT_DATA_UPDATE } from "../engine-operations.js";
 import { engineTimeout, engineTimeoutCpp } from "./schedulers.js";
 import { ApplicationRealmRequired } from "./worker-modules.js";
 import { requireObservedPromise } from "./promise-observations.js";
@@ -8800,10 +8801,10 @@ export class ExpressionLowerer {
                     argumentAt(call, 0),
                     { kind: "arraybuffer" },
                 );
-                this.context.reachFeature("loader:splat-data", call);
+                this.context.reachFeature(SPLAT_DATA_UPDATE.feature, call);
                 return {
                     kind: "void",
-                    cpp: `bbl::update_splat_data(${engine}, ${cloud}, ${buffer})`,
+                    cpp: SPLAT_DATA_UPDATE.spell(engine, cloud, buffer),
                 };
             }
             const declaration = instance

@@ -2474,6 +2474,22 @@ inline void collection_for_each(const Value collection, const Value callback) {
                                 js::ArrayBuffer(std::vector<std::uint8_t>(*size)));
 }
 
+/** An engine operation's ArrayBuffer (`splat.splatsData`) as the object holding it, sharing its bytes. */
+[[nodiscard]] inline Value array_buffer_value(js::ArrayBuffer buffer) {
+    return detail::make_builtin(array_buffer_class, std::move(buffer));
+}
+
+/**
+ * An engine operation's ArrayBuffer argument (`splat.updateData(buffer)`):
+ * the value's buffer, sharing its bytes; a TypeError naming `what` for
+ * another value.
+ */
+[[nodiscard]] inline js::ArrayBuffer array_buffer_of(const Value& value, const char* what) {
+    if (const auto* buffer = detail::internal_of<js::ArrayBuffer>(value))
+        return *buffer;
+    throw js::NamedError("TypeError", std::string(what) + " takes an ArrayBuffer.");
+}
+
 /**
  * `new Float32Array(...)` and its kin: a length, the numbers of an array
  * or of any iterable (each ToNumber), or a view of an ArrayBuffer.

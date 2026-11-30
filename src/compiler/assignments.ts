@@ -2512,11 +2512,7 @@ export function emitPropertyAssignment(
             // through that same pinned writer, so the composed matrix is the
             // proxy's — and the transform bake, which is where the pin's
             // quaternion write would make the two disagree, clears both.
-            if (
-                left.expression.name.text !== "position" &&
-                left.expression.name.text !== "rotation" &&
-                left.expression.name.text !== "scaling"
-            ) {
+            if (!SPLAT_TRANSFORM_LANES.includes(left.expression.name.text)) {
                 context.fail(
                     left.expression,
                     `A splat cloud's '${left.expression.name.text}' is not ` +
@@ -2530,7 +2526,7 @@ export function emitPropertyAssignment(
                 kind: "expression",
                 code: `${numericFieldStore(
                     context,
-                    `${recordAt(`${engine}.splat_meshes`, mesh.cpp)}.${trsVector.nativeField}.${component}`,
+                    `${sceneNodeVectorCpp("splat-mesh", mesh.cpp, engine, trsVector)}.${component}`,
                     operator,
                     expression.right,
                     "float",
@@ -3071,7 +3067,12 @@ import {
     ssaoRecordOf,
 } from "./intrinsics/ssao-options.js";
 import { postProcessParamSlot } from "../post-process-effects.js";
-import { postProcessParamCpp } from "../engine-operations.js";
+import {
+    LIGHT_PARENT_FEATURE,
+    LIGHT_PARENT_KINDS,
+    lightParentCpp,
+    postProcessParamCpp,
+} from "../engine-operations.js";
 import {
     SCREEN_SPACE_SCALAR_SETTINGS,
     nativeSettingName,
@@ -3088,6 +3089,8 @@ import {
     isTrsVectorName,
     meshTransformComponentCpp,
     sceneNodeTransformDescriptor,
+    sceneNodeVectorCpp,
+    SPLAT_TRANSFORM_LANES,
 } from "../scene-node-transform-descriptor.js";
 import { lightKindFacts } from "./types.js";
 import type { AssetMeshWalk, Feature, LightKind, Value } from "./types.js";
@@ -3862,11 +3865,7 @@ function emitTargetPropertyAssignment(
         // state, so `parent` composes the light's world under the node's
         // exactly as it does for a mesh child; null is an invalid handle.
         if (parent) {
-            if (
-                parent.kind !== "mesh" &&
-                parent.kind !== "transform-node" &&
-                parent.kind !== "asset-root"
-            )
+            if (!LIGHT_PARENT_KINDS.includes(parent.kind))
                 context.fail(
                     expression.right,
                     "A light parent requires a mesh, a transform node, an imported transform root or null.",
@@ -3878,10 +3877,14 @@ function emitTargetPropertyAssignment(
                     expression,
                 );
         }
-        context.reachFeature("light:hierarchy", expression);
+        context.reachFeature(LIGHT_PARENT_FEATURE, expression);
         context.emit({
             kind: "expression",
-            code: `bbl::set_light_parent(${context.requireEngine(target, expression)}, ${target.cpp}, bbl::SceneNodeHandle{${parent ? parent.cpp : "bbl::AssetHandle{}"}});`,
+            code: lightParentCpp(
+                context.requireEngine(target, expression),
+                target.cpp,
+                parent?.cpp,
+            ),
         });
         return true;
     }

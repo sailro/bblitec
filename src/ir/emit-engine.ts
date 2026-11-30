@@ -13,6 +13,7 @@ import {
     fieldPrimitive,
     handleCollectionLocation,
     fieldValueKind,
+    helperDataRead,
     helperHandleRead,
 } from "../compiler/properties.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
@@ -46,6 +47,7 @@ import {
 import {
     meshTransformComponentCpp,
     sceneNodeVectorCpp,
+    SPLAT_TRANSFORM_LANES,
     meshTransformSetCpp,
     sceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
@@ -75,6 +77,9 @@ import {
     postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
+    SPLAT_DATA_UPDATE,
+    LIGHT_PARENT_KINDS,
+    lightParentCpp,
     type EngineArgument,
     type PreparedCall,
     type PreparedSpelling,
@@ -180,6 +185,8 @@ export interface EngineEmission {
      * undefined for another read.
      */
     taskTexture(object: EngineOperand, node: ts.Node): string | undefined;
+    /** The declarations the reach lowered for `setAttribute("style", known)` at `node`; undefined for another call. */
+    styleAttribute(node: ts.Node): string | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -222,8 +229,16 @@ export interface EngineOperand {
      * the operand evaluated once; undefined when it is not held as a value.
      */
     readonly numberList?: (count: number) => string | undefined;
+    /**
+     * An ArrayBuffer operand as the native `js::ArrayBuffer`, sharing its
+     * bytes, checked at run time to be one (a TypeError naming `what`);
+     * undefined when it is not held as a value.
+     */
+    readonly arrayBuffer?: (what: string) => string | undefined;
     /** The operand as a `std::string`, converted from the form it is held in (a string a value holds, checked). */
     readonly text?: () => string;
+    /** The operand's ToString as a `std::string` (what a DOMString setter stores). */
+    readonly stringified?: () => string;
     /** The operand as a `bool`, converted from the form it is held in (a boolean a value holds, checked). */
     readonly asBoolean?: () => string;
     /** A native colour field the operand reads (`scene.clearColor`), its location; undefined for another operand. */
@@ -533,6 +548,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                 );
             if (helper) return { cpp: helper.cpp, handle: helper.handle };
+            // A helper's buffer (`splat.splatsData`), the object holding it.
+            const data =
+                object.handle &&
+                helperDataRead(object.handle, name, object.cpp, options.engine);
+            if (data?.dataType.kind === "arraybuffer")
+                return {
+                    cpp: `bbl::ir::array_buffer_value(${data.cpp})`,
+                    value: true,
+                };
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -664,6 +688,26 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         value,
                         "scene.camera",
                     ),
+                );
+            // A light's name, which no read names: evaluated and kept
+            // nowhere, as the entry compiler's.
+            if (object.handle === "light" && name === "name")
+                return `static_cast<void>(${value.cpp});`;
+            // A light's parent, a scene node or null (the reach reached
+            // `LIGHT_PARENT_FEATURE`).
+            if (object.handle === "light" && name === "parent")
+                return lightParentCpp(
+                    options.engine,
+                    object.cpp,
+                    generationValue(value.expression) === null
+                        ? undefined
+                        : value.handle &&
+                            LIGHT_PARENT_KINDS.includes(value.handle)
+                          ? value.cpp
+                          : refuse(
+                                node,
+                                "A light's parent other than a mesh, a transform node, an imported root or null is not spelled.",
+                            ),
                 );
             // A mesh's or a splat cloud's name, its record's.
             if (
@@ -831,7 +875,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (
                 !transform ||
                 (object.handle !== "mesh" &&
-                    object.handle !== "transform-node") ||
+                    object.handle !== "transform-node" &&
+                    object.handle !== "splat-mesh") ||
                 !transform.components.some((each) => each === component)
             )
                 return undefined;
@@ -906,6 +951,24 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     },
                 );
                 if (statements) return statements;
+            }
+            // A splat cloud's lane, composed per frame (`build_splat_world`):
+            // a float store, nothing to mark, as the entry compiler's.
+            if (
+                object.handle === "splat-mesh" &&
+                transform &&
+                SPLAT_TRANSFORM_LANES.includes(vector) &&
+                transform.components.some((each) => each === component)
+            ) {
+                const place = `${sceneNodeVectorCpp("splat-mesh", object.cpp, options.engine, transform)}.${component}`;
+                const number = spellArgument(
+                    { kind: "number", precision: "double" },
+                    value,
+                    vector,
+                );
+                return [
+                    `${place} = static_cast<float>(${operator === undefined ? number : `static_cast<double>(${place}) ${arithmetic(operator, node)} ${number}`});`,
+                ];
             }
             // The scene's image processing, by the entry compiler's owner.
             if (object.handle === "scene" && vector === "imageProcessing") {
@@ -1030,16 +1093,36 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 : undefined,
         taskTexture: (object, node) =>
             options.taskTextures.get(node)?.cpp(object.cpp),
+        styleAttribute: (node) => {
+            const spelling = options.storeSpellings.get(node);
+            return spelling?.kind === "style-attribute"
+                ? spelling.declarations
+                : undefined;
+        },
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>
             object.handle === "task" &&
             method === "updateUniforms" &&
             args.length === 0
                 ? postProcessUniformsUpdateCpp(options.engine, object.cpp)
-                : refuse(
-                      node,
-                      `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
-                  ),
+                : // A splat cloud's rows, replaced by a buffer's (the reach
+                  // reached its feature).
+                  object.handle === "splat-mesh" &&
+                    method === "updateData" &&
+                    args.length === 1
+                  ? `${SPLAT_DATA_UPDATE.spell(
+                        options.engine,
+                        object.cpp,
+                        args[0]!.arrayBuffer?.("updateData") ??
+                            refuse(
+                                node,
+                                "A splat cloud's updateData of a buffer not held as a value is not spelled.",
+                            ),
+                    )};`
+                  : refuse(
+                        node,
+                        `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
+                    ),
     };
 }
 

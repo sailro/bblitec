@@ -329,32 +329,68 @@ function sceneSplatFragment(
     site: ts.Expression,
 ): SplatFragmentManifest {
     const fields = knownDescriptorProperties(context, value, site);
-    for (const name of Object.keys(fields))
-        if (!["id", "helperFunctions", "fragmentSlots"].includes(name))
-            context.fail(
-                site,
-                "A reached GsShaderFragment carries id, helperFunctions and fragmentSlots only.",
-            );
     const string = (value: Value | undefined): string => {
         if (value?.staticString === undefined)
-            return context.fail(
-                site,
-                "Splat fragments require generation-known strings.",
-            );
+            return context.fail(site, SPLAT_FRAGMENT_STRINGS);
         return value.staticString;
     };
-    const slots = fields.fragmentSlots;
-    if (!slots)
-        context.fail(site, "A GsShaderFragment requires id and fragmentSlots.");
     const helper = fields.helperFunctions;
-    const hasHelper = helper && !(absenceOf(helper) === "undefined");
+    return sceneSplatFragmentManifest(
+        {
+            names: Object.keys(fields),
+            id: () => string(fields.id),
+            helperFunctions: () =>
+                helper && absenceOf(helper) !== "undefined"
+                    ? string(helper)
+                    : undefined,
+            fragmentSlots: () =>
+                fields.fragmentSlots &&
+                Object.entries(
+                    knownDescriptorProperties(
+                        context,
+                        fields.fragmentSlots,
+                        site,
+                    ),
+                ).map(([slot, code]) => [slot, string(code)] as const),
+        },
+        (message) => context.fail(site, message),
+    );
+}
+
+/** Why a scene's splat fragment refuses where a field is not a string generation knows. */
+export const SPLAT_FRAGMENT_STRINGS =
+    "Splat fragments require generation-known strings.";
+
+/**
+ * A `GsShaderFragment` a scene declares, as the pin's record has it: its
+ * field names, then its id, its helper functions where it has some, and
+ * its fragment slots, each read when asked; any other field, or no slots,
+ * refuses. Both pipelines read the record through it.
+ */
+export function sceneSplatFragmentManifest(
+    record: {
+        readonly names: readonly string[];
+        readonly id: () => string;
+        readonly helperFunctions: () => string | undefined;
+        readonly fragmentSlots: () =>
+            readonly (readonly [string, string])[] | undefined;
+    },
+    fail: (message: string) => never,
+): SplatFragmentManifest {
+    for (const name of record.names)
+        if (!["id", "helperFunctions", "fragmentSlots"].includes(name))
+            fail(
+                "A reached GsShaderFragment carries id, helperFunctions and fragmentSlots only.",
+            );
+    const slots =
+        record.fragmentSlots() ??
+        fail("A GsShaderFragment requires id and fragmentSlots.");
+    const helper = record.helperFunctions();
     return {
         kind: "scene",
-        id: string(fields.id),
-        ...(hasHelper ? { helperFunctions: string(helper) } : {}),
-        fragmentSlots: Object.entries(
-            knownDescriptorProperties(context, slots, site),
-        ).map(([slot, code]) => ({ slot, code: string(code) })),
+        id: record.id(),
+        ...(helper === undefined ? {} : { helperFunctions: helper }),
+        fragmentSlots: slots.map(([slot, code]) => ({ slot, code })),
     };
 }
 
@@ -872,16 +908,20 @@ function compileLoadSplat(
             call,
         );
     }
-    context.reachFeature("loader:splat", call);
     // A splat cloud is a scene renderable -- upstream pushes it onto
     // the SceneContext's own `_renderables` -- so it reaches the
     // scene renderer the way a loaded glTF does. Nothing here needs
     // any material family.
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS.loadSplat.features)
+        context.reachFeature(feature, call);
+    const engine = context.requireEngine(scene, argumentAt(call, 0));
     return {
         kind: "splat-mesh",
-        cpp: `bbl::load_splat(${scene.cpp}, ${assetPathCpp(asset.output)})`,
-        engineCpp: context.requireEngine(scene, argumentAt(call, 0)),
+        cpp: ENGINE_OPERATIONS.loadSplat.spell(engine, [
+            scene.cpp,
+            assetPathCpp(asset.output),
+        ]),
+        engineCpp: engine,
         asset,
     };
 }
@@ -945,12 +985,12 @@ function compileBakeCurrentTransformIntoVertices(
     context.expectArgumentCount(call, 1, 1);
     const splat = context.compileValue(argumentAt(call, 0));
     context.expectKind(splat, "splat-mesh", argumentAt(call, 0));
-    context.reachFeature("loader:splat-bake", call);
+    const operation = ENGINE_OPERATIONS.bakeCurrentTransformIntoVertices;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::bake_current_transform_into_vertices(` +
-            `${context.requireEngine(splat, call)}, ${splat.cpp})`,
+        cpp: operation.spell(context.requireEngine(splat, call), [splat.cpp]),
     };
 }
 

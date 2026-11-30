@@ -62,6 +62,7 @@ import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
     engineCallName,
     generationValue,
+    objectField,
     unview,
     type EngineFacts,
 } from "./engine.js";
@@ -897,10 +898,7 @@ class ProgramEmitter {
                 },
                 expression,
                 field: (name: string) => {
-                    const index = object.layout.fields.findIndex(
-                        (field) => field.name === name,
-                    );
-                    const value = object.fields[index];
+                    const value = objectField(object, name);
                     return value && this.engineOperand(value, scope, bindings);
                 },
             };
@@ -935,6 +933,12 @@ class ProgramEmitter {
                             : `bbl::ir::typed_array<${element === "f32" ? "float" : "std::uint32_t"}>(${spelled.cpp}, ${stringLiteral(what)})`
                         : undefined;
                 },
+                arrayBuffer: (what) => {
+                    const spelled = spelledValue();
+                    return spelled.held === "value"
+                        ? `bbl::ir::array_buffer_of(${spelled.cpp}, ${stringLiteral(what)})`
+                        : undefined;
+                },
                 text: () => {
                     const spelled = spelledValue();
                     return this.convert(
@@ -944,6 +948,8 @@ class ProgramEmitter {
                         expression.node,
                     );
                 },
+                stringified: () =>
+                    this.stringOf(spelledValue(), expression.node),
                 asNumber: () => {
                     const spelled = spelledValue();
                     return this.convert(
@@ -1677,11 +1683,16 @@ class ProgramEmitter {
         return `bbl::js::Ref<bbl::ir::Binding<${this.heldType(this.localHeld(local), local.declaration)}>>`;
     }
 
-    /** A function's parameter list: its cells, its receiver, its parameters. */
+    /**
+     * A function's parameter list: its cells, its receiver, its parameters,
+     * each maybe unused: a read emission folds to what generation knows
+     * reads none of them.
+     */
     private parameterList(fn: IrFunction): string {
         return [
             ...this.cellCaptures(fn).map(
-                (local) => `${this.cellType(local)} ${this.localName(local)}`,
+                (local) =>
+                    `[[maybe_unused]] ${this.cellType(local)} ${this.localName(local)}`,
             ),
             ...(this.withSelf.has(fn)
                 ? ["[[maybe_unused]] const bbl::ir::Value& self"]
@@ -1849,7 +1860,8 @@ class ProgramEmitter {
         ];
         const parameters = [
             ...this.cellCaptures(fn).map(
-                (local) => `${this.cellType(local)} ${this.localName(local)}`,
+                (local) =>
+                    `[[maybe_unused]] ${this.cellType(local)} ${this.localName(local)}`,
             ),
             ...(this.withSelf.has(fn)
                 ? ["[[maybe_unused]] bbl::ir::Value self"]
@@ -4728,6 +4740,9 @@ class ProgramEmitter {
             string: (operand) => this.stringOf(operand, node),
             number: (operand) => this.numeric(operand, node),
             refuse: (message) => refuse(node, message),
+            styleAttribute: () =>
+                this.engineProgram &&
+                this.engine(node, scope).styleAttribute(node),
         };
     }
 

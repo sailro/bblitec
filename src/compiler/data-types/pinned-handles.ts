@@ -67,6 +67,7 @@ const pinnedHandleTypes: Record<string, HandleKind> = {
     DirectionalLight: "light",
     PointLight: "light",
     SpotLight: "light",
+    RectAreaLight: "light",
     ClusteredPointLight: "clustered-light",
     ClusteredSpotLight: "clustered-light",
     ClusteredLightContainer: "clustered-light-container",

@@ -1839,7 +1839,9 @@ function compileSetPbrSkybox(
     context.expectArgumentCount(call, 1, 1);
     const material = context.compileValue(argumentAt(call, 0));
     context.expectKind(material, "material", argumentAt(call, 0));
-    context.reachFeature("material:pbr", call);
+    const operation = ENGINE_OPERATIONS.setPbrSkybox;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     // The pin's setter registers the skybox extension alone; the composed
     // variant carries the arm, and no transmission unit is reached.
     context.sceneManifest.recordScenePbrSkybox(
@@ -1847,11 +1849,9 @@ function compileSetPbrSkybox(
     );
     return {
         kind: "void",
-        cpp:
-            "bbl::set_pbr_skybox(" +
-            `${context.requireEngine(material, call)}, ` +
-            material.cpp +
-            ")",
+        cpp: operation.spell(context.requireEngine(material, call), [
+            material.cpp,
+        ]),
     };
 }
 
