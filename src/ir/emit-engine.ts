@@ -150,8 +150,8 @@ export interface EngineEmissionOptions {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared, by call. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
-    /** The functions the engine reach walked as frame callbacks; no other spells as one. */
-    readonly frameCallbacks: ReadonlySet<IrFunction>;
+    /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
+    readonly callbacks: ReadonlySet<IrFunction>;
 }
 
 export function engineEmission(options: EngineEmissionOptions): EngineEmission {
@@ -190,12 +190,20 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const spelled = operation.parameters.map((parameter, index) => {
                 const operand = args[index];
                 if (!operand || parameter.kind === "absorbed") return undefined;
-                if (parameter.kind === "frame-callback") {
+                if (
+                    parameter.kind === "frame-callback" ||
+                    parameter.kind === "callback"
+                ) {
                     const callback = callbackFunction(operand.expression);
-                    if (!callback || !options.frameCallbacks.has(callback))
+                    if (!callback || !options.callbacks.has(callback))
                         refuse(
                             operand.expression.node,
-                            `${name}'s frame callback is not one the engine reach walked.`,
+                            `${name}'s callback is not one the engine reach walked.`,
+                        );
+                    if (parameter.kind === "callback")
+                        return refuse(
+                            operand.expression.node,
+                            "A callback is not spelled yet.",
                         );
                     // The function value the runtime calls each frame with its delta.
                     return `bbl::ir::frame_callback(${operand.cpp})`;
@@ -540,6 +548,7 @@ function spellArgument(
         case "prepared":
         case "absorbed":
         case "frame-callback":
+        case "callback":
             return refuse(
                 node,
                 `${operation}'s argument is spelled by its call alone.`,

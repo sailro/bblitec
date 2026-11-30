@@ -87,6 +87,8 @@ export type EngineArgument =
      * closure over the program's state.
      */
     | { readonly kind: "frame-callback" }
+    /** A function the runtime calls once, later, with no arguments (`() => void`): a scene's disposal. */
+    | { readonly kind: "callback" }
     /**
      * An options bag spelled at run time from its fields (the bag itself
      * as a `SpelledField`): what no generation record depends on.
@@ -895,6 +897,28 @@ export function rememberedSceneMaterialCpp(
     return `bbl::remember_scene_material(${engine}, ${slot}u, ${creation})`;
 }
 
+/** Whether a value of `kind` is a scene node other than a mesh, whose subtree `setSubtreeVisible` reaches. */
+export function isSubtreeNodeKind(kind: string): boolean {
+    return (
+        kind === "scene-node" ||
+        kind === "transform-node" ||
+        kind === "asset-root"
+    );
+}
+
+/**
+ * `setSubtreeVisible`: a mesh's own visibility, or a scene node's subtree
+ * (the pin's `setSubtreeVisible` takes any SceneNode).
+ */
+export function subtreeVisibleCpp(
+    engine: string,
+    node: string,
+    visible: string,
+    sceneNode: boolean,
+): string {
+    return `bbl::${sceneNode ? "set_scene_node_visible" : "set_mesh_visible"}(${engine}, ${node}, ${visible})`;
+}
+
 /** The opaque black an effect renderer clears to without a `clearColor`. */
 export const EFFECT_CLEAR_COLOR_DEFAULT = "bbl::Color4{0.0f, 0.0f, 0.0f, 1.0f}";
 
@@ -1423,6 +1447,26 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [renderer]) =>
             `bbl::register_effect_renderer(${engine}, ${renderer})`,
+        synchronous: true,
+    },
+    /** On a mesh; on another scene node the reach prepares the subtree's call. */
+    setSubtreeVisible: {
+        features: ["mesh:visible"],
+        parameters: [
+            handle("mesh"),
+            { kind: "bag", spell: (visible) => visible.cpp },
+        ],
+        required: 2,
+        spell: (engine, [node, visible]) =>
+            subtreeVisibleCpp(engine, node ?? "", visible ?? "", false),
+        synchronous: true,
+    },
+    onSceneDispose: {
+        features: [],
+        parameters: [handle("scene"), { kind: "callback" }],
+        required: 2,
+        spell: (_engine, [scene, callback]) =>
+            `bbl::on_scene_dispose(${scene}, ${callback})`,
         synchronous: true,
     },
     onBeforeRender: {

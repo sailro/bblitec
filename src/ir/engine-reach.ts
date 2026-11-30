@@ -1,5 +1,7 @@
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
+import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
+import { holdsOnly } from "../compiler/type-facts.js";
 import {
     executedModuleReference,
     type ExecutedModuleReferenceContext,
@@ -24,6 +26,8 @@ import {
     type PreparedCall,
     type PreparedSpelling,
     EFFECT_CLEAR_COLOR_DEFAULT,
+    isSubtreeNodeKind,
+    subtreeVisibleCpp,
     effectRendererOptionsCpp,
     recordMeshMaterial,
     shaderUniformSlotWriteCpp,
@@ -139,11 +143,12 @@ export interface EngineReach {
     /** The spellings of the operations' `prepared` arguments. */
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /**
-     * The functions passed as frame callbacks, which the reach walked as
-     * running at a time and a count generation does not know
-     * (`recordsNothingPerCall`): emission spells no other as one.
+     * The functions passed as callbacks the engine calls (each frame, or at
+     * a scene's disposal), which the reach walked as running at a time and
+     * a count generation does not know (`recordsNothingPerCall`):
+     * emission spells no other as one.
      */
-    readonly frameCallbacks: ReadonlySet<IrFunction>;
+    readonly callbacks: ReadonlySet<IrFunction>;
     /** The calls whose whole spelling the reach prepared (`PreparedCall`). */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /** The functions only prepared arguments reach (`absorbedFunctions`), which emission spells none of. */
@@ -213,6 +218,32 @@ export function engineReach(
                     ? uniformComponentsFromBag(value, slot.count)
                     : refuse(call.node, "setShaderUniform takes a value."),
             ),
+        );
+    };
+    /**
+     * `setSubtreeVisible` on a scene node other than a mesh: the subtree's
+     * call, whose kind the node's pinned type settles; its visibility a
+     * boolean the native call takes as it is.
+     */
+    const subtreeVisible = (call: IrExpression): void => {
+        const node = argument(call, 0);
+        const visible = argument(call, 1);
+        if (!node || !visible) return;
+        if (!holdsOnly(visible.type, ["boolean"]))
+            refuse(
+                visible.node,
+                "setSubtreeVisible's visibility is reached as a boolean only.",
+            );
+        const kind = pinnedHandleKind(node.type);
+        if (kind === "mesh") return;
+        if (kind === undefined || !isSubtreeNodeKind(kind))
+            refuse(
+                node.node,
+                "setSubtreeVisible takes a mesh or a scene node the engine reach knows.",
+            );
+        reachFeature("scene:node-transforms", call.node);
+        preparedCalls.set(call, (engine, [target, flag]) =>
+            subtreeVisibleCpp(engine, target?.cpp ?? "", flag?.cpp ?? "", true),
         );
     };
     /** What the reach knows of a local declared once and never reassigned, wherever it is read. */
@@ -505,7 +536,7 @@ export function engineReach(
         if (!reached) return refuseUnknownOperation(name, call);
         for (const feature of reached.features)
             reachFeature(feature, call.node);
-        reachFrameCallbacks(name, call, reached);
+        reachCallbacks(name, call, reached);
         if (reached.sceneMesh !== undefined)
             return {
                 kind: "mesh",
@@ -561,6 +592,9 @@ export function engineReach(
                 return { kind: "texture", storage: "file" };
             case "setShaderUniform":
                 uniformSlotWrite(call, args[0]);
+                return undefined;
+            case "setSubtreeVisible":
+                subtreeVisible(call);
                 return undefined;
             case "createPbrMaterial": {
                 const props = argument(call, 0);
@@ -1037,27 +1071,32 @@ export function engineReach(
      * engine operations lack first, by its name.
      */
     const unordered = new Set<IrFunction>();
-    const frameCallbacks = new Set<IrFunction>();
+    const callbacks = new Set<IrFunction>();
     /**
-     * An operation's frame callbacks, wherever the operation runs: each the
-     * function its argument is (`callbackFunction`), which runs each frame,
-     * walked out of order and marked for emission.
+     * An operation's callbacks, wherever the operation runs: each the
+     * function its argument is (`callbackFunction`), which the engine calls
+     * later (each frame, at a scene's disposal), walked out of order and
+     * marked for emission.
      */
-    const reachFrameCallbacks = (
+    const reachCallbacks = (
         name: string,
         call: IrExpression,
         operation: EngineOperation,
     ): void => {
         for (const [index, parameter] of operation.parameters.entries()) {
-            if (parameter.kind !== "frame-callback") continue;
+            if (
+                parameter.kind !== "frame-callback" &&
+                parameter.kind !== "callback"
+            )
+                continue;
             const callback = argument(call, index);
             const fn = callback && callbackFunction(callback);
             if (!fn)
                 refuse(
                     callback?.node ?? call.node,
-                    `${name}'s frame callback is reached as a function literal or a local declared with one only.`,
+                    `${name}'s callback is reached as a function literal or a local declared with one only.`,
                 );
-            frameCallbacks.add(fn);
+            callbacks.add(fn);
             reachUnorderedFunction(fn);
         }
     };
@@ -1129,8 +1168,8 @@ export function engineReach(
                     reachFeature(feature, call.node);
                 if (name === "setShaderUniform")
                     uniformSlotWrite(call, declaredValue(argument(call, 0)));
-                if (name !== undefined)
-                    reachFrameCallbacks(name, call, operation);
+                if (name === "setSubtreeVisible") subtreeVisible(call);
+                if (name !== undefined) reachCallbacks(name, call, operation);
             });
         }
         for (const store of stores)
@@ -1183,7 +1222,7 @@ export function engineReach(
         assets,
         assetPayloads,
         prepared,
-        frameCallbacks,
+        callbacks,
         preparedCalls,
         absorbed: absorbedFunctions(program, prepared),
         adaptations: (ordered) =>
