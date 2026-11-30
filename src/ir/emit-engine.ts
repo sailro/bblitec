@@ -1,4 +1,5 @@
 import type ts from "typescript";
+import type { StoreSpelling } from "./engine-reach.js";
 import {
     engineObjectCppType,
     type EngineObjectKind,
@@ -27,7 +28,9 @@ import {
     lightSetter,
     lightSetterCpp,
     materialColorArray,
+    gltfAnimationSpeedRatioCpp,
     materialColorArrayCpp,
+    receiveShadowsStoreCpp,
     recordNameStoreCpp,
     standardDiffuseTexture,
     standardMaterialRecordField,
@@ -180,6 +183,8 @@ export interface EngineOperand {
     ) => string | undefined;
     /** The operand as a `std::string`, converted from the form it is held in (a string a value holds, checked). */
     readonly text?: () => string;
+    /** The operand as a `bool`, converted from the form it is held in (a boolean a value holds, checked). */
+    readonly asBoolean?: () => string;
     /**
      * The operand as the handle of `kind`, which the place it goes to
      * fixes: a value held dynamically unboxed, checked to be one (a
@@ -249,6 +254,8 @@ export interface EngineEmissionOptions {
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /** The meshes the engine reach constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
+    /** What the engine reach recorded for a store, by its node (`EngineReach.storeSpellings`). */
+    readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
     readonly engineCreation: EngineCreationOptions;
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
@@ -465,7 +472,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // as a `bbl::StoredTexture`, and the reach prepares only the file
             // one, which it holds.
             if (object.handle === "material" && name === "diffuseTexture") {
-                const storage = options.prepared.get(value.expression);
+                const spelling = options.storeSpellings.get(node);
+                const storage =
+                    spelling?.kind === "diffuse-texture"
+                        ? spelling.storage
+                        : undefined;
                 if (
                     storage !== "file" &&
                     storage !== "pixels" &&
@@ -477,6 +488,40 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     );
                 return `bbl::${standardDiffuseTexture(storage).setter}(${options.engine}, ${object.cpp}, ${storedDiffuseOperand(storage, `bbl::StoredTexture{${value.cpp}}`)});`;
             }
+            // A mesh's receiveShadows lane, as the entry compiler stores it,
+            // by whether the reach found the mesh's scene profile.
+            if (object.handle === "mesh" && name === "receiveShadows") {
+                const spelling = options.storeSpellings.get(node);
+                if (spelling?.kind !== "receive-shadows")
+                    return refuse(
+                        node,
+                        "A mesh's receiveShadows the engine reach did not record.",
+                    );
+                const known = generationValue(value.expression);
+                return (
+                    receiveShadowsStoreCpp(
+                        recordAt(`${options.engine}.meshes`, object.cpp),
+                        typeof known === "boolean" ? known : undefined,
+                        spelling.profiled,
+                        value.asBoolean?.() ??
+                            refuse(
+                                node,
+                                "A receiveShadows value not held as a boolean is not spelled yet.",
+                            ),
+                    ) ?? ""
+                );
+            }
+            // A glTF group's speed ratio (the reach refuses a property group's).
+            if (object.handle === "animation-group" && name === "speedRatio")
+                return `${gltfAnimationSpeedRatioCpp(
+                    options.engine,
+                    object.cpp,
+                    spellArgument(
+                        { kind: "number", precision: "double" },
+                        value,
+                        name,
+                    ),
+                )};`;
             // A handle the native place holds, of the kind it fixes.
             if (object.handle === "scene" && name === "camera")
                 return sceneCameraAssignmentCpp(

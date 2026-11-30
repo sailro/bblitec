@@ -241,6 +241,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         callbacks: new Set(),
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
+        storeSpellings: new Map(),
         engineCreation: {},
         realm: false,
         native: new NativeDefinitions(),
@@ -972,6 +973,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         callbacks: new Set(),
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
+        storeSpellings: new Map(),
         engineCreation: {},
         realm: false,
         native: new NativeDefinitions(),
@@ -994,6 +996,43 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
             error.detail ===
                 "mesh.material's material is held as a dynamic value here, not as its handle.",
     );
+});
+
+test("stores a mesh's receiveShadows lane as the entry compiler does, a run-time value's function still spelled", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
+
+function isOn(): boolean { return Math.random() < 2; }
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    sphere.receiveShadows = true;
+    sphere.receiveShadows = false;
+    sphere.receiveShadows = isOn();
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "receive-shadows.ts" },
+    );
+    const stores = cpp
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.includes(".receives_shadows"));
+    // A known false on a profiled mesh stores nothing: its composed
+    // variant already answers.
+    assert.deepEqual(stores, [
+        "bbl::handle_at(l1_engine.meshes, l3_sphere).receives_shadows = true;",
+        "bbl::handle_at(l1_engine.meshes, l3_sphere).receives_shadows = f1_isOn();",
+    ]);
+    // The function only the stored value calls is the program's.
+    assert.match(cpp, /bool f1_isOn\(\) \{/);
 });
 
 test("runs a page without an engine as a realm program on the window's document", () => {
@@ -1406,6 +1445,76 @@ main().catch(console.error);
     );
 });
 
+test("reaches a mesh's thin-instance pool and its colors through the entry compiler's records", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableThinInstanceGpuCulling, registerScene, setThinInstanceColors, setThinInstances, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    const matrices = new Float32Array(32);
+    setThinInstances(box, matrices, 2);
+    setThinInstanceColors(box, new Float32Array(8));
+    enableThinInstanceGpuCulling(box);
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "thin-instances.ts" },
+    );
+    for (const pattern of [
+        /bbl::set_thin_instances\(\w+, \w+, bbl::ir::typed_array_of<float, double>\(\w+, "setThinInstances"\), 2\.0\)/,
+        /bbl::set_thin_instance_colors\(\w+, \w+, bbl::ir::typed_array<float>\(.+, "setThinInstanceColors"\)\)/,
+        /bbl::enable_thin_instance_gpu_culling\(\w+, \w+, true\)/,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of [
+        "mesh:thin-instances",
+        "mesh:thin-instance-colors",
+        "mesh:thin-instance-gpu-culling",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("keeps only the branch an if takes where generation settles its condition", () => {
+    const program = (
+        condition: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, setSubtreeVisible, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const debug = new URLSearchParams(window.location.search).get("debug") === "1";
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    if (${condition}) {
+        await import("./debug-helpers.js");
+    } else {
+        setSubtreeVisible(box, false);
+    }
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    for (const condition of [
+        "debug",
+        'location.search === "?debug"',
+        "!(2 > 1)",
+    ]) {
+        // The import's branch is gone; the other is taken.
+        const { manifest } = compileIrSource(program(condition), {
+            fileName: "prune.ts",
+        });
+        assert.ok(manifest.features.includes("mesh:visible"), condition);
+    }
+});
+
 test("records a scene's tone-mapping enable write for composition", () => {
     const program = (
         store: string,
@@ -1474,6 +1583,55 @@ main().catch(console.error);
         /bbl::pause_animation\(\w+, \w+\)/,
     ])
         assert.match(cpp, pattern);
+});
+
+test("stores a glTF group's speed ratio through its writer, refusing where the program has property groups", () => {
+    const source = (body: string, extra = "") =>
+        `import { addToScene, createEngine, createSceneContext, loadGltf, registerScene, startEngine${extra} } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, await loadGltf(engine, "https://example.com/model.glb"));
+${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source(
+            "    for (const g of scene.animationGroups) g.speedRatio = 0.5;",
+        ),
+        { fileName: "speed-ratio.ts" },
+    );
+    assert.match(cpp, /bbl::set_animation_speed_ratio\(\w+, \w+, 0\.5\);/);
+    for (const feature of [
+        "animation:gltf-groups",
+        "animation:gltf-group-speed",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    for (const [body, extra, detail] of [
+        [
+            "    for (const g of scene.animationGroups) g.speedRatio *= 2;",
+            "",
+            "Compound assignment is not supported for speedRatio.",
+        ],
+        [
+            `    createPropertyAnimationGroup(scene, "group");
+    for (const g of scene.animationGroups) g.speedRatio = 0.5;`,
+            ", createPropertyAnimationGroup",
+            "speedRatio in a program with property animation groups is not reached yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(body, extra), {
+                    fileName: "speed-ratio.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
 });
 
 test("reaches what a helper called out of run order returns, through a local closure", () => {

@@ -879,6 +879,86 @@ export function regexpLiteralCpp(
 }
 
 /**
+ * URLSearchParams over the runtime's `js::SearchParams`, the entry
+ * compiler's: a string's query, and the list's reads and writes.
+ */
+function searchParamsRows(): [string, Speller][] {
+    const params = (call: IntrinsicCall, spelling: IntrinsicSpelling) =>
+        receiver(call, spelling, "value");
+    // The optional value `has` and `delete` compare, absent where not given.
+    const optionalValue = (
+        value: IntrinsicOperand | undefined,
+        spelling: IntrinsicSpelling,
+    ): string => (value ? `, ${spelling.string(value)}` : "");
+    return [
+        [
+            "URLSearchParams",
+            (call, spelling) => {
+                if (!call.construct)
+                    spelling.refuse(
+                        "URLSearchParams called without new throws a TypeError, which is not spelled yet.",
+                    );
+                const [init] = plainArguments(call, spelling, 0, 1);
+                return {
+                    cpp: `bbl::ir::new_search_params(${init ? spelling.convert(init, "value") : ""})`,
+                    held: "value",
+                };
+            },
+        ],
+        [
+            "URLSearchParams.prototype.get",
+            (call, spelling) => {
+                const [name] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::ir::search_params_get(${params(call, spelling)}, ${spelling.string(name!)})`,
+                    held: "value",
+                };
+            },
+        ],
+        [
+            "URLSearchParams.prototype.has",
+            (call, spelling) => {
+                const [name, value] = plainArguments(call, spelling, 1, 2);
+                return {
+                    cpp: `bbl::ir::search_params_has(${params(call, spelling)}, ${spelling.string(name!)}${optionalValue(value, spelling)})`,
+                    held: "boolean",
+                };
+            },
+        ],
+        [
+            "URLSearchParams.prototype.set",
+            (call, spelling) => {
+                const [name, value] = plainArguments(call, spelling, 2, 2);
+                return {
+                    cpp: `bbl::ir::search_params_set(${params(call, spelling)}, ${spelling.string(name!)}, ${spelling.string(value!)})`,
+                    held: "void",
+                };
+            },
+        ],
+        [
+            "URLSearchParams.prototype.delete",
+            (call, spelling) => {
+                const [name, value] = plainArguments(call, spelling, 1, 2);
+                return {
+                    cpp: `bbl::ir::search_params_delete(${params(call, spelling)}, ${spelling.string(name!)}${optionalValue(value, spelling)})`,
+                    held: "void",
+                };
+            },
+        ],
+        [
+            "URLSearchParams.prototype.toString",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `bbl::ir::search_params_string(${params(call, spelling)})`,
+                    held: "string",
+                };
+            },
+        ],
+    ];
+}
+
+/**
  * Date: its time value and its UTC fields, by the entry compiler's rules
  * (`dateFieldMethod`, `dateUtcArgumentsCpp`). Local time (a string form,
  * calendar fields, `get<Field>`) is the platform's, which these rows do
@@ -1371,6 +1451,10 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         name,
         dynamicFunction("parse_int", 1, 2, "number"),
     ]),
+    ...["parseFloat", "Number.parseFloat"].map((name): [string, Speller] => [
+        name,
+        dynamicFunction("parse_float", 1, 1, "number"),
+    ]),
     ["Array.prototype.sort", arrayMethod("array_sort", ["value"], 0, "value")],
     ...(
         [
@@ -1746,6 +1830,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...collectionRows(),
     ...regexpRows(),
     ...dateRows(),
+    ...searchParamsRows(),
     ...iteratorRows(),
     ...typedArrayRows(),
     [
@@ -1829,6 +1914,7 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
             ["Set", "bbl::ir::set_class"],
             ["RegExp", "bbl::ir::regexp_class"],
             ["Date", "bbl::ir::date_class"],
+            ["URLSearchParams", "bbl::ir::search_params_class"],
             ["WeakMap", "bbl::ir::weak_map_class"],
             ["WeakSet", "bbl::ir::weak_set_class"],
             ["ArrayBuffer", "bbl::ir::array_buffer_class"],

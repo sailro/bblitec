@@ -39,7 +39,7 @@ import {
     type EngineEmission,
     type EngineEmissionOptions,
 } from "./emit-engine.js";
-import { engineReach } from "./engine-reach.js";
+import { engineReach, type StoreSpelling } from "./engine-reach.js";
 import {
     engineStage,
     irPrimaryCanvasContext,
@@ -78,6 +78,7 @@ export interface IrCompilation {
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /** The meshes constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
+    readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
     /** What `createEngine`'s options set of the native engine's creation. */
     readonly engineCreation: EngineCreationOptions;
     /** The functions the engine reach walked as callbacks the engine calls. */
@@ -195,6 +196,7 @@ function lowerIr(
         callbacks: reach.callbacks,
         preparedCalls: reach.preparedCalls,
         runtimeMeshes: reach.runtimeMeshes,
+        storeSpellings: reach.storeSpellings,
         engineCreation: reach.engineCreation,
         absorbed: reach.absorbed,
     };
@@ -372,6 +374,7 @@ function engineProgram(
                     callbacks: lowered.callbacks,
                     preparedCalls: lowered.preparedCalls,
                     runtimeMeshes: lowered.runtimeMeshes,
+                    storeSpellings: lowered.storeSpellings,
                     engineCreation: lowered.engineCreation,
                     realm: lowered.facts.realm,
                     native,

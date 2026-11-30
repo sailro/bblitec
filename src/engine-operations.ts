@@ -34,6 +34,7 @@ import {
 import { nullablePhysicsLaneCpp } from "./physics-shape-parameters.js";
 import {
     pinnedMeshOptionDefault,
+    pinnedParameterFlag,
     transformNodeDefaults,
     type TransformNodeParameter,
 } from "./pinned-mesh-defaults.js";
@@ -1011,6 +1012,15 @@ function billboardPropsFromBag(props: SpelledField, operation: string): string {
  */
 export type PreparedSpelling = string | ((engine: string) => string);
 
+/** `enableThinInstanceGpuCulling`'s `enabled`, the pin's parameter default. */
+export function thinInstanceGpuCullingDefault(): boolean {
+    return pinnedParameterFlag(
+        "src/mesh/thin-instance.ts",
+        "enableThinInstanceGpuCulling",
+        "enabled",
+    );
+}
+
 /** A `PhysicsShapeType` member, by its pinned name, as the generated factories take it. */
 export function physicsShapeTypeCpp(member: string): string {
     return `bbl::upstream::PhysicsShapeType::${member}`;
@@ -1635,6 +1645,58 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [{ kind: "absorbed" }, handle("billboard-system")],
         required: 2,
         spell: () => "",
+        synchronous: true,
+    },
+    /**
+     * A mesh's thin-instance pool: its matrices either typed view the pin
+     * retains unchanged, and their count; the pool is generation's record
+     * (`recordThinInstanceMesh`).
+     */
+    setThinInstances: {
+        features: ["mesh:thin-instances"],
+        parameters: [
+            handle("mesh"),
+            {
+                kind: "bag",
+                spell: (matrices) =>
+                    `bbl::ir::typed_array_of<float, double>(${matrices.cpp}, "setThinInstances")`,
+            },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (engine, [mesh, matrices, count]) =>
+            `bbl::set_thin_instances(${engine}, ${mesh}, ${matrices}, ${count})`,
+        synchronous: true,
+    },
+    /** The per-instance RGBA stream, a Float32Array; the mesh's record notes it (`recordThinInstanceColorMesh`). */
+    setThinInstanceColors: {
+        features: ["mesh:thin-instance-colors"],
+        parameters: [
+            handle("mesh"),
+            {
+                kind: "bag",
+                spell: (colors) =>
+                    `bbl::ir::typed_array<float>(${colors.cpp}, "setThinInstanceColors")`,
+            },
+        ],
+        required: 2,
+        spell: (engine, [mesh, colors]) =>
+            `bbl::set_thin_instance_colors(${engine}, ${mesh}, ${colors})`,
+        synchronous: true,
+    },
+    /**
+     * The culling opt-in, its flag the pin's parameter default where
+     * omitted; what it reaches is `reachThinInstanceGpuCulling`'s.
+     */
+    enableThinInstanceGpuCulling: {
+        features: ["mesh:thin-instances"],
+        parameters: [
+            handle("mesh"),
+            { kind: "bag", spell: (enabled) => enabled.cpp },
+        ],
+        required: 1,
+        spell: (engine, [mesh, enabled]) =>
+            `bbl::enable_thin_instance_gpu_culling(${engine}, ${mesh}, ${enabled ?? String(thinInstanceGpuCullingDefault())})`,
         synchronous: true,
     },
     enableHavokThinInstancePhysics: {

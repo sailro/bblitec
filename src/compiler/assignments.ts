@@ -119,6 +119,24 @@ const MATERIAL_COLOR_ARRAYS: ReadonlyMap<
     ]),
 );
 
+/** The features a glTF animation group's `speedRatio` store reaches. */
+export const GLTF_GROUP_SPEED_RATIO_FEATURES = [
+    "animation:gltf-groups",
+    "animation:gltf-group-speed",
+] as const satisfies readonly Feature[];
+
+/**
+ * `group.speedRatio = ratio` on a glTF animation group: the writer that
+ * pushes it onto the group's controller, whose tick scales its delta by it.
+ */
+export function gltfAnimationSpeedRatioCpp(
+    engine: string,
+    group: string,
+    ratio: string,
+): string {
+    return `bbl::set_animation_speed_ratio(${engine}, ${group}, ${ratio})`;
+}
+
 /**
  * A Standard material's property the program writes as one record field
  * holding a boolean or a colour (`disableLighting`, `emissiveColor`), as
@@ -2237,14 +2255,15 @@ export function emitPropertyAssignment(
             return;
         }
         requireGltfGroupSource(context, group, left, "speedRatio");
-        context.reachFeature("animation:gltf-groups", left);
-        context.reachFeature("animation:gltf-group-speed", left);
+        for (const feature of GLTF_GROUP_SPEED_RATIO_FEATURES)
+            context.reachFeature(feature, left);
         context.emit({
             kind: "expression",
-            code: `bbl::set_animation_speed_ratio(${context.requireEngine(
-                group,
-                expression,
-            )}, ${group.cpp}, ${context.compileNumber(expression.right, "double")});`,
+            code: `${gltfAnimationSpeedRatioCpp(
+                context.requireEngine(group, expression),
+                group.cpp,
+                context.compileNumber(expression.right, "double"),
+            )};`,
         });
         return;
     }
@@ -4203,6 +4222,25 @@ export function recordReceiveShadowsStore(
     else sceneManifest.recordShadowReceiver(sceneMeshIndex);
 }
 
+/**
+ * The record store of a mesh's `receiveShadows = value` (`record` its
+ * record), `known` the boolean generation knows, `profiled` whether the
+ * mesh has a scene profile: none for a known `false` on a profiled mesh,
+ * whose composed variant already answers; else the lane, which the node
+ * family reads per draw (its receiver mixes each light's factor by
+ * `receivesShadow`, one composed module for a receiving mesh and another).
+ */
+export function receiveShadowsStoreCpp(
+    record: string,
+    known: boolean | undefined,
+    profiled: boolean,
+    value: string,
+): string | undefined {
+    if (known === false)
+        return profiled ? undefined : `${record}.receives_shadows = false;`;
+    return `${record}.receives_shadows = ${known === true ? "true" : value};`;
+}
+
 function emitReceiveShadowsAssignment(
     context: AssignmentContext,
     state: TargetPropertyAssignment,
@@ -4213,33 +4251,23 @@ function emitReceiveShadowsAssignment(
         const enabled = context.compileValue(expression.right);
         context.expectKind(enabled, "boolean", expression.right);
         const staticEnabled = staticBooleanOf(enabled);
-        if (staticEnabled === false) {
-            if (target.sceneMeshIndex === undefined) {
-                context.emit({
-                    kind: "expression",
-                    code:
-                        `${recordAt(`${context.requireEngine(target, expression)}.meshes`, target.cpp)}` +
-                        `.receives_shadows = false;`,
-                });
-            }
+        if (staticEnabled === false && target.sceneMeshIndex !== undefined)
             return true;
-        }
         recordReceiveShadowsStore(
             context.sceneManifest,
             target.sceneMeshIndex,
             staticEnabled,
         );
-        // The record lane too, which the node family reads per draw:
-        // its receiver mixes each light's factor by `receivesShadow`
-        // rather than selecting a variant, so one composed module
-        // serves a receiving mesh and a non-receiving one. The two
-        // composed families never read the lane.
-        context.emit({
-            kind: "expression",
-            code:
-                `${recordAt(`${context.requireEngine(target, expression)}.meshes`, target.cpp)}` +
-                `.receives_shadows = ${staticEnabled === true ? "true" : enabled.cpp};`,
-        });
+        const code = receiveShadowsStoreCpp(
+            recordAt(
+                `${context.requireEngine(target, expression)}.meshes`,
+                target.cpp,
+            ),
+            staticEnabled,
+            target.sceneMeshIndex !== undefined,
+            enabled.cpp,
+        );
+        if (code) context.emit({ kind: "expression", code });
         return true;
     }
     return false;
