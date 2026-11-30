@@ -125,6 +125,7 @@ import {
 } from "../compiler/intrinsics/engine-options.js";
 import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
 import {
+    effectBindingKeyCpp,
     effectBindings,
     effectWrapperRecord,
     type EffectBindingEntry,
@@ -1427,6 +1428,26 @@ export function engineReach(
                 const options = argument(call, 2);
                 if (options)
                     prepared.set(options, effectRendererOptions(options));
+                return undefined;
+            }
+            // The binding a name or number generation knows.
+            case "setEffectTexture": {
+                const key = argument(call, 1);
+                const known = key && generationValue(key);
+                if (
+                    !key ||
+                    (typeof known !== "string" && typeof known !== "number")
+                )
+                    return refuse(
+                        key?.node ?? call.node,
+                        "setEffectTexture takes a binding name or number generation knows here.",
+                    );
+                prepared.set(
+                    key,
+                    typeof known === "number"
+                        ? effectBindingKeyCpp("number", doubleLiteral(known))
+                        : effectBindingKeyCpp("string", stringLiteral(known)),
+                );
                 return undefined;
             }
             case "createShaderMaterial": {

@@ -70,6 +70,7 @@ const solidTextureDataFunction = `
 [[maybe_unused]] static FileTexture retained_solid_texture(const SolidTexture& texture) {
     FileTexture normalized;
     normalized.data = solid_texture_data(texture);
+    normalized.data.solid_source = texture;
     normalized.width = 1;
     normalized.height = 1;
     normalized.identity = texture.identity;

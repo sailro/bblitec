@@ -66,6 +66,20 @@ export interface EffectIntrinsicContext
         > {}
 
 /**
+ * `setEffectTexture`'s binding key (`bbl::EffectBindingKey`): a binding
+ * number, or a name or number as text (`matchesBinding`), from the C++ of
+ * a value held as that kind.
+ */
+export function effectBindingKeyCpp(
+    kind: "number" | "string",
+    cpp: string,
+): string {
+    return kind === "number"
+        ? `bbl::EffectBindingKey{static_cast<double>(${cpp})}`
+        : `bbl::EffectBindingKey{std::string(${cpp})}`;
+}
+
+/**
  * A binding key known only at run time to be a name or a number (a
  * `[string | number, ...]` table's lane): stored as that union, it keys by
  * whichever it is.
@@ -609,9 +623,9 @@ export function compileEffectIntrinsic(
             const key = context.compileValue(argumentAt(call, 1));
             const keyCpp =
                 key.kind === "number" || key.dataType?.kind === "number"
-                    ? `bbl::EffectBindingKey{static_cast<double>(${key.cpp})}`
+                    ? effectBindingKeyCpp("number", key.cpp)
                     : isStringValue(key)
-                      ? `bbl::EffectBindingKey{std::string(${key.cpp})}`
+                      ? effectBindingKeyCpp("string", key.cpp)
                       : (nameOrNumberKey(context, key, argumentAt(call, 1)) ??
                         context.fail(
                             argumentAt(call, 1),

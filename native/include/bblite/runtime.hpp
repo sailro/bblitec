@@ -2523,6 +2523,9 @@ struct TextureData {
     std::shared_ptr<const std::vector<CompressedTexture>> compressed_alternatives;
     std::shared_ptr<GpuTextureSource> gpu_source;
     std::shared_ptr<RenderTextureData> render_source;
+    // A solid texture held as a file texture (`retained_solid_texture`): its
+    // colour, for the bindings that take a solid texture as it is.
+    std::optional<SolidTexture> solid_source;
     // A program-made texture's rgba32float texels (`GpuTextureIdentity`),
     // uploaded as they are: one level, no encoding, sampled unfiltered.
     std::shared_ptr<const GpuTextureTexels> float_texels;
@@ -2711,6 +2714,12 @@ using StoredTexture = std::variant<FileTexture, PixelsTexture>;
 [[nodiscard]] inline const RenderTextureRef* stored_render_texture(const StoredTexture& texture) {
     const auto* file = std::get_if<FileTexture>(&texture);
     return file ? stored_render_texture(*file) : nullptr;
+}
+
+/** A solid texture in plain data: the colour its facade (`retained_solid_texture`) keeps, or nullptr. */
+[[nodiscard]] inline const SolidTexture* stored_solid_texture(const StoredTexture& texture) {
+    const auto* file = std::get_if<FileTexture>(&texture);
+    return file && file->data.solid_source ? &*file->data.solid_source : nullptr;
 }
 
 /** The texture record a texture of either storage binds as. */

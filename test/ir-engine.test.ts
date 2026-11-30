@@ -1848,3 +1848,52 @@ main().catch(console.error);
                 error instanceof CompileError && error.detail === detail,
         );
 });
+
+test("binds an effect texture by a binding name generation knows, a solid texture through its Texture2D storage", () => {
+    const source = (key: string) => `import {
+    createEffectRenderer, createEffectWrapper, createEngine, createSolidTexture2D,
+    registerEffectRenderer, setEffectTexture, startEngine,
+} from "babylon-lite";
+
+const FRAGMENT_WGSL = \`@group(0) @binding(0) var inputTexture:texture_2d<f32>;
+@group(0) @binding(1) var inputSampler:sampler;
+@fragment fn effectFragment(input:EffectVertexOutput)->@location(0) vec4<f32>{return textureSample(inputTexture,inputSampler,input.uv);}\`;
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const texture = createSolidTexture2D(engine, 0.25, 0.5, 1, 1);
+    const effect = createEffectWrapper(engine, {
+        name: "effect-texture",
+        fragmentWGSL: FRAGMENT_WGSL,
+        bindings: [
+            { name: "inputTexture", binding: 0, kind: "texture" },
+            { name: "inputSampler", binding: 1, kind: "sampler", textureBinding: "inputTexture" },
+        ],
+    });
+    setEffectTexture(effect, ${key}, texture);
+    registerEffectRenderer(createEffectRenderer(engine, effect, { name: "effect-texture", clear: true }));
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source('"inputTexture"'), {
+        fileName: "effect-texture.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::set_effect_texture\(l\d+_engine, l\d+_effect, bbl::EffectBindingKey\{std::string\("inputTexture"\)\}, l\d+_texture\)/,
+    );
+    assert.match(
+        compileIrSource(source("0"), { fileName: "effect-texture.ts" }).cpp,
+        /bbl::EffectBindingKey\{static_cast<double>\(0\.0\)\}/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("String(Math.random())"), {
+                fileName: "effect-texture.ts",
+            }),
+        /setEffectTexture takes a binding name or number generation knows here\./,
+    );
+});
