@@ -349,3 +349,47 @@ test("looks an element up by id as the element or null, held boxed", () => {
             ),
     );
 });
+
+test("queries the document and elements by literal selectors as retained queries parse them", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const panel = document.createElement("div");
+    const first = document.querySelector(".card > span");
+    const inner = panel.querySelector("[data-x='1']");
+    const near = panel.closest("section");
+    console.log(panel.matches(".open"), first, inner, near);`),
+        { fileName: "dom-queries.ts" },
+    );
+    for (const pattern of [
+        /bbl::ir::Value \w+first = bbl::ir::nullable_engine\(bbl::ui_query_element\(\w+, \{\}, \{\{\{bbl::UiSelectorRelation::/,
+        /bbl::ir::Value \w+inner = bbl::ir::nullable_engine\(bbl::ui_query_element\(\w+, \w+panel, \{/,
+        /bbl::ui_query_element\(\w+, \w+panel, \{[^;]*"section"[^;]*, bbl::UiQueryMode::Closest\)/,
+        /bbl::ui_matches_element\(\w+, \w+panel, \{[^;]*"open"/,
+    ])
+        assert.match(cpp, pattern);
+    assert.throws(
+        () =>
+            compileIrSource(
+                engineProgram(`    const selector: string = String(".x");
+    console.log(document.querySelector(selector));`),
+                { fileName: "dom-query-runtime.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "A query selector generation does not know is not spelled yet.",
+            ),
+    );
+});
+
+test("removes a node, or a parent's child, as the entry compiler does", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const list = document.createElement("ul");
+    const item = document.createElement("li");
+    list.appendChild(item);
+    list.removeChild(item);
+    item.remove();`),
+        { fileName: "dom-removal.ts" },
+    );
+    assert.match(cpp, /bbl::ui_remove_child\(\w+, \w+list, \w+item\)/);
+    assert.match(cpp, /bbl::ui_remove\(\w+, \w+item\)/);
+});

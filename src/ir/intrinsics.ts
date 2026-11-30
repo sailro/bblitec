@@ -21,8 +21,13 @@ import {
     uiCreateElementCpp,
     uiElementTagRefusal,
     uiFindElementByIdCpp,
+    uiMatchesElementCpp,
+    uiQueryElementCpp,
+    uiRemoveChildCpp,
+    uiRemoveCpp,
     uiSetAttributeCpp,
 } from "../compiler/ui-operations.js";
+import { uiQuerySelectorList, uiSelectorListCpp } from "../ui-selector.js";
 import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
 import { regexpConstruction } from "../compiler/regexp-unicode.js";
 import {
@@ -427,7 +432,85 @@ function uiRows(): [string, Speller][] {
             held: "value",
         };
     };
+    // A query's literal selector list, as retained queries parse it.
+    const selectors = (
+        call: IntrinsicCall,
+        spelling: IntrinsicSpelling,
+    ): string => {
+        const [argument] = plainArguments(call, spelling, 1, 1);
+        const source = argument?.constant?.value;
+        const list = uiQuerySelectorList(
+            typeof source === "string"
+                ? source
+                : spelling.refuse(
+                      "A query selector generation does not know is not spelled yet.",
+                  ),
+        );
+        return "refusal" in list
+            ? spelling.refuse(list.refusal)
+            : uiSelectorListCpp(list, cppStringLiteral);
+    };
+    /** The first element a query matches under `root` (the document's `{}`), or null, held boxed. */
+    const query =
+        (root: "document" | "receiver", closest = false): Speller =>
+        (call, spelling) => ({
+            cpp: `bbl::ir::nullable_engine(${uiQueryElementCpp(
+                engine(spelling),
+                root === "document"
+                    ? "{}"
+                    : element(call.receiver, spelling, "A query's element"),
+                selectors(call, spelling),
+                closest,
+            )})`,
+            held: "value",
+        });
     return [
+        [
+            "ChildNode.prototype.remove",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: uiRemoveCpp(
+                        engine(spelling),
+                        element(call.receiver, spelling, "A removed node"),
+                    ),
+                    held: "void",
+                };
+            },
+        ],
+        [
+            "Node.prototype.removeChild",
+            (call, spelling) => {
+                const [child] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: uiRemoveChildCpp(
+                        engine(spelling),
+                        element(
+                            call.receiver,
+                            spelling,
+                            "removeChild's parent",
+                        ),
+                        element(child, spelling, "A removed child"),
+                    ),
+                    held: "handle:ui-element",
+                };
+            },
+        ],
+        ["document.querySelector", query("document")],
+        ["Document.prototype.querySelector", query("document")],
+        ["ParentNode.prototype.querySelector", query("receiver")],
+        ["Element.prototype.closest", query("receiver", true)],
+        [
+            "Element.prototype.matches",
+            (call, spelling) => ({
+                cpp: uiMatchesElementCpp(
+                    engine(spelling),
+                    element(call.receiver, spelling, "A matched element"),
+                    selectors(call, spelling),
+                ),
+                held: "boolean",
+            }),
+        ],
         ["document.createElement", createElement],
         ["Document.prototype.createElement", createElement],
         ["document.getElementById", getElementById],

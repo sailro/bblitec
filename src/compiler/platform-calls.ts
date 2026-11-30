@@ -45,6 +45,11 @@ import {
     uiClassNameRefusal,
     uiElementTagRefusal,
     uiFindElementByIdCpp,
+    uiMatchesElementCpp,
+    uiQueryElementCpp,
+    uiQueryElementsCpp,
+    uiRemoveChildCpp,
+    uiRemoveCpp,
     uiSetAttributeCpp,
 } from "./ui-operations.js";
 import {
@@ -2783,7 +2788,7 @@ export class PlatformCalls {
             this.ui.recordUiStaticRemoval(child);
             return {
                 ...child,
-                cpp: `bbl::ui_remove_child(${engine}, ${element.cpp}, ${child.cpp})`,
+                cpp: uiRemoveChildCpp(engine, element.cpp, child.cpp),
                 impure: true,
             };
         }
@@ -2793,10 +2798,7 @@ export class PlatformCalls {
             this.ui.recordUiStaticRemoval(element);
             return {
                 kind: "void",
-                cpp: whenPresent(
-                    element,
-                    `bbl::ui_remove(${engine}, ${element.cpp})`,
-                ),
+                cpp: whenPresent(element, uiRemoveCpp(engine, element.cpp)),
             };
         }
         if (element && callee.name === "cloneNode") {
@@ -3107,10 +3109,10 @@ export class PlatformCalls {
             return this.elementBoolean(
                 found,
                 call,
-                `bbl::ui_matches_element(${engine}, ${root}, ${terms})`,
+                uiMatchesElementCpp(engine, root, terms),
             );
         if (method === "querySelectorAll") {
-            const query = `bbl::ui_query_elements(${engine}, ${root}, ${terms})`;
+            const query = uiQueryElementsCpp(engine, root, terms);
             const array = {
                 kind: "vector",
                 element: { kind: "handle", handle: "ui-element" },
@@ -3128,7 +3130,12 @@ export class PlatformCalls {
                 engineCpp: engine,
             };
         }
-        const query = `bbl::ui_query_element(${engine}, ${root}, ${terms}${method === "closest" ? ", bbl::UiQueryMode::Closest" : ""})`;
+        const query = uiQueryElementCpp(
+            engine,
+            root,
+            terms,
+            method === "closest",
+        );
         return {
             kind: "data",
             cpp: found
