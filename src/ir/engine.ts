@@ -12,6 +12,7 @@ import type {
     IrStatement,
 } from "./model.js";
 import { rewriteFunction, walkFunction, walker } from "./walk.js";
+import { definesAccessors, hasEffects } from "./effects.js";
 import {
     foldedSearchParamGet,
     foldedSearchParamHas,
@@ -411,18 +412,29 @@ function generationQuery(expression: IrExpression): string | undefined {
     return typeof value === "string" ? value : undefined;
 }
 
-/** Whether an expression reads a query object (`params.get(key)`). */
-function readsQuery(expression: IrExpression): boolean {
-    let reads = false;
+/** The reads of a query object (`params.get(key)`) an expression makes. */
+function queryReads(expression: IrExpression): IrExpression[] {
+    const reads: IrExpression[] = [];
     walker((value) => {
         if (
             value.kind === "call" &&
             value.callee.kind === "intrinsic" &&
             value.callee.name.startsWith("URLSearchParams.prototype.")
         )
-            reads = true;
+            reads.push(value);
     }).expression(expression);
     return reads;
+}
+
+/** Whether a call's receiver and arguments run no code (`hasEffects`). */
+function operandsRunNoCode(call: IrExpression, reads: boolean): boolean {
+    if (call.kind !== "call") return false;
+    const receiver =
+        call.callee.kind === "intrinsic" ? call.callee.receiver : undefined;
+    return (
+        (!receiver || !hasEffects(receiver, reads)) &&
+        call.arguments.every((argument) => !hasEffects(argument.value, reads))
+    );
 }
 
 /**
@@ -447,16 +459,20 @@ function foldPageSearch(program: IrProgram, search: string): void {
 
 /**
  * Declares the value a read of a query object built from a known text
- * has at generation, as the entry compiler folds it, then erases the query
- * objects nothing reads any more: building one runs no code.
+ * has at generation, as the entry compiler folds it, where the reads'
+ * receivers and arguments run no code; then erases the query objects
+ * nothing reads any more: building one runs no code.
  */
 function foldQueries(program: IrProgram): void {
+    const accessors = definesAccessors(program);
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "declare" || !statement.initializer)
+                return undefined;
+            const reads = queryReads(statement.initializer);
             if (
-                statement.kind !== "declare" ||
-                !statement.initializer ||
-                !readsQuery(statement.initializer)
+                reads.length === 0 ||
+                !reads.every((read) => operandsRunNoCode(read, accessors))
             )
                 return undefined;
             const value = generationValue(statement.initializer);

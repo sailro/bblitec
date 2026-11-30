@@ -451,8 +451,7 @@ test("folds the page's query at generation in the engine stage, as the entry com
     const shouldFreeze = params.has("freeze");
     const seekTimeParam = parseFloat(params.get("seekTime") || "");
     const missing = params.get("missing");
-    const literal = new URLSearchParams("a=1").get("a");
-    console.log(shouldFreeze, seekTimeParam, missing, literal);`),
+    console.log(shouldFreeze, seekTimeParam, missing);`),
         { fileName: "search-fold.ts", search: "?seekTime=1.5&freeze" },
     );
     // The reads are their values, the query objects never built.
@@ -461,21 +460,27 @@ test("folds the page's query at generation in the engine stage, as the entry com
         /bool \w+shouldFreeze = true;/,
         /double \w+seekTimeParam = 1\.5;/,
         /\w+missing = bbl::ir::Value\(bbl::js::Null\{\}\);/,
-        /\w+literal = [^;]*"1"/,
     ])
         assert.match(cpp, pattern);
-    // A query object read otherwise is built at run time, which the IR
+    // A query object read otherwise, or a read whose receiver runs code
+    // (`hasEffects`: a construction), is built at run time, which the IR
     // does not spell yet.
-    assert.throws(
-        () =>
-            compileIrSource(
-                engineProgram(`    const params = new URLSearchParams(location.search);
-    console.log(params.toString());`),
-                { fileName: "search-runtime.ts", search: "?a=1" },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal && /URLSearchParams/.test(error.message),
-    );
+    for (const read of [
+        `    const params = new URLSearchParams(location.search);
+    console.log(params.toString());`,
+        `    const literal = new URLSearchParams("a=1").get("a");
+    console.log(literal);`,
+    ])
+        assert.throws(
+            () =>
+                compileIrSource(engineProgram(read), {
+                    fileName: "search-runtime.ts",
+                    search: "?a=1",
+                }),
+            (error: unknown) =>
+                error instanceof IrRefusal &&
+                /URLSearchParams/.test(error.message),
+        );
 });
 
 test("erases a browser-only helper call as the entry compiler does, with its result's method calls", () => {
