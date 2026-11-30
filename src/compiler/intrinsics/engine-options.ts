@@ -36,6 +36,7 @@ import {
     compilePositiveInteger,
     compileRenderTargetSampleCount,
     compileStaticNumber,
+    isSampleCount,
     staticNumberValue,
     pinnedEnumMemberName,
     validateObjectProperties,
@@ -1084,11 +1085,45 @@ interface EnginePrecisionPolicy {
     floatingOrigin: boolean;
 }
 
-/** `createEngine`'s options that decide its precision policy. */
-export const ENGINE_PRECISION_OPTIONS = [
+/** The `createEngine` options the native engine reaches. */
+export const ENGINE_OPTIONS = [
+    "maxDevicePixelRatio",
+    "msaaSamples",
+    "requiredLimits",
     "useHighPrecisionMatrix",
     "useFloatingOrigin",
 ] as const;
+
+/** A `createEngine` options bag naming another option. */
+export const ENGINE_OPTIONS_REFUSAL =
+    "Reached engine options support maxDevicePixelRatio, msaaSamples, " +
+    "requiredLimits, useHighPrecisionMatrix and useFloatingOrigin.";
+
+/** An engine's `msaaSamples` generation knows: 1 or 4, as the native engine takes it. */
+export function engineSampleCount(
+    count: number,
+    fail: (message: string) => never,
+): 1 | 4 {
+    return isSampleCount(count)
+        ? count
+        : fail(
+              "Native engine lowering supports explicit msaaSamples: 1 or 4 only.",
+          );
+}
+
+/**
+ * A `maxDevicePixelRatio` generation knows, as the window applies it: the
+ * cap, unbounded for `Infinity`. Undefined where only an application
+ * realm's DOM canvas applies it (no known cap of at least 1).
+ */
+export function windowPixelRatioCapCpp(
+    cap: number | undefined,
+): string | undefined {
+    if (cap === undefined || !(cap >= 1)) return undefined;
+    return Number.isFinite(cap)
+        ? String(cap)
+        : "std::numeric_limits<double>::infinity()";
+}
 
 /**
  * The precision policy of an engine's two flags, with the pin's own
@@ -1151,12 +1186,11 @@ export function compileEnginePixelRatioCap(
     const expression = context.objectProperty(options, "maxDevicePixelRatio");
     if (!expression) return;
     if (!context.options.workers) {
-        const cap = staticNumberValue(context, expression);
-        if (cap === undefined || !(cap >= 1))
-            throw new ApplicationRealmRequired();
-        return Number.isFinite(cap)
-            ? String(cap)
-            : "std::numeric_limits<double>::infinity()";
+        const cap = windowPixelRatioCapCpp(
+            staticNumberValue(context, expression),
+        );
+        if (cap === undefined) throw new ApplicationRealmRequired();
+        return cap;
     }
     return context.bindings.pinValueToTemporary(
         { kind: "number", cpp: context.compileNumber(expression, "double") },

@@ -54,6 +54,7 @@ import {
 import { doubleCpp, doubleLiteral, floatLiteral } from "../cpp-literals.js";
 import {
     engineCreationCpp,
+    type EngineCreationOptions,
     realmEngineCreationCpp,
     realmEngineStartCpp,
     engineOperation,
@@ -230,6 +231,8 @@ export interface EngineEmissionOptions {
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /** The meshes the engine reach constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
+    /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
+    readonly engineCreation: EngineCreationOptions;
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
     readonly callbacks: ReadonlySet<IrFunction>;
     /**
@@ -264,8 +267,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         node,
                         "A realm engine is created on a canvas element of the window.",
                     );
-                if (args.length > 1)
-                    refuse(node, "createEngine's options are not spelled yet.");
                 const resize = options.native.define(
                     "native_resize_surface",
                     lowerResizeSurface,
@@ -276,6 +277,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         options.width,
                         options.height,
                         canvas.cpp,
+                        options.engineCreation,
                     )}; ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
                     handle: "engine",
                 };
@@ -292,6 +294,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           options.title,
                           options.width,
                           options.height,
+                          options.engineCreation,
                       )
                     : options.engine;
             const preparedCall = options.preparedCalls.get(expression);

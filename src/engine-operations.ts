@@ -474,13 +474,51 @@ export function attachControlCpp(
     return `bbl::attach_control(${engine}, ${camera}, ${scene}, ${options})`;
 }
 
+/**
+ * What `createEngine`'s options set of the native engine beyond its
+ * window: a run's sample count (a count generation knows is the
+ * manifest's), the device pixel ratio cap, and the `requiredLimits`
+ * the device request passes (`requiredLimitsCpp`).
+ */
+export interface EngineCreationOptions {
+    readonly samples?: string;
+    readonly pixelRatioCap?: string;
+    readonly requiredLimits?: string;
+}
+
+/** `bbl::EngineOptions`: a window's title and size, and its creation options, in declaration order. */
+export function engineOptionsCpp(
+    title: string,
+    width: number,
+    height: number,
+    { samples, pixelRatioCap, requiredLimits }: EngineCreationOptions = {},
+): string {
+    const fields = [title, String(width), String(height)];
+    if (samples || pixelRatioCap !== undefined || requiredLimits)
+        fields.push(samples ?? "0");
+    if (pixelRatioCap !== undefined || requiredLimits)
+        fields.push(pixelRatioCap ?? "std::numeric_limits<double>::infinity()");
+    if (requiredLimits) fields.push(requiredLimits);
+    return `bbl::EngineOptions{${fields.join(", ")}}`;
+}
+
+/** `requiredLimits`' members, each a WebGPU limit's name (a C++ string literal) and its value. */
+export function requiredLimitsCpp(
+    limits: readonly (readonly [string, string])[],
+): string {
+    return `std::vector<std::pair<std::string, double>>{${limits
+        .map(([name, value]) => `{${name}, ${value}}`)
+        .join(", ")}}`;
+}
+
 /** The window an engine opens: its title and size, the canvas's stand-in. */
 export function engineCreationCpp(
     title: string,
     width: number,
     height: number,
+    options?: EngineCreationOptions,
 ): string {
-    return `bbl::create_engine(bbl::EngineOptions{${title}, ${width}, ${height}})`;
+    return `bbl::create_engine(${engineOptionsCpp(title, width, height, options)})`;
 }
 
 /**
@@ -493,8 +531,9 @@ export function realmEngineCreationCpp(
     width: number,
     height: number,
     canvas: string,
+    options?: EngineCreationOptions,
 ): string {
-    return `bbl::pal::create_realm_engine(bbl::EngineOptions{${title}, ${width}, ${height}}, bbl::pal::window_canvas(${canvas}))`;
+    return `bbl::pal::create_realm_engine(${engineOptionsCpp(title, width, height, options)}, bbl::pal::window_canvas(${canvas}))`;
 }
 
 /**
