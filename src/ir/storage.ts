@@ -389,6 +389,9 @@ export function analyzeStorage(
             case "iterated":
                 expression(value.value, fn);
                 break;
+            case "dynamic-import":
+                expression(value.specifier, fn);
+                break;
             case "object-rest":
                 add(result, value.layout);
                 copyFields(

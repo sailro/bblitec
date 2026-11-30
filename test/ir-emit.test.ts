@@ -1898,3 +1898,21 @@ int main() {
         );
     },
 );
+
+test("refuses a dynamic import emission still reaches, at its site", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `async function load(): Promise<unknown> {
+    return await import("./helpers.js");
+}
+load();
+`,
+                { fileName: "dynamic-import.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail === "A dynamic import is not spelled yet." &&
+            error.line === 2,
+    );
+});

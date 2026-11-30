@@ -276,6 +276,8 @@ function expression(value: IrExpression): string {
         case "await":
         case "view":
             return `${value.kind}(${expression(value.value)})`;
+        case "dynamic-import":
+            return `dynamic-import(${expression(value.specifier)})`;
         case "sequence":
             return `sequence(${value.expressions.map(expression).join(", ")})`;
     }

@@ -2848,8 +2848,15 @@ class Frontend {
                 optional: false,
             });
         }
-        if (callee.kind === ts.SyntaxKind.ImportKeyword)
-            this.fail(node, "a dynamic import");
+        if (callee.kind === ts.SyntaxKind.ImportKeyword) {
+            const [specifier, ...options] = node.arguments;
+            if (!specifier || options.length > 0)
+                this.fail(node, "a dynamic import with import options");
+            return this.at(node, {
+                kind: "dynamic-import",
+                specifier: this.expression(specifier),
+            });
+        }
         // `HavokPhysics(...)`: a native build reaches its solver through the
         // PAL, so the call reaches nothing and its value is undefined.
         if (this.physicsEngineModuleCall(node))

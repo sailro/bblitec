@@ -115,6 +115,9 @@ export function walker(
             case "unary":
                 expression(value.operand);
                 break;
+            case "dynamic-import":
+                expression(value.specifier);
+                break;
             case "binary":
             case "logical":
                 expression(value.left);
@@ -411,6 +414,12 @@ export function rewriteFunction(
                 return operand === value.operand
                     ? value
                     : { ...value, operand };
+            }
+            case "dynamic-import": {
+                const specifier = expression(value.specifier);
+                return specifier === value.specifier
+                    ? value
+                    : { ...value, specifier };
             }
             case "binary":
             case "logical": {
