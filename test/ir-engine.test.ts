@@ -583,6 +583,7 @@ async function main(): Promise<void> {
     const engine = await createEngine(canvas);
     await startEngine(engine);
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    cancelAnimationFrame(requestAnimationFrame(() => undefined));
     canvas.dataset.ready = "true";
 }
 
@@ -593,6 +594,10 @@ main().catch(console.error);
     assert.match(
         cpp,
         /static_cast<double>\(bbl::request_animation_frame\(\(\*(?:stored_engine|l\d+_engine)\), bbl::ir::frame_callback\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::cancel_animation_frame\(\(\*(?:stored_engine|l\d+_engine)\), static_cast<std::size_t>\(/,
     );
 });
 

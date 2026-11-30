@@ -65,6 +65,7 @@ import {
     CANCELS,
     SCHEDULERS,
     engineAnimationFrameCpp,
+    engineCancelAnimationFrameCpp,
     engineCancelCpp,
     engineIntervalCpp,
     engineTimeout,
@@ -4628,7 +4629,29 @@ class ProgramEmitter {
         const engineLocal = this.engineProgram?.facts.engineLocal;
         const cancel = CANCELS.get(name);
         const kind = cancel ?? SCHEDULERS.get(name);
-        if (engineLocal && kind === "frame" && !cancel)
+        if (engineLocal && kind === "frame" && cancel)
+            return this.intrinsicCall(
+                name,
+                undefined,
+                args,
+                scope,
+                node,
+                (call, spelling) => {
+                    const [id] = call.arguments;
+                    if (call.arguments.length !== 1 || id?.spread)
+                        spelling.refuse(
+                            `'${name}' on an engine takes a request's id.`,
+                        );
+                    return {
+                        cpp: engineCancelAnimationFrameCpp(
+                            this.hostEngineReference(engineLocal, scope, node),
+                            spelling.number(id!),
+                        ),
+                        held: "void",
+                    };
+                },
+            );
+        if (engineLocal && kind === "frame")
             return this.intrinsicCall(
                 name,
                 undefined,

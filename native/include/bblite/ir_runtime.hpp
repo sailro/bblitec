@@ -4930,6 +4930,28 @@ inline void clear_timer(const Value& id = Value()) {
         pal::EventLoop::current().clear_timer(static_cast<pal::EventLoop::TimerId>(*number));
 }
 
+/**
+ * `requestAnimationFrame(callback)` in a realm without an engine: the
+ * callback runs at the window's next frame with its timestamp; the
+ * request's id.
+ */
+inline double request_animation_frame(const Value& callback) {
+    if (!callback.is<Function>())
+        throw js::NamedError("TypeError", "The \"callback\" argument must be of type function.");
+    return static_cast<double>(pal::EventLoop::current().request_animation_frame(
+        [callback](double timestamp) {
+            static_cast<void>(call(callback, Value(), Array<Value>{Value(timestamp)}));
+        }));
+}
+
+/** `cancelAnimationFrame(id)`: an id that names no request does nothing. */
+inline void cancel_animation_frame(const Value& id = Value()) {
+    const auto* number = id.get_if<double>();
+    if (number && *number >= 1.0 && std::trunc(*number) == *number)
+        pal::EventLoop::current().cancel_animation_frame(
+            static_cast<pal::EventLoop::AnimationFrameId>(*number));
+}
+
 /** `queueMicrotask(callback)`. */
 inline void queue_microtask(const Value& callback) {
     if (!callback.is<Function>())

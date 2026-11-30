@@ -16,6 +16,18 @@ const native = optionalNativeFixtureTools(false);
 // The browser host's operations through the IR pipeline, spelled by the
 // owners the entry compiler spells them with.
 
+test("requests and cancels an animation frame on the realm's loop in a program without an engine", () => {
+    const { cpp } = compileIrSource(
+        `const first = requestAnimationFrame((time) => console.log(time >= 0));
+cancelAnimationFrame(first);
+requestAnimationFrame(() => console.log("frame"));
+`,
+        { fileName: "animation-frame-page.ts" },
+    );
+    assert.match(cpp, /bbl::ir::request_animation_frame\(/);
+    assert.match(cpp, /bbl::ir::cancel_animation_frame\(/);
+});
+
 test("performance.now reads the IR event loop's clock in a program without an engine", (t) => {
     const source = `const start = performance.now();
 let sum = 0;
