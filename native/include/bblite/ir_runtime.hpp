@@ -1098,6 +1098,16 @@ template <typename... Args> struct ProgramCallback {
     return js::Callback<void(double)>(ProgramCallback<double>{std::move(function)});
 }
 
+/**
+ * An event callback (`onPhysicsCollision`'s): called with each native event
+ * record, which `convert` makes the value the program's function takes.
+ */
+template <typename Event, typename Convert>
+[[nodiscard]] std::function<void(const Event&)> event_callback(Value function, Convert convert) {
+    return [program = ProgramCallback<Value>{std::move(function)},
+            convert = std::move(convert)](const Event& event) { program(convert(event)); };
+}
+
 /** A timer's task on the engine's queues: called with no argument. */
 [[nodiscard]] inline std::function<void()> task_callback(Value function) {
     return ProgramCallback<>{std::move(function)};

@@ -2558,7 +2558,8 @@ export function engineReach(
         for (const [index, parameter] of operation.parameters.entries()) {
             if (
                 parameter.kind !== "frame-callback" &&
-                parameter.kind !== "callback"
+                parameter.kind !== "callback" &&
+                parameter.kind !== "event-callback"
             )
                 continue;
             const callback = argument(call, index);

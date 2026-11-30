@@ -350,7 +350,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 if (!operand || parameter.kind === "absorbed") return undefined;
                 if (
                     parameter.kind === "frame-callback" ||
-                    parameter.kind === "callback"
+                    parameter.kind === "callback" ||
+                    parameter.kind === "event-callback"
                 ) {
                     const callback = callbackFunction(operand.expression);
                     if (!callback || !options.callbacks.has(callback))
@@ -363,6 +364,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             operand.expression.node,
                             "A callback is not spelled yet.",
                         );
+                    // The function value the runtime calls with each event
+                    // record, as the program's value.
+                    if (parameter.kind === "event-callback")
+                        return `bbl::ir::event_callback<${parameter.event}>(${operand.cpp}, [](const ${parameter.event}& record) { return ${parameter.value("record")}; })`;
                     // The function value the runtime calls each frame with its delta.
                     return `bbl::ir::frame_callback(${operand.cpp})`;
                 }
@@ -920,6 +925,7 @@ function spellArgument(
         case "absorbed":
         case "frame-callback":
         case "callback":
+        case "event-callback":
             return refuse(
                 node,
                 `${operation}'s argument is spelled by its call alone.`,

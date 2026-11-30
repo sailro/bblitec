@@ -1302,6 +1302,34 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
+test("reaches a physics collision handler through the runtime's event callback", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createEngine, createHavokWorld, createSceneContext, createSphere, onPhysicsCollision, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createSphere(engine));
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    onPhysicsCollision(world, (info) => {
+        console.log(info.type, info.impulse);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "collision.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::on_physics_collision\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsCollisionInfo>\(.+, \[\]\(const bbl::upstream::PhysicsCollisionInfo& record\) \{ return bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"type", "point"/,
+    );
+});
+
 test("reaches physics shapes, bodies and aggregates wherever they run, their options spelled at run time", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
