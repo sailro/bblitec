@@ -9,6 +9,7 @@ import {
 import { isSupportedFunction, unwrapExpression } from "../compiler/syntax.js";
 import {
     closedSwitchBlockEmitters,
+    nodeShadowLight,
     registerNodeMaterial,
     selectedBlockEmitters,
 } from "../compiler/node-material.js";
@@ -28,6 +29,7 @@ import type {
     CompiledShaderSampler,
     CompiledShaderUniformDefault,
     Feature,
+    NodeShadowLight,
     Value,
 } from "../compiler/types.js";
 
@@ -1354,8 +1356,8 @@ export function engineReach(
      * the module export generation runs (`executedModuleReference`); its
      * `textures`, an object literal of Texture2D storage keyed by the
      * binding names the graph reads them under; its `blockLoader`
-     * (`nodeBlockEmitters`), which generation consumes. The options the
-     * reach does not follow yet (shadow generators) refuse.
+     * (`nodeBlockEmitters`), which generation consumes; its shadow
+     * generators (`nodeMaterialShadowLights`). Any other option refuses.
      */
     const nodeMaterialDocument = (
         bag: IrExpression | undefined,
@@ -1370,6 +1372,8 @@ export function engineReach(
         let json: IrExpression | undefined;
         let hasInstances: boolean | undefined;
         let blockEmitters: CompiledNodeMaterial["blockEmitters"];
+        let shadowGenerators: IrExpression | undefined;
+        let shadowLightIndices: IrExpression | undefined;
         const textureNames: string[] = [];
         for (const [index, field] of object.layout.fields.entries()) {
             const value = object.fields[index];
@@ -1380,7 +1384,11 @@ export function engineReach(
             else if (field.name === "blockLoader") {
                 blockEmitters = nodeBlockEmitters(value);
                 consumedOptions.add(value);
-            } else if (field.name === "hasInstances") {
+            } else if (field.name === "shadowGenerators")
+                shadowGenerators = value;
+            else if (field.name === "shadowLightIndices")
+                shadowLightIndices = value;
+            else if (field.name === "hasInstances") {
                 const known = generationValue(value);
                 if (typeof known !== "boolean")
                     refuse(
@@ -1401,7 +1409,10 @@ export function engineReach(
             );
         const common = {
             textureNames,
-            shadowLights: [],
+            shadowLights: nodeMaterialShadowLights(
+                shadowGenerators,
+                shadowLightIndices,
+            ),
             ...(blockEmitters ? { blockEmitters } : {}),
             ...(hasInstances === undefined ? {} : { hasInstances }),
         };
@@ -1427,6 +1438,65 @@ export function engineReach(
         return { kind: "module", ...reference, ...common };
     };
 
+    /**
+     * A node material's `shadowGenerators`, an array literal of the
+     * generators the reach knows, each paired with its light's slot
+     * (`nodeShadowLight`), checked against the `shadowLightIndices` a
+     * call names.
+     */
+    const nodeMaterialShadowLights = (
+        generators: IrExpression | undefined,
+        indices: IrExpression | undefined,
+    ): NodeShadowLight[] => {
+        if (!generators) {
+            if (indices)
+                refuse(
+                    indices.node,
+                    "A node material's shadowLightIndices names the lights of its shadowGenerators, which this call does not pass.",
+                );
+            return [];
+        }
+        const list = unview(generators);
+        if (
+            list.kind !== "array" ||
+            list.elements.some((element) => element.spread)
+        )
+            return refuse(
+                generators.node,
+                "A node material's shadowGenerators requires a generation-known generator list.",
+            );
+        const known = indices && generationValue(indices);
+        const named =
+            known === undefined || known === UNKNOWN_AT_GENERATION
+                ? undefined
+                : knownList(known);
+        if (indices && named?.length !== list.elements.length)
+            refuse(
+                indices.node,
+                "A node material's shadowLightIndices must name one light per shadow generator.",
+            );
+        return list.elements.map((element, position) => {
+            const generator = runtimeValue(element.value);
+            if (generator?.kind !== "shadow-generator")
+                return refuse(
+                    element.value.node,
+                    "A node material's shadowGenerators takes the generator a filter factory returned.",
+                );
+            const lightIndex = named?.[position];
+            if (lightIndex !== undefined && typeof lightIndex !== "number")
+                refuse(
+                    indices?.node ?? generators.node,
+                    "A node material's shadowLightIndices are compile-time numbers: the composed fragment names its bindings by the light's slot.",
+                );
+            return nodeShadowLight(
+                sceneManifest,
+                generator.index,
+                generators.node,
+                lightIndex,
+                (message) => refuse(indices?.node ?? generators.node, message),
+            );
+        });
+    };
     /**
      * A node material's `blockLoader`: a selection
      * `createNodeMaterialBlockLoader` made, or a program function that is a

@@ -1091,6 +1091,42 @@ main().catch(console.error);
     ]);
 });
 
+test("pairs a node material's shadow generators with their lights' slots", () => {
+    const source = (indices: string) =>
+        `import { addToScene, createArcRotateCamera, createDirectionalLight, createEngine, createEsmDirectionalShadowGenerator, createGround, createHemisphericLight, createSceneContext, parseNodeMaterialFromSnippet, registerSceneWithShadowSupport, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 8, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createHemisphericLight([0, 1, 0], 0.2));
+    const light = createDirectionalLight([-1, -2, -1], 1);
+    addToScene(scene, light);
+    const ground = createGround(engine, { width: 10, height: 10 });
+    ground.receiveShadows = true;
+    light.shadowGenerator = createEsmDirectionalShadowGenerator(engine, light, { mapSize: 512 });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, shadowGenerators: [light.shadowGenerator]${indices} });
+    ground.material = material;
+    addToScene(scene, ground);
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { manifest } = compileIrSource(source(""), {
+        fileName: "node-shadow-generators.ts",
+    });
+    assert.deepEqual(manifest.nodeMaterials?.[0]?.shadowLights, [
+        { lightIndex: 1, generatorIndex: 0 },
+    ]);
+    assert.throws(
+        () =>
+            compileIrSource(source(", shadowLightIndices: [0]"), {
+                fileName: "node-shadow-light-indices.ts",
+            }),
+        /names light 0 for a shadow generator built on light 1/,
+    );
+});
+
 test("holds an engine handle's type as the program's stored engine", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";

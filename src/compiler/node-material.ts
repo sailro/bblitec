@@ -578,40 +578,57 @@ function compileShadowLights(
                     "filter factory returned.",
             );
         }
-        const generator = context.sceneManifest.shadowGeneratorLight(
+        const named = indices?.[position];
+        const lightIndex = named && staticNumberValue(context, named);
+        if (named && lightIndex === undefined) {
+            context.fail(
+                named,
+                "A node material's shadowLightIndices are compile-time " +
+                    "numbers: the composed fragment names its bindings " +
+                    "by the light's slot.",
+            );
+        }
+        return nodeShadowLight(
+            context.sceneManifest,
             value.shadowGeneratorIndex,
             generatorsExpression,
+            lightIndex,
+            (message) => context.fail(named ?? generatorsExpression, message),
         );
-        // A call that names the slot is checked against the one the
-        // generator was built on; a call that omits the list takes the
-        // pin's own `[0, 1, ...]` default, which for a reached scene IS
-        // that slot -- so only a stated disagreement can fail here.
-        const named = indices?.[position];
-        if (named) {
-            const lightIndex = staticNumberValue(context, named);
-            if (lightIndex === undefined) {
-                context.fail(
-                    named,
-                    "A node material's shadowLightIndices are compile-time " +
-                        "numbers: the composed fragment names its bindings " +
-                        "by the light's slot.",
-                );
-            }
-            if (lightIndex !== generator.lightIndex) {
-                context.fail(
-                    named,
-                    `A node material names light ${lightIndex} for a ` +
-                        "shadow generator built on light " +
-                        `${generator.lightIndex}; the composed fragment ` +
-                        "binds by that slot.",
-                );
-            }
-        }
-        return {
-            lightIndex: generator.lightIndex,
-            generatorIndex: value.shadowGeneratorIndex,
-        };
     });
+}
+
+/**
+ * A node material's shadow generator, paired with the `scene.lights` slot
+ * of its light. A call that names the slot (`named`) is checked against
+ * the one the generator was built on; a call that omits the list takes the
+ * pin's own `[0, 1, ...]` default, which for a reached scene IS that slot
+ * -- so only a stated disagreement can fail here. The entry compiler's and
+ * the IR's engine reach alike.
+ */
+export function nodeShadowLight(
+    sceneManifest: {
+        shadowGeneratorLight(
+            index: number,
+            node: ts.Node,
+        ): { lightIndex: number };
+    },
+    generatorIndex: number,
+    site: ts.Node,
+    named: number | undefined,
+    fail: (message: string) => never,
+): NodeShadowLight {
+    const { lightIndex } = sceneManifest.shadowGeneratorLight(
+        generatorIndex,
+        site,
+    );
+    if (named !== undefined && named !== lightIndex)
+        fail(
+            `A node material names light ${named} for a shadow generator ` +
+                `built on light ${lightIndex}; the composed fragment binds ` +
+                "by that slot.",
+        );
+    return { lightIndex, generatorIndex };
 }
 
 /**
