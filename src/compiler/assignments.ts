@@ -4,6 +4,7 @@ import {
     sceneCameraAssignmentCpp,
 } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
+import { cameraTargetWrite } from "./camera-setters.js";
 import { EmissionMap, writable } from "./emission-transaction.js";
 import { storeClassField } from "./classes.js";
 import { resolvedBuiltinConstructor } from "./builtin-constructors.js";
@@ -3719,7 +3720,13 @@ function emitTargetPropertyAssignment(
         noteCameraRecordWrite(context, target, "target", undefined, false);
         context.emit({
             kind: "expression",
-            code: `${recordAt(`${context.requireEngine(target, expression)}.cameras`, target.cpp)}.target = ${context.compileVec3(expression.right, "double")};`,
+            code: cameraTargetWrite(
+                recordAt(
+                    `${context.requireEngine(target, expression)}.cameras`,
+                    target.cpp,
+                ),
+                context.compileVec3(expression.right, "double"),
+            ),
         });
         return true;
     }
@@ -3986,9 +3993,15 @@ function emitFixedDeltaMsAssignment(
 ): boolean {
     const { expression, target, property, operator } = state;
     if (target.kind === "scene" && property === "fixedDeltaMs") {
+        const location =
+            fieldLocation("scene", property, target.cpp, "") ??
+            context.fail(
+                expression,
+                "The scene fixedDeltaMs has no field rule.",
+            );
         context.emit({
             kind: "expression",
-            code: `${target.cpp}.fixed_delta_ms ${operator} ${context.compileNumber(expression.right, "double")};`,
+            code: `${location} ${operator} ${context.compileNumber(expression.right, "double")};`,
         });
         return true;
     }

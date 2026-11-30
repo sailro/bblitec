@@ -10,7 +10,11 @@ import {
 } from "../option-helpers.js";
 import { isAbsentValue, presenceFlagCpp, type Value } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
-import { CAMERA_LIMIT_PROPERTIES } from "../camera-setters.js";
+import {
+    CAMERA_LIMIT_PROPERTIES,
+    cameraLimitsCpp,
+    cameraLimitsWrite,
+} from "../camera-setters.js";
 import { recordAt } from "../record-access.js";
 import { isNullable } from "../type-facts.js";
 
@@ -591,16 +595,13 @@ export function compileCameraIntrinsic(
                 );
             }
             const limits = context.expectObjectLiteral(argumentAt(call, 1));
-            const fields = CAMERA_LIMIT_PROPERTIES;
-            let presentMask = 0;
             // A limit written undefined removes that wall.
             const limitsType = context.checker.getNonNullableType(
                 context.checker.getTypeAtLocation(argumentAt(call, 1)),
             );
-            const values = fields.map((field, index) => {
+            const values = CAMERA_LIMIT_PROPERTIES.map((field) => {
                 const value = context.objectProperty(limits, field);
-                if (!value) return "std::nullopt";
-                presentMask |= 1 << index;
+                if (!value) return undefined;
                 const member = context.checker.getPropertyOfType(
                     limitsType,
                     field,
@@ -619,9 +620,11 @@ export function compileCameraIntrinsic(
             const engine = context.requireEngine(camera, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::write_camera_limits(${engine}, ${camera.cpp}, ` +
-                    `${presentMask}u, std::array<std::optional<double>, 6>{${values.join(", ")}})`,
+                cpp: cameraLimitsWrite(
+                    engine,
+                    camera.cpp,
+                    cameraLimitsCpp(values),
+                ),
             };
         }
 

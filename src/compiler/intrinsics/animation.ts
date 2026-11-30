@@ -3,6 +3,11 @@ import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { argumentAt } from "../syntax.js";
 import {
+    ANIMATION_GROUP_NATIVES,
+    gltfGoToFrameCpp,
+    gltfGroupOperationCpp,
+} from "../../engine-operations.js";
+import {
     pinnedEnumMemberName,
     staticNumberValue,
     validateObjectProperties,
@@ -62,13 +67,6 @@ function maskModeInclude(
     }
     return member === "Include";
 }
-
-/** The pinned group operations and the native functions lowered from them. */
-const groupOperationNatives: Record<string, string> = {
-    playAnimation: "play_animation",
-    pauseAnimation: "pause_animation",
-    stopAnimation: "stop_animation",
-};
 
 /**
  * The two group factories produce different native things — a loader
@@ -651,10 +649,9 @@ export function compileAnimationIntrinsic(
             // operations update their public playback state in place.
             if (group.animationGroupSource === "property") {
                 context.reachFeature("animation:property", call);
-                const native = groupOperationNatives[importedName]!;
                 return {
                     kind: "void",
-                    cpp: `bbl::${native}(${group.cpp})`,
+                    cpp: `bbl::${ANIMATION_GROUP_NATIVES[importedName]}(${group.cpp})`,
                 };
             }
             requireGltfGroupSource(
@@ -664,13 +661,13 @@ export function compileAnimationIntrinsic(
                 importedName,
             );
             context.reachFeature("animation:gltf-groups", call);
-            const native = groupOperationNatives[importedName]!;
             return {
                 kind: "void",
-                cpp:
-                    `bbl::${native}(` +
-                    `${context.requireEngine(group, call)}, ` +
-                    `${group.cpp})`,
+                cpp: gltfGroupOperationCpp(
+                    importedName,
+                    context.requireEngine(group, call),
+                    group.cpp,
+                ),
             };
         }
 
@@ -699,11 +696,12 @@ export function compileAnimationIntrinsic(
                 context.reachFeature("animation:gltf-groups", call);
                 return {
                     kind: "void",
-                    cpp:
-                        `bbl::go_to_frame(` +
-                        `${context.requireEngine(group, call)}, ` +
-                        `${group.cpp}, ${frame}, ` +
-                        `${engineArgument !== undefined ? "true" : "false"})`,
+                    cpp: gltfGoToFrameCpp(
+                        context.requireEngine(group, call),
+                        group.cpp,
+                        frame,
+                        engineArgument !== undefined,
+                    ),
                 };
             }
             if (engineArgument !== undefined) {

@@ -13,6 +13,11 @@ import type { EngineObjectKind } from "./compiler/data-types/handles.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
 import { solidTextureFileCpp } from "./compiler/pbr-texture-slots.js";
 import {
+    CAMERA_LIMIT_PROPERTIES,
+    cameraLimitsCpp,
+    cameraLimitsWrite,
+} from "./compiler/camera-setters.js";
+import {
     billboardSystemDefaults,
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
@@ -293,6 +298,17 @@ export const GROUND_OPTIONS: EngineOptions<
     // The UV scale's lanes are a `bbl::Vec2`.
     initializer: ([width, height, subdivisions, u, v]) =>
         `${width}, ${height}, ${subdivisions}, bbl::Vec2{${u}, ${v}}`,
+};
+
+/** `PlaneOptions`: each side defaulting to `size`, which defaults to 1; floats. */
+export const PLANE_OPTIONS: EngineOptions<[string, string]> = {
+    names: ["size", "width", "height"],
+    forms: { size: "float", width: "float", height: "float" },
+    fields: (option) => {
+        const size = option("size") ?? "1.0f";
+        return [option("width") ?? size, option("height") ?? size];
+    },
+    initializer: joinedFields,
 };
 
 /** `TorusOptions`: diameter 1, thickness 0.5, 16 segments; lengths are doubles. */
@@ -1000,7 +1016,76 @@ const boxOptions = spelledOptions(BOX_OPTIONS);
 const groundOptions = spelledOptions(GROUND_OPTIONS);
 const torusOptions = spelledOptions(TORUS_OPTIONS);
 const torusKnotOptions = spelledOptions(TORUS_KNOT_OPTIONS);
+const planeOptions = spelledOptions(PLANE_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
+
+/**
+ * `goToFrame` on a glTF animation group: the frame a double, as both
+ * seekers divide it by the clip's rate in JavaScript numbers. The pin's
+ * engine argument only lets a stopped group still pose, so what travels
+ * is whether the caller passed it.
+ */
+export function gltfGoToFrameCpp(
+    engine: string,
+    group: string,
+    frame: string,
+    withEngine: boolean,
+): string {
+    return `bbl::go_to_frame(${engine}, ${group}, ${frame}, ${withEngine ? "true" : "false"})`;
+}
+
+/** `createHavokWorld`'s world over `scene`, its gravity the pin's default where omitted. */
+export function havokWorldCpp(
+    scene: string,
+    gravity: string | undefined,
+): string {
+    return `bbl::upstream::create_havok_world(${scene}, ${gravity ?? "bbl::upstream::pinned_default_gravity()"})`;
+}
+
+/** `loadBabylon` of the packaged file at `path`, its options as `babylonLoadOptionsCpp` spells them. */
+export function babylonLoadCpp(
+    engine: string,
+    path: string,
+    options: string,
+): string {
+    return `bbl::load_babylon(${engine}, ${path}, ${options})`;
+}
+
+/** `loadBabylon`'s `loadCamera` and `loadTextures`, C++ booleans. */
+export function babylonLoadOptionsCpp(
+    loadCamera: string,
+    loadTextures: string,
+): string {
+    return `${loadCamera}, ${loadTextures}`;
+}
+
+/** The pinned group operations and the native functions lowered from them. */
+export const ANIMATION_GROUP_NATIVES = {
+    playAnimation: "play_animation",
+    pauseAnimation: "pause_animation",
+    stopAnimation: "stop_animation",
+} as const;
+export type AnimationGroupOperation = keyof typeof ANIMATION_GROUP_NATIVES;
+
+/** A group operation on a glTF animation group, which the engine holds. */
+export function gltfGroupOperationCpp(
+    operation: AnimationGroupOperation,
+    engine: string,
+    group: string,
+): string {
+    return `bbl::${ANIMATION_GROUP_NATIVES[operation]}(${engine}, ${group})`;
+}
+
+const gltfGroupOperation = (
+    operation: AnimationGroupOperation,
+): EngineOperation => ({
+    features: ["animation:gltf-groups"],
+    parameters: [handle("animation-group")],
+    required: 1,
+    spell: (engine, [group]) =>
+        gltfGroupOperationCpp(operation, engine, group ?? ""),
+    synchronous: true,
+});
 
 const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
@@ -1102,6 +1187,79 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [camera, , scene]) =>
             attachControlCpp(engine, camera ?? "", scene ?? ""),
+        synchronous: true,
+    },
+    /**
+     * The physics engine module a scene loads (`await HavokPhysics(...)`)
+     * carries nothing: a native build reaches its solver through the PAL.
+     */
+    createHavokWorld: {
+        features: ["physics:world"],
+        parameters: [
+            handle("scene"),
+            { kind: "absorbed" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [scene, , gravity]) =>
+            havokWorldCpp(scene ?? "", gravity),
+        result: "physics-world",
+        synchronous: true,
+    },
+    /** The pin's own end of the render loop: a flag the frame conductor reads. */
+    stopEngine: {
+        features: [],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: (_engine, [engine]) => `bbl::stop_engine(${engine})`,
+        synchronous: true,
+    },
+    onPhysicsAfterStep: {
+        features: [],
+        parameters: [handle("physics-world"), { kind: "frame-callback" }],
+        required: 2,
+        spell: (_engine, [world, callback]) =>
+            `bbl::upstream::on_physics_after_step(${world}, ${callback})`,
+        synchronous: true,
+    },
+    /** Its shape type and options are the engine reach's to prepare. */
+    createPhysicsAggregate: {
+        features: ["physics:aggregate"],
+        parameters: [
+            handle("physics-world"),
+            handle("mesh"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 4,
+        spell: (_engine, [world, mesh, shape, options]) =>
+            `bbl::upstream::create_physics_aggregate(${world}, ${mesh}, bbl::upstream::PhysicsShapeType::${shape}, ${options})`,
+        result: "physics-aggregate",
+        synchronous: true,
+    },
+    /** Its limits' types are the engine reach's to check: each a number. */
+    setCameraLimits: {
+        features: ["camera:arc-rotate"],
+        parameters: [
+            handle("camera"),
+            {
+                kind: "bag",
+                spell: (limits) => {
+                    if (!limits.names || !limits.field)
+                        return limits.fail(
+                            "setCameraLimits takes its limits as an object literal.",
+                        );
+                    const field = limits.field;
+                    return cameraLimitsCpp(
+                        CAMERA_LIMIT_PROPERTIES.map((name) => field(name)?.cpp),
+                    );
+                },
+            },
+            handle("scene"),
+        ],
+        required: 2,
+        spell: (engine, [camera, limits]) =>
+            cameraLimitsWrite(engine, camera ?? "", limits ?? ""),
         synchronous: true,
     },
     attachFreeControl: {
@@ -1325,6 +1483,19 @@ export const ENGINE_OPERATIONS = operations({
         result: "transform-node",
         synchronous: true,
     },
+    createPlane: {
+        sceneMesh: "plane",
+        features: ["mesh:plane"],
+        parameters: [
+            handle("engine"),
+            { kind: "options", options: planeOptions, precision: "float" },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_plane(${engine}, bbl::PlaneOptions{${options ?? defaultOptionFields(PLANE_OPTIONS, "float")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
     createFreeCamera: {
         ordered: true,
         features: ["camera:free"],
@@ -1376,6 +1547,24 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [engine, path]) =>
             gltfLoadCpp(engine ?? "", path ?? "", false),
+        result: "asset",
+        synchronous: true,
+    },
+    /** Its features, file and options are `registerBabylonLoad`'s. */
+    loadBabylon: {
+        features: [],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: (_engine, [engine, path, options]) =>
+            babylonLoadCpp(
+                engine ?? "",
+                path ?? "",
+                options ?? babylonLoadOptionsCpp("true", "true"),
+            ),
         result: "asset",
         synchronous: true,
     },
@@ -1639,6 +1828,26 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::on_scene_dispose(${scene}, ${callback})`,
         synchronous: true,
     },
+    goToFrame: {
+        features: ["animation:gltf-groups"],
+        parameters: [
+            handle("animation-group"),
+            { kind: "number", precision: "double" },
+            handle("engine"),
+        ],
+        required: 2,
+        spell: (engine, [group, frame, withEngine]) =>
+            gltfGoToFrameCpp(
+                engine,
+                group ?? "",
+                frame ?? "",
+                withEngine !== undefined,
+            ),
+        synchronous: true,
+    },
+    playAnimation: gltfGroupOperation("playAnimation"),
+    pauseAnimation: gltfGroupOperation("pauseAnimation"),
+    stopAnimation: gltfGroupOperation("stopAnimation"),
     onBeforeRender: {
         features: [],
         parameters: [handle("scene"), { kind: "frame-callback" }],

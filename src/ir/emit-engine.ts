@@ -9,7 +9,10 @@ import {
     fieldValueKind,
 } from "../compiler/properties.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
-import { cameraScalarWrite } from "../compiler/camera-setters.js";
+import {
+    cameraScalarWrite,
+    cameraTargetWrite,
+} from "../compiler/camera-setters.js";
 import {
     directPropertyPrecision,
     lightProperties,
@@ -55,6 +58,7 @@ import type {
     IrLogicalOperator,
 } from "./model.js";
 import { refuse } from "./refusal.js";
+import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
 import { pbrMaterialSettings } from "../compiler/intrinsics/material-options.js";
 
 /**
@@ -153,6 +157,8 @@ export interface EngineEmissionOptions {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared, by call. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
+    /** The meshes the engine reach constructed out of run order, by call: the runtime profile each draws through. */
+    readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
     readonly callbacks: ReadonlySet<IrFunction>;
 }
@@ -224,10 +230,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     : prepared;
             });
             const cpp = operation.spell(engine, spelled);
+            const profile = options.runtimeMeshes.get(expression);
             const finished =
                 name === "createPbrMaterial"
                     ? finishedPbrMaterial(cpp, args[0], engine)
-                    : cpp;
+                    : profile === undefined
+                      ? cpp
+                      : runtimeMeshCreationCpp(engine, profile, cpp);
             return {
                 cpp: operation.held ? operation.held(finished) : finished,
                 ...(operation.result ? { handle: operation.result } : {}),
@@ -277,6 +286,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return refuse(
                     node,
                     "A compound store to an engine property is not spelled yet.",
+                );
+            if (object.handle === "camera" && name === "target")
+                return cameraTargetWrite(
+                    recordAt(`${options.engine}.cameras`, object.cpp),
+                    spellArgument(
+                        { kind: "vec3", precision: "double" },
+                        value,
+                        name,
+                    ),
                 );
             // A Standard material's diffuse texture, through the setter of
             // its storage the engine reach prepared: the IR holds a texture
@@ -501,6 +519,13 @@ function spellArgument(
         case "surface":
             return "";
         case "handle":
+            // A handle the program holds boxed (a nullable engine object
+            // viewed as its type) is not one the native call takes.
+            if (operand.handle === undefined)
+                return refuse(
+                    node,
+                    `${operation}'s ${parameter.handle} is held as a dynamic value here, not as its handle.`,
+                );
             return operand.cpp;
         case "number": {
             const value = generationValue(operand.expression);
@@ -758,7 +783,7 @@ function vectorLanes2(
 }
 
 /** A three-lane value's lanes: `[x, y, z]` or `{ x, y, z }`. */
-function vectorLanes(
+export function vectorLanes(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
 ): readonly number[] | undefined {
     if (value === UNKNOWN_AT_GENERATION || value === null) return undefined;

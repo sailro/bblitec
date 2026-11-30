@@ -8,7 +8,11 @@ import { CompileError } from "../src/compiler/compile-error.js";
 import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
-import { engineCallName, engineStage } from "../src/ir/engine.js";
+import {
+    engineCallName,
+    engineStage,
+    irPrimaryCanvasContext,
+} from "../src/ir/engine.js";
 import {
     engineEmission,
     type EngineEmission,
@@ -68,7 +72,11 @@ function staged(source: string): {
         "ir-engine.ts",
     );
     const ir = lowerProgram(program, checker, sourceFile);
-    const facts = engineStage(ir, checker);
+    const facts = engineStage(
+        ir,
+        checker,
+        irPrimaryCanvasContext(program, checker, sourceFile),
+    );
     return { ir, checker, facts, dump: printProgram(ir, checker) };
 }
 
@@ -231,6 +239,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         prepared: new Map(),
         callbacks: new Set(),
         preparedCalls: new Map(),
+        runtimeMeshes: new Map(),
     });
     // The entry compiler's main.cpp for scene2, but the camera's two angles,
     // which generation folds (`-Math.PI / 2` is exactly -1.5707963267948966)
@@ -691,20 +700,272 @@ async function main(): Promise<void> {
     await new Promise<void>((resolve) => setTimeout(resolve, 1));
     await registerScene(createSceneContext(engine));
     await startEngine(engine);
+    canvas.dataset.ready = "true";
 }
 main().catch(console.error);
 `,
         { fileName: "realm-canvas.ts" },
     );
     assert.equal(lowered.facts.realm, true);
-    // The canvas lookup stays: the realm engine renders into it.
+    // The canvas lookup and its dataset write stay: the realm engine
+    // renders into the window's primary canvas, whose readiness gates the
+    // capture.
     assert.deepEqual(lowered.facts.erasedBrowser, []);
+    assert.deepEqual(lowered.facts.primaryCanvasIds, ["renderCanvas"]);
+    assert.equal(lowered.facts.canvasReadyGate, true);
     for (const feature of [
         "platform:workers",
         "platform:window",
         "ui:rml",
     ] as const)
         assert.ok(lowered.parts.features.has(feature), feature);
+});
+
+test("finds a realm program's engine canvas as the entry compiler does", () => {
+    const realm = (
+        lookup: string,
+    ) => `import { createEngine, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    ${lookup}
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    // A bare canvas query selects the host's own canvas.
+    const bare = lowerIrSource(
+        realm(
+            `const engine = await createEngine(document.querySelector("canvas") as HTMLCanvasElement);`,
+        ),
+        { fileName: "realm-bare-canvas.ts" },
+    );
+    assert.deepEqual(bare.facts.primaryCanvasIds, ["renderCanvas"]);
+    assert.throws(
+        () =>
+            lowerIrSource(
+                realm(
+                    `const engine = await createEngine(document.getElementById("a") as HTMLCanvasElement); await createEngine(document.getElementById("b") as HTMLCanvasElement);`,
+                ),
+                { fileName: "realm-two-canvases.ts" },
+            ),
+        /Multiple implicit engine canvases/,
+    );
+});
+
+test("constructs out of run order through the run-time consequences both pipelines share", () => {
+    const program = (body: string) => `import {
+    addToScene, createArcRotateCamera, createDirectionalLight, createEngine, createSceneContext,
+    createSphere, createStandardMaterial, registerScene, startEngine,
+} from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function ball(engine: EngineContext, scene: SceneContext): void {
+    addToScene(scene, createSphere(engine));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createDirectionalLight([0, -1, 0]));
+    ${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    // A sphere and its material in a loop, and one in a function called
+    // twice: each creation site a runtime profile, its store recorded on it.
+    const { cpp } = compileIrSource(
+        program(`for (let i = 0; i < 3; i++) {
+        const sphere = createSphere(engine);
+        const material = createStandardMaterial();
+        sphere.material = material;
+        addToScene(scene, sphere);
+    }
+    ball(engine, scene);
+    ball(engine, scene);`),
+        { fileName: "runtime-constructions.ts" },
+    );
+    assert.equal(cpp.match(/begin_scene_mesh_profile\(/g)?.length, 2, cpp);
+    // A light counts in the scene's lights, which run order settles.
+    assert.throws(
+        () =>
+            compileIrSource(
+                program(`for (let i = 0; i < 2; i++)
+        addToScene(scene, createDirectionalLight([0, -1, 0]));`),
+                { fileName: "runtime-light.ts" },
+            ),
+        /records per call/,
+    );
+});
+
+test("stores a scene's fixed delta and a camera's target through their shared owners", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.fixedDeltaMs = 16;
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    camera.target = { x: 1, y: 2, z: 3 };
+    scene.camera = camera;
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "scene-stores.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    assert.ok(
+        lines.some((line) => /^\w+\.fixed_delta_ms = 16\.0;$/.test(line)),
+        cpp,
+    );
+    assert.ok(
+        lines.some((line) =>
+            /\.cameras.*\.target = bbl::Vec3d\{1\.0, 2\.0, 3\.0\};$/.test(line),
+        ),
+        cpp,
+    );
+});
+
+test("reaches an array literal's engine operations in run order, and its elements", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const [sphere, , box] = [createSphere(engine), 0, createBox(engine)];
+    sphere.material = createStandardMaterial();
+    addToScene(scene, sphere);
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "array-operations.ts" },
+    );
+    // Each construction is definite: walked once, in run order.
+    assert.doesNotMatch(cpp, /begin_scene_mesh_profile/);
+});
+
+test("reaches loadBabylon through the entry compiler's load and refuses an option it does not take", () => {
+    const program = (
+        options: string,
+    ) => `import { addToScene, createEngine, createSceneContext, loadBabylon, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, await loadBabylon(engine, "https://example.com/a.babylon"${options}));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const lowered = lowerIrSource(program(", { loadCamera: false }"), {
+        fileName: "load-babylon.ts",
+    });
+    assert.ok(lowered.parts.features.has("loader:babylon"));
+    // A literal `false` reaches no camera parser.
+    assert.ok(!lowered.parts.features.has("camera:free"));
+    assert.throws(
+        () =>
+            lowerIrSource(program(", { maxMeshes: 2 }"), {
+                fileName: "load-babylon-max.ts",
+            }),
+        /maxMeshes truncates/,
+    );
+});
+
+test("writes an ArcRotate camera's limits through the shared native write", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, setCameraLimits, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const span = 2;
+    setCameraLimits(camera, { upperBetaLimit: 1.5, lowerRadiusLimit: span * 2 }, scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "camera-limits.ts" },
+    );
+    // upperBetaLimit is bit 3, lowerRadiusLimit bit 4.
+    assert.match(
+        cpp,
+        /bbl::write_camera_limits\(\w+, \w+, 24u, std::array<std::optional<double>, 6>\{std::nullopt, std::nullopt, std::nullopt, 1\.5, .+, std::nullopt\}\)/,
+    );
+});
+
+test("reaches a Havok world and its primitive aggregates through the entry compiler's owners", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, createSphere, onBeforeRender, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    onBeforeRender(scene, () => {
+        canvas.dataset.drawCalls = String(engine.drawCallCount);
+    });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    createPhysicsAggregate(world, sphere, PhysicsShapeType.SPHERE, { mass: 1, restitution: 0.75 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "havok-aggregate.ts" },
+    );
+    for (const pattern of [
+        /bbl::upstream::create_havok_world\(\w+, bbl::Vec3d\{0\.0, -9\.8, 0\.0\}\)/,
+        /bbl::upstream::create_physics_aggregate\(\w+, \w+, bbl::upstream::PhysicsShapeType::SPHERE, bbl::upstream::PhysicsAggregateOptions\{1\.0, bbl::js::Nullable<double>\{\}, bbl::js::Nullable<double>\{0\.75\}, /,
+    ])
+        assert.match(cpp, pattern);
+    // The frame callback's canvas write is erased, and so is its capture.
+    assert.doesNotMatch(cpp, /canvas/);
+});
+
+test("records a scene's tone-mapping enable write for composition", () => {
+    const program = (
+        store: string,
+    ) => `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${store}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const mutable = (store: string) =>
+        JSON.stringify(
+            lowerIrSource(program(store), {
+                fileName: "tone-mapping.ts",
+            }).parts.records([]),
+        ).includes('"mutableToneMappingEnabled":true');
+    assert.equal(
+        mutable("scene.imageProcessing.toneMappingEnabled = false;"),
+        true,
+    );
+    assert.equal(mutable(""), false);
 });
 
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {

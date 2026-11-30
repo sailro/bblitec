@@ -12,6 +12,8 @@ import {
     EmissionMap,
 } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
+import type { CompilerSymbols } from "./symbols.js";
+import type { ResolvedCompileOptions } from "./types.js";
 import {
     deploymentLocation,
     deploymentUrl,
@@ -316,16 +318,19 @@ const primaryCanvasIdsByEntry = new WeakMap<
     { ids: ReadonlySet<string>; implicit: ReadonlySet<ts.CallExpression> }
 >();
 
-type PrimaryCanvasContext = Pick<
-    LoweringServices,
-    | "checker"
-    | "sourceFile"
-    | "sourceFiles"
-    | "symbols"
-    | "unwrap"
-    | "libraryGlobal"
-    | "options"
->;
+/**
+ * What the engine canvas ids read of a program: its files and their
+ * symbols, and whether a host page authors its canvas. The entry compiler
+ * passes its lowering services; the IR builds one from its program.
+ */
+export interface PrimaryCanvasContext {
+    readonly checker: ts.TypeChecker;
+    readonly sourceFile: ts.SourceFile;
+    sourceFiles(): readonly ts.SourceFile[];
+    readonly symbols: Pick<CompilerSymbols, "valueSymbol" | "importedName">;
+    unwrap(expression: ts.Expression): ts.Expression;
+    readonly options: Pick<ResolvedCompileOptions, "hostPage">;
+}
 
 /**
  * The ids a document lookup finds the native primary canvas by:
@@ -453,6 +458,26 @@ export function isImplicitPrimaryCanvasLookup(
         engineCanvasLookups(context).implicit.has(call) &&
         hasImplicitCanvasHost(context)
     );
+}
+
+/**
+ * The engine canvases a window application's main creates in its window
+ * document before the entry runs: the engine canvas ids no host element
+ * stands for, at most one.
+ */
+export function implicitEngineCanvasIds(
+    context: PrimaryCanvasContext,
+    hostElementIds: Pick<ReadonlySet<string>, "has">,
+    fail: (message: string) => never,
+): string[] {
+    const ids = [...engineCanvasIds(context)].filter(
+        (id) => !hostElementIds.has(id),
+    );
+    if (ids.length > 1)
+        fail(
+            "Multiple implicit engine canvases require explicit host elements.",
+        );
+    return ids;
 }
 
 /** Engine canvas IDs, including the host's default for a proven bare canvas lookup. */

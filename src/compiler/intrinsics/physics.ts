@@ -52,6 +52,8 @@ import {
     type RequiredObjectNumberContext,
 } from "./engine-options.js";
 import { unionMembers } from "../type-facts.js";
+import type { CompilerSymbols } from "../symbols.js";
+import { ENGINE_OPERATIONS, havokWorldCpp } from "../../engine-operations.js";
 
 export interface PhysicsIntrinsicContext
     extends
@@ -192,7 +194,8 @@ function nullableShapeParameter(
     node: ts.Node | undefined,
 ): string {
     const lane = `bbl::js::Nullable<${qualifiedShapeParameterStorage(shape)}>`;
-    if (!value || value.kind === "json-null") return `${lane}{}`;
+    if (!value || value.kind === "json-null")
+        return nullablePhysicsLaneCpp(shape, undefined);
     if (value.kind === "data" && value.dataType?.kind === "optional") {
         if (shape === "number" && value.dataType.inner.kind === "number")
             return value.cpp;
@@ -234,7 +237,7 @@ function nullableShapeParameter(
         shape === "vec3"
             ? context.vec3FromRecord(value, node!, "double")
             : context.castNumber(value, "double");
-    return `${lane}{${cpp}}`;
+    return nullablePhysicsLaneCpp(shape, cpp);
 }
 
 /**
@@ -249,7 +252,7 @@ function nullableShapeParameter(
  * parameters are. `rotation` stays absent from both, so a rotated primitive
  * still refuses rather than shipping the pin's identity quaternion.
  */
-const AGGREGATE_OPTIONS = [
+export const AGGREGATE_OPTIONS = [
     "mass",
     "friction",
     "restitution",
@@ -257,6 +260,10 @@ const AGGREGATE_OPTIONS = [
     ...SHAPE_PARAMETERS.map(([pinned]) => pinned),
     "startAsleep",
 ] as const;
+
+export const PHYSICS_AGGREGATE_OPTIONS_REFUSAL =
+    "A physics aggregate option outside this prototype's reached " +
+    `slice (${AGGREGATE_OPTIONS.join(", ")}).`;
 
 export function compilePhysicsIntrinsic(
     context: PhysicsIntrinsicContext,
@@ -586,41 +593,71 @@ function expectShapeType(
     expression: ts.Expression,
     allowContainer = false,
 ): string {
-    let member: string | undefined;
-    if (
-        ts.isPropertyAccessExpression(expression) &&
-        ts.isIdentifier(expression.expression) &&
-        context.symbols.importedName(expression.expression) ===
-            "PhysicsShapeType"
-    ) {
-        member = expression.name.text;
-    } else {
+    let member = pinnedShapeTypeName(context.symbols, expression, undefined);
+    if (!member) {
         const value = context.compileValue(expression);
         if (value.staticNumber !== undefined && !value.parameterBinding)
-            member = context.symbols.pinnedEnumMemberForValue(
+            member = pinnedShapeTypeName(
+                context.symbols,
                 expression,
-                "PhysicsShapeType",
                 value.staticNumber,
             );
     }
+    return physicsShapeTypeMember(member, allowContainer, (message) =>
+        context.fail(expression, message),
+    );
+}
+
+/**
+ * The `PhysicsShapeType` member an expression names: the member it reads
+ * (`PhysicsShapeType.SPHERE`), else the one whose value it has where
+ * generation knows it (`value`).
+ */
+export function pinnedShapeTypeName(
+    symbols: Pick<CompilerSymbols, "importedName" | "pinnedEnumMemberForValue">,
+    expression: ts.Expression,
+    value: number | undefined,
+): string | undefined {
+    if (
+        ts.isPropertyAccessExpression(expression) &&
+        ts.isIdentifier(expression.expression) &&
+        symbols.importedName(expression.expression) === "PhysicsShapeType"
+    )
+        return expression.name.text;
+    return value === undefined
+        ? undefined
+        : symbols.pinnedEnumMemberForValue(
+              expression,
+              "PhysicsShapeType",
+              value,
+          );
+}
+
+/**
+ * The `PhysicsShapeType` member a shape is built as, by its pinned name:
+ * one this port lowers (`SHAPE_TYPES`), a container only where
+ * `allowContainer`.
+ */
+export function physicsShapeTypeMember(
+    member: string | undefined,
+    allowContainer: boolean,
+    fail: (message: string) => never,
+): string {
     if (!member)
-        context.fail(
-            expression,
+        return fail(
             "A physics shape requires a construction-known pinned PhysicsShapeType value.",
         );
     if (
         !(SHAPE_TYPES as readonly string[]).includes(member) ||
         (member === "CONTAINER" && !allowContainer)
-    ) {
-        context.fail(
-            expression,
+    )
+        fail(
             `PhysicsShapeType.${member} is not reached by this ` +
                 "prototype. The primitive shapes " +
                 "`createPrimitivePhysicsShapeHandle` builds and the two " +
                 `mesh-derived ones are lowered (${SHAPE_TYPES.join(", ")}); ` +
                 "Containers require createPhysicsShape; heightfields need their pinned path.",
         );
-    }
     return member;
 }
 
@@ -717,8 +754,7 @@ function compileAggregateOptions(
         context,
         object,
         AGGREGATE_OPTIONS,
-        "A physics aggregate option outside this prototype's reached " +
-            `slice (${AGGREGATE_OPTIONS.join(", ")}).`,
+        PHYSICS_AGGREGATE_OPTIONS_REFUSAL,
     );
     // `mass` is not optional in the pinned interface and decides the
     // motion type, so it reads through the required helper the other
@@ -756,14 +792,41 @@ function compileAggregateOptions(
     const startAsleep = startAsleepExpression
         ? context.compileBoolean(startAsleepExpression)
         : "false";
+    return physicsAggregateOptionsCpp({
+        mass,
+        friction: optional("friction"),
+        restitution: optional("restitution"),
+        ...(shape ? { shape: shape.cpp } : {}),
+        geometry,
+        startAsleep,
+    });
+}
+
+/** The `PhysicsAggregateOptions` a scene writes, each lane spelled; an omitted shape is none. */
+export function physicsAggregateOptionsCpp(options: {
+    readonly mass: string;
+    readonly friction: string;
+    readonly restitution: string;
+    readonly shape?: string;
+    readonly geometry: readonly string[];
+    readonly startAsleep: string;
+}): string {
     return (
         `bbl::upstream::PhysicsAggregateOptions{` +
-        `${mass}, ` +
-        `${optional("friction")}, ` +
-        `${optional("restitution")}, ` +
-        `${shape ? `${shape.cpp}.handle` : "bbl::pal::PhysicsShapeHandle{}"}, ` +
-        `${geometry.join(", ")}, ${startAsleep}}`
+        `${options.mass}, ` +
+        `${options.friction}, ` +
+        `${options.restitution}, ` +
+        `${options.shape ? `${options.shape}.handle` : "bbl::pal::PhysicsShapeHandle{}"}, ` +
+        `${options.geometry.join(", ")}, ${options.startAsleep}}`
     );
+}
+
+/** An optional physics lane (`SHAPE_PARAMETERS`' storage): absent, or the value spelled. */
+export function nullablePhysicsLaneCpp(
+    shape: (typeof SHAPE_PARAMETERS)[number][2],
+    value: string | undefined,
+): string {
+    return `bbl::js::Nullable<${qualifiedShapeParameterStorage(shape)}>{${value ?? ""}}`;
 }
 
 function compileCreateHeightFieldShape(
@@ -1047,11 +1110,12 @@ function compileCreateHavokWorld(
     // default and is resolved by the generated factory, not here.
     const gravity = call.arguments[2]
         ? context.compileVec3(call.arguments[2], "double")
-        : "bbl::upstream::pinned_default_gravity()";
-    context.reachFeature("physics:world", call);
+        : undefined;
+    for (const feature of ENGINE_OPERATIONS.createHavokWorld.features)
+        context.reachFeature(feature, call);
     return {
         kind: "physics-world",
-        cpp: `bbl::upstream::create_havok_world(` + `${scene.cpp}, ${gravity})`,
+        cpp: havokWorldCpp(scene.cpp, gravity),
         ...(scene.engineCpp ? { engineCpp: scene.engineCpp } : {}),
     };
 }
@@ -1436,10 +1500,10 @@ function compileOnPhysicsAfterStep(
     context.expectKind(world, "physics-world", argumentAt(call, 0));
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::on_physics_after_step(` +
-            `${world.cpp}, ` +
-            `${context.callbacks.compileFrameCallback(argumentAt(call, 1))})`,
+        cpp: ENGINE_OPERATIONS.onPhysicsAfterStep.spell(world.cpp, [
+            world.cpp,
+            context.callbacks.compileFrameCallback(argumentAt(call, 1)),
+        ]),
     };
 }
 
@@ -1455,14 +1519,16 @@ function compileCreatePhysicsAggregate(
     context.expectSameEngine(world, mesh, call);
     const shapeType = expectShapeType(context, argumentAt(call, 2));
     const options = compileAggregateOptions(context, argumentAt(call, 3));
-    context.reachFeature("physics:aggregate", call);
+    for (const feature of ENGINE_OPERATIONS.createPhysicsAggregate.features)
+        context.reachFeature(feature, call);
     return {
         kind: "physics-aggregate",
-        cpp:
-            `bbl::upstream::create_physics_aggregate(` +
-            `${world.cpp}, ${mesh.cpp}, ` +
-            `bbl::upstream::PhysicsShapeType::${shapeType}, ` +
-            `${options})`,
+        cpp: ENGINE_OPERATIONS.createPhysicsAggregate.spell(world.cpp, [
+            world.cpp,
+            mesh.cpp,
+            shapeType,
+            options,
+        ]),
         ...(mesh.engineCpp ? { engineCpp: mesh.engineCpp } : {}),
     };
 }
