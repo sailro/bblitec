@@ -944,6 +944,59 @@ main().catch(console.error);
     assert.match(cpp, /bool f1_isOn\(\) \{/);
 });
 
+test("stores a PBR material's record field on a material its type view proves PBR, refusing another family's", () => {
+    const source = (setup: string, store: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createPbrMaterial, createSphere, createStandardMaterial, registerScene } from "babylon-lite";
+import type { PbrMaterialProps } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+${setup}
+    addToScene(scene, sphere);
+${store}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    // A material read back off the scene's meshes: the reach does not know
+    // it, its PBR view proves its family, and the field composes nothing.
+    const { cpp } = compileIrSource(
+        source(
+            "    sphere.material = createPbrMaterial({});",
+            `    for (const mesh of scene.meshes) {
+        const mat = mesh.material as PbrMaterialProps | undefined;
+        if (mat) mat.usePhysicalLightFalloff = false;
+    }`,
+        ),
+        { fileName: "pbr-falloff.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::handle_at\(\w+\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(\w+, "a material"\)\)\.use_physical_light_falloff = false;/,
+    );
+    // A known Standard material is not a PBR one.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "    const standard = createStandardMaterial();\n    sphere.material = standard;",
+                    "    (standard as unknown as PbrMaterialProps).usePhysicalLightFalloff = false;",
+                ),
+                { fileName: "pbr-falloff-standard.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A store to 'usePhysicalLightFalloff' requires a PBR material the engine reach knows.",
+    );
+});
+
 test("runs a page without an engine as a realm program on the window's document", () => {
     const result = compileIrSource(
         `const panel = document.createElement("div");

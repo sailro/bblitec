@@ -111,9 +111,10 @@ import {
     recordMaterialDraw,
     recordMaterialFieldStore,
     recordReceiveShadowsStore,
+    materialRecordField,
+    materialRecordProperties,
+    materialTypeFamily,
     standardDiffuseTexture,
-    standardMaterialRecordField,
-    standardMaterialRecordProperties,
 } from "../compiler/assignments.js";
 import { blendStateOf } from "../compiler/blend-state.js";
 import {
@@ -1659,22 +1660,20 @@ export function engineReach(
         stored: IrExpression,
         plain: boolean,
     ): void => {
-        // A material's record field store: a Standard one
-        // (`standardMaterialRecordField`) is the Standard family's member,
-        // and what the store changes of composition is recorded as the
-        // entry compiler records it.
+        // A material's record field store: one family's member
+        // (`materialRecordField`) on a material of that family, and what
+        // the store changes of composition is recorded as the entry
+        // compiler records it.
         if (
             owner?.kind === "material" &&
             (MATERIAL_COMPOSITION_STORES.includes(name) ||
-                standardMaterialRecordField(name))
+                materialRecordField(name))
         ) {
-            if (
-                standardMaterialRecordField(name) &&
-                owner.value.standardMaterial !== true
-            )
+            const field = materialRecordField(name);
+            if (field && materialValueFamily(owner.value) !== field.family)
                 refuse(
                     node,
-                    `A store to '${name}' requires a Standard material the engine reach knows.`,
+                    `A store to '${name}' requires a ${field.family === "pbr" ? "PBR" : "Standard"} material the engine reach knows.`,
                 );
             const known = plain ? generationValue(stored) : undefined;
             recordMaterialFieldStore(
@@ -2425,6 +2424,18 @@ export function engineReach(
                 )
                     return;
                 const owner = runtimeValue(stored.target.object);
+                // A record field that composes nothing, on a material whose
+                // type view proves its family (`materialTypeFamily`, the
+                // entry compiler's): one store at run time, nothing recorded.
+                const field = !owner && materialRecordField(stored.target.name);
+                if (
+                    field &&
+                    !MATERIAL_COMPOSITION_STORES.includes(stored.target.name) &&
+                    materialTypeFamily(
+                        checker.getNonNullableType(stored.target.object.type),
+                    ) === field.family
+                )
+                    return;
                 if (!owner || stored.target.name === "camera")
                     refuse(
                         stored.node,
@@ -3696,7 +3707,7 @@ const MATERIAL_COMPOSITION_STORES: readonly string[] = [
 
 /** The engine object properties whose stores the reach records (`store`). */
 const RECORDED_STORES: readonly string[] = [
-    ...standardMaterialRecordProperties(),
+    ...materialRecordProperties(),
     "diffuseTexture",
     "camera",
     "material",
