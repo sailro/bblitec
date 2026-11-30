@@ -1,7 +1,8 @@
 import { emissionArray, journaled } from "./emission-transaction.js";
 import type ts from "typescript";
 
-const MAX_STATIC_ITERATIONS = 4096;
+/** The iterations a compilation unrolls at most, its loops together. */
+export const MAX_STATIC_ITERATIONS = 4096;
 const MAX_STATIC_BYTES = 1024 * 1024;
 const MAX_COMPOSITION_RECORDS = 65536;
 

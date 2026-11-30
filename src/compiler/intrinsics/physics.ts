@@ -40,7 +40,9 @@ import { characterVectorValue } from "./character-controller.js";
 import { vec3Record } from "./mesh.js";
 import { isDataTuple, tupleComponents } from "../data-types.js";
 import {
+    pinnedEnumMember,
     pinnedEnumMemberName,
+    pinnedEnumMemberNamed,
     validateObjectProperties,
     staticJsonValue,
     type ObjectValidationContext,
@@ -52,8 +54,21 @@ import {
     type RequiredObjectNumberContext,
 } from "./engine-options.js";
 import { unionMembers } from "../type-facts.js";
-import type { CompilerSymbols } from "../symbols.js";
-import { ENGINE_OPERATIONS, havokWorldCpp } from "../../engine-operations.js";
+import {
+    ENGINE_OPERATIONS,
+    havokWorldCpp,
+    physicsContainerShapeCpp,
+    physicsEnumValueCpp,
+    physicsMeshShapeCpp,
+    physicsPrimitiveShapeCpp,
+} from "../../engine-operations.js";
+import {
+    nullablePhysicsLaneCpp,
+    physicsShapeParametersCpp,
+    qualifiedShapeParameterStorage,
+    SHAPE_PARAMETERS,
+    type ShapeParameterKind,
+} from "../../physics-shape-parameters.js";
 
 export interface PhysicsIntrinsicContext
     extends
@@ -143,54 +158,11 @@ const SHAPE_TYPES = [
     "CONTAINER",
 ] as const;
 
-/**
- * The `PhysicsShapeParameters` members the reached slice lowers, as (the
- * pin's name, the generated field, how the value compiles).
- *
- * `rotation` is absent: no corpus scene passes one, so the emitted BOX arm
- * keeps the pin's own `params.rotation ?? { x: 0, y: 0, z: 0, w: 1 }`
- * default and a scene that names one refuses here.
- */
-export const SHAPE_PARAMETERS = [
-    ["center", "center", "vec3"],
-    ["radius", "radius", "number"],
-    ["pointA", "point_a", "vec3"],
-    ["pointB", "point_b", "vec3"],
-    ["extents", "extents", "vec3"],
-] as const;
-
-/**
- * The C++ storage one of those members takes, derived rather than restated.
- *
- * The lowerer emits `PhysicsShapeParameters` from this same table and the
- * intrinsic fills it with DESIGNATED INITIALIZERS, which C++20 requires to
- * appear in declaration order -- so the order here is load-bearing for both
- * readers, and a second copy of the table could put the emitted text out of
- * order with the struct it fills.
- */
-export const shapeParameterStorage = (
-    shape: (typeof SHAPE_PARAMETERS)[number][2],
-): string => (shape === "vec3" ? "Vec3d" : "double");
-
-/**
- * The same storage, as an emitted call site here has to spell it.
- *
- * The lowerer declares both structs inside `bbl::upstream`, where the
- * record type needs no qualifier; the calls this file emits name it from
- * the global scope. `double` is the language's own either way.
- */
-const qualifiedShapeParameterStorage = (
-    shape: (typeof SHAPE_PARAMETERS)[number][2],
-): string => {
-    const storage = shapeParameterStorage(shape);
-    return storage === "double" ? storage : `bbl::${storage}`;
-};
-
 /** An optional geometry value retains nullish absence at the pinned default. */
 function nullableShapeParameter(
     context: PhysicsIntrinsicContext,
     value: Value | undefined,
-    shape: (typeof SHAPE_PARAMETERS)[number][2],
+    shape: ShapeParameterKind,
     node: ts.Node | undefined,
 ): string {
     const lane = `bbl::js::Nullable<${qualifiedShapeParameterStorage(shape)}>`;
@@ -458,12 +430,16 @@ function compileShapeParameters(
             `Physics shape parameters require a closed record of ${[...allowed].join(", ")}.`,
         );
     }
-    // Designated initializers retain the generated declaration order.
-    const written = SHAPE_PARAMETERS.map(
-        ([pinned, field, shape]) =>
-            `.${field} = ${nullableShapeParameter(context, record.recordProperties?.[pinned], shape, expression)}`,
+    return physicsShapeParametersCpp(
+        SHAPE_PARAMETERS.map(([pinned, , shape]) =>
+            nullableShapeParameter(
+                context,
+                record.recordProperties?.[pinned],
+                shape,
+                expression,
+            ),
+        ),
     );
-    return `bbl::upstream::PhysicsShapeParameters{${written.join(", ")}}`;
 }
 
 /** The generated info record one pinned physics event stream hands over. */
@@ -593,44 +569,24 @@ function expectShapeType(
     expression: ts.Expression,
     allowContainer = false,
 ): string {
-    let member = pinnedShapeTypeName(context.symbols, expression, undefined);
+    let member = pinnedEnumMember(
+        context.symbols,
+        expression,
+        "PhysicsShapeType",
+    );
     if (!member) {
         const value = context.compileValue(expression);
         if (value.staticNumber !== undefined && !value.parameterBinding)
-            member = pinnedShapeTypeName(
+            member = pinnedEnumMemberNamed(
                 context.symbols,
                 expression,
+                "PhysicsShapeType",
                 value.staticNumber,
             );
     }
     return physicsShapeTypeMember(member, allowContainer, (message) =>
         context.fail(expression, message),
     );
-}
-
-/**
- * The `PhysicsShapeType` member an expression names: the member it reads
- * (`PhysicsShapeType.SPHERE`), else the one whose value it has where
- * generation knows it (`value`).
- */
-export function pinnedShapeTypeName(
-    symbols: Pick<CompilerSymbols, "importedName" | "pinnedEnumMemberForValue">,
-    expression: ts.Expression,
-    value: number | undefined,
-): string | undefined {
-    if (
-        ts.isPropertyAccessExpression(expression) &&
-        ts.isIdentifier(expression.expression) &&
-        symbols.importedName(expression.expression) === "PhysicsShapeType"
-    )
-        return expression.name.text;
-    return value === undefined
-        ? undefined
-        : symbols.pinnedEnumMemberForValue(
-              expression,
-              "PhysicsShapeType",
-              value,
-          );
 }
 
 /**
@@ -661,41 +617,54 @@ export function physicsShapeTypeMember(
     return member;
 }
 
+/**
+ * A call's argument `index` as a value of the pinned body enum `enumName`.
+ *
+ * The public enum is a numeric-literal union. Values stay ordinary numbers
+ * in native arrays and narrow only at the generated C++ enum boundary,
+ * after checking the pin's actual parameter type (including non-null
+ * assertions).
+ */
+export function expectPinnedBodyEnumArgument(
+    checker: ts.TypeChecker,
+    call: ts.CallExpression,
+    index: number,
+    enumName: "PhysicsMotionType" | "PhysicsPrestepType",
+    fail: (node: ts.Node, message: string) => never,
+): ts.Expression {
+    const expression = argumentAt(call, index);
+    const parameter = checker.getResolvedSignature(call)?.parameters[index];
+    const actual = checker.getTypeAtLocation(expression);
+    const expected =
+        parameter && checker.getTypeOfSymbolAtLocation(parameter, call);
+    if (
+        !expected ||
+        !unionMembers(actual).every((type) => type.isNumberLiteral()) ||
+        !checker.isTypeAssignableTo(actual, expected)
+    )
+        fail(expression, `Expected a value of the pinned ${enumName} enum.`);
+    return expression;
+}
+
 function compileBodyEnum(
     context: PhysicsIntrinsicContext,
     call: ts.CallExpression,
     index: number,
     enumName: "PhysicsMotionType" | "PhysicsPrestepType",
 ): string {
-    const expression = argumentAt(call, index);
-    const cppType = `bbl::upstream::${enumName}`;
-    // The public enum is a numeric-literal union. Preserve values in ordinary
-    // native arrays, and narrow only at the generated C++ enum boundary after
-    // checking the pin's actual parameter type (including non-null assertions).
-    const parameter =
-        context.checker.getResolvedSignature(call)?.parameters[index];
-    const actual = context.checker.getTypeAtLocation(expression);
-    const expected =
-        parameter && context.checker.getTypeOfSymbolAtLocation(parameter, call);
-    const members = unionMembers(actual);
-    if (
-        !expected ||
-        !members.every((type) => type.isNumberLiteral()) ||
-        !context.checker.isTypeAssignableTo(actual, expected)
-    ) {
-        context.fail(
-            expression,
-            `Expected a value of the pinned ${enumName} enum.`,
-        );
-    }
-    if (
-        ts.isPropertyAccessExpression(expression) &&
-        ts.isIdentifier(expression.expression) &&
-        context.symbols.importedName(expression.expression) === enumName
-    ) {
-        return `${cppType}::${expression.name.text}`;
-    }
-    return `static_cast<${cppType}>(${context.compileNumber(expression, "double")})`;
+    const expression = expectPinnedBodyEnumArgument(
+        context.checker,
+        call,
+        index,
+        enumName,
+        (node, message) => context.fail(node, message),
+    );
+    const member = pinnedEnumMember(context.symbols, expression, enumName);
+    if (member !== undefined) return `bbl::upstream::${enumName}::${member}`;
+    return physicsEnumValueCpp(
+        enumName,
+        context.compileNumber(expression, "double"),
+    );
 }
 
 /**
@@ -819,14 +788,6 @@ export function physicsAggregateOptionsCpp(options: {
         `${options.shape ? `${options.shape}.handle` : "bbl::pal::PhysicsShapeHandle{}"}, ` +
         `${options.geometry.join(", ")}, ${options.startAsleep}}`
     );
-}
-
-/** An optional physics lane (`SHAPE_PARAMETERS`' storage): absent, or the value spelled. */
-export function nullablePhysicsLaneCpp(
-    shape: (typeof SHAPE_PARAMETERS)[number][2],
-    value: string | undefined,
-): string {
-    return `bbl::js::Nullable<${qualifiedShapeParameterStorage(shape)}>{${value ?? ""}}`;
 }
 
 function compileCreateHeightFieldShape(
@@ -1135,13 +1096,13 @@ function compileEnableHavokFloatingOrigin(
     context.expectKind(world, "physics-world", argumentAt(call, 0));
     const radius = call.arguments[1]
         ? context.compileNumber(call.arguments[1], "double")
-        : "bbl::upstream::pinned_floating_origin_radius";
-    context.reachFeature("physics:floating-origin", call);
+        : undefined;
+    const operation = ENGINE_OPERATIONS.enableHavokFloatingOrigin;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::enable_havok_floating_origin(` +
-            `${world.cpp}, ${radius})`,
+        cpp: operation.spell(world.cpp, [world.cpp, radius]),
     };
 }
 
@@ -1173,6 +1134,80 @@ function compileSetPhysicsTimestepMs(
     };
 }
 
+/** The options the pin's `createPhysicsShape` reads. */
+export const PHYSICS_SHAPE_OPTIONS = [
+    "type",
+    "parameters",
+    "mesh",
+    "includeChildMeshes",
+] as const;
+
+/**
+ * Which arm of the pin's `createPhysicsShape` an options bag reaches, by
+ * its shape type member and the options it names: a container, a
+ * primitive from `parameters` or a collider from a `mesh`
+ * (`PHYSICS_SHAPE_REFUSAL.mesh` where it names none). A bag either arm
+ * would leave partly unread refuses; `fail` refuses at the option it
+ * names, else at the bag.
+ */
+export function physicsShapeArm(
+    member: string,
+    names: readonly string[],
+    fail: (message: string, option?: string) => never,
+): "container" | "primitive" | "mesh" {
+    if (member === "CONTAINER") {
+        const consumed = names.find((name) => name !== "type");
+        if (consumed !== undefined)
+            fail(
+                "Physics container shapes do not consume mesh or primitive parameters.",
+                consumed,
+            );
+        return "container";
+    }
+    // Only one direction refuses. The pin reads
+    // `options.parameters ?? {}` and every primitive arm defaults its own
+    // members, so `createPhysicsShape(world, { type: SPHERE })` is a unit
+    // sphere at the origin upstream and lowers to the same empty bag
+    // here; refusing it would be narrower than the pin for nothing.
+    const parameters = names.includes("parameters");
+    if ((MESH_SHAPE_TYPES as readonly string[]).includes(member) && parameters)
+        fail(
+            "createPhysicsShape builds either a primitive from " +
+                "`parameters` or a collider from a `mesh`. " +
+                `PhysicsShapeType.${member} takes its geometry from ` +
+                "`mesh`, and the parameters beside it would be read by " +
+                "neither side.",
+        );
+    if (parameters) {
+        // The mesh half of the options bag reaches nothing on this arm --
+        // the pin's primitive factory never looks at it -- so a call that
+        // supplies one is asking for a shape it will not get.
+        for (const unread of ["mesh", "includeChildMeshes"])
+            if (names.includes(unread))
+                fail(
+                    `A primitive physics shape takes its geometry from ` +
+                        "`parameters`; `" +
+                        unread +
+                        "` is read only by the mesh and convex-hull arms.",
+                    unread,
+                );
+        return "primitive";
+    }
+    return "mesh";
+}
+
+/**
+ * `createPhysicsShape`'s refusals of a bag: an option outside the reached
+ * slice, no `type`, a mesh arm without a mesh or with one that is no
+ * scene node.
+ */
+export const PHYSICS_SHAPE_REFUSAL = {
+    option: "A physics shape option outside the reached slice.",
+    type: "createPhysicsShape requires `type`.",
+    mesh: "Physics mesh shapes require a mesh or transform hierarchy.",
+    node: "Physics geometry requires a mesh or transform node.",
+} as const;
+
 function compileCreatePhysicsShape(
     context: PhysicsIntrinsicContext,
     call: ts.CallExpression,
@@ -1184,66 +1219,36 @@ function compileCreatePhysicsShape(
     validateObjectProperties(
         context,
         options,
-        ["type", "parameters", "mesh", "includeChildMeshes"],
-        "A physics shape option outside the reached slice.",
+        PHYSICS_SHAPE_OPTIONS,
+        PHYSICS_SHAPE_REFUSAL.option,
     );
     const typeExpression = context.objectProperty(options, "type");
     if (!typeExpression) {
-        context.fail(
-            argumentAt(call, 1),
-            "createPhysicsShape requires `type`.",
-        );
+        context.fail(argumentAt(call, 1), PHYSICS_SHAPE_REFUSAL.type);
     }
     const shapeType = expectShapeType(context, typeExpression, true);
-    if (shapeType === "CONTAINER") {
-        validateObjectProperties(
-            context,
-            options,
-            ["type"],
-            "Physics container shapes do not consume mesh or primitive parameters.",
-        );
+    const arm = physicsShapeArm(
+        shapeType,
+        PHYSICS_SHAPE_OPTIONS.filter((name) =>
+            context.objectProperty(options, name),
+        ),
+        (message, option) =>
+            context.fail(
+                (option && context.objectProperty(options, option)) ||
+                    argumentAt(call, 1),
+                message,
+            ),
+    );
+    if (arm === "container") {
         context.reachFeature("physics:container", call);
         return {
             kind: "physics-shape",
-            cpp: `bbl::upstream::create_physics_container_shape(${world.cpp})`,
+            cpp: physicsContainerShapeCpp(world.cpp),
             ...(world.engineCpp ? { engineCpp: world.engineCpp } : {}),
         };
     }
     const parametersExpression = context.objectProperty(options, "parameters");
-    // Only one direction refuses. The pin reads
-    // `options.parameters ?? {}` and every primitive arm defaults its own
-    // members, so `createPhysicsShape(world, { type: SPHERE })` is a unit
-    // sphere at the origin upstream and lowers to the same empty bag
-    // here; refusing it would be narrower than the pin for nothing.
-    const fromMesh = (MESH_SHAPE_TYPES as readonly string[]).includes(
-        shapeType,
-    );
-    if (fromMesh && parametersExpression !== undefined) {
-        context.fail(
-            argumentAt(call, 1),
-            "createPhysicsShape builds either a primitive from " +
-                "`parameters` or a collider from a `mesh`. " +
-                `PhysicsShapeType.${shapeType} takes its geometry from ` +
-                "`mesh`, and the parameters beside it would be read by " +
-                "neither side.",
-        );
-    }
-    if (parametersExpression) {
-        // The mesh half of the options bag reaches nothing on this arm --
-        // the pin's primitive factory never looks at it -- so a call that
-        // supplies one is asking for a shape it will not get.
-        for (const unread of ["mesh", "includeChildMeshes"] as const) {
-            const supplied = context.objectProperty(options, unread);
-            if (supplied) {
-                context.fail(
-                    supplied,
-                    `A primitive physics shape takes its geometry from ` +
-                        "`parameters`; `" +
-                        unread +
-                        "` is read only by the mesh and convex-hull arms.",
-                );
-            }
-        }
+    if (arm === "primitive" && parametersExpression) {
         // `createPrimitivePhysicsShapeHandle(hknp, options.type,
         // options.parameters ?? {})`: each member the arm reads defaults
         // inside the generated factory at the pin's own `??`, so an
@@ -1251,27 +1256,20 @@ function compileCreatePhysicsShape(
         context.reachFeature("physics:aggregate", call);
         return {
             kind: "physics-shape",
-            cpp:
-                `bbl::upstream::create_physics_primitive_shape(` +
-                `${world.cpp}, ` +
-                `bbl::upstream::PhysicsShapeType::${shapeType}, ` +
-                `${compileShapeParameters(context, parametersExpression)})`,
+            cpp: physicsPrimitiveShapeCpp(
+                world.cpp,
+                shapeType,
+                compileShapeParameters(context, parametersExpression),
+            ),
             ...(world.engineCpp ? { engineCpp: world.engineCpp } : {}),
         };
     }
     const meshExpression = context.objectProperty(options, "mesh");
-    if (!meshExpression) {
-        context.fail(
-            argumentAt(call, 1),
-            "Physics mesh shapes require a mesh or transform hierarchy.",
-        );
-    }
+    if (!meshExpression)
+        context.fail(argumentAt(call, 1), PHYSICS_SHAPE_REFUSAL.mesh);
     const mesh = context.compileValue(meshExpression);
     if (mesh.kind !== "mesh" && mesh.kind !== "transform-node") {
-        context.fail(
-            meshExpression,
-            "Physics geometry requires a mesh or transform node.",
-        );
+        context.fail(meshExpression, PHYSICS_SHAPE_REFUSAL.node);
     }
     context.expectSameEngine(world, mesh, call);
     const includeChildren = context.objectProperty(
@@ -1281,11 +1279,12 @@ function compileCreatePhysicsShape(
     context.reachFeature("physics:aggregate", call);
     return {
         kind: "physics-shape",
-        cpp:
-            `bbl::upstream::create_physics_mesh_shape(` +
-            `${world.cpp}, ` +
-            `bbl::upstream::PhysicsShapeType::${shapeType}, bbl::upstream::physics_node(${mesh.cpp}), ` +
-            `${includeChildren ? context.compileBoolean(includeChildren) : "false"})`,
+        cpp: physicsMeshShapeCpp(
+            world.cpp,
+            shapeType,
+            mesh.cpp,
+            includeChildren ? context.compileBoolean(includeChildren) : "false",
+        ),
         ...(mesh.engineCpp ? { engineCpp: mesh.engineCpp } : {}),
     };
 }
@@ -1407,13 +1406,16 @@ function compileSetPhysicsShapeIsTrigger(
     context.expectKind(world, "physics-world", argumentAt(call, 0));
     context.expectKind(shape, "physics-shape", argumentAt(call, 1));
     context.expectSameEngine(world, shape, call);
-    context.reachFeature("physics:trigger", call);
+    const operation = ENGINE_OPERATIONS.setPhysicsShapeIsTrigger;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_shape_is_trigger(` +
-            `${world.cpp}, ${shape.cpp}, ` +
-            `${context.compileBoolean(argumentAt(call, 2))})`,
+        cpp: operation.spell(world.cpp, [
+            world.cpp,
+            shape.cpp,
+            context.compileBoolean(argumentAt(call, 2)),
+        ]),
     };
 }
 
@@ -1439,14 +1441,18 @@ function compileCreatePhysicsBody(
     const motion = compileBodyEnum(context, call, 2, "PhysicsMotionType");
     const startsAsleep = call.arguments[3]
         ? context.compileBoolean(call.arguments[3])
-        : "false";
-    context.reachFeature("physics:aggregate", call);
+        : undefined;
+    const operation = ENGINE_OPERATIONS.createPhysicsBody;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "physics-body",
-        cpp:
-            `bbl::upstream::create_physics_body(` +
-            `${world.cpp}, bbl::upstream::physics_node(${node.cpp}), ` +
-            `${motion}, ${startsAsleep})`,
+        cpp: operation.spell(world.cpp, [
+            world.cpp,
+            node.cpp,
+            motion,
+            startsAsleep,
+        ]),
         ...(node.engineCpp ? { engineCpp: node.engineCpp } : {}),
     };
 }
@@ -1466,9 +1472,11 @@ function compileSetPhysicsBodyShape(
     context.expectSameEngine(world, shape, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_body_shape(` +
-            `${world.cpp}, ${body.cpp}, ${shape.cpp})`,
+        cpp: ENGINE_OPERATIONS.setPhysicsBodyShape.spell(world.cpp, [
+            world.cpp,
+            body.cpp,
+            shape.cpp,
+        ]),
     };
 }
 
@@ -1546,10 +1554,11 @@ function compileSetPhysicsBodyMotionType(
     const motion = compileBodyEnum(context, call, 2, "PhysicsMotionType");
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_body_motion_type(` +
-            `${world.cpp}, ${body.cpp}, ` +
-            `${motion})`,
+        cpp: ENGINE_OPERATIONS.setPhysicsBodyMotionType.spell(world.cpp, [
+            world.cpp,
+            body.cpp,
+            motion,
+        ]),
     };
 }
 
@@ -1565,10 +1574,11 @@ function compileSetPhysicsBodyMass(
     context.expectSameEngine(world, body, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_body_mass(` +
-            `${world.cpp}, ${body.cpp}, ` +
-            `${context.compileNumber(argumentAt(call, 2), "double")})`,
+        cpp: ENGINE_OPERATIONS.setPhysicsBodyMass.spell(world.cpp, [
+            world.cpp,
+            body.cpp,
+            context.compileNumber(argumentAt(call, 2), "double"),
+        ]),
     };
 }
 
@@ -1587,15 +1597,15 @@ function compileSetPhysicsShapeMaterial(
     context.expectKind(world, "physics-world", argumentAt(call, 0));
     context.expectKind(shape, "physics-shape", argumentAt(call, 1));
     context.expectSameEngine(world, shape, call);
-    const staticFriction = compileNullableNumber(context, call.arguments[4]);
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_shape_material(` +
-            `${world.cpp}, ${shape.cpp}, ` +
-            `${context.compileNumber(argumentAt(call, 2), "double")}, ` +
-            `${context.compileNumber(argumentAt(call, 3), "double")}, ` +
-            `${staticFriction})`,
+        cpp: ENGINE_OPERATIONS.setPhysicsShapeMaterial.spell(world.cpp, [
+            world.cpp,
+            shape.cpp,
+            context.compileNumber(argumentAt(call, 2), "double"),
+            context.compileNumber(argumentAt(call, 3), "double"),
+            compileNullableNumber(context, call.arguments[4]),
+        ]),
     };
 }
 
@@ -1649,9 +1659,10 @@ function compileSetPhysicsBodyPreStep(
     context.expectKind(body, "physics-body", argumentAt(call, 0));
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_body_pre_step(` +
-            `${body.cpp}, ${context.compileBoolean(argumentAt(call, 1))})`,
+        cpp: ENGINE_OPERATIONS.setPhysicsBodyPreStep.spell(body.cpp, [
+            body.cpp,
+            context.compileBoolean(argumentAt(call, 1)),
+        ]),
     };
 }
 
@@ -1669,9 +1680,10 @@ function compileSetPhysicsBodyPrestepType(
     context.expectKind(body, "physics-body", argumentAt(call, 0));
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_body_prestep_type(` +
-            `${body.cpp}, ${compileBodyEnum(context, call, 1, "PhysicsPrestepType")})`,
+        cpp: ENGINE_OPERATIONS.setPhysicsBodyPrestepType.spell(body.cpp, [
+            body.cpp,
+            compileBodyEnum(context, call, 1, "PhysicsPrestepType"),
+        ]),
     };
 }
 
@@ -1728,11 +1740,12 @@ function compileApplyPhysicsBodyForce(
     context.expectSameEngine(world, body, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::apply_physics_body_force(` +
-            `${world.cpp}, ${body.cpp}, ` +
-            `${context.compileVec3(argumentAt(call, 2), "double")}, ` +
-            `${context.compileVec3(argumentAt(call, 3), "double")})`,
+        cpp: ENGINE_OPERATIONS.applyPhysicsBodyForce.spell(world.cpp, [
+            world.cpp,
+            body.cpp,
+            context.compileVec3(argumentAt(call, 2), "double"),
+            context.compileVec3(argumentAt(call, 3), "double"),
+        ]),
     };
 }
 
@@ -1748,9 +1761,10 @@ function compileSetPhysicsBodyCollisionEventsEnabled(
     context.expectSameEngine(world, body, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_body_collision_events_enabled(` +
-            `${world.cpp}, ${body.cpp}, ${context.compileBoolean(argumentAt(call, 2))})`,
+        cpp: ENGINE_OPERATIONS.setPhysicsBodyCollisionEventsEnabled.spell(
+            world.cpp,
+            [world.cpp, body.cpp, context.compileBoolean(argumentAt(call, 2))],
+        ),
     };
 }
 
@@ -2146,10 +2160,12 @@ const physicsIntrinsicHandlers = new EmissionMap<
             context.expectArgumentCount(call, 1, 1);
             const world = context.compileValue(argumentAt(call, 0));
             context.expectKind(world, "physics-world", argumentAt(call, 0));
-            context.reachFeature("physics:thin-instances", call);
+            const operation = ENGINE_OPERATIONS.enableHavokThinInstancePhysics;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp: `bbl::upstream::enable_havok_thin_instance_physics(${world.cpp})`,
+                cpp: operation.spell(world.cpp, [world.cpp]),
             };
         },
     ],

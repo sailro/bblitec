@@ -241,6 +241,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         callbacks: new Set(),
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
+        engineCreation: {},
         realm: false,
         native: new NativeDefinitions(),
     });
@@ -776,6 +777,62 @@ main().catch(console.error);
     );
 });
 
+test("reads a lane's component of a mesh where it is, as the entry compiler reads it", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    sphere.position.x = sphere.position.y + sphere.scaling.x;
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "lane-read.ts" },
+    );
+    // The double lane and the float lane, each read off the mesh record.
+    for (const read of [
+        "bbl::handle_at(l1_engine.meshes, l3_sphere).position.y",
+        "bbl::handle_at(l1_engine.meshes, l3_sphere).scaling.x",
+    ])
+        assert.ok(cpp.includes(read), `missing read:\n${read}\nin:\n${cpp}`);
+});
+
+test("runs a page without an engine as a realm program on the window's document", () => {
+    const result = compileIrSource(
+        `const panel = document.createElement("div");
+panel.textContent = "ready";
+document.body.append(panel);
+`,
+        { fileName: "page-no-engine.ts" },
+    );
+    const { cpp } = result;
+    // As the entry compiler's: a window application, no scene registered.
+    assert.match(cpp, /return bbl::pal::run_window_application\(/);
+    assert.ok(cpp.includes("bbl::ir::start_entry(&bbl_program::entry);"), cpp);
+    assert.ok(!cpp.includes("bbl_register_scene"), cpp);
+    assert.ok(!cpp.includes("stored_engine"), cpp);
+    assert.ok(
+        cpp.includes(
+            'bbl::ui_create_element(bbl::pal::window_document_engine(), "div")',
+        ),
+        cpp,
+    );
+    for (const feature of [
+        "platform:workers",
+        "platform:window",
+        "ui:rml",
+    ] as const)
+        assert.ok(result.manifest.features.includes(feature), feature);
+});
+
 test("finds a realm program's engine canvas as the entry compiler does", () => {
     const realm = (
         lookup: string,
@@ -995,6 +1052,103 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
+test("reaches physics shapes, bodies and aggregates wherever they run, their options spelled at run time", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas, { useHighPrecisionMatrix: true, useFloatingOrigin: true });
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const ground = createBox(engine, 1);
+    addToScene(scene, ground);
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const shape = createPhysicsShape(world, { type: PhysicsShapeType.BOX, parameters: { extents: { x: 4, y: 0.1, z: 4 } } });
+    setPhysicsShapeMaterial(world, shape, 0.5, 0.2);
+    const body = createPhysicsBody(world, ground, PhysicsMotionType.STATIC);
+    setPhysicsBodyShape(world, body, shape);
+    const motions = [PhysicsMotionType.DYNAMIC, PhysicsMotionType.ANIMATED];
+    for (let i = 0; i < motions.length; i++) {
+        const aggregate = createPhysicsAggregate(world, ground, PhysicsShapeType.BOX, { mass: i, extents: { x: i + 1, y: 1, z: 1 } });
+        setPhysicsBodyMotionType(world, aggregate.body, motions[i]!);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "havok-shapes.ts" },
+    );
+    for (const pattern of [
+        /bbl::upstream::create_physics_primitive_shape\(\w+, bbl::upstream::PhysicsShapeType::BOX, bbl::upstream::PhysicsShapeParameters\{\.center = bbl::js::Nullable<bbl::Vec3d>\{\}, .*\.extents = bbl::js::Nullable<bbl::Vec3d>\{bbl::Vec3d\{4\.0, 0\.1, 4\.0\}\}\}\)/,
+        /bbl::upstream::set_physics_shape_material\(\w+, \w+, 0\.5, 0\.2, bbl::js::Nullable<double>\{\}\)/,
+        /bbl::upstream::create_physics_body\(\w+, bbl::upstream::physics_node\(\w+\), static_cast<bbl::upstream::PhysicsMotionType>\(/,
+        // In the loop, the aggregate's mass and extents are the run's own.
+        /bbl::upstream::create_physics_aggregate\(\w+, \w+, bbl::upstream::PhysicsShapeType::BOX, bbl::upstream::PhysicsAggregateOptions\{\w+, /,
+        /bbl::upstream::set_physics_body_motion_type\(\w+, .+, static_cast<bbl::upstream::PhysicsMotionType>\(/,
+    ])
+        assert.match(cpp, pattern);
+});
+
+test("reaches createEngine's sample count, pixel ratio cap and required limits through the entry compiler's rules", () => {
+    const result = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas, { msaaSamples: 1, maxDevicePixelRatio: 2, requiredLimits: { maxColorAttachmentBytesPerSample: 64, maxBindGroups: undefined } });
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "engine-options.ts" },
+    );
+    assert.equal(result.manifest.engineMsaaSamples, 1);
+    assert.match(
+        result.cpp,
+        /bbl::create_engine\(bbl::EngineOptions\{"[^"]*", 1280, 720, 0, 2, std::vector<std::pair<std::string, double>>\{\{"maxColorAttachmentBytesPerSample", 64\.0\}\}\}\)/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    await createEngine(canvas, { msaaSamples: 2 });
+}
+main().catch(console.error);
+`,
+                { fileName: "engine-samples.ts" },
+            ),
+        /msaaSamples: 1 or 4 only/,
+    );
+});
+
+test("refuses an engine's floating origin without its high-precision matrix, as the pin does", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas, { useFloatingOrigin: true });
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+                { fileName: "floating-origin.ts" },
+            ),
+        /useFloatingOrigin requires useHighPrecisionMatrix/,
+    );
+});
+
 test("records a scene's tone-mapping enable write for composition", () => {
     const program = (
         store: string,
@@ -1063,6 +1217,132 @@ main().catch(console.error);
         /bbl::pause_animation\(\w+, \w+\)/,
     ])
         assert.match(cpp, pattern);
+});
+
+test("reaches what a helper called out of run order returns, through a local closure", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createCylinder, createEngine, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const col = () => {
+        const m = createStandardMaterial();
+        m.diffuseColor = [1, 0, 0];
+        return m;
+    };
+    const sphere = createSphere(engine);
+    sphere.material = col();
+    const box = createBox(engine);
+    box.material = col();
+    const cylinder = createCylinder(engine, { height: 2, diameter: 1 });
+    cylinder.material = col();
+    addToScene(scene, sphere);
+    addToScene(scene, box);
+    addToScene(scene, cylinder);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "helper-material.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_cylinder\(\w+, bbl::CylinderOptions\{2\.0, 1\.0, 1\.0, .+, false\}\)/,
+    );
+});
+
+test("follows a helper with a defaulted and a rest parameter, its default reached at the call", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Mesh, SceneContext, StandardMaterial } from "babylon-lite";
+function addBoxes(engine: EngineContext, scene: SceneContext, material: StandardMaterial = createStandardMaterial(), ...sizes: number[]): Mesh {
+    const box = createBox(engine, 1);
+    box.material = material;
+    addToScene(scene, box);
+    return box;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addBoxes(engine, scene, undefined, 1, 2);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "helper-parameters.ts" },
+    );
+    assert.match(cpp, /bbl::create_box\(/);
+    // The default, reached at the call, makes the box's material.
+    assert.match(cpp, /bbl::create_standard_material\(/);
+    assert.match(cpp, /bbl::set_mesh_material\(/);
+});
+
+test("erases a canvas's dataset writes through a local holding its dataset", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const data = canvas.dataset;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+    data.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "dataset-alias.ts" },
+    );
+    assert.doesNotMatch(cpp, /canvas|dataset|data-ready/);
+});
+
+test("bakes a frozen node-particle system's steps at generation and erases them", () => {
+    const { cpp, nodeParticles } = compileIrSource(
+        `import { addBillboardSystemToScene, animateParticleSystem, buildNodeParticleSet, createArcRotateCamera, createEngine, createParticleBillboard, createSceneContext, parseNodeParticleSource, registerScene, startEngine, startParticleSystem, syncParticleBillboard } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+const STEPS = 3;
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const graph = parseNodeParticleSource(GRAPH);
+    const set = await buildNodeParticleSet(engine, scene, graph, { emitter: { x: 0, y: 1, z: 0 } });
+    const system = set.systems[0]!;
+    let seed = 1;
+    Math.random = () => {
+        const x = Math.sin(seed++) * 10000;
+        return x - Math.floor(x);
+    };
+    startParticleSystem(system);
+    for (let i = 0; i < STEPS; i++) animateParticleSystem(system, 1);
+    const billboard = createParticleBillboard(system);
+    syncParticleBillboard(system, billboard);
+    addBillboardSystemToScene(scene, billboard);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-particles.ts" },
+    );
+    for (const pattern of [
+        /bbl::upstream::create_node_particle_billboard\(\w+, 0, 0\)/,
+        /bbl::upstream::sync_node_particle_billboard\(\w+, 0, 0, \w+billboard\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.doesNotMatch(cpp, /Math|random|animate|buildNodeParticle/);
+    assert.deepEqual(
+        nodeParticles?.steps.map((step) => step.op),
+        ["random", "start", "animate", "animate", "animate"],
+    );
 });
 
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {

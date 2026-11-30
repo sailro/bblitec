@@ -1,6 +1,7 @@
 import {
     ENGINE_OPERATIONS,
     engineCreationCpp,
+    engineOptionsCpp,
     sceneRegistrationCpp,
     sceneRegistrationDefinition,
 } from "./engine-operations.js";
@@ -227,13 +228,16 @@ import { compileExecutedGltfFunctionCall } from "./compiler/executed-gltf-functi
 import {
     compileEnginePixelRatioCap,
     compileEnginePrecisionPolicy,
+    ENGINE_OPTIONS,
+    ENGINE_OPTIONS_REFUSAL,
+    enginePrecisionFeatures,
+    engineSampleCount,
 } from "./compiler/intrinsics/engine-options.js";
 import {
     compileRegisteredConstant,
     compileRegisteredIntrinsic,
 } from "./compiler/intrinsics/registry.js";
 import {
-    isSampleCount,
     selectedStaticExpression,
     selectedStaticNumberValue,
     type StaticSelectionContext,
@@ -5352,23 +5356,18 @@ class Compiler implements LoweringServices {
         let msaaSamples: 1 | 4 | "runtime" = 4;
         let sampleOverride: string | undefined;
         let pixelRatioCap: string | undefined;
-        let highPrecisionMatrix = false;
-        let floatingOrigin = false;
+        let precisionPolicy = {
+            highPrecisionMatrix: false,
+            floatingOrigin: false,
+        };
         let requiredLimits: string | undefined;
         if (call.arguments[1]) {
             const options = this.expectObjectLiteral(call.arguments[1]);
             validateObjectProperties(
                 this,
                 options,
-                [
-                    "maxDevicePixelRatio",
-                    "msaaSamples",
-                    "requiredLimits",
-                    "useHighPrecisionMatrix",
-                    "useFloatingOrigin",
-                ],
-                "Reached engine options support maxDevicePixelRatio, msaaSamples, " +
-                    "requiredLimits, useHighPrecisionMatrix and useFloatingOrigin.",
+                ENGINE_OPTIONS,
+                ENGINE_OPTIONS_REFUSAL,
             );
             pixelRatioCap = compileEnginePixelRatioCap(this, options);
             // Both flags reach generation: the pin's `_setHpmAllocator`
@@ -5376,8 +5375,7 @@ class Compiler implements LoweringServices {
             // decides the width every matrix this port composes is stored
             // at, and `useFloatingOrigin` decides the frame they are
             // composed in.
-            ({ highPrecisionMatrix, floatingOrigin } =
-                compileEnginePrecisionPolicy(this, options));
+            precisionPolicy = compileEnginePrecisionPolicy(this, options);
             const samples = this.objectProperty(options, "msaaSamples");
             if (samples) {
                 const value = this.compileValue(samples);
@@ -5388,14 +5386,12 @@ class Compiler implements LoweringServices {
                         () => false,
                     );
                 if (staticSamples !== undefined) {
-                    if (!isSampleCount(staticSamples))
-                        this.fail(
-                            samples,
-                            "Native engine lowering supports explicit msaaSamples: 1 or 4 only.",
-                        );
+                    const count = engineSampleCount(staticSamples, (message) =>
+                        this.fail(samples, message),
+                    );
                     this.emitDiscardedValue(value);
-                    msaaSamples = staticSamples;
-                    this.engineMsaaSamples = staticSamples;
+                    msaaSamples = count;
+                    this.engineMsaaSamples = count;
                 } else {
                     const represented =
                         this.dataLowerer.compileKnownValueForSink(
@@ -5423,34 +5419,34 @@ class Compiler implements LoweringServices {
                 "The prototype currently supports one engine per entry point.",
             );
         }
-        const engineOptions = [
+        let engineOptions = engineOptionsCpp(
             this.cppString(this.options.title),
-            String(this.options.width),
-            String(this.options.height),
-        ];
-        if (sampleOverride || pixelRatioCap !== undefined)
-            engineOptions.push(sampleOverride ?? "0");
-        if (pixelRatioCap !== undefined) engineOptions.push(pixelRatioCap);
-        let engineOptionsCpp = `bbl::EngineOptions{${engineOptions.join(", ")}}`;
+            this.options.width,
+            this.options.height,
+            {
+                ...(sampleOverride ? { samples: sampleOverride } : {}),
+                ...(pixelRatioCap !== undefined ? { pixelRatioCap } : {}),
+            },
+        );
         if (requiredLimits) {
             const named = this.allocateTemporaryCppName("engine_options");
             this.emit({
                 kind: "declaration",
                 type: "bbl::EngineOptions",
                 name: named,
-                initializer: engineOptionsCpp,
+                initializer: engineOptions,
             });
             this.emit({
                 kind: "expression",
                 code: `${named}.required_limits = std::move(${requiredLimits});`,
             });
-            engineOptionsCpp = `std::move(${named})`;
+            engineOptions = `std::move(${named})`;
         }
         this.emit({
             kind: "declaration",
             type: "auto",
             name: cppName,
-            initializer: `${this.options.workers ? "bbl::pal::create_realm_engine" : "bbl::create_engine"}(${engineOptionsCpp}${canvasArgument})`,
+            initializer: `${this.options.workers ? "bbl::pal::create_realm_engine" : "bbl::create_engine"}(${engineOptions}${canvasArgument})`,
         });
         const engine = this.realmEngine(cppName);
         this.registerNativeBindingType(cppName, engine.type);
@@ -5516,19 +5512,8 @@ class Compiler implements LoweringServices {
         );
         if (this.options.workers)
             this.nativeBindings.set(engineCpp, nativeBinding);
-        // The policy travels as reached features, which is what every other
-        // emission decision reads: `useHighPrecisionMatrix` is what the
-        // pin's process-global allocator swaps on, and this port composes
-        // every world in double already -- so it reaches generation as the
-        // precondition floating origin needs rather than as a storage
-        // choice, and `useFloatingOrigin` is the one that changes what is
-        // emitted.
-        if (highPrecisionMatrix) {
-            this.reachFeature("renderer:high-precision-matrix", call);
-        }
-        if (floatingOrigin) {
-            this.reachFeature("renderer:floating-origin", call);
-        }
+        for (const feature of enginePrecisionFeatures(precisionPolicy))
+            this.reachFeature(feature, call);
         const engineIdentity = Symbol();
         if (engineCanvas) {
             writable(engineCanvas).canvasEngineIdentity = engineIdentity;

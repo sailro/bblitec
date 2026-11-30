@@ -46,6 +46,12 @@ import {
     billboardSystemOptionsCpp,
     recordSceneLight,
     babylonLoadOptionsCpp,
+    physicsContainerShapeCpp,
+    physicsMeshShapeCpp,
+    physicsPrimitiveShapeCpp,
+    requiredLimitsCpp,
+    type EngineCreationOptions,
+    type SpelledField,
 } from "../engine-operations.js";
 import {
     engineCallName,
@@ -54,6 +60,8 @@ import {
     engineConstantName,
     generationDocument,
     localInitializer,
+    rewriteBlocks,
+    withUnrolledCounter,
     reachedFunctions,
     unsettledAwait,
     unview,
@@ -82,13 +90,19 @@ import {
 } from "../compiler/intrinsics/asset.js";
 import {
     AGGREGATE_OPTIONS,
-    nullablePhysicsLaneCpp,
+    expectPinnedBodyEnumArgument,
     PHYSICS_AGGREGATE_OPTIONS_REFUSAL,
+    PHYSICS_SHAPE_OPTIONS,
+    PHYSICS_SHAPE_REFUSAL,
     physicsAggregateOptionsCpp,
+    physicsShapeArm,
     physicsShapeTypeMember,
-    pinnedShapeTypeName,
-    SHAPE_PARAMETERS,
 } from "../compiler/intrinsics/physics.js";
+import {
+    nullablePhysicsLaneCpp,
+    physicsShapeParametersCpp,
+    SHAPE_PARAMETERS,
+} from "../physics-shape-parameters.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import {
     recordMaterialDraw,
@@ -97,6 +111,15 @@ import {
     standardMaterialRecordProperties,
 } from "../compiler/assignments.js";
 import { blendStateOf } from "../compiler/blend-state.js";
+import {
+    ENGINE_OPTIONS,
+    ENGINE_OPTIONS_REFUSAL,
+    enginePrecisionFeatures,
+    enginePrecisionPolicy,
+    engineSampleCount,
+    windowPixelRatioCapCpp,
+} from "../compiler/intrinsics/engine-options.js";
+import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
 import {
     effectBindings,
     effectWrapperRecord,
@@ -167,6 +190,28 @@ import type {
 import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
+import type { NodeParticleGraphSource } from "../pinned-node-particle.js";
+import {
+    PARTICLE_BUILD_OPTIONS,
+    PARTICLE_BUILD_OPTIONS_REFUSAL,
+    particleBillboardCpp,
+    particleBillboardSyncCpp,
+    recordParticleBillboard,
+    recordParticleBillboardSync,
+    recordParticleStep,
+    requireOneParticleKind,
+} from "../compiler/intrinsics/particle.js";
+import {
+    isDeterministicRandomRead,
+    recordDeterministicRandomArrow,
+} from "../compiler/deterministic-random.js";
+import { libraryGlobal } from "../compiler/symbols.js";
+import {
+    counterWrite,
+    staticIndexLoopIterations,
+    staticIndexLoopShape,
+} from "../compiler/counted-loops.js";
+import { MAX_STATIC_ITERATIONS } from "../compiler/static-expansion.js";
 import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { vectorLanes } from "./emit-engine.js";
 
@@ -204,6 +249,10 @@ export interface EngineReach {
      * profile each draws through (`runtimeMeshCreationCpp`).
      */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
+    /** The engine's sample count `createEngine` names, the manifest's (`engineMsaaSamples`). */
+    readonly engineMsaaSamples: 1 | 4 | undefined;
+    /** What `createEngine`'s options set of the native engine's creation. */
+    readonly engineCreation: EngineCreationOptions;
     /** The functions only prepared arguments reach (`absorbedFunctions`), which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The program's adaptations for its ordered features. */
@@ -237,6 +286,18 @@ type Reached =
     | { readonly kind: "sprite-layer"; readonly depth: string }
     /** A scene's `imageProcessing`. */
     | { readonly kind: "image-processing" }
+    /** A node-particle graph, a set generation builds, its systems, one of them. */
+    | {
+          readonly kind: "particle-graph";
+          readonly graph: NodeParticleGraphSource;
+      }
+    | { readonly kind: "particle-set"; readonly set: number }
+    | { readonly kind: "particle-systems"; readonly set: number }
+    | {
+          readonly kind: "particle-system";
+          readonly set: number;
+          readonly system: number;
+      }
     /** An array literal's elements (what `await Promise.all([...])` settles into). */
     | {
           readonly kind: "tuple";
@@ -259,6 +320,17 @@ export function engineReach(
     const prepared = new Map<IrExpression, PreparedSpelling>();
     const preparedCalls = new Map<IrExpression, PreparedCall>();
     const runtimeMeshes = new Map<IrExpression, number>();
+    let engineMsaaSamples: 1 | 4 | undefined;
+    let engineCreation: EngineCreationOptions = {};
+    /**
+     * What generation consumes whole (a node-particle build or step, the
+     * Math.random seed of a bake): the statements holding them, the locals
+     * holding what they made and the loops unrolled for them, which the
+     * reach erases once it has walked the program.
+     */
+    const generated = new Set<IrExpression>();
+    const generationLocals = new Set<IrLocal>();
+    const unrolled = new Set<IrStatement>();
     /**
      * `setShaderUniform` on a shader material the reach knows, by a name
      * generation knows: the write to the slot generation resolves
@@ -323,6 +395,91 @@ export function engineReach(
     };
     let registered = false;
     let started = false;
+    /** What the node-particle bake's records read: the IR decides run order itself. */
+    const particleBake = {
+        get sceneManifest() {
+            return sceneManifest;
+        },
+        fail: (node: ts.Node, message: string): never => refuse(node, message),
+        isRuntimeResourceConstruction: () => false,
+    };
+    /**
+     * A node-particle graph: a JSON document generation knows, or a scene
+     * module's export (or zero-argument factory) generation runs.
+     */
+    const particleGraph = (source: IrExpression): NodeParticleGraphSource => {
+        const document = generationDocument(source);
+        if (document !== UNKNOWN_AT_GENERATION) {
+            const graph: unknown =
+                typeof document === "string" ? JSON.parse(document) : document;
+            if (!isPlainRecord(graph))
+                return refuse(
+                    source.node,
+                    "A node-particle graph is a JSON object.",
+                );
+            return { kind: "literal", graph };
+        }
+        const read = unview(source);
+        const reference =
+            read.kind === "call"
+                ? read.arguments.length === 0
+                    ? executedModule(read)
+                    : undefined
+                : ts.isExpression(read.node)
+                  ? executedModuleReference(moduleReferences, read.node)
+                  : undefined;
+        if (!reference)
+            return refuse(
+                source.node,
+                "A node-particle graph must be a static JSON literal or a module export this compiler can run at generation.",
+            );
+        return {
+            kind: "module",
+            module: reference.module,
+            exportName: reference.exportName,
+            ...(read.kind === "call" ? { args: [] } : {}),
+        };
+    };
+    /** A build's emitter and texture base URL, values generation knows. */
+    const particleBuildOptions = (
+        options: IrExpression | undefined,
+    ): {
+        emitter: readonly [number, number, number];
+        textureBaseUrl?: string;
+    } => {
+        const object = options && unview(options);
+        if (!options) return { emitter: [0, 0, 0] };
+        if (object?.kind !== "object")
+            return refuse(
+                options.node,
+                "A node-particle build's options are an object literal here.",
+            );
+        if (
+            object.layout.fields.some(
+                (field) => !PARTICLE_BUILD_OPTIONS.includes(field.name),
+            )
+        )
+            refuse(options.node, PARTICLE_BUILD_OPTIONS_REFUSAL);
+        const emitter = objectField(options, "emitter");
+        const lanes = emitter && vectorLanes(generationValue(emitter));
+        if (emitter && lanes?.length !== 3)
+            refuse(
+                emitter.node,
+                "A node-particle build's emitter is an { x, y, z } generation knows.",
+            );
+        const base = objectField(options, "textureBaseUrl");
+        const url = base && generationValue(base);
+        if (base && typeof url !== "string")
+            refuse(
+                base.node,
+                "A node-particle build's textureBaseUrl is a string generation knows.",
+            );
+        const [x = 0, y = 0, z = 0] = lanes ?? [];
+        return {
+            emitter: [x, y, z],
+            ...(typeof url === "string" ? { textureBaseUrl: url } : {}),
+        };
+    };
     /** Whether the program creates a property animation group. */
     let propertyGroups = false;
     const sceneManifest = new SceneManifestRecorder({
@@ -763,6 +920,21 @@ export function engineReach(
     ): IrExpression | undefined =>
         call.kind === "call" ? call.arguments[index]?.value : undefined;
     /** A string argument generation knows (a URL). */
+    /** The member of the pinned `enumName` an argument names, by name or by the value generation knows. */
+    const pinnedEnumArgument = (
+        value: IrExpression,
+        enumName: string,
+    ): string | undefined => {
+        const known = generationValue(value);
+        return ts.isExpression(value.node)
+            ? pinnedEnumMemberNamed(
+                  moduleReferences.symbols,
+                  value.node,
+                  enumName,
+                  typeof known === "number" ? known : undefined,
+              )
+            : undefined;
+    };
     const knownString = (call: IrExpression, index: number, name: string) => {
         const value = argument(call, index);
         const known = value && generationValue(value);
@@ -815,8 +987,19 @@ export function engineReach(
                 },
             };
         switch (name) {
-            case "createEngine":
+            case "createEngine": {
+                const options = argument(call, 1);
+                if (options) {
+                    const reached = engineOptions(options);
+                    for (const feature of enginePrecisionFeatures(
+                        reached.precision,
+                    ))
+                        reachFeature(feature, call.node);
+                    engineMsaaSamples = reached.samples;
+                    engineCreation = reached.creation;
+                }
                 return { kind: "engine" };
+            }
             case "createSceneContext":
                 return {
                     kind: "scene",
@@ -957,8 +1140,117 @@ export function engineReach(
             case "setSubtreeVisible":
                 subtreeVisible(call);
                 return undefined;
+            // The node-particle family's frozen path: generation builds and
+            // steps each set, the bake draws it; what generation consumes
+            // the reach erases (`generated`).
+            case "parseNodeParticleSource": {
+                const source = argument(call, 0);
+                if (!source)
+                    return refuse(
+                        call.node,
+                        "parseNodeParticleSource takes its graph.",
+                    );
+                generated.add(call);
+                return { kind: "particle-graph", graph: particleGraph(source) };
+            }
+            case "buildNodeParticleSet":
+            case "buildNodeParticleSetWithBlendModes":
+            case "buildNodeParticleSetWithNoiseTextures": {
+                const graph = args[2];
+                if (graph?.kind !== "particle-graph")
+                    return refuse(
+                        call.node,
+                        `${name} takes a graph parseNodeParticleSource parsed.`,
+                    );
+                requireOneParticleKind(particleBake, false, call.node);
+                const options = particleBuildOptions(argument(call, 3));
+                const sets = sceneManifest.reachedNodeParticles.sets;
+                sets.push({ graph: graph.graph, builder: name, ...options });
+                generated.add(call);
+                return { kind: "particle-set", set: sets.length - 1 };
+            }
+            case "startParticleSystem":
+            case "stopParticleSystem":
+            case "animateParticleSystem": {
+                const [system] = args;
+                if (system?.kind !== "particle-system")
+                    return refuse(
+                        call.node,
+                        "This particle system did not come from a built node-particle set.",
+                    );
+                const { set, system: index } = system;
+                const ratio =
+                    name === "animateParticleSystem"
+                        ? generationValue(argument(call, 1) ?? call)
+                        : undefined;
+                if (
+                    name === "animateParticleSystem" &&
+                    typeof ratio !== "number"
+                )
+                    refuse(
+                        call.node,
+                        "animateParticleSystem's scaled ratio is a number generation knows.",
+                    );
+                recordParticleStep(
+                    particleBake,
+                    typeof ratio === "number"
+                        ? { op: "animate", set, system: index, ratio }
+                        : {
+                              op:
+                                  name === "startParticleSystem"
+                                      ? "start"
+                                      : "stop",
+                              set,
+                              system: index,
+                          },
+                    call.node,
+                );
+                generated.add(call);
+                return undefined;
+            }
+            case "createParticleBillboard": {
+                const [system] = args;
+                if (system?.kind !== "particle-system")
+                    return refuse(
+                        call.node,
+                        "This particle system did not come from a built node-particle set.",
+                    );
+                recordParticleBillboard(
+                    particleBake,
+                    system.set,
+                    system.system,
+                    call.node,
+                );
+                preparedCalls.set(call, (engine) =>
+                    particleBillboardCpp(engine, system.set, system.system),
+                );
+                return undefined;
+            }
+            case "syncParticleBillboard": {
+                const [system] = args;
+                if (system?.kind !== "particle-system")
+                    return refuse(
+                        call.node,
+                        "This particle system did not come from a built node-particle set.",
+                    );
+                recordParticleBillboardSync(
+                    particleBake,
+                    system.set,
+                    system.system,
+                    call.node,
+                );
+                preparedCalls.set(call, (engine, [, billboard]) =>
+                    particleBillboardSyncCpp(
+                        engine,
+                        system.set,
+                        system.system,
+                        billboard?.cpp ?? "",
+                    ),
+                );
+                return undefined;
+            }
             // A primitive physics aggregate: its pinned shape type by name,
-            // its options numbers generation knows.
+            // its options spelled at run time.
             case "createPhysicsAggregate": {
                 const shape = argument(call, 2);
                 const options = argument(call, 3);
@@ -967,21 +1259,76 @@ export function engineReach(
                         call.node,
                         "createPhysicsAggregate takes its shape type and options.",
                     );
-                const known = generationValue(shape);
-                const member = ts.isExpression(shape.node)
-                    ? pinnedShapeTypeName(
-                          moduleReferences.symbols,
-                          shape.node,
-                          typeof known === "number" ? known : undefined,
-                      )
-                    : undefined;
-                prepared.set(
-                    shape,
-                    physicsShapeTypeMember(member, false, (message) =>
-                        refuse(shape.node, message),
-                    ),
+                const member = physicsShapeTypeMember(
+                    pinnedEnumArgument(shape, "PhysicsShapeType"),
+                    false,
+                    (message) => refuse(shape.node, message),
                 );
-                prepared.set(options, physicsAggregateOptions(options));
+                checkPhysicsAggregateOptions(options);
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        at(1).cpp,
+                        member,
+                        physicsAggregateOptionsFromBag(at(3)),
+                    ]);
+                });
+                return undefined;
+            }
+            // A physics shape by its pinned type's arm, its geometry or
+            // mesh spelled at run time.
+            case "createPhysicsShape": {
+                const options = argument(call, 1);
+                const type = options && objectField(options, "type");
+                if (!options || !type)
+                    return refuse(
+                        options?.node ?? call.node,
+                        PHYSICS_SHAPE_REFUSAL.type,
+                    );
+                const member = physicsShapeTypeMember(
+                    pinnedEnumArgument(type, "PhysicsShapeType"),
+                    true,
+                    (message) => refuse(type.node, message),
+                );
+                const shape = physicsShapeCall(options, member, (feature) =>
+                    reachFeature(feature, call.node),
+                );
+                preparedCalls.set(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return shape(at(0).cpp, at(1));
+                });
+                return undefined;
+            }
+            // A body enum argument, a value of its pinned enum, narrows at
+            // the generated enum boundary; a body binds to a scene node.
+            case "createPhysicsBody":
+            case "setPhysicsBodyMotionType":
+            case "setPhysicsBodyPrestepType": {
+                if (!ts.isCallExpression(call.node))
+                    return refuse(call.node, `${name} is a call.`);
+                const [index, enumName] =
+                    name === "setPhysicsBodyPrestepType"
+                        ? ([1, "PhysicsPrestepType"] as const)
+                        : ([2, "PhysicsMotionType"] as const);
+                expectPinnedBodyEnumArgument(
+                    checker,
+                    call.node,
+                    index,
+                    enumName,
+                    refuse,
+                );
+                const node = argument(call, 1);
+                const kind = node && pinnedHandleKind(node.type);
+                if (
+                    name === "createPhysicsBody" &&
+                    kind !== "mesh" &&
+                    kind !== "transform-node"
+                )
+                    return refuse(
+                        node?.node ?? call.node,
+                        "createPhysicsBody binds a body to a scene node: a mesh or a transform node.",
+                    );
                 return undefined;
             }
             // An ArcRotate camera's limits, each a number; a limit typed
@@ -1352,20 +1699,34 @@ export function engineReach(
             refuse(node, "A mesh material the engine reach does not know.");
     };
 
+    /**
+     * The program function a call calls: by name, or through a local
+     * declared once with one (`callbackFunction`).
+     */
+    const programCallee = (call: IrExpression): IrFunction | undefined =>
+        call.kind !== "call"
+            ? undefined
+            : call.callee.kind === "function"
+              ? call.callee.function
+              : call.callee.kind === "value"
+                ? callbackFunction(call.callee.value)
+                : undefined;
     /** What the reach knows of a member of what it reached: a scene's camera, its image processing. */
     const member = (
         owner: Reached | undefined,
         name: string,
     ): Reached | undefined =>
-        owner?.kind === "render-target-texture"
-            ? renderTargetTextureMember(owner, name)
-            : owner?.kind !== "scene"
-              ? undefined
-              : name === "camera"
-                ? owner.camera
-                : name === "imageProcessing"
-                  ? { kind: "image-processing" }
-                  : undefined;
+        owner?.kind === "particle-set" && name === "systems"
+            ? { kind: "particle-systems", set: owner.set }
+            : owner?.kind === "render-target-texture"
+              ? renderTargetTextureMember(owner, name)
+              : owner?.kind !== "scene"
+                ? undefined
+                : name === "camera"
+                  ? owner.camera
+                  : name === "imageProcessing"
+                    ? { kind: "image-processing" }
+                    : undefined;
     const expression = (
         value: IrExpression,
         awaited = false,
@@ -1406,10 +1767,9 @@ export function engineReach(
                     // An asynchronous function running engine operations
                     // goes on after its first await kept; called without
                     // awaiting it, its caller's operations interleave.
+                    const called = programCallee(value);
                     const pending =
-                        value.callee.kind === "function"
-                            ? engineFunctions.pending.get(value.callee.function)
-                            : undefined;
+                        called && engineFunctions.pending.get(called);
                     if (pending && !awaited)
                         refuse(
                             value.node,
@@ -1420,11 +1780,8 @@ export function engineReach(
                     // parameters bound to what its arguments reached, when
                     // this is its one call; walked out of run order with
                     // its other call sites otherwise.
-                    if (
-                        value.callee.kind === "function" &&
-                        engineFunctions.running.has(value.callee.function)
-                    ) {
-                        const fn = value.callee.function;
+                    if (called && engineFunctions.running.has(called)) {
+                        const fn = called;
                         const args = value.arguments.map((argument) => {
                             if (argument.spread)
                                 refuse(
@@ -1434,7 +1791,14 @@ export function engineReach(
                             return expression(argument.value);
                         });
                         return calledOnce(fn)
-                            ? follow(fn, args, value.node)
+                            ? follow(
+                                  fn,
+                                  value.arguments.map(
+                                      (argument) => argument.value,
+                                  ),
+                                  args,
+                                  value.node,
+                              )
                             : bindAtRunTime(fn, args);
                     }
                     reachUnordered(value);
@@ -1443,7 +1807,9 @@ export function engineReach(
                 const args = value.arguments.map((argument) =>
                     expression(argument.value),
                 );
-                return operation(name, value, args);
+                const reached = operation(name, value, args);
+                atRunTime.set(value, reached);
+                return reached;
             }
             // An array literal's elements run in order, once each.
             case "array":
@@ -1461,11 +1827,40 @@ export function engineReach(
                 const owner = expression(value.object);
                 const index = generationValue(value.index);
                 if (typeof index !== "number") reachUnordered(value.index);
+                if (
+                    owner?.kind === "particle-systems" &&
+                    typeof index === "number"
+                )
+                    return {
+                        kind: "particle-system",
+                        set: owner.set,
+                        system: index,
+                    };
                 return owner?.kind === "tuple" && typeof index === "number"
                     ? owner.values[index]
                     : undefined;
             }
             case "assign": {
+                // `Math.random = <arrow>`: a frozen bake's seed, which
+                // generation runs before the steps after it; any other
+                // store of it is emission's to refuse.
+                if (
+                    sceneManifest.reachedNodeParticles.sets.length > 0 &&
+                    value.target.kind === "property" &&
+                    value.target.name === "random" &&
+                    unview(value.target.object).kind === "global" &&
+                    ts.isBinaryExpression(value.node) &&
+                    ts.isPropertyAccessExpression(value.node.left) &&
+                    isDeterministicRandomRead(randomContext, value.node.left)
+                ) {
+                    recordDeterministicRandomArrow(
+                        randomContext,
+                        value.node,
+                        checker,
+                    );
+                    generated.add(value);
+                    return undefined;
+                }
                 const stored = expression(value.value);
                 if (value.target.kind === "property")
                     store(
@@ -1485,6 +1880,168 @@ export function engineReach(
         }
     };
 
+    /** Whether a loop's body steps a generation bake (`EngineOperation.generation`). */
+    const unrollable = (loop: IrStatement & { kind: "loop" }): boolean => {
+        let steps = false;
+        walker((value) => {
+            const name = engineCallName(value);
+            if (name !== undefined && engineOperation(name)?.generation)
+                steps = true;
+        }).block(loop.body);
+        return steps;
+    };
+    let unrolledIterations = 0;
+    /**
+     * A counted loop of generation steps, walked once per iteration with
+     * its counter at the iteration's value (`staticIndexLoopShape`), its
+     * count generation's: a literal start up by one to a bound generation
+     * knows, the counter written nowhere else, within the compilation's
+     * budget (`MAX_STATIC_ITERATIONS`). Every statement of its body is
+     * generation's, so the loop goes with them.
+     */
+    const unroll = (loop: IrStatement & { kind: "loop" }): void => {
+        const test = loop.test && unview(loop.test);
+        const site = loop.test?.node ?? sourceFile;
+        const statement_ = site.parent;
+        const shape =
+            !loop.testAfter && statement_ && ts.isForStatement(statement_)
+                ? staticIndexLoopShape(moduleReferences.symbols, statement_)
+                : undefined;
+        const counter = test?.kind === "binary" ? unview(test.left) : undefined;
+        const bound =
+            test?.kind === "binary" ? generationValue(test.right) : undefined;
+        const iterations =
+            shape && typeof bound === "number"
+                ? staticIndexLoopIterations(shape, bound)
+                : undefined;
+        const symbol =
+            shape && moduleReferences.symbols.valueSymbol(shape.indexBinding);
+        if (
+            !shape ||
+            !statement_ ||
+            !ts.isForStatement(statement_) ||
+            counter?.kind !== "local" ||
+            iterations === undefined ||
+            !symbol ||
+            counterWrite(checker, symbol, statement_.statement)
+        )
+            return refuse(
+                site,
+                "A loop of generation steps unrolls from a literal start up by one to a bound generation knows, its counter written nowhere else.",
+            );
+        unrolledIterations += iterations;
+        if (unrolledIterations > MAX_STATIC_ITERATIONS)
+            refuse(
+                site,
+                `The loops of generation steps unroll ${MAX_STATIC_ITERATIONS} static iterations at most.`,
+            );
+        for (let index = 0; index < iterations; index++)
+            withUnrolledCounter(counter.local, shape.start + index, () => {
+                for (const inner of loop.body.statements) statement(inner);
+            });
+        if (
+            !loop.body.statements.every(
+                (inner) =>
+                    inner.kind === "expression" && generated.has(inner.value),
+            )
+        )
+            refuse(
+                site,
+                "A loop mixing generation steps and run-time code is not reached yet.",
+            );
+        unrolled.add(loop);
+    };
+    /** What `recordDeterministicRandomArrow` reads of the program. */
+    const randomContext = {
+        libraryGlobal: (expression: ts.Expression) =>
+            libraryGlobal(checker, expression),
+        get sceneManifest() {
+            return sceneManifest;
+        },
+        fail: (node: ts.Node, message: string): never => refuse(node, message),
+    };
+    /**
+     * Erases what generation consumed (`generated`): its statements, the
+     * loops unrolled for it and the locals holding what it made; a call
+     * whose spelling the reach prepared reads such a local as a constant
+     * standing for it, and any other read refuses. The seed a bake ran
+     * leaves no run-time Math.random read behind.
+     */
+    const eraseGenerated = (): void => {
+        const consumed = (value: IrExpression): boolean => {
+            const read = unview(value);
+            return read.kind === "local" && generationLocals.has(read.local);
+        };
+        const standIn = (call: IrExpression): IrExpression | undefined => {
+            const prepared =
+                call.kind === "call" ? preparedCalls.get(call) : undefined;
+            if (call.kind !== "call" || !prepared) return undefined;
+            if (!call.arguments.some((each) => consumed(each.value)))
+                return undefined;
+            const rebuilt: IrExpression = {
+                ...call,
+                arguments: call.arguments.map((each) =>
+                    consumed(each.value)
+                        ? {
+                              ...each,
+                              value: {
+                                  node: each.value.node,
+                                  type: checker.getNumberType(),
+                                  kind: "constant",
+                                  value: 0,
+                              },
+                          }
+                        : each,
+                ),
+            };
+            preparedCalls.set(rebuilt, prepared);
+            return rebuilt;
+        };
+        for (const fn of program.functions)
+            rewriteBlocks(fn.body, (each) => {
+                if (each.kind === "expression") {
+                    if (generated.has(each.value)) return null;
+                    const rebuilt = standIn(each.value);
+                    return rebuilt && { kind: "expression", value: rebuilt };
+                }
+                if (each.kind === "loop" && unrolled.has(each)) return null;
+                if (each.kind === "declare") {
+                    if (generationLocals.has(each.local)) return null;
+                    const rebuilt =
+                        each.initializer && standIn(each.initializer);
+                    return rebuilt && { ...each, initializer: rebuilt };
+                }
+                return undefined;
+            });
+        for (const fn of program.functions)
+            walkFunction(fn, (value) => {
+                if (consumed(value))
+                    refuse(
+                        value.node,
+                        "A value a node-particle bake consumed is read at run time.",
+                    );
+            });
+        if (
+            !sceneManifest.reachedNodeParticles.steps.some(
+                (step) => step.op === "random",
+            )
+        )
+            return;
+        const absorbed = absorbedFunctions(program, prepared);
+        for (const fn of program.functions)
+            if (!absorbed.has(fn))
+                walkFunction(fn, (value) => {
+                    if (
+                        value.kind === "call" &&
+                        value.callee.kind === "intrinsic" &&
+                        value.callee.name === "Math.random"
+                    )
+                        refuse(
+                            value.node,
+                            "A Math.random read at run time, after a node-particle bake's seed replaced it at generation, is not reached.",
+                        );
+                });
+    };
     /** A statement in run order; a `return`'s value is what it returns. */
     const statement = (
         each: IrStatement,
@@ -1493,7 +2050,20 @@ export function engineReach(
         else if (each.kind === "declare") {
             const reached = each.initializer && expression(each.initializer);
             if (reached) values.set(each.local, reached);
-        } else if (each.kind === "return")
+            if (
+                reached?.kind === "particle-graph" ||
+                reached?.kind === "particle-set" ||
+                reached?.kind === "particle-system"
+            )
+                generationLocals.add(each.local);
+        } else if (each.kind === "block")
+            // A block runs its statements once, in order.
+            for (const inner of each.body.statements) {
+                const result = statement(inner);
+                if (result) return result;
+            }
+        else if (each.kind === "loop" && unrollable(each)) unroll(each);
+        else if (each.kind === "return")
             return { returned: each.value && expression(each.value) };
         else reachUnordered({ statements: [each] });
         return undefined;
@@ -1516,8 +2086,19 @@ export function engineReach(
     };
     const followed = new Set<IrFunction>();
     const following = new Set<IrFunction>();
+    /**
+     * A function called once in run order, walked at its call: each
+     * parameter bound to what its argument reached (`passed`, `args`). A
+     * defaulted one whose argument is absent, or undefined at generation,
+     * binds what its initializer reaches, walked there as JavaScript runs
+     * it; where generation does not know whether the argument is undefined
+     * (no engine object reached, which never is), the initializer runs at
+     * a time it does not know. A rest parameter's list is the run's: its
+     * arguments were reached at the call.
+     */
     const follow = (
         fn: IrFunction,
+        passed: readonly IrExpression[],
         args: readonly (Reached | undefined)[],
         site: ts.Node,
     ): Reached | undefined => {
@@ -1527,12 +2108,15 @@ export function engineReach(
                 "A recursive function running engine operations is not reached yet.",
             );
         for (const [index, parameter] of fn.parameters.entries()) {
-            if (parameter.rest || parameter.initializer)
-                refuse(
-                    parameter.local.declaration,
-                    "A rest or defaulted parameter of a function the engine reach follows is not reached yet.",
-                );
-            const reached = args[index];
+            const argument = passed[index];
+            let reached = parameter.rest ? undefined : args[index];
+            const known = argument && generationValue(argument);
+            if (parameter.initializer && !reached) {
+                if (known === undefined)
+                    reached = expression(parameter.initializer);
+                else if (known === UNKNOWN_AT_GENERATION)
+                    reachUnordered(parameter.initializer);
+            }
             if (reached) values.set(parameter.local, reached);
             else values.delete(parameter.local);
         }
@@ -1596,32 +2180,52 @@ export function engineReach(
     };
     /** The arguments each call site out of run order passes a program function, which binds its parameters. */
     const bindings = new Map<IrFunction, (Reached | undefined)[][]>();
+    /**
+     * A call out of run order of a program function: its arguments bind
+     * its parameters (`reachUnorderedFunction`), and what it returns is
+     * what its one `return` reached at run time (`runtimeValue`), the same
+     * construction profile whichever call returns it.
+     */
     const bindAtRunTime = (
         fn: IrFunction,
         args: readonly (Reached | undefined)[],
-    ): undefined => {
+    ): Reached | undefined => {
         const sites = bindings.get(fn) ?? [];
         sites.push([...args]);
         bindings.set(fn, sites);
-        return undefined;
+        const returns: IrExpression[] = [];
+        walker(
+            () => undefined,
+            (statement) => {
+                if (statement.kind === "return" && statement.value)
+                    returns.push(statement.value);
+            },
+        ).block(fn.body);
+        const [returned] = returns;
+        return returns.length === 1 ? runtimeValue(returned) : undefined;
     };
     /**
-     * A function walked out of run order, once: each parameter bound to
-     * what every call site passes it when they all pass the same.
+     * A function walked out of run order, once: each parameter but a rest
+     * one bound to what every call site passes it when they all pass the
+     * same; its initializers run at a time generation does not know.
      */
     const reachUnorderedFunction = (fn: IrFunction): void => {
         if (unordered.has(fn)) return;
         unordered.add(fn);
         const sites = bindings.get(fn) ?? [];
         for (const [index, parameter] of fn.parameters.entries()) {
-            const first = sites[0]?.[index];
+            const first = parameter.rest ? undefined : sites[0]?.[index];
             if (first && sites.every((site) => site[index] === first))
                 values.set(parameter.local, first);
             else values.delete(parameter.local);
+            if (parameter.initializer) reachUnordered(parameter.initializer);
         }
         reachUnordered(fn.body);
     };
-    /** What each engine operation out of run order reached, by its call. */
+    /**
+     * What each engine operation reached, by its call: walked once in run
+     * order, which a read out of it sees, or out of it (`constructAt`).
+     */
     const atRunTime = new Map<IrExpression, Reached | undefined>();
     /**
      * An engine operation out of run order: one that records nothing per
@@ -1700,13 +2304,10 @@ export function engineReach(
         const stores: IrExpression[] = [];
         const visit = (value: IrExpression): void => {
             const name = engineCallName(value);
+            const fn = programCallee(value);
             if (name !== undefined) calls.push({ name, call: value });
-            else if (
-                value.kind === "call" &&
-                value.callee.kind === "function" &&
-                engineFunctions.running.has(value.callee.function)
-            )
-                calls.push({ call: value, fn: value.callee.function });
+            else if (fn && engineFunctions.running.has(fn))
+                calls.push({ call: value, fn });
             else if (
                 value.kind === "assign" &&
                 value.target.kind === "property" &&
@@ -1843,6 +2444,7 @@ export function engineReach(
         reachUnorderedFunction(next);
     }
 
+    eraseGenerated();
     sceneManifest.settle();
 
     const positions = (nodes: readonly ts.Node[]): Set<number> =>
@@ -1857,6 +2459,8 @@ export function engineReach(
         callbacks,
         preparedCalls,
         runtimeMeshes,
+        engineMsaaSamples,
+        engineCreation,
         absorbed: absorbedFunctions(program, prepared),
         adaptations: (ordered) =>
             compileAdaptations(
@@ -2529,12 +3133,119 @@ const PBR_OPTIONS_NOT_REACHED: readonly string[] = [
 ];
 
 /**
- * `createPhysicsAggregate`'s options from values generation knows
- * (`physicsAggregateOptionsCpp`): its mass, friction, restitution and
- * whether it starts asleep; a shape or a geometry override is not reached
- * yet.
+ * `createEngine`'s options, an object literal of values generation knows:
+ * its precision policy (`enginePrecisionPolicy`), its sample count
+ * (`engineSampleCount`, the manifest's), and what the native engine's
+ * creation takes (`EngineCreationOptions`): the window's pixel ratio cap
+ * (`windowPixelRatioCapCpp`) and the `requiredLimits` it names, an
+ * undefined member requesting nothing.
  */
-function physicsAggregateOptions(options: IrExpression): string {
+function engineOptions(options: IrExpression): {
+    precision: ReturnType<typeof enginePrecisionPolicy>;
+    samples: 1 | 4 | undefined;
+    creation: EngineCreationOptions;
+} {
+    const object = unview(options);
+    const names: readonly string[] = ENGINE_OPTIONS;
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "createEngine's options are an object literal here.",
+        );
+    for (const field of object.layout.fields)
+        if (!names.includes(field.name))
+            refuse(options.node, ENGINE_OPTIONS_REFUSAL);
+    const flag = (name: string): boolean => {
+        const field = objectField(options, name);
+        const value = field && generationValue(field);
+        if (field && typeof value !== "boolean")
+            refuse(
+                field.node,
+                `createEngine's ${name} is a boolean generation knows here.`,
+            );
+        return value === true;
+    };
+    const number = (
+        owner: IrExpression,
+        name: string,
+        label: string,
+    ): number | undefined => {
+        const field = objectField(owner, name);
+        if (!field) return undefined;
+        const value = generationValue(field);
+        return typeof value === "number"
+            ? value
+            : refuse(
+                  field.node,
+                  `createEngine's ${label} is a number generation knows here.`,
+              );
+    };
+    const precision = enginePrecisionPolicy(
+        flag("useHighPrecisionMatrix"),
+        flag("useFloatingOrigin"),
+        (message) => refuse(options.node, message),
+    );
+    const sampleCount = number(options, "msaaSamples", "msaaSamples");
+    const samples =
+        sampleCount === undefined
+            ? undefined
+            : engineSampleCount(sampleCount, (message) =>
+                  refuse(options.node, message),
+              );
+    const cap = number(options, "maxDevicePixelRatio", "maxDevicePixelRatio");
+    const pixelRatioCap = windowPixelRatioCapCpp(cap);
+    if (cap !== undefined && pixelRatioCap === undefined)
+        refuse(
+            options.node,
+            "createEngine's maxDevicePixelRatio below 1 is applied by an application realm's DOM canvas, which the IR does not reach yet.",
+        );
+    const limits = objectField(options, "requiredLimits");
+    const limitsObject = limits && unview(limits);
+    if (limits && limitsObject?.kind !== "object")
+        refuse(
+            limits.node,
+            "createEngine's requiredLimits are an object literal here.",
+        );
+    const requiredLimits =
+        limits && limitsObject?.kind === "object"
+            ? limitsObject.layout.fields.flatMap(({ name }) => {
+                  const field = objectField(limits, name);
+                  if (field && generationValue(field) === undefined) return [];
+                  const value = number(limits, name, `requiredLimits.${name}`);
+                  return value === undefined
+                      ? []
+                      : [[stringLiteral(name), doubleLiteral(value)] as const];
+              })
+            : [];
+    return {
+        precision,
+        samples,
+        creation: {
+            ...(pixelRatioCap !== undefined ? { pixelRatioCap } : {}),
+            ...(requiredLimits.length > 0
+                ? { requiredLimits: requiredLimitsCpp(requiredLimits) }
+                : {}),
+        },
+    };
+}
+
+/** A prepared call's operand `index` as emission spells it; a call that passes none refuses. */
+function spelledOperand(
+    call: IrExpression,
+    name: string,
+    operands: readonly SpelledField[],
+): (index: number) => SpelledField {
+    return (index) =>
+        operands[index] ??
+        refuse(call.node, `${name} takes at least ${index + 1} argument(s).`);
+}
+
+/**
+ * `createPhysicsAggregate`'s options, which emission spells at run time
+ * (`physicsAggregateOptionsFromBag`): an object literal of the options
+ * the entry compiler reads, its mass named; a shape is not reached yet.
+ */
+function checkPhysicsAggregateOptions(options: IrExpression): void {
     const object = unview(options);
     if (object.kind !== "object")
         return refuse(
@@ -2550,51 +3261,133 @@ function physicsAggregateOptions(options: IrExpression): string {
             options.node,
             "createPhysicsAggregate's shape is not reached yet.",
         );
-    const number = (name: string): string | undefined => {
-        const field = objectField(options, name);
-        if (!field) return undefined;
-        const value = generationValue(field);
-        return typeof value === "number"
-            ? doubleLiteral(value)
-            : refuse(
-                  field.node,
-                  `createPhysicsAggregate's ${name} is a number generation knows here.`,
-              );
-    };
-    const asleep = objectField(options, "startAsleep");
-    const startAsleep = asleep && generationValue(asleep);
-    if (asleep && typeof startAsleep !== "boolean")
+    if (!objectField(options, "mass"))
+        refuse(options.node, "createPhysicsAggregate's options name its mass.");
+    for (const [pinned, , shape] of SHAPE_PARAMETERS)
+        if (shape === "vec3") checkVectorLiteral(options, pinned);
+}
+
+/** An options bag's field `name`, where it has one, as an `{ x, y, z }` object literal. */
+function checkVectorLiteral(options: IrExpression, name: string): void {
+    const field = objectField(options, name);
+    if (field && !["x", "y", "z"].every((lane) => objectField(field, lane)))
         refuse(
-            asleep.node,
-            "createPhysicsAggregate's startAsleep is a boolean generation knows here.",
+            field.node,
+            `The physics option ${name} is an { x, y, z } object literal here.`,
         );
+}
+
+/** `createPhysicsAggregate`'s options at run time (`physicsAggregateOptionsCpp`). */
+function physicsAggregateOptionsFromBag(bag: SpelledField): string {
+    const number = (name: string) =>
+        nullablePhysicsLaneCpp("number", bag.field?.(name)?.cpp);
     return physicsAggregateOptionsCpp({
         mass:
-            number("mass") ??
-            refuse(
-                options.node,
-                "createPhysicsAggregate's options name its mass.",
-            ),
-        friction: nullablePhysicsLaneCpp("number", number("friction")),
-        restitution: nullablePhysicsLaneCpp("number", number("restitution")),
-        // Each geometry override a number or an { x, y, z } generation knows.
-        geometry: SHAPE_PARAMETERS.map(([pinned, , shape]) => {
-            if (shape === "number")
-                return nullablePhysicsLaneCpp(shape, number(pinned));
-            const field = objectField(options, pinned);
-            const lanes = field && vectorLanes(generationValue(field));
-            if (field && !lanes)
-                refuse(
-                    field.node,
-                    `createPhysicsAggregate's ${pinned} is an { x, y, z } generation knows here.`,
-                );
-            return nullablePhysicsLaneCpp(
-                shape,
-                lanes && `bbl::Vec3d{${lanes.map(doubleLiteral).join(", ")}}`,
-            );
-        }),
-        startAsleep: String(startAsleep === true),
+            bag.field?.("mass")?.cpp ??
+            bag.fail("createPhysicsAggregate's options name its mass."),
+        friction: number("friction"),
+        restitution: number("restitution"),
+        geometry: physicsGeometryLanes(bag),
+        startAsleep: bag.field?.("startAsleep")?.cpp ?? "false",
     });
+}
+
+/**
+ * The pinned shape geometry (`SHAPE_PARAMETERS`) of an options bag at run
+ * time, each a nullable lane: a number, or an `{ x, y, z }` object literal
+ * (`checkVectorLiteral`).
+ */
+function physicsGeometryLanes(bag: SpelledField | undefined): string[] {
+    return SHAPE_PARAMETERS.map(([pinned, , shape]) => {
+        const field = bag?.field?.(pinned);
+        if (!field || shape === "number")
+            return nullablePhysicsLaneCpp(shape, field?.cpp);
+        const lanes = ["x", "y", "z"].map(
+            (lane) =>
+                field.field?.(lane)?.cpp ??
+                field.fail(`${pinned} is an { x, y, z } object literal here.`),
+        );
+        return nullablePhysicsLaneCpp(shape, `bbl::Vec3d{${lanes.join(", ")}}`);
+    });
+}
+
+/**
+ * A `createPhysicsShape` call by its arm (`physicsShapeArm`), over its
+ * world's C++ and its options as emission spells them at run time: a
+ * container, a primitive from `parameters` (an object literal of
+ * `SHAPE_PARAMETERS`) or a collider from a scene node's geometry.
+ */
+function physicsShapeCall(
+    options: IrExpression,
+    member: string,
+    reach: (feature: Feature) => void,
+): (world: string, bag: SpelledField) => string {
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "createPhysicsShape's options are an object literal here.",
+        );
+    const names = object.layout.fields.map((field) => field.name);
+    const supported: readonly string[] = PHYSICS_SHAPE_OPTIONS;
+    const unsupported = names.find((name) => !supported.includes(name));
+    if (unsupported !== undefined)
+        refuse(
+            objectField(options, unsupported)?.node ?? options.node,
+            PHYSICS_SHAPE_REFUSAL.option,
+        );
+    const arm = physicsShapeArm(member, names, (message, option) =>
+        refuse(
+            (option && objectField(options, option)?.node) || options.node,
+            message,
+        ),
+    );
+    if (arm === "container") {
+        reach("physics:container");
+        return (world) => physicsContainerShapeCpp(world);
+    }
+    reach("physics:aggregate");
+    if (arm === "primitive") {
+        const parameters = objectField(options, "parameters");
+        const geometry = parameters && unview(parameters);
+        const pinned: readonly string[] = SHAPE_PARAMETERS.map(
+            ([name]) => name,
+        );
+        if (
+            parameters &&
+            (geometry?.kind !== "object" ||
+                geometry.layout.fields.some(
+                    (field) => !pinned.includes(field.name),
+                ))
+        )
+            refuse(
+                parameters.node,
+                `createPhysicsShape's parameters are an object literal of ${pinned.join(", ")} here.`,
+            );
+        for (const [name, , shape] of SHAPE_PARAMETERS)
+            if (parameters && shape === "vec3")
+                checkVectorLiteral(parameters, name);
+        return (world, bag) =>
+            physicsPrimitiveShapeCpp(
+                world,
+                member,
+                physicsShapeParametersCpp(
+                    physicsGeometryLanes(bag.field?.("parameters")),
+                ),
+            );
+    }
+    const mesh = objectField(options, "mesh");
+    if (!mesh) return refuse(options.node, PHYSICS_SHAPE_REFUSAL.mesh);
+    const kind = pinnedHandleKind(mesh.type);
+    if (kind !== "mesh" && kind !== "transform-node")
+        refuse(mesh.node, PHYSICS_SHAPE_REFUSAL.node);
+    return (world, bag) =>
+        physicsMeshShapeCpp(
+            world,
+            member,
+            bag.field?.("mesh")?.cpp ?? bag.fail(PHYSICS_SHAPE_REFUSAL.mesh),
+            bag.field?.("includeChildMeshes")?.cpp ?? "false",
+        );
 }
 
 /** An object literal's field `name`, through views; undefined when it has none. */
@@ -2733,8 +3526,8 @@ function environmentOptions(
 
 /**
  * Whether a call of an engine operation records nothing at generation but
- * its features: no scene mesh, material, light, prepared argument or
- * program state of its own (`ordered`). Such a call reaches the same
+ * its features: no scene mesh, material, light, prepared argument (but
+ * one prepared `anywhere`) or program state of its own (`ordered`). Such a call reaches the same
  * wherever and however often it runs, so the reach takes it whole where it
  * does not follow run order (a loop, a callback, an operand).
  */
@@ -2746,7 +3539,8 @@ function recordsNothingPerCall(operation: EngineOperation): boolean {
         operation.lightKind === undefined &&
         !operation.parameters.some(
             (parameter) =>
-                parameter.kind === "prepared" || parameter.kind === "absorbed",
+                (parameter.kind === "prepared" && !parameter.anywhere) ||
+                parameter.kind === "absorbed",
         )
     );
 }

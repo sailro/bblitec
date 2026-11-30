@@ -25,7 +25,9 @@ import {
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "../compiler/ui-operations.js";
 import {
+    engineOptionsCpp,
     sceneRegistrationDefinition,
+    type EngineCreationOptions,
     type PreparedCall,
     type PreparedSpelling,
 } from "../engine-operations.js";
@@ -76,6 +78,8 @@ export interface IrCompilation {
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /** The meshes constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
+    /** What `createEngine`'s options set of the native engine's creation. */
+    readonly engineCreation: EngineCreationOptions;
     /** The functions the engine reach walked as callbacks the engine calls. */
     readonly callbacks: ReadonlySet<IrFunction>;
     /** The functions only prepared arguments reach, which emission spells none of. */
@@ -177,6 +181,13 @@ function lowerIr(
             source: fileName,
             assets: [...reach.assets.values()],
             assetPayloads: reach.assetPayloads,
+            ...(reach.engineMsaaSamples !== undefined
+                ? { engineMsaaSamples: reach.engineMsaaSamples }
+                : {}),
+            // The frozen sets generation builds, which the driver bakes.
+            ...(reach.sceneManifest.reachedNodeParticles.sets.length > 0
+                ? { nodeParticles: reach.sceneManifest.reachedNodeParticles }
+                : {}),
         },
         inputs: localFiles,
         options: resolved,
@@ -184,6 +195,7 @@ function lowerIr(
         callbacks: reach.callbacks,
         preparedCalls: reach.preparedCalls,
         runtimeMeshes: reach.runtimeMeshes,
+        engineCreation: reach.engineCreation,
         absorbed: reach.absorbed,
     };
 }
@@ -253,7 +265,9 @@ function compileLowered(lowered: IrCompilation): CompileResult {
             const cpp = emitProgram(
                 lowered.ir,
                 lowered.storage,
-                lowered.facts.engine
+                // A realm program without an engine (a page) runs in the
+                // window application all the same, on its document.
+                lowered.facts.engine || lowered.facts.realm
                     ? engineProgram(lowered, features)
                     : undefined,
             );
@@ -304,6 +318,10 @@ function engineOriginated(
                 compound: operator !== undefined,
             }) ||
             engine(() => emission.write(object, name, value, node, operator)),
+        vectorComponentRead: (object, vector, component) =>
+            engine(() =>
+                emission.vectorComponentRead(object, vector, component),
+            ),
         vectorComponentWrite: (
             object,
             vector,
@@ -354,6 +372,7 @@ function engineProgram(
                     callbacks: lowered.callbacks,
                     preparedCalls: lowered.preparedCalls,
                     runtimeMeshes: lowered.runtimeMeshes,
+                    engineCreation: lowered.engineCreation,
                     realm: lowered.facts.realm,
                     native,
                 },
@@ -375,20 +394,24 @@ function engineProgram(
                               workers: {
                                   namespace: undefined,
                                   declarations: "",
-                                  hasEngine: true,
+                                  hasEngine: lowered.facts.engine,
                               },
                           }
                         : {}),
                 }),
                 meshProfileFallbackCpp(includes),
-                "namespace bblscene {",
-                "",
-                registration.prototype,
-                "",
-                ...registration.lines,
-                "",
-                "}  // namespace bblscene",
-                "",
+                ...(lowered.facts.engine
+                    ? [
+                          "namespace bblscene {",
+                          "",
+                          registration.prototype,
+                          "",
+                          ...registration.lines,
+                          "",
+                          "}  // namespace bblscene",
+                          "",
+                      ]
+                    : []),
             ].join("\n"),
             // A realm application runs its entry as the window realm's
             // initialization, on the realm's loop.
@@ -397,7 +420,11 @@ function engineProgram(
                     ? windowApplicationMainCpp({
                           body: realmBody(lowered.facts, entry),
                           waitForCanvasReady: lowered.facts.canvasReadyGate,
-                          windowOptions: `bbl::EngineOptions{${stringLiteral(window.title)}, ${window.width}, ${window.height}}`,
+                          windowOptions: engineOptionsCpp(
+                              stringLiteral(window.title),
+                              window.width,
+                              window.height,
+                          ),
                       })
                     : standaloneMainCpp({ body: entry }),
         },

@@ -10,7 +10,10 @@ import {
 } from "./analysis-walk.js";
 import type { LoweringServices } from "./lowering-services.js";
 import ts from "typescript";
-import { countedLoopShape, stepsUpByOne } from "./counted-loops.js";
+import {
+    staticIndexLoopIterations,
+    staticIndexLoopShape,
+} from "./counted-loops.js";
 import { classChain, classMemberTable } from "./class-members.js";
 import {
     isPinnedType,
@@ -30,7 +33,6 @@ import {
     declaredSymbol,
     libraryGlobal,
     resolvedSymbol,
-    type CompilerSymbols,
     parameterInput,
     libraryName,
     calledDeclaration,
@@ -1103,52 +1105,6 @@ export function loopBoundMayChange(
             },
         }),
     );
-}
-
-interface StaticIndexLoop {
-    indexBinding: ts.Identifier;
-    start: number;
-    end: ts.Expression;
-    inclusive: boolean;
-}
-
-/** Count the admitted integer range without dropping an inclusive endpoint. */
-export function staticIndexLoopIterations(
-    shape: StaticIndexLoop,
-    end: number,
-): number | undefined {
-    if (!Number.isSafeInteger(end)) return undefined;
-    const count = Math.max(0, end - shape.start + Number(shape.inclusive));
-    return Number.isSafeInteger(count) ? count : undefined;
-}
-
-/** The counted form shared by the static unroller and composition analysis. */
-export function staticIndexLoopShape(
-    symbols: CompilerSymbols,
-    statement: ts.ForStatement,
-): StaticIndexLoop | undefined {
-    const shape = countedLoopShape(statement, (identifier) =>
-        symbols.valueSymbol(identifier),
-    );
-    const condition = shape?.condition;
-    // A literal start, an upward bound and a step of one.
-    if (
-        !shape ||
-        !ts.isNumericLiteral(shape.start) ||
-        !condition ||
-        condition.mirrored ||
-        (condition.operator !== "<" && condition.operator !== "<=") ||
-        !stepsUpByOne(shape)
-    )
-        return undefined;
-    const start = Number(shape.start.text);
-    if (!Number.isSafeInteger(start) || start < 0) return undefined;
-    return {
-        indexBinding: shape.binding,
-        start,
-        end: condition.bound,
-        inclusive: condition.operator === "<=",
-    };
 }
 
 export interface ParameterizedResourceLoop {

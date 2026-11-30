@@ -763,6 +763,10 @@ class ProgramEmitter {
      */
     private engine(node: ts.Node, scope?: Scope): EngineEmission {
         const program = this.engineProgram;
+        // A realm program without an engine (a page): its engine objects are
+        // its document's, the window's.
+        if (program?.facts.realm && !program.facts.engine)
+            return this.engineSpelling(program, WINDOW_DOCUMENT_ENGINE_CPP);
         if (!program?.facts.engine)
             return refuseEngine(
                 node,
@@ -774,7 +778,14 @@ class ProgramEmitter {
                 node,
                 "An engine program without createEngine.",
             );
-        const engine = this.engineReference(local, scope);
+        return this.engineSpelling(program, this.engineReference(local, scope));
+    }
+
+    /** The engine spelling over `engine`, the C++ naming the engine there, made once. */
+    private engineSpelling(
+        program: EngineProgram,
+        engine: string,
+    ): EngineEmission {
         let spelling = this.engineSpellings.get(engine);
         if (!spelling) {
             spelling = program.emission(engine);
@@ -1073,6 +1084,29 @@ class ProgramEmitter {
             this.engineOperand(value.value, scope),
             value.node,
             value.operator,
+        );
+    }
+
+    /** `object.<vector>.<component>` read on a handle-held object, held as storage holds it; undefined for another read. */
+    private engineVectorComponentRead(
+        expression: IrExpression & { kind: "property" },
+        scope: Scope,
+    ): Spelled | undefined {
+        const vector = expression.object;
+        if (vector.kind !== "property" || !this.engineTypeOf(vector.object))
+            return undefined;
+        const read = this.engine(expression.node, scope).vectorComponentRead(
+            this.engineOperand(vector.object, scope),
+            vector.name,
+            expression.name,
+        );
+        return (
+            read &&
+            this.engineResult(
+                read,
+                held(this.storage.representation(expression)),
+                expression.node,
+            )
         );
     }
 
@@ -2485,6 +2519,8 @@ class ProgramEmitter {
                     node,
                     "A read of a global nothing provides is not spelled yet.",
                 );
+            case "dynamic-import":
+                return refuse(node, "A dynamic import is not spelled yet.");
             case "global":
                 return this.globalValue(expression.name, node, scope);
             case "class":
@@ -2595,6 +2631,9 @@ class ProgramEmitter {
                         cpp: this.localName(field),
                         held: this.localHeld(field),
                     };
+                // A lane's component of an engine object (`mesh.position.y`).
+                const lane = this.engineVectorComponentRead(expression, scope);
+                if (lane) return lane;
                 // An engine object's property is the engine's.
                 if (this.engineTypeOf(expression.object))
                     return this.engineResult(

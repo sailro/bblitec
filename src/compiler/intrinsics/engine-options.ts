@@ -27,6 +27,7 @@ import { renderTargetStandIn } from "./render-target-stand-in.js";
 import { ApplicationRealmRequired } from "../worker-modules.js";
 import { handleCppType } from "../data-types.js";
 import type {
+    Feature,
     GeometryOutputTaskManifest,
     GeometryTextureTypeName,
     Value,
@@ -36,6 +37,7 @@ import {
     compilePositiveInteger,
     compileRenderTargetSampleCount,
     compileStaticNumber,
+    isSampleCount,
     staticNumberValue,
     pinnedEnumMemberName,
     validateObjectProperties,
@@ -1093,6 +1095,89 @@ interface EnginePrecisionPolicy {
     floatingOrigin: boolean;
 }
 
+/** The `createEngine` options the native engine reaches. */
+export const ENGINE_OPTIONS = [
+    "maxDevicePixelRatio",
+    "msaaSamples",
+    "requiredLimits",
+    "useHighPrecisionMatrix",
+    "useFloatingOrigin",
+] as const;
+
+/** A `createEngine` options bag naming another option. */
+export const ENGINE_OPTIONS_REFUSAL =
+    "Reached engine options support maxDevicePixelRatio, msaaSamples, " +
+    "requiredLimits, useHighPrecisionMatrix and useFloatingOrigin.";
+
+/** An engine's `msaaSamples` generation knows: 1 or 4, as the native engine takes it. */
+export function engineSampleCount(
+    count: number,
+    fail: (message: string) => never,
+): 1 | 4 {
+    return isSampleCount(count)
+        ? count
+        : fail(
+              "Native engine lowering supports explicit msaaSamples: 1 or 4 only.",
+          );
+}
+
+/**
+ * A `maxDevicePixelRatio` generation knows, as the window applies it: the
+ * cap, unbounded for `Infinity`. Undefined where only an application
+ * realm's DOM canvas applies it (no known cap of at least 1).
+ */
+export function windowPixelRatioCapCpp(
+    cap: number | undefined,
+): string | undefined {
+    if (cap === undefined || !(cap >= 1)) return undefined;
+    return Number.isFinite(cap)
+        ? String(cap)
+        : "std::numeric_limits<double>::infinity()";
+}
+
+/**
+ * The precision policy of an engine's two flags, with the pin's own
+ * precondition between them.
+ *
+ * `createEngine` refuses the pair synchronously: subtracting an F64-accurate
+ * eye offset from an already-narrowed world translation recovers nothing,
+ * the low bits having gone upstream. The compiler refuses it at generation
+ * for the same reason, at the call that asked.
+ */
+export function enginePrecisionPolicy(
+    highPrecisionMatrix: boolean,
+    floatingOrigin: boolean,
+    fail: (message: string) => never,
+): EnginePrecisionPolicy {
+    if (floatingOrigin && !highPrecisionMatrix)
+        fail(
+            "useFloatingOrigin requires useHighPrecisionMatrix on the " +
+                "engine.",
+        );
+    return { highPrecisionMatrix, floatingOrigin };
+}
+
+/**
+ * The features a precision policy reaches, which is what every other
+ * emission decision reads: `useHighPrecisionMatrix` is what the pin's
+ * process-global allocator swaps on, and this port composes every world in
+ * double already -- so it reaches generation as the precondition floating
+ * origin needs rather than as a storage choice, and `useFloatingOrigin` is
+ * the one that changes what is emitted.
+ */
+export function enginePrecisionFeatures(
+    policy: EnginePrecisionPolicy,
+): Feature[] {
+    return [
+        ...(policy.highPrecisionMatrix
+            ? (["renderer:high-precision-matrix"] as const)
+            : []),
+        ...(policy.floatingOrigin
+            ? (["renderer:floating-origin"] as const)
+            : []),
+    ];
+}
+
 /**
  * `createEngine`'s `maxDevicePixelRatio`, stored as the pin stores it
  * (`?? Infinity`, unvalidated). An application realm's DOM canvas applies it
@@ -1111,12 +1196,11 @@ export function compileEnginePixelRatioCap(
     const expression = context.objectProperty(options, "maxDevicePixelRatio");
     if (!expression) return;
     if (!context.options.workers) {
-        const cap = staticNumberValue(context, expression);
-        if (cap === undefined || !(cap >= 1))
-            throw new ApplicationRealmRequired();
-        return Number.isFinite(cap)
-            ? String(cap)
-            : "std::numeric_limits<double>::infinity()";
+        const cap = windowPixelRatioCapCpp(
+            staticNumberValue(context, expression),
+        );
+        if (cap === undefined) throw new ApplicationRealmRequired();
+        return cap;
     }
     return context.bindings.pinValueToTemporary(
         { kind: "number", cpp: context.compileNumber(expression, "double") },
@@ -1124,15 +1208,7 @@ export function compileEnginePixelRatioCap(
     ).cpp;
 }
 
-/**
- * `useHighPrecisionMatrix` and `useFloatingOrigin`, with the pin's own
- * precondition between them.
- *
- * `createEngine` refuses the pair synchronously: subtracting an F64-accurate
- * eye offset from an already-narrowed world translation recovers nothing,
- * the low bits having gone upstream. The compiler refuses it at generation
- * for the same reason, at the call that asked.
- */
+/** `useHighPrecisionMatrix` and `useFloatingOrigin` (`enginePrecisionPolicy`). */
 export function compileEnginePrecisionPolicy(
     context: StaticBooleanContext & {
         objectProperty(
@@ -1155,12 +1231,9 @@ export function compileEnginePrecisionPolicy(
         false,
         "useFloatingOrigin",
     );
-    if (floatingOrigin && !highPrecisionMatrix) {
-        context.fail(
-            options,
-            "useFloatingOrigin requires useHighPrecisionMatrix on the " +
-                "engine.",
-        );
-    }
-    return { highPrecisionMatrix, floatingOrigin };
+    return enginePrecisionPolicy(
+        highPrecisionMatrix,
+        floatingOrigin,
+        (message) => context.fail(options, message),
+    );
 }

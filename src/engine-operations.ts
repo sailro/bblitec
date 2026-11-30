@@ -31,6 +31,7 @@ import {
     DEFAULT_RENDER_TASK_FUNCTION,
     defaultRenderTaskFunction,
 } from "./compiler/default-render-task.js";
+import { nullablePhysicsLaneCpp } from "./physics-shape-parameters.js";
 import {
     pinnedMeshOptionDefault,
     transformNodeDefaults,
@@ -106,7 +107,17 @@ export type EngineArgument =
      * (a packaged asset's path, the options struct of the assets it
      * registered): the engine reach's spelling.
      */
-    | { readonly kind: "prepared" }
+    | {
+          readonly kind: "prepared";
+          /**
+           * Whether its preparation records nothing and reads only what
+           * generation knows the same at every run of the call (a pinned
+           * enum member by name) or what the call's operands spell at run
+           * time (`PreparedCall`), so the reach prepares it wherever the
+           * call runs.
+           */
+          readonly anywhere?: true;
+      }
     /** An argument another one's preparation spells: nothing of its own. */
     | { readonly kind: "absorbed" }
     /**
@@ -149,6 +160,8 @@ export interface EngineOperation {
     readonly held?: (result: string) => string;
     /** The features a call reaches, in order (`reachFeatureIn`). */
     readonly features: readonly Feature[];
+    /** Whether generation consumes a call whole (a bake's build or step): it spells nothing. */
+    readonly generation?: true;
     /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
     readonly sceneMesh?: string;
     /** The vertex streams that profile records, for a mesh made from data. */
@@ -323,6 +336,55 @@ export const GROUND_OPTIONS: EngineOptions<
         `${width}, ${height}, ${subdivisions}, bbl::Vec2{${u}, ${v}}`,
 };
 
+/**
+ * `CylinderOptions`: its height, the two ends (`diameter` the pin's
+ * shorthand for both, each end overriding it), tessellation and
+ * subdivisions, each default the factory's own `??` value; and whether
+ * the scene named a zero top, a question about the named option.
+ */
+export const CYLINDER_OPTIONS: EngineOptions<
+    [string, string, string, string, string, string]
+> = {
+    // In the order the entry compiler compiles them: the shorthand first.
+    names: [
+        "diameter",
+        "height",
+        "diameterTop",
+        "diameterBottom",
+        "tessellation",
+        "subdivisions",
+    ],
+    forms: {
+        height: "double",
+        diameter: "double",
+        diameterTop: "double",
+        diameterBottom: "double",
+        tessellation: "double",
+        subdivisions: "double",
+    },
+    fields: (option) => {
+        const pinned = (local: string): string =>
+            doubleLiteral(
+                pinnedMeshOptionDefault(
+                    "src/mesh/create-cylinder.ts",
+                    "createCylinderData",
+                    local,
+                ),
+            );
+        const diameter = option("diameter");
+        const top = option("diameterTop");
+        return [
+            option("height") ?? pinned("height"),
+            top ?? diameter ?? pinned("diameterTop"),
+            option("diameterBottom") ?? diameter ?? pinned("diameterBottom"),
+            option("tessellation") ?? pinned("tessellation"),
+            option("subdivisions") ?? pinned("subdivisions"),
+            top === undefined ? "false" : `(${top} == 0.0)`,
+        ];
+    },
+    initializer: joinedFields,
+};
+
 /** `PlaneOptions`: each side defaulting to `size`, which defaults to 1; floats. */
 export const PLANE_OPTIONS: EngineOptions<[string, string]> = {
     names: ["size", "width", "height"],
@@ -435,13 +497,51 @@ export function attachControlCpp(
     return `bbl::attach_control(${engine}, ${camera}, ${scene}, ${options})`;
 }
 
+/**
+ * What `createEngine`'s options set of the native engine beyond its
+ * window: a run's sample count (a count generation knows is the
+ * manifest's), the device pixel ratio cap, and the `requiredLimits`
+ * the device request passes (`requiredLimitsCpp`).
+ */
+export interface EngineCreationOptions {
+    readonly samples?: string;
+    readonly pixelRatioCap?: string;
+    readonly requiredLimits?: string;
+}
+
+/** `bbl::EngineOptions`: a window's title and size, and its creation options, in declaration order. */
+export function engineOptionsCpp(
+    title: string,
+    width: number,
+    height: number,
+    { samples, pixelRatioCap, requiredLimits }: EngineCreationOptions = {},
+): string {
+    const fields = [title, String(width), String(height)];
+    if (samples || pixelRatioCap !== undefined || requiredLimits)
+        fields.push(samples ?? "0");
+    if (pixelRatioCap !== undefined || requiredLimits)
+        fields.push(pixelRatioCap ?? "std::numeric_limits<double>::infinity()");
+    if (requiredLimits) fields.push(requiredLimits);
+    return `bbl::EngineOptions{${fields.join(", ")}}`;
+}
+
+/** `requiredLimits`' members, each a WebGPU limit's name (a C++ string literal) and its value. */
+export function requiredLimitsCpp(
+    limits: readonly (readonly [string, string])[],
+): string {
+    return `std::vector<std::pair<std::string, double>>{${limits
+        .map(([name, value]) => `{${name}, ${value}}`)
+        .join(", ")}}`;
+}
+
 /** The window an engine opens: its title and size, the canvas's stand-in. */
 export function engineCreationCpp(
     title: string,
     width: number,
     height: number,
+    options?: EngineCreationOptions,
 ): string {
-    return `bbl::create_engine(bbl::EngineOptions{${title}, ${width}, ${height}})`;
+    return `bbl::create_engine(${engineOptionsCpp(title, width, height, options)})`;
 }
 
 /**
@@ -454,8 +554,9 @@ export function realmEngineCreationCpp(
     width: number,
     height: number,
     canvas: string,
+    options?: EngineCreationOptions,
 ): string {
-    return `bbl::pal::create_realm_engine(bbl::EngineOptions{${title}, ${width}, ${height}}, bbl::pal::window_canvas(${canvas}))`;
+    return `bbl::pal::create_realm_engine(${engineOptionsCpp(title, width, height, options)}, bbl::pal::window_canvas(${canvas}))`;
 }
 
 /**
@@ -910,6 +1011,46 @@ function billboardPropsFromBag(props: SpelledField, operation: string): string {
  */
 export type PreparedSpelling = string | ((engine: string) => string);
 
+/** A `PhysicsShapeType` member, by its pinned name, as the generated factories take it. */
+export function physicsShapeTypeCpp(member: string): string {
+    return `bbl::upstream::PhysicsShapeType::${member}`;
+}
+
+/** `createPhysicsShape`'s container arm. */
+export function physicsContainerShapeCpp(world: string): string {
+    return `bbl::upstream::create_physics_container_shape(${world})`;
+}
+
+/** `createPhysicsShape`'s primitive arm: its shape type member and `PhysicsShapeParameters` record. */
+export function physicsPrimitiveShapeCpp(
+    world: string,
+    member: string,
+    parameters: string,
+): string {
+    return `bbl::upstream::create_physics_primitive_shape(${world}, ${physicsShapeTypeCpp(member)}, ${parameters})`;
+}
+
+/** `createPhysicsShape`'s mesh arm: a collider from a scene node's geometry. */
+export function physicsMeshShapeCpp(
+    world: string,
+    member: string,
+    node: string,
+    includeChildren: string,
+): string {
+    return `bbl::upstream::create_physics_mesh_shape(${world}, ${physicsShapeTypeCpp(member)}, bbl::upstream::physics_node(${node}), ${includeChildren})`;
+}
+
+/**
+ * A value of a pinned physics body enum, as the generated setters take it:
+ * the number narrowed at the generated C++ enum boundary.
+ */
+export function physicsEnumValueCpp(
+    enumName: "PhysicsMotionType" | "PhysicsPrestepType",
+    value: string,
+): string {
+    return `static_cast<bbl::upstream::${enumName}>(${value})`;
+}
+
 /**
  * A created shader material of variant `id`, remembered in its scene
  * material slot; a `transmissive` one marks the renderables it builds,
@@ -1062,6 +1203,7 @@ const groundOptions = spelledOptions(GROUND_OPTIONS);
 const torusOptions = spelledOptions(TORUS_OPTIONS);
 const torusKnotOptions = spelledOptions(TORUS_KNOT_OPTIONS);
 const planeOptions = spelledOptions(PLANE_OPTIONS);
+const cylinderOptions = spelledOptions(CYLINDER_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
 
 /**
@@ -1131,6 +1273,27 @@ const gltfGroupOperation = (
         gltfGroupOperationCpp(operation, engine, group ?? ""),
     synchronous: true,
 });
+
+/**
+ * An operation generation consumes whole (a node-particle build or step):
+ * its arguments absorbed, its call spelling nothing, which the engine
+ * reach erases.
+ */
+function generationStep(
+    parameters: number,
+    required = parameters,
+): EngineOperation {
+    return {
+        features: [],
+        generation: true,
+        parameters: Array.from({ length: parameters }, (): EngineArgument => ({
+            kind: "absorbed",
+        })),
+        required,
+        spell: () => "",
+        synchronous: true,
+    };
+}
 
 const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
@@ -1348,12 +1511,13 @@ export const ENGINE_OPERATIONS = operations({
     /**
      * The engine the program opens is the window the entry creates
      * (`engineCreationCpp`): its canvas is the PAL surface, and `engine`
-     * is that creation's spelling.
+     * is that creation's spelling. Its options reach generation alone (the
+     * engine reach's precision policy).
      */
     createEngine: {
         ordered: true,
         features: [],
-        parameters: [{ kind: "surface" }, { kind: "unspelled" }],
+        parameters: [{ kind: "surface" }, { kind: "absorbed" }],
         required: 1,
         spell: (engine) => engine,
         result: "engine",
@@ -1426,19 +1590,232 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::upstream::on_physics_after_step(${world}, ${callback})`,
         synchronous: true,
     },
-    /** Its shape type and options are the engine reach's to prepare. */
+    /**
+     * Its shape type, by name, and its options, spelled at run time, are
+     * the engine reach's to prepare: the IR's call whole (`PreparedCall`).
+     */
     createPhysicsAggregate: {
         features: ["physics:aggregate"],
         parameters: [
             handle("physics-world"),
             handle("mesh"),
-            { kind: "prepared" },
-            { kind: "prepared" },
+            { kind: "prepared", anywhere: true },
+            { kind: "prepared", anywhere: true },
         ],
         required: 4,
         spell: (_engine, [world, mesh, shape, options]) =>
-            `bbl::upstream::create_physics_aggregate(${world}, ${mesh}, bbl::upstream::PhysicsShapeType::${shape}, ${options})`,
+            `bbl::upstream::create_physics_aggregate(${world}, ${mesh}, ${physicsShapeTypeCpp(shape ?? "")}, ${options})`,
         result: "physics-aggregate",
+        synchronous: true,
+    },
+    /**
+     * The node-particle family's frozen path: generation builds and steps
+     * each set (`reachedNodeParticles`), and the bake draws it; what
+     * generation consumes spells nothing (the engine reach erases it).
+     */
+    parseNodeParticleSource: generationStep(1),
+    buildNodeParticleSet: generationStep(4, 3),
+    buildNodeParticleSetWithBlendModes: generationStep(4, 3),
+    buildNodeParticleSetWithNoiseTextures: generationStep(4, 3),
+    startParticleSystem: generationStep(1),
+    stopParticleSystem: generationStep(1),
+    animateParticleSystem: generationStep(2),
+    /** A frozen system's billboard, its set and system the reach's (`particleBillboardCpp`). */
+    createParticleBillboard: {
+        features: ["sprite:billboard", "particle:node"],
+        parameters: [{ kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        result: "billboard-system",
+        synchronous: true,
+    },
+    /** Its system the reach's (`particleBillboardSyncCpp`). */
+    syncParticleBillboard: {
+        features: [],
+        parameters: [{ kind: "absorbed" }, handle("billboard-system")],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableHavokThinInstancePhysics: {
+        features: ["physics:thin-instances"],
+        parameters: [handle("physics-world")],
+        required: 1,
+        spell: (_engine, [world]) =>
+            `bbl::upstream::enable_havok_thin_instance_physics(${world})`,
+        synchronous: true,
+    },
+    /** Its radius the pin's own parameter default where omitted. */
+    enableHavokFloatingOrigin: {
+        features: ["physics:floating-origin"],
+        parameters: [
+            handle("physics-world"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 1,
+        spell: (_engine, [world, radius]) =>
+            `bbl::upstream::enable_havok_floating_origin(${world}, ${radius ?? "bbl::upstream::pinned_floating_origin_radius"})`,
+        synchronous: true,
+    },
+    /**
+     * The native call its options prepare, by its pinned shape type's arm
+     * (`physicsShapeArm`) with its geometry or mesh spelled at run time:
+     * the IR's call whole (`PreparedCall`).
+     */
+    createPhysicsShape: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            { kind: "prepared", anywhere: true },
+        ],
+        required: 2,
+        spell: (_engine, [, shape]) => shape ?? "",
+        result: "physics-shape",
+        synchronous: true,
+    },
+    /** A body bound to a scene node: a mesh or a transform node. */
+    createPhysicsBody: {
+        features: ["physics:aggregate"],
+        parameters: [
+            handle("physics-world"),
+            { kind: "bag", spell: (node) => node.cpp },
+            {
+                kind: "bag",
+                spell: (value) =>
+                    physicsEnumValueCpp("PhysicsMotionType", value.cpp),
+            },
+            { kind: "bag", spell: (flag) => flag.cpp },
+        ],
+        required: 3,
+        spell: (_engine, [world, node, motion, startsAsleep]) =>
+            `bbl::upstream::create_physics_body(${world}, bbl::upstream::physics_node(${node}), ${motion}, ${startsAsleep ?? "false"})`,
+        result: "physics-body",
+        synchronous: true,
+    },
+    setPhysicsBodyMotionType: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            {
+                kind: "bag",
+                spell: (value) =>
+                    physicsEnumValueCpp("PhysicsMotionType", value.cpp),
+            },
+        ],
+        required: 3,
+        spell: (_engine, [world, body, motion]) =>
+            `bbl::upstream::set_physics_body_motion_type(${world}, ${body}, ${motion})`,
+        synchronous: true,
+    },
+    /** A pinned body carries its own world. */
+    setPhysicsBodyPreStep: {
+        features: [],
+        parameters: [
+            handle("physics-body"),
+            { kind: "bag", spell: (flag) => flag.cpp },
+        ],
+        required: 2,
+        spell: (_engine, [body, enabled]) =>
+            `bbl::upstream::set_physics_body_pre_step(${body}, ${enabled})`,
+        synchronous: true,
+    },
+    setPhysicsBodyPrestepType: {
+        features: [],
+        parameters: [
+            handle("physics-body"),
+            {
+                kind: "bag",
+                spell: (value) =>
+                    physicsEnumValueCpp("PhysicsPrestepType", value.cpp),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [body, type]) =>
+            `bbl::upstream::set_physics_body_prestep_type(${body}, ${type})`,
+        synchronous: true,
+    },
+    setPhysicsBodyMass: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [world, body, mass]) =>
+            `bbl::upstream::set_physics_body_mass(${world}, ${body}, ${mass})`,
+        synchronous: true,
+    },
+    setPhysicsBodyShape: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            handle("physics-shape"),
+        ],
+        required: 3,
+        spell: (_engine, [world, body, shape]) =>
+            `bbl::upstream::set_physics_body_shape(${world}, ${body}, ${shape})`,
+        synchronous: true,
+    },
+    /**
+     * Its static friction, a nullable lane, the pin's own default (the
+     * friction) where omitted, settled in the generated setter; the IR
+     * spells none yet.
+     */
+    setPhysicsShapeMaterial: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-shape"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "unspelled" },
+        ],
+        required: 4,
+        spell: (
+            _engine,
+            [world, shape, friction, restitution, staticFriction],
+        ) =>
+            `bbl::upstream::set_physics_shape_material(${world}, ${shape}, ${friction}, ${restitution}, ${staticFriction ?? nullablePhysicsLaneCpp("number", undefined)})`,
+        synchronous: true,
+    },
+    setPhysicsShapeIsTrigger: {
+        features: ["physics:trigger"],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-shape"),
+            { kind: "bag", spell: (flag) => flag.cpp },
+        ],
+        required: 3,
+        spell: (_engine, [world, shape, trigger]) =>
+            `bbl::upstream::set_physics_shape_is_trigger(${world}, ${shape}, ${trigger})`,
+        synchronous: true,
+    },
+    setPhysicsBodyCollisionEventsEnabled: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            { kind: "bag", spell: (flag) => flag.cpp },
+        ],
+        required: 3,
+        spell: (_engine, [world, body, enabled]) =>
+            `bbl::upstream::set_physics_body_collision_events_enabled(${world}, ${body}, ${enabled})`,
+        synchronous: true,
+    },
+    applyPhysicsBodyForce: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 4,
+        spell: (_engine, [world, body, force, location]) =>
+            `bbl::upstream::apply_physics_body_force(${world}, ${body}, ${force}, ${location})`,
         synchronous: true,
     },
     /** Its limits' types are the engine reach's to check: each a number. */
@@ -1763,6 +2140,25 @@ export const ENGINE_OPERATIONS = operations({
         spell: (engine, [name, ...numbers]) =>
             transformNodeCreationCpp(engine, name ?? "", numbers),
         result: "transform-node",
+        synchronous: true,
+    },
+    /** A data mesh: its profile records no second UV, tangents or colours. */
+    createCylinder: {
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
+        features: ["mesh:cylinder"],
+        parameters: [
+            handle("engine"),
+            { kind: "options", options: cylinderOptions, precision: "double" },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_cylinder(${engine}, bbl::CylinderOptions{${options ?? defaultOptionFields(CYLINDER_OPTIONS, "double")}})`,
+        result: "mesh",
         synchronous: true,
     },
     createPlane: {
