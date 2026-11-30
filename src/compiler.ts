@@ -220,6 +220,7 @@ import { compileExecutedGltfFunctionCall } from "./compiler/executed-gltf-functi
 import {
     compileEnginePixelRatioCap,
     compileEnginePrecisionPolicy,
+    enginePrecisionFeatures,
 } from "./compiler/intrinsics/engine-options.js";
 import {
     compileRegisteredConstant,
@@ -5345,8 +5346,10 @@ class Compiler implements LoweringServices {
         let msaaSamples: 1 | 4 | "runtime" = 4;
         let sampleOverride: string | undefined;
         let pixelRatioCap: string | undefined;
-        let highPrecisionMatrix = false;
-        let floatingOrigin = false;
+        let precisionPolicy = {
+            highPrecisionMatrix: false,
+            floatingOrigin: false,
+        };
         let requiredLimits: string | undefined;
         if (call.arguments[1]) {
             const options = this.expectObjectLiteral(call.arguments[1]);
@@ -5369,8 +5372,7 @@ class Compiler implements LoweringServices {
             // decides the width every matrix this port composes is stored
             // at, and `useFloatingOrigin` decides the frame they are
             // composed in.
-            ({ highPrecisionMatrix, floatingOrigin } =
-                compileEnginePrecisionPolicy(this, options));
+            precisionPolicy = compileEnginePrecisionPolicy(this, options);
             const samples = this.objectProperty(options, "msaaSamples");
             if (samples) {
                 const value = this.compileValue(samples);
@@ -5510,19 +5512,8 @@ class Compiler implements LoweringServices {
         );
         if (this.options.workers)
             this.nativeBindings.set(engineCpp, nativeBinding);
-        // The policy travels as reached features, which is what every other
-        // emission decision reads: `useHighPrecisionMatrix` is what the
-        // pin's process-global allocator swaps on, and this port composes
-        // every world in double already -- so it reaches generation as the
-        // precondition floating origin needs rather than as a storage
-        // choice, and `useFloatingOrigin` is the one that changes what is
-        // emitted.
-        if (highPrecisionMatrix) {
-            this.reachFeature("renderer:high-precision-matrix", call);
-        }
-        if (floatingOrigin) {
-            this.reachFeature("renderer:floating-origin", call);
-        }
+        for (const feature of enginePrecisionFeatures(precisionPolicy))
+            this.reachFeature(feature, call);
         const engineIdentity = Symbol();
         if (engineCanvas) {
             writable(engineCanvas).canvasEngineIdentity = engineIdentity;

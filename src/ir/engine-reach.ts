@@ -45,6 +45,10 @@ import {
     billboardSystemOptionsCpp,
     recordSceneLight,
     babylonLoadOptionsCpp,
+    physicsContainerShapeCpp,
+    physicsMeshShapeCpp,
+    physicsPrimitiveShapeCpp,
+    type SpelledField,
 } from "../engine-operations.js";
 import {
     engineCallName,
@@ -83,14 +87,26 @@ import {
 } from "../compiler/intrinsics/asset.js";
 import {
     AGGREGATE_OPTIONS,
-    nullablePhysicsLaneCpp,
+    expectPinnedBodyEnumArgument,
     PHYSICS_AGGREGATE_OPTIONS_REFUSAL,
+    PHYSICS_SHAPE_OPTIONS,
+    PHYSICS_SHAPE_REFUSAL,
     physicsAggregateOptionsCpp,
+    physicsShapeArm,
     physicsShapeTypeMember,
-    pinnedShapeTypeName,
-    SHAPE_PARAMETERS,
 } from "../compiler/intrinsics/physics.js";
+import {
+    nullablePhysicsLaneCpp,
+    physicsShapeParametersCpp,
+    SHAPE_PARAMETERS,
+} from "../physics-shape-parameters.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
+import {
+    ENGINE_PRECISION_OPTIONS,
+    enginePrecisionFeatures,
+    enginePrecisionPolicy,
+} from "../compiler/intrinsics/engine-options.js";
+import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
 import { standardDiffuseTexture } from "../compiler/assignments.js";
 import {
     effectBindings,
@@ -886,6 +902,21 @@ export function engineReach(
     ): IrExpression | undefined =>
         call.kind === "call" ? call.arguments[index]?.value : undefined;
     /** A string argument generation knows (a URL). */
+    /** The member of the pinned `enumName` an argument names, by name or by the value generation knows. */
+    const pinnedEnumArgument = (
+        value: IrExpression,
+        enumName: string,
+    ): string | undefined => {
+        const known = generationValue(value);
+        return ts.isExpression(value.node)
+            ? pinnedEnumMemberNamed(
+                  moduleReferences.symbols,
+                  value.node,
+                  enumName,
+                  typeof known === "number" ? known : undefined,
+              )
+            : undefined;
+    };
     const knownString = (call: IrExpression, index: number, name: string) => {
         const value = argument(call, index);
         const known = value && generationValue(value);
@@ -938,8 +969,15 @@ export function engineReach(
                 },
             };
         switch (name) {
-            case "createEngine":
+            case "createEngine": {
+                const options = argument(call, 1);
+                if (options)
+                    for (const feature of enginePrecisionFeatures(
+                        enginePrecision(options),
+                    ))
+                        reachFeature(feature, call.node);
                 return { kind: "engine" };
+            }
             case "createSceneContext":
                 return {
                     kind: "scene",
@@ -1158,7 +1196,7 @@ export function engineReach(
                 return undefined;
             }
             // A primitive physics aggregate: its pinned shape type by name,
-            // its options numbers generation knows.
+            // its options spelled at run time.
             case "createPhysicsAggregate": {
                 const shape = argument(call, 2);
                 const options = argument(call, 3);
@@ -1167,21 +1205,76 @@ export function engineReach(
                         call.node,
                         "createPhysicsAggregate takes its shape type and options.",
                     );
-                const known = generationValue(shape);
-                const member = ts.isExpression(shape.node)
-                    ? pinnedShapeTypeName(
-                          moduleReferences.symbols,
-                          shape.node,
-                          typeof known === "number" ? known : undefined,
-                      )
-                    : undefined;
-                prepared.set(
-                    shape,
-                    physicsShapeTypeMember(member, false, (message) =>
-                        refuse(shape.node, message),
-                    ),
+                const member = physicsShapeTypeMember(
+                    pinnedEnumArgument(shape, "PhysicsShapeType"),
+                    false,
+                    (message) => refuse(shape.node, message),
                 );
-                prepared.set(options, physicsAggregateOptions(options));
+                checkPhysicsAggregateOptions(options);
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        at(1).cpp,
+                        member,
+                        physicsAggregateOptionsFromBag(at(3)),
+                    ]);
+                });
+                return undefined;
+            }
+            // A physics shape by its pinned type's arm, its geometry or
+            // mesh spelled at run time.
+            case "createPhysicsShape": {
+                const options = argument(call, 1);
+                const type = options && objectField(options, "type");
+                if (!options || !type)
+                    return refuse(
+                        options?.node ?? call.node,
+                        PHYSICS_SHAPE_REFUSAL.type,
+                    );
+                const member = physicsShapeTypeMember(
+                    pinnedEnumArgument(type, "PhysicsShapeType"),
+                    true,
+                    (message) => refuse(type.node, message),
+                );
+                const shape = physicsShapeCall(options, member, (feature) =>
+                    reachFeature(feature, call.node),
+                );
+                preparedCalls.set(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return shape(at(0).cpp, at(1));
+                });
+                return undefined;
+            }
+            // A body enum argument, a value of its pinned enum, narrows at
+            // the generated enum boundary; a body binds to a scene node.
+            case "createPhysicsBody":
+            case "setPhysicsBodyMotionType":
+            case "setPhysicsBodyPrestepType": {
+                if (!ts.isCallExpression(call.node))
+                    return refuse(call.node, `${name} is a call.`);
+                const [index, enumName] =
+                    name === "setPhysicsBodyPrestepType"
+                        ? ([1, "PhysicsPrestepType"] as const)
+                        : ([2, "PhysicsMotionType"] as const);
+                expectPinnedBodyEnumArgument(
+                    checker,
+                    call.node,
+                    index,
+                    enumName,
+                    refuse,
+                );
+                const node = argument(call, 1);
+                const kind = node && pinnedHandleKind(node.type);
+                if (
+                    name === "createPhysicsBody" &&
+                    kind !== "mesh" &&
+                    kind !== "transform-node"
+                )
+                    return refuse(
+                        node?.node ?? call.node,
+                        "createPhysicsBody binds a body to a scene node: a mesh or a transform node.",
+                    );
                 return undefined;
             }
             // An ArcRotate camera's limits, each a number; a limit typed
@@ -1642,7 +1735,9 @@ export function engineReach(
                 const args = value.arguments.map((argument) =>
                     expression(argument.value),
                 );
-                return operation(name, value, args);
+                const reached = operation(name, value, args);
+                atRunTime.set(value, reached);
+                return reached;
             }
             // An array literal's elements run in order, once each.
             case "array":
@@ -2039,7 +2134,10 @@ export function engineReach(
         }
         reachUnordered(fn.body);
     };
-    /** What each engine operation out of run order reached, by its call. */
+    /**
+     * What each engine operation reached, by its call: walked once in run
+     * order, which a read out of it sees, or out of it (`constructAt`).
+     */
     const atRunTime = new Map<IrExpression, Reached | undefined>();
     /**
      * An engine operation out of run order: one that records nothing per
@@ -2943,12 +3041,55 @@ const PBR_OPTIONS_NOT_REACHED: readonly string[] = [
 ];
 
 /**
- * `createPhysicsAggregate`'s options from values generation knows
- * (`physicsAggregateOptionsCpp`): its mass, friction, restitution and
- * whether it starts asleep; a shape or a geometry override is not reached
- * yet.
+ * `createEngine`'s precision policy (`enginePrecisionPolicy`), from an
+ * object literal of its two flags, each a boolean generation knows; its
+ * other options are not reached yet.
  */
-function physicsAggregateOptions(options: IrExpression): string {
+function enginePrecision(options: IrExpression) {
+    const object = unview(options);
+    const names: readonly string[] = ENGINE_PRECISION_OPTIONS;
+    if (
+        object.kind !== "object" ||
+        object.layout.fields.some((field) => !names.includes(field.name))
+    )
+        return refuse(
+            options.node,
+            `createEngine's options are reached as an object literal of ${names.join(" and ")} only.`,
+        );
+    const flag = (name: string): boolean => {
+        const field = objectField(options, name);
+        const value = field && generationValue(field);
+        if (field && typeof value !== "boolean")
+            refuse(
+                field.node,
+                `createEngine's ${name} is a boolean generation knows here.`,
+            );
+        return value === true;
+    };
+    return enginePrecisionPolicy(
+        flag("useHighPrecisionMatrix"),
+        flag("useFloatingOrigin"),
+        (message) => refuse(options.node, message),
+    );
+}
+
+/** A prepared call's operand `index` as emission spells it; a call that passes none refuses. */
+function spelledOperand(
+    call: IrExpression,
+    name: string,
+    operands: readonly SpelledField[],
+): (index: number) => SpelledField {
+    return (index) =>
+        operands[index] ??
+        refuse(call.node, `${name} takes at least ${index + 1} argument(s).`);
+}
+
+/**
+ * `createPhysicsAggregate`'s options, which emission spells at run time
+ * (`physicsAggregateOptionsFromBag`): an object literal of the options
+ * the entry compiler reads, its mass named; a shape is not reached yet.
+ */
+function checkPhysicsAggregateOptions(options: IrExpression): void {
     const object = unview(options);
     if (object.kind !== "object")
         return refuse(
@@ -2964,51 +3105,133 @@ function physicsAggregateOptions(options: IrExpression): string {
             options.node,
             "createPhysicsAggregate's shape is not reached yet.",
         );
-    const number = (name: string): string | undefined => {
-        const field = objectField(options, name);
-        if (!field) return undefined;
-        const value = generationValue(field);
-        return typeof value === "number"
-            ? doubleLiteral(value)
-            : refuse(
-                  field.node,
-                  `createPhysicsAggregate's ${name} is a number generation knows here.`,
-              );
-    };
-    const asleep = objectField(options, "startAsleep");
-    const startAsleep = asleep && generationValue(asleep);
-    if (asleep && typeof startAsleep !== "boolean")
+    if (!objectField(options, "mass"))
+        refuse(options.node, "createPhysicsAggregate's options name its mass.");
+    for (const [pinned, , shape] of SHAPE_PARAMETERS)
+        if (shape === "vec3") checkVectorLiteral(options, pinned);
+}
+
+/** An options bag's field `name`, where it has one, as an `{ x, y, z }` object literal. */
+function checkVectorLiteral(options: IrExpression, name: string): void {
+    const field = objectField(options, name);
+    if (field && !["x", "y", "z"].every((lane) => objectField(field, lane)))
         refuse(
-            asleep.node,
-            "createPhysicsAggregate's startAsleep is a boolean generation knows here.",
+            field.node,
+            `The physics option ${name} is an { x, y, z } object literal here.`,
         );
+}
+
+/** `createPhysicsAggregate`'s options at run time (`physicsAggregateOptionsCpp`). */
+function physicsAggregateOptionsFromBag(bag: SpelledField): string {
+    const number = (name: string) =>
+        nullablePhysicsLaneCpp("number", bag.field?.(name)?.cpp);
     return physicsAggregateOptionsCpp({
         mass:
-            number("mass") ??
-            refuse(
-                options.node,
-                "createPhysicsAggregate's options name its mass.",
-            ),
-        friction: nullablePhysicsLaneCpp("number", number("friction")),
-        restitution: nullablePhysicsLaneCpp("number", number("restitution")),
-        // Each geometry override a number or an { x, y, z } generation knows.
-        geometry: SHAPE_PARAMETERS.map(([pinned, , shape]) => {
-            if (shape === "number")
-                return nullablePhysicsLaneCpp(shape, number(pinned));
-            const field = objectField(options, pinned);
-            const lanes = field && vectorLanes(generationValue(field));
-            if (field && !lanes)
-                refuse(
-                    field.node,
-                    `createPhysicsAggregate's ${pinned} is an { x, y, z } generation knows here.`,
-                );
-            return nullablePhysicsLaneCpp(
-                shape,
-                lanes && `bbl::Vec3d{${lanes.map(doubleLiteral).join(", ")}}`,
-            );
-        }),
-        startAsleep: String(startAsleep === true),
+            bag.field?.("mass")?.cpp ??
+            bag.fail("createPhysicsAggregate's options name its mass."),
+        friction: number("friction"),
+        restitution: number("restitution"),
+        geometry: physicsGeometryLanes(bag),
+        startAsleep: bag.field?.("startAsleep")?.cpp ?? "false",
     });
+}
+
+/**
+ * The pinned shape geometry (`SHAPE_PARAMETERS`) of an options bag at run
+ * time, each a nullable lane: a number, or an `{ x, y, z }` object literal
+ * (`checkVectorLiteral`).
+ */
+function physicsGeometryLanes(bag: SpelledField | undefined): string[] {
+    return SHAPE_PARAMETERS.map(([pinned, , shape]) => {
+        const field = bag?.field?.(pinned);
+        if (!field || shape === "number")
+            return nullablePhysicsLaneCpp(shape, field?.cpp);
+        const lanes = ["x", "y", "z"].map(
+            (lane) =>
+                field.field?.(lane)?.cpp ??
+                field.fail(`${pinned} is an { x, y, z } object literal here.`),
+        );
+        return nullablePhysicsLaneCpp(shape, `bbl::Vec3d{${lanes.join(", ")}}`);
+    });
+}
+
+/**
+ * A `createPhysicsShape` call by its arm (`physicsShapeArm`), over its
+ * world's C++ and its options as emission spells them at run time: a
+ * container, a primitive from `parameters` (an object literal of
+ * `SHAPE_PARAMETERS`) or a collider from a scene node's geometry.
+ */
+function physicsShapeCall(
+    options: IrExpression,
+    member: string,
+    reach: (feature: Feature) => void,
+): (world: string, bag: SpelledField) => string {
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "createPhysicsShape's options are an object literal here.",
+        );
+    const names = object.layout.fields.map((field) => field.name);
+    const supported: readonly string[] = PHYSICS_SHAPE_OPTIONS;
+    const unsupported = names.find((name) => !supported.includes(name));
+    if (unsupported !== undefined)
+        refuse(
+            objectField(options, unsupported)?.node ?? options.node,
+            PHYSICS_SHAPE_REFUSAL.option,
+        );
+    const arm = physicsShapeArm(member, names, (message, option) =>
+        refuse(
+            (option && objectField(options, option)?.node) || options.node,
+            message,
+        ),
+    );
+    if (arm === "container") {
+        reach("physics:container");
+        return (world) => physicsContainerShapeCpp(world);
+    }
+    reach("physics:aggregate");
+    if (arm === "primitive") {
+        const parameters = objectField(options, "parameters");
+        const geometry = parameters && unview(parameters);
+        const pinned: readonly string[] = SHAPE_PARAMETERS.map(
+            ([name]) => name,
+        );
+        if (
+            parameters &&
+            (geometry?.kind !== "object" ||
+                geometry.layout.fields.some(
+                    (field) => !pinned.includes(field.name),
+                ))
+        )
+            refuse(
+                parameters.node,
+                `createPhysicsShape's parameters are an object literal of ${pinned.join(", ")} here.`,
+            );
+        for (const [name, , shape] of SHAPE_PARAMETERS)
+            if (parameters && shape === "vec3")
+                checkVectorLiteral(parameters, name);
+        return (world, bag) =>
+            physicsPrimitiveShapeCpp(
+                world,
+                member,
+                physicsShapeParametersCpp(
+                    physicsGeometryLanes(bag.field?.("parameters")),
+                ),
+            );
+    }
+    const mesh = objectField(options, "mesh");
+    if (!mesh) return refuse(options.node, PHYSICS_SHAPE_REFUSAL.mesh);
+    const kind = pinnedHandleKind(mesh.type);
+    if (kind !== "mesh" && kind !== "transform-node")
+        refuse(mesh.node, PHYSICS_SHAPE_REFUSAL.node);
+    return (world, bag) =>
+        physicsMeshShapeCpp(
+            world,
+            member,
+            bag.field?.("mesh")?.cpp ?? bag.fail(PHYSICS_SHAPE_REFUSAL.mesh),
+            bag.field?.("includeChildMeshes")?.cpp ?? "false",
+        );
 }
 
 /** An object literal's field `name`, through views; undefined when it has none. */
@@ -3147,8 +3370,8 @@ function environmentOptions(
 
 /**
  * Whether a call of an engine operation records nothing at generation but
- * its features: no scene mesh, material, light, prepared argument or
- * program state of its own (`ordered`). Such a call reaches the same
+ * its features: no scene mesh, material, light, prepared argument (but
+ * one prepared `anywhere`) or program state of its own (`ordered`). Such a call reaches the same
  * wherever and however often it runs, so the reach takes it whole where it
  * does not follow run order (a loop, a callback, an operand).
  */
@@ -3160,7 +3383,8 @@ function recordsNothingPerCall(operation: EngineOperation): boolean {
         operation.lightKind === undefined &&
         !operation.parameters.some(
             (parameter) =>
-                parameter.kind === "prepared" || parameter.kind === "absorbed",
+                (parameter.kind === "prepared" && !parameter.anywhere) ||
+                parameter.kind === "absorbed",
         )
     );
 }
