@@ -365,6 +365,61 @@ main().catch(console.error);
         );
 });
 
+test("spells the canvas that is the engine's surface as the engine: its size reads, no lookup, no parameter", () => {
+    const source = (use: string) => `import {
+    addToScene, attachControl, startEngine, createEngine, createSceneContext,
+    createArcRotateCamera, createSphere, registerScene,
+} from "babylon-lite";
+import type { SceneContext } from "babylon-lite";
+
+function frame(scene: SceneContext, canvas: HTMLCanvasElement): void {
+    const camera = createArcRotateCamera(0, canvas.clientHeight / 720, canvas.width / 256, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    attachControl(camera, canvas, scene);
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    ${use}
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    frame(scene, canvas);
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    // Write-only dataset instrumentation, whatever its value runs.
+    canvas.dataset.size = JSON.stringify({ width: canvas.width });
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source(""), { fileName: "surface-canvas.ts" });
+    // The size reads are the engine's dimensions, as the entry compiler
+    // spells them; the canvas parameter and its argument are gone.
+    assert.ok(cpp.includes("static_cast<double>((*stored_engine).options.width)"), cpp);
+    assert.ok(cpp.includes("(*stored_engine).canvas_client_height"), cpp);
+    assert.match(cpp, /bbl::ir::Value f\d+_frame\(\[\[maybe_unused\]\] bbl::Scene l\d+_scene\) \{/);
+    assert.match(cpp, /static_cast<void>\(f\d+_frame\(l\d+_scene\)\);/);
+    assert.match(cpp, /bbl::attach_control\(\(\*stored_engine\), l\d+_camera, l\d+_scene,/);
+    assert.doesNotMatch(cpp, /getElementById|dataset|stringify/);
+    // A read before createEngine has no engine to answer it; any other use
+    // of the surface refuses.
+    assert.throws(
+        () =>
+            compileIrSource(source("const early = canvas.width; console.log(early);"), {
+                fileName: "surface-canvas.ts",
+            }),
+        /A host operation before the program's createEngine runs is not spelled\./,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("console.log(canvas);"), {
+                fileName: "surface-canvas.ts",
+            }),
+        /The canvas that is the engine's surface is read here other than/,
+    );
+});
+
 test("spells a frame callback over on_before_render, keeping the locals only it writes", () => {
     const { cpp } = compileIrSource(
         `import {

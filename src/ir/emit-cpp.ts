@@ -11,6 +11,7 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import ts from "typescript";
+import { canvasSizeAxis, canvasSizeCpp } from "../compiler/canvas.js";
 import {
     isEngineObjectKind,
     type EngineObjectKind,
@@ -824,6 +825,39 @@ class ProgramEmitter {
                 "A host operation before the program's createEngine runs is not spelled.",
             );
         return this.engineReference(engine, scope);
+    }
+
+    /**
+     * A size read of a canvas that is the engine's surface
+     * (`EngineFacts.surfaceCanvases`): the engine's dimension
+     * (`canvasSizeCpp`), as the entry compiler reads it; undefined for
+     * another read.
+     */
+    private surfaceCanvasRead(
+        expression: Extract<IrExpression, { kind: "property" }>,
+        scope: Scope,
+    ): Spelled | undefined {
+        const facts = this.engineProgram?.facts;
+        const owner = unview(expression.object);
+        if (owner.kind !== "local" || !facts?.surfaceCanvases.has(owner.local))
+            return undefined;
+        const property = canvasSizeAxis(expression.name);
+        if (!property || !facts.engineLocal)
+            return refuseEngine(
+                expression.node,
+                `The surface canvas's ${expression.name} is not spelled.`,
+            );
+        return {
+            cpp: canvasSizeCpp(
+                this.hostEngineReference(
+                    facts.engineLocal,
+                    scope,
+                    expression.node,
+                ),
+                property,
+            ),
+            held: "number",
+        };
     }
 
     /**
@@ -2649,6 +2683,8 @@ class ProgramEmitter {
                         cpp: this.localName(field),
                         held: this.localHeld(field),
                     };
+                const surface = this.surfaceCanvasRead(expression, scope);
+                if (surface) return surface;
                 // A lane's component of an engine object (`mesh.position.y`).
                 const lane = this.engineVectorComponentRead(expression, scope);
                 if (lane) return lane;
