@@ -8,6 +8,10 @@ import {
 import { libraryName } from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import { definesAccessors, hasEffects } from "./effects.js";
+import {
+    isEffectFunction,
+    passedArgument,
+} from "../compiler/parameter-effects.js";
 import { PINNED_PACKAGE } from "./frontend.js";
 import type {
     IrArgument,
@@ -19,7 +23,6 @@ import type {
     IrStatement,
 } from "./model.js";
 import { rewriteFunction, walkFunction, walker } from "./walk.js";
-import { definesAccessors, hasEffects } from "./effects.js";
 import {
     foldedSearchParamGet,
     foldedSearchParamHas,
@@ -101,6 +104,7 @@ export function engineStage(
         : [];
     const wrapper = settleEntryWrapper(program, checker);
     recordLocalInitializers(program);
+    recordParameterArguments(program, checker);
     foldShaderSources(program);
     foldModuleRelativeAssets(program, checker);
     // The folds replaced initializers: what follows reads the folded ones.
@@ -146,6 +150,15 @@ const PINNED_WGSL_TAG: readonly string[] = [
     "src/shader/wgsl.ts#wgsl",
 ];
 
+/**
+ * The arguments each call site passes a parameter of a function the program
+ * only calls directly, where every call reads that argument through the
+ * parameter (`passedArgument`, the entry compiler's inlined-argument
+ * rule): a read of the parameter has their value at generation when they
+ * all have the same primitive one.
+ */
+const parameterArguments = new WeakMap<IrLocal, readonly IrExpression[]>();
+
 /** The locals `generationValue` is reading through, so a cycle is unknown. */
 const readingLocals = new Set<IrLocal>();
 /**
@@ -155,6 +168,52 @@ const readingLocals = new Set<IrLocal>();
  * keeps its value.
  */
 const readOnlyRecords = new WeakSet<IrLocal>();
+
+function recordParameterArguments(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    const calls = new Map<IrFunction, IrExpression[]>();
+    const values = new Set<IrFunction>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "closure") values.add(expression.function);
+            else if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function"
+            ) {
+                const list = calls.get(expression.callee.function) ?? [];
+                list.push(expression);
+                calls.set(expression.callee.function, list);
+            }
+        });
+    for (const [fn, list] of calls) {
+        const declaration = fn.declaration;
+        if (values.has(fn) || !isEffectFunction(declaration)) continue;
+        fn.parameters.forEach((parameter, index) => {
+            const source = declaration.parameters[index];
+            if (
+                !source ||
+                parameter.rest ||
+                parameter.initializer ||
+                parameter.local.reassigned
+            )
+                return;
+            const passed = list.map((call) =>
+                call.kind === "call" &&
+                ts.isCallExpression(call.node) &&
+                call.arguments
+                    .slice(0, index + 1)
+                    .every((each) => !each.spread) &&
+                passedArgument(checker, call.node, declaration, source)
+                    ? call.arguments[index]?.value
+                    : undefined,
+            );
+            if (passed.every((argument) => argument !== undefined))
+                parameterArguments.set(parameter.local, passed);
+        });
+    }
+}
 
 function recordLocalInitializers(program: IrProgram): void {
     const reads = new Map<IrLocal, number>();
@@ -227,6 +286,10 @@ export function generationValue(
         case "view":
             return generationValue(expression.value);
         case "local": {
+            if (parameterArguments.has(expression.local)) {
+                const known = knownArgument(expression.local);
+                return known ? generationValue(known) : UNKNOWN_AT_GENERATION;
+            }
             const initializer = localInitializers.get(expression.local);
             if (!initializer || readingLocals.has(expression.local))
                 return UNKNOWN_AT_GENERATION;
@@ -505,6 +568,9 @@ function foldModuleRelativeAssets(
 function isModuleUrl(expression: IrExpression): boolean {
     const read = unview(expression);
     if (read.kind === "local") {
+        // A parameter every call site passes a module URL (`passedArguments`).
+        const passed = passedArguments(read.local);
+        if (passed) return passed.every(isModuleUrl);
         const initializer = localInitializers.get(read.local);
         return initializer !== undefined && isModuleUrl(initializer);
     }
@@ -577,6 +643,40 @@ function foldQueries(program: IrProgram): void {
                 ? null
                 : undefined,
         );
+}
+
+/**
+ * The arguments the call sites pass a parameter, one per site, where every
+ * site passes it through the parameter (`parameterArguments`); undefined
+ * for another local. A caller checking a property of the argument (its
+ * provenance) checks each.
+ */
+export function passedArguments(
+    parameter: IrLocal,
+): readonly IrExpression[] | undefined {
+    return parameterArguments.get(parameter);
+}
+
+/**
+ * The argument every call site passes a parameter (`parameterArguments`),
+ * where generation knows them all to have the same primitive value: the
+ * first of them; undefined otherwise.
+ */
+export function knownArgument(parameter: IrLocal): IrExpression | undefined {
+    const passed = passedArguments(parameter);
+    if (!passed || passed.length === 0 || readingLocals.has(parameter))
+        return undefined;
+    readingLocals.add(parameter);
+    try {
+        const [first, ...rest] = passed.map(generationValue);
+        return first !== UNKNOWN_AT_GENERATION &&
+            (typeof first !== "object" || first === null) &&
+            rest.every((value) => Object.is(value, first))
+            ? passed[0]
+            : undefined;
+    } finally {
+        readingLocals.delete(parameter);
+    }
 }
 
 /** The pinned export an engine call calls (`createSphere`), or undefined for any other expression. */

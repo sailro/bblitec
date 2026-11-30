@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
 import { compileSource } from "../src/compiler.js";
 import { CompileError } from "../src/compiler/compile-error.js";
@@ -829,4 +830,84 @@ export {};
     );
     assert.ok(cpp.includes('"/models/ship.glb"'), cpp);
     assert.ok(!cpp.includes("demoAssetUrl"), cpp);
+});
+
+test("reads a parameter as the argument every call site passes, as the entry compiler's inlined call does", () => {
+    const program = (
+        calls: string,
+    ) => `import { addToScene, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+function addBox(engine: Parameters<typeof createBox>[0], scene: ReturnType<typeof createSceneContext>, size: number): void {
+    addToScene(scene, createBox(engine, { size }));
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+${calls}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        program("    addBox(engine, scene, 2);\n    addBox(engine, scene, 2);"),
+        { fileName: "parameter-argument.ts" },
+    );
+    assert.match(cpp, /bbl::BoxOptions\{2\.0f, 2\.0f, 2\.0f\}/);
+    // Call sites passing different values leave the parameter a run-time one.
+    assert.throws(
+        () =>
+            compileIrSource(
+                program(
+                    "    addBox(engine, scene, 2);\n    addBox(engine, scene, 3);",
+                ),
+                { fileName: "parameter-arguments.ts" },
+            ),
+        /generation knows/,
+    );
+});
+
+test("folds a module-relative asset through a parameter only where every call site passes import.meta.url", () => {
+    const program = (
+        calls: string,
+    ) => `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+function demoAssetUrl(path: string, moduleUrl: string): string {
+    const url = new URL(path, moduleUrl);
+    return url.href;
+}
+function configure(moduleUrl: string): void {
+    const base = demoAssetUrl("./", moduleUrl);
+    console.log(base);
+}
+${calls}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+export {};
+`;
+    assert.match(
+        staged(program("configure(import.meta.url);")).dump,
+        /declare base#\d+ = constant\("\/"\)/,
+    );
+    // A string equal to the module URL is not one: provenance, not value;
+    // and a parameter no call site passes is not one either.
+    for (const calls of [
+        `configure(import.meta.url);\nconfigure(${JSON.stringify(nativeModuleUrl)});`,
+        "",
+    ])
+        assert.doesNotMatch(
+            staged(program(calls)).dump,
+            /declare base#\d+ = constant/,
+        );
 });
