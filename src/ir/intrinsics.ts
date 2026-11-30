@@ -24,6 +24,14 @@ import {
 } from "../compiler/ui-operations.js";
 import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
 import {
+    cssPropertyName,
+    cssStylePropertyName,
+    nativeUiStyleProperty,
+    uiGetStylePropertyCpp,
+    uiRemoveStylePropertyCpp,
+} from "../compiler/ui-style-properties.js";
+import { uiStyleSurfaceRefusal, uiStyleWrite } from "./emit-dom.js";
+import {
     MATH_MEMBERS,
     describeMathArity,
     mathArityAccepts,
@@ -312,13 +320,14 @@ function uiRows(): [string, Speller][] {
         spelling.refuse(
             "A DOM operation in a program without its engine is not spelled yet.",
         );
+    // An element held boxed in a dynamic place unboxes, checked to be one.
     const element = (
         operand: IntrinsicOperand | undefined,
         spelling: IntrinsicSpelling,
         what: string,
     ): string =>
-        operand?.held === "handle:ui-element"
-            ? operand.cpp
+        operand?.held === "handle:ui-element" || operand?.held === "value"
+            ? spelling.convert(operand, "handle:ui-element")
             : spelling.refuse(`${what} is not a DOM element the IR holds.`);
     const known = (
         operand: IntrinsicOperand | undefined,
@@ -476,6 +485,92 @@ function uiRows(): [string, Speller][] {
                 };
             },
         ],
+        [
+            "CSSStyleDeclaration.prototype.setProperty",
+            (call, spelling) => {
+                const [name, value, priority] = plainArguments(
+                    call,
+                    spelling,
+                    2,
+                    3,
+                );
+                const known = (operand: IntrinsicOperand | undefined) => {
+                    const constant = operand?.constant?.value;
+                    return typeof constant === "string" ? constant : undefined;
+                };
+                // CSSOM matches the priority ASCII case-insensitively.
+                const important =
+                    priority !== undefined &&
+                    known(priority)?.toLowerCase() === "important";
+                if (
+                    priority !== undefined &&
+                    !important &&
+                    known(priority) !== ""
+                )
+                    spelling.refuse(
+                        "Native UI setProperty priority requires an empty string or 'important'.",
+                    );
+                const statements = uiStyleWrite({
+                    engine: engine(spelling),
+                    element: element(
+                        call.receiver,
+                        spelling,
+                        "A style declaration's element",
+                    ),
+                    property: cssPropertyName(
+                        known(name) ??
+                            spelling.refuse(
+                                "A style property's name is a string generation knows.",
+                            ),
+                    ),
+                    known: known(value),
+                    text: () =>
+                        value!.held === "string"
+                            ? value!.cpp
+                            : spelling.refuse(
+                                  "A style value not held as a string is not spelled yet.",
+                              ),
+                    important,
+                    refused: (message) => spelling.refuse(message),
+                });
+                return { cpp: `[&]() { ${statements} }()`, held: "void" };
+            },
+        ],
+        ...(
+            [
+                ["removeProperty", uiRemoveStylePropertyCpp],
+                ["getPropertyValue", uiGetStylePropertyCpp],
+            ] as const
+        ).map(([method, spell]): [string, Speller] => [
+            `CSSStyleDeclaration.prototype.${method}`,
+            (call, spelling) => {
+                const [name] = plainArguments(call, spelling, 1, 1);
+                const written = name?.constant?.value;
+                const css = cssPropertyName(
+                    typeof written === "string"
+                        ? written
+                        : spelling.refuse(
+                              "A style property's name is a string generation knows.",
+                          ),
+                );
+                const refusal = uiStyleSurfaceRefusal(
+                    cssStylePropertyName(css),
+                );
+                if (refusal) spelling.refuse(refusal);
+                return {
+                    cpp: spell(
+                        engine(spelling),
+                        element(
+                            call.receiver,
+                            spelling,
+                            "A style declaration's element",
+                        ),
+                        cppStringLiteral(nativeUiStyleProperty(css)),
+                    ),
+                    held: "string",
+                };
+            },
+        ]),
         ["DOMTokenList.prototype.add", classList("add")],
         ["DOMTokenList.prototype.remove", classList("remove")],
         ["DOMTokenList.prototype.toggle", classList("toggle")],

@@ -33,7 +33,10 @@ import {
     type Value,
 } from "./types.js";
 import { UiProjection } from "./ui-projection.js";
-import { nativeUiStyleProperty } from "./ui-style-properties.js";
+import {
+    nativeUiStyleProperty,
+    uiGetStylePropertyCpp,
+} from "./ui-style-properties.js";
 import {
     uiAppendChildCpp,
     uiAppendTextCpp,
@@ -1548,7 +1551,11 @@ export class PlatformCalls {
                 this.ui.auditUiStylePropertyName(name, argumentAt(call, 0));
                 return {
                     kind: "string",
-                    cpp: `bbl::ui_get_style_property(${this.context.requireEngine(element, call)}, ${element.cpp}, ${this.context.cppString(property)})`,
+                    cpp: uiGetStylePropertyCpp(
+                        this.context.requireEngine(element, call),
+                        element.cpp,
+                        this.context.cppString(property),
+                    ),
                 };
             }
         }

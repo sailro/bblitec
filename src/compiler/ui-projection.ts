@@ -8,11 +8,13 @@ import {
     UI_SHORTHAND_RESETS,
     auditsUiStyleValue,
     canonicalUiTransformOrigin,
+    cssPropertyName,
     cssStylePropertyName,
     isCustomStyleProperty,
     nativeUiStyleProperty,
     rewrittenUiStyleValue,
     uiBackgroundShorthandCpp,
+    uiRemoveStylePropertyCpp,
     uiSetStylePropertyCpp,
 } from "./ui-style-properties.js";
 import {
@@ -1861,15 +1863,7 @@ export class UiProjection {
     }
 
     public uiStylePropertyName(expression: ts.Expression): string {
-        return UiProjection.cssPropertyName(
-            this.context.compileStringLiteral(expression),
-        );
-    }
-
-    private static cssPropertyName(name: string): string {
-        return name.startsWith("--")
-            ? name
-            : name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+        return cssPropertyName(this.context.compileStringLiteral(expression));
     }
 
     public tryUiStaticString(expression: ts.Expression): string | undefined {
@@ -2755,7 +2749,7 @@ export class UiProjection {
                 // a declaration once it names a property.
                 return;
             }
-            const property = UiProjection.cssPropertyName(
+            const property = cssPropertyName(
                 declaration.slice(0, colon).trim(),
             );
             const literalValue = declaration
@@ -4751,7 +4745,7 @@ export class UiProjection {
                 (declaration) => {
                     const colon = declaration.indexOf(":");
                     if (colon < 0) return;
-                    const property = UiProjection.cssPropertyName(
+                    const property = cssPropertyName(
                         declaration.slice(0, colon).trim(),
                     );
                     const value = declaration.slice(colon + 1).trim();
@@ -7234,7 +7228,11 @@ export class UiProjection {
         const engine = this.context.requireEngine(element, site);
         return {
             kind: "string",
-            cpp: `bbl::ui_remove_style_property(${engine}, ${element.cpp}, ${this.context.cppString(nativeProperty)})`,
+            cpp: uiRemoveStylePropertyCpp(
+                engine,
+                element.cpp,
+                this.context.cppString(nativeProperty),
+            ),
         };
     }
 

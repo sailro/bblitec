@@ -272,3 +272,47 @@ test("reads and writes an element's dataset as its data attributes", () => {
     ])
         assert.match(cpp, pattern);
 });
+
+test("unboxes an element held in a dynamic place, checked, for an element operation", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    let current: HTMLElement | null = null;
+    current = document.createElement("div");
+    current.setAttribute("data-x", "1");`),
+        { fileName: "dom-boxed.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ui_set_attribute\(\w+, bbl::ir::unbox_engine<bbl::UiElementHandle>\(\w+current, "[^"]*"\), "data-x", /,
+    );
+});
+
+test("sets, reads and removes style properties by name through the style rules", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const box = document.createElement("div");
+    box.style.setProperty("Color", "red");
+    box.style.setProperty("opacity", "0.5", "important");
+    box.style.setProperty("--accent", "blue");
+    console.log(box.style.getPropertyValue("color"), box.style.removeProperty("opacity"));`),
+        { fileName: "dom-style-properties.ts" },
+    );
+    for (const pattern of [
+        /bbl::ui_set_style_property\(\w+, \w+box, "color", std::string\("red"\)\);/,
+        /bbl::ui_set_important_style_property\(\w+, \w+box, "opacity", std::string\("0\.5"\)\);/,
+        /bbl::ui_set_style_property\(\w+, \w+box, "--accent", std::string\("blue"\)\);/,
+        /bbl::ui_get_style_property\(\w+, \w+box, "color"\)/,
+        /bbl::ui_remove_style_property\(\w+, \w+box, "opacity"\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.throws(
+        () =>
+            compileIrSource(
+                engineProgram(`    document.createElement("div").style.setProperty("color", "red", "high");`),
+                { fileName: "dom-style-priority.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "Native UI setProperty priority requires an empty string or 'important'.",
+            ),
+    );
+});
