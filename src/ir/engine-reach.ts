@@ -36,6 +36,7 @@ import type {
     Feature,
     GeometryOutputTaskManifest,
     NodeShadowLight,
+    PixelsTextureSource,
     Value,
 } from "../compiler/types.js";
 
@@ -311,13 +312,21 @@ import type { NodeParticleGraphSource } from "../pinned-node-particle.js";
 import {
     PARTICLE_BUILD_OPTIONS,
     PARTICLE_BUILD_OPTIONS_REFUSAL,
+    PARTICLE_SCALARS,
     particleBillboardCpp,
     particleBillboardSyncCpp,
+    particleRegistrationCpp,
     recordParticleBillboard,
     recordParticleBillboardSync,
+    recordParticleBlendModes,
+    recordParticleRegistration,
+    recordParticleScalar,
     recordParticleStep,
+    recordParticleTexture,
     requireOneParticleKind,
+    type ParticleScalar,
 } from "../compiler/intrinsics/particle.js";
+import { pinnedDefaultFlag } from "../lowering/pinned-material-defaults.js";
 import {
     isDeterministicRandomRead,
     recordDeterministicRandomArrow,
@@ -557,6 +566,8 @@ type Reached =
     | {
           readonly kind: "texture";
           readonly storage: "file" | "pixels" | "render";
+          /** A pixels texture's baked producer and static size (`pixelsTexture`), which a particle system's atlas takes. */
+          readonly pixels?: PixelsTextureSource;
       }
     /** `createRenderTargetTexture`'s result: its descriptor's signature. */
     | {
@@ -994,7 +1005,9 @@ export function engineReach(
      * sampler and sRGB options generation knows, prepared as the entry
      * compiler spells them; a run-time Uint8Array is not reached yet.
      */
-    const pixelsTexture = (call: IrExpression): void => {
+    const pixelsTexture = (
+        call: IrExpression,
+    ): PixelsTextureSource | undefined => {
         const pixels = argument(call, 1);
         const produced = pixels && unview(pixels);
         const reference =
@@ -1006,17 +1019,31 @@ export function engineReach(
             );
         if (produced.arguments.length !== 0)
             refuse(produced.node, "A pixel buffer factory takes no arguments.");
-        prepared.set(
-            pixels,
-            assetPathCpp(
-                assetRegistry.registerAsset(
-                    pixelsAssetSource(reference.module, reference.exportName),
-                    "pixels",
-                ).output,
-            ),
+        const asset = assetRegistry.registerAsset(
+            pixelsAssetSource(reference.module, reference.exportName),
+            "pixels",
         );
+        prepared.set(pixels, assetPathCpp(asset.output));
+        // The size generation knows, which a particle system's atlas
+        // partitions by (the entry compiler's `pixelsTexture` record).
+        const [width, height] = [2, 3].map((index) => {
+            const size = argument(call, index);
+            return size && generationValue(size);
+        });
+        const source = (
+            named: Record<string, string>,
+        ): PixelsTextureSource | undefined =>
+            typeof width === "number" && typeof height === "number"
+                ? {
+                      source: asset.source,
+                      asset: stringLiteral(asset.output),
+                      width,
+                      height,
+                      options: named,
+                  }
+                : undefined;
         const options = argument(call, 4);
-        if (!options) return;
+        if (!options) return source({});
         const known = generationValue(options);
         if (known === null || typeof known !== "object" || Array.isArray(known))
             return refuse(
@@ -1024,26 +1051,21 @@ export function engineReach(
                 "createTexture2DFromPixels's options are not an object generation knows here.",
             );
         const fail = (message: string): never => refuse(options.node, message);
-        prepared.set(
-            options,
-            pixelsTextureOptionsCpp(
-                pixelsTextureNamedOptions(
-                    Object.entries(known).map(
-                        ([field, value]) =>
-                            [
-                                field,
-                                typeof value === "string" ||
-                                typeof value === "boolean"
-                                    ? value
-                                    : undefined,
-                            ] as const,
-                    ),
-                    fail,
-                    "createTexture2DFromPixels",
-                ),
-                fail,
+        const named = pixelsTextureNamedOptions(
+            Object.entries(known).map(
+                ([field, value]) =>
+                    [
+                        field,
+                        typeof value === "string" || typeof value === "boolean"
+                            ? value
+                            : undefined,
+                    ] as const,
             ),
+            fail,
+            "createTexture2DFromPixels",
         );
+        prepared.set(options, pixelsTextureOptionsCpp(named, fail));
+        return source(named);
     };
     /**
      * A render attachment's `samples`, 1 where it names none: a count of 1
@@ -1858,9 +1880,14 @@ export function engineReach(
             }
             case "createSolidTexture2D":
                 return { kind: "texture", storage: "file" };
-            case "createTexture2DFromPixels":
-                pixelsTexture(call);
-                return { kind: "texture", storage: "pixels" };
+            case "createTexture2DFromPixels": {
+                const pixels = pixelsTexture(call);
+                return {
+                    kind: "texture",
+                    storage: "pixels",
+                    ...(pixels ? { pixels } : {}),
+                };
+            }
             // The material the task draws the mesh with, recorded on the
             // mesh's profile as the entry compiler records a draw.
             case "addMeshToTask": {
@@ -2034,6 +2061,58 @@ export function engineReach(
                     call.node,
                 );
                 generated.add(call);
+                return undefined;
+            }
+            // The pin's enabler returns the set it installed on.
+            case "enableNodeParticleBlendModes": {
+                const [set] = args;
+                if (set?.kind !== "particle-set")
+                    return refuse(
+                        call.node,
+                        "enableNodeParticleBlendModes takes a set a node-particle build made.",
+                    );
+                recordParticleBlendModes(particleBake, set.set, call.node);
+                generated.add(call);
+                return set;
+            }
+            case "registerNodeParticleSet": {
+                const set = args[1];
+                if (set?.kind !== "particle-set")
+                    return refuse(
+                        call.node,
+                        "registerNodeParticleSet takes a set a node-particle build made.",
+                    );
+                const options = argument(call, 2);
+                const known = options && generationValue(options);
+                if (
+                    options &&
+                    (!isPlainRecord(known) ||
+                        Object.keys(known).some((key) => key !== "autoStart") ||
+                        (known["autoStart"] !== undefined &&
+                            typeof known["autoStart"] !== "boolean"))
+                )
+                    return refuse(
+                        options.node,
+                        "registerNodeParticleSet takes 'autoStart', a boolean generation knows.",
+                    );
+                const autoStart =
+                    isPlainRecord(known) &&
+                    typeof known["autoStart"] === "boolean"
+                        ? known["autoStart"]
+                        : pinnedDefaultFlag("nodeParticleAutoStart");
+                const registration = recordParticleRegistration(
+                    particleBake,
+                    set.set,
+                    autoStart,
+                    call.node,
+                );
+                preparedCalls.set(call, (engine, operands) =>
+                    particleRegistrationCpp(
+                        engine,
+                        spelledOperand(call, name, operands)(0).cpp,
+                        registration,
+                    ),
+                );
                 return undefined;
             }
             case "createParticleBillboard": {
@@ -3273,6 +3352,45 @@ export function engineReach(
      * run time that records nothing; another refuses, as does a scene's
      * camera out of run order, which run order settles.
      */
+    /**
+     * A store to a node-particle system in run order: a scalar the bake
+     * replays as a step (`recordParticleScalar`), or its texture
+     * (`recordParticleTexture`), each the entry compiler's record.
+     */
+    const particleSystemStore = (
+        owner: Reached & { kind: "particle-system" },
+        name: string,
+        stored: Reached | undefined,
+        assign: IrExpression & { kind: "assign" },
+    ): void => {
+        if (assign.operator !== undefined)
+            refuse(
+                assign.node,
+                `A node-particle system's ${name} takes a plain store.`,
+            );
+        const target = { set: owner.set, system: owner.system };
+        if ((PARTICLE_SCALARS as readonly string[]).includes(name)) {
+            const known = generationValue(assign.value);
+            recordParticleScalar(
+                particleBake,
+                target,
+                name as ParticleScalar,
+                typeof known === "number" ? known : undefined,
+                assign.node,
+            );
+        } else if (name === "texture")
+            recordParticleTexture(
+                particleBake,
+                target,
+                stored?.kind === "texture" ? stored.pixels : undefined,
+                assign.node,
+            );
+        else
+            refuse(
+                assign.node,
+                `A store to a node-particle system's ${name} is not reached yet.`,
+            );
+    };
     /** The mesh id stores and light include-set stores reached, each whether in run order. */
     const idStores: boolean[] = [];
     const includeStores: boolean[] = [];
@@ -3734,20 +3852,30 @@ export function engineReach(
                     return undefined;
                 }
                 const stored = expression(value.value);
+                const owner =
+                    value.target.kind === "property"
+                        ? expression(value.target.object)
+                        : undefined;
                 if (
+                    owner?.kind === "particle-system" &&
+                    value.target.kind === "property"
+                ) {
+                    // Generation folds it into the bake; the statement goes.
+                    particleSystemStore(
+                        owner,
+                        value.target.name,
+                        stored,
+                        value,
+                    );
+                    generated.add(value);
+                } else if (
                     value.target.kind === "property" &&
                     RECORDED_STORES.includes(value.target.name)
                 )
-                    recordedStore(
-                        value,
-                        value.target,
-                        expression(value.target.object),
-                        stored,
-                        true,
-                    );
+                    recordedStore(value, value.target, owner, stored, true);
                 else if (value.target.kind === "property")
                     store(
-                        expression(value.target.object),
+                        owner,
                         value.target.name,
                         stored,
                         value.node,

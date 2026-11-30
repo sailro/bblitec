@@ -3208,6 +3208,54 @@ main().catch(console.error);
     );
 });
 
+test("registers a node-particle set its blend modes enabled, its system frozen by a scalar store the bake replays", () => {
+    const source = (
+        after: string,
+    ) => `import { animateParticleSystem, buildNodeParticleSet, createArcRotateCamera, createEngine, createSceneContext, enableNodeParticleBlendModes, parseNodeParticleSource, registerNodeParticleSet, registerScene, startEngine, startParticleSystem } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const graph = parseNodeParticleSource(GRAPH);
+    const set = enableNodeParticleBlendModes(await buildNodeParticleSet(engine, scene, graph, { emitter: { x: 0, y: 1, z: 0 } }));
+    const system = set.systems[0]!;
+    startParticleSystem(system);
+    animateParticleSystem(system, 1);
+    system.updateSpeed = 0;
+    registerNodeParticleSet(scene, set, { autoStart: false });
+    ${after}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, nodeParticles, manifest } = compileIrSource(source(""), {
+        fileName: "registered-particles.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::upstream::register_node_particle_set\(\w+, \w+, 0\)/,
+    );
+    assert.doesNotMatch(cpp, /updateSpeed|enableNodeParticle|animate/);
+    assert.deepEqual(
+        nodeParticles?.steps.map((step) => step.op),
+        ["start", "animate", "scalar"],
+    );
+    assert.deepEqual(nodeParticles?.registrations, [
+        { set: 0, autoStart: false },
+    ]);
+    assert.equal(nodeParticles?.sets[0]?.enableBlendModes, true);
+    assert.ok(manifest.features.includes("particle:node"));
+    assert.throws(
+        () =>
+            compileIrSource(source("registerNodeParticleSet(scene, set);"), {
+                fileName: "registered-twice.ts",
+            }),
+        /This node-particle set is already registered/,
+    );
+});
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

@@ -26,6 +26,7 @@ import {
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
 import { recordAt } from "./compiler/record-access.js";
+import { PARTICLE_REGISTRATION_FEATURES } from "./compiler/intrinsics/particle.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
 import {
     DEFAULT_RENDER_TASK_FUNCTION,
@@ -1928,9 +1929,22 @@ export const ENGINE_OPERATIONS = operations({
     buildNodeParticleSet: generationStep(4, 3),
     buildNodeParticleSetWithBlendModes: generationStep(4, 3),
     buildNodeParticleSetWithNoiseTextures: generationStep(4, 3),
+    enableNodeParticleBlendModes: generationStep(1),
     startParticleSystem: generationStep(1),
     stopParticleSystem: generationStep(1),
     animateParticleSystem: generationStep(2),
+    /** A set's registration, its request the reach's (`particleRegistrationCpp`). */
+    registerNodeParticleSet: {
+        features: [...PARTICLE_REGISTRATION_FEATURES],
+        parameters: [
+            handle("scene"),
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
     /** A frozen system's billboard, its set and system the reach's (`particleBillboardCpp`). */
     createParticleBillboard: {
         features: ["sprite:billboard", "particle:node"],

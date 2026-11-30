@@ -37,6 +37,7 @@ import {
 import type {
     CompiledNodeParticles,
     NodeParticleManifest,
+    PixelsTextureSource,
     Value,
 } from "../types.js";
 import type {
@@ -511,6 +512,161 @@ export function recordParticleStep(
     context.sceneManifest.reachedNodeParticles.steps.push(step);
 }
 
+/**
+ * The scalars a scene writes on a node-particle system: inputs to
+ * `animateParticleSystem` rather than properties of the state it produces,
+ * so a write travels to the bake as one more step in the sequence.
+ * `blendMode` and `texture` are not here: the first would move a composed
+ * variant after the set is closed, and the second is a resource.
+ */
+export const PARTICLE_SCALARS = [
+    "emitRate",
+    "updateSpeed",
+    "targetStopDuration",
+] as const;
+export type ParticleScalar = (typeof PARTICLE_SCALARS)[number];
+
+/**
+ * A generation-only system's scalar write (`PARTICLE_SCALARS`), recorded
+ * where the scene made it: the bake replays the sequence, so `updateSpeed
+ * = 0` after the last step is what freezes a system a scene registers.
+ */
+export function recordParticleScalar(
+    context: ParticleBakeContext,
+    target: { readonly set: number; readonly system: number },
+    name: ParticleScalar,
+    value: number | undefined,
+    node: ts.Node,
+): void {
+    requireParticleBakeWritable(context, target, node);
+    if (value === undefined)
+        context.fail(
+            node,
+            `A node-particle system's ${name} is a static number: the simulation runs at generation.`,
+        );
+    context.sceneManifest.reachedNodeParticles.steps.push({
+        op: "scalar",
+        ...target,
+        name,
+        value,
+    });
+}
+
+/**
+ * `system.texture = <texture>`: the image a system renders with. A graph
+ * whose `ParticleTextureSourceBlock` carries no URL leaves the system
+ * untextured, so the scene assigns it, and the write is part of the program
+ * the bake replays: folded rather than emitted, read by the atlas the
+ * generated billboard builder makes. It comes from
+ * `createTexture2DFromPixels` with a static size (`pixels`); one written
+ * after the system's billboard was built, or a second one, refuses.
+ */
+export function recordParticleTexture(
+    context: ParticleBakeContext,
+    target: { readonly set: number; readonly system: number },
+    pixels: PixelsTextureSource | undefined,
+    node: ts.Node,
+): void {
+    const { set, system } = target;
+    const program = context.sceneManifest.reachedNodeParticles;
+    if (program.sets[set]?.native && context.isRuntimeResourceConstruction())
+        context.fail(
+            node,
+            "A provider-backed particle texture must be assigned before recurring frame callbacks; its native atlas is built once.",
+        );
+    if (!pixels)
+        return context.fail(
+            node,
+            "A node-particle system's texture comes from createTexture2DFromPixels with a static size: the bake partitions its atlas by that size, and the graph's own texture block loads every other kind.",
+        );
+    if (
+        program.billboards.some(
+            (frozen) => frozen.set === set && frozen.system === system,
+        ) ||
+        program.registrations.some((entry) => entry.set === set)
+    )
+        context.fail(
+            node,
+            "This particle system's billboard was already built; its texture is read there.",
+        );
+    if (
+        program.textures.some(
+            (entry) => entry.set === set && entry.system === system,
+        )
+    )
+        context.fail(
+            node,
+            "This particle system's texture is already assigned; the bake carries one.",
+        );
+    program.textures.push({ set, system, ...pixels });
+}
+
+/**
+ * `enableNodeParticleBlendModes`: the pin's enabler installs one
+ * `_registerBillboard` per system and returns the same set, so what is
+ * recorded is that the chain ran.
+ */
+export function recordParticleBlendModes(
+    context: ParticleBakeContext,
+    set: number,
+    node: ts.Node,
+): void {
+    const program = context.sceneManifest.reachedNodeParticles;
+    const request = program.sets[set]!;
+    if (
+        request.native &&
+        (context.isRuntimeResourceConstruction() ||
+            program.registrations.some((entry) => entry.set === set))
+    )
+        context.fail(
+            node,
+            "Native particle blend modes must be enabled before registration and recurring frame callbacks; the enabler affects future billboards.",
+        );
+    writable(request).enableBlendModes = true;
+}
+
+/** What a set's registration reaches: a billboard system is a scene renderable, so a scene of nothing but particles still compiles the scene renderer. */
+export const PARTICLE_REGISTRATION_FEATURES = [
+    "sprite:billboard",
+    "particle:node",
+    "renderer:scene",
+] as const;
+
+/**
+ * `registerNodeParticleSet`: one registration per set, the bake carrying
+ * one state per system; its request index, which the native registration
+ * names (`particleRegistrationCpp`).
+ */
+export function recordParticleRegistration(
+    context: ParticleBakeContext,
+    set: number,
+    autoStart: boolean,
+    node: ts.Node,
+): number {
+    const program = context.sceneManifest.reachedNodeParticles;
+    if (program.sets[set]?.native && context.isRuntimeResourceConstruction())
+        context.fail(
+            node,
+            "A provider-backed particle set must be registered before recurring frame callbacks; repeated registration creates additional billboards and callbacks.",
+        );
+    if (program.registrations.some((entry) => entry.set === set))
+        context.fail(
+            node,
+            "This node-particle set is already registered; the bake carries one state per system.",
+        );
+    program.registrations.push({ set, autoStart });
+    return program.registrations.length - 1;
+}
+
+/** The native registration of request `registration` (`recordParticleRegistration`): which systems it walks is what the bake observed. */
+export function particleRegistrationCpp(
+    engine: string,
+    scene: string,
+    registration: number,
+): string {
+    return `bbl::upstream::register_node_particle_set(${engine}, ${scene}, ${registration})`;
+}
+
 /** A frozen system's billboard: the bake's state, once per system. */
 export function recordParticleBillboard(
     context: ParticleBakeContext,
@@ -864,23 +1020,7 @@ export function compileParticleIntrinsic(
             context.expectArgumentCount(call, 1, 1);
             const set = context.compileValue(argumentAt(call, 0));
             context.expectKind(set, "node-particle-set", argumentAt(call, 0));
-            const request =
-                context.sceneManifest.reachedNodeParticles.sets[
-                    set.nodeParticleSetIndex!
-                ]!;
-            if (
-                request.native &&
-                (context.isRuntimeResourceConstruction() ||
-                    context.sceneManifest.reachedNodeParticles.registrations.some(
-                        (entry) => entry.set === set.nodeParticleSetIndex,
-                    ))
-            ) {
-                context.fail(
-                    call,
-                    "Native particle blend modes must be enabled before registration and recurring frame callbacks; the enabler affects future billboards.",
-                );
-            }
-            writable(request).enableBlendModes = true;
+            recordParticleBlendModes(context, set.nodeParticleSetIndex!, call);
             return set;
         }
 
@@ -907,47 +1047,19 @@ export function compileParticleIntrinsic(
                     "registerNodeParticleSet's autoStart",
                 );
             }
-            const index = set.nodeParticleSetIndex!;
-            if (
-                context.sceneManifest.reachedNodeParticles.sets[index]
-                    ?.native &&
-                context.isRuntimeResourceConstruction()
-            ) {
-                context.fail(
-                    call,
-                    "A provider-backed particle set must be registered before recurring frame callbacks; repeated registration creates additional billboards and callbacks.",
-                );
-            }
-            if (
-                context.sceneManifest.reachedNodeParticles.registrations.some(
-                    (entry) => entry.set === index,
-                )
-            ) {
-                context.fail(
-                    call,
-                    "This node-particle set is already registered; the " +
-                        "bake carries one state per system.",
-                );
-            }
-            context.sceneManifest.reachedNodeParticles.registrations.push({
-                set: index,
+            const registration = recordParticleRegistration(
+                context,
+                set.nodeParticleSetIndex!,
                 autoStart,
-            });
+                call,
+            );
             const engineCpp =
                 set.engineCpp ?? context.requireDefaultEngine(call);
-            context.reachFeature("sprite:billboard", call);
-            context.reachFeature("particle:node", call);
-            // A billboard system is a scene renderable, so a scene of
-            // nothing but particles still compiles the scene renderer.
-            context.reachFeature("renderer:scene", call);
-            // The call is named by its own request index, not by the
-            // set's: which systems it walks is what the bake observed.
+            for (const feature of PARTICLE_REGISTRATION_FEATURES)
+                context.reachFeature(feature, call);
             context.emit({
                 kind: "expression",
-                code:
-                    "bbl::upstream::register_node_particle_set(" +
-                    `${engineCpp}, ${scene.cpp}, ` +
-                    `${context.sceneManifest.reachedNodeParticles.registrations.length - 1});`,
+                code: `${particleRegistrationCpp(engineCpp, scene.cpp, registration)};`,
             });
             return { kind: "void", cpp: "" };
         }

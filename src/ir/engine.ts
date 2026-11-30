@@ -379,6 +379,18 @@ function literalOf(
         }
     }
     if (read.kind !== "element") return undefined;
+    // Only an element written as a literal: a local held there aliases it.
+    const element = literalElement(read);
+    const value = element && unview(element);
+    return value?.kind === "array" || value?.kind === "object"
+        ? value
+        : undefined;
+}
+
+/** The element expression an element read of a read-only array literal (`literalOf`) reads, at an index generation knows. */
+function literalElement(
+    read: IrExpression & { kind: "element" },
+): IrExpression | undefined {
     const array = literalOf(read.object);
     const index = generationValue(read.index);
     if (
@@ -389,12 +401,31 @@ function literalOf(
         array.elements.slice(0, index + 1).some((element) => element.spread)
     )
         return undefined;
-    // Only an element written as a literal: a local held there aliases it.
-    const element =
-        array.elements[index] && unview(array.elements[index].value);
-    return element?.kind === "array" || element?.kind === "object"
-        ? element
-        : undefined;
+    return array.elements[index]?.value;
+}
+
+/**
+ * Whether a local holds an array literal of primitives generation knows,
+ * so an element read hands no object out of it.
+ */
+function primitiveElements(local: IrLocal, seen = new Set<IrLocal>()): boolean {
+    const initializer = recordInitializer(local);
+    const array = initializer && unview(initializer);
+    if (array?.kind === "local" && !seen.has(array.local)) {
+        seen.add(local);
+        return primitiveElements(array.local, seen);
+    }
+    return (
+        array?.kind === "array" &&
+        array.elements.every((element) => {
+            if (element.spread) return false;
+            const value = generationValue(element.value);
+            return (
+                value !== UNKNOWN_AT_GENERATION &&
+                (typeof value !== "object" || value === null)
+            );
+        })
+    );
 }
 
 /**
@@ -482,6 +513,10 @@ function recordLocalInitializers(program: IrProgram): void {
     // or its element, read so in turn.
     const literalReads = new Map<IrLocal, number>();
     const literalTakers = new Map<IrLocal, IrLocal[]>();
+    // The element reads a property read or a taker counts, and the other
+    // element reads of each local.
+    const readElements = new Set<IrExpression>();
+    const elementReads = new Map<IrLocal, number>();
     // A store, an update or a delete through a property or an element of
     // a local, at any depth, changes its literal.
     const stored = new Set<IrLocal>();
@@ -519,14 +554,21 @@ function recordLocalInitializers(program: IrProgram): void {
                         count(literalReads, object.local);
                     else if (object.kind === "element") {
                         const array = unview(object.object);
-                        if (array.kind === "local")
+                        if (array.kind === "local") {
                             count(literalReads, array.local);
+                            readElements.add(object);
+                        }
                     }
                     if (expression.name === "length")
                         unchanging(expression.object);
-                } else if (expression.kind === "element")
+                } else if (expression.kind === "element") {
                     unchanging(expression.object);
-                else if (engineCallName(expression) !== undefined)
+                    // An element read on its own: one of a primitive array
+                    // literal aliases nothing (`primitiveElements`).
+                    const array = unview(expression.object);
+                    if (array.kind === "local" && !readElements.has(expression))
+                        count(elementReads, array.local);
+                } else if (engineCallName(expression) !== undefined)
                     for (const argument of expression.kind === "call"
                         ? expression.arguments
                         : [])
@@ -547,8 +589,12 @@ function recordLocalInitializers(program: IrProgram): void {
             (statement) => {
                 if (statement.kind === "declare" && statement.initializer) {
                     const element = unview(statement.initializer);
-                    if (element.kind === "element")
+                    if (element.kind === "element") {
                         takenBy(element.object, statement.local);
+                        readElements.add(element);
+                    } else if (element.kind === "local")
+                        // An alias (`const A = B`) holds the same literal.
+                        takenBy(element, statement.local);
                 }
                 if (
                     statement.kind === "declare" &&
@@ -605,7 +651,10 @@ function recordLocalInitializers(program: IrProgram): void {
                 !stored.has(local) &&
                 (reads.get(local) ?? 0) ===
                     (literalReads.get(local) ?? 0) +
-                        (literalTakers.get(local)?.length ?? 0),
+                        (literalTakers.get(local)?.length ?? 0) +
+                        (elementReads.has(local) && primitiveElements(local)
+                            ? elementReads.get(local)!
+                            : 0),
         ),
     );
     for (let changed = true; changed;) {
@@ -702,6 +751,16 @@ export function generationValue(
             return literal
                 ? literalProperty(literal, expression.name)
                 : UNKNOWN_AT_GENERATION;
+        }
+        // A primitive element of a literal no read changes.
+        case "element": {
+            const element = literalElement(expression);
+            const value = element
+                ? generationValue(element)
+                : UNKNOWN_AT_GENERATION;
+            return typeof value === "object" && value !== null
+                ? UNKNOWN_AT_GENERATION
+                : value;
         }
         // The pin's `wgsl` tag (src/shader/wgsl.ts) joins the cooked
         // strings with `String` of each value.

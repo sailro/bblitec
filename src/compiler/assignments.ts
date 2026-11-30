@@ -971,17 +971,6 @@ function trsAxisIndex(name: string): number | undefined {
 }
 
 /**
- * The scalars a scene writes on a particle system between simulation steps.
- *
- * All three are inputs to `animateParticleSystem` rather than properties of
- * the state it produces, so a write travels to the bake as one more step in
- * the sequence. `blendMode` and `texture` are deliberately not here: the
- * first would move a composed variant after the set is closed, and the
- * second is a resource rather than a scalar.
- */
-const particleScalars = ["emitRate", "updateSpeed", "targetStopDuration"];
-
-/**
  * One such write, recorded where the scene made it.
  *
  * The bake replays the whole sequence, so the position of this write among
@@ -1016,35 +1005,16 @@ function emitNodeParticleScalarAssignment(
         });
         return;
     }
-    requireParticleBakeWritable(context, { set, system }, expression);
-    const value = staticNumberValue(context, expression.right);
-    if (value === undefined) {
-        context.fail(
-            expression.right,
-            `A node-particle system's ${property} is a static number: the ` +
-                "simulation runs at generation.",
-        );
-    }
-    context.sceneManifest.reachedNodeParticles.steps.push({
-        op: "scalar",
-        set,
-        system,
-        name: property as "emitRate" | "updateSpeed" | "targetStopDuration",
-        value,
-    });
+    recordParticleScalar(
+        context,
+        { set, system },
+        property as ParticleScalar,
+        staticNumberValue(context, expression.right),
+        expression,
+    );
 }
 
-/**
- * `system.texture = <texture>`: the image a particle system renders with.
- *
- * A graph whose `ParticleTextureSourceBlock` carries no URL leaves the
- * system untextured, and `createParticleBillboard` throws there — so the
- * corpus assigns the texture itself, and the assignment is part of the
- * program the bake replays. It is folded rather than emitted: the write is
- * a static fact about this system, and what reads it is the atlas the
- * generated billboard builder makes. A write AFTER that builder ran would
- * be a second state, so it refuses.
- */
+/** `system.texture = <texture>`, folded into the bake (`recordParticleTexture`). */
 function emitNodeParticleTextureAssignment(
     context: AssignmentContext,
     expression: ts.BinaryExpression,
@@ -1056,28 +1026,8 @@ function emitNodeParticleTextureAssignment(
         expression,
         "node-particle system texture",
     );
-    if (
-        context.sceneManifest.reachedNodeParticles.sets[
-            target.nodeParticleSetIndex!
-        ]?.native &&
-        context.isRuntimeResourceConstruction()
-    ) {
-        context.fail(
-            left,
-            "A provider-backed particle texture must be assigned before recurring frame callbacks; its native atlas is built once.",
-        );
-    }
     const texture = context.compileValue(expression.right);
     context.expectKind(texture, "texture", expression.right);
-    if (!texture.pixelsTexture) {
-        context.fail(
-            expression.right,
-            "A node-particle system's texture comes from " +
-                "createTexture2DFromPixels with a static size: the bake " +
-                "partitions its atlas by that size, and the graph's own " +
-                "texture block loads every other kind.",
-        );
-    }
     const set = target.nodeParticleSetIndex;
     const system = target.nodeParticleSystemIndex;
     if (set === undefined || system === undefined) {
@@ -1087,35 +1037,12 @@ function emitNodeParticleTextureAssignment(
                 "node-particle set.",
         );
     }
-    const program = context.sceneManifest.reachedNodeParticles;
-    if (
-        program.billboards.some(
-            (frozen) => frozen.set === set && frozen.system === system,
-        ) ||
-        program.registrations.some((entry) => entry.set === set)
-    ) {
-        context.fail(
-            left,
-            "This particle system's billboard was already built; its " +
-                "texture is read there.",
-        );
-    }
-    if (
-        program.textures.some(
-            (entry) => entry.set === set && entry.system === system,
-        )
-    ) {
-        context.fail(
-            left,
-            "This particle system's texture is already assigned; the " +
-                "bake carries one.",
-        );
-    }
-    program.textures.push({
-        set,
-        system,
-        ...texture.pixelsTexture,
-    });
+    recordParticleTexture(
+        context,
+        { set, system },
+        texture.pixelsTexture,
+        expression,
+    );
 }
 
 /**
@@ -2993,10 +2920,13 @@ import { emitMediaStreamAssignment } from "./media-streams.js";
 import { emitBrowserFileAssignment } from "./browser-file.js";
 import { TEXTURE_UV_PROPERTIES } from "../lowering/standard-uv-transform-lowerer.js";
 import { requireGltfGroupSource } from "./intrinsics/animation.js";
+import { emitParticleBufferWrite } from "./particle-buffer.js";
 import {
-    emitParticleBufferWrite,
-    requireParticleBakeWritable,
-} from "./particle-buffer.js";
+    PARTICLE_SCALARS,
+    recordParticleScalar,
+    recordParticleTexture,
+    type ParticleScalar,
+} from "./intrinsics/particle.js";
 import { emitFrozenParticleSheetAssignment } from "./particle-sheet.js";
 import { booleanCondition, staticNumberValue } from "./option-helpers.js";
 import { staticTableEntry, type TableOption } from "./table-options.js";
@@ -3378,7 +3308,7 @@ function emitTargetPropertyAssignment(
 
     if (
         target.kind === "node-particle-system" &&
-        particleScalars.includes(property)
+        (PARTICLE_SCALARS as readonly string[]).includes(property)
     ) {
         emitNodeParticleScalarAssignment(
             context,
