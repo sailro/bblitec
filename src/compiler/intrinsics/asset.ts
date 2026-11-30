@@ -376,12 +376,49 @@ export function compileAssetConstant(importedName: string): Value | undefined {
     };
 }
 
+/** Why `loadKtxTexture2D`'s suffixes refuse where they are not an array literal. */
+export const KTX_SUFFIXES_LITERAL =
+    "A reached loadKtxTexture2D takes its suffixes as an array " +
+    "literal so generation can package the supported candidates.";
+
 /**
- * The container `loadKtxTexture2D(engine, baseUrl, suffixes)` fetches.
- *
- * Package native-supported suffixes in source order. Device selection is
- * deferred until upload; every possible candidate must be available offline.
+ * The containers `loadKtxTexture2D(engine, baseUrl, suffixes)` fetches:
+ * the native-supported suffixes in source order. Device selection is
+ * deferred until upload; every possible candidate must be available
+ * offline. A list with none refuses.
  */
+export function ktxContainerCandidates(
+    baseUrl: string,
+    listed: readonly string[],
+    fail: (message: string) => never,
+): string[] {
+    const urls = compressedTextureUrls(baseUrl, listed);
+    if (urls.length === 0)
+        fail(
+            `A reached loadKtxTexture2D lists no native-supported block-compression suffix ` +
+                `(${listed.join(", ")}); only BC and ASTC containers are supported, ` +
+                "and uncompressed fallback is not represented.",
+        );
+    return urls;
+}
+
+/**
+ * A compressed texture's load from its packaged containers: one, or the
+ * candidates the device selects among; `invertY` the texture object's.
+ */
+export function compressedTextureLoadCpp(
+    engine: string,
+    paths: readonly string[],
+    invertY: boolean,
+): string {
+    return (
+        `bbl::${paths.length === 1 ? "load_compressed_texture" : "load_compressed_texture_variants"}(${engine}, ` +
+        `${paths.length === 1 ? paths[0] : `{${paths.join(", ")}}`}, ` +
+        `${invertY ? "true" : "false"})`
+    );
+}
+
+/** The containers `loadKtxTexture2D(engine, baseUrl, suffixes)` fetches (`ktxContainerCandidates`). */
 function ktxContainerUrls(
     context: AssetIntrinsicContext,
     call: ts.CallExpression,
@@ -389,25 +426,14 @@ function ktxContainerUrls(
 ): string[] {
     const suffixes = context.unwrap(argumentAt(call, 2));
     if (!ts.isArrayLiteralExpression(suffixes)) {
-        context.fail(
-            argumentAt(call, 2),
-            "A reached loadKtxTexture2D takes its suffixes as an array " +
-                "literal so generation can package the supported candidates.",
-        );
+        context.fail(argumentAt(call, 2), KTX_SUFFIXES_LITERAL);
     }
     const listed = suffixes.elements.map((element) =>
         context.compileStringLiteral(element),
     );
-    const urls = compressedTextureUrls(baseUrl, listed);
-    if (urls.length === 0) {
-        context.fail(
-            argumentAt(call, 2),
-            `A reached loadKtxTexture2D lists no native-supported block-compression suffix ` +
-                `(${listed.join(", ")}); only BC and ASTC containers are supported, ` +
-                "and uncompressed fallback is not represented.",
-        );
-    }
-    return urls;
+    return ktxContainerCandidates(baseUrl, listed, (message) =>
+        context.fail(argumentAt(call, 2), message),
+    );
 }
 
 export function compileAssetIntrinsic(
@@ -1255,10 +1281,7 @@ function compileLoadKtxTexture2D(
         // separates these two loaders (`uploadCompressed` leaves it
         // unset, `basis-loader.ts` sets it).
         textureObjectInvertY: basis,
-        cpp:
-            `bbl::${assets.length === 1 ? "load_compressed_texture" : "load_compressed_texture_variants"}(${engine.cpp}, ` +
-            `${assets.length === 1 ? paths[0] : `{${paths.join(", ")}}`}, ` +
-            `${basis ? "true" : "false"})`,
+        cpp: compressedTextureLoadCpp(engine.cpp, paths, basis),
         textureFile: {},
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
@@ -1311,30 +1334,41 @@ function compileLoadSkybox(
     context.expectArgumentCount(call, 3, 4);
     const scene = context.compileValue(argumentAt(call, 0));
     context.expectKind(scene, "scene", argumentAt(call, 0));
-    const baseUrl = context.compileStringLiteral(argumentAt(call, 1));
-    const extension = context.compileStringLiteral(argumentAt(call, 2));
-    // Pinned loadCubeTexture face suffix order: layers 0-5.
-    const faceAssets = ["_px", "_nx", "_py", "_ny", "_pz", "_nz"].map(
-        (suffix) =>
-            context.assetRegistry.registerAsset(
-                `${baseUrl}${suffix}${extension}`,
-                "texture",
-            ),
+    const faces = imageSkyboxFacesCpp(
+        context.assetRegistry,
+        context.compileStringLiteral(argumentAt(call, 1)),
+        context.compileStringLiteral(argumentAt(call, 2)),
     );
     const size = call.arguments[3]
         ? context.compileNumber(call.arguments[3], "double")
-        : "100.0";
-    context.reachFeature("background:image-skybox", call);
+        : undefined;
+    const operation = ENGINE_OPERATIONS.loadSkybox;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::load_image_skybox(${scene.cpp}, ` +
-            `std::array<std::string, 6>{` +
-            faceAssets
-                .map((asset) => `${assetPathCpp(asset.output)}`)
-                .join(", ") +
-            `}, ${size})`,
+        cpp: operation.spell(scene.cpp, [scene.cpp, faces, undefined, size]),
     };
+}
+
+/**
+ * `loadSkybox`'s six faces, `<base><suffix><extension>` in the pinned
+ * `loadCubeTexture`'s layer order, each registered as the package's asset.
+ */
+export function imageSkyboxFacesCpp(
+    assetRegistry: Pick<AssetRegistry, "registerAsset">,
+    baseUrl: string,
+    extension: string,
+): string {
+    const faces = ["_px", "_nx", "_py", "_ny", "_pz", "_nz"].map((suffix) =>
+        assetPathCpp(
+            assetRegistry.registerAsset(
+                `${baseUrl}${suffix}${extension}`,
+                "texture",
+            ).output,
+        ),
+    );
+    return `std::array<std::string, 6>{${faces.join(", ")}}`;
 }
 
 function compileLoadEnvironment(
@@ -1386,21 +1420,15 @@ function compileAddDdsEnvironmentBackground(
     context.expectArgumentCount(call, 2, 2);
     const scene = context.compileValue(argumentAt(call, 0));
     context.expectKind(scene, "scene", argumentAt(call, 0));
-    const options =
+    const options = ddsEnvironmentBackgroundOptionsCpp(
+        context.assetRegistry,
         context.intrinsicOptions.compileDdsEnvironmentBackgroundOptions(
             argumentAt(call, 1),
-        );
-    const groundAsset = context.assetRegistry.registerAsset(
-        options.groundTextureUrl,
-        "texture",
+        ),
     );
-    const skyboxAsset = context.assetRegistry.registerAsset(
-        options.skyboxUrl,
-        "texture",
-    );
-    context.reachFeature("background:dds-environment", call);
-    context.reachFeature("background:ground", call);
-    context.reachFeature("background:skybox", call);
+    const operation = ENGINE_OPERATIONS.addDdsEnvironmentBackground;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     if (scene.sceneEnvironmentState!.rotationSet) {
         context.fail(
             call,
@@ -1410,14 +1438,34 @@ function compileAddDdsEnvironmentBackground(
     writable(scene.sceneEnvironmentState!).hasTexturedSkybox = true;
     return {
         kind: "void",
-        cpp:
-            `bbl::add_dds_environment_background(${scene.cpp}, ` +
-            `bbl::DdsEnvironmentBackgroundOptions{` +
-            `${assetPathCpp(groundAsset.output)}, ` +
-            `${assetPathCpp(skyboxAsset.output)}, ` +
-            `${options.skyboxSize}, ` +
-            `${options.enableNoise ? "true" : "false"}})`,
+        cpp: operation.spell(scene.cpp, [scene.cpp, options]),
     };
+}
+
+/**
+ * `addDdsEnvironmentBackground`'s options as the native call takes them:
+ * its two textures registered as the package's assets, the skybox size
+ * (C++) and the noise flag.
+ */
+export function ddsEnvironmentBackgroundOptionsCpp(
+    assetRegistry: Pick<AssetRegistry, "registerAsset">,
+    options: {
+        readonly groundTextureUrl: string;
+        readonly skyboxUrl: string;
+        readonly skyboxSize: string;
+        readonly enableNoise: boolean;
+    },
+): string {
+    const ground = assetRegistry.registerAsset(
+        options.groundTextureUrl,
+        "texture",
+    );
+    const skybox = assetRegistry.registerAsset(options.skyboxUrl, "texture");
+    return (
+        `bbl::DdsEnvironmentBackgroundOptions{` +
+        `${assetPathCpp(ground.output)}, ${assetPathCpp(skybox.output)}, ` +
+        `${options.skyboxSize}, ${options.enableNoise ? "true" : "false"}}`
+    );
 }
 
 function compileLoadDdsEnvironment(

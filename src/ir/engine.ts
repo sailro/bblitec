@@ -1,5 +1,8 @@
 import ts from "typescript";
-import { engineOperation } from "../engine-operations.js";
+import {
+    engineOperation,
+    PINNED_SUBPATH_OPERATIONS,
+} from "../engine-operations.js";
 import { moduleRelativeUrl } from "../compiler/deployment.js";
 import {
     isImportMetaUrlSyntax,
@@ -227,6 +230,11 @@ const localInitializers = new WeakMap<IrLocal, IrExpression>();
 export function localInitializer(local: IrLocal): IrExpression | undefined {
     return localInitializers.get(local);
 }
+const loopIterables = new WeakMap<IrLocal, IrExpression>();
+/** What a `for...of` local the program never reassigns takes each value of (`loopIterables`). */
+export function loopIterable(local: IrLocal): IrExpression | undefined {
+    return loopIterables.get(local);
+}
 /** The pin's `wgsl` tag, through the package entry or its own module. */
 const PINNED_WGSL_TAG: readonly string[] = [
     `${PINNED_PACKAGE}#wgsl`,
@@ -346,6 +354,11 @@ function recordLocalInitializers(program: IrProgram): void {
                         statement.local,
                         statement.initializer,
                     );
+                else if (
+                    statement.kind === "for-of" &&
+                    !statement.local.reassigned
+                )
+                    loopIterables.set(statement.local, statement.iterable);
             },
         );
     for (const [local, count] of propertyReads) {
@@ -885,12 +898,19 @@ export function knownArgument(parameter: IrLocal): IrExpression | undefined {
     }
 }
 
-/** The pinned export an engine call calls (`createSphere`), or undefined for any other expression. */
+/**
+ * The pinned export an engine call calls (`createSphere`): the package
+ * entry's, or a subpath module's the operations table names
+ * (`PINNED_SUBPATH_OPERATIONS`); undefined for any other expression.
+ */
 export function engineCallName(expression: IrExpression): string | undefined {
     if (expression.kind !== "call" || expression.callee.kind !== "intrinsic")
         return undefined;
     const [module, name] = expression.callee.name.split("#");
-    return module === PINNED_PACKAGE ? name : undefined;
+    return module === PINNED_PACKAGE ||
+        PINNED_SUBPATH_OPERATIONS.has(expression.callee.name)
+        ? name
+        : undefined;
 }
 
 /** The pinned export an engine constant reads (`spriteBlendAlpha`), or undefined for any other expression. */

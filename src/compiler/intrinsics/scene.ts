@@ -477,17 +477,17 @@ export function compileSceneIntrinsic(
         }
 
         case "enableMirroredMeshes": {
-            // src/mesh/enable-mirrored-meshes.ts: the opt-in that reaches
-            // the winding resolution through a dynamic import, so a scene
-            // that never calls it composes none of it. Awaited upstream
-            // because that import is; the awaited value is void.
+            // src/mesh/enable-mirrored-meshes.ts: a scene that never calls
+            // it composes none of the winding resolution.
             context.expectArgumentCount(call, 1, 1);
             const scene = context.compileValue(argumentAt(call, 0));
             context.expectKind(scene, "scene", argumentAt(call, 0));
-            context.reachFeature("mesh:mirrored", call);
+            const operation = ENGINE_OPERATIONS.enableMirroredMeshes;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp: `bbl::enable_mirrored_meshes(${scene.cpp})`,
+                cpp: operation.spell(scene.cpp, [scene.cpp]),
                 ...(scene.engineCpp ? { engineCpp: scene.engineCpp } : {}),
             };
         }

@@ -38,7 +38,6 @@ import {
     isSubtreeNodeKind,
     subtreeVisibleCpp,
     effectRendererOptionsCpp,
-    recordMeshMaterial,
     shaderUniformSlotWriteCpp,
     uniformComponentsFromBag,
     shaderMaterialCreationCpp,
@@ -63,6 +62,7 @@ import {
     engineConstantName,
     generationDocument,
     localInitializer,
+    loopIterable,
     rewriteBlocks,
     withUnrolledCounter,
     reachedFunctions,
@@ -79,8 +79,13 @@ import type { EntryOptions } from "../compiler/entry-options.js";
 import {
     BABYLON_LOAD_OPTIONS,
     BABYLON_LOAD_OPTIONS_REFUSAL,
+    compressedTextureLoadCpp,
     defaultTexture2DLoadSettings,
+    ddsEnvironmentBackgroundOptionsCpp,
     environmentLoad,
+    KTX_SUFFIXES_LITERAL,
+    ktxContainerCandidates,
+    imageSkyboxFacesCpp,
     NO_ENVIRONMENT_OPTIONS,
     registerBabylonLoad,
     registerGltfContainer,
@@ -106,17 +111,26 @@ import {
     physicsShapeParametersCpp,
     SHAPE_PARAMETERS,
 } from "../physics-shape-parameters.js";
-import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import {
+    DDS_ENVIRONMENT_BACKGROUND_OPTIONS,
+    ENVIRONMENT_OPTION_NAMES,
+} from "../compiler/intrinsics/asset-options.js";
+import {
+    FRAME_GRAPH_TRANSMISSION,
+    frameGraphTransmissionStore,
     GLTF_GROUP_SPEED_RATIO_FEATURES,
+    materialFieldHolds,
     materialValueFamily,
     recordMaterialDraw,
     recordMaterialFieldStore,
+    recordMeshMaterialStore,
     recordReceiveShadowsStore,
+    materialRecordField,
+    materialRecordProperties,
+    materialTypeFamily,
     standardDiffuseTexture,
-    standardMaterialRecordField,
-    standardMaterialRecordProperties,
 } from "../compiler/assignments.js";
+import { carriedMaterialFacts } from "../compiler/properties.js";
 import { blendStateOf } from "../compiler/blend-state.js";
 import {
     ENGINE_OPTIONS,
@@ -147,6 +161,28 @@ import {
 import { keepsShaderCreations } from "../compiler/shader-derivations.js";
 import { shaderVariantFacts } from "../compiler/values/model.js";
 import {
+    booleanOptions,
+    GRID_MATERIAL_OPTIONS_REFUSAL,
+    numberOptions,
+    reachFoldedGridMaterial,
+    tripleOptions,
+} from "../compiler/grid-material.js";
+import { gridUniformWritesCpp } from "../compiler/intrinsics/material.js";
+import {
+    checkLineSystemPermutation,
+    checkLineThinInstanceFlags,
+    LINE_SYSTEM_OPTIONS,
+    LINE_SYSTEM_SHAPE,
+    lineRowsCpp,
+    lineSystemCreationCpp,
+} from "../compiler/intrinsics/line.js";
+import {
+    lineMaterialPermutation,
+    reachLineMaterialProgram,
+    type ReachedLineMaterial,
+} from "../compiler/line-material.js";
+import {
+    blendDescriptorFeature,
     blendModeCpp,
     pinnedDefaultBlendCpp,
     spriteDepthMode,
@@ -192,6 +228,7 @@ import {
     renderTargetDepthFormat,
     renderTargetOptionsCpp,
 } from "../compiler/render-target-options.js";
+import { parseBlendExport } from "../lowering/pinned-blend-table.js";
 import { pinnedDepthClearValue } from "../lowering/pinned-depth-state.js";
 import { sharedPinnedContext } from "../lowering/context.js";
 import {
@@ -306,8 +343,16 @@ type Reached =
     /** A shadow generator, by its record (`SceneManifest.recordShadowGenerator`). */
     | { readonly kind: "shadow-generator"; readonly index: number }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
+    /**
+     * A scene's meshes, a run-time list, and one of them: a mesh no scene
+     * record names, whose material is a loaded asset's
+     * (`carriedMaterialFacts`).
+     */
+    | { readonly kind: "runtime-meshes" }
+    | { readonly kind: "runtime-mesh" }
     | { readonly kind: "material"; readonly value: Value }
-    | { readonly kind: "asset" }
+    /** A loaded container: a glTF one's packaged asset, whose generation facts the program's calls record. */
+    | { readonly kind: "asset"; readonly asset?: CompileAsset }
     | {
           readonly kind: "texture";
           readonly storage: "file" | "pixels" | "render";
@@ -1189,7 +1234,7 @@ export function engineReach(
                 const { value, url } = knownString(call, 1, name);
                 const { asset } = registerGltfContainer(gltf, call.node, url);
                 prepared.set(value, assetPathCpp(asset.output));
-                return { kind: "asset" };
+                return { kind: "asset", asset };
             }
             case "loadBabylon": {
                 const { value, url } = knownString(call, 1, name);
@@ -1899,7 +1944,9 @@ export function engineReach(
                         call.node,
                         `${name} without options is not reached yet.`,
                     );
-                prepared.set(options, billboardSystemOptions(options, name));
+                const { cpp, feature } = billboardSystemOptions(options, name);
+                prepared.set(options, cpp);
+                if (feature) reachFeature(feature, options.node);
                 sceneManifest.recordPlainSpriteProgram("billboard");
                 return undefined;
             }
@@ -1934,6 +1981,230 @@ export function engineReach(
                     ),
                 );
                 return { kind: "texture", storage: "file" };
+            }
+            // The candidate containers, each packaged, as the entry
+            // compiler reads its suffixes (`ktxContainerCandidates`).
+            case "loadKtxTexture2D": {
+                const { url } = knownString(call, 1, name);
+                const suffixes = argument(call, 2);
+                const list = suffixes && unview(suffixes);
+                if (list?.kind !== "array")
+                    return refuse(
+                        suffixes?.node ?? call.node,
+                        KTX_SUFFIXES_LITERAL,
+                    );
+                const listed = list.elements.map((element) => {
+                    const suffix = element.spread
+                        ? UNKNOWN_AT_GENERATION
+                        : generationValue(element.value);
+                    return typeof suffix === "string"
+                        ? suffix
+                        : refuse(element.value.node, KTX_SUFFIXES_LITERAL);
+                });
+                const paths = ktxContainerCandidates(url, listed, (message) =>
+                    refuse(list.node, message),
+                ).map((candidate) =>
+                    assetPathCpp(
+                        assetRegistry.registerAsset(candidate, "texture")
+                            .output,
+                    ),
+                );
+                preparedCalls.set(call, (engine) =>
+                    compressedTextureLoadCpp(engine, paths, false),
+                );
+                return { kind: "texture", storage: "file" };
+            }
+            // A line system of polylines generation knows, drawn by the line
+            // variant its flags settle.
+            case "createLineSystem": {
+                const options = argument(call, 1);
+                if (!options || unview(options).kind !== "object")
+                    return refuse(
+                        call.node,
+                        "createLineSystem's options are an object literal here.",
+                    );
+                const system = lineSystemOptions(options);
+                checkLineThinInstanceFlags(
+                    system.flags.useThinInstances,
+                    system.flags.useThinInstanceColors,
+                    (message) => refuse(options.node, message),
+                );
+                const context = { sceneManifest, fail: refuse };
+                const variant = reachLineMaterialProgram(
+                    context,
+                    call.node,
+                    system.flags,
+                );
+                sceneManifest.recordSceneMaterialSlot();
+                checkLineSystemPermutation(
+                    lineMaterialPermutation(context, variant.name, call.node),
+                    system.colors !== undefined,
+                    (message) => refuse(options.node, message),
+                );
+                const sceneMeshIndex = sceneManifest.recordSceneMesh(
+                    "from-data",
+                    {
+                        hasUv2: false,
+                        hasTangents: false,
+                        hasColors: system.colors !== undefined,
+                    },
+                );
+                preparedCalls.set(call, (_engine, [engine]) => {
+                    const owner =
+                        engine?.cpp ??
+                        refuse(call.node, "createLineSystem takes its engine.");
+                    return lineSystemCreationCpp(
+                        owner,
+                        stringLiteral(system.name),
+                        lineRowsCpp("bbl::Vec3", system.lines),
+                        system.colors &&
+                            lineRowsCpp("bbl::Vec4", system.colors),
+                        `bbl::create_shader_material(${owner}, ${variant.id}u)`,
+                    );
+                });
+                return { kind: "mesh", sceneMeshIndex };
+            }
+            // The pin's grid, folded from options generation knows.
+            case "createGridMaterial": {
+                const options = argument(call, 0);
+                const slot = sceneManifest.recordSceneMaterialSlot();
+                const grid = reachFoldedGridMaterial(
+                    { sceneManifest, fail: refuse },
+                    call.node,
+                    options ? gridOptions(options) : {},
+                );
+                preparedCalls.set(call, (engine) => {
+                    const creation = sceneMaterialCreationCpp(
+                        engine,
+                        slot,
+                        shaderMaterialCreationCpp(engine, `${grid.id}u`, false),
+                        atRunTime,
+                    );
+                    const writes = gridUniformWritesCpp(
+                        engine,
+                        "material",
+                        grid,
+                    );
+                    return writes.length === 0
+                        ? creation
+                        : `[&]() { const auto material = ${creation}; ${writes.map((write) => `${write};`).join(" ")} return material; }()`;
+                });
+                return {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        ...shaderVariantFacts([grid.name]),
+                        ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
+                    },
+                };
+            }
+            // A container's variant, folded to one selection for the whole
+            // run (`selectGltfVariant`); the call is erased.
+            case "selectVariant": {
+                const [container] = args;
+                if (
+                    container?.kind !== "asset" ||
+                    container.asset?.kind !== "gltf"
+                )
+                    return refuse(
+                        call.node,
+                        "selectVariant requires the container a glTF load returned.",
+                    );
+                if (atRunTime)
+                    refuse(
+                        call.node,
+                        "selectVariant out of run order is not reached yet: generation folds it to one selection for the whole run.",
+                    );
+                const { url } = knownString(call, 1, name);
+                assetRegistry.selectGltfVariant(
+                    container.asset,
+                    url,
+                    call.node,
+                );
+                generated.add(call);
+                return undefined;
+            }
+            // An image skybox's six faces from a base URL and an extension
+            // generation knows.
+            case "loadSkybox": {
+                const { value, url: base } = knownString(call, 1, name);
+                const { url: extension } = knownString(call, 2, name);
+                prepared.set(
+                    value,
+                    imageSkyboxFacesCpp(assetRegistry, base, extension),
+                );
+                return undefined;
+            }
+            // Its options, each a value generation knows, as the entry
+            // compiler reads them; the rotation it refuses after is not
+            // reached by the IR (setEnvironmentRotation refuses).
+            case "addDdsEnvironmentBackground": {
+                const options = argument(call, 1);
+                const object = options && unview(options);
+                if (!options || object?.kind !== "object")
+                    return refuse(
+                        call.node,
+                        "addDdsEnvironmentBackground's options are an object literal here.",
+                    );
+                const names: readonly string[] =
+                    DDS_ENVIRONMENT_BACKGROUND_OPTIONS.names;
+                if (
+                    object.layout.fields.some(
+                        (field) => !names.includes(field.name),
+                    )
+                )
+                    refuse(
+                        options.node,
+                        DDS_ENVIRONMENT_BACKGROUND_OPTIONS.refusal,
+                    );
+                const known = (name: string) => {
+                    const field = objectField(options, name);
+                    return field && generationValue(field);
+                };
+                const text = (name: string): string => {
+                    const value = known(name);
+                    return typeof value === "string"
+                        ? value
+                        : refuse(
+                              options.node,
+                              value === undefined
+                                  ? DDS_ENVIRONMENT_BACKGROUND_OPTIONS.required(
+                                        name,
+                                    )
+                                  : `addDdsEnvironmentBackground's ${name} is a string generation knows here.`,
+                          );
+                };
+                const size = known("skyboxSize");
+                const noise = known("enableNoise");
+                if (noise !== undefined && typeof noise !== "boolean")
+                    refuse(
+                        options.node,
+                        "addDdsEnvironmentBackground's enableNoise is a boolean generation knows here.",
+                    );
+                prepared.set(
+                    options,
+                    ddsEnvironmentBackgroundOptionsCpp(assetRegistry, {
+                        groundTextureUrl: text("groundTextureUrl"),
+                        skyboxUrl: text("skyboxUrl"),
+                        skyboxSize:
+                            typeof size === "number"
+                                ? doubleLiteral(size)
+                                : refuse(
+                                      options.node,
+                                      size === undefined
+                                          ? DDS_ENVIRONMENT_BACKGROUND_OPTIONS.required(
+                                                "skyboxSize",
+                                            )
+                                          : "addDdsEnvironmentBackground's skyboxSize is a number generation knows here.",
+                                  ),
+                        enableNoise:
+                            typeof noise === "boolean"
+                                ? noise
+                                : DDS_ENVIRONMENT_BACKGROUND_OPTIONS.enableNoise,
+                    }),
+                );
+                return undefined;
             }
             case "loadEnvironment": {
                 const { value, url } = knownString(call, 1, name);
@@ -1970,6 +2241,47 @@ export function engineReach(
         }
     };
 
+    /** The frame graph's transmission stores (`frameGraphTransmissionStore`), each the `getFrameGraph` call it spells as. */
+    const transmissionStores = new Map<IrExpression, IrExpression>();
+    /**
+     * `getFrameGraph(scene)._tasks[i]._config.transmission = { copyCount: 1 }`:
+     * the scene's transmission opt-in (`FRAME_GRAPH_TRANSMISSION`), which
+     * the store becomes (`eraseGenerated`), its `getFrameGraph` call
+     * spelling it whole.
+     */
+    const frameGraphTransmission = (store: IrExpression): void => {
+        if (store.kind !== "assign" || store.target.kind !== "property")
+            return refuse(store.node, "A frame-graph transmission store.");
+        let at = unview(store.target.object);
+        while (at.kind === "property" || at.kind === "element")
+            at = unview(at.object);
+        const call = at;
+        const [scene] = call.kind === "call" ? call.arguments : [];
+        if (engineCallName(call) !== "getFrameGraph" || !scene)
+            return refuse(
+                store.node,
+                "A frame-graph transmission store reads getFrameGraph's own task.",
+            );
+        if (unview(store.value).kind !== "object")
+            refuse(store.value.node, FRAME_GRAPH_TRANSMISSION.options);
+        const copyCount = objectField(store.value, "copyCount");
+        if (!copyCount || generationValue(copyCount) !== 1)
+            refuse(store.value.node, FRAME_GRAPH_TRANSMISSION.copyCount);
+        if (expression(scene.value)?.kind !== "scene")
+            refuse(
+                scene.value.node,
+                "getFrameGraph takes a scene the engine reach knows.",
+            );
+        for (const feature of FRAME_GRAPH_TRANSMISSION.features)
+            reachFeature(feature, store.node);
+        preparedCalls.set(call, (_engine, [owner]) =>
+            FRAME_GRAPH_TRANSMISSION.cpp(
+                owner?.cpp ??
+                    refuse(store.node, "getFrameGraph takes its scene."),
+            ),
+        );
+        transmissionStores.set(store, call);
+    };
     /** A store to an engine object's property; `plain` for `=`, not a compound one. */
     const store = (
         owner: Reached | undefined,
@@ -1979,22 +2291,26 @@ export function engineReach(
         stored: IrExpression,
         plain: boolean,
     ): void => {
-        // A material's record field store: a Standard one
-        // (`standardMaterialRecordField`) is the Standard family's member,
-        // and what the store changes of composition is recorded as the
-        // entry compiler records it.
+        // A material's record field store: one family's member
+        // (`materialRecordField`) on a material of that family, and what
+        // the store changes of composition is recorded as the entry
+        // compiler records it.
         if (
             owner?.kind === "material" &&
             (MATERIAL_COMPOSITION_STORES.includes(name) ||
-                standardMaterialRecordField(name))
+                materialRecordField(name))
         ) {
+            const field = materialRecordField(name);
             if (
-                standardMaterialRecordField(name) &&
-                owner.value.standardMaterial !== true
+                field &&
+                !materialFieldHolds(
+                    field.family,
+                    materialValueFamily(owner.value),
+                )
             )
                 refuse(
                     node,
-                    `A store to '${name}' requires a Standard material the engine reach knows.`,
+                    `A store to '${name}' requires a ${MATERIAL_FAMILY_NAMES[field.family]} material the engine reach knows.`,
                 );
             const known = plain ? generationValue(stored) : undefined;
             recordMaterialFieldStore(
@@ -2085,17 +2401,24 @@ export function engineReach(
             return;
         }
         if (
-            owner?.kind === "mesh" &&
-            name === "material" &&
-            value?.kind === "material"
-        )
-            recordMeshMaterial(
-                sceneManifest,
-                owner.sceneMeshIndex,
+            (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
+            name === "material"
+        ) {
+            if (value?.kind !== "material")
+                refuse(node, "A mesh material the engine reach does not know.");
+            recordMeshMaterialStore(
+                { sceneManifest },
+                owner.kind === "mesh"
+                    ? { sceneMeshIndex: owner.sceneMeshIndex }
+                    : {},
                 value.value,
+                (reason) => refuse(node, reason),
             );
-        else if (owner?.kind === "mesh" && name === "material")
-            refuse(node, "A mesh material the engine reach does not know.");
+        } else if (owner?.kind === "runtime-mesh")
+            refuse(
+                node,
+                `A store to the property ${name} of a scene's mesh at run time is not reached yet.`,
+            );
     };
 
     /**
@@ -2119,15 +2442,29 @@ export function engineReach(
             ? { kind: "particle-systems", set: owner.set }
             : owner?.kind === "light" && name === "shadowGenerator"
               ? lightShadowGenerator(owner.value)
-              : owner?.kind === "render-target-texture"
-                ? renderTargetTextureMember(owner, name)
-                : owner?.kind !== "scene"
-                  ? undefined
-                  : name === "camera"
-                    ? owner.camera
-                    : name === "imageProcessing"
-                      ? { kind: "image-processing" }
-                      : undefined;
+              : owner?.kind === "runtime-mesh" && name === "material"
+                ? {
+                      kind: "material",
+                      value: {
+                          kind: "material",
+                          cpp: "",
+                          ...carriedMaterialFacts({ kind: "mesh", cpp: "" }),
+                      },
+                  }
+                : owner?.kind === "render-target-texture"
+                  ? renderTargetTextureMember(owner, name)
+                  : owner?.kind !== "scene"
+                    ? undefined
+                    : name === "camera"
+                      ? owner.camera
+                      : name === "imageProcessing"
+                        ? { kind: "image-processing" }
+                        : name === "meshes"
+                          ? { kind: "runtime-meshes" }
+                          : undefined;
+    /** What the reach knows of an element of what it reached, at a run-time index. */
+    const elementOf = (owner: Reached | undefined): Reached | undefined =>
+        owner?.kind === "runtime-meshes" ? { kind: "runtime-mesh" } : undefined;
     const expression = (
         value: IrExpression,
         awaited = false,
@@ -2239,9 +2576,23 @@ export function engineReach(
                     };
                 return owner?.kind === "tuple" && typeof index === "number"
                     ? owner.values[index]
-                    : undefined;
+                    : elementOf(owner);
             }
             case "assign": {
+                if (
+                    ts.isBinaryExpression(value.node) &&
+                    frameGraphTransmissionStore(
+                        {
+                            unwrap: unwrapExpression,
+                            importedName: (node) =>
+                                moduleReferences.symbols.importedName(node),
+                        },
+                        value.node,
+                    )
+                ) {
+                    frameGraphTransmission(value);
+                    return undefined;
+                }
                 // `Math.random = <arrow>`: a frozen bake's seed, which
                 // generation runs before the steps after it; any other
                 // store of it is emission's to refuse.
@@ -2403,6 +2754,9 @@ export function engineReach(
             rewriteBlocks(fn.body, (each) => {
                 if (each.kind === "expression") {
                     if (generated.has(each.value)) return null;
+                    const transmission = transmissionStores.get(each.value);
+                    if (transmission)
+                        return { kind: "expression", value: transmission };
                     const rebuilt = standIn(each.value);
                     return rebuilt && { kind: "expression", value: rebuilt };
                 }
@@ -2595,6 +2949,13 @@ export function engineReach(
         const sites = bindings.get(fn) ?? [];
         sites.push([...args]);
         bindings.set(fn, sites);
+        return runtimeReturn(fn);
+    };
+    /** The functions whose `runtimeReturn` is being answered, which answer none inside it. */
+    const returning = new Set<IrFunction>();
+    /** What a program function's one `return` reached at run time (`runtimeValue`). */
+    const runtimeReturn = (fn: IrFunction): Reached | undefined => {
+        if (returning.has(fn)) return undefined;
         const returns: IrExpression[] = [];
         walker(
             () => undefined,
@@ -2604,7 +2965,13 @@ export function engineReach(
             },
         ).block(fn.body);
         const [returned] = returns;
-        return returns.length === 1 ? runtimeValue(returned) : undefined;
+        if (returns.length !== 1) return undefined;
+        returning.add(fn);
+        try {
+            return runtimeValue(returned);
+        } finally {
+            returning.delete(fn);
+        }
     };
     /**
      * A function walked out of run order, once: each parameter but a rest
@@ -2682,7 +3049,8 @@ export function engineReach(
     /**
      * What the reach knows of a value out of run order: what run order
      * bound to a local never reassigned, else what the engine operation it
-     * was declared with reached (`constructAt`).
+     * was declared with reached (`constructAt`), or what a program
+     * function running engine operations returns (`runtimeReturn`).
      */
     const runtimeValue = (
         value: IrExpression | undefined,
@@ -2690,13 +3058,21 @@ export function engineReach(
         const read = value && unview(value);
         if (!read) return undefined;
         if (read.kind === "await") return runtimeValue(read.value);
-        if (read.kind === "local")
-            return read.local.reassigned
-                ? undefined
+        if (read.kind === "local") {
+            if (read.local.reassigned) return undefined;
+            const iterable = loopIterable(read.local);
+            return iterable
+                ? elementOf(runtimeValue(iterable))
                 : (values.get(read.local) ??
                       runtimeValue(localInitializer(read.local)));
+        }
         if (read.kind === "property")
             return member(runtimeValue(read.object), read.name);
+        if (read.kind === "element")
+            return elementOf(runtimeValue(read.object));
+        const called = programCallee(read);
+        if (called && engineFunctions.running.has(called))
+            return runtimeReturn(called);
         const name = engineCallName(read);
         return name === undefined ? undefined : constructAt(name, read);
     };
@@ -2766,6 +3142,23 @@ export function engineReach(
                 )
                     return;
                 const owner = runtimeValue(stored.target.object);
+                // A record field that composes nothing, on a material whose
+                // type view proves its family (`materialTypeFamily`, the
+                // entry compiler's): one store at run time, nothing recorded.
+                const field = !owner && materialRecordField(stored.target.name);
+                if (
+                    field &&
+                    !MATERIAL_COMPOSITION_STORES.includes(stored.target.name) &&
+                    materialFieldHolds(
+                        field.family,
+                        materialTypeFamily(
+                            checker.getNonNullableType(
+                                stored.target.object.type,
+                            ),
+                        ),
+                    )
+                )
+                    return;
                 if (!owner || stored.target.name === "camera")
                     refuse(
                         stored.node,
@@ -3081,15 +3474,20 @@ function sprite2DLayerOptions(value: IrExpression): {
 
 /**
  * A sprite or billboard factory's options: a `blendMode` naming one of
- * the pin's `family` descriptor exports, and the `names` options as
- * values generation knows; any other option refuses.
+ * the pin's `family` descriptor exports, with the feature it reaches
+ * (`blendDescriptorFeature`), and the `names` options as values
+ * generation knows; any other option refuses.
  */
 function spriteFactoryOptions(
     value: IrExpression,
     operation: string,
     family: "sprite" | "billboard",
     names: readonly string[],
-): { known: Record<string, GenerationValue>; blend?: string } {
+): {
+    known: Record<string, GenerationValue>;
+    blend?: string;
+    feature?: Feature;
+} {
     const site = value.node;
     const object = unview(value);
     if (object.kind !== "object")
@@ -3099,18 +3497,20 @@ function spriteFactoryOptions(
         );
     const fail = (message: string): never => refuse(site, message);
     let blend: string | undefined;
+    let feature: Feature | undefined;
     const known: Record<string, GenerationValue> = {};
     for (const [index, field] of object.layout.fields.entries()) {
         const part = object.fields[index];
         if (!part) continue;
         if (field.name === "blendMode") {
             const name = engineConstantName(part);
-            blend =
-                name === undefined
-                    ? fail(
-                          `${operation}'s blendMode names a pinned descriptor here.`,
-                      )
-                    : blendModeCpp(family, name, fail);
+            if (name === undefined)
+                return fail(
+                    `${operation}'s blendMode names a pinned descriptor here.`,
+                );
+            blend = blendModeCpp(family, name, fail);
+            const named = parseBlendExport(name);
+            feature = named && blendDescriptorFeature(named);
             continue;
         }
         if (!names.includes(field.name))
@@ -3122,20 +3522,25 @@ function spriteFactoryOptions(
             );
         known[field.name] = knownPart;
     }
-    return { known, ...(blend === undefined ? {} : { blend }) };
+    return {
+        known,
+        ...(blend === undefined ? {} : { blend }),
+        ...(feature === undefined ? {} : { feature }),
+    };
 }
 
 /**
  * A billboard system factory's options struct from options generation
- * knows, over the pin's defaults; a custom shader refuses.
+ * knows, over the pin's defaults, and the feature its blend mode reaches;
+ * a custom shader refuses.
  */
 function billboardSystemOptions(
     value: IrExpression,
     operation: string,
-): string {
+): { readonly cpp: string; readonly feature?: Feature } {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
-    const { known, blend } = spriteFactoryOptions(
+    const { known, blend, feature } = spriteFactoryOptions(
         value,
         operation,
         "billboard",
@@ -3151,7 +3556,7 @@ function billboardSystemOptions(
     const visible = known.visible;
     if (visible !== undefined && typeof visible !== "boolean")
         fail(`${operation}'s visible takes a boolean.`);
-    return billboardSystemOptionsCpp({
+    const cpp = billboardSystemOptionsCpp({
         ...number("capacity"),
         blend:
             blend ??
@@ -3168,6 +3573,7 @@ function billboardSystemOptions(
         textures: "{}",
         textureNames: "{}",
     });
+    return feature === undefined ? { cpp } : { cpp, feature };
 }
 
 /**
@@ -4042,6 +4448,179 @@ function engineOptions(options: IrExpression): {
     };
 }
 
+/**
+ * `createLineSystem`'s options, an object literal generation knows: its
+ * mesh name, its rows of `{ x, y, z }` points and of `{ r, g, b, a }`
+ * colours (one per point, as the pin checks), and its material's flags
+ * through the pin's defaults (`lineMaterialFlags`'); a supplied
+ * `material` is not reached yet.
+ */
+function lineSystemOptions(options: IrExpression): {
+    readonly name: string;
+    readonly lines: number[][][];
+    readonly colors?: number[][][];
+    readonly flags: ReachedLineMaterial & {
+        useThinInstances: boolean;
+        useThinInstanceColors: boolean;
+    };
+} {
+    const object = unview(options);
+    const names: readonly string[] = LINE_SYSTEM_OPTIONS;
+    if (
+        object.kind !== "object" ||
+        object.layout.fields.some((field) => !names.includes(field.name))
+    )
+        return refuse(options.node, LINE_SYSTEM_SHAPE.supported);
+    if (objectField(options, "material"))
+        refuse(
+            options.node,
+            "A line system given a material is not reached yet.",
+        );
+    const document = (name: string) => {
+        const field = objectField(options, name);
+        return field ? generationDocument(field) : undefined;
+    };
+    const rows = (
+        name: string,
+        lanes: readonly string[],
+    ): number[][][] | undefined => {
+        const value = document(name);
+        if (value === undefined) return undefined;
+        const read = (
+            value === UNKNOWN_AT_GENERATION ? undefined : knownList(value)
+        )?.map((row) =>
+            knownList(row)?.map((point) => recordLanes(point, lanes)),
+        );
+        if (
+            !read ||
+            !read.every(
+                (row): row is number[][] =>
+                    row !== undefined &&
+                    row.every((point) => point !== undefined),
+            )
+        )
+            return refuse(
+                options.node,
+                `createLineSystem's ${name} are rows of { ${lanes.join(", ")} } generation knows here.`,
+            );
+        return read;
+    };
+    const lines =
+        rows("lines", ["x", "y", "z"]) ??
+        refuse(options.node, LINE_SYSTEM_SHAPE.missing);
+    const colors = rows("colors", ["r", "g", "b", "a"]);
+    if (colors) {
+        if (colors.length !== lines.length)
+            refuse(
+                options.node,
+                "Line system data requires one color row per line.",
+            );
+        if (colors.some((row, index) => row.length !== lines[index]!.length))
+            refuse(
+                options.node,
+                "Line system data requires one color per point.",
+            );
+    }
+    const flag = (name: string, fallback: boolean): boolean => {
+        const value = document(name);
+        if (value === undefined) return fallback;
+        return typeof value === "boolean"
+            ? value
+            : refuse(
+                  options.node,
+                  `createLineSystem's ${name} is a boolean generation knows here.`,
+              );
+    };
+    const name = document("name");
+    if (name !== undefined && typeof name !== "string")
+        refuse(
+            options.node,
+            "createLineSystem's name is a string generation knows here.",
+        );
+    const color = document("color");
+    const colorLanes =
+        color === undefined
+            ? undefined
+            : recordLanes(color, ["r", "g", "b", "a"]);
+    if (color !== undefined && !(colorLanes && isRgba(colorLanes)))
+        refuse(
+            options.node,
+            "createLineSystem's color is an { r, g, b, a } generation knows here.",
+        );
+    return {
+        name: typeof name === "string" ? name : LINE_SYSTEM_SHAPE.name,
+        lines,
+        ...(colors ? { colors } : {}),
+        flags: {
+            // createLineSystem infers the vertex-colour fork from the
+            // geometry rather than taking it as an option.
+            useVertexColor: colors !== undefined,
+            useVertexAlpha: flag("useVertexAlpha", true),
+            useThinInstances: flag("useThinInstances", false),
+            useThinInstanceColors: flag("useThinInstanceColors", false),
+            ...(colorLanes && isRgba(colorLanes) ? { color: colorLanes } : {}),
+        },
+    };
+}
+
+/** A record's numbers at `lanes`, in order, where generation knows each; undefined otherwise. */
+function recordLanes(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    lanes: readonly string[],
+): number[] | undefined {
+    if (value === UNKNOWN_AT_GENERATION || !isKnownRecord(value))
+        return undefined;
+    const numbers = lanes
+        .map((lane) => value[lane])
+        .filter((lane): lane is number => typeof lane === "number");
+    return numbers.length === lanes.length ? numbers : undefined;
+}
+
+function isRgba(lanes: number[]): lanes is [number, number, number, number] {
+    return lanes.length === 4;
+}
+
+/**
+ * `createGridMaterial`'s options, an object literal of values generation
+ * knows, as the pinned factory takes them: its name, its numbers, its
+ * flags and its three-lane values (`reachGridMaterial`'s).
+ */
+function gridOptions(options: IrExpression): Record<string, unknown> {
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "createGridMaterial's options are an object literal here.",
+        );
+    const read: Record<string, unknown> = {};
+    for (const field of object.layout.fields) {
+        const at = objectField(options, field.name);
+        const value = at ? generationValue(at) : undefined;
+        const site = at?.node ?? options.node;
+        const kind =
+            field.name === "name"
+                ? "string"
+                : (numberOptions as readonly string[]).includes(field.name)
+                  ? "number"
+                  : (booleanOptions as readonly string[]).includes(field.name)
+                    ? "boolean"
+                    : (tripleOptions as readonly string[]).includes(field.name)
+                      ? "triple"
+                      : refuse(options.node, GRID_MATERIAL_OPTIONS_REFUSAL);
+        const lanes =
+            kind === "triple" && value !== UNKNOWN_AT_GENERATION
+                ? numberLanes(value, 3)
+                : undefined;
+        if (kind === "triple" ? !lanes : typeof value !== kind)
+            refuse(
+                site,
+                `GridMaterial option '${field.name}' is a ${kind === "triple" ? "three-number array" : kind} generation knows here.`,
+            );
+        read[field.name] = lanes ?? value;
+    }
+    return read;
+}
+
 /** A prepared call's operand `index` as emission spells it; a call that passes none refuses. */
 function spelledOperand(
     call: IrExpression,
@@ -4406,6 +4985,13 @@ function renderTargetTextureMember(
           : undefined;
 }
 
+/** How a refusal names the families of a material record field. */
+const MATERIAL_FAMILY_NAMES = {
+    standard: "Standard",
+    pbr: "PBR",
+    "standard-or-pbr": "Standard or PBR",
+} as const;
+
 /** A material's record fields whose stores composition records (`recordMaterialFieldStore`). */
 const MATERIAL_COMPOSITION_STORES: readonly string[] = [
     "alpha",
@@ -4415,7 +5001,7 @@ const MATERIAL_COMPOSITION_STORES: readonly string[] = [
 
 /** The engine object properties whose stores the reach records (`store`). */
 const RECORDED_STORES: readonly string[] = [
-    ...standardMaterialRecordProperties(),
+    ...materialRecordProperties(),
     "diffuseTexture",
     "camera",
     "material",

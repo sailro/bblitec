@@ -1556,6 +1556,15 @@ function shadowGeneratorFactory(name: string): EngineOperation {
     };
 }
 
+/**
+ * The pinned subpath modules' exports that are engine operations, by their
+ * qualified name (`<module>#<export>`): the package entry's are the
+ * table's by their export name alone.
+ */
+export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
+    "src/material/pbr/background-dds-environment.ts#addDdsEnvironmentBackground",
+]);
+
 /** The engine operations by pinned export name (`createSphere`). */
 export const ENGINE_OPERATIONS = operations({
     /**
@@ -1690,6 +1699,110 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [{ kind: "absorbed" }, handle("billboard-system")],
         required: 2,
         spell: () => "",
+        synchronous: true,
+    },
+    /**
+     * A line system: its polylines flattened by the generated flatten into a
+     * mesh made from data, drawn by the line variant its flags settle; the
+     * engine reach spells it whole (`lineSystemCreationCpp`).
+     */
+    createLineSystem: {
+        features: [
+            "mesh:lines",
+            "material:shader",
+            "renderer:scene",
+            "mesh:from-data",
+        ],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [, creation]) => creation ?? "",
+        result: "mesh",
+        synchronous: true,
+    },
+    /**
+     * The pin's grid, a ShaderMaterial generation folds from its options
+     * (`reachFoldedGridMaterial`): the engine reach spells its creation
+     * and its uniform writes whole (`gridUniformWritesCpp`).
+     */
+    createGridMaterial: {
+        features: ["material:shader", "renderer:scene"],
+        parameters: [{ kind: "prepared" }],
+        required: 0,
+        spell: (_engine, [creation]) => creation ?? "",
+        result: "material",
+        synchronous: true,
+    },
+    /**
+     * An image skybox: its six faces from a base URL and an extension
+     * (`imageSkyboxFacesCpp`, the engine reach's to prepare, the extension
+     * with them), its size the pin's 100 where omitted.
+     */
+    loadSkybox: {
+        features: ["background:image-skybox"],
+        parameters: [
+            handle("scene"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [scene, faces, , size]) =>
+            `bbl::load_image_skybox(${scene}, ${faces}, ${size ?? "100.0"})`,
+        synchronous: true,
+    },
+    /**
+     * A glTF container's material variant, which generation folds to one
+     * selection for the whole run (`selectGltfVariant`): the engine reach
+     * erases the call, which spells nothing.
+     */
+    selectVariant: {
+        features: ["loader:gltf-variants"],
+        parameters: [handle("asset"), { kind: "absorbed" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    /**
+     * The two renderables `loadEnvironment`'s deferred builder can push,
+     * reached without it (src/material/pbr/background-dds-environment.ts);
+     * its options are the engine reach's to prepare
+     * (`ddsEnvironmentBackgroundOptionsCpp`).
+     */
+    addDdsEnvironmentBackground: {
+        features: [
+            "background:dds-environment",
+            "background:ground",
+            "background:skybox",
+        ],
+        parameters: [handle("scene"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [scene, options]) =>
+            `bbl::add_dds_environment_background(${scene}, ${options})`,
+        synchronous: true,
+    },
+    /**
+     * A scene's frame graph, which a native scene copy carries (its task
+     * list included); the engine reach spells its transmission store whole
+     * (`FRAME_GRAPH_TRANSMISSION`).
+     */
+    getFrameGraph: {
+        features: [],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) => scene ?? "",
+        result: "frame-graph",
+        synchronous: true,
+    },
+    /**
+     * The opt-in that reaches the pin's winding resolution through a
+     * dynamic import, awaited upstream because that import is: the awaited
+     * value is void.
+     */
+    enableMirroredMeshes: {
+        features: ["mesh:mirrored"],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) => `bbl::enable_mirrored_meshes(${scene})`,
         synchronous: true,
     },
     /**
@@ -2381,6 +2494,19 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [scene, options]) =>
             `bbl::load_environment(${scene}, bbl::EnvironmentOptions{${options}})`,
+        synchronous: true,
+    },
+    /** Its candidate containers are the engine reach's (`compressedTextureLoadCpp`). */
+    loadKtxTexture2D: {
+        features: ["texture:compressed"],
+        parameters: [
+            handle("engine"),
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+        ],
+        required: 3,
+        spell: () => "",
+        result: "texture",
         synchronous: true,
     },
     /** The file, sampler and upload flags are `texture2DLoadSpelling`'s. */

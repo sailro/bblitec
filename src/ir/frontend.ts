@@ -4,6 +4,7 @@ import {
     sourceFileNodes,
 } from "../compiler/analysis-walk.js";
 import { isStaticMember } from "../compiler/class-members.js";
+import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import { nativeModuleUrl } from "../compiler/deployment.js";
 import { isImportMetaUrlSyntax } from "../compiler/module-relative-assets.js";
 import {
@@ -75,6 +76,7 @@ import {
     yieldDelegates,
     updateStep,
     variableKind,
+    wrappedParent,
     type ObjectMember,
     type PatternSlot,
 } from "../compiler/syntax.js";
@@ -2872,12 +2874,59 @@ class Frontend {
         // PAL, so the call reaches nothing and its value is undefined.
         if (this.physicsEngineModuleCall(node))
             return this.constant(node, undefined);
+        const lightPush = this.sceneLightPush(node, callee);
+        if (lightPush) return lightPush;
         const target = this.callee(node, callee);
         return this.at(node, {
             kind: "call",
             callee: target.callee,
             arguments: this.arguments(node.arguments),
             optional: target.optional,
+        });
+    }
+
+    /**
+     * `scene.lights.push(light)`, which is what the pin's `addToScene`
+     * does with a light (the entry compiler's `compileSceneLightPush`):
+     * that engine call, the push's length unread; undefined for another
+     * call.
+     */
+    private sceneLightPush(
+        node: ts.CallExpression,
+        callee: ts.Expression,
+    ): IrExpression | undefined {
+        if (
+            !ts.isPropertyAccessExpression(callee) ||
+            callee.name.text !== "push"
+        )
+            return undefined;
+        const lights = unwrapExpression(callee.expression);
+        if (
+            !ts.isPropertyAccessExpression(lights) ||
+            lights.name.text !== "lights" ||
+            pinnedHandleKind(
+                this.checker.getTypeAtLocation(lights.expression),
+            ) !== "scene"
+        )
+            return undefined;
+        if (callee.questionDotToken || lights.questionDotToken)
+            this.fail(node, "an optional push to a scene's lights");
+        if (node.arguments.length !== 1)
+            this.fail(
+                node,
+                "a push to a scene's lights of other than one light",
+            );
+        if (!ts.isExpressionStatement(wrappedParent(node)))
+            this.fail(node, "a push to a scene's lights whose length is read");
+        return this.at(node, {
+            kind: "call",
+            callee: {
+                kind: "intrinsic",
+                name: `${PINNED_PACKAGE}#addToScene`,
+                optional: false,
+            },
+            arguments: this.arguments([lights.expression, ...node.arguments]),
+            optional: false,
         });
     }
 

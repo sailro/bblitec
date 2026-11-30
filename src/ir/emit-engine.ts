@@ -33,8 +33,10 @@ import {
     materialColorArrayCpp,
     receiveShadowsStoreCpp,
     recordNameStoreCpp,
+    SCENE_LIGHT_LIST_CLEAR_ONLY,
+    sceneLightListClearCpp,
     standardDiffuseTexture,
-    standardMaterialRecordField,
+    materialRecordField,
     storedDiffuseOperand,
 } from "../compiler/assignments.js";
 import {
@@ -187,6 +189,14 @@ export interface EngineOperand {
     readonly asBoolean?: () => string;
     /** The operand as a `double`, converted from the form it is held in (a number a value holds, checked). */
     readonly asNumber?: () => string;
+    /**
+     * An object's or an array's fields at run time (a name is a property,
+     * a number an element), each ToNumber; undefined where reading the
+     * operand more than once runs code (`hasEffects`).
+     */
+    readonly numberFields?: (
+        keys: readonly (string | number)[],
+    ) => readonly string[] | undefined;
     /**
      * The operand as the handle of `kind`, which the place it goes to
      * fixes: a value held dynamically unboxed, checked to be one (a
@@ -612,29 +622,59 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     colorArray,
                     options.engine,
                     object.cpp,
-                    `bbl::js::Array<double>{${knownNumbers(
+                    `bbl::js::Array<double>{${numberListLanes(
                         value,
                         colorArray.channels,
                         name,
-                    )
-                        .map(doubleLiteral)
-                        .join(", ")}}`,
+                    ).join(", ")}}`,
                 );
-            // A Standard material's boolean or colour record field
-            // (`standardMaterialRecordField`, the entry compiler's table).
+            // A material family's boolean, colour or number record field
+            // (`materialRecordField`, the entry compiler's table; the
+            // engine reach checked the family).
             const recordField =
                 object.handle === "material"
-                    ? standardMaterialRecordField(name)
+                    ? materialRecordField(name)
                     : undefined;
             if (recordField) {
+                const record = recordAt(
+                    `${options.engine}.${recordField.collection}`,
+                    object.cpp,
+                );
+                // A field pair: one store per lane, at the field's width.
+                if (typeof recordField.field !== "string") {
+                    const float = recordField.precision === "float";
+                    const lanes = numberListLanes(
+                        value,
+                        recordField.field.length,
+                        name,
+                    );
+                    return recordField.field
+                        .map(
+                            (field, index) =>
+                                `${record}.${field} = ${float ? `static_cast<float>(${lanes[index]!})` : lanes[index]!};`,
+                        )
+                        .join(" ");
+                }
                 const known = generationValue(value.expression);
+                if (recordField.value === "number") {
+                    const number = spellArgument(
+                        { kind: "number", precision: "double" },
+                        value,
+                        name,
+                    );
+                    return `${record}.${recordField.field} = ${recordField.precision === "float" ? `static_cast<float>(${number})` : number};`;
+                }
                 const spelled =
                     recordField.value === "color3"
                         ? spellArgument({ kind: "color3" }, value, name)
                         : typeof known === "boolean"
                           ? String(known)
-                          : value.cpp;
-                return `${recordAt(`${options.engine}.${recordField.collection}`, object.cpp)}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
+                          : (value.asBoolean?.() ??
+                            refuse(
+                                node,
+                                `A ${name} value not held as a boolean is not spelled yet.`,
+                            ));
+                return `${record}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
             }
             const location =
                 object.handle &&
@@ -750,6 +790,19 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ];
                 }
             }
+            // `scene.lights.length = 0`, by the entry compiler's owner.
+            if (
+                object.handle === "scene" &&
+                vector === "lights" &&
+                component === "length"
+            ) {
+                if (
+                    operator !== undefined ||
+                    generationValue(value.expression) !== 0
+                )
+                    return refuse(node, SCENE_LIGHT_LIST_CLEAR_ONLY);
+                return [sceneLightListClearCpp(object.cpp)];
+            }
             return refuse(
                 node,
                 `A store to '${vector}.${component}' of an engine object (${object.handle ?? "value"}) is not spelled yet.`,
@@ -861,8 +914,6 @@ function spellArgument(
                     : Number.isFinite(value)
                       ? floatLiteral(value)
                       : `static_cast<float>(${doubleCpp(value)})`;
-            // One the program holds boxed (a destructured tuple's lane)
-            // converted, checked a number.
             const number = operand.asNumber?.() ?? operand.cpp;
             return parameter.precision === "float"
                 ? `static_cast<float>(${number})`
@@ -879,12 +930,6 @@ function spellArgument(
         }
         case "vec3":
         case "color3": {
-            const lanes = vectorLanes(generationValue(operand.expression));
-            if (!lanes)
-                return refuse(
-                    node,
-                    `${operation} takes a three-lane value generation knows here.`,
-                );
             const float =
                 parameter.kind === "color3" || parameter.precision === "float";
             const type =
@@ -893,7 +938,21 @@ function spellArgument(
                     : float
                       ? "bbl::Vec3"
                       : "bbl::Vec3d";
-            return `${type}{${lanes.map((lane) => (float ? floatLiteral(lane) : doubleLiteral(lane))).join(", ")}}`;
+            // The lanes generation knows, else the operand's at run time.
+            const known = vectorLanes(generationValue(operand.expression));
+            const lanes =
+                known?.map((lane) =>
+                    float ? floatLiteral(lane) : doubleLiteral(lane),
+                ) ??
+                runtimeLanes(operand, 3, ["x", "y", "z"], operation)?.map(
+                    (lane) => (float ? `static_cast<float>(${lane})` : lane),
+                );
+            if (!lanes)
+                return refuse(
+                    node,
+                    `${operation} takes a three-lane value: one generation knows, a literal, or one whose type proves its lanes.`,
+                );
+            return `${type}{${lanes.join(", ")}}`;
         }
         case "bag":
             return parameter.spell(spelledField(operand, operation));
@@ -1060,28 +1119,68 @@ function colorLanes(
     return lanes.length === 4 && numbers.length === 4 ? numbers : undefined;
 }
 
-/** A list of `count` numbers generation knows; refuses another value. */
-function knownNumbers(
+/**
+ * A lane value's `count` lanes at run time, as doubles: an array
+ * literal's elements, an object literal's fields `names`, or the fields
+ * its type proves (`numberFields`): `names`, else a tuple's elements;
+ * undefined for another operand.
+ */
+function runtimeLanes(
+    operand: EngineOperand,
+    count: number,
+    names: readonly string[] | undefined,
+    operation: string,
+): readonly string[] | undefined {
+    const number = (lane: EngineOperand): string =>
+        spellArgument({ kind: "number", precision: "double" }, lane, operation);
+    const elements = operand.elements?.();
+    if (elements)
+        return elements.length === count ? elements.map(number) : undefined;
+    const type = operand.expression.type;
+    if (names && operand.field) {
+        const fields = names.map((name) => operand.field!(name));
+        return fields.every((field) => field !== undefined)
+            ? fields.map(number)
+            : undefined;
+    }
+    const indices = Array.from({ length: count }, (_, index) => index);
+    const keys = names?.every((name) => type.getProperty(name))
+        ? names
+        : indices.every((index) => type.getProperty(String(index)))
+          ? indices
+          : undefined;
+    return keys && operand.numberFields?.(keys);
+}
+
+/**
+ * A number list's `count` lanes (a colour array, a record field pair):
+ * the numbers generation knows, else the value's at run time
+ * (`runtimeLanes`); refuses another value.
+ */
+function numberListLanes(
     operand: EngineOperand,
     count: number,
     property: string,
-): readonly number[] {
-    const value = generationValue(operand.expression);
+): readonly string[] {
+    const known = generationValue(operand.expression);
     if (
-        value !== UNKNOWN_AT_GENERATION &&
-        value !== null &&
-        typeof value === "object" &&
-        isLaneList(value) &&
-        value.length === count
+        known !== UNKNOWN_AT_GENERATION &&
+        known !== null &&
+        typeof known === "object" &&
+        isLaneList(known) &&
+        known.length === count
     ) {
-        const numbers = value.filter(
+        const numbers = known.filter(
             (lane): lane is number => typeof lane === "number",
         );
-        if (numbers.length === count) return numbers;
+        if (numbers.length === count) return numbers.map(doubleLiteral);
     }
-    return refuse(
-        operand.expression.node,
-        `${property} takes a list of ${count} numbers generation knows here.`,
+    return (
+        runtimeLanes(operand, count, undefined, property) ??
+        refuse(
+            operand.expression.node,
+            `${property} takes a list of ${count} numbers: one generation knows, an array literal, or a tuple.`,
+        )
     );
 }
 

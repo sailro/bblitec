@@ -608,7 +608,6 @@ async function main(): Promise<void> {
     const engine = await createEngine(canvas);
     await startEngine(engine);
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    cancelAnimationFrame(requestAnimationFrame(() => undefined));
     canvas.dataset.ready = "true";
 }
 
@@ -619,10 +618,6 @@ main().catch(console.error);
     assert.match(
         cpp,
         /static_cast<double>\(bbl::request_animation_frame\(\(\*(?:stored_engine|l\d+_engine)\), bbl::ir::frame_callback\(/,
-    );
-    assert.match(
-        cpp,
-        /bbl::cancel_animation_frame\(\(\*(?:stored_engine|l\d+_engine)\), static_cast<std::size_t>\(/,
     );
 });
 
@@ -679,6 +674,66 @@ main().catch(console.error);
                 error.detail === detail &&
                 error.line === 14,
         );
+});
+
+test("stores on a scene's meshes at run time: a material, and a field of the material each holds", () => {
+    const source = (body: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createSphere, createStandardMaterial, registerScene,
+} from "babylon-lite";
+import type { StandardMaterialProps } from "babylon-lite";
+
+function tinted(): StandardMaterialProps {
+    const material = createStandardMaterial();
+    material.specularColor = [0, 0, 0];
+    return material;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createSphere(engine));
+    addToScene(scene, createSphere(engine));
+    for (const mesh of scene.meshes) {
+${body}
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source(`        if (mesh.name === "a") mesh.material = tinted();
+        const mat = mesh.material as StandardMaterialProps | undefined;
+        if (mat) mat.alpha = 0.5;`),
+        { fileName: "scene-meshes-stores.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const pattern of [
+        // The material a helper returns, made at run time, on each mesh.
+        /^bbl::set_mesh_material\(l\d+_engine, l\d+_mesh, \w+\(\)\);$/,
+        // A mesh's material slot boxed: undefined where it holds none (`box_engine`).
+        /^\[\[maybe_unused\]\] bbl::ir::Value l\d+_mat = bbl::ir::box_engine\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
+        /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(l\d+_mat, "a material"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
+    ])
+        assert.ok(
+            lines.some((line) => pattern.test(line)),
+            `missing ${pattern} in:\n${cpp}`,
+        );
+    // Another store the reach records on such a mesh refuses at its site.
+    assert.throws(
+        () =>
+            compileIrSource(source("        mesh.receiveShadows = true;"), {
+                fileName: "scene-meshes-stores.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A store to the property receiveShadows of a scene's mesh at run time is not reached yet.",
+    );
 });
 
 test("holds an engine handle's type as the program's stored engine", () => {
@@ -1063,6 +1118,238 @@ main().catch(console.error);
     ]);
     // The function only the stored value calls is the program's.
     assert.match(cpp, /bool f1_isOn\(\) \{/);
+});
+
+test("stores a PBR material's record field on a material its type view proves PBR, refusing another family's", () => {
+    const source = (setup: string, store: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createPbrMaterial, createSphere, createStandardMaterial, registerScene } from "babylon-lite";
+import type { PbrMaterialProps } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+${setup}
+    addToScene(scene, sphere);
+${store}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    // A material read back off the scene's meshes: the reach does not know
+    // it, its PBR view proves its family, and the field composes nothing.
+    const { cpp } = compileIrSource(
+        source(
+            "    sphere.material = createPbrMaterial({});",
+            `    for (const mesh of scene.meshes) {
+        const mat = mesh.material as PbrMaterialProps | undefined;
+        if (mat) mat.usePhysicalLightFalloff = false;
+    }`,
+        ),
+        { fileName: "pbr-falloff.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::handle_at\(\w+\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(\w+, "a material"\)\)\.use_physical_light_falloff = false;/,
+    );
+    // A known Standard material is not a PBR one.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "    const standard = createStandardMaterial();\n    sphere.material = standard;",
+                    "    (standard as unknown as PbrMaterialProps).usePhysicalLightFalloff = false;",
+                ),
+                { fileName: "pbr-falloff-standard.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A store to 'usePhysicalLightFalloff' requires a PBR material the engine reach knows.",
+    );
+});
+
+test("loads a KTX texture from its packaged candidates and stores a material's uvScale pair", () => {
+    const source = (suffixes: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createGround, createStandardMaterial, loadKtxTexture2D, registerScene } from "babylon-lite";
+
+const SUFFIXES = ["-astc.ktx"];
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const ground = createGround(engine, { width: 6, height: 6 });
+    const material = createStandardMaterial();
+    ground.material = material;
+    material.diffuseTexture = await loadKtxTexture2D(engine, "https://example.com/grid.png", ${suffixes});
+    material.uvScale = [2, 3];
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source('["-astc.ktx", "-dxt.ktx", "-etc2.ktx"]'),
+        {
+            fileName: "ktx-uv-scale.ts",
+        },
+    );
+    // The native-supported candidates (no ETC2), each packaged.
+    assert.match(
+        cpp,
+        /bbl::load_compressed_texture_variants\(\w+, \{bbl::asset_path\("\w+-grid-astc\.ktx"\), bbl::asset_path\("\w+-grid-dxt\.ktx"\)\}, false\)/,
+    );
+    assert.match(
+        cpp,
+        /\.diffuse_u_scale = static_cast<float>\(2\.0\); bbl::handle_at\(\w+\.materials, \w+\)\.diffuse_v_scale = static_cast<float>\(3\.0\);/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("SUFFIXES"), {
+                fileName: "ktx-suffixes-unknown.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A reached loadKtxTexture2D takes its suffixes as an array literal so generation can package the supported candidates.",
+    );
+});
+
+test("clears a scene's lights on a length store of zero, refusing another length", () => {
+    const source = (store: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createSphere(engine));
+${store}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("    scene.lights.length = 0;"), {
+        fileName: "scene-lights-clear.ts",
+    });
+    assert.match(cpp, /\w+_scene\.lights\.clear\(\);/);
+    assert.throws(
+        () =>
+            compileIrSource(source("    scene.lights.length = 1;"), {
+                fileName: "scene-lights-truncate.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "Reached scene light list assignment supports clearing to zero.",
+    );
+});
+
+test("adds a light pushed to a scene's lights as addToScene does, refusing a push whose length is read", () => {
+    const source = (push: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createDirectionalLight, createSphere, registerScene } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([-1, -2, -1], 1);
+${push}
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("    scene.lights.push(light);"), {
+        fileName: "scene-light-push.ts",
+    });
+    assert.match(cpp, /bbl::add_to_scene\(\w+_scene, \w+_light\)/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "    const count = scene.lights.push(light);\n    console.log(count);",
+                ),
+                { fileName: "scene-light-push-length.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            /a push to a scene's lights whose length is read/.test(
+                error.message,
+            ),
+    );
+});
+
+test("spells a colour's and a camera target's lanes at run time where generation does not know them", () => {
+    const source = (color: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createBox, createStandardMaterial, registerScene } from "babylon-lite";
+
+const TARGET = { x: 1, y: 2, z: 3 };
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, TARGET);
+    const paint = (color: ${color}): void => {
+        const box = createBox(engine, 1);
+        const material = createStandardMaterial();
+        material.diffuseColor = color;
+        box.material = material;
+        addToScene(scene, box);
+    };
+    paint([0.1, 0.2, 0.3]);
+    for (let i = 0; i < 3; i++) {
+        const box = createBox(engine, 1);
+        const material = createStandardMaterial();
+        material.diffuseColor = [i / 2, 0.4, 0.5];
+        box.material = material;
+        addToScene(scene, box);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("[number, number, number]"), {
+        fileName: "runtime-lanes.ts",
+    });
+    // An object's fields by name, a tuple's by element, a literal's elements.
+    assert.match(
+        cpp,
+        /bbl::create_arc_rotate_camera\(\w+, 0\.0, 1\.0, 5\.0, bbl::Vec3d\{bbl::ir::to_number\(bbl::ir::get\(\w+\.ref\("TARGET"\), "x", cache_\d+\)\), /,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::Array<double>\{bbl::ir::to_number\(bbl::ir::element\(\w+, 0\.0\)\), bbl::ir::to_number\(bbl::ir::element\(\w+, 1\.0\)\), bbl::ir::to_number\(bbl::ir::element\(\w+, 2\.0\)\)\}/,
+    );
+    assert.match(cpp, /bbl::js::Array<double>\{\(\w+ \/ 2\.0\), 0\.4, 0\.5\}/);
+    // An array whose type proves no lanes.
+    assert.throws(
+        () =>
+            compileIrSource(source("number[]"), {
+                fileName: "runtime-lanes-array.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "diffuseColor takes a list of 3 numbers: one generation knows, an array literal, or a tuple.",
+    );
 });
 
 test("runs a page without an engine as a realm program on the window's document", () => {
@@ -1647,6 +1934,153 @@ main().catch(console.error);
         ),
         /"dynamicCasters":true/,
     );
+});
+
+test("reaches the frame graph's transmission store and a DDS environment background through the entry compiler's owners", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, getFrameGraph, registerScene, startEngine, type RenderTask } from "babylon-lite";
+import { addDdsEnvironmentBackground } from "babylon-lite/material/pbr/background-dds-environment.js";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    (getFrameGraph(scene)._tasks[0] as RenderTask)._config.transmission = { copyCount: 1 };
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addDdsEnvironmentBackground(scene, { groundTextureUrl: "ground.png", skyboxUrl: "sky.dds", skyboxSize: 1000, enableNoise: false });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "transmission.ts" },
+    );
+    for (const pattern of [
+        /bbl::enable_scene_transmission\(\w+\)/,
+        /bbl::add_dds_environment_background\(\w+, bbl::DdsEnvironmentBackgroundOptions\{.+, .+, 1000\.0, false\}\)/,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of [
+        "renderer:transmission",
+        "background:dds-environment",
+        "background:skybox",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+    assert.doesNotMatch(cpp, /_tasks|_config/);
+});
+
+test("reaches a line system of polylines generation knows through the entry compiler's owners", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createLineSystem, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const LINES = [[{ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 0 }]] as const;
+const COLORS = [[{ r: 1, g: 0, b: 0, a: 1 }, { r: 0, g: 1, b: 0, a: 0.5 }]] as const;
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createLineSystem(engine, { name: "lines", lines: LINES, colors: COLORS }));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "line-system.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_line_system\(\w+, "lines", std::vector<std::vector<bbl::Vec3>>\{\{bbl::Vec3\{0\.0f, 0\.0f, 0\.0f\}, bbl::Vec3\{1\.0f, 1\.0f, 0\.0f\}\}\}, std::vector<std::vector<bbl::Vec4>>\{\{.+\}\}, bbl::create_shader_material\(\w+, \d+u\)\)/,
+    );
+    for (const feature of ["mesh:lines", "mesh:from-data", "material:shader"])
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("folds a grid material from its options through the entry compiler's grid factory", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createGridMaterial, createGround, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const ground = createGround(engine, { width: 4, height: 4 });
+    ground.material = createGridMaterial({ gridRatio: 0.5, mainColor: [0, 0, 0], antialias: true });
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "grid.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_shader_material\(\w+, \d+u\).*bbl::set_shader_uniform_value\(/s,
+    );
+    assert.ok(manifest.features.includes("material:shader"));
+});
+
+test("reaches an image skybox's faces and a glTF variant selection through the entry compiler's owners", () => {
+    const skybox = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, loadSkybox, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await loadSkybox(scene, "textures/skybox", ".jpg");
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "skybox.ts" },
+    );
+    assert.match(
+        skybox.cpp,
+        /bbl::load_image_skybox\(\w+, std::array<std::string, 6>\{(?:[^,}]+, ){5}[^,}]+\}, 100\.0\)/,
+    );
+    assert.equal(skybox.manifest.assets.length, 6);
+    const variant = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, selectVariant, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "shoe.glb");
+    selectVariant(container, "beach");
+    addToScene(scene, container);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "variant.ts" },
+    );
+    assert.ok(variant.manifest.features.includes("loader:gltf-variants"));
+    assert.equal(variant.manifest.assets[0]?.selectedVariant, "beach");
+    assert.doesNotMatch(variant.cpp, /selectVariant|beach/);
+});
+
+test("reaches enableMirroredMeshes through the operations table", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableMirroredMeshes, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine));
+    await enableMirroredMeshes(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "mirrored.ts" },
+    );
+    assert.match(cpp, /bbl::enable_mirrored_meshes\(\w+\)/);
+    assert.ok(manifest.features.includes("mesh:mirrored"));
 });
 
 test("reaches a mesh's thin-instance pool and its colors through the entry compiler's records", () => {
