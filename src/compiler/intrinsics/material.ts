@@ -1,6 +1,11 @@
 import {
     ENGINE_OPERATIONS,
     nodeMaterialCreation,
+    rememberedSceneMaterialCpp,
+    shaderMaterialCreationCpp,
+    shaderUniformByNameCpp,
+    shaderUniformSlotWriteCpp,
+    uniformLanesCpp,
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 import { creationSideTables } from "../shader-side-tables.js";
@@ -418,36 +423,15 @@ function compileShaderUniformWrite(
         uniform,
         "setUniformValue",
     );
-    const engine = context.requireEngine(material, call);
-    if (components.length > 4) {
-        const target =
-            material.sceneMaterialSlot === undefined
-                ? material.cpp
-                : `${engine}.scene_material_slots[${material.sceneMaterialSlot}u]`;
-        const guard =
-            material.sceneMaterialSlot === undefined
-                ? ""
-                : `if (${material.sceneMaterialSlot}u >= ${engine}.scene_material_slots.size() || ${target}.value == bbl::invalid_handle) return; `;
-        return {
-            kind: "void",
-            cpp: `([&]() { const std::array<float, ${components.length}> values{${components.join(", ")}}; ${guard}bbl::set_shader_uniform_values(${engine}, ${target}, ${offset}u, ${components.length}u, values.data()); }())`,
-        };
-    }
-    if (material.sceneMaterialSlot !== undefined) {
-        return {
-            kind: "void",
-            cpp:
-                `bbl::set_scene_shader_uniform_value(` +
-                `${engine}, ${material.sceneMaterialSlot}u, ${offset}u, ` +
-                `${components.join(", ")})`,
-        };
-    }
     return {
         kind: "void",
-        cpp:
-            `bbl::set_shader_uniform_value(` +
-            `${engine}, ${material.cpp}, ${offset}u, ` +
-            `${components.join(", ")})`,
+        cpp: shaderUniformSlotWriteCpp(
+            context.requireEngine(material, call),
+            material.cpp,
+            material.sceneMaterialSlot,
+            offset,
+            components,
+        ),
     };
 }
 
@@ -579,10 +563,11 @@ function compileDynamicShaderUniformWrite(
                   declaredNumeric(),
                   argumentAt(call, 2),
               );
-    context.reachFeature("material:shader", call);
+    for (const feature of ENGINE_OPERATIONS.setShaderUniform.features)
+        context.reachFeature(feature, call);
     const value = tuple
-        ? `std::array<double, ${tuple.length}>{${tuple
-              .map((element) =>
+        ? uniformLanesCpp(
+              tuple.map((element) =>
                   element.kind === "number"
                       ? element.cpp
                       : context.dataLowerer.compileKnownValueForSink(
@@ -590,12 +575,17 @@ function compileDynamicShaderUniformWrite(
                             number,
                             argumentAt(call, 2),
                         ),
-              )
-              .join(", ")}}`
+              ),
+          )
         : (converted ?? input.cpp);
     return {
         kind: "void",
-        cpp: `bbl::set_shader_uniform(${context.requireEngine(material, call)}, ${material.cpp}, ${name.cpp}, ${value})`,
+        cpp: shaderUniformByNameCpp(
+            context.requireEngine(material, call),
+            material.cpp,
+            name.cpp,
+            value,
+        ),
     };
 }
 
@@ -1168,8 +1158,8 @@ function shaderMaterialValue(
     const runtimeProfile = context.isRuntimeResourceConstruction();
     const engine = context.requireDefaultEngine(call);
     const { creation, programs, dynamicUniforms, facts } = compile(engine);
-    context.reachFeature("material:shader", call);
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS.createShaderMaterial.features)
+        context.reachFeature(feature, call);
     // A declared slot binds through the pin's checks whether or not
     // anything fills it.
     if (
@@ -1183,7 +1173,7 @@ function shaderMaterialValue(
     }
     let materialCpp = runtimeProfile
         ? creation
-        : `bbl::remember_scene_material(${engine}, ${materialSlot}u, ${creation})`;
+        : rememberedSceneMaterialCpp(engine, materialSlot, creation);
     if (dynamicUniforms?.length) {
         const material = context.allocateTemporaryCppName("shader_material");
         context.emit({
@@ -1246,13 +1236,12 @@ function compileShaderMaterialCreation(
                 variant.creation,
                 true,
             );
-        const created = `bbl::create_shader_material(${engine}, ${variant.id}u)`;
         return {
-            // The pin's `transmissive` option marks the renderables it
-            // builds, which a transmission grab then waits for.
-            creation: variant.transmissive
-                ? `bbl::mark_shader_material_transmissive(${engine}, ${created})`
-                : created,
+            creation: shaderMaterialCreationCpp(
+                engine,
+                `${variant.id}u`,
+                variant.transmissive,
+            ),
             programs: [variant.id],
             ...(variant.dynamicUniforms
                 ? { dynamicUniforms: variant.dynamicUniforms }
@@ -1284,7 +1273,7 @@ function compileDerivedShaderMaterialCreation(
             object,
         );
         return {
-            creation: `bbl::create_shader_material(${engine}, ${variantCpp})`,
+            creation: shaderMaterialCreationCpp(engine, variantCpp, false),
             programs: [...variants.values()].map(({ id }) => id),
             facts: shaderVariantFacts(
                 [...variants.values()].map(({ name }) => name),

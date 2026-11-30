@@ -23,6 +23,7 @@ import {
     uiAppendChildCpp,
     uiAppendTextCpp,
     uiCreateElementCpp,
+    uiDatasetAttribute,
     uiElementTagRefusal,
     uiSetAttributeCpp,
     uiSetDeclaredAttributeCpp,
@@ -6465,7 +6466,7 @@ export class UiProjection {
     ): void {
         if (property === "ready" && element.uiTag === "canvas")
             this.windowCanvasReadyGate = true;
-        const name = `data-${property.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+        const name = uiDatasetAttribute(property);
         this.context.reachJsData();
         const text =
             isStringValue(value) && !value.slotFoundCpp
@@ -6473,7 +6474,7 @@ export class UiProjection {
                 : `bbl::js::concat(${stringConcatPart(this.context, value, site)})`;
         this.context.emit({
             kind: "expression",
-            code: `bbl::ui_set_attribute(${this.context.requireEngine(element, site)}, ${element.cpp}, ${this.context.cppString(name)}, ${text});`,
+            code: `${uiSetAttributeCpp(this.context.requireEngine(element, site), element.cpp, this.context.cppString(name), text)};`,
         });
     }
 

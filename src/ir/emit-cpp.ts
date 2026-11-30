@@ -976,7 +976,12 @@ class ProgramEmitter {
                 );
             return this.engineOperand(argument.value, scope, bindings);
         });
-        const call = this.engine(node, scope).call(name, args, node);
+        const call = this.engine(node, scope).call(
+            name,
+            args,
+            node,
+            expression,
+        );
         if (!call)
             return refuseEngine(
                 node,
