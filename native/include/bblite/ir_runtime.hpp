@@ -2016,6 +2016,22 @@ inline bool internal_set(Object& target, std::string_view key, const Value& valu
 }
 } // namespace detail
 
+/**
+ * An engine operation's typed-array argument (`setEffectUniforms`'s
+ * Float32Array): the value's native `js::TypedArray<T>`, sharing its
+ * buffer; a TypeError naming `what` for another value, or a typed array of
+ * another element type.
+ */
+template <typename T>
+[[nodiscard]] js::TypedArray<T> typed_array(const Value& value, const char* what) {
+    if (const auto* reference = value.get_if<ObjectRef>())
+        if (const auto* numbers = detail::typed_numbers_of((**reference).internal))
+            if (const auto* typed = std::get_if<js::TypedArray<T>>(numbers))
+                return *typed;
+    throw js::NamedError("TypeError", std::string(what) + " takes a " +
+                                          std::string(detail::TypedClass<T>::table.name) + ".");
+}
+
 // ── iteration ─────────────────────────────────────────────────────────
 
 inline IteratorState::IteratorState(Value iterated, Kind iteration_kind)
