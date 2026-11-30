@@ -32,6 +32,11 @@ import {
     defaultRenderTaskFunction,
 } from "./compiler/default-render-task.js";
 import { nullablePhysicsLaneCpp } from "./physics-shape-parameters.js";
+import { SHADOW_GENERATOR_FACTORIES } from "./compiler/shadow-generator-factories.js";
+import {
+    postProcessComposite,
+    postProcessEffect,
+} from "./post-process-effects.js";
 import {
     pinnedMeshOptionDefault,
     pinnedParameterFlag,
@@ -52,6 +57,16 @@ import {
  */
 export interface SpelledField {
     readonly cpp: string;
+    /** The value as a `double`, converted from the form it is held in. */
+    readonly number?: () => string;
+    /** The value as a `bool`, converted from the form it is held in. */
+    readonly boolean?: () => string;
+    /** A native colour field the value reads (`scene.clearColor`), its location. */
+    readonly color4?: () => string | undefined;
+    /** An object's or an array's fields at run time, each ToNumber (`EngineOperand.numberFields`). */
+    readonly numberFields?: (
+        keys: readonly (string | number)[],
+    ) => readonly string[] | undefined;
     readonly elements?: () => readonly SpelledField[];
     /**
      * The first `count` elements of an array value as native doubles, the
@@ -1102,6 +1117,19 @@ export function shaderUniformByNameCpp(
 }
 
 /**
+ * `setShaderTexture` on a sampler `slot`: the Texture2D storage the stored
+ * setter binds, its file, pixels or render-target facade alike.
+ */
+export function shaderStoredTextureCpp(
+    engine: string,
+    material: string,
+    slot: string,
+    texture: string,
+): string {
+    return `bbl::set_shader_pixels_texture(${engine}, ${material}, ${slot}, ${texture})`;
+}
+
+/**
  * A uniform write to the slot generation resolved (`shaderUniformSlot`):
  * through the material's scene slot when it has one, guarded the way the
  * scene slot write is, else the material's own; more than four lanes go
@@ -1190,6 +1218,22 @@ export const EFFECT_CLEAR_COLOR_DEFAULT = "bbl::Color4{0.0f, 0.0f, 0.0f, 1.0f}";
 /** `bbl::EffectRendererOptions`: whether it clears (the pin's default is true) and to what. */
 export function effectRendererOptionsCpp(clear: string, color: string): string {
     return `bbl::EffectRendererOptions{${clear}, ${color}}`;
+}
+
+/**
+ * `createSceneContext`'s scene from its creation: the pin's
+ * `options?.defaultRenderTask !== false` (`known` where generation
+ * decides it) and the engine surface's sample count its default render
+ * task takes, configured unless both are the defaults.
+ */
+export function sceneContextCreationCpp(
+    creation: string,
+    defaultRenderTask: { readonly cpp: string; readonly known?: boolean },
+    samples: string,
+): string {
+    return defaultRenderTask.known === true && samples === "4u"
+        ? creation
+        : `bbl::configure_scene_render_defaults(${creation}, ${defaultRenderTask.cpp}, ${samples})`;
 }
 
 /** `registerScene(scene)`: the program's registration wrapper, which the entry defines. */
@@ -1295,8 +1339,8 @@ const gltfGroupOperation = (
 });
 
 /**
- * An operation generation consumes whole (a node-particle build or step):
- * its arguments absorbed, its call spelling nothing, which the engine
+ * An operation generation consumes whole (a node-particle build or step, a
+ * node material's block selection): its arguments absorbed, its call spelling nothing, which the engine
  * reach erases.
  */
 function generationStep(
@@ -1475,9 +1519,7 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
     return renderTaskOptionsCpp({
         name: field("name")?.cpp ?? '"render-task"',
         target,
-        clearColor: clearColor
-            ? spriteClearColorCpp((name) => clearColor.field?.(name)?.cpp)
-            : "std::nullopt",
+        clearColor: clearColor ? taskClearColorCpp(clearColor) : "std::nullopt",
         clear: field("clr")?.cpp ?? "true",
         camera: camera?.cpp ?? `${engineObjectCppType("camera")}{}`,
         hasCamera: camera !== undefined,
@@ -1486,6 +1528,22 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
         depth: "bbl::RenderTextureRef{}",
         resolve: "bbl::RenderTargetHandle{}",
     });
+}
+
+/**
+ * A task's clear colour: an object literal's channels, a native colour
+ * field (`scene.clearColor`), or a colour value's channels read at run
+ * time.
+ */
+function taskClearColorCpp(color: SpelledField): string {
+    if (color.field)
+        return spriteClearColorCpp((name) => color.field?.(name)?.cpp);
+    const native = color.color4?.();
+    if (native !== undefined) return native;
+    const lanes =
+        color.numberFields?.(["r", "g", "b", "a"]) ??
+        color.fail("A task's clear colour is an { r, g, b, a } colour here.");
+    return `bbl::Color4{${lanes.map((lane) => `static_cast<float>(${lane})`).join(", ")}}`;
 }
 
 /**
@@ -1522,6 +1580,25 @@ function sceneTaskAdd(atStart: boolean): EngineOperation {
             name: DEFAULT_RENDER_TASK_FUNCTION,
             lower: defaultRenderTaskFunction,
         },
+        synchronous: true,
+    };
+}
+
+/**
+ * A shadow generator factory of its row (`SHADOW_GENERATOR_FACTORIES`):
+ * the engine, the light, then the options struct the engine reach
+ * prepares from the row; a call records its generator.
+ */
+function shadowGeneratorFactory(name: string): EngineOperation {
+    const spec = SHADOW_GENERATOR_FACTORIES[name];
+    if (!spec) throw new Error(`${name} has no shadow generator row.`);
+    return {
+        features: spec.features,
+        parameters: [handle("engine"), handle("light"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [, light, options]) =>
+            `${spec.factory}(${engine}, ${light}, ${options})`,
+        result: "shadow-generator",
         synchronous: true,
     };
 }
@@ -1607,10 +1684,15 @@ export const ENGINE_OPERATIONS = operations({
         result: "engine",
         synchronous: true,
     },
+    /**
+     * The scene, configured where its default render task's choice or its
+     * engine's samples are not the defaults (`sceneContextCreationCpp`):
+     * the engine reach prepares its options.
+     */
     createSceneContext: {
         ordered: true,
         features: [],
-        parameters: [handle("engine")],
+        parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
         required: 1,
         spell: (_engine, [engine]) => `bbl::create_scene_context(${engine})`,
         result: "scene",
@@ -1761,6 +1843,19 @@ export const ENGINE_OPERATIONS = operations({
      * and its uniform writes whole (`gridUniformWritesCpp`).
      */
     createGridMaterial: {
+        features: ["material:shader", "renderer:scene"],
+        parameters: [{ kind: "prepared" }],
+        required: 0,
+        spell: (_engine, [creation]) => creation ?? "",
+        result: "material",
+        synchronous: true,
+    },
+    /**
+     * The pin's linear-depth ShaderMaterial, its program folded from the
+     * plane pair generation knows (`linearDepthPlanes`): the engine reach
+     * spells its creation whole.
+     */
+    createLinearDepthMaterial: {
         features: ["material:shader", "renderer:scene"],
         parameters: [{ kind: "prepared" }],
         required: 0,
@@ -2584,6 +2679,21 @@ export const ENGINE_OPERATIONS = operations({
      * options' graph, registered at generation, is the variant index
      * `nodeMaterialCreation` spells.
      */
+    /**
+     * The pin's per-mesh opacity, lowered whole (`lowering/mesh-opacity.ts`);
+     * composition decorates the targets a call can reach
+     * (`recordMeshOpacityTarget`).
+     */
+    setMeshOpacity: {
+        features: ["mesh:opacity"],
+        parameters: [handle("mesh"), { kind: "number", precision: "double" }],
+        required: 2,
+        spell: (engine, [mesh, opacity]) =>
+            `bbl::set_mesh_opacity(${engine}, ${mesh}, ${opacity})`,
+        synchronous: true,
+    },
+    /** Its selection the node material's emitters (`selectedBlockEmitters`). */
+    createNodeMaterialBlockLoader: generationStep(1),
     parseNodeMaterialFromSnippet: {
         features: ["material:node", "renderer:scene"],
         parameters: [
@@ -2760,6 +2870,24 @@ export const ENGINE_OPERATIONS = operations({
             ),
         synchronous: true,
     },
+    /**
+     * Its sampler by name: the slot the material's program declares it at
+     * where the engine reach knows the program and the name (prepared,
+     * `shaderTextureSlot`), else the pin's run-time lookup; its texture
+     * held as Texture2D storage, which the stored setter binds.
+     */
+    setShaderTexture: {
+        features: ["material:shader"],
+        parameters: [
+            handle("material"),
+            { kind: "bag", spell: (name) => name.cpp },
+            handle("texture"),
+        ],
+        required: 3,
+        spell: (engine, [material, name, texture]) =>
+            `[&](const bbl::MaterialHandle material) { ${shaderStoredTextureCpp(engine, "material", `bbl::shader_texture_slot_by_name(${engine}, material, ${name}, false)`, texture ?? "")}; }(${material})`,
+        synchronous: true,
+    },
     /** Its descriptor, which generation records, is prepared as its index (`recordEffect`). */
     createEffectWrapper: {
         features: ["effect:wrapper"],
@@ -2852,7 +2980,8 @@ export const ENGINE_OPERATIONS = operations({
     },
     /**
      * The props are the options struct `pbrMaterialOptionsCpp` spells from
-     * `decidePbrMaterialOptions`; their textures attach after creation
+     * `decidePbrMaterialOptions`, in the IR's engine reach's prepared call
+     * (`createdPbrMaterialCpp`); their textures attach after creation
      * (`pbrMaterialSettings`).
      */
     createPbrMaterial: {
@@ -2879,6 +3008,56 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [handle("scene")],
         required: 1,
         spell: (_engine, [scene]) => sceneRegistrationCpp(scene ?? ""),
+        synchronous: true,
+    },
+    createPcfSpotlightShadowGenerator: shadowGeneratorFactory(
+        "createPcfSpotlightShadowGenerator",
+    ),
+    createPcfDirectionalShadowGenerator: shadowGeneratorFactory(
+        "createPcfDirectionalShadowGenerator",
+    ),
+    createCsmDirectionalShadowGenerator: shadowGeneratorFactory(
+        "createCsmDirectionalShadowGenerator",
+    ),
+    createEsmDirectionalShadowGenerator: shadowGeneratorFactory(
+        "createEsmDirectionalShadowGenerator",
+    ),
+    /**
+     * The pin keeps the caster list as a lazy task input; what the call
+     * decides is which materials compose a no-colour view: the caster
+     * pass draws each mesh through its material's own one.
+     */
+    setShadowTaskCasterMeshes: {
+        features: ["material:no-color-view"],
+        parameters: [handle("shadow-generator"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [generator, casters]) =>
+            `bbl::set_shadow_task_caster_meshes(${engine}, ${generator}, ${casters})`,
+        synchronous: true,
+    },
+    /**
+     * `registerScene` plus the scene-owned `ShadowTask`, unshifted ahead
+     * of the render task the scene carries: a scene that reaches one has
+     * a frame graph, its default render task built first
+     * (`defaultRenderTaskFunction`), as `addTask` builds it.
+     */
+    registerSceneWithShadowSupport: {
+        ordered: true,
+        features: [
+            "shadow:task",
+            "frame-graph:resources",
+            "renderer:scene",
+            "renderer:geometry-output",
+            "frame-graph:target-disposal",
+        ],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) =>
+            `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); bbl::register_scene_with_shadow_support(default_scene); }(${scene})`,
+        native: {
+            name: DEFAULT_RENDER_TASK_FUNCTION,
+            lower: defaultRenderTaskFunction,
+        },
         synchronous: true,
     },
     startEngine: {
@@ -2910,9 +3089,72 @@ const operationsByName: ReadonlyMap<string, EngineOperation> = new Map(
     Object.entries(ENGINE_OPERATIONS),
 );
 
+/**
+ * `task.updateUniforms()` on a post-process pass or composite: the pin
+ * recomputes the pass's uniform block and uploads it; native marks the
+ * record so the backend rewrites it from the parameters before the next
+ * frame it records.
+ */
+export function postProcessUniformsUpdateCpp(
+    engine: string,
+    task: string,
+): string {
+    return `bbl::update_post_process_uniforms(${engine}, ${task});`;
+}
+
+/**
+ * The features a frame-graph task factory taking `(config, engine,
+ * scene?)` reaches: the scene renderer's where it is given a scene, the
+ * bare frame graph's otherwise, then the frame-graph resources and the
+ * post-process family.
+ */
+export function frameGraphTaskFeatures(withScene: boolean): readonly Feature[] {
+    return [
+        ...(withScene
+            ? (["renderer:scene", "renderer:geometry-output"] as const)
+            : (["renderer:frame-graph"] as const)),
+        "frame-graph:resources",
+        "renderer:post-process",
+    ];
+}
+
+/** A post-process pass's creation from its options (`decidePostProcessTask`). */
+export function postProcessTaskCpp(engine: string, options: string): string {
+    return `bbl::create_post_process_task(${engine}, ${options})`;
+}
+
+/** A composite's creation by its generated factory, from its inputs (`decidePostProcessComposite`). */
+export function postProcessCompositeCpp(
+    engine: string,
+    compositeIndex: number,
+    inputs: string,
+): string {
+    return `bbl::create_composite_post_process_task_${compositeIndex}(${engine}, ${inputs})`;
+}
+
+/**
+ * A post-process pass or composite of the pin's effect tables
+ * (`postProcessEffect`, `postProcessComposite`): its descriptor, which the
+ * engine reach prepares whole as the creation, the engine, and the scene
+ * whose renderer it reads, if any.
+ */
+const POST_PROCESS_TASK: EngineOperation = {
+    features: [],
+    parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+    required: 2,
+    spell: (engine, [options]) => postProcessTaskCpp(engine, options ?? ""),
+    result: "task",
+    synchronous: true,
+};
+
 /** The operation a pinned export names, when the engine operations have it. */
 export function engineOperation(name: string): EngineOperation | undefined {
-    return operationsByName.get(name);
+    return (
+        operationsByName.get(name) ??
+        (postProcessEffect(name) || postProcessComposite(name)
+            ? POST_PROCESS_TASK
+            : undefined)
+    );
 }
 
 /** The scene records the operations' scene rules write. */

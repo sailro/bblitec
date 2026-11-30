@@ -11,7 +11,11 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import ts from "typescript";
-import { canvasSizeAxis, canvasSizeCpp } from "../compiler/canvas.js";
+import {
+    canvasSizeAxis,
+    canvasSizeCpp,
+    windowViewportAxis,
+} from "../compiler/canvas.js";
 import {
     isEngineObjectKind,
     type EngineObjectKind,
@@ -65,6 +69,7 @@ import {
     CANCELS,
     SCHEDULERS,
     engineAnimationFrameCpp,
+    engineCancelAnimationFrameCpp,
     engineCancelCpp,
     engineIntervalCpp,
     engineTimeout,
@@ -936,6 +941,17 @@ class ProgramEmitter {
                         expression.node,
                     );
                 },
+                color4: () => {
+                    const read = unview(expression);
+                    return read.kind === "property" &&
+                        this.engineTypeOf(read.object)
+                        ? this.engine(expression.node, scope).colorField(
+                              this.engineOperand(read.object, scope),
+                              read.name,
+                              "color4",
+                          )
+                        : undefined;
+                },
                 numberFields: (keys) => {
                     if (hasEffects(expression, this.accessorsDefined))
                         return undefined;
@@ -1235,6 +1251,32 @@ class ProgramEmitter {
                     refuseEngine(
                         argument.value.node,
                         "A spread argument of an engine vector's set is not spelled.",
+                    );
+                return this.engineOperand(argument.value, scope);
+            }),
+            value.node,
+        );
+    }
+
+    /** `object.<method>(...)` on a handle-held object, as a statement; undefined for another call. */
+    private engineMethodCall(
+        value: IrExpression,
+        scope: Scope,
+    ): string | undefined {
+        if (
+            value.kind !== "call" ||
+            value.callee.kind !== "method" ||
+            !this.engineTypeOf(value.callee.receiver)
+        )
+            return undefined;
+        return this.engine(value.node, scope).method(
+            this.engineOperand(value.callee.receiver, scope),
+            value.callee.name,
+            value.arguments.map((argument) => {
+                if (argument.spread)
+                    refuseEngine(
+                        argument.value.node,
+                        "A spread argument of an engine object's method is not spelled.",
                     );
                 return this.engineOperand(argument.value, scope);
             }),
@@ -1896,6 +1938,8 @@ class ProgramEmitter {
                 if (component) return [...component];
                 const set = this.engineVectorSet(statement.value, scope);
                 if (set) return [...set];
+                const method = this.engineMethodCall(statement.value, scope);
+                if (method) return [method];
                 if (statement.value.kind === "yield")
                     return this.yieldStatement(statement.value, scope);
                 // Its value is discarded: spelled as it is naturally held.
@@ -3540,6 +3584,18 @@ class ProgramEmitter {
         if (value) return value(this.intrinsicSpelling(node, scope));
         const known = this.globalValues.get(name);
         if (known) return { cpp: known, held: "value" };
+        // Outside a realm, the window's size is the engine's surface's, as
+        // the entry compiler reads it (`windowViewportValue`).
+        const axis = windowViewportAxis(name);
+        const engineLocal = this.engineProgram?.facts.engineLocal;
+        if (axis && engineLocal && !this.engineProgram?.facts.realm)
+            return {
+                cpp: canvasSizeCpp(
+                    this.hostEngineReference(engineLocal, scope, node),
+                    { axis, client: false },
+                ),
+                held: "number",
+            };
         const arity = IR_GLOBAL_FUNCTIONS.get(name);
         const speller = IR_INTRINSICS.get(name);
         if (arity === undefined || !speller)
@@ -4646,7 +4702,29 @@ class ProgramEmitter {
         const engineLocal = this.engineProgram?.facts.engineLocal;
         const cancel = CANCELS.get(name);
         const kind = cancel ?? SCHEDULERS.get(name);
-        if (engineLocal && kind === "frame" && !cancel)
+        if (engineLocal && kind === "frame" && cancel)
+            return this.intrinsicCall(
+                name,
+                undefined,
+                args,
+                scope,
+                node,
+                (call, spelling) => {
+                    const [id] = call.arguments;
+                    if (call.arguments.length !== 1 || id?.spread)
+                        spelling.refuse(
+                            `'${name}' on an engine takes a request's id.`,
+                        );
+                    return {
+                        cpp: engineCancelAnimationFrameCpp(
+                            this.hostEngineReference(engineLocal, scope, node),
+                            spelling.number(id!),
+                        ),
+                        held: "void",
+                    };
+                },
+            );
+        if (engineLocal && kind === "frame")
             return this.intrinsicCall(
                 name,
                 undefined,

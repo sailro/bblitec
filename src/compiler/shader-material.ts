@@ -3,6 +3,7 @@
 // reached draws establish the mesh layout; unused descriptors need no stages.
 import { EmissionSet, EmissionMap } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
+import type { SceneManifestRecorder } from "./scene-manifest.js";
 import ts from "typescript";
 import { cppIdentifierPattern } from "../cpp-literals.js";
 import { sharedPinnedContext } from "../lowering/context.js";
@@ -532,34 +533,21 @@ function compileShaderSamplers(
                     "sampleType",
                 );
                 if (sampleTypeExpression) {
-                    const candidate =
-                        context.compileStaticString(sampleTypeExpression);
-                    if (
-                        candidate !== "float" &&
-                        candidate !== "unfilterable-float" &&
-                        candidate !== "depth"
-                    ) {
-                        context.fail(
-                            sampleTypeExpression,
-                            `Unsupported shader sampler sampleType '${candidate}'.`,
-                        );
-                    }
-                    sampleType = candidate;
+                    sampleType = shaderSamplerSampleType(
+                        context.compileStaticString(sampleTypeExpression),
+                        (message) =>
+                            context.fail(sampleTypeExpression, message),
+                    );
                 }
                 const viewExpression = context.objectProperty(
                     resolved,
                     "viewDimension",
                 );
                 if (viewExpression) {
-                    const candidate =
-                        context.compileStaticString(viewExpression);
-                    if (candidate !== "2d" && candidate !== "2d-array") {
-                        context.fail(
-                            viewExpression,
-                            `Unsupported shader sampler viewDimension '${candidate}'.`,
-                        );
-                    }
-                    viewDimension = candidate;
+                    viewDimension = shaderSamplerViewDimension(
+                        context.compileStaticString(viewExpression),
+                        (message) => context.fail(viewExpression, message),
+                    );
                 }
                 comparison = compileOptionalStaticBoolean(
                     context,
@@ -572,17 +560,51 @@ function compileShaderSamplers(
             } else {
                 name = text ?? context.compileStaticString(element);
             }
-            reserveSamplerPair(context, element, "sampler", name, used);
+            reserveSamplerPair("sampler", name, used, (message) =>
+                context.fail(element, message),
+            );
             samplers.push({ name, sampleType, viewDimension, comparison });
         });
     }
-    if (samplers.length > MAX_SHADER_SAMPLERS) {
-        context.fail(
-            expression,
-            `Reached shader materials declare at most ${MAX_SHADER_SAMPLERS} samplers; this one declares ${samplers.length}.`,
-        );
-    }
+    checkShaderSamplerCount(samplers.length, (message) =>
+        context.fail(expression, message),
+    );
     return samplers;
+}
+
+/** A sampler declaration's `sampleType`, one the reached shader pipelines bind. */
+export function shaderSamplerSampleType(
+    candidate: string,
+    fail: (message: string) => never,
+): CompiledShaderSampler["sampleType"] {
+    if (
+        candidate !== "float" &&
+        candidate !== "unfilterable-float" &&
+        candidate !== "depth"
+    )
+        fail(`Unsupported shader sampler sampleType '${candidate}'.`);
+    return candidate;
+}
+
+/** A sampler declaration's `viewDimension`, one the reached shader pipelines bind. */
+export function shaderSamplerViewDimension(
+    candidate: string,
+    fail: (message: string) => never,
+): CompiledShaderSampler["viewDimension"] {
+    if (candidate !== "2d" && candidate !== "2d-array")
+        fail(`Unsupported shader sampler viewDimension '${candidate}'.`);
+    return candidate;
+}
+
+/** The sampler count a reached shader material declares, at most `MAX_SHADER_SAMPLERS`. */
+export function checkShaderSamplerCount(
+    count: number,
+    fail: (message: string) => never,
+): void {
+    if (count > MAX_SHADER_SAMPLERS)
+        fail(
+            `Reached shader materials declare at most ${MAX_SHADER_SAMPLERS} samplers; this one declares ${count}.`,
+        );
 }
 
 /**
@@ -603,12 +625,8 @@ function compileShaderExternalTextures(
         item.within(() => {
             const { node: element, text } = item;
             const name = text ?? context.compileStaticString(element);
-            reserveSamplerPair(
-                context,
-                element,
-                "external texture",
-                name,
-                used,
+            reserveSamplerPair("external texture", name, used, (message) =>
+                context.fail(element, message),
             );
             return name;
         }),
@@ -627,26 +645,25 @@ function compileShaderExternalTextures(
  * A sampler-shaped name the pin's prelude declares beside its `<name>Sampler`
  * companion: a WGSL identifier, both names unique among the generated ones.
  */
-function reserveSamplerPair(
-    context: ShaderMaterialContext,
-    element: ts.Expression,
+/**
+ * A sampler's or an external texture's name and its `<name>Sampler`
+ * companion, each a WGSL identifier unique against the generated names.
+ */
+export function reserveSamplerPair(
     kind: "sampler" | "external texture",
     name: string,
     used: Set<string>,
+    fail: (message: string) => never,
 ): void {
-    if (!WGSL_IDENTIFIER.test(name)) {
-        context.fail(
-            element,
+    if (!WGSL_IDENTIFIER.test(name))
+        fail(
             `Shader material ${kind} '${name}' is not a valid WGSL identifier.`,
         );
-    }
     for (const generated of [name, shaderSamplerName(name)]) {
-        if (used.has(generated)) {
-            context.fail(
-                element,
+        if (used.has(generated))
+            fail(
                 `Shader material ${kind} '${name}' collides with another generated identifier.`,
             );
-        }
         used.add(generated);
     }
 }
@@ -1188,18 +1205,27 @@ export function resolveShaderTextureSlot(
             "Shader texture writes require a shader material.",
         );
     }
-    const program = context.sceneManifest.reachedShaderProgram(
+    return shaderTextureSlot(
+        context.sceneManifest,
         material.shaderVariant,
+        context.compileStringLiteral(nameExpression),
         nameExpression,
+        (message) => context.fail(nameExpression, message),
     );
-    const name = context.compileStringLiteral(nameExpression);
+}
+
+/** The sampler slot `name` is in the program of a shader `variant` (`resolveShaderTextureSlot`). */
+export function shaderTextureSlot(
+    sceneManifest: Pick<SceneManifestRecorder, "reachedShaderProgram">,
+    variant: string,
+    name: string,
+    site: ts.Node,
+    fail: (message: string) => never,
+): number {
+    const program = sceneManifest.reachedShaderProgram(variant, site);
     const slot = program.samplers.indexOf(name);
-    if (slot < 0) {
-        context.fail(
-            nameExpression,
-            `Shader variant '${program.name}' declares no sampler '${name}'.`,
-        );
-    }
+    if (slot < 0)
+        fail(`Shader variant '${program.name}' declares no sampler '${name}'.`);
     return slot;
 }
 

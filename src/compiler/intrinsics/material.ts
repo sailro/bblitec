@@ -51,7 +51,10 @@ import type { IntrinsicCallContext } from "./context.js";
 import { enclosingLoopControl } from "../loop-control.js";
 import { requiredStaticColor3, staticColor3Value } from "./material-options.js";
 import { isToneMappingExport } from "../../pinned-tone-mapping.js";
-import { linearDepthDefaultPlanes } from "../linear-depth-material.js";
+import {
+    LINEAR_DEPTH_OPTIONS,
+    linearDepthPlanes,
+} from "../linear-depth-material.js";
 import {
     compileBlockLoader,
     type NodeMaterialContext,
@@ -1420,42 +1423,31 @@ function compileCreateLinearDepthMaterial(
     context.sceneManifest.recordSceneMaterialSlot();
     context.expectArgumentCount(call, 0, 1);
     const engine = context.requireDefaultEngine(call);
-    const defaults = linearDepthDefaultPlanes();
     const options = call.arguments[0]
         ? context.expectObjectLiteral(argumentAt(call, 0))
         : undefined;
     if (options) {
-        // `name` refuses rather than being accepted and dropped:
-        // the pin names every one of these materials `linearDepth`
-        // and this port's variant identity is the plane pair, so a
-        // caller's name could not reach anything.
         validateObjectProperties(
             context,
             options,
-            ["near", "far"],
+            LINEAR_DEPTH_OPTIONS,
             "Reached linear-depth materials support near and far.",
         );
     }
-    const plane = (name: "near" | "far"): number => {
-        const expression = options
-            ? context.objectProperty(options, name)
-            : undefined;
-        if (!expression) return defaults[name];
-        const value = staticNumberValue(context, expression);
-        if (value === undefined) {
-            context.fail(
-                expression,
-                `A linear-depth material's ${name} plane is a ` +
-                    "compile-time number: it is the uniform default " +
-                    "the composed variant carries.",
+    const variant = context.intrinsicOptions.reachLinearDepthMaterial(
+        call,
+        linearDepthPlanes((name) => {
+            const expression = options
+                ? context.objectProperty(options, name)
+                : undefined;
+            return (
+                expression && {
+                    known: staticNumberValue(context, expression),
+                    fail: (message) => context.fail(expression, message),
+                }
             );
-        }
-        return value;
-    };
-    const variant = context.intrinsicOptions.reachLinearDepthMaterial(call, {
-        near: plane("near"),
-        far: plane("far"),
-    });
+        }),
+    );
     context.reachFeature("material:shader", call);
     context.reachFeature("renderer:scene", call);
     return {

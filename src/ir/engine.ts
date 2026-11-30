@@ -90,7 +90,8 @@ export interface EngineFacts {
      * Whether the program keeps asynchronous functions after settling (an
      * await of something other than an engine operation the runtime
      * completes before it returns): it runs as a realm application, on
-     * an event loop.
+     * an event loop. A node material's block loader, which only generation
+     * runs (`nodeBlockLoaderFunctions`), is not one of them.
      */
     readonly realm: boolean;
     /** The awaits of engine operations the stage settled. */
@@ -183,7 +184,10 @@ export function engineStage(
     recordLocalInitializers(program);
     foldQueries(program);
     pruneSettledBranches(program);
-    const realm = program.functions.some((fn) => fn.async);
+    const generationOnly = nodeBlockLoaderFunctions(program);
+    const realm = program.functions.some(
+        (fn) => fn.async && !generationOnly.has(fn),
+    );
     const canvases = canvasLocals(program);
     const surfaces = realm
         ? new Set<IrLocal>()
@@ -240,6 +244,18 @@ const localInitializers = new WeakMap<IrLocal, IrExpression>();
 /** The initializer of a local the program never reassigns after its declaration (`localInitializers`). */
 export function localInitializer(local: IrLocal): IrExpression | undefined {
     return localInitializers.get(local);
+}
+/**
+ * The locals never reassigned whose every read leaves their value as it is:
+ * an element read's object, a `length` read's, an engine operation's
+ * argument. What run order bound to one (an array literal's elements) is
+ * what each read sees; any other read (a method call, an element store, a
+ * call of a program function, an alias) may change it.
+ */
+const unchangedLocals = new WeakSet<IrLocal>();
+/** Whether every read of a local leaves its value as it is (`unchangedLocals`). */
+export function unchangedLocal(local: IrLocal): boolean {
+    return unchangedLocals.has(local);
 }
 const loopIterables = new WeakMap<IrLocal, IrExpression>();
 /** What a `for...of` local the program never reassigns takes each value of (`loopIterables`). */
@@ -343,8 +359,13 @@ function recordParameterArguments(
 function recordLocalInitializers(program: IrProgram): void {
     const reads = new Map<IrLocal, number>();
     const propertyReads = new Map<IrLocal, number>();
+    const unchangingReads = new Map<IrLocal, number>();
     const count = (counts: Map<IrLocal, number>, local: IrLocal) =>
         counts.set(local, (counts.get(local) ?? 0) + 1);
+    const unchanging = (value: IrExpression): void => {
+        const read = unview(value);
+        if (read.kind === "local") count(unchangingReads, read.local);
+    };
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -354,7 +375,15 @@ function recordLocalInitializers(program: IrProgram): void {
                     const object = unview(expression.object);
                     if (object.kind === "local")
                         count(propertyReads, object.local);
-                }
+                    if (expression.name === "length")
+                        unchanging(expression.object);
+                } else if (expression.kind === "element")
+                    unchanging(expression.object);
+                else if (engineCallName(expression) !== undefined)
+                    for (const argument of expression.kind === "call"
+                        ? expression.arguments
+                        : [])
+                        if (!argument.spread) unchanging(argument.value);
             },
             (statement) => {
                 if (
@@ -373,6 +402,9 @@ function recordLocalInitializers(program: IrProgram): void {
                     loopIterables.set(statement.local, statement.iterable);
             },
         );
+    for (const [local, count] of unchangingReads)
+        if (!local.reassigned && reads.get(local) === count)
+            unchangedLocals.add(local);
     for (const [local, count] of propertyReads) {
         const initializer = recordInitializer(local);
         if (
@@ -2054,6 +2086,34 @@ export function callbackFunction(
         value.kind === "local" ? localInitializers.get(value.local) : undefined;
     const closure = initializer && unview(initializer);
     return closure?.kind === "closure" ? closure.function : undefined;
+}
+
+/**
+ * The program functions passed as a node material's block loader
+ * (`parseNodeMaterialFromSnippet`'s `blockLoader` option): generation
+ * runs them, the engine reach consuming the option (its closed switch's
+ * emitters), and no run calls them.
+ */
+function nodeBlockLoaderFunctions(program: IrProgram): Set<IrFunction> {
+    const loaders = new Set<IrFunction>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                engineCallName(expression) !== "parseNodeMaterialFromSnippet"
+            )
+                return;
+            const options = expression.arguments[2];
+            const object = options && unview(options.value);
+            if (object?.kind !== "object") return;
+            const index = object.layout.fields.findIndex(
+                (field) => field.name === "blockLoader",
+            );
+            const loader = object.fields[index];
+            const called = loader && callbackFunction(loader);
+            if (called) loaders.add(called);
+        });
+    return loaders;
 }
 
 /** `expression` through its views. */

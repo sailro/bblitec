@@ -875,12 +875,36 @@ function promiseRows(): [string, Speller][] {
                 ? [[name, timer(kind === "interval")]]
                 : kind === "microtask"
                   ? [[name, dynamicFunction("queue_microtask", 1, 1, "void")]]
-                  : [],
+                  : kind === "frame"
+                    ? [
+                          [
+                              name,
+                              dynamicFunction(
+                                  "request_animation_frame",
+                                  1,
+                                  1,
+                                  "number",
+                              ),
+                          ],
+                      ]
+                    : [],
         ),
         ...[...CANCELS].flatMap(([name, kind]): [string, Speller][] =>
             kind === "timeout" || kind === "interval"
                 ? [[name, dynamicFunction("clear_timer", 0, 1, "void")]]
-                : [],
+                : kind === "frame"
+                  ? [
+                        [
+                            name,
+                            dynamicFunction(
+                                "cancel_animation_frame",
+                                0,
+                                1,
+                                "void",
+                            ),
+                        ],
+                    ]
+                  : [],
         ),
         ["close", dynamicFunction("close_realm", 0, 0, "void")],
     ];

@@ -1,4 +1,10 @@
-import { ENGINE_OPERATIONS } from "../../engine-operations.js";
+import {
+    ENGINE_OPERATIONS,
+    frameGraphTaskFeatures,
+    postProcessCompositeCpp,
+    postProcessTaskCpp,
+    sceneContextCreationCpp,
+} from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { engineSampleCountCpp } from "../engine-samples.js";
@@ -594,7 +600,6 @@ export function compileEngineIntrinsic(
                     "implicit default scene passes",
                     "always",
                 );
-            const samples = engine.msaaSamples ?? 4;
             const create = ENGINE_OPERATIONS.createSceneContext.spell(
                 engine.cpp,
                 [engine.cpp],
@@ -607,10 +612,11 @@ export function compileEngineIntrinsic(
                 ...(engine.surfaceCanvas
                     ? { surfaceCanvas: true as const }
                     : {}),
-                cpp:
-                    defaultRenderTask.known === true && samples === 4
-                        ? create
-                        : `bbl::configure_scene_render_defaults(${create}, ${defaultRenderTask.cpp}, ${engineSampleCountCpp(engine)})`,
+                cpp: sceneContextCreationCpp(
+                    create,
+                    defaultRenderTask,
+                    engineSampleCountCpp(engine),
+                ),
                 sceneEnvironmentState: {
                     rotationSet: false,
                     hasTexturedSkybox: false,
@@ -1017,12 +1023,9 @@ function compileTaskEngineAndScene(
     if (scene) {
         context.expectKind(scene, "scene", argumentAt(call, 2));
         context.expectSameEngine(engine, scene, call);
-        reachRenderer(context, call);
-    } else {
-        context.reachFeature("renderer:frame-graph", call);
     }
-    context.reachFeature("frame-graph:resources", call);
-    context.reachFeature("renderer:post-process", call);
+    for (const feature of frameGraphTaskFeatures(scene !== undefined))
+        context.reachFeature(feature, call);
     return engine;
 }
 
@@ -1096,9 +1099,11 @@ function compilePostProcessIntrinsic(
         }
         return {
             kind: "task",
-            cpp: `bbl::create_composite_post_process_task_${
-                built.manifest.compositeIndex
-            }(${engine.cpp}, ${built.cpp})`,
+            cpp: postProcessCompositeCpp(
+                engine.cpp,
+                built.manifest.compositeIndex,
+                built.cpp,
+            ),
             engineCpp: engine.engineCpp ?? engine.cpp,
             postProcessComposite: built.manifest,
         };
@@ -1112,7 +1117,7 @@ function compilePostProcessIntrinsic(
     context.sceneManifest.recordPostProcessTask(compiled.manifest);
     return {
         kind: "task",
-        cpp: `bbl::create_post_process_task(${engine.cpp}, ${compiled.cpp})`,
+        cpp: postProcessTaskCpp(engine.cpp, compiled.cpp),
         engineCpp: engine.engineCpp ?? engine.cpp,
         postProcessTask: compiled.manifest,
     };

@@ -46,7 +46,6 @@ import {
 import {
     engineReach,
     engineSamples,
-    type PbrSettings,
     type StoreSpelling,
 } from "./engine-reach.js";
 import {
@@ -86,8 +85,6 @@ export interface IrCompilation {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
-    /** What finishes each created PBR material, by its call. */
-    readonly pbrSettings: ReadonlyMap<IrExpression, PbrSettings>;
     /** The meshes constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
@@ -97,6 +94,8 @@ export interface IrCompilation {
     readonly callbacks: ReadonlySet<IrFunction>;
     /** The functions only prepared arguments reach, which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
+    /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
+    readonly postProcessCompositeCount: number;
 }
 
 /**
@@ -208,11 +207,12 @@ function lowerIr(
         prepared: reach.prepared,
         callbacks: reach.callbacks,
         preparedCalls: reach.preparedCalls,
-        pbrSettings: reach.pbrSettings,
         runtimeMeshes: reach.runtimeMeshes,
         storeSpellings: reach.storeSpellings,
         engineCreation: reach.engineCreation,
         absorbed: reach.absorbed,
+        postProcessCompositeCount:
+            reach.sceneManifest.postProcessComposites.length,
     };
 }
 
@@ -361,6 +361,10 @@ function engineOriginated(
             ),
         vectorSet: (object, vector, args, node) =>
             engine(() => emission.vectorSet(object, vector, args, node)),
+        colorField: (object, name, kind) =>
+            engine(() => emission.colorField(object, name, kind)),
+        method: (object, method, args, node) =>
+            engine(() => emission.method(object, method, args, node)),
     };
 }
 
@@ -397,7 +401,6 @@ function engineProgram(
                     prepared: lowered.prepared,
                     callbacks: lowered.callbacks,
                     preparedCalls: lowered.preparedCalls,
-                    pbrSettings: lowered.pbrSettings,
                     runtimeMeshes: lowered.runtimeMeshes,
                     storeSpellings: lowered.storeSpellings,
                     engineCreation: lowered.engineCreation,
@@ -417,7 +420,8 @@ function engineProgram(
                     imageDecodeReached: false,
                     jsRandomReached: false,
                     throwReached: false,
-                    postProcessCompositeCount: 0,
+                    postProcessCompositeCount:
+                        lowered.postProcessCompositeCount,
                     screenSpaceTaskCount: 0,
                     // A realm application's headers: its loop, its realm engine.
                     ...(lowered.facts.realm
