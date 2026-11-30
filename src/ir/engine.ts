@@ -35,8 +35,19 @@ import { refuse, refusalUnit } from "./refusal.js";
 export interface EngineFacts {
     /** Whether the program calls the pinned package's engine. */
     readonly engine: boolean;
-    /** The browser entry wrapper the entry now calls synchronously, when there was one. */
+    /**
+     * The browser entry wrapper (`main().catch(handler)`), when there is
+     * one: the entry calls it synchronously once its awaits settle, and as
+     * written in a realm program.
+     */
     readonly entryWrapper: IrFunction | undefined;
+    /**
+     * Whether the program keeps asynchronous functions after settling (an
+     * await of something other than an engine operation the runtime
+     * completes before it returns): it runs as a realm application, on
+     * an event loop.
+     */
+    readonly realm: boolean;
     /** The awaits of engine operations the stage settled. */
     readonly settledAwaits: readonly ts.Node[];
     /** The canvas lookups and instrumentation writes the stage erased. */
@@ -62,6 +73,7 @@ export function engineStage(
         return {
             engine,
             entryWrapper: undefined,
+            realm: false,
             settledAwaits: [],
             erasedBrowser: [],
             engineLocal: undefined,
@@ -75,6 +87,7 @@ export function engineStage(
     return {
         engine,
         entryWrapper: wrapper?.function,
+        realm: program.functions.some((fn) => fn.async),
         settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
         erasedBrowser: eraseBrowserHost(program),
         engineLocal: engineLocal(program),
@@ -293,7 +306,11 @@ export function engineConstantName(
     return module === PINNED_PACKAGE ? name : undefined;
 }
 
-/** The local `createEngine`'s result is declared in; refuses a second engine. */
+/**
+ * The local `createEngine`'s result is declared in, its await settled or
+ * not (a realm program creates its engine behind one); refuses a second
+ * engine.
+ */
 function engineLocal(program: IrProgram): IrLocal | undefined {
     let found: IrLocal | undefined;
     for (const fn of program.functions)
@@ -301,11 +318,15 @@ function engineLocal(program: IrProgram): IrLocal | undefined {
             fn,
             () => undefined,
             (statement) => {
+                if (statement.kind !== "declare" || !statement.initializer)
+                    return;
+                const created = unview(statement.initializer);
                 if (
-                    statement.kind !== "declare" ||
-                    !statement.initializer ||
-                    engineCallName(unview(statement.initializer)) !==
-                        "createEngine"
+                    engineCallName(
+                        created.kind === "await"
+                            ? unview(created.value)
+                            : created,
+                    ) !== "createEngine"
                 )
                     return;
                 const site = statement.initializer.node;
@@ -452,9 +473,10 @@ function settleEntryWrapper(
         const fn = call.callee.function;
         if (!fn.async || fn.generator || calledElsewhere(program, fn, call))
             continue;
-        // Every await must settle, or none is: the function stays async.
+        // Every await must settle, or none is: the function stays async,
+        // its call as written (a realm program).
         const settled = settleAwaits(fn, checker);
-        if (!settled) return undefined;
+        if (!settled) return { function: fn, settled: [] };
         // Its call yields what its promise held (`Promise<void>` is `void`).
         const awaited = checker.getAwaitedType(fn.returnType);
         if (!awaited)

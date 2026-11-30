@@ -113,7 +113,7 @@ test("settles the entry wrapper's engine awaits and erases the canvas and its in
     );
 });
 
-test("keeps an entry wrapper async where an await does not settle at generation", () => {
+test("keeps an entry wrapper async where an await does not settle at generation: a realm program", () => {
     const { facts, dump } = staged(`import { createEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
@@ -122,7 +122,10 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `);
-    assert.equal(facts.entryWrapper, undefined);
+    assert.equal(facts.entryWrapper?.name, "main");
+    assert.equal(facts.realm, true);
+    // The engine created behind the kept await is the program's engine.
+    assert.equal(facts.engineLocal?.name, "engine");
     assertLines(dump, ["function main@1() -> Promise<void> async"]);
 });
 
