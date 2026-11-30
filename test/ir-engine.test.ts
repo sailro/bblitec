@@ -966,6 +966,48 @@ main().catch(console.error);
         true,
     );
     assert.equal(mutable(""), false);
+    // The curve a scene selects is the pinned record composition splices.
+    const curve = JSON.stringify(
+        lowerIrSource(
+            program(
+                "scene.imageProcessing.toneMapping = StandardToneMapping;",
+            ).replace(
+                "registerScene, startEngine",
+                "registerScene, StandardToneMapping, startEngine",
+            ),
+            { fileName: "tone-mapping-curve.ts" },
+        ).parts.records([]),
+    );
+    assert.ok(curve.includes('"toneMapping":"StandardToneMapping"'), curve);
+});
+
+test("reads a scene's animation groups as an array of their handles", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createSceneContext, goToFrame, loadGltf, pauseAnimation, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, await loadGltf(engine, "https://example.com/model.glb"));
+    const seek = 0 / 0;
+    for (const g of scene.animationGroups) {
+        goToFrame(g, seek * 60);
+        pauseAnimation(g);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "animation-groups.ts" },
+    );
+    for (const pattern of [
+        /bbl::ir::engine_array\(\w+\.animation_groups\)/,
+        // A frame generation folds to NaN is the limit it is.
+        /bbl::go_to_frame\(\w+, \w+, std::numeric_limits<double>::quiet_NaN\(\), false\)/,
+        /bbl::pause_animation\(\w+, \w+\)/,
+    ])
+        assert.match(cpp, pattern);
 });
 
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
@@ -1170,5 +1212,83 @@ export {};
         assert.doesNotMatch(
             staged(program(calls)).dump,
             /declare base#\d+ = constant/,
+        );
+});
+
+test("unboxes an engine operand under a type assertion by the asserted type, checked", () => {
+    // `scene.camera` is a union (`Camera | null`) set by no store of the
+    // program: the assertion names the handle the native call takes.
+    const { cpp } = compileIrSource(
+        `import { attachFreeControl, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import type { FreeCamera } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    attachFreeControl(scene.camera as FreeCamera, canvas, scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "asserted-camera.ts" },
+    );
+    assert.ok(
+        cpp.includes(
+            'bbl::attach_free_control(l1_engine, bbl::ir::unbox_engine<bbl::CameraHandle>(bbl::ir::box_engine(l2_scene.camera), "a camera"), l2_scene)',
+        ),
+        cpp,
+    );
+});
+
+test("stores a scene's image processing as the entry compiler does", () => {
+    const source = (
+        store: string,
+    ) => `import { createEngine, createSceneContext, registerScene, startEngine, StandardToneMapping } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    ${store}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source(`scene.imageProcessing.toneMappingEnabled = false;
+    scene.imageProcessing.exposure = 0.85;
+    scene.imageProcessing.contrast = 1.15;
+    scene.imageProcessing.toneMapping = StandardToneMapping;`),
+        { fileName: "image-processing.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        "l2_scene.environment.tone_mapping_enabled = false;",
+        "l2_scene.environment.exposure = 0.85f;",
+        "l2_scene.environment.contrast = 1.15f;",
+        'l2_scene.environment.tone_mapping = "StandardToneMapping";',
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
+    for (const [store, detail] of [
+        [
+            "scene.imageProcessing.toneMappingEnabled = Math.random() > 2;",
+            "imageProcessing.toneMappingEnabled takes a boolean generation knows here.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(store), {
+                    fileName: "image-processing.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
         );
 });

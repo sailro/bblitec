@@ -6,6 +6,7 @@ import {
 import {
     cameraRecordField,
     fieldLocation,
+    handleCollectionLocation,
     fieldValueKind,
 } from "../compiler/properties.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
@@ -28,6 +29,13 @@ import {
     meshTransformSetCpp,
     sceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
+import {
+    SCENE_IMAGE_PROCESSING_PROPERTIES,
+    sceneImageProcessingNumberPlace,
+    sceneToneMappingCpp,
+    sceneToneMappingEnabledCpp,
+} from "../compiler/scene-image-processing.js";
+import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { recordAt } from "../compiler/record-access.js";
 import {
     lightKindFacts,
@@ -35,7 +43,7 @@ import {
     type LightKind,
     type Value,
 } from "../compiler/types.js";
-import { doubleLiteral, floatLiteral } from "../cpp-literals.js";
+import { doubleCpp, doubleLiteral, floatLiteral } from "../cpp-literals.js";
 import {
     engineCreationCpp,
     engineOperation,
@@ -49,6 +57,7 @@ import {
 } from "../engine-operations.js";
 import {
     callbackFunction,
+    engineConstantName,
     generationValue,
     unview,
     UNKNOWN_AT_GENERATION,
@@ -259,6 +268,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                     handle: "texture",
                 };
+            // A collection of engine objects (`scene.animationGroups`): an
+            // array of their handles, boxed.
+            const collection =
+                object.handle &&
+                handleCollectionLocation(
+                    object.handle,
+                    name,
+                    object.cpp,
+                    options.engine,
+                );
+            if (collection)
+                return { cpp: `bbl::ir::engine_array(${collection})` };
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -446,6 +467,45 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
                 if (statements) return statements;
             }
+            // The scene's image processing, by the entry compiler's owner.
+            if (object.handle === "scene" && vector === "imageProcessing") {
+                if (!SCENE_IMAGE_PROCESSING_PROPERTIES.includes(component))
+                    return refuse(
+                        node,
+                        `Unsupported image-processing property '${component}'.`,
+                    );
+                if (operator === undefined) {
+                    if (component === "toneMappingEnabled") {
+                        const enabled = generationValue(value.expression);
+                        if (typeof enabled !== "boolean")
+                            return refuse(
+                                node,
+                                "imageProcessing.toneMappingEnabled takes a boolean generation knows here.",
+                            );
+                        return [
+                            sceneToneMappingEnabledCpp(
+                                object.cpp,
+                                String(enabled),
+                            ),
+                        ];
+                    }
+                    if (component === "toneMapping") {
+                        const record = engineConstantName(value.expression);
+                        if (
+                            record === undefined ||
+                            !toneMappingExportNames().includes(record)
+                        )
+                            return refuse(
+                                node,
+                                `A scene's tone mapping is one of the pinned records: ${toneMappingExportNames().join(", ")}.`,
+                            );
+                        return [sceneToneMappingCpp(object.cpp, record)];
+                    }
+                    return [
+                        `${sceneImageProcessingNumberPlace(object.cpp, component)} = ${spellArgument({ kind: "number", precision: "float" }, value, component)};`,
+                    ];
+                }
+            }
             return refuse(
                 node,
                 `A store to '${vector}.${component}' of an engine object (${object.handle ?? "value"}) is not spelled yet.`,
@@ -546,10 +606,14 @@ function spellArgument(
             return operand.cpp;
         case "number": {
             const value = generationValue(operand.expression);
+            // A value generation knows; NaN and the infinities spelled as
+            // the limits they are.
             if (typeof value === "number")
-                return parameter.precision === "float"
-                    ? floatLiteral(value)
-                    : doubleLiteral(value);
+                return parameter.precision === "double"
+                    ? doubleCpp(value)
+                    : Number.isFinite(value)
+                      ? floatLiteral(value)
+                      : `static_cast<float>(${doubleCpp(value)})`;
             return parameter.precision === "float"
                 ? `static_cast<float>(${operand.cpp})`
                 : operand.cpp;
