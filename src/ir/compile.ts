@@ -318,6 +318,10 @@ function engineOriginated(
                 compound: operator !== undefined,
             }) ||
             engine(() => emission.write(object, name, value, node, operator)),
+        vectorComponentRead: (object, vector, component) =>
+            engine(() =>
+                emission.vectorComponentRead(object, vector, component),
+            ),
         vectorComponentWrite: (
             object,
             vector,
