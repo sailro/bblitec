@@ -89,7 +89,7 @@ export function engineStage(
         entryWrapper: wrapper?.function,
         realm: program.functions.some((fn) => fn.async),
         settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
-        erasedBrowser: eraseBrowserHost(program),
+        erasedBrowser: eraseBrowserHost(program, checker),
         engineLocal: engineLocal(program),
     };
 }
@@ -724,7 +724,10 @@ const INSTRUMENTATION_CALLS: ReadonlySet<string> = new Set([
  * (`browser-setup-erasure`): the canvas lookups and the instrumentation
  * writes it erased.
  */
-function eraseBrowserHost(program: IrProgram): ts.Node[] {
+function eraseBrowserHost(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): ts.Node[] {
     const canvases = new Set<IrLocal>();
     for (const fn of program.functions)
         for (const local of fn.locals)
@@ -743,13 +746,18 @@ function eraseBrowserHost(program: IrProgram): ts.Node[] {
                     erased.push(statement.value.node);
                     return null;
                 }
-                const value = withoutSurface(statement.value, canvases);
+                const value = withoutSurface(
+                    statement.value,
+                    canvases,
+                    checker,
+                );
                 return value && { kind: "expression", value };
             }
             if (statement.kind === "declare" && statement.initializer) {
                 const initializer = withoutSurface(
                     statement.initializer,
                     canvases,
+                    checker,
                 );
                 return initializer && { ...statement, initializer };
             }
@@ -892,6 +900,7 @@ function isInstrumentation(expression: IrExpression): boolean {
 function withoutSurface(
     value: IrExpression,
     canvases: ReadonlySet<IrLocal>,
+    checker: ts.TypeChecker,
 ): IrExpression | undefined {
     const call = unview(value);
     const name = engineCallName(call);
@@ -908,11 +917,12 @@ function withoutSurface(
         )
             return argument;
         replaced = true;
+        // The surface passes nothing: undefined, typed as what it is.
         return {
             spread: false,
             value: {
                 node: argument.value.node,
-                type: argument.value.type,
+                type: checker.getUndefinedType(),
                 kind: "constant" as const,
                 value: undefined,
             },

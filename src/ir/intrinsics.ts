@@ -10,6 +10,19 @@ import {
     PERFORMANCE_MILLISECONDS_CPP,
 } from "../compiler/clocks.js";
 import { CANCELS, SCHEDULERS } from "../compiler/schedulers.js";
+import type { Feature } from "../compiler/types.js";
+import { CAPTION_ELEMENT_REFUSAL } from "../compiler/dom-lowerings.js";
+import {
+    UI_PROJECTED_ATTRIBUTES,
+    uiAppendChildCpp,
+    uiAppendTextCpp,
+    uiClassCpp,
+    uiClassNameRefusal,
+    uiCreateElementCpp,
+    uiElementTagRefusal,
+    uiSetAttributeCpp,
+} from "../compiler/ui-operations.js";
+import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
 import {
     MATH_MEMBERS,
     describeMathArity,
@@ -286,6 +299,197 @@ function dynamicFunction(
         };
     };
 }
+
+/**
+ * The retained UI's element operations (`ui-operations.ts`, shared with
+ * the entry compiler), on a program's engine: elements created with a tag
+ * generation knows, appended, their attributes and class lists written.
+ * An element is its `handle:ui-element`, a class list its element's.
+ */
+function uiRows(): [string, Speller][] {
+    const engine = (spelling: IntrinsicSpelling): string =>
+        spelling.engine() ??
+        spelling.refuse(
+            "A DOM operation in a program without its engine is not spelled yet.",
+        );
+    const element = (
+        operand: IntrinsicOperand | undefined,
+        spelling: IntrinsicSpelling,
+        what: string,
+    ): string =>
+        operand?.held === "handle:ui-element"
+            ? operand.cpp
+            : spelling.refuse(`${what} is not a DOM element the IR holds.`);
+    const known = (
+        operand: IntrinsicOperand | undefined,
+        spelling: IntrinsicSpelling,
+        what: string,
+    ): string => {
+        const value = operand?.constant?.value;
+        return typeof value === "string"
+            ? value
+            : spelling.refuse(`${what} is a string generation knows.`);
+    };
+    const createElement: Speller = (call, spelling) => {
+        const [tag] = plainArguments(call, spelling, 1, 1);
+        const name = known(tag, spelling, "A created element's tag");
+        const refusal = uiElementTagRefusal(name, "Native UI element");
+        if (refusal) spelling.refuse(refusal);
+        const lower = name.toLowerCase();
+        if (lower === "video")
+            spelling.refuse("A created video element is not spelled yet.");
+        if (lower === "caption") spelling.refuse(CAPTION_ELEMENT_REFUSAL);
+        // Their text is a style sheet or a script, which the IR does not lower.
+        if (lower === "style" || lower === "script")
+            spelling.refuse(`A created <${lower}> element is not spelled yet.`);
+        return {
+            cpp: uiCreateElementCpp(engine(spelling), cppStringLiteral(lower)),
+            held: "handle:ui-element",
+        };
+    };
+    const classList =
+        (method: "add" | "remove" | "toggle"): Speller =>
+        (call, spelling) => {
+            const list = element(
+                call.receiver,
+                spelling,
+                "A class list's element",
+            );
+            const tokens =
+                method === "toggle"
+                    ? plainArguments(call, spelling, 1, 2).slice(0, 1)
+                    : plainArguments(
+                          call,
+                          spelling,
+                          1,
+                          Number.POSITIVE_INFINITY,
+                      );
+            const names = tokens.map((token) => {
+                const value = token.constant?.value;
+                const refusal =
+                    typeof value === "string"
+                        ? uiClassNameRefusal(value)
+                        : undefined;
+                if (refusal) spelling.refuse(refusal);
+                return spelling.string(token);
+            });
+            const native = engine(spelling);
+            if (method !== "toggle")
+                return {
+                    cpp: `(${names
+                        .map((name) =>
+                            uiClassCpp(
+                                native,
+                                list,
+                                name,
+                                false,
+                                String(method === "add"),
+                            ),
+                        )
+                        .join(", ")})`,
+                    held: "void",
+                };
+            const force = call.arguments[1];
+            // A forced toggle sets the class to the force, which it yields.
+            return force
+                ? {
+                      cpp: `[&](const bool force) { ${uiClassCpp(native, list, names[0]!, true, "force")}; return force; }(${spelling.convert(force, "boolean")})`,
+                      held: "boolean",
+                  }
+                : {
+                      cpp: uiClassCpp(native, list, names[0]!, true),
+                      held: "boolean",
+                  };
+        };
+    return [
+        ["document.createElement", createElement],
+        ["Document.prototype.createElement", createElement],
+        [
+            "Node.prototype.appendChild",
+            (call, spelling) => {
+                const [child] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: uiAppendChildCpp(
+                        engine(spelling),
+                        element(
+                            call.receiver,
+                            spelling,
+                            "appendChild's parent",
+                        ),
+                        element(child, spelling, "An appended child"),
+                    ),
+                    held: "handle:ui-element",
+                };
+            },
+        ],
+        [
+            "ParentNode.prototype.append",
+            (call, spelling) => {
+                const parent = element(
+                    call.receiver,
+                    spelling,
+                    "append's parent",
+                );
+                const native = engine(spelling);
+                const nodes = plainArguments(
+                    call,
+                    spelling,
+                    0,
+                    Number.POSITIVE_INFINITY,
+                ).map((node) =>
+                    node.held === "string"
+                        ? uiAppendTextCpp(native, "parent", node.cpp)
+                        : uiAppendChildCpp(
+                              native,
+                              "parent",
+                              element(node, spelling, "An appended node"),
+                          ),
+                );
+                // The parent once, then its new nodes in order.
+                return {
+                    cpp: `[&](const bbl::UiElementHandle parent) { ${nodes.map((node) => `static_cast<void>(${node});`).join(" ")} }(${parent})`,
+                    held: "void",
+                };
+            },
+        ],
+        [
+            "Element.prototype.setAttribute",
+            (call, spelling) => {
+                const [name, value] = plainArguments(call, spelling, 2, 2);
+                const attribute = known(name, spelling, "An attribute's name");
+                if (UI_PROJECTED_ATTRIBUTES.has(attribute.toLowerCase()))
+                    spelling.refuse(
+                        `The attribute '${attribute}', which the entry compiler lowers by what it knows of the element, is not spelled yet.`,
+                    );
+                return {
+                    cpp: uiSetAttributeCpp(
+                        engine(spelling),
+                        element(
+                            call.receiver,
+                            spelling,
+                            "setAttribute's element",
+                        ),
+                        cppStringLiteral(attribute),
+                        spelling.string(value!),
+                    ),
+                    held: "void",
+                };
+            },
+        ],
+        ["DOMTokenList.prototype.add", classList("add")],
+        ["DOMTokenList.prototype.remove", classList("remove")],
+        ["DOMTokenList.prototype.toggle", classList("toggle")],
+    ];
+}
+
+/** The features an intrinsic's native operations need, reached where it is called. */
+export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
+    new Map(
+        uiRows().map(([name]): [string, readonly Feature[]] => [
+            name,
+            ["ui:rml"],
+        ]),
+    );
 
 /** Promises, timers and the realm's end. */
 function promiseRows(): [string, Speller][] {
@@ -1070,6 +1274,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ["isNaN", valueFunction("is_nan", "boolean")],
     ["Array.isArray", valueFunction("is_array", "boolean")],
     ...promiseRows(),
+    ...uiRows(),
     ...collectionRows(),
     ...typedArrayRows(),
     [

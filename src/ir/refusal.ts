@@ -9,7 +9,7 @@ import type { IrStatement } from "./model.js";
  * spread`), which coverage reports group by.
  */
 export class IrRefusal extends CompileError {
-    /** What raised it: `engine` within {@link refusalOrigin}, else `language`. */
+    /** What raised it: the origin {@link refusalOrigin} ran it in, else `language`. */
     public readonly origin: RefusalOrigin = origin;
 
     public constructor(
@@ -29,9 +29,10 @@ export class IrRefusal extends CompileError {
 
 /**
  * Where a refusal comes from: the engine's reach, generation facts and
- * spelling (`engine`), or the language the pipeline lowers and spells.
+ * spelling (`engine`), the browser host's document (`browser`), or the
+ * language the pipeline lowers and spells.
  */
-export type RefusalOrigin = "language" | "engine";
+export type RefusalOrigin = "language" | "engine" | "browser";
 
 /** The origin of the refusals raised now. */
 let origin: RefusalOrigin = "language";

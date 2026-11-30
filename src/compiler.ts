@@ -247,6 +247,7 @@ import {
     type NumberFormat,
 } from "./compiler/number-intrinsics.js";
 import { DataLowerer } from "./compiler/data-lowering.js";
+import { isUiElementHandleType } from "./compiler/data-types/dom-handles.js";
 import {
     cameraNumberWrite,
     isCameraExpression,
@@ -258,7 +259,6 @@ import {
     domAudioHandleKind,
     handleCppType,
     isHandleKind,
-    isUiElementHandleType,
     isPinnedType,
     typeImpliedFacts,
     opaqueEngineValue,

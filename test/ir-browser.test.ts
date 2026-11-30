@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compileIrSource } from "../src/ir/compile.js";
+import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
+import { RefusalInventory } from "../src/ir/inventory.js";
+import { IrRefusal } from "../src/ir/refusal.js";
 import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
@@ -48,4 +50,153 @@ main().catch(console.error);
         { fileName: "performance-now-engine.ts" },
     );
     assert.match(cpp, /bbl::pal::performance_milliseconds\(\) >= 0/);
+});
+
+/** An engine program whose `main` runs `body` once its scene exists. */
+function engineProgram(body: string): string {
+    return `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+}
+
+test("creates, appends, writes attributes and class lists through the entry compiler's UI operations", () => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(`    const panel = document.createElement("DIV");
+    const label = document.createElement("span");
+    panel.appendChild(label);
+    panel.append("score: ", label);
+    panel.setAttribute("data-mode", "edit");
+    panel.classList.add("open", "wide");
+    const shown = panel.classList.toggle("hidden");
+    console.log(panel.classList.toggle("active", shown));`),
+        { fileName: "dom-operations.ts" },
+    );
+    for (const pattern of [
+        /bbl::UiElementHandle \w+panel = bbl::ui_create_element\((\w+), "div"\);/,
+        /bbl::UiElementHandle \w+label = bbl::ui_create_element\(\w+, "span"\);/,
+        /bbl::ui_append_child\(\w+, \w+panel, \w+label\)/,
+        /bbl::ui_append_text\(\w+, parent, /,
+        /bbl::ui_append_child\(\w+, parent, \w+label\)/,
+        /bbl::ui_set_attribute\(\w+, \w+panel, "data-mode", /,
+        /bbl::ui_set_class\(\w+, \w+panel, [^;]*"open"[^;]*, true\), bbl::ui_set_class\(\w+, \w+panel, [^;]*"wide"[^;]*, true\)/,
+        /bool \w+shown = bbl::ui_toggle_class\(\w+, \w+panel, [^;]*"hidden"[^;]*\);/,
+        /bbl::ui_toggle_class\(\w+, \w+panel, [^;]*"active"[^;]*, force\); return force;/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("ui:rml"));
+    assert.match(cpp, /#include <bblite\/pal_ui\.hpp>/);
+});
+
+test("refuses the element operations the entry compiler lowers by what it knows of the element", () => {
+    for (const [body, message] of [
+        [
+            'const tag: string = "div";\n    document.createElement(tag);',
+            "A created element's tag is a string generation knows.",
+        ],
+        [
+            'document.createElement("bbl-grid-track");',
+            "Native UI element tag 'bbl-grid-track' is reserved for the retained projection.",
+        ],
+        [
+            'document.createElement("div").setAttribute("style", "color: red");',
+            "The attribute 'style', which the entry compiler lowers by what it knows of the element, is not spelled yet.",
+        ],
+        [
+            'document.createElement("div").classList.add("2x");',
+            "Native UI class name '2x' is not valid.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(engineProgram(`    ${body}`), {
+                    fileName: "dom-refusals.ts",
+                }),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.endsWith(message),
+            body,
+        );
+});
+
+test("groups an element property the IR does not spell as browser work", () => {
+    let refused: IrRefusals | undefined;
+    try {
+        compileIrSource(
+            engineProgram(`    const label = document.createElement("span");
+    label.tabIndex = 2;`),
+            { fileName: "dom-property.ts" },
+            "collect",
+        );
+    } catch (error) {
+        if (!(error instanceof IrRefusals)) throw error;
+        refused = error;
+    }
+    assert.ok(refused);
+    const inventory = new RefusalInventory(".");
+    inventory.add("dom-property.ts", refused);
+    assert.deepEqual(
+        inventory.report().classes.map((each) => [each.construct, each.group]),
+        [
+            [
+                "A store to the DOM property tabIndex of an element is not spelled yet.",
+                "browser/DOM",
+            ],
+        ],
+    );
+});
+
+test("writes an element's text and the string attributes it reflects through the entry compiler's UI operations", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const image = document.createElement("img");
+    const score: string = String(42);
+    image.textContent = score;
+    image.className = "badge";
+    image.alt = "score " + score;`),
+        { fileName: "dom-properties.ts" },
+    );
+    for (const pattern of [
+        /bbl::ui_set_text\(\w+, \w+image, \w+score\);/,
+        /bbl::ui_set_attribute\(\w+, \w+image, "class", [^;]*"badge"[^;]*\);/,
+        /bbl::ui_set_declared_attribute\(\w+, \w+image, \{"img", "input", "area"\}, "alt", "alt", [^;]*\);/,
+    ])
+        assert.match(cpp, pattern);
+});
+
+test("refuses the element writes the entry compiler lowers by what it knows of the element", () => {
+    for (const [body, message] of [
+        [
+            'document.createElement("style").textContent = "p {}";',
+            "A created <style> element is not spelled yet.",
+        ],
+        [
+            'document.createElement("div").textContent = null;',
+            "A store of a value not held as a string to the DOM property textContent is not spelled yet.",
+        ],
+        [
+            'const link = document.createElement("a");\n    link.href = "/next";',
+            "A store to the DOM property href of an element is not spelled yet.",
+        ],
+        [
+            'const box = document.createElement("div");\n    box.className += " open";',
+            "A compound store to the DOM property className is not spelled yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(engineProgram(`    ${body}`), {
+                    fileName: "dom-writes.ts",
+                }),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.endsWith(message),
+            body,
+        );
 });

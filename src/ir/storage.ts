@@ -27,7 +27,12 @@ import {
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
 import type { HandleKind } from "../compiler/data-types/model.js";
-import { declaredIn } from "../compiler/symbols.js";
+import {
+    declaredIn,
+    declaredInDomLibrary,
+    libraryName,
+} from "../compiler/symbols.js";
+import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 
 /** Whether a representation holds its value unboxed. */
 function unboxed(representation: IrRepresentation): boolean {
@@ -943,7 +948,7 @@ export function representationOf(
     if (resources.size === 1 && resource !== undefined)
         return { kind: "resource", resource, absent };
     // An engine object is its native handle, whatever its members.
-    const handles = new Set(present.map((member) => engineHandleKind(member)));
+    const handles = new Set(present.map((member) => nativeHandleKind(member)));
     const handle = [...handles][0];
     if (handles.size === 1 && handle !== undefined)
         return { kind: "handle", handle, absent };
@@ -990,6 +995,21 @@ export function representationOf(
         case "dynamic":
             return { kind: "dynamic" };
     }
+}
+
+/**
+ * The native handle a value of a type is: an engine object's, or a DOM
+ * node's retained UI element (`isUiElementHandleType`). An element's
+ * class list is its element's handle too: its operations take the element.
+ */
+function nativeHandleKind(type: ts.Type): HandleKind | undefined {
+    const engine = engineHandleKind(type);
+    if (engine || !type.symbol) return engine;
+    return isUiElementHandleType(type.symbol) ||
+        (declaredInDomLibrary(type.symbol) &&
+            libraryName(type.symbol) === "DOMTokenList")
+        ? "ui-element"
+        : undefined;
 }
 
 /**

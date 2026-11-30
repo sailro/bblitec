@@ -1,0 +1,336 @@
+/**
+ * The retained UI's element operations (`bblite/pal_ui.hpp`) as both
+ * compilers spell them: the rules a created element's tag follows and the
+ * native call each DOM operation is. The entry compiler adds its static
+ * projection of the document around them; the IR pipeline spells them as
+ * they come.
+ */
+
+/** Tags the retained projection creates for itself, which a program may not. */
+export const UI_IMPLEMENTATION_TAGS: ReadonlySet<string> = new Set([
+    "bbl-grid-children",
+    "bbl-grid-track",
+]);
+
+/**
+ * Why a program-created element of `tag` refuses, named as `subject`
+ * (`Native UI element`), or undefined: a tag is an HTML name the
+ * projection does not reserve.
+ */
+export function uiElementTagRefusal(
+    tag: string,
+    subject: string,
+): string | undefined {
+    if (!/^[a-z][a-z0-9-]*$/i.test(tag))
+        return `${subject} tag '${tag}' is not valid.`;
+    if (UI_IMPLEMENTATION_TAGS.has(tag.toLowerCase()))
+        return `${subject} tag '${tag}' is reserved for the retained projection.`;
+    return undefined;
+}
+
+/** A new element of a (lower-case) tag; an SVG one in the SVG namespace. */
+export function uiCreateElementCpp(
+    engine: string,
+    tag: string,
+    svg = false,
+): string {
+    return `bbl::ui_create_${svg ? "svg_" : ""}element(${engine}, ${tag})`;
+}
+
+/** `parent.appendChild(child)`: the child. */
+export function uiAppendChildCpp(
+    engine: string,
+    parent: string,
+    child: string,
+): string {
+    return `bbl::ui_append_child(${engine}, ${parent}, ${child})`;
+}
+
+/** A text node of `text` appended to `parent`. */
+export function uiAppendTextCpp(
+    engine: string,
+    parent: string,
+    text: string,
+): string {
+    return `bbl::ui_append_text(${engine}, ${parent}, ${text})`;
+}
+
+/**
+ * The attributes whose write the entry compiler lowers beyond
+ * `ui_set_attribute`, by what it knows of the element: a file input's
+ * (`type`, `accept`, `multiple`, directories), a link's navigation, an
+ * image source, a style declaration list, `hidden`.
+ */
+export const UI_PROJECTED_ATTRIBUTES: ReadonlySet<string> = new Set([
+    "type",
+    "accept",
+    "multiple",
+    "webkitdirectory",
+    "directory",
+    "href",
+    "src",
+    "poster",
+    "style",
+    "hidden",
+]);
+
+/**
+ * A reflected attribute's write on an element whose tag generation does
+ * not know: the element checks at run time that it declares the
+ * attribute (one of `tags`, as C++ strings) before it writes it.
+ */
+export function uiSetDeclaredAttributeCpp(
+    engine: string,
+    element: string,
+    tags: readonly string[],
+    property: string,
+    attribute: string,
+    value: string,
+): string {
+    return `bbl::ui_set_declared_attribute(${engine}, ${element}, {${tags.join(", ")}}, ${property}, ${attribute}, ${value})`;
+}
+
+/** `element.textContent = text`: its children replaced by the text. */
+export function uiSetTextCpp(
+    engine: string,
+    element: string,
+    text: string,
+): string {
+    return `bbl::ui_set_text(${engine}, ${element}, ${text})`;
+}
+
+/** `element.setAttribute(name, value)`. */
+export function uiSetAttributeCpp(
+    engine: string,
+    element: string,
+    name: string,
+    value: string,
+): string {
+    return `bbl::ui_set_attribute(${engine}, ${element}, ${name}, ${value})`;
+}
+
+/** Why a static class-list token refuses, or undefined for a valid class name. */
+export function uiClassNameRefusal(token: string): string | undefined {
+    return /^[A-Za-z_][A-Za-z0-9_-]*$/.test(token)
+        ? undefined
+        : `Native UI class name '${token}' is not valid.`;
+}
+
+/**
+ * A class-list update. `add` and `remove` run the token list's update
+ * steps, setting the token's presence to `enabled`; a `toggle` changes
+ * the list only with the class's presence: a forced one to `enabled`, an
+ * unforced one (no `enabled`) flipping it and yielding its presence.
+ */
+export function uiClassCpp(
+    engine: string,
+    element: string,
+    token: string,
+    toggle: boolean,
+    enabled?: string,
+): string {
+    const native = toggle ? "ui_toggle_class" : "ui_set_class";
+    return `bbl::${native}(${engine}, ${element}, ${token}${enabled === undefined ? "" : `, ${enabled}`})`;
+}
+
+/** String IDL attributes reflecting one content attribute. */
+export interface UiReflectedAttribute {
+    attribute: string;
+    readable: boolean;
+    /** The elements declaring the attribute, when not every HTML element does. */
+    tags?: readonly string[];
+}
+
+/** The string IDL attributes that reflect one content attribute, by property. */
+export const UI_REFLECTED_ATTRIBUTES: ReadonlyMap<
+    string,
+    UiReflectedAttribute
+> = new Map<string, UiReflectedAttribute>([
+    ["id", { attribute: "id", readable: true }],
+    ["className", { attribute: "class", readable: true }],
+    ["lang", { attribute: "lang", readable: true }],
+    ["title", { attribute: "title", readable: true }],
+    // ARIA reflection: the `role` content attribute.
+    ["role", { attribute: "role", readable: true }],
+    ["type", { attribute: "type", readable: false }],
+    ...["min", "max", "step", "pattern"].map(
+        (name): [string, UiReflectedAttribute] => [
+            name,
+            { attribute: name, readable: true, tags: ["input"] },
+        ],
+    ),
+    [
+        "alt",
+        {
+            attribute: "alt",
+            readable: true,
+            tags: ["img", "input", "area"],
+        },
+    ],
+    [
+        "placeholder",
+        {
+            attribute: "placeholder",
+            readable: true,
+            tags: ["input", "textarea"],
+        },
+    ],
+    ["htmlFor", { attribute: "for", readable: true, tags: ["label"] }],
+    // A loading hint: its getter is the normalized keyword, not lowered.
+    [
+        "loading",
+        { attribute: "loading", readable: false, tags: ["img", "iframe"] },
+    ],
+    // Its getter is the URL resolved against the document, not lowered.
+    ["href", { attribute: "href", readable: false, tags: ["a", "area"] }],
+    // Its getter is the IDL-exposed autofill value, which is not lowered.
+    [
+        "autocomplete",
+        {
+            attribute: "autocomplete",
+            readable: false,
+            tags: ["input", "textarea", "select", "form"],
+        },
+    ],
+]);
+
+/** The `inputmode` keywords (HTML), its missing and invalid states both reading "". */
+const UI_INPUT_MODES = [
+    "none",
+    "text",
+    "tel",
+    "url",
+    "email",
+    "numeric",
+    "decimal",
+    "search",
+];
+
+/**
+ * Element IDL attributes whose HTML getter or setter is more than plain
+ * string reflection, one entry per group of elements declaring them
+ * (`tags`, when not every HTML element does). On another element the
+ * member has a lowering of its own, or none, unless `refusedElsewhere`.
+ * A video has no decoder (docs/fidelity.md): its `muted` is its state,
+ * which the `muted` attribute does not reflect, and it reads back a media
+ * element whose sources never load.
+ */
+export type UiIdlAttribute = {
+    tags?: readonly string[];
+    refusedElsewhere?: true;
+} & (
+    | { kind: "script-async" }
+    /**
+     * A URL attribute, read resolved against the document URL. A write
+     * fetches a script, an image generation packages, or nothing (a media
+     * source no decoder loads).
+     */
+    | {
+          kind: "url";
+          attribute: "src" | "poster";
+          fetches: "script" | "image" | "none";
+      }
+    | { kind: "max-length" }
+    | { kind: "draggable" }
+    | { kind: "spellcheck" }
+    /**
+     * An enumerated attribute: `missing` is the keyword of its missing and
+     * invalid value default, `empty` of its empty value default.
+     */
+    | {
+          kind: "enumerated";
+          attribute: string;
+          keywords: readonly string[];
+          missing?: string;
+          empty?: string;
+      }
+    | { kind: "scroll"; left: boolean }
+    /** An `unsigned long` dimension attribute; an img's getter reads its size. */
+    | { kind: "dimension" }
+    | { kind: "muted" }
+    | { kind: "paused" }
+    | { kind: "readback"; value: "ended" | "currentTime" | "duration" }
+);
+
+export const UI_IDL_ATTRIBUTES: ReadonlyMap<string, readonly UiIdlAttribute[]> =
+    new Map<string, readonly UiIdlAttribute[]>([
+        ["async", [{ kind: "script-async", tags: ["script"] }]],
+        [
+            "src",
+            [
+                {
+                    kind: "url",
+                    attribute: "src",
+                    fetches: "script",
+                    tags: ["script"],
+                },
+                {
+                    kind: "url",
+                    attribute: "src",
+                    fetches: "none",
+                    tags: ["video"],
+                },
+            ],
+        ],
+        [
+            "poster",
+            [
+                {
+                    kind: "url",
+                    attribute: "poster",
+                    fetches: "image",
+                    tags: ["video"],
+                },
+            ],
+        ],
+        [
+            "maxLength",
+            [
+                {
+                    kind: "max-length",
+                    tags: ["input", "textarea"],
+                    refusedElsewhere: true,
+                },
+            ],
+        ],
+        ["draggable", [{ kind: "draggable" }]],
+        ["spellcheck", [{ kind: "spellcheck" }]],
+        [
+            "inputMode",
+            [
+                {
+                    kind: "enumerated",
+                    attribute: "inputmode",
+                    keywords: UI_INPUT_MODES,
+                },
+            ],
+        ],
+        [
+            "preload",
+            [
+                // Missing or invalid: Chromium's Metadata state; empty: Automatic.
+                {
+                    kind: "enumerated",
+                    attribute: "preload",
+                    keywords: ["none", "metadata", "auto"],
+                    missing: "metadata",
+                    empty: "auto",
+                    tags: ["video"],
+                },
+            ],
+        ],
+        ["scrollLeft", [{ kind: "scroll", left: true }]],
+        ["scrollTop", [{ kind: "scroll", left: false }]],
+        ...["width", "height"].map((property): [string, UiIdlAttribute[]] => [
+            property,
+            [{ kind: "dimension", tags: ["img", "video"] }],
+        ]),
+        ["muted", [{ kind: "muted", tags: ["video"] }]],
+        ["paused", [{ kind: "paused", tags: ["video"] }]],
+        ...(["ended", "currentTime", "duration"] as const).map(
+            (value): [string, UiIdlAttribute[]] => [
+                value,
+                [{ kind: "readback", value, tags: ["video"] }],
+            ],
+        ),
+    ]);
