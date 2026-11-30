@@ -980,6 +980,35 @@ main().catch(console.error);
     assert.ok(curve.includes('"toneMapping":"StandardToneMapping"'), curve);
 });
 
+test("reads a scene's animation groups as an array of their handles", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createSceneContext, goToFrame, loadGltf, pauseAnimation, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, await loadGltf(engine, "https://example.com/model.glb"));
+    const seek = 0 / 0;
+    for (const g of scene.animationGroups) {
+        goToFrame(g, seek * 60);
+        pauseAnimation(g);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "animation-groups.ts" },
+    );
+    for (const pattern of [
+        /bbl::ir::engine_array\(\w+\.animation_groups\)/,
+        // A frame generation folds to NaN is the limit it is.
+        /bbl::go_to_frame\(\w+, \w+, std::numeric_limits<double>::quiet_NaN\(\), false\)/,
+        /bbl::pause_animation\(\w+, \w+\)/,
+    ])
+        assert.match(cpp, pattern);
+});
+
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
