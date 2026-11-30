@@ -1046,18 +1046,29 @@ class ProgramEmitter {
                 handle,
                 renderTexture: () => texture,
             };
-        const spelled = spelledValue();
+        // A render target a dynamic place holds (a record's field) may be a
+        // texture a task publishes: a texture slot takes either, from the
+        // value as it is held (`heldTexture`).
+        const spelled =
+            handle === "render-target"
+                ? this.unconverted(expression, scope)
+                : spelledValue();
         const cpp = this.convert(
             spelled.cpp,
             spelled.held,
             `handle:${handle}`,
             expression.node,
         );
+        const held =
+            spelled.held === "value" && handle === "render-target"
+                ? this.engine(expression.node, scope).heldTexture(spelled.cpp)
+                : undefined;
         // An engine value is a `bbl::StoredEngine`; an operation takes the engine.
         return {
             cpp: handle === "engine" ? `(*${cpp})` : cpp,
             expression,
             handle,
+            ...(held === undefined ? {} : { renderTexture: () => held }),
         };
     }
 

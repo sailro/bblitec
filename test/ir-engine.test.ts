@@ -314,7 +314,6 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         taskTextures: new Map(),
         taskTargets: new Map(),
         engineCreation: {},
-        engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
     });
@@ -1458,7 +1457,6 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         taskTextures: new Map(),
         taskTargets: new Map(),
         engineCreation: {},
-        engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
     });
@@ -3429,6 +3427,37 @@ main().catch(console.error);
     );
 });
 
+test("sets a free camera's position and target a component at a time, the arguments first", () => {
+    const { cpp } = compileIrSource(
+        `import { attachFreeControl, createEngine, createFreeCamera, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createFreeCamera({ x: 0, y: 0, z: -5 }, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    camera.position.set(1, 2, Math.sqrt(9));
+    camera.target.set(0, 1, 0);
+    attachFreeControl(camera, canvas, scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "camera-set.ts" },
+    );
+    assert.match(
+        cpp,
+        /\{ const double set_x = 1\.0; const double set_y = 2\.0; const double set_z = [^;]*sqrt[^;]*; bbl::write_camera_vector_component\([^;]*&bbl::CameraRecord::position, &bbl::Vec3d::x, set_x\); [^}]*&bbl::Vec3d::z, set_z\); \}/,
+    );
+    assert.match(
+        cpp,
+        /bbl::write_camera_vector_component\([^;]*&bbl::CameraRecord::target, &bbl::Vec3d::y, set_y\)/,
+    );
+});
+
 test("stores a scene's image processing as the entry compiler does", () => {
     const source = (
         store: string,
@@ -3714,7 +3743,55 @@ test("copies a render target and a geometry task's texture, over a viewport, aft
     assert.ok(manifest.features.includes("renderer:geometry-output"));
 });
 
-test("refuses a geometry task's texture it was not asked for, its depth sampled as colour, and one a program value holds", () => {
+test("copies the geometry textures records hold, a loop over each strip of them in a function called per strip, and a branch on the engine's sample count", () => {
+    const { cpp, manifest } = compileIrSource(
+        geometryTaskProgram(
+            `const strips = [{ name: "depth", source: geometry.geometryNormalizedViewDepthTexture! }, { name: "color", source: color }];
+    const place = (strip: { name: string; source: typeof color }[], y: number) => {
+        const width = 1 / strip.length;
+        for (let i = 0; i < strip.length; i++) {
+            const entry = strip[i]!;
+            addTask(scene, createCopyToTextureTask({ name: \`impostor-\${entry.name}\`, sourceTexture: entry.source, targetTexture: color, viewport: { x: i * width, y, width, height: 0.15 } }, engine, scene));
+        }
+    };
+    place(strips, 0);
+    place([{ name: "again", source: color }], 0.85);
+    const samples = engine.msaaSamples as 1 | 4;
+    if (samples > 1) addTask(scene, createCopyToTextureTask({ name: "resolve", sourceTexture: color, targetTexture: engine.scRT }, engine, scene));`,
+        ).replace("createBox,", "createBox, createCopyToTextureTask,"),
+        { fileName: "strips.ts" },
+    );
+    assert.deepEqual(manifest.copyTasks, [
+        "impostor-depth",
+        "impostor-color",
+        "impostor-again",
+        "resolve",
+    ]);
+    assert.match(
+        cpp,
+        /bbl::ir::box_engine\(bbl::geometry_task_texture\(\w+_geometry, bbl::GeometryTextureType::normalized_view_depth\)\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::CopyTaskOptions\{[^;]*bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>\(/,
+    );
+    assert.doesNotMatch(cpp, /"impostor-depth"/);
+    // A record a store changes keeps no name generation folds.
+    assert.throws(
+        () =>
+            compileIrSource(
+                geometryTaskProgram(
+                    `const strips = [{ name: "depth", source: color }];
+    strips[0]!.name = "changed";
+    for (let i = 0; i < 1; i++) addTask(scene, createCopyToTextureTask({ name: \`impostor-\${strips[i]!.name}\`, sourceTexture: strips[i]!.source, targetTexture: color }, engine, scene));`,
+                ).replace("createBox,", "createBox, createCopyToTextureTask,"),
+                { fileName: "changed.ts" },
+            ),
+        /A frame-graph task's name is a string generation knows here\./,
+    );
+});
+
+test("refuses a geometry task's texture it was not asked for, its depth sampled as colour, and one a local holds", () => {
     assert.throws(
         () =>
             compileIrSource(geometryTaskProgram("", "geometryAlbedoTexture"), {

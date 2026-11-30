@@ -72,6 +72,8 @@ import {
     engineOperation,
     meshMaterialAssignmentCpp,
     postProcessParamCpp,
+    publishedTextureValueCpp,
+    renderTextureValueCpp,
     postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
@@ -180,6 +182,12 @@ export interface EngineEmission {
      * undefined for another read.
      */
     taskTexture(object: EngineOperand, node: ts.Node): string | undefined;
+    /**
+     * A render texture slot's value held in a dynamic place (`value`, a
+     * record's field): its reference, a render target's own or a texture
+     * a task publishes (`renderTextureValueCpp`).
+     */
+    heldTexture(value: string): string;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -223,7 +231,7 @@ export interface EngineOperand {
     readonly asBoolean?: () => string;
     /** A native colour field the operand reads (`scene.clearColor`), its location; undefined for another operand. */
     readonly color4?: () => string | undefined;
-    /** A render texture a task publishes that the operand reads (`EngineEmission.taskTexture`), its reference; undefined for another operand. */
+    /** A render texture the operand reads, its reference: one a task publishes (`EngineEmission.taskTexture`), or one a dynamic place holds (`EngineEmission.heldTexture`); undefined for another operand. */
     readonly renderTexture?: () => string | undefined;
     /** The operand as a `double`, converted from the form it is held in (a number a value holds, checked). */
     readonly asNumber?: () => string;
@@ -312,8 +320,7 @@ export interface EngineEmissionOptions {
     readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
     readonly engineCreation: EngineCreationOptions;
-    /** The engine's sample count (`knownEngineSampleCount`), which `engine.msaaSamples` reads. */
-    readonly engineSamples: 1 | 4 | undefined;
+
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
     readonly callbacks: ReadonlySet<IrFunction>;
     /**
@@ -456,11 +463,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (object.handle === "engine") {
                 const counter = engineCounter(name, object.cpp);
                 if (counter) return { cpp: counter, primitive: "number" };
-                if (name === "msaaSamples" && options.engineSamples)
-                    return {
-                        cpp: doubleLiteral(options.engineSamples),
-                        primitive: "number",
-                    };
             }
             // A render target a task publishes (a pass's `outputTexture`).
             const target = options.taskTargets.get(node);
@@ -468,6 +470,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return {
                     cpp: target(options.engine, object.cpp),
                     handle: "render-target",
+                };
+            // A texture a task publishes, held in a literal's field or
+            // element: the engine value its reference is (a slot takes it
+            // through `taskTexture`, and reaches no read).
+            const published = options.taskTextures.get(node);
+            if (published)
+                return {
+                    cpp: publishedTextureValueCpp(published.cpp(object.cpp)),
+                    value: true,
                 };
             // A barrier (`splat.firstSortReady`) is already passed: an
             // await of it waits on undefined.
@@ -966,6 +977,29 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     spellArgument({ kind: "number", precision }, arg, vector),
                 );
             };
+            // A camera's vector, a component at a time through its
+            // generated setter, as the entry compiler's `writeVec3Lanes`;
+            // the arguments run before any write.
+            const cameraVector =
+                object.handle === "camera"
+                    ? cameraVectorField(vector)
+                    : undefined;
+            if (cameraVector) {
+                const record = recordAt(
+                    `${options.engine}.cameras`,
+                    object.cpp,
+                );
+                const lanes = components(3, "double");
+                const axes = ["x", "y", "z"] as const;
+                return [
+                    `{ ${axes.map((axis, index) => `const double set_${axis} = ${lanes[index]!};`).join(" ")} ${axes
+                        .map(
+                            (axis) =>
+                                `${cameraVectorComponentWrite(record, cameraVector, axis, `set_${axis}`, true)};`,
+                        )
+                        .join(" ")} }`,
+                ];
+            }
             if (object.handle === "mesh" && transform)
                 return meshTransformSetCpp(
                     transform,
@@ -1007,6 +1041,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 : undefined,
         taskTexture: (object, node) =>
             options.taskTextures.get(node)?.cpp(object.cpp),
+        heldTexture: renderTextureValueCpp,
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>
             object.handle === "task" &&
@@ -1161,6 +1196,7 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         },
         ...(operand.asNumber ? { number: operand.asNumber } : {}),
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
+        ...(operand.text ? { text: operand.text } : {}),
         ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
         ...(operand.color4 ? { color4: operand.color4 } : {}),
         ...(operand.renderTexture

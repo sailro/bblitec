@@ -88,6 +88,8 @@ import {
     loopTakesEach,
     unchangedLocal,
     rewriteBlocks,
+    programCallee,
+    withPassedArguments,
     withUnrolledCounter,
     reachedFunctions,
     unsettledAwait,
@@ -335,7 +337,6 @@ import {
     staticIndexLoopShape,
 } from "../compiler/counted-loops.js";
 import { MAX_STATIC_ITERATIONS } from "../compiler/static-expansion.js";
-import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { vectorLanes } from "./emit-engine.js";
 
@@ -459,6 +460,9 @@ function probedOperand(value: IrExpression, cpp: string): SpelledField {
     const read = unview(value);
     return {
         cpp,
+        number: () => `${cpp}:number`,
+        boolean: () => `${cpp}:boolean`,
+        text: () => `${cpp}:text`,
         lanes: (count) =>
             Array.from({ length: count }, (_, index) => `${cpp}[${index}]`),
         fail: (message) => refuse(value.node, message),
@@ -502,17 +506,6 @@ function readingAsset<T>(site: ts.Node, read: () => T): T {
             );
         throw error;
     }
-}
-
-/**
- * The engine's sample count from the count `createEngine` names
- * (`EngineReach.engineMsaaSamples`), as the entry compiler's
- * `knownEngineSampleCount` reads it.
- */
-export function engineSamples(named: 1 | 4 | undefined): 1 | 4 | undefined {
-    return knownEngineSampleCount(
-        named === undefined ? {} : { msaaSamples: named },
-    );
 }
 
 /** A counted loop: its counter, its literal start and the count generation knows. */
@@ -1053,37 +1046,15 @@ export function engineReach(
         );
     };
     /**
-     * `engine.msaaSamples`, read directly or through a local never
-     * reassigned: the engine's own sample count (`knownEngineSampleCount`,
-     * the entry compiler's).
-     */
-    const msaaSamplesRead = (value: IrExpression): 1 | 4 | undefined => {
-        const read = unview(value);
-        const initializer =
-            read.kind === "local" && !read.local.reassigned
-                ? localInitializer(read.local)
-                : undefined;
-        const at = initializer ? unview(initializer) : read;
-        const owner =
-            at.kind === "property" && at.name === "msaaSamples"
-                ? unview(at.object)
-                : undefined;
-        return owner?.kind === "local" &&
-            values.get(owner.local)?.kind === "engine"
-            ? engineSamples(engineMsaaSamples)
-            : undefined;
-    };
-    /**
-     * A render attachment's `samples`, 1 where it names none: the engine's
-     * own (`engine.msaaSamples`) or a count of 1 or 4 generation knows.
+     * A render attachment's `samples`, 1 where it names none: a count of 1
+     * or 4 generation knows, the engine's own (`engine.msaaSamples`)
+     * included (`foldEngineSampleCount`).
      */
     const knownSampleCount = (
         value: IrExpression | undefined,
         site: ts.Node,
     ): 1 | 4 => {
-        const count = value
-            ? (msaaSamplesRead(value) ?? generationValue(value))
-            : 1;
+        const count = value ? generationValue(value) : 1;
         return count === 1 || count === 4
             ? count
             : refuse(
@@ -3376,14 +3347,7 @@ export function engineReach(
      * The program function a call calls: by name, or through a local
      * declared once with one (`callbackFunction`).
      */
-    const programCallee = (call: IrExpression): IrFunction | undefined =>
-        call.kind !== "call"
-            ? undefined
-            : call.callee.kind === "function"
-              ? call.callee.function
-              : call.callee.kind === "value"
-                ? callbackFunction(call.callee.value)
-                : undefined;
+
     /** What the reach knows of a member of what it reached: a scene's camera, its image processing, a container's entities. */
     const member = (
         owner: Reached | undefined,
@@ -3661,13 +3625,20 @@ export function engineReach(
                 }
                 return {
                     kind: "tuple",
-                    values: value.elements.map((element) =>
-                        expression(element.value),
-                    ),
+                    values: value.elements.map((element) => {
+                        const reached = expression(element.value);
+                        taskTexture(element.value);
+                        return reached;
+                    }),
                 };
-            // So do an object literal's fields, in creation order.
+            // So do an object literal's fields, in creation order; a
+            // texture a task publishes is held there as an engine value
+            // (`taskTextures`).
             case "object":
-                for (const field of value.fields) expression(field);
+                for (const field of value.fields) {
+                    expression(field);
+                    taskTexture(field);
+                }
                 return undefined;
             case "element": {
                 const owner = expression(value.object);
@@ -4077,7 +4048,7 @@ export function engineReach(
         following.add(fn);
         followed.add(fn);
         try {
-            return body(fn);
+            return withPassedArguments(fn, passed, () => body(fn));
         } finally {
             following.delete(fn);
         }
@@ -5664,6 +5635,7 @@ function spelledTaskDescriptor(
         camera: (name) => field(name).cpp,
         task: (name) => field(name).cpp,
         condition: (name) => spelled(field(name).boolean?.(), name),
+        string: (name) => spelled(field(name).text?.(), name),
         number: (name, lane) =>
             spelled(field(name).field?.(lane)?.number?.(), `${name}.${lane}`),
         sampleCount:

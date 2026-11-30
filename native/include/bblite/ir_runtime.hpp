@@ -855,6 +855,21 @@ template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const cha
 }
 
 /**
+ * The engine object a dynamic place holds, as a `T`: one held as a `T`, or one held as a `From`
+ * that `widen` makes a `T` of (a render target as its own texture); a TypeError for another value.
+ */
+template <typename T, typename From, typename Widen>
+[[nodiscard]] T unbox_engine_widened(const Value& value, const char* kind, Widen widen) {
+    if (const auto* object = value.get_if<EngineObject>()) {
+        if (const auto* handle = object->get_if<T>())
+            return *handle;
+        if (const auto* handle = object->get_if<From>())
+            return widen(*handle);
+    }
+    throw js::NamedError("TypeError", type_of(value) + " is not " + kind);
+}
+
+/**
  * An array of boxed engine objects as the native list of their handles of a `T` an operation
  * takes (`engine_array`'s inverse); a TypeError for another value or element.
  */

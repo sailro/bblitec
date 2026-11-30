@@ -45,7 +45,6 @@ import {
 } from "./emit-engine.js";
 import {
     engineReach,
-    engineSamples,
     type StoreSpelling,
     type TaskTarget,
 } from "./engine-reach.js";
@@ -373,6 +372,7 @@ function engineOriginated(
             engine(() => emission.colorField(object, name, kind)),
         taskTexture: (object, node) =>
             engine(() => emission.taskTexture(object, node)),
+        heldTexture: (value) => engine(() => emission.heldTexture(value)),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),
     };
@@ -416,9 +416,7 @@ function engineProgram(
                     taskTextures: lowered.taskTextures,
                     taskTargets: lowered.taskTargets,
                     engineCreation: lowered.engineCreation,
-                    engineSamples: engineSamples(
-                        lowered.parts.engineMsaaSamples,
-                    ),
+
                     realm: lowered.facts.realm,
                     native,
                 },

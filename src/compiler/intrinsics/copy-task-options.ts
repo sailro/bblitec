@@ -5,7 +5,7 @@
 // (`TaskDescriptor`); the source texture, targets, viewport lanes and the
 // target-ownership flag are spelled from what the run holds
 // (`TaskSpellings`).
-import type ts from "typescript";
+import ts from "typescript";
 import { stringLiteral } from "../../cpp-literals.js";
 import { knownCondition } from "../values/model.js";
 import type { EngineOptionContext } from "./engine-options.js";
@@ -44,9 +44,12 @@ export function decideCopyTask(descriptor: TaskDescriptor): DecidedCopyTask {
                 descriptor.property(name) ?? descriptor.site,
                 "Reached copy tasks support name, sourceTexture, targetTexture, resolveTexture, viewport, and ownsTargetTexture.",
             );
-    const name = descriptor.property("name")
-        ? descriptor.knownString("name")
-        : "copy-task";
+    const named = descriptor.property("name");
+    const name = named ? descriptor.knownString("name") : "copy-task";
+    // A name computed from what each path folds differently (a loop's
+    // element) is spelled from its run-time value; the manifest records
+    // what generation folds on each path.
+    const computed = named !== undefined && !ts.isStringLiteralLike(named);
     if (!descriptor.property("sourceTexture"))
         descriptor.fail(
             descriptor.site,
@@ -70,7 +73,7 @@ export function decideCopyTask(descriptor: TaskDescriptor): DecidedCopyTask {
                       .join(", ")}}`
                 : "bbl::NormalizedViewport{}";
             const options =
-                `bbl::CopyTaskOptions{${stringLiteral(name)}, ` +
+                `bbl::CopyTaskOptions{${computed ? spellings.string("name", name) : stringLiteral(name)}, ` +
                 `${spellings.texture("sourceTexture", "copied")}, ` +
                 `${spellings.target("targetTexture")}, ` +
                 `${spellings.target("resolveTexture")}, ` +

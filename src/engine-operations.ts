@@ -61,6 +61,8 @@ export interface SpelledField {
     readonly number?: () => string;
     /** The value as a `bool`, converted from the form it is held in. */
     readonly boolean?: () => string;
+    /** The value as a `std::string`, converted from the form it is held in. */
+    readonly text?: () => string;
     /** A native colour field the value reads (`scene.clearColor`), its location. */
     readonly color4?: () => string | undefined;
     /** A render texture a task publishes that the value reads (`geomTask.geometryDepthTexture`), its reference. */
@@ -1544,6 +1546,23 @@ export function renderTextureFieldCpp(texture: SpelledField): string {
         texture.renderTexture?.() ??
         `bbl::render_target_texture(${texture.cpp})`
     );
+}
+
+/**
+ * A render texture a task publishes, held in a dynamic place (a record's
+ * field): the engine object its reference is, one task's attachment.
+ */
+export function publishedTextureValueCpp(texture: string): string {
+    return `bbl::ir::box_engine(${texture})`;
+}
+
+/**
+ * A render texture slot's value a dynamic place holds: a texture a task
+ * publishes (`publishedTextureValueCpp`), or a render target, its own
+ * facade (`renderTextureFieldCpp`); a TypeError for another value.
+ */
+export function renderTextureValueCpp(value: string): string {
+    return `bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>(${value}, "a render texture", [](bbl::RenderTargetHandle target) { return bbl::render_target_texture(target); })`;
 }
 
 /** A copy task's creation from its options (`decideCopyTask`). */
