@@ -94,7 +94,10 @@ import {
     spriteAtlasSampling,
     type SpriteAtlasLoadOptions,
 } from "../compiler/intrinsics/sprite.js";
-import { spriteAtlasAssetSource } from "../executed-module-assets.js";
+import {
+    pixelsAssetSource,
+    spriteAtlasAssetSource,
+} from "../executed-module-assets.js";
 import {
     billboardSystemDefaults,
     loadSpriteAtlasDefaults,
@@ -108,7 +111,11 @@ import {
     type PbrMaterialOptionValues,
 } from "../compiler/intrinsics/material-options.js";
 import { tableEntry } from "../compiler/table-options.js";
-import { loadTexture2DOptionFields } from "../pinned-address-modes.js";
+import {
+    loadTexture2DOptionFields,
+    pixelsTextureNamedOptions,
+    pixelsTextureOptionsCpp,
+} from "../pinned-address-modes.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import type {
     IrBlock,
@@ -166,7 +173,7 @@ type Reached =
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     | { readonly kind: "material"; readonly value: Value }
     | { readonly kind: "asset" }
-    | { readonly kind: "texture"; readonly storage: "file" }
+    | { readonly kind: "texture"; readonly storage: "file" | "pixels" }
     | { readonly kind: "sprite-layer"; readonly depth: string };
 
 export function engineReach(
@@ -348,6 +355,63 @@ export function engineReach(
         return assetRegistry.registerAsset(
             spriteAtlasAssetSource(reference.module, reference.exportName),
             "sprite-atlas",
+        );
+    };
+    /**
+     * `createTexture2DFromPixels`'s pixels, a scene module's zero-argument
+     * producer generation runs and bakes (`pixelsAssetSource`), and its
+     * sampler and sRGB options generation knows, prepared as the entry
+     * compiler spells them; a run-time Uint8Array is not reached yet.
+     */
+    const pixelsTexture = (call: IrExpression): void => {
+        const pixels = argument(call, 1);
+        const produced = pixels && unview(pixels);
+        const reference =
+            produced?.kind === "call" ? executedModule(produced) : undefined;
+        if (!pixels || produced?.kind !== "call" || !reference)
+            return refuse(
+                pixels?.node ?? call.node,
+                "createTexture2DFromPixels takes a scene module's pixel producer generation runs; a run-time Uint8Array is not reached yet.",
+            );
+        if (produced.arguments.length !== 0)
+            refuse(produced.node, "A pixel buffer factory takes no arguments.");
+        prepared.set(
+            pixels,
+            assetPathCpp(
+                assetRegistry.registerAsset(
+                    pixelsAssetSource(reference.module, reference.exportName),
+                    "pixels",
+                ).output,
+            ),
+        );
+        const options = argument(call, 4);
+        if (!options) return;
+        const known = generationValue(options);
+        if (known === null || typeof known !== "object" || Array.isArray(known))
+            return refuse(
+                options.node,
+                "createTexture2DFromPixels's options are not an object generation knows here.",
+            );
+        const fail = (message: string): never => refuse(options.node, message);
+        prepared.set(
+            options,
+            pixelsTextureOptionsCpp(
+                pixelsTextureNamedOptions(
+                    Object.entries(known).map(
+                        ([field, value]) =>
+                            [
+                                field,
+                                typeof value === "string" ||
+                                typeof value === "boolean"
+                                    ? value
+                                    : undefined,
+                            ] as const,
+                    ),
+                    fail,
+                    "createTexture2DFromPixels",
+                ),
+                fail,
+            ),
         );
     };
     /**
@@ -591,6 +655,9 @@ export function engineReach(
             }
             case "createSolidTexture2D":
                 return { kind: "texture", storage: "file" };
+            case "createTexture2DFromPixels":
+                pixelsTexture(call);
+                return { kind: "texture", storage: "pixels" };
             case "setShaderUniform":
                 uniformSlotWrite(call, args[0]);
                 return undefined;
@@ -867,6 +934,12 @@ export function engineReach(
                 refuse(
                     node,
                     "A diffuse texture the engine reach does not know.",
+                );
+            // Emission holds the diffuse texture as the file one it reads.
+            if (value.storage !== "file")
+                refuse(
+                    node,
+                    "A diffuse texture made from pixels is not reached yet.",
                 );
             const { setter, features: reached } = standardDiffuseTexture(
                 value.storage,

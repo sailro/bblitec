@@ -1246,6 +1246,27 @@ export const ENGINE_OPERATIONS = operations({
         result: "mesh",
         synchronous: true,
     },
+    /**
+     * Its pixels are a scene module's zero-argument producer's, baked at
+     * generation (the packaged asset's path), or a run-time Uint8Array;
+     * its options the sampler and sRGB aggregate `pixelsTextureOptionsCpp`
+     * spells, when any are named.
+     */
+    createTexture2DFromPixels: {
+        features: ["texture:pixels"],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "prepared" },
+        ],
+        required: 4,
+        spell: (_engine, [engine, pixels, width, height, options]) =>
+            `bbl::create_texture_2d_from_pixels(${engine}, ${pixels}, ${width}, ${height}${options ? `, ${options}` : ""})`,
+        result: "texture",
+        synchronous: true,
+    },
     /** Its mesh arrives through `create_mesh_from_data`: no primitive of its own, no UV2, tangents or colours. */
     createTorusKnot: {
         sceneMesh: "from-data",
