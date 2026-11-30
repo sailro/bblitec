@@ -837,7 +837,20 @@ main().catch(console.error);
     const { cpp } = compileIrSource(source, { fileName: "shader-name.ts" });
     // One program, named by its position: the pin never reads a name back.
     assert.match(cpp, /bbl::create_shader_material\(\(\*stored_engine\), 0u\)/);
-    assert.doesNotMatch(cpp, /create_shader_material\(\(\*stored_engine\), 1u\)/);
+    assert.doesNotMatch(
+        cpp,
+        /create_shader_material\(\(\*stored_engine\), 1u\)/,
+    );
+    // A template literal of values generation knows is its text there.
+    compileIrSource(
+        source.replace(
+            "const VERTEX = `",
+            "const LANES = 1;\nconst VERTEX = `// ${LANES + 1} lanes\n",
+        ),
+        {
+            fileName: "shader-template.ts",
+        },
+    );
 });
 
 test("holds an engine handle's type as the program's stored engine", () => {

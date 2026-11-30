@@ -417,9 +417,32 @@ export function generationDocument(
 }
 
 /**
+ * A template's text at generation, a template literal's or the pin's
+ * `wgsl` tag's alike: its strings joined with `String` of each value,
+ * each a string, a number or a boolean generation knows.
+ */
+function joinedTemplate(
+    strings: readonly string[],
+    values: readonly IrExpression[],
+): string | typeof UNKNOWN_AT_GENERATION {
+    let text = strings[0] ?? "";
+    for (const [index, part] of values.entries()) {
+        const value = generationValue(part);
+        if (
+            typeof value !== "string" &&
+            typeof value !== "number" &&
+            typeof value !== "boolean"
+        )
+            return UNKNOWN_AT_GENERATION;
+        text += String(value) + (strings[index + 1] ?? "");
+    }
+    return text;
+}
+
+/**
  * The value an expression has at generation: the partial evaluator's
- * answer over constants, arithmetic of them, array and object literals of
- * them, reads of primitive locals never reassigned (`localInitializers`)
+ * answer over constants, arithmetic and templates of them, array and
+ * object literals of them, reads of primitive locals never reassigned (`localInitializers`)
  * and properties of records only read (`readOnlyRecords`);
  * `UNKNOWN_AT_GENERATION` for anything else.
  */
@@ -490,19 +513,10 @@ export function generationValue(
                       : undefined;
             if (tag === undefined || !PINNED_WGSL_TAG.includes(tag))
                 return UNKNOWN_AT_GENERATION;
-            let source = expression.strings[0] ?? "";
-            for (const [index, part] of expression.values.entries()) {
-                const value = generationValue(part);
-                if (
-                    typeof value !== "string" &&
-                    typeof value !== "number" &&
-                    typeof value !== "boolean"
-                )
-                    return UNKNOWN_AT_GENERATION;
-                source += String(value) + (expression.strings[index + 1] ?? "");
-            }
-            return source;
+            return joinedTemplate(expression.strings, expression.values);
         }
+        case "template":
+            return joinedTemplate(expression.strings, expression.values);
         case "unary": {
             const operand = generationValue(expression.operand);
             if (expression.operator === "!")
