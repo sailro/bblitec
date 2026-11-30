@@ -1079,6 +1079,15 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             held: "void",
         }),
     ],
+    // The other console methods are browser instrumentation, which the
+    // entry compiler erases: their arguments run, and nothing is written.
+    ...["error", "warn", "info", "debug"].map((method): [string, Speller] => [
+        `console.${method}`,
+        (call, spelling) => ({
+            cpp: `static_cast<void>(${spelling.array(spreadableArguments(call, spelling, 0))})`,
+            held: "void",
+        }),
+    ]),
     [
         "Array.prototype.push",
         (call, spelling) => ({
@@ -1644,28 +1653,32 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
 ]);
 /**
  * The library globals a program reads as function values, each the row of
- * `IR_INTRINSICS` of its name called with this many arguments.
+ * `IR_INTRINSICS` of its name called with this many arguments, or, for a
+ * variadic one, with every argument the function value is called with.
  */
-export const IR_GLOBAL_FUNCTIONS: ReadonlyMap<string, number> = new Map([
-    ...[
-        "Number",
-        "Boolean",
-        "String",
-        "isFinite",
-        "isNaN",
-        "Array.isArray",
-    ].map((name): [string, number] => [name, 1]),
-    ["Date.now", 0],
-    ...["isFinite", "isNaN", "isInteger", "isSafeInteger"].map(
-        (name): [string, number] => [`Number.${name}`, 1],
-    ),
-    ...[...MATH_MEMBERS]
-        .filter(([, row]) => !row.variadic)
-        .map(([member, row]): [string, number] => [
-            `Math.${member}`,
-            row.arity,
-        ]),
-]);
+export const IR_GLOBAL_FUNCTIONS: ReadonlyMap<string, number | "variadic"> =
+    new Map<string, number | "variadic">([
+        ["console.error", "variadic"],
+        ["console.warn", "variadic"],
+        ...[
+            "Number",
+            "Boolean",
+            "String",
+            "isFinite",
+            "isNaN",
+            "Array.isArray",
+        ].map((name): [string, number] => [name, 1]),
+        ["Date.now", 0],
+        ...["isFinite", "isNaN", "isInteger", "isSafeInteger"].map(
+            (name): [string, number] => [`Number.${name}`, 1],
+        ),
+        ...[...MATH_MEMBERS]
+            .filter(([, row]) => !row.variadic)
+            .map(([member, row]): [string, number] => [
+                `Math.${member}`,
+                row.arity,
+            ]),
+    ]);
 
 /** The library's error classes, as the runtime's class tables: `instanceof` and `extends` read them. */
 export const IR_ERROR_CLASSES: ReadonlyMap<string, string> = new Map([

@@ -638,9 +638,15 @@ function nodeRun(source: string): {
                 },
             }).outputText,
             {
+                // Only what console.log prints is compared: the other
+                // methods write to stderr in Node.
                 console: {
                     log: (...values: unknown[]) =>
                         lines.push(format(...values)),
+                    error: () => undefined,
+                    warn: () => undefined,
+                    info: () => undefined,
+                    debug: () => undefined,
                 },
                 exports: {},
             },
@@ -1713,6 +1719,35 @@ try { inner.return(undefined); } catch (error) { console.log(error === failure);
         { skip: !native },
         () => {
             runGeneratedProgram(native!, "ir-emit/generators", cpp, {
+                expectedOutput: expected.stdout,
+            });
+        },
+    );
+});
+
+test("console methods other than log run their arguments and write nothing, as the entry compiler erases them", (t) => {
+    const source = `
+let n = 0;
+function next(): number {
+    return ++n;
+}
+console.error("e", next());
+console.warn(next());
+console.info(next(), next());
+console.debug();
+const report = console.error;
+report(next());
+[next()].forEach(console.warn);
+console.log(n);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "console-erased.ts" });
+    const expected = nodeRun(source);
+    assert.equal(expected.stdout, "6\n");
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/console-erased", cpp, {
                 expectedOutput: expected.stdout,
             });
         },

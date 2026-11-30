@@ -3370,12 +3370,22 @@ class ProgramEmitter {
                 // Read as a value, the global is a function the program calls.
                 construct: false,
                 receiver: undefined,
-                arguments: Array.from({ length: arity }, (_, index) => ({
-                    cpp: `bbl::ir::argument(arguments, ${index})`,
-                    held: "value" as const,
-                    spread: false,
-                    constant: undefined,
-                })),
+                arguments:
+                    arity === "variadic"
+                        ? [
+                              {
+                                  cpp: "bbl::ir::Value(arguments)",
+                                  held: "value",
+                                  spread: true,
+                                  constant: undefined,
+                              },
+                          ]
+                        : Array.from({ length: arity }, (_, index) => ({
+                              cpp: `bbl::ir::argument(arguments, ${index})`,
+                              held: "value" as const,
+                              spread: false,
+                              constant: undefined,
+                          })),
             },
             this.intrinsicSpelling(node, undefined),
         );
