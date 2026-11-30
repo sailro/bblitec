@@ -3479,6 +3479,29 @@ main().catch(console.error);
     assert.ok(cpp.includes("bbl::ir::u8_array("), cpp);
 });
 
+test("walks a for...of once per element where its body records per call", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createHemisphericLight, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+const LIGHTS = [
+    { direction: [0, 1, 0], intensity: 0.6 },
+    { direction: [0, -1, 0], intensity: 0.3 },
+] as const;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    for (const light of LIGHTS) addToScene(scene, createHemisphericLight([...light.direction], light.intensity));
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "per-element-lights.ts" },
+    );
+    assert.ok(cpp.includes("bbl::create_hemispheric_light("), cpp);
+});
+
 test("settles an awaited async helper whose awaits all settle", () => {
     const source = (call: string) =>
         `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";

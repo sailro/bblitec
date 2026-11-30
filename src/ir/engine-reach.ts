@@ -4108,7 +4108,8 @@ export function engineReach(
     };
     /**
      * A `for...of` whose body gives a mesh a material its element chooses
-     * (`choosesMaterialBy`), over values generation knows
+     * (`choosesMaterialBy`) or runs an engine operation that reaches no
+     * other way out of run order (`needsRunOrder`), over values generation knows
      * (`knownElements`), left by no jump: walked once per element, the
      * loop kept, as the entry compiler's per-element specialization.
      * Whether it was; any other is walked out of run order.
@@ -4118,7 +4119,7 @@ export function engineReach(
             loop.await ||
             loop.local.reassigned ||
             !loopTakesEach(loop.local) ||
-            !choosesMaterialBy(loop)
+            !(choosesMaterialBy(loop) || needsRunOrder(loop.body))
         )
             return false;
         const elements = knownElements(loop);
