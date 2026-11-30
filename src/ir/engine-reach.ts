@@ -90,8 +90,11 @@ import {
     unchangedLocal,
     rewriteBlocks,
     programCallee,
-    withPassedArguments,
-    withUnrolledCounter,
+    settledTest,
+    withPathValues,
+    withoutPathValues,
+    holdsPathValue,
+    isGenerationList,
     reachedFunctions,
     unsettledAwait,
     unview,
@@ -1986,6 +1989,7 @@ export function engineReach(
                     signature: descriptor.signature,
                 };
             }
+            // A packaging input generation consumes: the call is erased.
             case "setDracoBaseUrl":
             case "setMeshoptBaseUrl":
                 configureDecoderBase(
@@ -1994,6 +1998,7 @@ export function engineReach(
                     knownString(call, 0, name).url,
                     call.node,
                 );
+                generated.add(call);
                 return undefined;
             case "setShaderUniform":
                 uniformSlotWrite(call, args[0]);
@@ -3603,6 +3608,18 @@ export function engineReach(
                     : "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
             );
         }
+        // Out of run order the store is recorded once, on a mesh each path
+        // may give another material.
+        if (
+            !ordered &&
+            severalPaths > 0 &&
+            name === "material" &&
+            (owner?.kind === "mesh" || owner?.kind === "runtime-mesh")
+        )
+            refuse(
+                stored.node,
+                "A mesh material stored out of run order, on one of several paths the reach walks, is not reached yet.",
+            );
         if (!ordered && name === "camera")
             refuse(
                 stored.node,
@@ -3925,7 +3942,7 @@ export function engineReach(
                             !literal &&
                             !calledOnce(fn) &&
                             ((referenced.has(fn) && !calledDirectly.has(fn)) ||
-                                !needsRunOrder(fn.body))
+                                !needsRunOrder(fn.body, parametersOf(fn)))
                         )
                             return bindAtRunTime(fn, args);
                         followedCalls.add(value);
@@ -3942,6 +3959,11 @@ export function engineReach(
                 const args = value.arguments.map((argument) =>
                     expression(argument.value),
                 );
+                // A material made on several paths is one creation site the
+                // run constructs at each: through its runtime profile, as out
+                // of run order, rather than a scene slot per walk.
+                if (severalPaths > 0 && madeAtRunTimeOnPaths(name))
+                    return constructAt(name, value);
                 const reached = operation(name, value, args);
                 // Walked on several paths (`walkIterations`, a function
                 // followed per call), what it made is each path's: a read
@@ -3951,6 +3973,20 @@ export function engineReach(
                     atRunTime.has(value) ? undefined : reached,
                 );
                 return reached;
+            }
+            // The branch a test generation settles on this path takes (a
+            // followed call's argument, `withPathValues`): the other does
+            // not run here. A test the run settles walks out of run order.
+            case "conditional": {
+                const taken = settledTest(value.test, accessorReads);
+                if (taken === undefined) {
+                    reachUnordered(value);
+                    return undefined;
+                }
+                return expression(
+                    taken ? value.then : value.otherwise,
+                    awaited,
+                );
             }
             // An array literal's elements run in order, once each.
             case "array":
@@ -4085,6 +4121,21 @@ export function engineReach(
         return steps;
     };
     let walkedIterations = 0;
+    /** How many enclosing walks repeat what is walked now: a counted loop's iterations, a function followed per call. */
+    let severalPaths = 0;
+    /** Runs `run` as one of several paths (`severalPaths`) when `repeated`. */
+    const onPaths = <T>(repeated: boolean, run: () => T): T => {
+        if (repeated) severalPaths++;
+        try {
+            return run();
+        } finally {
+            if (repeated) severalPaths--;
+        }
+    };
+    /** A material factory with a runtime profile (`runtimeProfileConstructionIntrinsics`). */
+    const madeAtRunTimeOnPaths = (name: string): boolean =>
+        runtimeProfileConstructionIntrinsics.has(name) &&
+        engineOperation(name)?.result === "material";
     /**
      * A counted loop's shape (`staticIndexLoopShape`) where generation
      * knows its count: a literal start up by one to a bound generation
@@ -4127,16 +4178,38 @@ export function engineReach(
         loop: IrStatement & { kind: "loop" },
         counted: CountedLoop,
     ): void => {
-        walkedIterations += counted.iterations;
+        walkPaths(
+            loop.test?.node ?? sourceFile,
+            loop.body,
+            Array.from(
+                { length: counted.iterations },
+                (_, index) =>
+                    new Map([[counted.counter, counted.start + index]]),
+            ),
+        );
+    };
+    /**
+     * A loop body walked once per iteration, in run order, each with the
+     * locals its iteration holds at their values (`paths`), within the
+     * compilation's budget (`MAX_STATIC_ITERATIONS`).
+     */
+    const walkPaths = (
+        site: ts.Node,
+        loopBody: IrBlock,
+        paths: readonly ReadonlyMap<IrLocal, GenerationValue>[],
+    ): void => {
+        walkedIterations += paths.length;
         if (walkedIterations > MAX_STATIC_ITERATIONS)
             refuse(
-                loop.test?.node ?? sourceFile,
+                site,
                 `The engine reach walks ${MAX_STATIC_ITERATIONS} static loop iterations at most.`,
             );
-        for (let index = 0; index < counted.iterations; index++)
-            withUnrolledCounter(counted.counter, counted.start + index, () => {
-                for (const inner of loop.body.statements) statement(inner);
-            });
+        onPaths(paths.length > 1, () => {
+            for (const path of paths)
+                withPathValues(path, () => {
+                    for (const inner of loopBody.statements) statement(inner);
+                });
+        });
     };
     /**
      * A counted loop of generation steps, walked once per iteration
@@ -4190,6 +4263,112 @@ export function engineReach(
         if (!counted) return false;
         walkIterations(loop, counted);
         return true;
+    };
+    /**
+     * A `for...of` whose body gives a mesh a material its element chooses
+     * (`choosesMaterialBy`), over values generation knows
+     * (`knownElements`), left by no jump: walked once per element, the
+     * loop kept, as the entry compiler's per-element specialization.
+     * Whether it was; any other is walked out of run order.
+     */
+    const iterateEach = (loop: IrStatement & { kind: "for-of" }): boolean => {
+        if (
+            loop.await ||
+            loop.local.reassigned ||
+            !loopTakesEach(loop.local) ||
+            !choosesMaterialBy(loop)
+        )
+            return false;
+        const elements = knownElements(loop);
+        if (!elements) return false;
+        walkPaths(
+            loop.iterable.node,
+            loop.body,
+            elements.map((element) => new Map([[loop.local, element]])),
+        );
+        return true;
+    };
+    /**
+     * Whether a loop body stores a mesh's material whose value reads the
+     * loop's local, or a local the current path holds at a value, through
+     * the initializers of the locals it reads.
+     */
+    const choosesMaterialBy = (
+        loop: IrStatement & { kind: "for-of" },
+    ): boolean => {
+        const chosen = (local: IrLocal): boolean =>
+            local === loop.local || holdsPathValue(local);
+        const reads = (value: IrExpression, seen: Set<IrLocal>): boolean => {
+            let found = false;
+            walker((each) => {
+                if (found || each.kind !== "local") return;
+                if (chosen(each.local)) found = true;
+                else if (!seen.has(each.local)) {
+                    seen.add(each.local);
+                    const initializer = localInitializer(each.local);
+                    if (initializer && reads(initializer, seen)) found = true;
+                }
+            }).expression(value);
+            return found;
+        };
+        let chooses = false;
+        walker((value) => {
+            if (
+                value.kind === "assign" &&
+                value.target.kind === "property" &&
+                value.target.name === "material" &&
+                pinnedHandleKind(value.target.object.type) === "mesh" &&
+                reads(value.value, new Set())
+            )
+                chooses = true;
+        }).block(loop.body);
+        return chooses;
+    };
+    /**
+     * The values a `for...of` takes where generation knows them: the
+     * array literal a local was declared with, which no read changes
+     * (`unchangedLocal`) and no store reaches through, nor through the
+     * loop's local (`storedThrough`).
+     */
+    const knownElements = (
+        loop: IrStatement & { kind: "for-of" },
+    ): readonly GenerationValue[] | undefined => {
+        const read = unview(loop.iterable);
+        if (
+            read.kind !== "local" ||
+            !unchangedLocal(read.local) ||
+            storedThrough().has(read.local) ||
+            storedThrough().has(loop.local)
+        )
+            return undefined;
+        const initializer = localInitializer(read.local);
+        const value = initializer && generationValue(initializer);
+        return isGenerationList(value) ? value : undefined;
+    };
+    let stored: Set<IrLocal> | undefined;
+    /** The locals a store's place reaches through (`a.b[i].c = v`: `a`). */
+    const storedThrough = (): ReadonlySet<IrLocal> => {
+        if (stored) return stored;
+        const found = new Set<IrLocal>();
+        const root = (value: IrExpression): void => {
+            const read = unview(value);
+            if (read.kind === "local") found.add(read.local);
+            else if (read.kind === "property" || read.kind === "element")
+                root(read.object);
+        };
+        for (const fn of program.functions)
+            walkFunction(fn, (value) => {
+                const place =
+                    value.kind === "assign" ||
+                    value.kind === "update" ||
+                    value.kind === "delete"
+                        ? value.target
+                        : undefined;
+                if (place?.kind === "property" || place?.kind === "element")
+                    root(place.object);
+            });
+        stored = found;
+        return found;
     };
     /** What `recordDeterministicRandomArrow` reads of the program. */
     const randomContext = {
@@ -4338,7 +4517,10 @@ export function engineReach(
                 if (finished) return finished;
             }
             return result;
-        } else if (each.kind !== "loop" || !iterate(each))
+        } else if (
+            !(each.kind === "loop" && iterate(each)) &&
+            !(each.kind === "for-of" && iterateEach(each))
+        )
             reachUnordered({ statements: [each] });
         return undefined;
     };
@@ -4370,7 +4552,9 @@ export function engineReach(
      * it; where generation does not know whether the argument is undefined
      * (no engine object reached, which never is), the initializer runs at
      * a time it does not know. A rest parameter's list is the run's: its
-     * arguments were reached at the call.
+     * arguments were reached at the call. A parameter the body never
+     * reassigns, whose argument is a primitive generation knows, has that
+     * value on this path (`withPathValues`).
      */
     const follow = (
         fn: IrFunction,
@@ -4383,6 +4567,8 @@ export function engineReach(
                 site,
                 "A recursive function running engine operations is not reached yet.",
             );
+        const onPath = new Map<IrLocal, GenerationValue>();
+        const literals = new Map<IrLocal, IrExpression>();
         for (const [index, parameter] of fn.parameters.entries()) {
             const argument = passed[index];
             let reached = parameter.rest ? undefined : args[index];
@@ -4395,11 +4581,26 @@ export function engineReach(
             }
             if (reached) values.set(parameter.local, reached);
             else values.delete(parameter.local);
+            if (
+                argument &&
+                !parameter.rest &&
+                !parameter.initializer &&
+                !parameter.local.reassigned &&
+                known !== UNKNOWN_AT_GENERATION &&
+                (known === null || typeof known !== "object")
+            )
+                onPath.set(parameter.local, known);
+            // Any other argument is the literal generation reads the
+            // parameter at where no read changes it (`literalOf`).
+            else if (argument && !parameter.rest)
+                literals.set(parameter.local, argument);
         }
         following.add(fn);
         followed.add(fn);
         try {
-            return withPassedArguments(fn, passed, () => body(fn));
+            return onPaths((callSites.get(fn)?.length ?? 0) > 1, () =>
+                withPathValues(onPath, () => body(fn), literals),
+            );
         } finally {
             following.delete(fn);
         }
@@ -4579,14 +4780,29 @@ export function engineReach(
     /**
      * Whether a block runs, itself or through the program functions it
      * calls, an engine operation that does not reach out of run order
-     * (`outOfOrderReach`): walked there, it would refuse.
+     * (`outOfOrderReach`): walked there, it would refuse. So does a
+     * mesh's material store of one of the `parameters` of the function
+     * the block is the body of: a material each call names, which only
+     * the walk of that call knows (the entry compiler's call inlined).
      */
     const needsRunOrder = (
         block: IrBlock,
+        parameters: ReadonlySet<IrLocal> = new Set(),
         seen = new Set<IrFunction>(),
     ): boolean => {
         let needs = false;
         walker((value) => {
+            if (
+                value.kind === "assign" &&
+                value.operator === undefined &&
+                value.target.kind === "property" &&
+                value.target.name === "material" &&
+                pinnedHandleKind(value.target.object.type) === "mesh"
+            ) {
+                const stored = unview(value.value);
+                if (stored.kind === "local" && parameters.has(stored.local))
+                    needs = true;
+            }
             const name = engineCallName(value);
             const reached = name !== undefined && engineOperation(name);
             if (reached && !outOfOrderReach(name, value, reached)) needs = true;
@@ -4594,11 +4810,15 @@ export function engineReach(
             const fn = name === undefined ? programCallee(value) : undefined;
             if (fn && engineFunctions.running.has(fn) && !seen.has(fn)) {
                 seen.add(fn);
-                if (needsRunOrder(fn.body, seen)) needs = true;
+                if (needsRunOrder(fn.body, parametersOf(fn), seen))
+                    needs = true;
             }
         }).block(block);
         return needs;
     };
+    /** The locals a function's parameters bind. */
+    const parametersOf = (fn: IrFunction): ReadonlySet<IrLocal> =>
+        new Set(fn.parameters.map((parameter) => parameter.local));
     /**
      * An engine operation out of run order (`outOfOrderReach`): one that
      * records nothing per call as in run order; a construction by a
@@ -4614,16 +4834,19 @@ export function engineReach(
         atRunTime.set(call, undefined);
         const reached = engineOperation(name);
         if (!reached) return refuseUnknownOperation(name, call);
+        // Once for every path: no path's values (`withoutPathValues`).
         const reach = () =>
-            operation(
-                name,
-                call,
-                call.kind === "call"
-                    ? call.arguments.map((argument) =>
-                          runtimeValue(argument.value),
-                      )
-                    : [],
-                true,
+            withoutPathValues(() =>
+                operation(
+                    name,
+                    call,
+                    call.kind === "call"
+                        ? call.arguments.map((argument) =>
+                              runtimeValue(argument.value),
+                          )
+                        : [],
+                    true,
+                ),
             );
         const how = outOfOrderReach(name, call, reached);
         let value: Reached | undefined;
@@ -4672,7 +4895,10 @@ export function engineReach(
         const name = engineCallName(read);
         return name === undefined ? undefined : constructAt(name, read);
     };
-    const reachUnordered = (at: IrExpression | IrBlock): void => {
+    /** Out of run order, once for every path: no path's values (`withoutPathValues`). */
+    const reachUnordered = (at: IrExpression | IrBlock): void =>
+        withoutPathValues(() => reachUnorderedOnce(at));
+    const reachUnorderedOnce = (at: IrExpression | IrBlock): void => {
         const calls: { name?: string; call: IrExpression; fn?: IrFunction }[] =
             [];
         const stores: IrExpression[] = [];
