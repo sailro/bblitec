@@ -690,20 +690,54 @@ async function main(): Promise<void> {
     await new Promise<void>((resolve) => setTimeout(resolve, 1));
     await registerScene(createSceneContext(engine));
     await startEngine(engine);
+    canvas.dataset.ready = "true";
 }
 main().catch(console.error);
 `,
         { fileName: "realm-canvas.ts" },
     );
     assert.equal(lowered.facts.realm, true);
-    // The canvas lookup stays: the realm engine renders into it.
+    // The canvas lookup and its dataset write stay: the realm engine
+    // renders into the window's primary canvas, whose readiness gates the
+    // capture.
     assert.deepEqual(lowered.facts.erasedBrowser, []);
+    assert.deepEqual(lowered.facts.primaryCanvasIds, ["renderCanvas"]);
+    assert.equal(lowered.facts.canvasReadyGate, true);
     for (const feature of [
         "platform:workers",
         "platform:window",
         "ui:rml",
     ] as const)
         assert.ok(lowered.parts.features.has(feature), feature);
+});
+
+test("refuses a realm program's engine canvas found other than by one known id", () => {
+    const realm = (lookup: string) => `import { createEngine, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    ${lookup}
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    for (const [lookup, message] of [
+        [
+            `const id = String(Math.random()); const engine = await createEngine(document.getElementById(id) as HTMLCanvasElement);`,
+            /found by an id generation knows only/,
+        ],
+        [
+            `const engine = await createEngine(document.querySelector("canvas") as HTMLCanvasElement);`,
+            /document\.getElementById lookup only/,
+        ],
+        [
+            `const engine = await createEngine(document.getElementById("a") as HTMLCanvasElement); await createEngine(document.getElementById("b") as HTMLCanvasElement);`,
+            /Multiple implicit engine canvases/,
+        ],
+    ] as const)
+        assert.throws(
+            () => lowerIrSource(realm(lookup), { fileName: "realm-lookup.ts" }),
+            message,
+        );
 });
 
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {

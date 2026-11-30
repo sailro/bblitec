@@ -1,5 +1,6 @@
 import type ts from "typescript";
 import { engineOperation } from "../engine-operations.js";
+import { opensCanvasReadyGate } from "../compiler/ui-operations.js";
 import { libraryName } from "../compiler/symbols.js";
 import { PINNED_PACKAGE } from "./frontend.js";
 import type {
@@ -27,7 +28,9 @@ import { refuse, refusalUnit } from "./refusal.js";
  * - The canvas a program finds is the PAL surface: an engine operation's
  *   canvas argument becomes `undefined`, its `dataset` instrumentation
  *   writes are erased, and so is the canvas itself, and the timings
- *   (`performance.now()`), once nothing else reads them.
+ *   (`performance.now()`), once nothing else reads them. A realm
+ *   program's canvas is the window document's primary canvas instead:
+ *   `createEngine` keeps it, and so do its `dataset` writes.
  *
  * Anything else of the browser stays, and emission refuses it. A program
  * that reaches no engine operation is left as it is.
@@ -53,6 +56,18 @@ export interface EngineFacts {
     /** The canvas lookups and instrumentation writes the stage erased. */
     readonly erasedBrowser: readonly ts.Node[];
     /**
+     * A realm program's primary canvas ids: those of the
+     * `document.getElementById` lookups whose element `createEngine`
+     * renders into, which the realm main creates in the window document
+     * before the entry runs. At most one; none outside a realm.
+     */
+    readonly primaryCanvasIds: readonly string[];
+    /**
+     * Whether a realm program writes its canvas's `dataset.ready`
+     * (`opensCanvasReadyGate`): the window capture waits for it.
+     */
+    readonly canvasReadyGate: boolean;
+    /**
      * The local holding the program's engine (`createEngine`'s result):
      * the engine every operation runs on. A program creating several
      * refuses.
@@ -76,6 +91,8 @@ export function engineStage(
             realm: false,
             settledAwaits: [],
             erasedBrowser: [],
+            primaryCanvasIds: [],
+            canvasReadyGate: false,
             engineLocal: undefined,
         };
     // A top-level await settles in the entry itself.
@@ -86,12 +103,15 @@ export function engineStage(
     recordLocalInitializers(program);
     foldShaderSources(program);
     const realm = program.functions.some((fn) => fn.async);
+    const canvases = canvasLocals(program);
     return {
         engine,
         entryWrapper: wrapper?.function,
         realm,
         settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
-        erasedBrowser: eraseBrowserHost(program, checker, realm),
+        erasedBrowser: eraseBrowserHost(program, checker, realm, canvases),
+        primaryCanvasIds: realm ? primaryCanvasIds(program) : [],
+        canvasReadyGate: realm && writesCanvasReady(program, canvases),
         engineLocal: engineLocal(program),
     };
 }
@@ -764,12 +784,8 @@ function eraseBrowserHost(
     program: IrProgram,
     checker: ts.TypeChecker,
     realm: boolean,
+    canvases: ReadonlySet<IrLocal>,
 ): ts.Node[] {
-    const canvases = new Set<IrLocal>();
-    for (const fn of program.functions)
-        for (const local of fn.locals)
-            if (libraryName(local.type) === "HTMLCanvasElement")
-                canvases.add(local);
     if (canvases.size === 0) return [];
     const expandoReads = globalExpandoReads(program);
     const erased: ts.Node[] = [];
@@ -777,7 +793,8 @@ function eraseBrowserHost(
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind === "expression") {
                 if (
-                    isInstrumentationWrite(statement.value, canvases) ||
+                    (!realm &&
+                        isInstrumentationWrite(statement.value, canvases)) ||
                     isUnreadGlobalExpando(statement.value, expandoReads)
                 ) {
                     erased.push(statement.value.node);
@@ -820,6 +837,119 @@ function eraseBrowserHost(
                 : undefined;
         });
     return erased;
+}
+
+/** The program's locals holding a canvas. */
+function canvasLocals(program: IrProgram): Set<IrLocal> {
+    const canvases = new Set<IrLocal>();
+    for (const fn of program.functions)
+        for (const local of fn.locals)
+            if (libraryName(local.type) === "HTMLCanvasElement")
+                canvases.add(local);
+    return canvases;
+}
+
+/**
+ * The ids of the `document.getElementById` lookups whose element
+ * `createEngine` renders into, through the locals never reassigned that
+ * hold it; refuses an id generation does not know, a canvas found any
+ * other way, and more than one id.
+ */
+function primaryCanvasIds(program: IrProgram): string[] {
+    const ids = new Set<string>();
+    const lookup = (value: IrExpression): void => {
+        const read = unview(value);
+        const initializer =
+            read.kind === "local"
+                ? localInitializers.get(read.local)
+                : undefined;
+        if (initializer) return lookup(initializer);
+        const id =
+            read.kind === "call" &&
+            read.callee.kind === "intrinsic" &&
+            DOCUMENT_ID_LOOKUPS.includes(read.callee.name)
+                ? read.arguments[0]
+                : undefined;
+        if (!id || id.spread)
+            return refuse(
+                value.node,
+                "A realm program's engine canvas is reached as a document.getElementById lookup only.",
+            );
+        const known = generationValue(id.value);
+        if (typeof known !== "string")
+            return refuse(
+                id.value.node,
+                "A realm program's engine canvas is found by an id generation knows only.",
+            );
+        ids.add(known);
+    };
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (engineCallName(expression) !== "createEngine") return;
+            const canvas =
+                expression.kind === "call"
+                    ? expression.arguments[0]
+                    : undefined;
+            if (canvas && !canvas.spread) lookup(canvas.value);
+        });
+    if (ids.size > 1)
+        refuse(
+            program.entry.declaration,
+            "Multiple implicit engine canvases require explicit host elements.",
+        );
+    return [...ids];
+}
+
+/** The library lookups that find a document element by its id. */
+const DOCUMENT_ID_LOOKUPS: readonly string[] = [
+    "document.getElementById",
+    "Document.prototype.getElementById",
+];
+
+/** Whether the program writes a canvas's `dataset.ready`. */
+function writesCanvasReady(
+    program: IrProgram,
+    canvases: ReadonlySet<IrLocal>,
+): boolean {
+    let ready = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            for (const property of canvasDatasetWrites(expression, canvases))
+                if (opensCanvasReadyGate("canvas", property)) ready = true;
+        });
+    return ready;
+}
+
+/**
+ * The `dataset` properties an expression writes on a canvas: `key` of
+ * `canvas.dataset.key = value`, the fields of the object literals
+ * `Object.assign(canvas.dataset, {...})` copies.
+ */
+function canvasDatasetWrites(
+    expression: IrExpression,
+    canvases: ReadonlySet<IrLocal>,
+): string[] {
+    if (expression.kind === "assign")
+        return expression.target.kind === "property" &&
+            isCanvasDataset(expression.target.object, canvases)
+            ? [expression.target.name]
+            : [];
+    if (
+        expression.kind !== "call" ||
+        expression.callee.kind !== "intrinsic" ||
+        expression.callee.name !== "Object.assign" ||
+        expression.callee.receiver !== undefined
+    )
+        return [];
+    const [target, ...sources] = expression.arguments;
+    if (!target || target.spread || !isCanvasDataset(target.value, canvases))
+        return [];
+    return sources.flatMap((source) => {
+        const object = unview(source.value);
+        return !source.spread && object.kind === "object"
+            ? object.layout.fields.map((field) => field.name)
+            : [];
+    });
 }
 
 /**

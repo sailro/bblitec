@@ -26,6 +26,7 @@ import {
     uiAppendTextCpp,
     uiCreateElementCpp,
     uiDatasetAttribute,
+    opensCanvasReadyGate,
     uiElementTagRefusal,
     uiSetAttributeCpp,
     uiSetDeclaredAttributeCpp,
@@ -6458,7 +6459,7 @@ export class UiProjection {
         value: Value,
         site: ts.Expression,
     ): void {
-        if (property === "ready" && element.uiTag === "canvas")
+        if (opensCanvasReadyGate(element.uiTag, property))
             this.windowCanvasReadyGate = true;
         const name = uiDatasetAttribute(property);
         this.context.reachJsData();
