@@ -63,6 +63,8 @@ export interface SpelledField {
     readonly boolean?: () => string;
     /** A native colour field the value reads (`scene.clearColor`), its location. */
     readonly color4?: () => string | undefined;
+    /** A render texture a task publishes that the value reads (`geomTask.geometryDepthTexture`), its reference. */
+    readonly renderTexture?: () => string | undefined;
     /** An object's or an array's fields at run time, each ToNumber (`EngineOperand.numberFields`). */
     readonly numberFields?: (
         keys: readonly (string | number)[],
@@ -1492,9 +1494,9 @@ function effectTaskOptionsFromBag(options: SpelledField): string {
 }
 
 /**
- * A render task's options from its bag: its name, target, clear colour and
- * flag, camera and canvas-size flag; the depth, resolve and shared-target
- * options are the entry compiler's alone.
+ * A render task's options from its bag: its name, target, resolve target,
+ * clear colour and flag, camera, canvas-size flag and depth; the depth
+ * clear and shared-target options are the entry compiler's alone.
  */
 function renderTaskOptionsFromBag(options: SpelledField): string {
     const field = (name: string) => options.field?.(name);
@@ -1508,6 +1510,8 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
                 "cam",
                 "cs",
                 "autoMirror",
+                "depth",
+                "rst",
             ].includes(name)
         )
             options.fail(`A render task's '${name}' is not spelled yet.`);
@@ -1516,6 +1520,7 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
         options.fail("Render task requires an rt render target.");
     const clearColor = field("clrColor");
     const camera = field("cam");
+    const depth = field("depth");
     return renderTaskOptionsCpp({
         name: field("name")?.cpp ?? '"render-task"',
         target,
@@ -1525,9 +1530,38 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
         hasCamera: camera !== undefined,
         canvasSize: field("cs")?.cpp ?? "false",
         autoMirror: field("autoMirror")?.cpp ?? "true",
-        depth: "bbl::RenderTextureRef{}",
-        resolve: "bbl::RenderTargetHandle{}",
+        depth: depth ? renderTextureFieldCpp(depth) : "bbl::RenderTextureRef{}",
+        resolve: field("rst")?.cpp ?? "bbl::RenderTargetHandle{}",
     });
+}
+
+/**
+ * A texture slot's value as the frame-graph reference it binds: a texture
+ * a task publishes as it is, a render target's colour attachment.
+ */
+export function renderTextureFieldCpp(texture: SpelledField): string {
+    return (
+        texture.renderTexture?.() ??
+        `bbl::render_target_texture(${texture.cpp})`
+    );
+}
+
+/** A copy task's creation from its options (`decideCopyTask`). */
+export function copyToTextureTaskCpp(
+    engine: string,
+    scene: string,
+    options: string,
+): string {
+    return `bbl::create_copy_to_texture_task(${engine}, ${scene}, ${options})`;
+}
+
+/** A geometry renderer task's creation from its options (`decideGeometryRendererTask`). */
+export function geometryRendererTaskCpp(
+    engine: string,
+    scene: string,
+    options: string,
+): string {
+    return `bbl::create_geometry_renderer_task(${engine}, ${scene}, ${options})`;
 }
 
 /**
@@ -1535,7 +1569,7 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
  * field (`scene.clearColor`), or a colour value's channels read at run
  * time.
  */
-function taskClearColorCpp(color: SpelledField): string {
+export function taskClearColorCpp(color: SpelledField): string {
     if (color.field)
         return spriteClearColorCpp((name) => color.field?.(name)?.cpp);
     const native = color.color4?.();
@@ -2414,6 +2448,26 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::set_effect_texture(${engine}, ${effect}, ${key}, ${texture})`,
         synchronous: true,
     },
+    /** Its descriptor prepared whole by the engine reach (`decideGeometryRendererTask`). */
+    createGeometryRendererTask: {
+        features: ["renderer:scene", "renderer:geometry-output"],
+        parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+        required: 3,
+        spell: (_engine, [options, engine, scene]) =>
+            geometryRendererTaskCpp(engine ?? "", scene ?? "", options ?? ""),
+        result: "task",
+        synchronous: true,
+    },
+    /** Its descriptor prepared whole by the engine reach (`decideCopyTask`). */
+    createCopyToTextureTask: {
+        features: ["renderer:scene", "renderer:geometry-output"],
+        parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+        required: 3,
+        spell: (_engine, [options, engine, scene]) =>
+            copyToTextureTaskCpp(engine ?? "", scene ?? "", options ?? ""),
+        result: "task",
+        synchronous: true,
+    },
     /** Its options a bag (`renderTaskOptionsFromBag`). */
     createRenderTask: {
         features: ["renderer:scene", "renderer:geometry-output"],
@@ -3116,6 +3170,31 @@ export function frameGraphTaskFeatures(withScene: boolean): readonly Feature[] {
         "frame-graph:resources",
         "renderer:post-process",
     ];
+}
+
+/**
+ * A post-process pass's or composite's `outputTexture`: the target it was
+ * given, or the one the pin's `prepareOutputTarget` made from its
+ * source's descriptor, which its record holds.
+ */
+export function postProcessOutputTargetCpp(
+    engine: string,
+    task: string,
+): string {
+    return `${recordAt(`${engine}.frame_tasks`, task)}.post_process.output_target`;
+}
+
+/**
+ * A plain post-process effect's parameter `slot` (`postProcessParamSlot`):
+ * a task recording one pass, so its parameter vector is that pass's; the
+ * backend rewrites the uniform block from it when `updateUniforms` asks.
+ */
+export function postProcessParamCpp(
+    engine: string,
+    task: string,
+    slot: number,
+): string {
+    return `${recordAt(`${engine}.frame_tasks`, task)}.post_process.passes[0].params[${slot}]`;
 }
 
 /** A post-process pass's creation from its options (`decidePostProcessTask`). */

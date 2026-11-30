@@ -47,7 +47,9 @@ import {
     engineReach,
     engineSamples,
     type StoreSpelling,
+    type TaskTarget,
 } from "./engine-reach.js";
+import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineStage,
     irPrimaryCanvasContext,
@@ -88,6 +90,10 @@ export interface IrCompilation {
     /** The meshes constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
+    /** The render textures tasks publish, by the read's node (`EngineReach.taskTextures`). */
+    readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
+    /** The render targets tasks publish, by the read's node (`EngineReach.taskTargets`). */
+    readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation. */
     readonly engineCreation: EngineCreationOptions;
     /** The functions the engine reach walked as callbacks the engine calls. */
@@ -209,6 +215,8 @@ function lowerIr(
         preparedCalls: reach.preparedCalls,
         runtimeMeshes: reach.runtimeMeshes,
         storeSpellings: reach.storeSpellings,
+        taskTextures: reach.taskTextures,
+        taskTargets: reach.taskTargets,
         engineCreation: reach.engineCreation,
         absorbed: reach.absorbed,
         postProcessCompositeCount:
@@ -363,6 +371,8 @@ function engineOriginated(
             engine(() => emission.vectorSet(object, vector, args, node)),
         colorField: (object, name, kind) =>
             engine(() => emission.colorField(object, name, kind)),
+        taskTexture: (object, node) =>
+            engine(() => emission.taskTexture(object, node)),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),
     };
@@ -403,6 +413,8 @@ function engineProgram(
                     preparedCalls: lowered.preparedCalls,
                     runtimeMeshes: lowered.runtimeMeshes,
                     storeSpellings: lowered.storeSpellings,
+                    taskTextures: lowered.taskTextures,
+                    taskTargets: lowered.taskTargets,
                     engineCreation: lowered.engineCreation,
                     engineSamples: engineSamples(
                         lowered.parts.engineMsaaSamples,

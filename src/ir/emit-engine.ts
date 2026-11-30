@@ -1,5 +1,6 @@
 import type ts from "typescript";
-import type { StoreSpelling } from "./engine-reach.js";
+import type { StoreSpelling, TaskTarget } from "./engine-reach.js";
+import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineObjectCppType,
     type EngineObjectKind,
@@ -70,6 +71,7 @@ import {
     realmEngineStartCpp,
     engineOperation,
     meshMaterialAssignmentCpp,
+    postProcessParamCpp,
     postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
@@ -151,11 +153,15 @@ export interface EngineEmission {
         node: ts.Node,
         operator?: IrBinaryOperator | IrLogicalOperator,
     ): readonly string[];
-    /** `object.<vector>.set(...)` on a handle-held object, as statements. */
+    /**
+     * `object.<vector>.set(...)` on a handle-held object, as statements:
+     * its arguments listed, or one array value spread (`set(...lanes)`),
+     * read lane by lane.
+     */
     vectorSet(
         object: EngineOperand,
         vector: string,
-        args: readonly EngineOperand[],
+        args: readonly EngineOperand[] | { readonly spread: EngineOperand },
         node: ts.Node,
     ): readonly string[];
     /**
@@ -168,6 +174,12 @@ export interface EngineEmission {
         name: string,
         kind: "color3" | "color4",
     ): string | undefined;
+    /**
+     * The read at `node` of a render texture the task `object` publishes
+     * (`EngineReach.taskTextures`): its reference, for a slot taking it;
+     * undefined for another read.
+     */
+    taskTexture(object: EngineOperand, node: ts.Node): string | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -211,6 +223,8 @@ export interface EngineOperand {
     readonly asBoolean?: () => string;
     /** A native colour field the operand reads (`scene.clearColor`), its location; undefined for another operand. */
     readonly color4?: () => string | undefined;
+    /** A render texture a task publishes that the operand reads (`EngineEmission.taskTexture`), its reference; undefined for another operand. */
+    readonly renderTexture?: () => string | undefined;
     /** The operand as a `double`, converted from the form it is held in (a number a value holds, checked). */
     readonly asNumber?: () => string;
     /**
@@ -292,6 +306,10 @@ export interface EngineEmissionOptions {
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** What the engine reach recorded for a store, by its node (`EngineReach.storeSpellings`). */
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
+    /** The render textures tasks publish, by the read's node (`EngineReach.taskTextures`). */
+    readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
+    /** The render targets tasks publish, by the read's node (`EngineReach.taskTargets`). */
+    readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
     readonly engineCreation: EngineCreationOptions;
     /** The engine's sample count (`knownEngineSampleCount`), which `engine.msaaSamples` reads. */
@@ -444,6 +462,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         primitive: "number",
                     };
             }
+            // A render target a task publishes (a pass's `outputTexture`).
+            const target = options.taskTargets.get(node);
+            if (target)
+                return {
+                    cpp: target(options.engine, object.cpp),
+                    handle: "render-target",
+                };
             // A barrier (`splat.firstSortReady`) is already passed: an
             // await of it waits on undefined.
             if (object.handle && isBarrierProperty(object.handle, name))
@@ -540,6 +565,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         name,
                     ),
                 );
+            // A plain post-process effect's settable option, into the
+            // parameter slot the engine reach resolved.
+            const param = options.storeSpellings.get(node);
+            if (
+                object.handle === "task" &&
+                param?.kind === "post-process-param"
+            )
+                return `${postProcessParamCpp(options.engine, object.cpp, param.slot)} = ${spellArgument({ kind: "number", precision: "double" }, value, name)};`;
             // A Standard material's diffuse texture, through the setter of
             // its storage the engine reach prepared: the IR holds a texture
             // as a `bbl::StoredTexture`, and the reach prepares only the file
@@ -914,6 +947,19 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 count: number,
                 precision: "float" | "double",
             ): string[] => {
+                if ("spread" in args) {
+                    const lanes =
+                        args.spread.lanes?.(count) ??
+                        refuse(
+                            args.spread.expression.node,
+                            `A spread argument of ${vector}.set is an array value here.`,
+                        );
+                    return lanes.map((lane) =>
+                        precision === "float"
+                            ? `static_cast<float>(${lane})`
+                            : lane,
+                    );
+                }
                 if (args.length !== count)
                     refuse(node, `${vector}.set takes ${count} numbers.`);
                 return args.map((arg) =>
@@ -959,6 +1005,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             object.handle && fieldValueKind(object.handle, name) === kind
                 ? fieldLocation(object.handle, name, object.cpp, options.engine)
                 : undefined,
+        taskTexture: (object, node) =>
+            options.taskTextures.get(node)?.cpp(object.cpp),
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>
             object.handle === "task" &&
@@ -1115,6 +1163,9 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
         ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
         ...(operand.color4 ? { color4: operand.color4 } : {}),
+        ...(operand.renderTexture
+            ? { renderTexture: operand.renderTexture }
+            : {}),
         ...(elements
             ? {
                   elements: () =>

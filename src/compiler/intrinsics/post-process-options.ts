@@ -29,7 +29,11 @@ import {
 } from "../../post-process-effects.js";
 import { doubleLiteral, stringLiteral } from "../../cpp-literals.js";
 import type { LoweringServices } from "../lowering-services.js";
-import { compileStaticNumber } from "../option-helpers.js";
+import {
+    compileRenderTargetSampleCount,
+    compileStaticNumber,
+    pinnedEnumMemberName,
+} from "../option-helpers.js";
 import { tableEntry, type TableOption } from "../table-options.js";
 import type {
     PostProcessCompositeManifest,
@@ -81,12 +85,24 @@ export interface TaskDescriptor extends Pick<LoweringServices, "fail"> {
     ): PostProcessOptionValue;
     /** Whether the render-target property `name` names a target: one written `undefined` or `null` names none. */
     namesTarget(name: string): boolean;
+    /** The member of the pin's `enumName` the property `name` names. */
+    enumMember(name: string, enumName: string): string;
+    /** The property `name`, an object literal, as a descriptor of its own. */
+    object(name: string): TaskDescriptor;
+    /** The property `name`, an array literal of object literals, as their descriptors. */
+    elements(name: string): readonly TaskDescriptor[];
 }
+
+/**
+ * How a task takes a texture: a pass's source or another texture it
+ * samples, both as colour, or the source a copy reads in any aspect.
+ */
+export type TextureUse = "pass-source" | "sampled" | "copied";
 
 /** What a task descriptor's properties spell at run time. */
 export interface TaskSpellings {
-    /** A texture property, sampled as colour, as the render-texture reference the frame graph carries; `passSource` for a pass's source. */
-    texture(name: string, passSource: boolean): string;
+    /** A texture property, as the render-texture reference the frame graph carries, for its `use`. */
+    texture(name: string, use: TextureUse): string;
     /** A render-target property's handle; the invalid handle where it names none. */
     target(name: string): string;
     /** A composite's source, the render target it sizes its intermediates from. */
@@ -99,10 +115,14 @@ export interface TaskSpellings {
     condition(name: string): string;
     /** The number `field` of an object property, as a `double`. */
     number(name: string, field: string): string;
+    /** A render attachment's sample count property, as the native count (`4u`). */
+    sampleCount(name: string): string;
+    /** A colour property, as a `bbl::Color4`. */
+    color4(name: string): string;
 }
 
 /** A pass or a composite: what generation records of it, and its creation's options from what the run spells. */
-interface DecidedTask<Manifest> {
+export interface DecidedTask<Manifest> {
     readonly manifest: Manifest;
     readonly cpp: (spellings: TaskSpellings) => string;
 }
@@ -169,7 +189,7 @@ export function decidePostProcessTask(
     return {
         manifest: { shaderIndex, intrinsic: effect.intrinsic, options },
         cpp: (spellings) => {
-            const source = spellings.texture("sourceTexture", true);
+            const source = spellings.texture("sourceTexture", "pass-source");
             const target = spellings.target("targetTexture");
             const viewport = hasViewport
                 ? `bbl::NormalizedViewport{${["x", "y", "width", "height"]
@@ -180,7 +200,7 @@ export function decidePostProcessTask(
                 ? spellings.condition("clear")
                 : "true";
             const extraTextures = effect.extraTextures.map((option) =>
-                spellings.texture(option, false),
+                spellings.texture(option, "sampled"),
             );
             const camera = effect.usesCamera
                 ? spellings.camera("camera")
@@ -270,7 +290,7 @@ export function decidePostProcessComposite(
                 spellings.task(option),
             );
             const extraTextures = composite.extraTextures.map((option) =>
-                spellings.texture(option, false),
+                spellings.texture(option, "sampled"),
             );
             const camera = composite.usesCamera
                 ? spellings.camera("camera")
@@ -422,7 +442,7 @@ export function compileDescriptorOptions(
 }
 
 /** A descriptor literal as the entry compiler reads it at generation. */
-function compilerTaskDescriptor(
+export function compilerTaskDescriptor(
     context: EngineOptionContext,
     object: ts.ObjectLiteralExpression,
 ): TaskDescriptor {
@@ -463,18 +483,49 @@ function compilerTaskDescriptor(
             targets.set(name, target);
             return target.value !== undefined;
         },
+        enumMember: (name, enumName) =>
+            pinnedEnumMemberName(
+                context,
+                context.unwrap(value(name)),
+                enumName,
+            ),
+        object: (name) =>
+            compilerTaskDescriptor(
+                context,
+                context.expectObjectLiteral(value(name)),
+            ),
+        elements: (name) => {
+            const array = context.unwrap(value(name));
+            if (!ts.isArrayLiteralExpression(array))
+                return context.fail(
+                    array,
+                    `A frame-graph task's ${name} must be an array literal.`,
+                );
+            return array.elements.map((element) =>
+                compilerTaskDescriptor(
+                    context,
+                    context.expectObjectLiteral(element),
+                ),
+            );
+        },
     };
 }
 
 /** A descriptor literal's run-time spellings, as the entry compiler compiles them. */
-function compilerTaskSpellings(
+export function compilerTaskSpellings(
     context: EngineOptionContext,
     object: ts.ObjectLiteralExpression,
 ): TaskSpellings {
     const value = (name: string) => context.objectProperty(object, name)!;
     return {
-        texture: (name, passSource) =>
-            compileTextureReference(context, object, name, "color", passSource),
+        texture: (name, use) =>
+            compileTextureReference(
+                context,
+                object,
+                name,
+                use === "copied" ? "any" : "color",
+                use === "pass-source",
+            ),
         target: (name) => optionalRenderTarget(context, object, name, true).cpp,
         sourceTarget: (name) => {
             const expression = value(name);
@@ -498,6 +549,9 @@ function compilerTaskSpellings(
                 field,
                 "double",
             ),
+        sampleCount: (name) =>
+            compileRenderTargetSampleCount(context, value(name)).cpp,
+        color4: (name) => context.compileColor4(value(name)),
     };
 }
 

@@ -311,6 +311,8 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
+        taskTextures: new Map(),
+        taskTargets: new Map(),
         engineCreation: {},
         engineSamples: 4,
         realm: false,
@@ -1453,6 +1455,8 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
+        taskTextures: new Map(),
+        taskTargets: new Map(),
         engineCreation: {},
         engineSamples: 4,
         realm: false,
@@ -2662,6 +2666,50 @@ main().catch(console.error);
     );
 });
 
+test("adds the lights of an array literal through a for...of in run order, a shadow generator's light among them", () => {
+    const source = (
+        added: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createPcfSpotlightShadowGenerator, createSceneContext, createSpotLight, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const ambient = createHemisphericLight([0, 1, 0], 0.5);
+    const spot = createSpotLight([0, 5, 0], [0, -1, 0], 1.2, 2);
+    const lights = [ambient, spot] as const;
+    ${added}
+    spot.shadowGenerator = createPcfSpotlightShadowGenerator(engine, spot, { mapSize: 512 });
+    setShadowTaskCasterMeshes(spot.shadowGenerator, [box]);
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    assert.match(
+        JSON.stringify(
+            lowerIrSource(
+                source("for (const light of lights) addToScene(scene, light);"),
+                { fileName: "lights.ts" },
+            ).parts.records([]),
+        ),
+        /"shadowGenerators":\[\{"kind":"pcf-spot","lightIndex":1,/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("addToScene(scene, ambient);"), {
+                fileName: "lights.ts",
+            }),
+        (error: Error) =>
+            error.name === "CompileError" &&
+            /lights\.ts:\d+:\d+: A shadow generator's light was never added to the scene\./.test(
+                error.message,
+            ),
+    );
+});
+
 test("reaches the frame graph's transmission store and a DDS environment background through the entry compiler's owners", () => {
     const { cpp, manifest } = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, getFrameGraph, registerScene, startEngine, type RenderTask } from "babylon-lite";
@@ -3559,4 +3607,175 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::update_post_process_uniforms\(\w+, \w+_bloom\);/);
     assert.ok(manifest.features.includes("renderer:post-process"));
+});
+
+test("sets an engine vector from one array value spread, lane by lane", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+function turn(angle: number): number[] {
+    return [0, Math.sin(angle / 2), 0, Math.cos(angle / 2)];
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    box.rotationQuaternion.set(...turn(0.5));
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "spread-set.ts" },
+    );
+    assert.match(
+        cpp,
+        /const bbl::ir::Value (\w+) = [^;]*turn[^;]*;[\s\S]*bbl::ir::tuple_number\(\1, 0\)[\s\S]*bbl::ir::tuple_number\(\1, 3\)/,
+    );
+});
+
+test("chains a post-process pass onto the target the one before it writes, and sets an option of it", () => {
+    const { cpp } = compileIrSource(
+        `import { addTask, addTaskAtStart, addToScene, createArcRotateCamera, createBlackAndWhitePostProcessTask, createBlurPostProcessTask, createBox, createEngine, createRenderTarget, createRenderTask, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine, 1));
+    const source = createRenderTarget({ lbl: "source", format: engine.format, samples: 1, size: { width: 256, height: 256 } });
+    addTaskAtStart(scene, createRenderTask({ name: "source", rt: source, clr: true }, engine, scene));
+    const blurX = createBlurPostProcessTask({ name: "blur-x", sourceTexture: source, direction: { x: 1, y: 0 }, kernel: 16 }, engine, scene);
+    const gray = createBlackAndWhitePostProcessTask({ name: "gray", sourceTexture: blurX.outputTexture, targetTexture: engine.scRT, degree: 0 }, engine, scene);
+    addTask(scene, blurX);
+    addTask(scene, gray);
+    await registerScene(scene);
+    gray.degree = 0.5;
+    gray.updateUniforms();
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "blur.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::PostProcessPassOptions\{"gray", 1u, bbl::render_target_texture\(bbl::handle_at\(\w+\.frame_tasks, \w+_blurX\)\.post_process\.output_target\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::handle_at\(\w+\.frame_tasks, \w+_gray\)\.post_process\.passes\[0\]\.params\[0\] = 0\.5;/,
+    );
+});
+
+/** A geometry renderer task whose textures a render task and a post-process pass (its `cocDepth`) take, then `after`'s statements. */
+function geometryTaskProgram(
+    after = "",
+    cocDepth = "geometryNormalizedViewDepthTexture",
+): string {
+    return `import { addTask, addToScene, createArcRotateCamera, createBox, createCircleOfConfusionPostProcessTask, createEngine, createGeometryRendererTask, createRenderTarget, createRenderTask, createSceneContext, GeometryTextureType, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    addToScene(scene, createBox(engine, 1));
+    const color = createRenderTarget({ lbl: "color", format: engine.format, samples: 1, size: { width: 256, height: 256 } });
+    const geometry = createGeometryRendererTask({ name: "geometry", samples: 1, textureDescriptions: [{ type: GeometryTextureType.NORMALIZED_VIEW_DEPTH }] }, engine, scene);
+    const task = createRenderTask({ name: "color", rt: color, depth: geometry.geometryDepthTexture, clrColor: scene.clearColor, clr: true }, engine, scene);
+    const coc = createCircleOfConfusionPostProcessTask({ name: "coc", sourceTexture: color, depthTexture: geometry.${cocDepth}!, camera, targetTexture: engine.scRT }, engine, scene);
+    addTask(scene, geometry);
+    addTask(scene, task);
+    addTask(scene, coc);
+    ${after}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+}
+
+test("creates a geometry renderer task whose textures a render task's depth and a pass take", () => {
+    const { cpp, manifest } = compileIrSource(geometryTaskProgram(), {
+        fileName: "geometry.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::create_geometry_renderer_task\(\w+, \w+, bbl::GeometryTaskOptions\{"geometry", 0u, 1u, \{bbl::GeometryTextureDescription\{bbl::GeometryTextureType::normalized_view_depth, bbl::GeometryTextureFormat::automatic\}\}, bbl::RenderTargetHandle\{\}, false, bbl::Color4\{\}, \{\}\}\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::RenderTaskOptions\{std::string\("color"\), [^;]*bbl::geometry_task_depth_texture\(\w+_geometry\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::geometry_task_texture\(\w+_geometry, bbl::GeometryTextureType::normalized_view_depth\)/,
+    );
+    assert.match(
+        JSON.stringify(
+            lowerIrSource(geometryTaskProgram(), {
+                fileName: "geometry.ts",
+            }).parts.records([]),
+        ),
+        /"geometryOutputTasks":\[\{"shaderIndex":0,"attachments":\["NORMALIZED_VIEW_DEPTH"\],"emitColor":false\}\]/,
+    );
+    assert.ok(manifest.features.includes("renderer:geometry-output"));
+});
+
+test("copies a render target and a geometry task's texture, over a viewport, after a render task resolving into a target", () => {
+    const { cpp, manifest } = compileIrSource(
+        geometryTaskProgram(
+            `addTask(scene, createCopyToTextureTask({ name: "depth-copy", sourceTexture: geometry.geometryNormalizedViewDepthTexture!, targetTexture: color, viewport: { x: 0, y: 0, width: 0.25, height: 0.25 } }, engine, scene));
+    addTask(scene, createCopyToTextureTask({ sourceTexture: color, targetTexture: engine.scRT }, engine, scene));`,
+        )
+            .replace("createBox,", "createBox, createCopyToTextureTask,")
+            .replace(
+                'const task = createRenderTask({ name: "color", rt: color,',
+                'const resolved = createRenderTarget({ lbl: "resolved", format: engine.format, samples: 1, size: { width: 256, height: 256 } });\n    const task = createRenderTask({ name: "color", rt: color, rst: resolved,',
+            ),
+        { fileName: "copy.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::RenderTaskOptions\{std::string\("color"\), [^;]*\w+_resolved/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_copy_to_texture_task\(\w+, \w+, bbl::CopyTaskOptions\{"depth-copy", bbl::geometry_task_texture\(\w+_geometry, bbl::GeometryTextureType::normalized_view_depth\), \w+_color, bbl::RenderTargetHandle\{\}, true, bbl::NormalizedViewport\{0\.0, 0\.0, 0\.25, 0\.25\}\}\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::CopyTaskOptions\{"copy-task", bbl::render_target_texture\(\w+_color\), bbl::swapchain_render_target\(\w+\), bbl::RenderTargetHandle\{\}, false, bbl::NormalizedViewport\{\}\}/,
+    );
+    assert.ok(manifest.features.includes("renderer:geometry-output"));
+});
+
+test("refuses a geometry task's texture it was not asked for, its depth sampled as colour, and one a program value holds", () => {
+    assert.throws(
+        () =>
+            compileIrSource(geometryTaskProgram("", "geometryAlbedoTexture"), {
+                fileName: "geometry.ts",
+            }),
+        /Geometry task did not request ALBEDO\./,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(geometryTaskProgram("", "geometryDepthTexture"), {
+                fileName: "geometry.ts",
+            }),
+        /Frame-graph depthTexture is sampled as colour, so it cannot be a depth attachment\./,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                geometryTaskProgram(
+                    "const depth = geometry.geometryDepthTexture; console.log(depth);",
+                ),
+                { fileName: "geometry.ts" },
+            ),
+        /The engine property geometryDepthTexture of a task is not spelled yet\./,
+    );
 });

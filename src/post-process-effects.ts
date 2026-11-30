@@ -494,6 +494,21 @@ export function postProcessEffect(
     );
 }
 
+/**
+ * The parameter slot a plain effect's settable option writes: the pin's
+ * `defineProperty` pair over its `params` row of that path; undefined
+ * for an option it does not define.
+ */
+export function postProcessParamSlot(
+    intrinsic: string,
+    option: string,
+): number | undefined {
+    const slot = postProcessEffect(intrinsic)?.params.findIndex(
+        (candidate) => candidate.path === option,
+    );
+    return slot === undefined || slot < 0 ? undefined : slot;
+}
+
 /** The `lib`-relative module the pinned package ships an entry point in. */
 export function pinnedEffectModule(
     entry: Pick<PostProcessEffect, "module">,

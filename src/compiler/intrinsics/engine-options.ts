@@ -1,6 +1,4 @@
-import { EmissionSet } from "../emission-transaction.js";
 import { sharedPinnedContext } from "../../lowering/context.js";
-import { geometryAttachmentDefaultFormat } from "../../pinned-shader-composer.js";
 import { pinnedDepthResolveTaskName } from "../../lowering/pinned-depth-resolve.js";
 import { pinnedDepthClearValue } from "../../lowering/pinned-depth-state.js";
 import {
@@ -13,25 +11,19 @@ import {
 } from "../render-target-options.js";
 import { renderTaskOptionsCpp } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
-// Frame-graph option lowering: render targets, render/geometry/copy
-// tasks, and the scene's default-render-task flag.
+// Frame-graph option lowering: render targets, render/copy tasks, and the
+// scene's default-render-task flag (geometry tasks are
+// geometry-task-options.ts's).
 //
 // Each function turns a task factory's options argument into the
-// C++ options struct literal the PAL executes, and the geometry task
-// also returns the manifest entry the generated shader table indexes
-// by reach order. The intrinsic lowerer in engine.ts calls these
-// through its context.
+// C++ options struct literal the PAL executes. The intrinsic lowerer in
+// engine.ts calls these through its context.
 import ts from "typescript";
 import { selectionArms } from "../syntax.js";
 import { renderTargetStandIn } from "./render-target-stand-in.js";
 import { ApplicationRealmRequired } from "../worker-modules.js";
 import { handleCppType } from "../data-types.js";
-import type {
-    Feature,
-    GeometryOutputTaskManifest,
-    GeometryTextureTypeName,
-    Value,
-} from "../types.js";
+import type { Feature, Value } from "../types.js";
 import {
     compileOptionalStaticBoolean,
     compilePositiveInteger,
@@ -39,7 +31,6 @@ import {
     compileStaticNumber,
     isSampleCount,
     staticNumberValue,
-    pinnedEnumMemberName,
     validateObjectProperties,
     type ObjectValidationContext,
     type PositiveIntegerContext,
@@ -50,39 +41,7 @@ import {
     staticTableEntry,
     staticTableOption,
     tableEntry,
-    type TableOption,
 } from "../table-options.js";
-
-const geometryTextureFormat: TableOption = {
-    table: { r16float: "bbl::GeometryTextureFormat::r16_float" },
-    refusal: (format) =>
-        `Unsupported geometry texture format override '${format}'.`,
-    name: "geometry texture format",
-    label: "geometry_format",
-};
-
-/**
- * A geometry description's `format`: the attachment's own pinned default
- * (`GEOMETRY_TEXTURE_DESCRIPTIONS[type].defaultFormat`, which the pin's
- * `format ?? defaultFormat` lands on either way) is the automatic format;
- * any other is an override the native table carries or refuses.
- */
-function compileGeometryTextureFormat(
-    context: Pick<LoweringServices, "compileStringLiteral" | "fail">,
-    type: GeometryTextureTypeName,
-    expression: ts.Expression,
-): string {
-    const table = {
-        ...geometryTextureFormat.table,
-        [geometryAttachmentDefaultFormat(type)]:
-            "bbl::GeometryTextureFormat::automatic",
-    };
-    return staticTableEntry(
-        context,
-        { ...geometryTextureFormat, table },
-        expression,
-    );
-}
 
 export interface EngineOptionContext
     extends
@@ -570,201 +529,6 @@ export function compileRenderTaskOptions(
     return { cpp, singleSampleTarget: signature?.samples === 1 };
 }
 
-export function compileGeometryTaskOptions(
-    context: EngineOptionContext,
-    expression: ts.Expression,
-): {
-    cpp: string;
-    manifest: GeometryOutputTaskManifest;
-} {
-    const object = context.expectObjectLiteral(expression);
-    validateObjectProperties(
-        context,
-        object,
-        [
-            "name",
-            "samples",
-            "textureDescriptions",
-            "targetTexture",
-            "targetTextureClearColor",
-        ],
-        "Reached geometry renderer tasks support name, samples, textureDescriptions, targetTexture, and targetTextureClearColor.",
-    );
-    const nameExpression = context.objectProperty(object, "name");
-    const samplesExpression = context.objectProperty(object, "samples");
-    const descriptionsExpression = context.objectProperty(
-        object,
-        "textureDescriptions",
-    );
-    if (!descriptionsExpression) {
-        context.fail(
-            object,
-            "Geometry renderer task requires textureDescriptions.",
-        );
-    }
-    const descriptions = context.unwrap(descriptionsExpression);
-    if (!ts.isArrayLiteralExpression(descriptions)) {
-        context.fail(
-            descriptions,
-            "Geometry textureDescriptions must be an array literal.",
-        );
-    }
-    if (
-        descriptions.elements.length === 0 ||
-        descriptions.elements.length > 8
-    ) {
-        context.fail(
-            descriptions,
-            "Geometry textureDescriptions must contain 1-8 entries.",
-        );
-    }
-    const attachments: GeometryTextureTypeName[] = [];
-    let velocityFormat: string | undefined;
-    const compiledDescriptions = descriptions.elements.map((element) => {
-        const description = context.expectObjectLiteral(element);
-        validateObjectProperties(
-            context,
-            description,
-            ["type", "format", "clearValue"],
-            "Geometry texture descriptions support type, format, and clearValue.",
-        );
-        const typeExpression = context.objectProperty(description, "type");
-        if (!typeExpression) {
-            context.fail(
-                description,
-                "Geometry texture description requires type.",
-            );
-        }
-        const type = compileGeometryTextureType(context, typeExpression);
-        if (attachments.includes(type)) {
-            context.fail(
-                typeExpression,
-                `Duplicate geometry texture type ${type}.`,
-            );
-        }
-        attachments.push(type);
-        const formatExpression = context.objectProperty(description, "format");
-        const format = formatExpression
-            ? compileGeometryTextureFormat(context, type, formatExpression)
-            : "bbl::GeometryTextureFormat::automatic";
-        if (type === "LINEAR_VELOCITY") {
-            velocityFormat = formatExpression
-                ? context.compileStringLiteral(formatExpression)
-                : geometryAttachmentDefaultFormat(type);
-        }
-        // An attachment's clear value is the pin's own, per lane
-        // (`GEOMETRY_TEXTURE_DESCRIPTIONS`), and the runtime already carries
-        // that table. A descriptor may restate it -- scene 148 spells out
-        // VIEW_DEPTH's zero -- but a genuine override has nowhere to go yet,
-        // so it is refused rather than dropped.
-        const clearExpression = context.objectProperty(
-            description,
-            "clearValue",
-        );
-        if (clearExpression) {
-            const clear = context.expectObjectLiteral(clearExpression);
-            const pinned = pinnedGeometryClearValue(type);
-            for (const channel of ["r", "g", "b", "a"] as const) {
-                const value = context.objectProperty(clear, channel);
-                const written = value
-                    ? compileStaticNumber(context, value, "clearValue")
-                    : 0;
-                if (written !== pinned) {
-                    context.fail(
-                        clearExpression,
-                        `Geometry ${type} clears to ${pinned} in Babylon Lite; ` +
-                            `this descriptor asks for ${written}, which this ` +
-                            "port does not carry per attachment.",
-                    );
-                }
-            }
-        }
-        return `bbl::GeometryTextureDescription{bbl::GeometryTextureType::${geometryEnumMember(type)}, ${format}}`;
-    });
-    const targetExpression = context.objectProperty(object, "targetTexture");
-    const target = targetExpression
-        ? context.compileValue(targetExpression)
-        : undefined;
-    if (target && targetExpression) {
-        context.expectKind(target, "render-target", targetExpression);
-    }
-    const clearColorExpression = context.objectProperty(
-        object,
-        "targetTextureClearColor",
-    );
-    if (clearColorExpression && !target) {
-        context.fail(
-            clearColorExpression,
-            "targetTextureClearColor requires targetTexture.",
-        );
-    }
-    const manifest: GeometryOutputTaskManifest = {
-        shaderIndex: context.sceneManifest.geometryOutputTasks.length,
-        attachments,
-        emitColor: target !== undefined,
-        ...(velocityFormat !== undefined ? { velocityFormat } : {}),
-    };
-    return {
-        cpp: `bbl::GeometryTaskOptions{${context.cppString(
-            nameExpression
-                ? context.compileStringLiteral(nameExpression)
-                : `geometry-${manifest.shaderIndex}`,
-        )}, ${manifest.shaderIndex}u, ${samplesExpression ? compileRenderTargetSampleCount(context, samplesExpression).cpp : "1u"}, {${compiledDescriptions.join(", ")}}, ${target?.cpp ?? "bbl::RenderTargetHandle{}"}, ${clearColorExpression ? "true" : "false"}, ${clearColorExpression ? context.compileColor4(clearColorExpression) : "bbl::Color4{}"}, {}}`,
-        manifest,
-    };
-}
-
-export function compileCopyTaskOptions(
-    context: EngineOptionContext,
-    expression: ts.Expression,
-): string {
-    const object = context.expectObjectLiteral(expression);
-    validateObjectProperties(
-        context,
-        object,
-        [
-            "name",
-            "sourceTexture",
-            "targetTexture",
-            "resolveTexture",
-            "viewport",
-            "ownsTargetTexture",
-        ],
-        "Reached copy tasks support name, sourceTexture, targetTexture, resolveTexture, viewport, and ownsTargetTexture.",
-    );
-    const nameExpression = context.objectProperty(object, "name");
-    const name = nameExpression
-        ? context.compileStringLiteral(nameExpression)
-        : "copy-task";
-    context.sceneManifest.recordCopyTask(name);
-    const sourceCpp = compileTextureReference(context, object, "sourceTexture");
-    const target = optionalRenderTarget(context, object, "targetTexture");
-    const resolveTarget = optionalRenderTarget(
-        context,
-        object,
-        "resolveTexture",
-    );
-    if (!target.value && !resolveTarget.value) {
-        context.fail(
-            object,
-            "Copy task requires targetTexture or resolveTexture.",
-        );
-    }
-    const viewportExpression = context.objectProperty(object, "viewport");
-    let viewport = "bbl::NormalizedViewport{}";
-    if (viewportExpression) {
-        const viewportObject = context.expectObjectLiteral(viewportExpression);
-        viewport = `bbl::NormalizedViewport{${requiredObjectNumber(context, viewportObject, "x", "double")}, ${requiredObjectNumber(context, viewportObject, "y", "double")}, ${requiredObjectNumber(context, viewportObject, "width", "double")}, ${requiredObjectNumber(context, viewportObject, "height", "double")}}`;
-    }
-    const options = `bbl::CopyTaskOptions{${context.cppString(name)}, ${sourceCpp}, ${target.cpp}, ${resolveTarget.cpp}, ${viewportExpression ? "true" : "false"}, ${viewport}}`;
-    // `ownsTargetTexture`: the task rebuilds its target at every graph build.
-    const ownsExpression = context.objectProperty(object, "ownsTargetTexture");
-    const owns = ownsExpression && context.compileBoolean(ownsExpression);
-    return owns && knownCondition(owns) !== false && target.value
-        ? `bbl::copy_task_owning_target(${context.requireEngine(target.value, context.objectProperty(object, "targetTexture")!)}, ${options}, ${owns})`
-        : options;
-}
-
 /**
  * `createDepthResolveTask`'s config: its two render targets and its name,
  * the pin's default when unnamed, where its refusals quote the config's.
@@ -791,39 +555,6 @@ export function compileDepthResolveTaskOptions(
         return cpp;
     };
     return `bbl::DepthResolveTaskOptions{${context.cppString(name)}, ${nameExpression ? "true" : "false"}, ${target("sourceTexture")}, ${target("targetTexture")}}`;
-}
-
-function compileGeometryTextureType(
-    context: EngineOptionContext,
-    expression: ts.Expression,
-): GeometryTextureTypeName {
-    const unwrapped = context.unwrap(expression);
-    const type = pinnedEnumMemberName(
-        context,
-        unwrapped,
-        "GeometryTextureType",
-    ) as GeometryTextureTypeName;
-    const supported = new EmissionSet<GeometryTextureTypeName>([
-        "IRRADIANCE",
-        "WORLD_POSITION",
-        "LOCAL_POSITION",
-        "REFLECTIVITY",
-        "VIEW_DEPTH",
-        "NORMALIZED_VIEW_DEPTH",
-        "SCREENSPACE_DEPTH",
-        "VIEW_NORMAL",
-        "WORLD_NORMAL",
-        "ALBEDO",
-        "LINEAR_VELOCITY",
-    ]);
-    if (!supported.has(type)) {
-        context.fail(unwrapped, `Unsupported geometry texture type '${type}'.`);
-    }
-    return type;
-}
-
-export function geometryEnumMember(type: GeometryTextureTypeName): string {
-    return type.toLowerCase();
 }
 
 /**
@@ -963,6 +694,12 @@ export function noteSampledTextureSamples(
     );
 }
 
+/** Which render textures a slot accepts (`compileRenderTextureValue`). */
+export interface RenderTextureSlot {
+    readonly sampling?: "color" | "any";
+    readonly sources?: readonly NonNullable<Value["renderTextureSource"]>[];
+}
+
 /** All `compileRenderTextureValue` needs: somewhere to refuse. */
 interface RenderTextureSlotContext extends Pick<LoweringServices, "fail"> {}
 
@@ -979,13 +716,10 @@ interface RenderTextureSlotContext extends Pick<LoweringServices, "fail"> {}
  */
 export function compileRenderTextureValue(
     context: RenderTextureSlotContext,
-    expression: ts.Expression,
+    expression: ts.Node,
     value: Value,
     describe: string,
-    options: {
-        sampling?: "color" | "any";
-        sources?: readonly NonNullable<Value["renderTextureSource"]>[];
-    } = {},
+    options: RenderTextureSlot = {},
 ): string {
     const sampling = options.sampling ?? "any";
     if (value.kind === "render-target") {
@@ -1075,18 +809,6 @@ function notFalse(
         node,
     );
     return { cpp: `(${stored} != false)` };
-}
-
-/**
- * What Babylon Lite clears one geometry attachment to.
- *
- * The pin's own per-lane table: every attachment clears to zero except the
- * normalized view depth, whose zero is the near plane under reverse-Z, so it
- * clears to one. The runtime carries the same table; this is only what a
- * descriptor's `clearValue` is checked against.
- */
-function pinnedGeometryClearValue(type: GeometryTextureTypeName): number {
-    return type === "NORMALIZED_VIEW_DEPTH" ? 1 : 0;
 }
 
 /** The engine's precision policy, as `createEngine` reads it. */
