@@ -25,6 +25,7 @@ import type { IrExpression, IrProgram, IrStatement } from "../src/ir/model.js";
 import { printProgram } from "../src/ir/print.js";
 import { representationOf } from "../src/ir/storage.js";
 import { compileIrSource } from "../src/ir/compile.js";
+import { pinnedLabPublicUrl } from "../src/pinned-lab-public.js";
 
 /** Scene 2 of the registry (Directional Light Sphere), as the lab writes it. */
 const scene2 = `import {
@@ -3293,6 +3294,52 @@ main().catch(console.error);
                 fileName: "flow-map-late.ts",
             }),
         /A camera a flow-map node-particle build replayed, written after the build/,
+    );
+});
+test("shapes default text data at generation and attaches its renderable, a pipeline change after the attachment refused", () => {
+    const source = (
+        after: string,
+    ) => `import { addTextRenderableToScene, createArcRotateCamera, createDefaultTextData, createEngine, createSceneContext, createTextRenderable, loadFont, registerScene, setAlphaToCoverage, startEngine } from "babylon-lite";
+const COLOR: readonly [number, number, number, number] = [1, 0.5, 0.25, 1];
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const font = await loadFont("/fonts/Roboto-Regular.ttf");
+    const data = createDefaultTextData(font, 64, "Hi", COLOR);
+    const scale = 0.01;
+    const text = createTextRenderable(data, { position: { x: -data.width * scale, y: 0, z: 0 }, scaling: { x: scale, y: scale, z: scale }, order: 2 });
+    setAlphaToCoverage(text, true);
+    addTextRenderableToScene(scene, text);
+    ${after}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (after: string, fileName: string) =>
+        compileIrSource(source(after), {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                fileName,
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const { cpp, manifest } = compile("", "text-static.ts");
+    for (const pattern of [
+        /bbl::create_compiled_text_data\(0\)/,
+        /\(\w+\)->width/,
+        /bbl::create_text_renderable\(\w+, \[&\]\(\) \{ bbl::TextRenderableOptions options; const double text_lane_0 = [^;]*->width[^;]*; [\s\S]*?options\.position = bbl::Vec3d\{text_lane_0, text_lane_1, text_lane_2\}; [\s\S]*?options\.order = 2\.0; return options; \}\(\)\)/,
+        /bbl::set_alpha_to_coverage\(\w+, true\)/,
+        /bbl::add_text_renderable_to_scene\(/,
+    ])
+        assert.match(cpp, pattern);
+    assert.doesNotMatch(cpp, /loadFont|load_font/);
+    assert.ok(manifest.features.includes("text:renderable"));
+    assert.throws(
+        () => compile("setAlphaToCoverage(text, false);", "text-late.ts"),
+        /Text pipeline\/order changes require definite initialization before text attachment/,
     );
 });
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {

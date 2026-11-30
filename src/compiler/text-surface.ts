@@ -129,6 +129,14 @@ export function retainTextValue(
     return { ...value, cpp };
 }
 
+/** A text data's laid-out `width` or `height`, which the pin's layout settled. */
+export function textDataExtentCpp(
+    owner: string,
+    axis: "width" | "height",
+): string {
+    return `(${owner})->${axis}`;
+}
+
 export function readTextProperty(
     context: TextSurfaceContext,
     owner: Value,
@@ -153,7 +161,7 @@ export function readTextProperty(
         if (name === "width" || name === "height")
             return {
                 kind: "number",
-                cpp: `(${owner.cpp})->${name}`,
+                cpp: textDataExtentCpp(owner.cpp, name),
                 dataType: { kind: "number" },
                 freshData: true,
             };

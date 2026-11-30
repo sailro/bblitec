@@ -1934,6 +1934,46 @@ export const ENGINE_OPERATIONS = operations({
     startParticleSystem: generationStep(1),
     stopParticleSystem: generationStep(1),
     animateParticleSystem: generationStep(2),
+    /**
+     * The text family's static path: generation loads the font and shapes
+     * each default text data (`recordTextData`), which native creates by
+     * its row (`textDataCreationCpp`); a renderable and its attachment the
+     * reach spells whole.
+     */
+    loadFont: generationStep(1),
+    createDefaultTextData: {
+        features: ["text:data"],
+        parameters: Array.from({ length: 5 }, (): EngineArgument => ({
+            kind: "absorbed",
+        })),
+        required: 3,
+        spell: () => "",
+        result: "text-data",
+        synchronous: true,
+    },
+    createTextRenderable: {
+        features: ["text:data", "text:renderable", "renderer:scene"],
+        parameters: [handle("text-data"), { kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        result: "text-renderable",
+        synchronous: true,
+    },
+    addTextRenderableToScene: {
+        features: ["text:data", "text:renderable", "renderer:scene"],
+        parameters: [handle("scene"), handle("text-renderable")],
+        required: 2,
+        spell: (_engine, [scene, renderable]) =>
+            `bbl::add_text_renderable_to_scene(${scene}, ${renderable})`,
+        synchronous: true,
+    },
+    setAlphaToCoverage: {
+        features: ["text:data"],
+        parameters: [handle("text-renderable"), { kind: "absorbed" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
     /** A set's registration, its request the reach's (`particleRegistrationCpp`). */
     registerNodeParticleSet: {
         features: [...PARTICLE_REGISTRATION_FEATURES],

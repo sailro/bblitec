@@ -335,6 +335,14 @@ import {
 } from "../compiler/intrinsics/particle.js";
 import { pinnedDefaultFlag } from "../lowering/pinned-material-defaults.js";
 import {
+    isTextLayoutNumber,
+    loadTextFont,
+    recordTextData,
+    staticTextLayoutOptions,
+    textDataCreationCpp,
+} from "../compiler/intrinsics/text.js";
+import type { StaticTextLayout } from "../pinned-text-data.js";
+import {
     isDeterministicRandomRead,
     recordDeterministicRandomArrow,
 } from "../compiler/deterministic-random.js";
@@ -605,6 +613,11 @@ type Reached =
     | {
           readonly kind: "asset-entities" | "asset-entity";
           readonly asset?: CompileAsset;
+      }
+    /** A font `loadFont` loaded at generation (`loadTextFont`). */
+    | {
+          readonly kind: "text-font";
+          readonly font: Exclude<ReturnType<typeof loadTextFont>, string>;
       }
     /** An array literal's elements (what `await Promise.all([...])` settles into). */
     | {
@@ -922,6 +935,9 @@ export function engineReach(
         assets,
         engineLifecycle: { engineHasStarted: () => started },
     });
+
+    /** Whether a text renderable was attached: its pipeline is settled from then on. */
+    let textAttached = false;
     const reachFeature = (feature: Feature, site: ts.Node): void =>
         reachFeatureIn(
             { features, featureSites },
@@ -954,6 +970,13 @@ export function engineReach(
         frameCallbackDepth: 0,
         runtimeControlFlowDepth: 0,
     });
+    /** What the text records read of the compilation (`TextRecordContext`). */
+    const textRecords = {
+        assetRegistry,
+        assetPayloads,
+        sceneManifest,
+        options: { fileName },
+    };
     const gltf: GltfContainerContext = {
         assetRegistry,
         assetPayloads,
@@ -2094,6 +2117,129 @@ export function engineReach(
                 generated.add(call);
                 return undefined;
             }
+            // The text family's static path: the font loaded and each
+            // default text data shaped at generation (the entry compiler's
+            // `loadTextFont`, `recordTextData`).
+            case "loadFont": {
+                const source = argument(call, 0);
+                const url = source && generationValue(source);
+                if (typeof url !== "string")
+                    return refuse(
+                        call.node,
+                        "loadFont takes a font URL generation knows.",
+                    );
+                const loaded = readingAsset(call.node, () =>
+                    loadTextFont(textRecords, url),
+                );
+                if (typeof loaded === "string")
+                    return refuse(call.node, loaded);
+                generated.add(call);
+                return { kind: "text-font", font: loaded };
+            }
+            case "createDefaultTextData": {
+                const [font] = args;
+                if (font?.kind !== "text-font")
+                    return refuse(
+                        call.node,
+                        "createDefaultTextData takes a font loadFont loaded.",
+                    );
+                const size = generationValue(argument(call, 1) ?? call);
+                if (!isTextLayoutNumber(size))
+                    return refuse(
+                        call.node,
+                        "Text font size must be finite and not negative zero for static materialization.",
+                    );
+                const content = argument(call, 2);
+                const text = content && generationValue(content);
+                if (text !== UNKNOWN_AT_GENERATION && typeof text !== "string")
+                    return refuse(
+                        content?.node ?? call.node,
+                        "Text content requires a string.",
+                    );
+                const layout: StaticTextLayout = {
+                    fontSizePx: size,
+                    text: typeof text === "string" ? text : "",
+                    ...(typeof text === "string" ? {} : { live: true }),
+                };
+                const color = argument(call, 3);
+                const known = color && generationValue(color);
+                if (color && known !== undefined) {
+                    if (
+                        !Array.isArray(known) ||
+                        known.length !== 4 ||
+                        !known.every(isTextLayoutNumber)
+                    )
+                        return refuse(
+                            color.node,
+                            "Static text color requires four known numeric components; a colour the run computes is not spelled yet.",
+                        );
+                    layout.color = known;
+                }
+                const options = argument(call, 4);
+                const bag = options && unview(options);
+                if (options && generationValue(options) !== undefined) {
+                    if (bag?.kind !== "object")
+                        return refuse(
+                            options.node,
+                            "Text layout options must be a direct static object literal; retained or dynamic option records are not materialized.",
+                        );
+                    layout.options = staticTextLayoutOptions(
+                        bag.layout.fields.map(({ name }, index) => [
+                            name,
+                            generationValue(bag.fields[index]!),
+                        ]),
+                        (_option, message) => refuse(options.node, message),
+                    );
+                }
+                const row = recordTextData(textRecords, font.font, layout);
+                if (typeof row === "string") return refuse(call.node, row);
+                if (row.layout.live) reachFeature("text:layout", call.node);
+                preparedCalls.set(call, (_engine, operands) =>
+                    textDataCreationCpp(
+                        row,
+                        row.layout.live
+                            ? (spelledOperand(
+                                  call,
+                                  name,
+                                  operands,
+                              )(2).text?.() ??
+                                  refuse(
+                                      call.node,
+                                      "A live text data's text is a string here.",
+                                  ))
+                            : "",
+                    ),
+                );
+                return undefined;
+            }
+            case "createTextRenderable":
+                preparedCalls.set(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return `bbl::create_text_renderable(${at(0).cpp}, ${textRenderableOptionsCpp(argument(call, 1), operands[1])})`;
+                });
+                return undefined;
+            // A text renderable's pipeline and the scene's text list are
+            // settled before the first attachment and the engine's start
+            // (the entry compiler's text admissions).
+            case "setAlphaToCoverage":
+                if (textAttached || started)
+                    refuse(
+                        call.node,
+                        "Text pipeline/order changes require definite initialization before text attachment; live pipeline rebinding and list rebuilding are not represented.",
+                    );
+                preparedCalls.set(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return `bbl::set_alpha_to_coverage(${at(0).cpp}, ${at(1).boolean?.() ?? refuse(call.node, "setAlphaToCoverage takes a boolean.")})`;
+                });
+                return undefined;
+            case "addTextRenderableToScene":
+                if (started)
+                    refuse(
+                        call.node,
+                        "Text attachment requires definite initialization; live text list rebuilding is not represented.",
+                    );
+                textAttached = true;
+                return undefined;
             // The pin's enabler returns the set it installed on.
             case "enableNodeParticleBlendModes": {
                 const [set] = args;
@@ -4491,7 +4637,8 @@ export function engineReach(
             if (
                 reached?.kind === "particle-graph" ||
                 reached?.kind === "particle-set" ||
-                reached?.kind === "particle-system"
+                reached?.kind === "particle-system" ||
+                reached?.kind === "text-font"
             )
                 generationLocals.add(each.local);
         } else if (each.kind === "block")
@@ -6223,6 +6370,93 @@ function spelledTaskDescriptor(
                 bag.fail(`The task's ${name} is a count generation knows.`)),
         color4: (name) => taskClearColorCpp(field(name)),
     };
+}
+
+/**
+ * `createTextRenderable`'s options, spelled at run time as the entry
+ * compiler's `compileRenderableOptions` snapshots them: each field in
+ * source order, a transform's components each read once in source order
+ * then stored whole; `{}` where none are passed.
+ */
+function textRenderableOptionsCpp(
+    options: IrExpression | undefined,
+    bag: SpelledField | undefined,
+): string {
+    if (!options || generationValue(options) === undefined) return "{}";
+    const object = unview(options);
+    if (object.kind !== "object" || !bag?.field)
+        return refuse(
+            options.node,
+            "Text renderable options require a direct object literal.",
+        );
+    const fail = (node: ts.Node, message: string): never =>
+        refuse(node, message);
+    const statements: string[] = [];
+    let lanes = 0;
+    for (const [index, { name }] of object.layout.fields.entries()) {
+        const value = object.fields[index]!;
+        const field =
+            bag.field(name) ??
+            fail(
+                value.node,
+                `Text renderable option '${name}' is not spelled here.`,
+            );
+        if (
+            name === "position" ||
+            name === "scaling" ||
+            name === "rotationQuaternion"
+        ) {
+            const vector = unview(value);
+            const axes =
+                name === "rotationQuaternion"
+                    ? ["x", "y", "z", "w"]
+                    : ["x", "y", "z"];
+            if (vector.kind !== "object")
+                return fail(
+                    value.node,
+                    "Text transform options require direct component literals; retained vector options are not represented.",
+                );
+            const names = vector.layout.fields.map((each) => each.name);
+            if (
+                names.length !== axes.length ||
+                !axes.every((axis) => names.includes(axis))
+            )
+                fail(
+                    vector.node,
+                    "Text transform options require every component, each once.",
+                );
+            const read = new Map<string, string>();
+            for (const axis of names) {
+                const lane = `text_lane_${lanes++}`;
+                statements.push(
+                    `const double ${lane} = ${
+                        field.field?.(axis)?.number?.() ??
+                        fail(
+                            vector.node,
+                            "Text transform options require named numeric components.",
+                        )
+                    };`,
+                );
+                read.set(axis, lane);
+            }
+            statements.push(
+                `options.${name === "rotationQuaternion" ? "rotation_quaternion" : name} = bbl::${name === "rotationQuaternion" ? "TextQuaternion" : "Vec3d"}{${axes.map((axis) => read.get(axis)!).join(", ")}};`,
+            );
+        } else if (name === "opacity" || name === "order")
+            statements.push(
+                `options.${name} = ${field.number?.() ?? fail(value.node, `Text renderable ${name} is a number.`)};`,
+            );
+        else if (name === "ignoreDepth")
+            statements.push(
+                `options.ignore_depth = ${field.boolean?.() ?? fail(value.node, "Text renderable ignoreDepth is a boolean.")};`,
+            );
+        else
+            fail(
+                value.node,
+                `Text renderable option '${name}' is not represented.`,
+            );
+    }
+    return `[&]() { bbl::TextRenderableOptions options; ${statements.join(" ")} return options; }()`;
 }
 
 /** The light's shadow generator, where a store gave it one. */

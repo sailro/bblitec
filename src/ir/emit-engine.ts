@@ -1,5 +1,6 @@
 import type ts from "typescript";
 import type { StoreSpelling, TaskTarget } from "./engine-reach.js";
+import { textDataExtentCpp } from "../compiler/text-surface.js";
 import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineObjectCppType,
@@ -478,6 +479,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 const counter = engineCounter(name, object.cpp);
                 if (counter) return { cpp: counter, primitive: "number" };
             }
+            if (
+                object.handle === "text-data" &&
+                (name === "width" || name === "height")
+            )
+                return {
+                    cpp: textDataExtentCpp(object.cpp, name),
+                    primitive: "number",
+                };
             // A render target a task publishes (a pass's `outputTexture`).
             const target = options.taskTargets.get(node);
             if (target)
