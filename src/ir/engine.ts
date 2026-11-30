@@ -199,6 +199,11 @@ const localInitializers = new WeakMap<IrLocal, IrExpression>();
 export function localInitializer(local: IrLocal): IrExpression | undefined {
     return localInitializers.get(local);
 }
+const loopIterables = new WeakMap<IrLocal, IrExpression>();
+/** What a `for...of` local the program never reassigns takes each value of (`loopIterables`). */
+export function loopIterable(local: IrLocal): IrExpression | undefined {
+    return loopIterables.get(local);
+}
 /** The pin's `wgsl` tag, through the package entry or its own module. */
 const PINNED_WGSL_TAG: readonly string[] = [
     `${PINNED_PACKAGE}#wgsl`,
@@ -312,6 +317,11 @@ function recordLocalInitializers(program: IrProgram): void {
                         statement.local,
                         statement.initializer,
                     );
+                else if (
+                    statement.kind === "for-of" &&
+                    !statement.local.reassigned
+                )
+                    loopIterables.set(statement.local, statement.iterable);
             },
         );
     for (const [local, count] of propertyReads) {

@@ -560,6 +560,66 @@ main().catch(console.error);
         );
 });
 
+test("stores on a scene's meshes at run time: a material, and a field of the material each holds", () => {
+    const source = (body: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createSphere, createStandardMaterial, registerScene,
+} from "babylon-lite";
+import type { StandardMaterialProps } from "babylon-lite";
+
+function tinted(): StandardMaterialProps {
+    const material = createStandardMaterial();
+    material.specularColor = [0, 0, 0];
+    return material;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createSphere(engine));
+    addToScene(scene, createSphere(engine));
+    for (const mesh of scene.meshes) {
+${body}
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source(`        if (mesh.name === "a") mesh.material = tinted();
+        const mat = mesh.material as StandardMaterialProps | undefined;
+        if (mat) mat.alpha = 0.5;`),
+        { fileName: "scene-meshes-stores.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const pattern of [
+        // The material a helper returns, made at run time, on each mesh.
+        /^bbl::set_mesh_material\(l\d+_engine, l\d+_mesh, \w+\(\)\);$/,
+        // A mesh's material slot boxed: undefined where it holds none (`box_engine`).
+        /^\[\[maybe_unused\]\] bbl::ir::Value l\d+_mat = bbl::ir::box_engine\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
+        /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(l\d+_mat, "a material"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
+    ])
+        assert.ok(
+            lines.some((line) => pattern.test(line)),
+            `missing ${pattern} in:\n${cpp}`,
+        );
+    // Another store the reach records on such a mesh refuses at its site.
+    assert.throws(
+        () =>
+            compileIrSource(source("        mesh.receiveShadows = true;"), {
+                fileName: "scene-meshes-stores.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A store to the property receiveShadows of a scene's mesh at run time is not reached yet.",
+    );
+});
+
 test("holds an engine handle's type as the program's stored engine", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";

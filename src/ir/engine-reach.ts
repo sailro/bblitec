@@ -38,7 +38,6 @@ import {
     isSubtreeNodeKind,
     subtreeVisibleCpp,
     effectRendererOptionsCpp,
-    recordMeshMaterial,
     shaderUniformSlotWriteCpp,
     uniformComponentsFromBag,
     shaderMaterialCreationCpp,
@@ -62,6 +61,7 @@ import {
     engineConstantName,
     generationDocument,
     localInitializer,
+    loopIterable,
     rewriteBlocks,
     withUnrolledCounter,
     reachedFunctions,
@@ -117,15 +117,18 @@ import {
     FRAME_GRAPH_TRANSMISSION,
     frameGraphTransmissionStore,
     GLTF_GROUP_SPEED_RATIO_FEATURES,
+    materialFieldHolds,
     materialValueFamily,
     recordMaterialDraw,
     recordMaterialFieldStore,
+    recordMeshMaterialStore,
     recordReceiveShadowsStore,
     materialRecordField,
     materialRecordProperties,
     materialTypeFamily,
     standardDiffuseTexture,
 } from "../compiler/assignments.js";
+import { carriedMaterialFacts } from "../compiler/properties.js";
 import { blendStateOf } from "../compiler/blend-state.js";
 import {
     ENGINE_OPTIONS,
@@ -293,6 +296,13 @@ type Reached =
     | { readonly kind: "camera"; readonly factory: string }
     | { readonly kind: "light"; readonly value: Value }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
+    /**
+     * A scene's meshes, a run-time list, and one of them: a mesh no scene
+     * record names, whose material is a loaded asset's
+     * (`carriedMaterialFacts`).
+     */
+    | { readonly kind: "runtime-meshes" }
+    | { readonly kind: "runtime-mesh" }
     | { readonly kind: "material"; readonly value: Value }
     | { readonly kind: "asset" }
     | {
@@ -1877,10 +1887,16 @@ export function engineReach(
                 materialRecordField(name))
         ) {
             const field = materialRecordField(name);
-            if (field && materialValueFamily(owner.value) !== field.family)
+            if (
+                field &&
+                !materialFieldHolds(
+                    field.family,
+                    materialValueFamily(owner.value),
+                )
+            )
                 refuse(
                     node,
-                    `A store to '${name}' requires a ${field.family === "pbr" ? "PBR" : "Standard"} material the engine reach knows.`,
+                    `A store to '${name}' requires a ${MATERIAL_FAMILY_NAMES[field.family]} material the engine reach knows.`,
                 );
             const known = plain ? generationValue(stored) : undefined;
             recordMaterialFieldStore(
@@ -1952,17 +1968,24 @@ export function engineReach(
             return;
         }
         if (
-            owner?.kind === "mesh" &&
-            name === "material" &&
-            value?.kind === "material"
-        )
-            recordMeshMaterial(
-                sceneManifest,
-                owner.sceneMeshIndex,
+            (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
+            name === "material"
+        ) {
+            if (value?.kind !== "material")
+                refuse(node, "A mesh material the engine reach does not know.");
+            recordMeshMaterialStore(
+                { sceneManifest },
+                owner.kind === "mesh"
+                    ? { sceneMeshIndex: owner.sceneMeshIndex }
+                    : {},
                 value.value,
+                (reason) => refuse(node, reason),
             );
-        else if (owner?.kind === "mesh" && name === "material")
-            refuse(node, "A mesh material the engine reach does not know.");
+        } else if (owner?.kind === "runtime-mesh")
+            refuse(
+                node,
+                `A store to the property ${name} of a scene's mesh at run time is not reached yet.`,
+            );
     };
 
     /**
@@ -1984,15 +2007,29 @@ export function engineReach(
     ): Reached | undefined =>
         owner?.kind === "particle-set" && name === "systems"
             ? { kind: "particle-systems", set: owner.set }
-            : owner?.kind === "render-target-texture"
-              ? renderTargetTextureMember(owner, name)
-              : owner?.kind !== "scene"
-                ? undefined
-                : name === "camera"
-                  ? owner.camera
-                  : name === "imageProcessing"
-                    ? { kind: "image-processing" }
-                    : undefined;
+            : owner?.kind === "runtime-mesh" && name === "material"
+              ? {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        ...carriedMaterialFacts({ kind: "mesh", cpp: "" }),
+                    },
+                }
+              : owner?.kind === "render-target-texture"
+                ? renderTargetTextureMember(owner, name)
+                : owner?.kind !== "scene"
+                  ? undefined
+                  : name === "camera"
+                    ? owner.camera
+                    : name === "imageProcessing"
+                      ? { kind: "image-processing" }
+                      : name === "meshes"
+                        ? { kind: "runtime-meshes" }
+                        : undefined;
+    /** What the reach knows of an element of what it reached, at a run-time index. */
+    const elementOf = (owner: Reached | undefined): Reached | undefined =>
+        owner?.kind === "runtime-meshes" ? { kind: "runtime-mesh" } : undefined;
     const expression = (
         value: IrExpression,
         awaited = false,
@@ -2104,7 +2141,7 @@ export function engineReach(
                     };
                 return owner?.kind === "tuple" && typeof index === "number"
                     ? owner.values[index]
-                    : undefined;
+                    : elementOf(owner);
             }
             case "assign": {
                 if (
@@ -2477,6 +2514,13 @@ export function engineReach(
         const sites = bindings.get(fn) ?? [];
         sites.push([...args]);
         bindings.set(fn, sites);
+        return runtimeReturn(fn);
+    };
+    /** The functions whose `runtimeReturn` is being answered, which answer none inside it. */
+    const returning = new Set<IrFunction>();
+    /** What a program function's one `return` reached at run time (`runtimeValue`). */
+    const runtimeReturn = (fn: IrFunction): Reached | undefined => {
+        if (returning.has(fn)) return undefined;
         const returns: IrExpression[] = [];
         walker(
             () => undefined,
@@ -2486,7 +2530,13 @@ export function engineReach(
             },
         ).block(fn.body);
         const [returned] = returns;
-        return returns.length === 1 ? runtimeValue(returned) : undefined;
+        if (returns.length !== 1) return undefined;
+        returning.add(fn);
+        try {
+            return runtimeValue(returned);
+        } finally {
+            returning.delete(fn);
+        }
     };
     /**
      * A function walked out of run order, once: each parameter but a rest
@@ -2564,7 +2614,8 @@ export function engineReach(
     /**
      * What the reach knows of a value out of run order: what run order
      * bound to a local never reassigned, else what the engine operation it
-     * was declared with reached (`constructAt`).
+     * was declared with reached (`constructAt`), or what a program
+     * function running engine operations returns (`runtimeReturn`).
      */
     const runtimeValue = (
         value: IrExpression | undefined,
@@ -2572,13 +2623,21 @@ export function engineReach(
         const read = value && unview(value);
         if (!read) return undefined;
         if (read.kind === "await") return runtimeValue(read.value);
-        if (read.kind === "local")
-            return read.local.reassigned
-                ? undefined
+        if (read.kind === "local") {
+            if (read.local.reassigned) return undefined;
+            const iterable = loopIterable(read.local);
+            return iterable
+                ? elementOf(runtimeValue(iterable))
                 : (values.get(read.local) ??
                       runtimeValue(localInitializer(read.local)));
+        }
         if (read.kind === "property")
             return member(runtimeValue(read.object), read.name);
+        if (read.kind === "element")
+            return elementOf(runtimeValue(read.object));
+        const called = programCallee(read);
+        if (called && engineFunctions.running.has(called))
+            return runtimeReturn(called);
         const name = engineCallName(read);
         return name === undefined ? undefined : constructAt(name, read);
     };
@@ -2655,9 +2714,14 @@ export function engineReach(
                 if (
                     field &&
                     !MATERIAL_COMPOSITION_STORES.includes(stored.target.name) &&
-                    materialTypeFamily(
-                        checker.getNonNullableType(stored.target.object.type),
-                    ) === field.family
+                    materialFieldHolds(
+                        field.family,
+                        materialTypeFamily(
+                            checker.getNonNullableType(
+                                stored.target.object.type,
+                            ),
+                        ),
+                    )
                 )
                     return;
                 if (!owner || stored.target.name === "camera")
@@ -3934,6 +3998,13 @@ function renderTargetTextureMember(
           ? { kind: "texture", storage: "render" }
           : undefined;
 }
+
+/** How a refusal names the families of a material record field. */
+const MATERIAL_FAMILY_NAMES = {
+    standard: "Standard",
+    pbr: "PBR",
+    "standard-or-pbr": "Standard or PBR",
+} as const;
 
 /** A material's record fields whose stores composition records (`recordMaterialFieldStore`). */
 const MATERIAL_COMPOSITION_STORES: readonly string[] = [

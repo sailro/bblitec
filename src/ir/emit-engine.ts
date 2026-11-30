@@ -615,7 +615,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         name,
                     ).join(", ")}}`,
                 );
-            // A material family's boolean or colour record field
+            // A material family's boolean, colour or number record field
             // (`materialRecordField`, the entry compiler's table; the
             // engine reach checked the family).
             const recordField =
@@ -643,6 +643,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         .join(" ");
                 }
                 const known = generationValue(value.expression);
+                if (recordField.value === "number") {
+                    const number = spellArgument(
+                        { kind: "number", precision: "double" },
+                        value,
+                        name,
+                    );
+                    return `${record}.${recordField.field} = ${recordField.precision === "float" ? `static_cast<float>(${number})` : number};`;
+                }
                 const spelled =
                     recordField.value === "color3"
                         ? spellArgument({ kind: "color3" }, value, name)

@@ -798,8 +798,18 @@ template <typename T> [[nodiscard]] std::optional<T> present(const Value& value)
     return type_name(value);
 }
 
-/** An engine object held in a dynamic place: its handle boxed (`EngineObject`). */
+/**
+ * An engine object held in a dynamic place: its handle boxed (`EngineObject`).
+ * A handle slot nothing filled (`mesh.material` of a mesh the loader gave
+ * none) holds the handle type's default, `bbl::invalid_handle` (the largest
+ * id), which names no engine object: undefined.
+ */
 template <typename T> [[nodiscard]] Value box_engine(T handle) {
+    if constexpr (requires { handle.value == T{}.value; }) {
+        using Id = decltype(handle.value);
+        if (T{}.value == std::numeric_limits<Id>::max() && handle.value == T{}.value)
+            return Value();
+    }
     return Value(EngineObject(std::move(handle)));
 }
 
