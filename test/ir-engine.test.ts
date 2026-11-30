@@ -1044,6 +1044,26 @@ main().catch(console.error);
     );
 });
 
+test("erases a canvas's dataset writes through a local holding its dataset", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const data = canvas.dataset;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+    data.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "dataset-alias.ts" },
+    );
+    assert.doesNotMatch(cpp, /canvas|dataset|data-ready/);
+});
+
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
