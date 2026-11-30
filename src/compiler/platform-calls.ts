@@ -33,7 +33,10 @@ import {
     type Value,
 } from "./types.js";
 import { UiProjection } from "./ui-projection.js";
-import { nativeUiStyleProperty } from "./ui-style-properties.js";
+import {
+    nativeUiStyleProperty,
+    uiGetStylePropertyCpp,
+} from "./ui-style-properties.js";
 import {
     uiAppendChildCpp,
     uiAppendTextCpp,
@@ -41,6 +44,7 @@ import {
     uiCreateElementCpp,
     uiClassNameRefusal,
     uiElementTagRefusal,
+    uiFindElementByIdCpp,
     uiSetAttributeCpp,
 } from "./ui-operations.js";
 import {
@@ -1548,7 +1552,11 @@ export class PlatformCalls {
                 this.ui.auditUiStylePropertyName(name, argumentAt(call, 0));
                 return {
                     kind: "string",
-                    cpp: `bbl::ui_get_style_property(${this.context.requireEngine(element, call)}, ${element.cpp}, ${this.context.cppString(property)})`,
+                    cpp: uiGetStylePropertyCpp(
+                        this.context.requireEngine(element, call),
+                        element.cpp,
+                        this.context.cppString(property),
+                    ),
                 };
             }
         }
@@ -1587,7 +1595,15 @@ export class PlatformCalls {
             if (!tag || id === undefined || optionalReceiver)
                 return {
                     kind: "data",
-                    cpp: `bbl::ui_find_element_by_id(${engine}, ${byId ? this.ui.uiStringCpp(argumentAt(call, 0), "element id") : this.context.cppString(id!)})`,
+                    cpp: uiFindElementByIdCpp(
+                        engine,
+                        byId
+                            ? this.ui.uiStringCpp(
+                                  argumentAt(call, 0),
+                                  "element id",
+                              )
+                            : this.context.cppString(id!),
+                    ),
                     dataType: {
                         kind: "optional",
                         inner: { kind: "handle", handle: "ui-element" },

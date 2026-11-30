@@ -113,6 +113,11 @@ export function uiDatasetValueCpp(
     return `bbl::ui_dataset_value(${engine}, ${element}, ${attribute})`;
 }
 
+/** `document.getElementById(id)`: the element, or none. */
+export function uiFindElementByIdCpp(engine: string, id: string): string {
+    return `bbl::ui_find_element_by_id(${engine}, ${id})`;
+}
+
 /** `element.setAttribute(name, value)`. */
 export function uiSetAttributeCpp(
     engine: string,
