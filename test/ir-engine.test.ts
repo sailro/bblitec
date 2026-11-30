@@ -3502,6 +3502,71 @@ main().catch(console.error);
     assert.ok(cpp.includes("bbl::create_hemispheric_light("), cpp);
 });
 
+test("walks an if its path settles in run order", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createHemisphericLight, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+const ROWS = [
+    { lit: true, intensity: 0.6 },
+    { lit: false, intensity: 0.3 },
+] as const;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    for (const row of ROWS) {
+        if (row.lit) addToScene(scene, createHemisphericLight([0, 1, 0], row.intensity));
+    }
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "path-settled-if.ts" },
+    );
+    assert.ok(cpp.includes("bbl::create_hemispheric_light("), cpp);
+});
+
+test("folds a shader source a known string's replace and a known number's text build", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+const DEPTH_BIAS = 0.0001;
+const VERTEX = \`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position * HEIGHT, 1.0);
+  out.position.z = out.position.z + BIAS / out.position.w;
+  return out;
+}\`;
+const FRAGMENT = \`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> { return vec4<f32>(0.2, 0.3, 0.4, 1.0); }\`;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    box.material = createShaderMaterial({
+        name: "folded",
+        vertexSource: VERTEX.replace("HEIGHT", "1.6").replace("BIAS", DEPTH_BIAS.toExponential(6)),
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+    });
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "folded-replace.ts" },
+    );
+    assert.ok(
+        cpp.includes("bbl::create_shader_material(") ||
+            cpp.includes("shader_material"),
+        cpp,
+    );
+});
+
 test("settles an awaited async helper whose awaits all settle", () => {
     const source = (call: string) =>
         `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";

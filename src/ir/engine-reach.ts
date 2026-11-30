@@ -4327,6 +4327,10 @@ export function engineReach(
     const statement = (
         each: IrStatement,
     ): { returned: Reached | undefined } | undefined => {
+        const taken =
+            each.kind === "if"
+                ? settledTest(each.test, accessorReads)
+                : undefined;
         if (each.kind === "expression") expression(each.value);
         else if (each.kind === "declare") {
             const reached = each.initializer && expression(each.initializer);
@@ -4360,6 +4364,15 @@ export function engineReach(
                 if (finished) return finished;
             }
             return result;
+        } else if (each.kind === "if" && taken !== undefined) {
+            // A test the current path settles (a followed call's argument,
+            // a loop's element, `withPathValues`): its branch runs in order,
+            // as a block; the other does not run on this path.
+            const branch = taken ? each.then : each.otherwise;
+            for (const inner of branch?.statements ?? []) {
+                const result = statement(inner);
+                if (result) return result;
+            }
         } else if (
             !(each.kind === "loop" && iterate(each)) &&
             !(each.kind === "for-of" && iterateEach(each))

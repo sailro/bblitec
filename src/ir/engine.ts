@@ -718,46 +718,36 @@ function recordMember(
 
 /**
  * A library call generation answers, as the entry compiler's browser
- * evaluation does: a known number's `toFixed`, `toExponential` or
- * `toPrecision`, `parseFloat` of a known string, and a read of a query a
+ * evaluation does: a known number's or string's method (`knownMethodCall`),
+ * `parseFloat` of a known string, and a read of a query a
  * `URLSearchParams` built from a known text holds (search-params.ts).
  */
 function generationCall(
     call: IrExpression & { kind: "call" },
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
-    if (
-        call.callee.kind !== "intrinsic" ||
-        call.arguments.some((argument) => argument.spread)
-    )
+    if (call.arguments.some((argument) => argument.spread))
         return UNKNOWN_AT_GENERATION;
     const values = call.arguments.map((argument) =>
         generationValue(argument.value),
     );
+    if (call.callee.kind === "method" && call.callee.receiver)
+        return knownMethodCall(
+            generationValue(call.callee.receiver),
+            call.callee.name,
+            values,
+        );
+    if (call.callee.kind !== "intrinsic") return UNKNOWN_AT_GENERATION;
     const [first, second] = values;
+    const method = /^(?:Number|String)\.prototype\.(\w+)$/.exec(
+        call.callee.name,
+    );
+    if (method && call.callee.receiver)
+        return knownMethodCall(
+            generationValue(call.callee.receiver),
+            method[1]!,
+            values,
+        );
     switch (call.callee.name) {
-        // A known number's text, as JavaScript writes it (`${x.toFixed(1)}`
-        // in a shader source); a digit count it refuses is unknown.
-        case "Number.prototype.toFixed":
-        case "Number.prototype.toExponential":
-        case "Number.prototype.toPrecision": {
-            const number =
-                call.callee.receiver && generationValue(call.callee.receiver);
-            if (
-                typeof number !== "number" ||
-                values.length > 1 ||
-                (first !== undefined && typeof first !== "number")
-            )
-                return UNKNOWN_AT_GENERATION;
-            try {
-                return call.callee.name === "Number.prototype.toFixed"
-                    ? number.toFixed(first)
-                    : call.callee.name === "Number.prototype.toExponential"
-                      ? number.toExponential(first)
-                      : number.toPrecision(first);
-            } catch {
-                return UNKNOWN_AT_GENERATION;
-            }
-        }
         case "parseFloat":
             return values.length === 1 && typeof first === "string"
                 ? parseFloat(first)
@@ -781,6 +771,45 @@ function generationCall(
         default:
             return UNKNOWN_AT_GENERATION;
     }
+}
+
+/**
+ * A method of a number or a string generation knows, called with values it
+ * knows, as JavaScript answers it: a number's `toFixed`, `toExponential` or
+ * `toPrecision` (`${x.toFixed(1)}` in a shader source), a string's
+ * `replace` or `replaceAll` of a string by a string. A call JavaScript
+ * throws for (a digit count out of range) is unknown.
+ */
+function knownMethodCall(
+    receiver: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    name: string,
+    values: readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[],
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    const [first, second] = values;
+    try {
+        if (
+            typeof receiver === "number" &&
+            values.length <= 1 &&
+            (first === undefined || typeof first === "number")
+        ) {
+            if (name === "toFixed") return receiver.toFixed(first);
+            if (name === "toExponential") return receiver.toExponential(first);
+            if (name === "toPrecision") return receiver.toPrecision(first);
+        }
+        if (
+            typeof receiver === "string" &&
+            values.length === 2 &&
+            typeof first === "string" &&
+            typeof second === "string"
+        ) {
+            if (name === "replace") return receiver.replace(first, second);
+            if (name === "replaceAll")
+                return receiver.replaceAll(first, second);
+        }
+    } catch {
+        return UNKNOWN_AT_GENERATION;
+    }
+    return UNKNOWN_AT_GENERATION;
 }
 
 /**
