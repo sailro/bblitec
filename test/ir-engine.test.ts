@@ -123,6 +123,27 @@ test("settles the entry wrapper's engine awaits and erases the canvas and its in
     );
 });
 
+test("follows an entry helper called with options, which generation reads through its parameter", () => {
+    const source = `import { createEngine, createSceneContext, createArcRotateCamera, registerScene, startEngine } from "babylon-lite";
+interface Options { precise: boolean }
+async function run(options: Options): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement, {
+        useHighPrecisionMatrix: options.precise,
+    });
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+run({ precise: true }).catch(console.error);
+`;
+    const { facts } = staged(source);
+    assert.equal(facts.entryWrapper?.name, "run");
+    assert.equal(facts.realm, false);
+    const { manifest } = compileIrSource(source, { fileName: "entry-helper.ts" });
+    assert.ok(manifest.features.includes("renderer:high-precision-matrix"));
+});
+
 test("keeps an entry wrapper async where an await does not settle at generation: a realm program", () => {
     const { facts, dump } = staged(`import { createEngine } from "babylon-lite";
 async function main(): Promise<void> {

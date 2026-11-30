@@ -236,7 +236,8 @@ export function withUnrolledCounter<T>(
  * The locals never reassigned the program only reads properties of
  * (`INFO.cellWidthPx`): no store, call, alias or escape reaches their
  * object, so a property of the object literal they were declared with
- * keeps its value.
+ * keeps its value; so does a parameter's, of the object literal its one
+ * call site passes (`recordInitializer`).
  */
 const readOnlyRecords = new WeakSet<IrLocal>();
 
@@ -315,7 +316,7 @@ function recordLocalInitializers(program: IrProgram): void {
             },
         );
     for (const [local, count] of propertyReads) {
-        const initializer = localInitializers.get(local);
+        const initializer = recordInitializer(local);
         if (
             reads.get(local) === count &&
             initializer &&
@@ -323,6 +324,18 @@ function recordLocalInitializers(program: IrProgram): void {
         )
             readOnlyRecords.add(local);
     }
+}
+
+/**
+ * The literal a record local holds from its start: its initializer, or the
+ * argument of a parameter's one call site (`parameterArguments`).
+ */
+function recordInitializer(local: IrLocal): IrExpression | undefined {
+    const passed = parameterArguments.get(local);
+    return (
+        localInitializers.get(local) ??
+        (passed?.length === 1 ? passed[0] : undefined)
+    );
 }
 
 /**
@@ -383,7 +396,7 @@ export function generationValue(
             const object = unview(expression.object);
             if (object.kind !== "local" || !readOnlyRecords.has(object.local))
                 return UNKNOWN_AT_GENERATION;
-            const initializer = localInitializers.get(object.local);
+            const initializer = recordInitializer(object.local);
             if (!initializer || readingLocals.has(object.local))
                 return UNKNOWN_AT_GENERATION;
             readingLocals.add(object.local);
@@ -1013,7 +1026,9 @@ function settleAwaits(
 
 /**
  * `main().catch(handler)`, `main();` or `void main();` at the top level,
- * made synchronous when its awaits all settle.
+ * made synchronous when its awaits all settle; as the entry compiler's
+ * `entryReporterPromise`, the entry may be a helper called with arguments
+ * (`runScene(options).catch(handler)`), none spread.
  */
 function settleEntryWrapper(
     program: IrProgram,
@@ -1037,7 +1052,7 @@ function settleEntryWrapper(
             !call ||
             call.kind !== "call" ||
             call.callee.kind !== "function" ||
-            call.arguments.length > 0
+            call.arguments.some((argument) => argument.spread)
         )
             continue;
         const fn = call.callee.function;

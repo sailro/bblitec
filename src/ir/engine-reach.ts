@@ -2122,8 +2122,9 @@ export function engineReach(
                 const name = engineCallName(value);
                 if (name === undefined) {
                     // The entry wrapper a realm program keeps asynchronous,
-                    // `main().catch(handler)`: `main` runs in order, the
-                    // handler out of order.
+                    // `main().catch(handler)`: `main` runs in order, its
+                    // parameters bound to its arguments, the handler out of
+                    // order.
                     const caught =
                         value.callee.kind === "intrinsic" &&
                         value.callee.name === "Promise.prototype.catch"
@@ -2135,7 +2136,14 @@ export function engineReach(
                         wrapper.callee.kind === "function" &&
                         wrapper.callee.function === facts.entryWrapper
                     ) {
-                        body(wrapper.callee.function);
+                        follow(
+                            wrapper.callee.function,
+                            wrapper.arguments.map((argument) => argument.value),
+                            wrapper.arguments.map((argument) =>
+                                expression(argument.value),
+                            ),
+                            wrapper.node,
+                        );
                         for (const argument of caught ? value.arguments : [])
                             reachUnordered(argument.value);
                         return undefined;
