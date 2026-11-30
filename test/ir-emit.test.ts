@@ -1781,6 +1781,27 @@ if (n !== 2) throw new Error("arguments " + n);
     });
 });
 
+test("a store to a library global's member that no stage consumed refuses at its site", () => {
+    for (const [source, detail] of [
+        [
+            "Math.random = () => 0.5;\nconsole.log(Math.random());",
+            "A store to the library's 'Math.random' is not spelled yet.",
+        ],
+        [
+            "globalThis.fetch = () => Promise.reject(new Error('x'));",
+            "A store to the library's 'globalThis.fetch' is not spelled yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () => compileIrSource(source, { fileName: "library-store.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail === detail &&
+                error.line === 1 &&
+                error.column === 1,
+        );
+});
+
 test("emission refuses what it does not spell at the IR node's site", () => {
     const source = `
 async function* wait(): AsyncGenerator<number> { yield 1; }

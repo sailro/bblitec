@@ -70,6 +70,7 @@ import {
 } from "../compiler/schedulers.js";
 import { startContinuationHead } from "../compiler/engine-lifecycle.js";
 import type { EngineEmission, EngineOperand } from "./emit-engine.js";
+import { definesAccessors, hasEffects } from "./effects.js";
 import { walker, walkFunction } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
 
@@ -369,35 +370,6 @@ function indent(lines: readonly string[]): string[] {
     return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
 }
 
-/**
- * Whether evaluating the expression may write state: a call, an
- * assignment, a construction; and, where `reads` (the program defines
- * accessors, whose getters run code), a property or element read.
- */
-function hasEffects(expression: IrExpression, reads: boolean): boolean {
-    let effects = false;
-    walker((value) => {
-        if (
-            [
-                "call",
-                "new",
-                "new-intrinsic",
-                "construct",
-                "assign",
-                "update",
-                "delete",
-                "await",
-                "yield",
-                "tagged-template",
-            ].includes(value.kind) ||
-            (reads &&
-                ["property", "element", "super-property"].includes(value.kind))
-        )
-            effects = true;
-    }).expression(expression);
-    return effects;
-}
-
 /** The constant an expression is, seen through views. */
 function constantOf(
     expression: IrExpression,
@@ -503,20 +475,7 @@ class ProgramEmitter {
                 this.globals.add(statement.local);
         this.findReceivers();
         this.findPrivateNames();
-        let literalAccessors = false;
-        for (const fn of program.functions)
-            walkFunction(fn, (expression) => {
-                if (
-                    expression.kind === "object-members" &&
-                    expression.members.some(
-                        (member) => member.kind === "accessor",
-                    )
-                )
-                    literalAccessors = true;
-            });
-        this.accessorsDefined =
-            literalAccessors ||
-            program.classes.some((cls) => cls.accessors.size > 0);
+        this.accessorsDefined = definesAccessors(program);
     }
 
     public emit(): string {
@@ -2795,6 +2754,16 @@ class ProgramEmitter {
                 };
             }
             case "property": {
+                // A library global's member (`Math.random = seed`,
+                // `globalThis.fetch = wrapped`): a stage that owns it (a
+                // node-particle seed, a browser helper's erasure) consumes
+                // the store before emission.
+                const library = unview(target.object);
+                if (library.kind === "global")
+                    return refuse(
+                        node,
+                        `A store to the library's '${library.name}.${target.name}' is not spelled yet.`,
+                    );
                 const field = this.staticField(
                     target.object,
                     target.name,
