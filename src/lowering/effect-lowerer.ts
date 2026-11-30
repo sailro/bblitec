@@ -483,8 +483,8 @@ void set_effect_texture(
     const EffectBindingKey& key,
     const StoredTexture& texture) {
     // A render-target facade that passed through plain data keeps its owner.
-    if (const auto* file = std::get_if<FileTexture>(&texture); file && file->data.render_source) {
-        set_effect_texture(engine, effect, key, file->data.render_source->reference);
+    if (const auto* target = stored_render_texture(texture)) {
+        set_effect_texture(engine, effect, key, *target);
         return;
     }
     const auto* pixels = std::get_if<PixelsTexture>(&texture);

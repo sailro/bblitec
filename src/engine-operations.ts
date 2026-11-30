@@ -9,7 +9,10 @@
  * as the IR pipeline reaches them; an API without an entry is the entry
  * compiler's alone.
  */
-import type { EngineObjectKind } from "./compiler/data-types/handles.js";
+import {
+    engineObjectCppType,
+    type EngineObjectKind,
+} from "./compiler/data-types/handles.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
 import { solidTextureFileCpp } from "./compiler/pbr-texture-slots.js";
 import {
@@ -22,6 +25,12 @@ import {
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
+import { recordAt } from "./compiler/record-access.js";
+import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
+import {
+    DEFAULT_RENDER_TASK_FUNCTION,
+    defaultRenderTaskFunction,
+} from "./compiler/default-render-task.js";
 import {
     pinnedMeshOptionDefault,
     transformNodeDefaults,
@@ -83,6 +92,8 @@ export type EngineArgument =
     | { readonly kind: "vec3"; readonly precision: "float" | "double" }
     | { readonly kind: "color3" }
     | { readonly kind: "color4" }
+    /** A typed array of `element` as the native `js::TypedArray` (`EngineOperand.typedArray`). */
+    | { readonly kind: "typed-array"; readonly element: "f32" | "u32" }
     | {
           readonly kind: "options";
           readonly options: SpelledOptions;
@@ -165,6 +176,18 @@ export interface EngineOperation {
      * the device is ready; the native engine is ready when it returns).
      */
     readonly synchronous: boolean;
+    /**
+     * A native function a call needs defined once in the program (the
+     * scene's default render task an `addTask` builds first): its name and
+     * its prototype and lines.
+     */
+    readonly native?: {
+        readonly name: string;
+        readonly lower: () => {
+            readonly prototype: string;
+            readonly lines: readonly string[];
+        };
+    };
 }
 
 /**
@@ -1161,6 +1184,127 @@ function transformNodeCreationCpp(
     );
 }
 
+/** `bbl::EffectTaskOptions`: its name, wrapper, target, clear flag and colour, spelled. */
+export function effectTaskOptionsCpp(
+    name: string,
+    effect: string,
+    target: string,
+    clear: string,
+    clearColor: string,
+): string {
+    return `bbl::EffectTaskOptions{${name}, ${effect}, ${target}, ${clear}, ${clearColor}}`;
+}
+
+/** `bbl::RenderTaskOptions`'s parts, spelled: what `renderTaskOptionsCpp` assembles. */
+export interface RenderTaskSpelling {
+    readonly name: string;
+    readonly target: string;
+    readonly clearColor: string;
+    readonly clear: string;
+    readonly camera: string;
+    readonly hasCamera: boolean;
+    readonly canvasSize: string;
+    readonly autoMirror: string;
+    readonly depth: string;
+    readonly resolve: string;
+    readonly depthClear?: string | undefined;
+    readonly sharedTarget?: string | undefined;
+}
+
+/** `bbl::RenderTaskOptions` from its parts. */
+export function renderTaskOptionsCpp(task: RenderTaskSpelling): string {
+    const options = `bbl::RenderTaskOptions{${task.name}, ${task.target}, ${task.clearColor}, ${task.clear}, ${task.camera}, ${task.hasCamera ? "true" : "false"}, ${task.canvasSize}, ${task.autoMirror}, false, ${task.depth}, ${task.resolve}}`;
+    if (!task.depthClear && !task.sharedTarget) return options;
+    return `[&]() { auto options = ${options}; ${task.depthClear ? `options.depth_clear = ${task.depthClear};` : ""} ${task.sharedTarget ? `options.shared_target = ${task.sharedTarget};` : ""} return options; }()`;
+}
+
+/** A task added to a scene that may be registered already: the native add checks at run time. */
+export function liveTaskAddCpp(
+    scene: string,
+    task: string,
+    atStart: boolean,
+): string {
+    return `bbl::add_live_task(${scene}, ${task}, ${atStart})`;
+}
+
+/**
+ * `addMeshToTask(task, mesh, { material })`: the mesh drawn by the task,
+ * with the material its options override or, without one, its own
+ * (`opts?.material ?? mesh.material`).
+ */
+export function renderTaskMeshAddCpp(
+    engine: string,
+    task: string,
+    mesh: string,
+    material: string | undefined,
+): string {
+    return `bbl::add_render_task_mesh(${engine}, ${task}, ${mesh}, ${material ?? `${recordAt(`${engine}.meshes`, mesh)}.material`}, ${material !== undefined})`;
+}
+
+/** An effect render task's options from its bag: the pin's `clear` default is true, its clear colour black. */
+function effectTaskOptionsFromBag(options: SpelledField): string {
+    const field = (name: string) => options.field?.(name);
+    const required = (name: string) =>
+        field(name)?.cpp ??
+        options.fail(`An effect render task declares '${name}'.`);
+    for (const name of options.names ?? [])
+        if (!["name", "effect", "target", "clear", "clearColor"].includes(name))
+            options.fail(
+                "An effect render task takes a name, an effect, a target and clear state.",
+            );
+    const clearColor = field("clearColor");
+    return effectTaskOptionsCpp(
+        required("name"),
+        required("effect"),
+        required("target"),
+        field("clear")?.cpp ?? "true",
+        clearColor
+            ? spriteClearColorCpp((name) => clearColor.field?.(name)?.cpp)
+            : EFFECT_CLEAR_COLOR_DEFAULT,
+    );
+}
+
+/**
+ * A render task's options from its bag: its name, target, clear colour and
+ * flag, camera and canvas-size flag; the depth, resolve and shared-target
+ * options are the entry compiler's alone.
+ */
+function renderTaskOptionsFromBag(options: SpelledField): string {
+    const field = (name: string) => options.field?.(name);
+    for (const name of options.names ?? [])
+        if (
+            ![
+                "name",
+                "rt",
+                "clrColor",
+                "clr",
+                "cam",
+                "cs",
+                "autoMirror",
+            ].includes(name)
+        )
+            options.fail(`A render task's '${name}' is not spelled yet.`);
+    const target =
+        field("rt")?.cpp ??
+        options.fail("Render task requires an rt render target.");
+    const clearColor = field("clrColor");
+    const camera = field("cam");
+    return renderTaskOptionsCpp({
+        name: field("name")?.cpp ?? '"render-task"',
+        target,
+        clearColor: clearColor
+            ? spriteClearColorCpp((name) => clearColor.field?.(name)?.cpp)
+            : "std::nullopt",
+        clear: field("clr")?.cpp ?? "true",
+        camera: camera?.cpp ?? `${engineObjectCppType("camera")}{}`,
+        hasCamera: camera !== undefined,
+        canvasSize: field("cs")?.cpp ?? "false",
+        autoMirror: field("autoMirror")?.cpp ?? "true",
+        depth: "bbl::RenderTextureRef{}",
+        resolve: "bbl::RenderTargetHandle{}",
+    });
+}
+
 /**
  * A render target's texture entering a Texture2D's storage: the file facade
  * that keeps its identity (`bbl::retained_render_texture`).
@@ -1170,6 +1314,33 @@ export function retainedRenderTextureCpp(
     texture: string,
 ): string {
     return `bbl::StoredTexture{bbl::retained_render_texture(${engine}, ${texture})}`;
+}
+
+/**
+ * `addTask` / `addTaskAtStart` on a scene: the scene's default render task
+ * built first (`defaultRenderTaskFunction`, defined once), then the task
+ * added live, as the entry compiler adds it to a scene.
+ */
+function sceneTaskAdd(atStart: boolean): EngineOperation {
+    return {
+        ordered: true,
+        features: [
+            "renderer:scene",
+            "renderer:geometry-output",
+            "frame-graph:resources",
+            "frame-graph:target-disposal",
+            "frame-graph:live-task-add",
+        ],
+        parameters: [handle("scene"), handle("task")],
+        required: 2,
+        spell: (_engine, [scene, task]) =>
+            `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); ${liveTaskAddCpp("default_scene", task ?? "", atStart)}; }(${scene})`,
+        native: {
+            name: DEFAULT_RENDER_TASK_FUNCTION,
+            lower: defaultRenderTaskFunction,
+        },
+        synchronous: true,
+    };
 }
 
 /** The engine operations by pinned export name (`createSphere`). */
@@ -1442,7 +1613,7 @@ export const ENGINE_OPERATIONS = operations({
      * options owner spells (`renderTargetOptionsCpp`), prepared.
      */
     createRenderTargetTexture: {
-        features: ["frame-graph:resources"],
+        features: ["frame-graph:resources", RENDER_TARGET_FACADE_FEATURE],
         parameters: [handle("engine"), { kind: "prepared" }],
         required: 2,
         // A surface-sized one (`createSurfaceRenderTargetTexture`, the entry
@@ -1450,6 +1621,69 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, options, surfaceSized]) =>
             `bbl::create_render_target_texture(${engine}, ${options}${surfaceSized ? `, ${surfaceSized}` : ""})`,
         result: "render-target-texture",
+        synchronous: true,
+    },
+    /** Its options a bag (`effectTaskOptionsFromBag`); it renders into a scene's frame graph. */
+    createEffectRenderTask: {
+        features: ["effect:wrapper", "effect:task", "renderer:scene"],
+        parameters: [
+            { kind: "bag", spell: effectTaskOptionsFromBag },
+            handle("engine"),
+            handle("scene"),
+        ],
+        required: 3,
+        spell: (_engine, [options, engine]) =>
+            `bbl::create_effect_render_task(${engine}, ${options})`,
+        result: "task",
+        synchronous: true,
+    },
+    /** The pin's single-payload arm: its Float32Array writes the wrapper's first uniform slot. */
+    setEffectUniforms: {
+        features: [],
+        parameters: [
+            handle("effect-wrapper"),
+            { kind: "typed-array", element: "f32" },
+        ],
+        required: 2,
+        spell: (engine, [effect, data]) =>
+            `bbl::set_effect_uniforms(${engine}, ${effect}, ${data})`,
+        synchronous: true,
+    },
+    /** Its options a bag (`renderTaskOptionsFromBag`). */
+    createRenderTask: {
+        features: ["renderer:scene", "renderer:geometry-output"],
+        parameters: [
+            { kind: "bag", spell: renderTaskOptionsFromBag },
+            handle("engine"),
+            handle("scene"),
+        ],
+        required: 3,
+        spell: (_engine, [options, engine, scene]) =>
+            `bbl::create_render_task(${engine}, ${scene}, ${options})`,
+        result: "task",
+        synchronous: true,
+    },
+    addTask: sceneTaskAdd(false),
+    addTaskAtStart: sceneTaskAdd(true),
+    /** Records the material it draws the mesh with (the engine reach's `addMeshToTask`). */
+    addMeshToTask: {
+        ordered: true,
+        features: [],
+        parameters: [
+            handle("task"),
+            handle("mesh"),
+            {
+                kind: "bag",
+                spell: (options) =>
+                    options.field?.("material")?.cpp ??
+                    options.fail(
+                        "Reached RenderTask.addMesh requires only a material override.",
+                    ),
+            },
+        ],
+        required: 2,
+        spell: (engine, [task, mesh, material]) =>
+            renderTaskMeshAddCpp(engine, task ?? "", mesh ?? "", material),
         synchronous: true,
     },
     /** The decoder files beside the URL become packaging inputs (`configureDecoderBase`): nothing is spelled. */

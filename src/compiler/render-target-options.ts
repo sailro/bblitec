@@ -5,12 +5,22 @@ import {
 } from "../lowering/pinned-depth-state.js";
 import { nativeTextureFormats } from "../native-texture-format.js";
 import type { OptionTable, TableOption } from "./table-options.js";
+import type { Feature } from "./types.js";
 
 /**
  * A render target's descriptor (`RenderTargetOptions`), as both pipelines
  * spell it: the options a call may name, their pinned tables, and the
  * native initializer from their spellings.
  */
+
+/**
+ * What a producer of a render target's texture reaches (`createRenderTargetTexture`,
+ * a transmission grab's texture): its texture may enter a Texture2D's
+ * storage as the facade a Standard diffuse slot samples through its
+ * render-texture setter (`BBLITE_STANDARD_DIFFUSE_RENDER_TEXTURE`).
+ */
+export const RENDER_TARGET_FACADE_FEATURE: Feature =
+    "material:standard-diffuse-render-texture";
 
 /** The options a render target's descriptor may name. */
 export const RENDER_TARGET_OPTION_NAMES: readonly string[] = [

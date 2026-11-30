@@ -19,6 +19,7 @@ import {
 } from "../compiler/runtime-construction.js";
 import type {
     CompileAsset,
+    CompiledBlendState,
     CompiledNodeMaterial,
     CompiledShaderUniformDefault,
     Feature,
@@ -89,7 +90,13 @@ import {
     SHAPE_PARAMETERS,
 } from "../compiler/intrinsics/physics.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
-import { standardDiffuseTexture } from "../compiler/assignments.js";
+import {
+    recordMaterialDraw,
+    standardDiffuseTexture,
+    standardMaterialRecordField,
+    standardMaterialRecordProperties,
+} from "../compiler/assignments.js";
+import { blendStateOf } from "../compiler/blend-state.js";
 import {
     effectBindings,
     effectWrapperRecord,
@@ -884,6 +891,38 @@ export function engineReach(
             case "createTexture2DFromPixels":
                 pixelsTexture(call);
                 return { kind: "texture", storage: "pixels" };
+            // The material the task draws the mesh with, recorded on the
+            // mesh's profile as the entry compiler records a draw.
+            case "addMeshToTask": {
+                const mesh = args[1];
+                const override = argument(call, 2);
+                if (!override) return undefined;
+                const material =
+                    unview(override).kind === "object"
+                        ? objectField(override, "material")
+                        : undefined;
+                const read = material && unview(material);
+                const drawn =
+                    read?.kind === "local" ? values.get(read.local) : undefined;
+                if (mesh?.kind !== "mesh" || drawn?.kind !== "material")
+                    return refuse(
+                        override.node,
+                        "addMeshToTask's mesh and material override are not ones the engine reach knows.",
+                    );
+                recordMaterialDraw(
+                    { sceneManifest },
+                    drawn.value,
+                    [mesh.sceneMeshIndex],
+                    mesh.sceneMeshIndex,
+                );
+                if (drawn.value.scenePbrMaterialIndex !== undefined)
+                    sceneManifest.recordScenePbrMaterialMesh(
+                        drawn.value.scenePbrMaterialIndex,
+                        mesh.sceneMeshIndex,
+                    );
+                reachFeature("frame-graph:task-material-override", call.node);
+                return undefined;
+            }
             case "createRenderTargetTexture": {
                 const options = argument(call, 1);
                 if (!options)
@@ -1265,6 +1304,17 @@ export function engineReach(
             prepared.set(stored, storage);
             return;
         }
+        // A Standard material's record field (`standardMaterialRecordField`)
+        // is the Standard family's member.
+        if (
+            owner?.kind === "material" &&
+            standardMaterialRecordField(name) &&
+            owner.value.standardMaterial !== true
+        )
+            refuse(
+                node,
+                `A store to '${name}' requires a Standard material the engine reach knows.`,
+            );
         if (owner?.kind === "scene" && name === "camera") {
             if (value) owner.camera = value;
             return;
@@ -2213,7 +2263,7 @@ function effectWrapperDescriptor(value: IrExpression) {
             "createEffectWrapper's descriptor is not an object generation knows here.",
         );
     for (const name of Object.keys(known))
-        if (!["name", "fragmentWGSL", "bindings"].includes(name))
+        if (!["name", "fragmentWGSL", "bindings", "blend"].includes(name))
             fail(`createEffectWrapper's '${name}' is not reached yet.`);
     const { name, fragmentWGSL } = known;
     const bindings = knownList(known.bindings ?? []);
@@ -2294,7 +2344,9 @@ function effectWrapperDescriptor(value: IrExpression) {
         typeof name === "string" ? name : undefined,
         fragmentWGSL,
         effectBindings(entries),
-        undefined,
+        known.blend === undefined
+            ? undefined
+            : knownBlendState(known.blend, fail),
         fail,
     );
 }
@@ -2699,6 +2751,42 @@ function recordsNothingPerCall(operation: EngineOperation): boolean {
     );
 }
 
+/**
+ * A descriptor's `GPUBlendState` generation knows: its color and alpha
+ * components' literals (`blendStateOf`, the entry compiler's rule).
+ */
+function knownBlendState(
+    blend: GenerationValue,
+    fail: (message: string) => never,
+): CompiledBlendState {
+    if (
+        !isKnownRecord(blend) ||
+        !Object.keys(blend).every((key) => key === "color" || key === "alpha")
+    )
+        return fail("A blend state requires color and alpha components.");
+    return blendStateOf((side) => {
+        const component = blend[side];
+        if (!isKnownRecord(component))
+            return fail(`A blend state requires ${side}.`);
+        const literal = (name: "operation" | "srcFactor" | "dstFactor") => {
+            const value = component[name];
+            return value === undefined || typeof value === "string"
+                ? value
+                : fail(`A blend component's ${name} is a string literal.`);
+        };
+        for (const name of Object.keys(component))
+            if (!["operation", "srcFactor", "dstFactor"].includes(name))
+                fail(
+                    "Blend components accept operation, srcFactor and dstFactor.",
+                );
+        return {
+            operation: literal("operation"),
+            srcFactor: literal("srcFactor"),
+            dstFactor: literal("dstFactor"),
+        };
+    }, fail);
+}
+
 /** A render-target texture's `rt` and `texture`: its target, and the texture it renders. */
 function renderTargetTextureMember(
     owner: Extract<Reached, { kind: "render-target-texture" }>,
@@ -2713,6 +2801,7 @@ function renderTargetTextureMember(
 
 /** The engine object properties whose stores the reach records (`store`). */
 const RECORDED_STORES: readonly string[] = [
+    ...standardMaterialRecordProperties(),
     "diffuseTexture",
     "camera",
     "material",

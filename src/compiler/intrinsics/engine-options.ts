@@ -11,6 +11,7 @@ import {
     renderTargetDepthFormat,
     renderTargetOptionsCpp,
 } from "../render-target-options.js";
+import { renderTaskOptionsCpp } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 // Frame-graph option lowering: render targets, render/geometry/copy
 // tasks, and the scene's default-render-task flag.
@@ -542,20 +543,29 @@ export function compileRenderTaskOptions(
             { sources: ["geometry-depth"] },
         );
     }
-    const options = `bbl::RenderTaskOptions{${context.cppString(
-        nameExpression
-            ? context.compileStringLiteral(nameExpression)
-            : "render-task",
-    )}, ${target.cpp}, ${clearColor ? context.compileColor4(clearColor) : "std::nullopt"}, ${clear ? context.compileBoolean(clear) : "true"}, ${camera?.cpp ?? `${handleCppType("camera")}{}`}, ${camera ? "true" : "false"}, ${canvasSize ? context.compileBoolean(canvasSize) : "false"}, ${autoMirror ? context.compileBoolean(autoMirror) : "true"}, false, ${depth}, ${resolve.cpp}}`;
+    const cpp = renderTaskOptionsCpp({
+        name: context.cppString(
+            nameExpression
+                ? context.compileStringLiteral(nameExpression)
+                : "render-task",
+        ),
+        target: target.cpp,
+        clearColor: clearColor
+            ? context.compileColor4(clearColor)
+            : "std::nullopt",
+        clear: clear ? context.compileBoolean(clear) : "true",
+        camera: camera?.cpp ?? `${handleCppType("camera")}{}`,
+        hasCamera: camera !== undefined,
+        canvasSize: canvasSize ? context.compileBoolean(canvasSize) : "false",
+        autoMirror: autoMirror ? context.compileBoolean(autoMirror) : "true",
+        depth,
+        resolve: resolve.cpp,
+        depthClear: depthClear && context.compileBoolean(depthClear),
+        sharedTarget: sharedTarget && context.compileBoolean(sharedTarget),
+    });
     // Whether the task's target is proven single-sample, whose grab reads no
     // multisampled attachment.
-    const singleSampleTarget = signature?.samples === 1;
-    if (!depthClear && !sharedTarget)
-        return { cpp: options, singleSampleTarget };
-    return {
-        cpp: `[&]() { auto options = ${options}; ${depthClear ? `options.depth_clear = ${context.compileBoolean(depthClear)};` : ""} ${sharedTarget ? `options.shared_target = ${context.compileBoolean(sharedTarget)};` : ""} return options; }()`,
-        singleSampleTarget,
-    };
+    return { cpp, singleSampleTarget: signature?.samples === 1 };
 }
 
 export function compileGeometryTaskOptions(
@@ -889,12 +899,12 @@ export function optionalRenderTarget(
 /**
  * A texture option, as the render-texture reference the frame graph carries.
  *
- * A render target names its own colour attachment; a render texture - a
- * geometry task's attachment, its output or its depth - already is one.
+ * A render target names its own colour attachment; a render texture — a
+ * geometry task's attachment, its output or its depth — already is one.
  *
  * `sampling` says how the task will read it. A pass that samples declares
  * `texture_2d<f32>`, so a geometry task's own depth attachment cannot bind
- * there - a scene wanting depth values reads them out of the colour
+ * there — a scene wanting depth values reads them out of the colour
  * attachment the geometry task writes them to, which is what the pin does.
  * Refusing it here names the property; the backend would only fail the pipeline.
  *
