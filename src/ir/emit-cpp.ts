@@ -886,6 +886,15 @@ class ProgramEmitter {
                         expression.node,
                     );
                 },
+                asBoolean: () => {
+                    const spelled = spelledValue();
+                    return this.convert(
+                        spelled.cpp,
+                        spelled.held,
+                        "boolean",
+                        expression.node,
+                    );
+                },
                 asHandle: (kind) => {
                     const spelled = spelledValue();
                     return this.convert(

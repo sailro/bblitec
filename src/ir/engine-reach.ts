@@ -249,6 +249,13 @@ export interface EngineReach {
      * profile each draws through (`runtimeMeshCreationCpp`).
      */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
+    /**
+     * What emission spells a store the reach records from, by the store's
+     * node: the diffuse texture's storage, whether a `receiveShadows`
+     * mesh has a scene profile. Keyed by the store, not its value: a value
+     * stays the program's (`prepared` would take it as generation's).
+     */
+    readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
     /** The engine's sample count `createEngine` names, the manifest's (`engineMsaaSamples`). */
     readonly engineMsaaSamples: 1 | 4 | undefined;
     /** What `createEngine`'s options set of the native engine's creation. */
@@ -304,6 +311,14 @@ type Reached =
           readonly values: readonly (Reached | undefined)[];
       };
 
+/** What emission spells a recorded store from (`EngineReach.storeSpellings`). */
+export type StoreSpelling =
+    | {
+          readonly kind: "diffuse-texture";
+          readonly storage: Parameters<typeof standardDiffuseTexture>[0];
+      }
+    | { readonly kind: "receive-shadows"; readonly profiled: boolean };
+
 export function engineReach(
     program: IrProgram,
     facts: EngineFacts,
@@ -320,6 +335,7 @@ export function engineReach(
     const prepared = new Map<IrExpression, PreparedSpelling>();
     const preparedCalls = new Map<IrExpression, PreparedCall>();
     const runtimeMeshes = new Map<IrExpression, number>();
+    const storeSpellings = new Map<ts.Node, StoreSpelling>();
     let engineMsaaSamples: 1 | 4 | undefined;
     let engineCreation: EngineCreationOptions = {};
     /**
@@ -1634,10 +1650,14 @@ export function engineReach(
                 owner.sceneMeshIndex,
                 typeof known === "boolean" ? known : undefined,
             );
+            storeSpellings.set(node, {
+                kind: "receive-shadows",
+                profiled: owner.sceneMeshIndex !== undefined,
+            });
             return;
         }
         // A Standard material's diffuse slot takes the texture through the
-        // setter of its storage, which emission spells (`prepared`).
+        // setter of its storage, which emission spells (`storeSpellings`).
         if (owner?.kind === "material" && name === "diffuseTexture") {
             if (value?.kind !== "texture")
                 refuse(
@@ -1651,7 +1671,7 @@ export function engineReach(
                 value.storage === "render" ? "stored" : value.storage;
             const { features: reached } = standardDiffuseTexture(storage);
             for (const feature of reached) reachFeature(feature, node);
-            prepared.set(stored, storage);
+            storeSpellings.set(node, { kind: "diffuse-texture", storage });
             return;
         }
         if (owner?.kind === "scene" && name === "camera") {
@@ -2484,6 +2504,7 @@ export function engineReach(
         callbacks,
         preparedCalls,
         runtimeMeshes,
+        storeSpellings,
         engineMsaaSamples,
         engineCreation,
         absorbed: absorbedFunctions(program, prepared),
