@@ -230,6 +230,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         prepared: new Map(),
         callbacks: new Set(),
         preparedCalls: new Map(),
+        runtimeMeshes: new Map(),
     });
     // The entry compiler's main.cpp for scene2, but the camera's two angles,
     // which generation folds (`-Math.PI / 2` is exactly -1.5707963267948966)
@@ -712,7 +713,9 @@ main().catch(console.error);
 });
 
 test("refuses a realm program's engine canvas found other than by one known id", () => {
-    const realm = (lookup: string) => `import { createEngine, startEngine } from "babylon-lite";
+    const realm = (
+        lookup: string,
+    ) => `import { createEngine, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     ${lookup}
     await new Promise<void>((resolve) => setTimeout(resolve, 1));
@@ -738,6 +741,53 @@ main().catch(console.error);
             () => lowerIrSource(realm(lookup), { fileName: "realm-lookup.ts" }),
             message,
         );
+});
+
+test("constructs out of run order through the run-time consequences both pipelines share", () => {
+    const program = (body: string) => `import {
+    addToScene, createArcRotateCamera, createDirectionalLight, createEngine, createSceneContext,
+    createSphere, createStandardMaterial, registerScene, startEngine,
+} from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function ball(engine: EngineContext, scene: SceneContext): void {
+    addToScene(scene, createSphere(engine));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createDirectionalLight([0, -1, 0]));
+    ${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    // A sphere and its material in a loop, and one in a function called
+    // twice: each creation site a runtime profile, its store recorded on it.
+    const { cpp } = compileIrSource(
+        program(`for (let i = 0; i < 3; i++) {
+        const sphere = createSphere(engine);
+        const material = createStandardMaterial();
+        sphere.material = material;
+        addToScene(scene, sphere);
+    }
+    ball(engine, scene);
+    ball(engine, scene);`),
+        { fileName: "runtime-constructions.ts" },
+    );
+    assert.equal(cpp.match(/begin_scene_mesh_profile\(/g)?.length, 2, cpp);
+    // A light counts in the scene's lights, which run order settles.
+    assert.throws(
+        () =>
+            compileIrSource(
+                program(`for (let i = 0; i < 2; i++)
+        addToScene(scene, createDirectionalLight([0, -1, 0]));`),
+                { fileName: "runtime-light.ts" },
+            ),
+        /records per call/,
+    );
 });
 
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {

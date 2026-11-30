@@ -55,6 +55,7 @@ import type {
     IrLogicalOperator,
 } from "./model.js";
 import { refuse } from "./refusal.js";
+import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
 import { pbrMaterialSettings } from "../compiler/intrinsics/material-options.js";
 
 /**
@@ -153,6 +154,8 @@ export interface EngineEmissionOptions {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared, by call. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
+    /** The meshes the engine reach constructed out of run order, by call: the runtime profile each draws through. */
+    readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
     readonly callbacks: ReadonlySet<IrFunction>;
 }
@@ -224,10 +227,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     : prepared;
             });
             const cpp = operation.spell(engine, spelled);
+            const profile = options.runtimeMeshes.get(expression);
             const finished =
                 name === "createPbrMaterial"
                     ? finishedPbrMaterial(cpp, args[0], engine)
-                    : cpp;
+                    : profile === undefined
+                      ? cpp
+                      : runtimeMeshCreationCpp(engine, profile, cpp);
             return {
                 cpp: operation.held ? operation.held(finished) : finished,
                 ...(operation.result ? { handle: operation.result } : {}),

@@ -136,6 +136,10 @@ export const UNKNOWN_AT_GENERATION = Symbol("unknown at generation");
  * primitive has its initializer's value at generation.
  */
 const localInitializers = new WeakMap<IrLocal, IrExpression>();
+/** The initializer of a local the program never reassigns after its declaration (`localInitializers`). */
+export function localInitializer(local: IrLocal): IrExpression | undefined {
+    return localInitializers.get(local);
+}
 /** The pin's `wgsl` tag, through the package entry or its own module. */
 const PINNED_WGSL_TAG: readonly string[] = [
     `${PINNED_PACKAGE}#wgsl`,

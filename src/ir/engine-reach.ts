@@ -12,7 +12,11 @@ import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
-import { sceneMaterialCreationCpp } from "../compiler/runtime-construction.js";
+import {
+    constructAtRunTime,
+    runtimeProfileConstructionIntrinsics,
+    sceneMaterialCreationCpp,
+} from "../compiler/runtime-construction.js";
 import type {
     CompileAsset,
     CompiledNodeMaterial,
@@ -44,6 +48,7 @@ import {
     callbackFunction,
     engineConstantName,
     generationDocument,
+    localInitializer,
     reachedFunctions,
     unsettledAwait,
     unview,
@@ -151,6 +156,11 @@ export interface EngineReach {
     readonly callbacks: ReadonlySet<IrFunction>;
     /** The calls whose whole spelling the reach prepared (`PreparedCall`). */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
+    /**
+     * The meshes constructed out of run order, by call: the runtime
+     * profile each draws through (`runtimeMeshCreationCpp`).
+     */
+    readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** The functions only prepared arguments reach (`absorbedFunctions`), which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The program's adaptations for its ordered features. */
@@ -184,6 +194,7 @@ export function engineReach(
     const assetPayloads = new Map<string, string>();
     const prepared = new Map<IrExpression, PreparedSpelling>();
     const preparedCalls = new Map<IrExpression, PreparedCall>();
+    const runtimeMeshes = new Map<IrExpression, number>();
     /**
      * `setShaderUniform` on a shader material the reach knows, by a name
      * generation knows: the write to the slot generation resolves
@@ -245,15 +256,6 @@ export function engineReach(
         preparedCalls.set(call, (engine, [target, flag]) =>
             subtreeVisibleCpp(engine, target?.cpp ?? "", flag?.cpp ?? "", true),
         );
-    };
-    /** What the reach knows of a local declared once and never reassigned, wherever it is read. */
-    const declaredValue = (value: IrExpression | undefined) => {
-        const read = value && unview(value);
-        return read?.kind === "local" &&
-            !read.local.reassigned &&
-            ts.isVariableDeclaration(read.local.declaration)
-            ? values.get(read.local)
-            : undefined;
     };
     let registered = false;
     let started = false;
@@ -526,11 +528,15 @@ export function engineReach(
         return { value, url: known };
     };
 
-    /** An engine operation, its arguments reached first. */
+    /**
+     * An engine operation, its arguments reached first; `atRunTime` where
+     * the reach does not walk it once in run order (`constructAt`).
+     */
     const operation = (
         name: string,
         call: IrExpression,
         args: readonly (Reached | undefined)[],
+        atRunTime = false,
     ): Reached | undefined => {
         const reached = engineOperation(name);
         if (!reached) return refuseUnknownOperation(name, call);
@@ -679,7 +685,7 @@ export function engineReach(
                             `${id}u`,
                             transmissive,
                         ),
-                        false,
+                        atRunTime,
                     ),
                 );
                 return {
@@ -688,7 +694,7 @@ export function engineReach(
                         kind: "material",
                         cpp: "",
                         ...shaderVariantFacts([name]),
-                        sceneMaterialSlot: slot,
+                        ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
                     },
                 };
             }
@@ -947,23 +953,26 @@ export function engineReach(
                         );
                     // A program function running engine operations, called
                     // here in the order the program runs: followed, its
-                    // parameters bound to what its arguments reached.
+                    // parameters bound to what its arguments reached, when
+                    // this is its one call; walked out of run order with
+                    // its other call sites otherwise.
                     if (
                         value.callee.kind === "function" &&
                         engineFunctions.running.has(value.callee.function)
-                    )
-                        return follow(
-                            value.callee.function,
-                            value.arguments.map((argument) => {
-                                if (argument.spread)
-                                    refuse(
-                                        argument.value.node,
-                                        "A spread argument of a function the engine reach follows.",
-                                    );
-                                return expression(argument.value);
-                            }),
-                            value.node,
-                        );
+                    ) {
+                        const fn = value.callee.function;
+                        const args = value.arguments.map((argument) => {
+                            if (argument.spread)
+                                refuse(
+                                    argument.value.node,
+                                    "A spread argument of a function the engine reach follows.",
+                                );
+                            return expression(argument.value);
+                        });
+                        return calledOnce(fn)
+                            ? follow(fn, args, value.node)
+                            : bindAtRunTime(fn, args);
+                    }
                     reachUnordered(value);
                     return undefined;
                 }
@@ -1064,12 +1073,12 @@ export function engineReach(
         ),
     };
     /**
-     * The engine operations where the reach does not follow run order (a
-     * loop, a callback, an operand, a function it does not follow, at a
-     * time and a count generation does not know): reached whole when each
-     * records nothing per call (`recordsNothingPerCall`), with the program
-     * functions they run through; refused otherwise, an operation the
-     * engine operations lack first, by its name.
+     * Where the reach does not walk run order once (a loop, a run-time
+     * branch, a callback, an operand; a function the program does not call
+     * exactly once in run order), the engine operations run at a time and
+     * a count generation does not know: each reached once by its call
+     * (`atRunTime`), with the program functions they run through, an
+     * operation the engine operations lack refused first, by its name.
      */
     const unordered = new Set<IrFunction>();
     const callbacks = new Set<IrFunction>();
@@ -1101,10 +1110,103 @@ export function engineReach(
             reachUnorderedFunction(fn);
         }
     };
+    /** The arguments each call site out of run order passes a program function, which binds its parameters. */
+    const bindings = new Map<IrFunction, (Reached | undefined)[][]>();
+    const bindAtRunTime = (
+        fn: IrFunction,
+        args: readonly (Reached | undefined)[],
+    ): undefined => {
+        const sites = bindings.get(fn) ?? [];
+        sites.push([...args]);
+        bindings.set(fn, sites);
+        return undefined;
+    };
+    /**
+     * A function walked out of run order, once: each parameter bound to
+     * what every call site passes it when they all pass the same.
+     */
     const reachUnorderedFunction = (fn: IrFunction): void => {
         if (unordered.has(fn)) return;
         unordered.add(fn);
+        const sites = bindings.get(fn) ?? [];
+        for (const [index, parameter] of fn.parameters.entries()) {
+            const first = sites[0]?.[index];
+            if (first && sites.every((site) => site[index] === first))
+                values.set(parameter.local, first);
+            else values.delete(parameter.local);
+        }
         reachUnordered(fn.body);
+    };
+    /** What each engine operation out of run order reached, by its call. */
+    const atRunTime = new Map<IrExpression, Reached | undefined>();
+    /**
+     * An engine operation out of run order: one that records nothing per
+     * call (`recordsNothingPerCall`, a mesh's `addToScene`) as in run
+     * order; a construction by a
+     * factory with a runtime profile through the run-time consequences
+     * both pipelines share (`constructAtRunTime`), a mesh drawing through
+     * its profile (`runtimeMeshes`); any other refuses.
+     */
+    const constructAt = (
+        name: string,
+        call: IrExpression,
+    ): Reached | undefined => {
+        if (atRunTime.has(call)) return atRunTime.get(call);
+        atRunTime.set(call, undefined);
+        const reached = engineOperation(name);
+        if (!reached) return refuseUnknownOperation(name, call);
+        const reach = () =>
+            operation(
+                name,
+                call,
+                call.kind === "call"
+                    ? call.arguments.map((argument) =>
+                          runtimeValue(argument.value),
+                      )
+                    : [],
+                true,
+            );
+        // A mesh added to a scene records nothing; a light adds to the
+        // scene's lights, which run order counts.
+        const added = argument(call, 1);
+        const addsMesh =
+            name === "addToScene" &&
+            added !== undefined &&
+            pinnedHandleKind(added.type) === "mesh";
+        let value: Reached | undefined;
+        if (recordsNothingPerCall(reached) || addsMesh) value = reach();
+        else if (runtimeProfileConstructionIntrinsics.has(name)) {
+            value = constructAtRunTime(sceneManifest, reach, (made) =>
+                made?.kind === "mesh" ? made.sceneMeshIndex : undefined,
+            );
+            if (value?.kind === "mesh")
+                runtimeMeshes.set(call, value.sceneMeshIndex);
+        } else
+            refuse(
+                call.node,
+                "An engine operation that records per call, where the engine reach does not walk it once in run order, is not reached yet: only a factory with a runtime profile constructs there.",
+            );
+        atRunTime.set(call, value);
+        return value;
+    };
+    /**
+     * What the reach knows of a value out of run order: what run order
+     * bound to a local never reassigned, else what the engine operation it
+     * was declared with reached (`constructAt`).
+     */
+    const runtimeValue = (
+        value: IrExpression | undefined,
+    ): Reached | undefined => {
+        const read = value && unview(value);
+        if (!read) return undefined;
+        if (read.kind === "await") return runtimeValue(read.value);
+        if (read.kind === "local")
+            return read.local.reassigned
+                ? undefined
+                : (values.get(read.local) ??
+                      runtimeValue(localInitializer(read.local)));
+        const name = engineCallName(read);
+        return name === undefined ? undefined : constructAt(name, read);
     };
     const reachUnordered = (at: IrExpression | IrBlock): void => {
         const calls: { name?: string; call: IrExpression; fn?: IrFunction }[] =
@@ -1153,47 +1255,65 @@ export function engineReach(
         }
         for (const { name, call, fn } of calls) {
             if (refused.has(call)) continue;
-            if (fn) {
-                reachUnorderedFunction(fn);
-                continue;
-            }
             reach(call, () => {
-                const operation =
-                    name === undefined ? undefined : engineOperation(name);
-                if (!operation || !recordsNothingPerCall(operation))
-                    refuse(
-                        call.node,
-                        "An engine operation where the engine reach does not follow the order it runs in is not reached yet.",
+                if (fn && call.kind === "call")
+                    bindAtRunTime(
+                        fn,
+                        call.arguments.map((argument) =>
+                            runtimeValue(argument.value),
+                        ),
                     );
-                for (const feature of operation.features)
-                    reachFeature(feature, call.node);
-                if (name === "setShaderUniform")
-                    uniformSlotWrite(call, declaredValue(argument(call, 0)));
-                if (name === "setSubtreeVisible") subtreeVisible(call);
-                if (name !== undefined) reachCallbacks(name, call, operation);
+                else if (name !== undefined) constructAt(name, call);
             });
         }
-        for (const store of stores)
-            reach(store, () =>
-                refuse(
-                    store.node,
-                    "A store the engine reach records, where it does not follow the order it runs in, is not reached yet.",
-                ),
-            );
+        // A store records as in run order, on what the reach knows of its
+        // object and value; a scene's camera, which run order settles,
+        // refuses.
+        for (const stored of stores)
+            reach(stored, () => {
+                if (
+                    stored.kind !== "assign" ||
+                    stored.target.kind !== "property"
+                )
+                    return;
+                const owner = runtimeValue(stored.target.object);
+                if (!owner || stored.target.name === "camera")
+                    refuse(
+                        stored.node,
+                        "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
+                    );
+                store(
+                    owner,
+                    stored.target.name,
+                    runtimeValue(stored.value),
+                    stored.node,
+                    stored.value,
+                );
+            });
     };
-    // The features the library operations the program calls need.
+    // The features the library operations the program calls need, and
+    // each program function's callers.
+    const callers = new Map<IrFunction, IrFunction[]>();
+    const referenced = new Set<IrFunction>();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (
-                expression.kind !== "call" ||
-                expression.callee.kind !== "intrinsic"
-            )
-                return;
+            if (expression.kind === "closure")
+                referenced.add(expression.function);
+            if (expression.kind !== "call") return;
+            if (expression.callee.kind === "function")
+                callers.set(expression.callee.function, [
+                    ...(callers.get(expression.callee.function) ?? []),
+                    fn,
+                ]);
+            if (expression.callee.kind !== "intrinsic") return;
             for (const feature of INTRINSIC_FEATURES.get(
                 expression.callee.name,
             ) ?? [])
                 reachFeature(feature, expression.node);
         });
+    /** Whether the program calls `fn` at one site, and takes it as a value nowhere. */
+    const calledOnce = (fn: IrFunction): boolean =>
+        callers.get(fn)?.length === 1 && !referenced.has(fn);
     // A realm program runs as the entry compiler's window application:
     // its event loop and workers, the window its engine renders into, and
     // the RmlUi document that window hosts.
@@ -1204,13 +1324,28 @@ export function engineReach(
                 facts.entryWrapper?.declaration ?? sourceFile,
             );
     body(program.entry);
-    for (const fn of program.functions)
-        if (
-            fn !== program.entry &&
-            fn !== facts.entryWrapper &&
-            !followed.has(fn)
-        )
-            reachUnorderedFunction(fn);
+    // The functions run order did not follow, each after the callers
+    // whose call sites bind its parameters.
+    const deferred = new Set(
+        program.functions.filter(
+            (fn) =>
+                fn !== program.entry &&
+                fn !== facts.entryWrapper &&
+                !followed.has(fn),
+        ),
+    );
+    for (;;) {
+        const waiting = [...deferred];
+        const next =
+            waiting.find((fn) =>
+                (callers.get(fn) ?? []).every(
+                    (caller) => !deferred.has(caller),
+                ),
+            ) ?? waiting[0];
+        if (!next) break;
+        deferred.delete(next);
+        reachUnorderedFunction(next);
+    }
 
     sceneManifest.settle();
 
@@ -1225,6 +1360,7 @@ export function engineReach(
         prepared,
         callbacks,
         preparedCalls,
+        runtimeMeshes,
         absorbed: absorbedFunctions(program, prepared),
         adaptations: (ordered) =>
             compileAdaptations(

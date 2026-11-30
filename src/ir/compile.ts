@@ -2,6 +2,7 @@ import type ts from "typescript";
 import type { CompileResultParts } from "../compiler/compile-result.js";
 import { projectCompileResult } from "../compiler/compile-result.js";
 import {
+    meshProfileFallbackCpp,
     renderMainIncludes,
     standaloneMainCpp,
 } from "../compiler/output-projection.js";
@@ -61,6 +62,8 @@ export interface IrCompilation {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
+    /** The meshes constructed out of run order, by call: the runtime profile each draws through. */
+    readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** The functions the engine reach walked as callbacks the engine calls. */
     readonly callbacks: ReadonlySet<IrFunction>;
     /** The functions only prepared arguments reach, which emission spells none of. */
@@ -161,6 +164,7 @@ function lowerIr(
         prepared: reach.prepared,
         callbacks: reach.callbacks,
         preparedCalls: reach.preparedCalls,
+        runtimeMeshes: reach.runtimeMeshes,
         absorbed: reach.absorbed,
     };
 }
@@ -306,6 +310,10 @@ function engineProgram(
 ): EngineProgram {
     const registration = sceneRegistrationDefinition();
     const window = lowered.options;
+    const includes = {
+        features: [...features],
+        runtimeMeshProfiles: lowered.runtimeMeshes.size > 0,
+    };
     return {
         facts: lowered.facts,
         absorbed: lowered.absorbed,
@@ -319,13 +327,14 @@ function engineProgram(
                     prepared: lowered.prepared,
                     callbacks: lowered.callbacks,
                     preparedCalls: lowered.preparedCalls,
+                    runtimeMeshes: lowered.runtimeMeshes,
                 },
                 lowered.storage,
             ),
         frame: {
             head: [
                 renderMainIncludes({
-                    features: [...features],
+                    ...includes,
                     jsDataReached: false,
                     imageDecodeReached: false,
                     jsRandomReached: false,
@@ -333,6 +342,7 @@ function engineProgram(
                     postProcessCompositeCount: 0,
                     screenSpaceTaskCount: 0,
                 }),
+                meshProfileFallbackCpp(includes),
                 "namespace bblscene {",
                 "",
                 registration.prototype,
