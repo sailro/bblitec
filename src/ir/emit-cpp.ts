@@ -2970,7 +2970,7 @@ class ProgramEmitter {
                     constant: undefined,
                 })),
             },
-            this.intrinsicSpelling(node),
+            this.intrinsicSpelling(node, undefined),
         );
         const variable = `global_${this.globalValues.size}_${identifier(name)}`;
         this.globalDefinitions.push(
@@ -3973,8 +3973,13 @@ class ProgramEmitter {
         }
     }
     /** What an intrinsic's row spells with: conversions and refusals at `node`. */
-    private intrinsicSpelling(node: ts.Node): IntrinsicSpelling {
+    private intrinsicSpelling(
+        node: ts.Node,
+        scope: Scope | undefined,
+    ): IntrinsicSpelling {
+        const engine = this.engineProgram?.facts.engineLocal;
         return {
+            engine: () => engine && this.engineReference(engine, scope),
             array: (operands) =>
                 this.argumentArray(
                     operands.map((operand) => ({
@@ -4020,7 +4025,7 @@ class ProgramEmitter {
                   }
                 : spelled;
         });
-        const spelling = this.intrinsicSpelling(node);
+        const spelling = this.intrinsicSpelling(node, scope);
         const intrinsic = (
             operand: Operand,
             cpp: string,
