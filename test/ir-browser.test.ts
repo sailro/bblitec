@@ -395,3 +395,49 @@ test("removes a node, or a parent's child, as the entry compiler does", () => {
     assert.match(cpp, /bbl::ui_remove_child\(\w+, \w+list, \w+item\)/);
     assert.match(cpp, /bbl::ui_remove\(\w+, \w+item\)/);
 });
+
+test("the window's timers are the IR's timers", (t) => {
+    const { cpp } = compileIrSource(
+        `const cancelled = window.setTimeout(() => console.log("cancelled"), 0);
+window.clearTimeout(cancelled);
+window.setTimeout(() => console.log("ran"), 0);
+`,
+        { fileName: "window-timers.ts" },
+    );
+    assert.match(cpp, /bbl::ir::set_timer\(/);
+    return t.test("runs natively", { skip: !native }, () => {
+        runGeneratedProgram(native!, "ir-browser/window-timers", cpp, {
+            expectedOutput: "ran\n",
+        });
+    });
+});
+
+test("appends to the document's body, and spread nodes in order", () => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(`    const items = [document.createElement("li"), document.createElement("li")];
+    const list = document.createElement("ul");
+    list.append("items: ", ...items);
+    document.body.appendChild(list);`),
+        { fileName: "dom-body.ts" },
+    );
+    for (const pattern of [
+        /for \(const auto& node : .*\) \{ if \(const auto\* text = node\.get_if<std::string>\(\)\) bbl::ui_append_text\(\w+, parent, \*text\); else static_cast<void>\(bbl::ui_append_child\(\w+, parent, bbl::ir::unbox_engine<bbl::UiElementHandle>\(node, "a DOM node"\)\)\); \} \}\(\w+list\)/,
+        /bbl::ui_append_child\(\w+, bbl::ui_document_root\(\w+, bbl::UiDocumentPart::Body\), \w+list\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("ui:rml"));
+});
+
+test("queries every element a literal selector matches, as an array of them boxed", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const panel = document.createElement("div");
+    for (const card of document.querySelectorAll(".card")) card.remove();
+    console.log(panel.querySelectorAll("span").length);`),
+        { fileName: "dom-query-all.ts" },
+    );
+    for (const pattern of [
+        /bbl::ir::engine_array\(bbl::ui_query_elements\(\w+, \{\}, \{/,
+        /bbl::ir::engine_array\(bbl::ui_query_elements\(\w+, \w+panel, \{/,
+    ])
+        assert.match(cpp, pattern);
+});

@@ -41,6 +41,13 @@ export interface InventoryClass {
     readonly occurrences: number;
     /** Its distinct sites. */
     readonly sites: number;
+    /** The entries it occurs in. */
+    readonly entries: number;
+    /**
+     * The entries it blocks: whose first refusal (the one that stops a
+     * compile, refusals throwing) it is.
+     */
+    readonly blocks: number;
     /** The lines of the units skipped for it, each line counted once, its cascades' included. */
     readonly weight: number;
     /** Its first five distinct sites, in the order the stages met them. */
@@ -95,6 +102,8 @@ interface ClassTally {
     readonly group: RefusalGroup;
     occurrences: number;
     readonly sites: Map<string, InventorySite>;
+    readonly entries: Set<string>;
+    blocks: number;
     weight: number;
 }
 
@@ -118,7 +127,7 @@ export class RefusalInventory {
     /** @param root The directory site files are named relative to. */
     public constructor(private readonly root: string) {}
 
-    /** Adds an entry's refusals. */
+    /** Adds the refusals of an entry, named `entry` (a path or a scene id). */
     public add(entry: string, refused: IrRefusals): void {
         const { checker, modules, refusals, stopped } = refused;
         const entrySkipped = new Map<string, Set<number>>();
@@ -131,6 +140,8 @@ export class RefusalInventory {
             const group = refusalGroup(checker, refusal);
             const tally = this.tally(refusal.construct, group);
             tally.occurrences++;
+            tally.entries.add(entry);
+            if (index === 0) tally.blocks++;
             const key = `${site.file}:${site.line}:${site.column}`;
             if (!tally.sites.has(key)) tally.sites.set(key, site);
             const cause = refusal.cascadeOf;
@@ -151,6 +162,17 @@ export class RefusalInventory {
                 ...(causeIndex === undefined ? {} : { cascadeOf: causeIndex }),
             };
         });
+        // A refusal no unit enclosed stopped the stages: it blocks the entry
+        // where no refusal came before it.
+        if (stopped) {
+            const tally = this.tally(
+                stopped.construct,
+                refusalGroup(checker, stopped),
+            );
+            tally.occurrences++;
+            tally.entries.add(entry);
+            if (refusals.length === 0) tally.blocks++;
+        }
         if (modules)
             for (const module of modules)
                 this.reached.set(
@@ -159,7 +181,7 @@ export class RefusalInventory {
                 );
         else this.unknownReach = true;
         this.entries.push({
-            entry: this.name(entry),
+            entry,
             lines: lines(
                 modules &&
                     new Map(
@@ -200,6 +222,8 @@ export class RefusalInventory {
                     group: tally.group,
                     occurrences: tally.occurrences,
                     sites: tally.sites.size,
+                    entries: tally.entries.size,
+                    blocks: tally.blocks,
                     weight: tally.weight,
                     first: [...tally.sites.values()].slice(0, 5),
                 }))
@@ -221,6 +245,8 @@ export class RefusalInventory {
                 group,
                 occurrences: 0,
                 sites: new Map(),
+                entries: new Set(),
+                blocks: 0,
                 weight: 0,
             };
             this.classes.set(construct, tally);

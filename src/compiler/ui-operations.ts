@@ -145,6 +145,14 @@ export function uiMatchesElementCpp(
     return `bbl::ui_matches_element(${engine}, ${element}, ${selectors})`;
 }
 
+/** A document root: `document.documentElement` (`Html`), `head`, `body`. */
+export function uiDocumentRootCpp(
+    engine: string,
+    part: "Html" | "Head" | "Body",
+): string {
+    return `bbl::ui_document_root(${engine}, bbl::UiDocumentPart::${part})`;
+}
+
 /** `node.remove()`: out of its parent, if it has one. */
 export function uiRemoveCpp(engine: string, node: string): string {
     return `bbl::ui_remove(${engine}, ${node})`;
