@@ -19,6 +19,7 @@ import {
     uiClassCpp,
     uiClassNameRefusal,
     uiCreateElementCpp,
+    uiDocumentRootCpp,
     uiElementTagRefusal,
     uiFindElementByIdCpp,
     uiMatchesElementCpp,
@@ -542,6 +543,13 @@ function uiRows(): [string, Speller][] {
                     "append's parent",
                 );
                 const native = engine(spelling);
+                // Spread nodes come as one array of values: each a string,
+                // a text node's, or an element, unboxed checked.
+                if (call.arguments.some((argument) => argument.spread))
+                    return {
+                        cpp: `[&](const bbl::UiElementHandle parent) { for (const auto& node : ${spelling.array(call.arguments)}) { if (const auto* text = node.get_if<std::string>()) ${uiAppendTextCpp(native, "parent", "*text")}; else static_cast<void>(${uiAppendChildCpp(native, "parent", 'bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")')}); } }(${parent})`,
+                        held: "void",
+                    };
                 const nodes = plainArguments(
                     call,
                     spelling,
@@ -679,14 +687,51 @@ function uiRows(): [string, Speller][] {
     ];
 }
 
+/**
+ * The library globals read as values that are the program's engine's
+ * document (`document.body`): each a retained UI element, spelled on the
+ * engine where it is read (`IntrinsicSpelling.engine`).
+ */
+export const IR_GLOBAL_VALUES: ReadonlyMap<
+    string,
+    (spelling: IntrinsicSpelling) => SpelledIntrinsic
+> = new Map(
+    (
+        [
+            ["document.documentElement", "Html"],
+            ["document.head", "Head"],
+            ["document.body", "Body"],
+        ] as const
+    ).map(([name, part]) => [
+        name,
+        (spelling: IntrinsicSpelling): SpelledIntrinsic => ({
+            cpp: uiDocumentRootCpp(
+                spelling.engine() ??
+                    spelling.refuse(
+                        "A DOM operation in a program without its engine is not spelled yet.",
+                    ),
+                part,
+            ),
+            held: "handle:ui-element",
+        }),
+    ]),
+);
+
 /** The features an intrinsic's native operations need, reached where it is called. */
 export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
     new Map(
-        uiRows().map(([name]): [string, readonly Feature[]] => [
-            name,
-            ["ui:rml"],
-        ]),
+        [...uiRows().map(([name]) => name), ...IR_GLOBAL_VALUES.keys()].map(
+            (name): [string, readonly Feature[]] => [name, ["ui:rml"]],
+        ),
     );
+
+/** Rows of window globals, under their names and as the window's members. */
+function windowed(rows: [string, Speller][]): [string, Speller][] {
+    return rows.flatMap(([name, speller]): [string, Speller][] => [
+        [name, speller],
+        [`window.${name}`, speller],
+    ]);
+}
 
 /** Promises, timers and the realm's end. */
 function promiseRows(): [string, Speller][] {
@@ -726,18 +771,33 @@ function promiseRows(): [string, Speller][] {
             "Promise.prototype.finally",
             dynamicFunction("promise_finally", 0, 1, "value", "value"),
         ],
-        // The schedulers and their cancels, by the names schedulers.ts owns.
-        ...[...SCHEDULERS].flatMap(([name, kind]): [string, Speller][] =>
-            kind === "timeout" || kind === "interval"
-                ? [[name, timer(kind === "interval")]]
-                : kind === "microtask"
-                  ? [[name, dynamicFunction("queue_microtask", 1, 1, "void")]]
-                  : [],
+        // The schedulers and their cancels, by the names schedulers.ts owns;
+        // they are the window's too (`window.setTimeout` is `setTimeout`).
+        ...windowed(
+            [...SCHEDULERS].flatMap(([name, kind]): [string, Speller][] =>
+                kind === "timeout" || kind === "interval"
+                    ? [[name, timer(kind === "interval")]]
+                    : kind === "microtask"
+                      ? [
+                            [
+                                name,
+                                dynamicFunction(
+                                    "queue_microtask",
+                                    1,
+                                    1,
+                                    "void",
+                                ),
+                            ],
+                        ]
+                      : [],
+            ),
         ),
-        ...[...CANCELS].flatMap(([name, kind]): [string, Speller][] =>
-            kind === "timeout" || kind === "interval"
-                ? [[name, dynamicFunction("clear_timer", 0, 1, "void")]]
-                : [],
+        ...windowed(
+            [...CANCELS].flatMap(([name, kind]): [string, Speller][] =>
+                kind === "timeout" || kind === "interval"
+                    ? [[name, dynamicFunction("clear_timer", 0, 1, "void")]]
+                    : [],
+            ),
         ),
         ["globalThis.close", dynamicFunction("close_realm", 0, 0, "void")],
     ];

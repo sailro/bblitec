@@ -25,6 +25,7 @@ import {
     IR_ERROR_CLASSES,
     IR_GLOBAL_CLASSES,
     IR_GLOBAL_FUNCTIONS,
+    IR_GLOBAL_VALUES,
     IR_INTRINSICS,
     regexpLiteralCpp,
     type Held,
@@ -2302,7 +2303,7 @@ class ProgramEmitter {
                     "A read of a global nothing provides is not spelled yet.",
                 );
             case "global":
-                return this.globalValue(expression.name, node);
+                return this.globalValue(expression.name, node, scope);
             case "class":
                 return {
                     cpp: `bbl::ir::class_value(${this.classNames.get(expression.class)!})`,
@@ -3214,7 +3215,10 @@ class ProgramEmitter {
      * A library global read as a value: a function of the intrinsic of its
      * name (`Number` in `xs.map(Number)`), made once so it keeps one identity.
      */
-    private globalValue(name: string, node: ts.Node): Spelled {
+    private globalValue(name: string, node: ts.Node, scope: Scope): Spelled {
+        // A document root, on the engine where it is read.
+        const value = IR_GLOBAL_VALUES.get(name);
+        if (value) return value(this.intrinsicSpelling(node, scope));
         const known = this.globalValues.get(name);
         if (known) return { cpp: known, held: "value" };
         const arity = IR_GLOBAL_FUNCTIONS.get(name);

@@ -26,6 +26,7 @@ import {
     uiAppendTextCpp,
     uiCreateElementCpp,
     uiDatasetAttribute,
+    uiDocumentRootCpp,
     uiElementTagRefusal,
     uiSetAttributeCpp,
     uiSetDeclaredAttributeCpp,
@@ -947,7 +948,7 @@ export class UiProjection {
         const part = tag === "html" ? "Html" : tag === "head" ? "Head" : "Body";
         return {
             kind: "ui-element",
-            cpp: `bbl::ui_document_root(${engine}, bbl::UiDocumentPart::${part})`,
+            cpp: uiDocumentRootCpp(engine, part),
             engineCpp: engine,
             uiTag: tag,
             uiStaticId: this.uiDocumentRootIds.get(tag)!,
@@ -7556,7 +7557,7 @@ export class UiProjection {
                     undefined,
                     origin,
                 ).map((statement) => indent + statement),
-                `${indent}${uiAppendChildCpp(engine, `bbl::ui_document_root(${engine}, bbl::UiDocumentPart::Head)`, handle)};`,
+                `${indent}${uiAppendChildCpp(engine, uiDocumentRootCpp(engine, "Head"), handle)};`,
             );
         }
         if (hostUi?.viewportFitCover)
@@ -7567,7 +7568,7 @@ export class UiProjection {
         ] as const) {
             for (const [name, value] of Object.entries(attributes ?? {}))
                 emitted.push(
-                    `${indent}${uiSetAttributeCpp(engine, `bbl::ui_document_root(${engine}, bbl::UiDocumentPart::${part})`, this.context.cppString(name), this.context.cppString(this.lowerUiAttributeLiteral(name, value)))};`,
+                    `${indent}${uiSetAttributeCpp(engine, uiDocumentRootCpp(engine, part), this.context.cppString(name), this.context.cppString(this.lowerUiAttributeLiteral(name, value)))};`,
                 );
         }
 

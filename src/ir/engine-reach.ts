@@ -1103,14 +1103,16 @@ export function engineReach(
     // The features the library operations the program calls need.
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (
-                expression.kind !== "call" ||
-                expression.callee.kind !== "intrinsic"
-            )
-                return;
-            for (const feature of INTRINSIC_FEATURES.get(
-                expression.callee.name,
-            ) ?? [])
+            const name =
+                expression.kind === "call" &&
+                expression.callee.kind === "intrinsic"
+                    ? expression.callee.name
+                    : expression.kind === "global"
+                      ? expression.name
+                      : undefined;
+            for (const feature of (name !== undefined &&
+                INTRINSIC_FEATURES.get(name)) ||
+                [])
                 reachFeature(feature, expression.node);
         });
     // A realm program runs as the entry compiler's window application:
