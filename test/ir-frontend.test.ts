@@ -155,6 +155,20 @@ const error = new Error("e");
     );
 });
 
+test("lowers import.meta.url as the native module URL and a library member store as a property store", () => {
+    assertLines(
+        lowered(`const base = import.meta.url;
+Math.random = () => 0.5;
+console.log(base);
+export {};
+`),
+        [
+            '  declare base#0 = constant("https://bblite.invalid/")',
+            "  assign(property(global(Math), random), closure(random@1))",
+        ],
+    );
+});
+
 test("a library intrinsic is the library's declaration, not its spelling", () => {
     const dump = lowered(`const Math = { floor: (v: number) => v };
 class List { push(v: number): number { return v; } }
