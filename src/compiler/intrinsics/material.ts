@@ -6,6 +6,8 @@ import {
     shaderUniformByNameCpp,
     shaderUniformSlotWriteCpp,
     uniformLanesCpp,
+    alphaToCoverageCpp,
+    alphaToCoverageTarget,
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 import { creationSideTables } from "../shader-side-tables.js";
@@ -2328,35 +2330,22 @@ function compileSetAlphaToCoverage(
         return undefined;
     }
     const enabled = context.compileBoolean(argumentAt(call, 1));
-    // src/render/alpha-to-coverage.ts: the pin's target set is a WeakSet the
-    // pipeline owners consult when they build; the record's flag is that
-    // membership, which the render plan copies onto each draw. The Standard
-    // and PBR pipelines read it beside the shader ones.
-    if (!material.shaderVariant) {
-        if (material.nodeMaterialIndex !== undefined)
-            context.fail(
-                argumentAt(call, 0),
-                "Alpha-to-coverage is not supported for NodeMaterial.",
-            );
-        if (!material.standardMaterial && !isPbrMaterialValue(material))
-            context.fail(
-                argumentAt(call, 0),
-                "setAlphaToCoverage reaches Standard, PBR and shader materials.",
-            );
-        return {
-            kind: "void",
-            cpp: `${recordAt(`${context.requireEngine(material, call)}.materials`, material.cpp)}.alpha_to_coverage = ${enabled}`,
-        };
-    }
-    context.sceneManifest.reachedShaderProgram(
-        material.shaderVariant,
-        argumentAt(call, 0),
+    const target = alphaToCoverageTarget(material, (message) =>
+        context.fail(argumentAt(call, 0), message),
     );
+    if (material.shaderVariant)
+        context.sceneManifest.reachedShaderProgram(
+            material.shaderVariant,
+            argumentAt(call, 0),
+        );
     return {
         kind: "void",
-        cpp:
-            `bbl::set_alpha_to_coverage(` +
-            `${context.requireEngine(material, call)}, ${material.cpp}, ${enabled})`,
+        cpp: alphaToCoverageCpp(
+            target,
+            context.requireEngine(material, call),
+            material.cpp,
+            enabled,
+        ),
     };
 }
 

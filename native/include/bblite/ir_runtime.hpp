@@ -832,6 +832,17 @@ template <typename T> [[nodiscard]] Value box_engine(T handle) {
     return *number;
 }
 
+/**
+ * A tuple argument's first `count` number lanes, the tuple read once (a
+ * colour array a store copies); a TypeError as `tuple_number` raises it.
+ */
+[[nodiscard]] inline js::Array<double> tuple_numbers(const Value& tuple, std::size_t count) {
+    js::Array<double> lanes;
+    for (std::size_t index = 0; index < count; ++index)
+        lanes.push_back(tuple_number(tuple, index));
+    return lanes;
+}
+
 /** A native result that may be absent (`js::Nullable<T>`): null, or its handle boxed. */
 template <typename T> [[nodiscard]] Value nullable_engine(const js::Nullable<T>& value) {
     return value.has_value() ? box_engine(*value) : Value(Null{});
@@ -2121,6 +2132,15 @@ template <typename... T>
 template <typename T>
 [[nodiscard]] js::TypedArray<T> typed_array(const Value& value, const char* what) {
     return std::get<0>(typed_array_of<T>(value, what));
+}
+
+/**
+ * An engine operation's Uint8Array argument (`createTexture2DFromPixels`'s
+ * pixels) as the `js::U8Array` view the engine takes, sharing its bytes.
+ */
+[[nodiscard]] inline js::U8Array u8_array(const Value& value, const char* what) {
+    const auto pixels = typed_array<std::uint8_t>(value, what);
+    return js::U8Array(pixels.buffer(), pixels.byte_offset(), pixels.size());
 }
 
 // ── iteration ─────────────────────────────────────────────────────────

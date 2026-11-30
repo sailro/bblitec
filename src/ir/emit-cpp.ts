@@ -930,7 +930,9 @@ class ProgramEmitter {
                 typedArray: (element, what) => {
                     const spelled = spelledValue();
                     return spelled.held === "value"
-                        ? `bbl::ir::typed_array<${element === "f32" ? "float" : "std::uint32_t"}>(${spelled.cpp}, ${stringLiteral(what)})`
+                        ? element === "u8"
+                            ? `bbl::ir::u8_array(${spelled.cpp}, ${stringLiteral(what)})`
+                            : `bbl::ir::typed_array<${element === "f32" ? "float" : "std::uint32_t"}>(${spelled.cpp}, ${stringLiteral(what)})`
                         : undefined;
                 },
                 text: () => {
@@ -963,6 +965,8 @@ class ProgramEmitter {
                         : undefined;
                 },
                 renderTexture,
+                numberList: (count) =>
+                    `bbl::ir::tuple_numbers(${this.boxed(spelledValue(), expression.node)}, ${count})`,
                 numberFields: (keys) => {
                     if (hasEffects(expression, this.accessorsDefined))
                         return undefined;

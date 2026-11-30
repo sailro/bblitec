@@ -214,9 +214,14 @@ export interface EngineOperand {
      * operation); undefined when it is not held as a value.
      */
     readonly typedArray?: (
-        element: "f32" | "u32",
+        element: "f32" | "u32" | "u8",
         what: string,
     ) => string | undefined;
+    /**
+     * The operand's first `count` number lanes as a `bbl::js::Array<double>`,
+     * the operand evaluated once; undefined when it is not held as a value.
+     */
+    readonly numberList?: (count: number) => string | undefined;
     /** The operand as a `std::string`, converted from the form it is held in (a string a value holds, checked). */
     readonly text?: () => string;
     /** The operand as a `bool`, converted from the form it is held in (a boolean a value holds, checked). */
@@ -429,9 +434,20 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     // The function value the runtime calls each frame with its delta.
                     return `bbl::ir::frame_callback(${operand.cpp})`;
                 }
+                const prepared = options.prepared.get(operand.expression);
+                // A baked buffer's path, else the run's Uint8Array.
+                if (parameter.kind === "pixels")
+                    return prepared === undefined
+                        ? (operand.typedArray?.("u8", name) ??
+                              refuse(
+                                  operand.expression.node,
+                                  `${name}'s pixels are not held as a value here.`,
+                              ))
+                        : typeof prepared === "function"
+                          ? prepared(engine)
+                          : prepared;
                 if (parameter.kind !== "prepared")
                     return spellArgument(parameter, operand, name);
-                const prepared = options.prepared.get(operand.expression);
                 if (prepared === undefined)
                     refuse(
                         operand.expression.node,
@@ -729,11 +745,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     colorArray,
                     options.engine,
                     object.cpp,
-                    `bbl::js::Array<double>{${numberListLanes(
-                        value,
-                        colorArray.channels,
-                        name,
-                    ).join(", ")}}`,
+                    numberListArray(value, colorArray.channels, name),
                 );
             // A material family's boolean, colour or number record field
             // (`materialRecordField`, the entry compiler's table; the
@@ -1145,6 +1157,7 @@ function spellArgument(
         case "unspelled":
             return refuse(node, `${operation}'s options are not spelled yet.`);
         case "prepared":
+        case "pixels":
         case "absorbed":
         case "frame-callback":
         case "callback":
@@ -1352,6 +1365,28 @@ function runtimeLanes(
 }
 
 /**
+ * A number list as a `bbl::js::Array<double>`: its lanes
+ * (`numberListLanes`), else the value read once (`numberList`).
+ */
+function numberListArray(
+    operand: EngineOperand,
+    count: number,
+    property: string,
+): string {
+    const lanes = knownOrRuntimeLanes(operand, count, property);
+    if (lanes) return `bbl::js::Array<double>{${lanes.join(", ")}}`;
+    // A value whose type proves its lanes (a tuple), read once.
+    const type = operand.expression.type;
+    const proven = Array.from({ length: count }, (_, index) =>
+        type.getProperty(String(index)),
+    ).every((lane) => lane !== undefined);
+    return (
+        (proven ? operand.numberList?.(count) : undefined) ??
+        numberListRefusal(operand, count, property)
+    );
+}
+
+/**
  * A number list's `count` lanes (a colour array, a record field pair):
  * the numbers generation knows, else the value's at run time
  * (`runtimeLanes`); refuses another value.
@@ -1361,6 +1396,29 @@ function numberListLanes(
     count: number,
     property: string,
 ): readonly string[] {
+    return (
+        knownOrRuntimeLanes(operand, count, property) ??
+        numberListRefusal(operand, count, property)
+    );
+}
+
+function numberListRefusal(
+    operand: EngineOperand,
+    count: number,
+    property: string,
+): never {
+    return refuse(
+        operand.expression.node,
+        `${property} takes a list of ${count} numbers: one generation knows, an array literal, or a tuple.`,
+    );
+}
+
+/** A number list's lanes generation knows, else its lanes at run time (`runtimeLanes`); undefined for another value. */
+function knownOrRuntimeLanes(
+    operand: EngineOperand,
+    count: number,
+    property: string,
+): readonly string[] | undefined {
     const known = generationValue(operand.expression);
     if (
         known !== UNKNOWN_AT_GENERATION &&
@@ -1374,13 +1432,7 @@ function numberListLanes(
         );
         if (numbers.length === count) return numbers.map(doubleLiteral);
     }
-    return (
-        runtimeLanes(operand, count, undefined, property) ??
-        refuse(
-            operand.expression.node,
-            `${property} takes a list of ${count} numbers: one generation knows, an array literal, or a tuple.`,
-        )
-    );
+    return runtimeLanes(operand, count, undefined, property);
 }
 
 /** A two-lane value's lanes. */

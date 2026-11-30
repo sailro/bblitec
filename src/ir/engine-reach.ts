@@ -59,6 +59,8 @@ import {
     billboardSystemOptionsCpp,
     recordSceneLight,
     babylonLoadOptionsCpp,
+    alphaToCoverageCpp,
+    alphaToCoverageTarget,
     physicsContainerShapeCpp,
     physicsMeshShapeCpp,
     physicsPrimitiveShapeCpp,
@@ -1001,31 +1003,47 @@ export function engineReach(
     };
     /**
      * `createTexture2DFromPixels`'s pixels, a scene module's zero-argument
-     * producer generation runs and bakes (`pixelsAssetSource`), and its
-     * sampler and sRGB options generation knows, prepared as the entry
-     * compiler spells them; a run-time Uint8Array is not reached yet.
+     * producer generation runs and bakes (`pixelsAssetSource`), prepared
+     * as its packaged path, or a run-time Uint8Array, which engine emission
+     * spells (`pixels`); and its sampler and sRGB options generation
+     * knows, prepared as the entry compiler spells them.
      */
     const pixelsTexture = (call: IrExpression): void => {
         const pixels = argument(call, 1);
-        const produced = pixels && unview(pixels);
-        const reference =
-            produced?.kind === "call" ? executedModule(produced) : undefined;
-        if (!pixels || produced?.kind !== "call" || !reference)
+        if (!pixels)
             return refuse(
-                pixels?.node ?? call.node,
-                "createTexture2DFromPixels takes a scene module's pixel producer generation runs; a run-time Uint8Array is not reached yet.",
+                call.node,
+                "createTexture2DFromPixels takes its pixels.",
             );
-        if (produced.arguments.length !== 0)
-            refuse(produced.node, "A pixel buffer factory takes no arguments.");
-        prepared.set(
-            pixels,
-            assetPathCpp(
-                assetRegistry.registerAsset(
-                    pixelsAssetSource(reference.module, reference.exportName),
-                    "pixels",
-                ).output,
-            ),
-        );
+        const produced = unview(pixels);
+        const reference =
+            produced.kind === "call" ? executedModule(produced) : undefined;
+        if (produced.kind === "call" && reference) {
+            if (produced.arguments.length !== 0)
+                refuse(
+                    produced.node,
+                    "A pixel buffer factory takes no arguments.",
+                );
+            prepared.set(
+                pixels,
+                assetPathCpp(
+                    assetRegistry.registerAsset(
+                        pixelsAssetSource(
+                            reference.module,
+                            reference.exportName,
+                        ),
+                        "pixels",
+                    ).output,
+                ),
+            );
+        } else if (
+            checker.getNonNullableType(pixels.type).getSymbol()?.getName() !==
+            "Uint8Array"
+        )
+            refuse(
+                pixels.node,
+                "createTexture2DFromPixels takes a scene module's pixel producer generation runs or a Uint8Array.",
+            );
         const options = argument(call, 4);
         if (!options) return;
         const known = generationValue(options);
@@ -1991,6 +2009,48 @@ export function engineReach(
             case "setShaderTexture":
                 textureSlotWrite(call, args[0]);
                 return undefined;
+            // Its target by the object's pinned type: a billboard system, a
+            // Sprite2D layer, or a material of the family the reach knows
+            // (`alphaToCoverageTarget`); the call spelled for it.
+            case "setAlphaToCoverage": {
+                const object = argument(call, 0);
+                const held = object && pinnedHandleKind(object.type);
+                const [material] = args;
+                let target: Parameters<typeof alphaToCoverageCpp>[0];
+                if (held === "billboard-system") {
+                    target = "billboard";
+                    reachFeature("sprite:billboard", call.node);
+                } else if (held === "sprite-layer") {
+                    target = "sprite-layer";
+                    reachFeature("sprite:2d", call.node);
+                } else if (material?.kind === "material") {
+                    target = alphaToCoverageTarget(material.value, (message) =>
+                        refuse(call.node, message),
+                    );
+                    if (material.value.shaderVariant)
+                        sceneManifest.reachedShaderProgram(
+                            material.value.shaderVariant,
+                            call.node,
+                        );
+                } else
+                    return refuse(
+                        call.node,
+                        "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer or a material the engine reach knows.",
+                    );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return alphaToCoverageCpp(
+                        target,
+                        engine,
+                        at(0).cpp,
+                        at(1).boolean?.() ??
+                            at(1).fail(
+                                "the enabled flag is not a boolean here.",
+                            ),
+                    );
+                });
+                return undefined;
+            }
             // Composition decorates the meshes a call can reach; one the
             // reach does not name can be any.
             case "setMeshOpacity": {
@@ -3676,6 +3736,14 @@ export function engineReach(
                 );
                 return reached;
             }
+            // `void operand` runs its operand in order (`void main()`).
+            case "unary":
+                if (value.operator !== "void") {
+                    reachUnordered(value);
+                    return undefined;
+                }
+                expression(value.operand);
+                return undefined;
             // The branch a test generation settles on this path takes (a
             // followed call's argument, `withPathValues`): the other does
             // not run here. A test the run settles walks out of run order.

@@ -3303,6 +3303,103 @@ main().catch(console.error);
     );
 });
 
+test("walks `void main()` in run order, its awaits after startEngine included", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+async function frames(count: number): Promise<void> {
+    for (let i = 0; i < count; i++) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+    await frames(2);
+    canvas.dataset.ready = "true";
+}
+void main().catch(console.error);
+`,
+        { fileName: "void-main.ts" },
+    );
+    assert.ok(cpp.includes("bbl::request_animation_frame("), cpp);
+});
+
+test("sets alpha-to-coverage on the material family the reach knows", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, registerScene, setAlphaToCoverage, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createStandardMaterial();
+    setAlphaToCoverage(material, true);
+    const plane = createPlane(engine, { width: 1, height: 1 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "alpha-to-coverage.ts" },
+    );
+    assert.match(cpp, /\.alpha_to_coverage = true\b/);
+});
+
+test("stores a material colour a call returns as a tuple, the call run once", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+function colorFor(index: number): [number, number, number] {
+    return [(index * 73) % 255 / 255, (index * 151) % 255 / 255, 0.5];
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    for (let i = 0; i < 3; i++) {
+        const box = createBox(engine, 1);
+        const material = createStandardMaterial();
+        material.diffuseColor = colorFor(i);
+        box.material = material;
+        addToScene(scene, box);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "tuple-colour.ts" },
+    );
+    assert.ok(cpp.includes("bbl::ir::tuple_numbers("), cpp);
+});
+
+test("creates a pixels texture from a run-time Uint8Array", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, createTexture2DFromPixels, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const pixels = new Uint8Array(4 * 4 * 4);
+    for (let i = 0; i < pixels.length; i++) pixels[i] = (i * 37) % 256;
+    const material = createStandardMaterial();
+    material.diffuseTexture = createTexture2DFromPixels(engine, pixels, 4, 4);
+    const plane = createPlane(engine, { width: 1, height: 1 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "runtime-pixels.ts" },
+    );
+    assert.ok(cpp.includes("bbl::ir::u8_array("), cpp);
+});
+
 test("settles an awaited async helper whose awaits all settle", () => {
     const source = (call: string) =>
         `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";

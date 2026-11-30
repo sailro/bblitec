@@ -26,6 +26,7 @@ import {
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
 import { recordAt } from "./compiler/record-access.js";
+import { isPbrMaterialValue } from "./compiler/values/model.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
 import {
     DEFAULT_RENDER_TASK_FUNCTION,
@@ -113,6 +114,12 @@ export type EngineArgument =
     | { readonly kind: "color4" }
     /** A typed array of `element` as the native `js::TypedArray` (`EngineOperand.typedArray`). */
     | { readonly kind: "typed-array"; readonly element: "f32" | "u32" }
+    /**
+     * A pixel buffer: the packaged asset's path the engine reach prepared
+     * (a scene module's producer generation baked), else a run-time
+     * Uint8Array as the native `js::U8Array`.
+     */
+    | { readonly kind: "pixels" }
     | {
           readonly kind: "options";
           readonly options: SpelledOptions;
@@ -2530,7 +2537,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["texture:pixels"],
         parameters: [
             handle("engine"),
-            { kind: "prepared" },
+            { kind: "pixels" },
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
             { kind: "prepared" },
@@ -2744,6 +2751,21 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [mesh, opacity]) =>
             `bbl::set_mesh_opacity(${engine}, ${mesh}, ${opacity})`,
+        synchronous: true,
+    },
+    /**
+     * The target's spelling (`alphaToCoverageCpp`), which the engine reach
+     * prepares for the target it knows: a shader material's call here.
+     */
+    setAlphaToCoverage: {
+        features: [],
+        parameters: [
+            { kind: "prepared", anywhere: true },
+            { kind: "prepared", anywhere: true },
+        ],
+        required: 2,
+        spell: (engine, [material, enabled]) =>
+            alphaToCoverageCpp("shader", engine, material ?? "", enabled ?? ""),
         synchronous: true,
     },
     /** Its selection the node material's emitters (`selectedBlockEmitters`). */
@@ -3262,6 +3284,54 @@ export function recordSceneLight(
     if (light.lightKind && light.lightIdentity)
         records.addSceneLight(scene, light, light.lightKind);
     else records.addDynamicSceneLight();
+}
+
+/**
+ * `setAlphaToCoverage`'s target (src/render/alpha-to-coverage.ts): the pin's
+ * target set is a WeakSet the pipeline owners consult when they build. A
+ * Standard or PBR material's membership is its record's flag, which the
+ * render plan copies onto each draw; a shader material's is its program's
+ * (`set_alpha_to_coverage`). A node material and any other refuse.
+ */
+export function alphaToCoverageTarget(
+    material: Pick<
+        Value,
+        | "shaderVariant"
+        | "nodeMaterialIndex"
+        | "standardMaterial"
+        | "scenePbrMaterialIndex"
+        | "assetPbrMaterial"
+    >,
+    fail: (message: string) => never,
+): "shader" | "record" {
+    if (material.shaderVariant) return "shader";
+    if (material.nodeMaterialIndex !== undefined)
+        fail("Alpha-to-coverage is not supported for NodeMaterial.");
+    if (!material.standardMaterial && !isPbrMaterialValue(material))
+        fail("setAlphaToCoverage reaches Standard, PBR and shader materials.");
+    return "record";
+}
+
+/**
+ * `setAlphaToCoverage` on a target: a material of the family
+ * `alphaToCoverageTarget` answers, a billboard system or a Sprite2D layer.
+ */
+export function alphaToCoverageCpp(
+    target: "shader" | "record" | "billboard" | "sprite-layer",
+    engine: string,
+    object: string,
+    enabled: string,
+): string {
+    switch (target) {
+        case "shader":
+            return `bbl::set_alpha_to_coverage(${engine}, ${object}, ${enabled})`;
+        case "record":
+            return `${recordAt(`${engine}.materials`, object)}.alpha_to_coverage = ${enabled}`;
+        case "billboard":
+            return `bbl::set_billboard_alpha_to_coverage(${engine}, ${object}, ${enabled})`;
+        case "sprite-layer":
+            return `bbl::set_sprite_2d_alpha_to_coverage(${engine}, ${object}, ${enabled})`;
+    }
 }
 
 /**
