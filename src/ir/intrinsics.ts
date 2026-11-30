@@ -846,6 +846,36 @@ function dateRows(): [string, Speller][] {
     ];
 }
 
+/**
+ * An iterator's `next()` and a generator's `next()` and `return(value)`.
+ * A value `next(v)` passes in is evaluated and unread: a yield's value
+ * is not spelled.
+ */
+function iteratorRows(): [string, Speller][] {
+    const step = (call: IntrinsicCall, spelling: IntrinsicSpelling) => {
+        const [given] = plainArguments(call, spelling, 0, 1);
+        const next = `bbl::ir::iterator_step(${receiver(call, spelling, "value")})`;
+        return {
+            cpp: given ? `(static_cast<void>(${given.cpp}), ${next})` : next,
+            held: "value" as const,
+        };
+    };
+    return [
+        ["Iterator.prototype.next", step],
+        ["Generator.prototype.next", step],
+        [
+            "Generator.prototype.return",
+            (call, spelling) => {
+                const [value] = plainArguments(call, spelling, 0, 1);
+                return {
+                    cpp: `bbl::ir::generator_return(${receiver(call, spelling, "value")}, ${value ? spelling.convert(value, "value") : "bbl::ir::Value()"})`,
+                    held: "value",
+                };
+            },
+        ],
+    ];
+}
+
 /** Map, Set, WeakMap and WeakSet: their constructions and methods. */
 function collectionRows(): [string, Speller][] {
     const iterator =
@@ -1583,6 +1613,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...collectionRows(),
     ...regexpRows(),
     ...dateRows(),
+    ...iteratorRows(),
     ...typedArrayRows(),
     [
         "ArrayBuffer",

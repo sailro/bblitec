@@ -517,7 +517,7 @@ struct IteratorState {
     IteratorState(Value iterated, Kind iteration_kind);
     IteratorState(IteratorState&& other) noexcept
         : source(std::move(other.source)), kind(other.kind), position(other.position),
-          pinned(std::exchange(other.pinned, false)) {}
+          pinned(std::exchange(other.pinned, false)), done(other.done) {}
     IteratorState& operator=(IteratorState&&) = delete;
     IteratorState(const IteratorState&) = delete;
     ~IteratorState();
@@ -527,6 +527,8 @@ struct IteratorState {
     std::size_t position = 0;
     /** Whether it holds its collection's iteration count (until it is done). */
     bool pinned = false;
+    /** Whether it reached its end: it stays done, what is added later unread. */
+    bool done = false;
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(source); }
     /** Ends the iteration: the collection may compact again. */
     void finish();
@@ -559,8 +561,18 @@ struct DateState {
     js::Date date;
 };
 
-using Internal = std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer,
-                              IteratorState, js::Promise<Value>, RegExpState, DateState>;
+/**
+ * A generator object: its coroutine's iterator (`js::Iterator`, the shared
+ * generator frame), which runs the body to its next `co_yield`.
+ */
+struct GeneratorState {
+    js::Iterator<Value> iterator;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(iterator); }
+};
+
+using Internal =
+    std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer, IteratorState,
+                 js::Promise<Value>, RegExpState, DateState, GeneratorState>;
 
 namespace detail {
 /** A typed array's elements, where `internal` holds a typed array. */
@@ -2018,14 +2030,21 @@ inline IteratorState::~IteratorState() { finish(); }
 
 /** The next value of an iteration (a key, a value, or a [key, value] array); none at its end. */
 [[nodiscard]] inline std::optional<Value> advance(IteratorState& state) {
+    if (state.done)
+        return std::nullopt;
     const auto pair = [](Value key, Value value) {
         return Value(Array<Value>{std::move(key), std::move(value)});
     };
+    // The end releases the source, as an iterator done drops what it iterated.
+    const auto end = [&]() -> std::optional<Value> {
+        state.finish();
+        state.done = true;
+        state.source = Value();
+        return std::nullopt;
+    };
     if (const auto* values = state.source.get_if<Array<Value>>()) {
-        if (state.position >= values->size()) {
-            state.finish();
-            return std::nullopt;
-        }
+        if (state.position >= values->size())
+            return end();
         const std::size_t index = state.position++;
         Value element = detail::read_slot((*values)[index]);
         const Value key(static_cast<double>(index));
@@ -2034,10 +2053,8 @@ inline IteratorState::~IteratorState() { finish(); }
                                                             : element;
     }
     if (const auto* numbers = detail::typed_values(state.source)) {
-        if (state.position >= detail::typed_length(*numbers)) {
-            state.finish();
-            return std::nullopt;
-        }
+        if (state.position >= detail::typed_length(*numbers))
+            return end();
         const std::size_t index = state.position++;
         Value element = detail::typed_element(*numbers, static_cast<double>(index));
         const Value key(static_cast<double>(index));
@@ -2055,19 +2072,22 @@ inline IteratorState::~IteratorState() { finish(); }
                    : state.kind == IteratorState::Kind::values ? second
                                                                : pair(key, second);
         }
-        state.finish();
-        return std::nullopt;
+        return end();
     }
     throw std::logic_error("An iteration over a value that is no iterable.");
 }
 
 namespace detail {
+/** An iterator result object: `{ value, done }`. */
+[[nodiscard]] inline Value iterator_result(Value value, bool done) {
+    static const Shape& result = Shape::literal({"value", "done"});
+    return make_object(result, {std::move(value), Value(done)});
+}
 /** `iterator.next()`: `{ value, done }`. */
 inline Value iterator_next(const Value& self, Array<Value>) {
     auto& state = receiver_of<IteratorState>(self, "Iterator.prototype.next");
-    const auto next = advance(state);
-    static const Shape& result = Shape::literal({"value", "done"});
-    return make_object(result, {next ? *next : Value(), Value(!next.has_value())});
+    auto next = advance(state);
+    return iterator_result(next ? std::move(*next) : Value(), !next.has_value());
 }
 } // namespace detail
 
@@ -2079,13 +2099,59 @@ inline const Class iterator_class{"Iterator", nullptr, {{"next", &detail::iterat
     return detail::make_builtin(iterator_class, IteratorState(source, kind));
 }
 
+namespace detail {
+/** `generator.next()`: the body runs to its next yield. A value passed in is unread. */
+inline Value generator_next(const Value& self, Array<Value>) {
+    auto step = receiver_of<GeneratorState>(self, "Generator.prototype.next").iterator.next();
+    return iterator_result(step.done ? Value() : std::move(*step.value), step.done);
+}
+/** `generator.return(value)`: the body's pending finally blocks run, then it is done. */
+inline Value generator_return(const Value& self, Array<Value> arguments) {
+    static_cast<void>(
+        receiver_of<GeneratorState>(self, "Generator.prototype.return").iterator.return_());
+    return iterator_result(argument(arguments, 0), true);
+}
+} // namespace detail
+
+inline const Class generator_class{
+    "Generator",
+    nullptr,
+    {{"next", &detail::generator_next}, {"return", &detail::generator_return}},
+    {},
+    nullptr,
+    {}};
+
+/** A generator function's call: the object of its coroutine's iterator, which has run nothing yet. */
+[[nodiscard]] inline Value make_generator(js::Iterator<Value> iterator) {
+    return detail::make_builtin(generator_class, GeneratorState{std::move(iterator)});
+}
+
+/** `iterator.next()` of a generator or an iterator object: its next result object. */
+[[nodiscard]] inline Value iterator_step(const Value& iterator) {
+    return detail::internal_of<GeneratorState>(iterator) ? detail::generator_next(iterator, {})
+                                                         : detail::iterator_next(iterator, {});
+}
+
+/** `generator.return(value)`. */
+inline Value generator_return(const Value& generator, const Value& value) {
+    return detail::generator_return(generator, Array<Value>{value});
+}
+
 /**
  * A `for...of`, a spread, `Array.from`: the values of an array (its live
  * length), a string's code points, a typed array's numbers, a Map's
- * entries, a Set's values, or what an iterator object has left.
+ * entries, a Set's values, or what an iterator object or a generator has
+ * left. A generator it leaves before its end is closed (its finally blocks
+ * run), an exception already unwinding keeping precedence over a close's.
  */
 class Iteration {
 public:
+    Iteration(const Iteration&) = delete;
+    Iteration& operator=(const Iteration&) = delete;
+    ~Iteration() noexcept(false) {
+        if (generator_ && !done_)
+            js::close_iterator([&] { generator_->close(); }, exceptions_);
+    }
     explicit Iteration(const Value& iterable) {
         if (iterable.is<Array<Value>>() || detail::typed_values(iterable)) {
             state_.emplace(iterable, IteratorState::Kind::values);
@@ -2101,19 +2167,46 @@ public:
                                                          : IteratorState::Kind::values);
         } else if (detail::internal_of<IteratorState>(iterable)) {
             iterator_ = iterable;
+        } else if (const auto* generator = detail::internal_of<GeneratorState>(iterable)) {
+            generator_ = generator->iterator;
         } else {
             throw js::NamedError("TypeError", type_of(iterable) + " is not iterable");
+        }
+    }
+    /**
+     * A loop over a generator left by `pending`, what it caught: the
+     * generator not done is closed, its close's error winning over a
+     * return completion (the loop's own generator closed) but not over a
+     * throw. The emitter calls it where a yield can close the loop.
+     */
+    void leave(const std::exception_ptr& pending) {
+        if (!generator_ || done_)
+            return;
+        done_ = true;
+        try {
+            generator_->close();
+        } catch (...) {
+            if (!js::is_throw_completion(pending))
+                throw;
         }
     }
     [[nodiscard]] std::optional<Value> next() {
         if (state_)
             return advance(*state_);
+        if (generator_) {
+            auto step = generator_->next();
+            done_ = step.done;
+            return step.done ? std::nullopt : std::optional<Value>(std::move(*step.value));
+        }
         return advance(*detail::internal_of<IteratorState>(iterator_));
     }
 
 private:
     std::optional<IteratorState> state_;
     Value iterator_;
+    std::optional<js::Iterator<Value>> generator_;
+    bool done_ = false;
+    int exceptions_ = std::uncaught_exceptions();
 };
 
 /**
@@ -2387,22 +2480,27 @@ inline Value typed_fill(const Value& typed, double value, double begin, double e
 
 /** `Array.from(iterable, map)`. */
 [[nodiscard]] inline Value array_from(const Value& iterable, const Value& map = Value()) {
-    // An array-like object with a length (`{ length: 3 }`) reads its indices.
+    // Each value is mapped as it is taken: a mapper that throws closes the iteration.
     Array<Value> values;
+    const auto add = [&](Value value) {
+        const Value index(static_cast<double>(values.size()));
+        values.push_back(map.is<Undefined>()
+                             ? std::move(value)
+                             : call(map, Value(), Array<Value>{std::move(value), index}));
+    };
     if (detail::internal_of<Collection>(iterable) || detail::internal_of<IteratorState>(iterable) ||
-        detail::typed_values(iterable) || iterable.is<Array<Value>>() ||
-        iterable.is<std::string>()) {
-        values = collect(iterable);
+        detail::internal_of<GeneratorState>(iterable) || detail::typed_values(iterable) ||
+        iterable.is<Array<Value>>() || iterable.is<std::string>()) {
+        Iteration iteration(iterable);
+        while (auto next = iteration.next())
+            add(std::move(*next));
     } else {
+        // An array-like object with a length (`{ length: 3 }`) reads its indices.
         PropertyCache cache;
         const auto length = js::to_index(to_number(get(iterable, "length", cache)));
         for (std::size_t index = 0; length && index < *length; ++index)
-            values.push_back(element(iterable, static_cast<double>(index)));
+            add(element(iterable, static_cast<double>(index)));
     }
-    if (!map.is<Undefined>())
-        for (std::size_t index = 0; index < values.size(); ++index)
-            values[index] =
-                call(map, Value(), Array<Value>{values[index], Value(static_cast<double>(index))});
     return Value(std::move(values));
 }
 namespace detail {

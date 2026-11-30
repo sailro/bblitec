@@ -1645,9 +1645,83 @@ console.log(stamp() > 1e12);
     );
 });
 
+test("generators run lazily, delegate and close their iterations as JavaScript does", (t) => {
+    const source = `
+const log: string[] = [];
+function* count(limit: number, step = log.push("default")): Generator<number> {
+    try {
+        for (let i = 0; i < limit; i += step) yield i;
+    } finally {
+        log.push("closed " + limit);
+    }
+}
+const lazy = count(3);
+log.push("made");
+console.log(log.join(), lazy.next().value, lazy.next().value);
+console.log(JSON.stringify(lazy.return(7)), JSON.stringify(lazy.next()), log.join());
+function* outer(): Generator<number | undefined> {
+    yield* count(2);
+    yield;
+    yield* [5, 6];
+}
+console.log([...outer()].join("|"));
+for (const value of outer()) if (value === 1) break;
+console.log(log.join());
+try {
+    Array.from(count(4), (value: number) => {
+        if (value > 0) throw new Error("mapper");
+        return value;
+    });
+} catch (error) {
+    console.log((error as Error).message, log.at(-1));
+}
+const failure = new Error("close");
+function* broken(): Generator<number> {
+    try { yield 1; } finally { throw failure; }
+}
+function* nested(): Generator<number> {
+    for (const value of broken()) yield value;
+}
+const inner = nested();
+inner.next();
+try { inner.return(undefined); } catch (error) { console.log(error === failure); }
+`;
+    const { cpp } = compileIrSource(source, { fileName: "generators.ts" });
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    for (const [use, detail] of [
+        [
+            "function* g(): Generator<number, number> { yield 1; return 2; }\nconsole.log([...g()]);",
+            "A generator's return value (its done result's value) is not spelled yet.",
+        ],
+        [
+            "function* g(): Generator<number, void, number> { const x = yield 1; console.log(x); }\nconsole.log([...g()]);",
+            "The value of a yield (what next(v) passes in) is not spelled yet.",
+        ],
+        [
+            "async function* g(): AsyncGenerator<number> { yield 1; }\nconsole.log(typeof g);",
+            "An async generator function is not spelled yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () => compileIrSource(use, { fileName: "generator-refusals.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/generators", cpp, {
+                expectedOutput: expected.stdout,
+            });
+        },
+    );
+});
+
 test("emission refuses what it does not spell at the IR node's site", () => {
     const source = `
-function* wait(): Generator<number> { yield 1; }
+async function* wait(): AsyncGenerator<number> { yield 1; }
 const value = Math.cbrt(8);
 const later = Date();
 `;
@@ -1676,7 +1750,8 @@ const later = Date();
         () => emitProgram(b.program(), storage),
         (error: unknown) =>
             error instanceof CompileError &&
-            error.detail === "A generator function is not spelled yet." &&
+            error.detail ===
+                "An async generator function is not spelled yet." &&
             error.line === 2,
     );
 });
