@@ -1,5 +1,6 @@
 import {
     ENGINE_OPERATIONS,
+    madeMaterialFacts,
     nodeMaterialCreation,
     shaderMaterialCreationCpp,
     shaderUniformByNameCpp,
@@ -2364,8 +2365,7 @@ function compileCreateStandardMaterial(
         kind: "material",
         cpp: ENGINE_OPERATIONS.createStandardMaterial.spell(engine, []),
         engineCpp: engine,
-        ...ENGINE_OPERATIONS.createStandardMaterial.material,
-        standardMaterialInput: {},
+        ...madeMaterialFacts(ENGINE_OPERATIONS.createStandardMaterial.material),
     };
 }
 

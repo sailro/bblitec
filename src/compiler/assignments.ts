@@ -4,6 +4,7 @@ import {
     sceneCameraAssignmentCpp,
 } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
+import type { SceneManifestRecorder } from "./scene-manifest.js";
 import { cameraTargetWrite } from "./camera-setters.js";
 import { EmissionMap, writable } from "./emission-transaction.js";
 import { storeClassField } from "./classes.js";
@@ -3648,30 +3649,6 @@ function emitTargetPropertyAssignment(
                         ),
         );
         const value = compiled.cpp;
-        if (
-            target.standardMaterialInput &&
-            expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
-        ) {
-            if (recordField.property === "alpha") {
-                const alpha = staticNumberValue(context, expression.right);
-                if (alpha === undefined)
-                    delete writable(target.standardMaterialInput).alpha;
-                else writable(target.standardMaterialInput).alpha = alpha;
-            } else if (
-                recordField.property === "backFaceCulling" ||
-                recordField.property === "disableLighting"
-            ) {
-                if (knownCondition(value) !== undefined) {
-                    writable(target.standardMaterialInput)[
-                        recordField.property
-                    ] = knownCondition(value) === true;
-                } else {
-                    delete writable(target.standardMaterialInput)[
-                        recordField.property
-                    ];
-                }
-            }
-        }
         const stored = recordField.invert ? `!(${value})` : value;
         if (recordField.kind === "material" && recordField.value === "color3") {
             const bindings =
@@ -3697,20 +3674,21 @@ function emitTargetPropertyAssignment(
                 code: `${record}.source_diffuse_color.reset();`,
             });
         }
-        // A PBR `alpha` below 1 composes blending where no cutoff tests.
-        if (
-            recordField.kind === "material" &&
-            recordField.property === "alpha" &&
-            family === "pbr"
-        ) {
-            const written =
-                operator === "="
+        if (recordField.kind === "material") {
+            const plain =
+                expression.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+            recordMaterialFieldStore(
+                context.sceneManifest,
+                target,
+                recordField.property,
+                family,
+                plain && recordField.property === "alpha"
                     ? staticNumberValue(context, expression.right)
-                    : undefined;
-            context.sceneManifest.recordPbrStateWrite(target, {
-                alphaBelowOne:
-                    written === undefined ? [true, false] : [written < 1],
-            });
+                    : plain
+                      ? knownCondition(value)
+                      : undefined,
+                plain,
+            );
         }
         return true;
     }
@@ -4701,6 +4679,56 @@ function emitMorphTargetsAssignment(
     return false;
 }
 
+/** The family a material's record proves (`standardMaterial`, `isPbrMaterialValue`); undefined for none. */
+export function materialValueFamily(
+    target: Value,
+): "pbr" | "standard" | undefined {
+    if (target.standardMaterial) return "standard";
+    if (isPbrMaterialValue(target)) return "pbr";
+    return undefined;
+}
+
+/**
+ * What a store to a material's record field changes of the composition
+ * generation records, `known` the value generation knows of a plain `=`
+ * (undefined for none or for a compound store):
+ * - a Standard material's `alpha`, `backFaceCulling` and `disableLighting`
+ *   are its composition input (`standardMaterialInput`, which its plugin
+ *   list's variant composes from), dropped where unknown;
+ * - a PBR `alpha` below 1 composes blending where no cutoff tests, either
+ *   arm where unknown.
+ */
+export function recordMaterialFieldStore(
+    sceneManifest: Pick<SceneManifestRecorder, "recordPbrStateWrite">,
+    target: Value,
+    property: string,
+    family: "pbr" | "standard" | undefined,
+    known: GenerationKnown,
+    plain: boolean,
+): void {
+    const input = target.standardMaterialInput;
+    if (input && plain) {
+        if (property === "alpha") {
+            if (typeof known === "number") writable(input).alpha = known;
+            else delete writable(input).alpha;
+        } else if (
+            property === "backFaceCulling" ||
+            property === "disableLighting"
+        ) {
+            if (typeof known === "boolean") writable(input)[property] = known;
+            else delete writable(input)[property];
+        }
+    }
+    if (property === "alpha" && family === "pbr")
+        sceneManifest.recordPbrStateWrite(target, {
+            alphaBelowOne:
+                typeof known === "number" ? [known < 1] : [true, false],
+        });
+}
+
+/** A value generation knows of a store, or undefined for none. */
+type GenerationKnown = number | boolean | undefined;
+
 /**
  * The family a material target is known to have: from its record, or, for a
  * runtime material, from the pin's PBR props view the checker gives it
@@ -4712,8 +4740,8 @@ function materialFamily(
     target: Value,
     expression: ts.Expression,
 ): "pbr" | "standard" | undefined {
-    if (target.standardMaterial) return "standard";
-    if (isPbrMaterialValue(target)) return "pbr";
+    const family = materialValueFamily(target);
+    if (family) return family;
     // Only the PBR view: its writes land in record slots a Standard draw
     // never reads, while a Standard view over a PBR record would not.
     const type = context.checker.getNonNullableType(
