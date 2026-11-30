@@ -41,6 +41,7 @@ import {
     sprite2DLayerOptionsCpp,
     billboardSystemOptionsCpp,
     recordSceneLight,
+    babylonLoadOptionsCpp,
 } from "../engine-operations.js";
 import {
     engineCallName,
@@ -60,9 +61,12 @@ import { AssetRegistry } from "../compiler/asset-registry.js";
 import { assetPathCpp } from "../compiler/assets.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
 import {
+    BABYLON_LOAD_OPTIONS,
+    BABYLON_LOAD_OPTIONS_REFUSAL,
     defaultTexture2DLoadSettings,
     environmentLoad,
     NO_ENVIRONMENT_OPTIONS,
+    registerBabylonLoad,
     registerGltfContainer,
     texture2DLoadSpelling,
     textureAddressMode,
@@ -599,6 +603,51 @@ export function engineReach(
                 const { value, url } = knownString(call, 1, name);
                 const { asset } = registerGltfContainer(gltf, call.node, url);
                 prepared.set(value, assetPathCpp(asset.output));
+                return { kind: "asset" };
+            }
+            case "loadBabylon": {
+                const { value, url } = knownString(call, 1, name);
+                const options = argument(call, 2);
+                const fields = options && unview(options);
+                if (options && fields?.kind !== "object")
+                    refuse(
+                        options.node,
+                        "loadBabylon's options are reached as an object literal only.",
+                    );
+                if (
+                    fields?.kind === "object" &&
+                    fields.layout.fields.some(
+                        (field) => !BABYLON_LOAD_OPTIONS.includes(field.name),
+                    )
+                )
+                    refuse(fields.node, BABYLON_LOAD_OPTIONS_REFUSAL);
+                // Each option a boolean generation knows; true where omitted.
+                const flag = (option: string): string => {
+                    const field = options && objectField(options, option);
+                    if (!field) return "true";
+                    const known = generationValue(field);
+                    if (typeof known !== "boolean")
+                        return refuse(
+                            field.node,
+                            `loadBabylon's ${option} is reached as a boolean generation knows only.`,
+                        );
+                    return String(known);
+                };
+                const loadCamera = flag("loadCamera");
+                const loadTextures = flag("loadTextures");
+                const { asset } = registerBabylonLoad(
+                    { assetRegistry, reachFeature },
+                    call.node,
+                    url,
+                    loadCamera,
+                    loadTextures,
+                );
+                prepared.set(value, assetPathCpp(asset.output));
+                if (options)
+                    prepared.set(
+                        options,
+                        babylonLoadOptionsCpp(loadCamera, loadTextures),
+                    );
                 return { kind: "asset" };
             }
             case "createSolidTexture2D":

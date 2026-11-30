@@ -983,6 +983,23 @@ export function gltfGoToFrameCpp(
     return `bbl::go_to_frame(${engine}, ${group}, ${frame}, ${withEngine ? "true" : "false"})`;
 }
 
+/** `loadBabylon` of the packaged file at `path`, its options as `babylonLoadOptionsCpp` spells them. */
+export function babylonLoadCpp(
+    engine: string,
+    path: string,
+    options: string,
+): string {
+    return `bbl::load_babylon(${engine}, ${path}, ${options})`;
+}
+
+/** `loadBabylon`'s `loadCamera` and `loadTextures`, C++ booleans. */
+export function babylonLoadOptionsCpp(
+    loadCamera: string,
+    loadTextures: string,
+): string {
+    return `${loadCamera}, ${loadTextures}`;
+}
+
 /** The pinned group operations and the native functions lowered from them. */
 export const ANIMATION_GROUP_NATIVES = {
     playAnimation: "play_animation",
@@ -1272,6 +1289,24 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [engine, path]) =>
             gltfLoadCpp(engine ?? "", path ?? "", false),
+        result: "asset",
+        synchronous: true,
+    },
+    /** Its features, file and options are `registerBabylonLoad`'s. */
+    loadBabylon: {
+        features: [],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: (_engine, [engine, path, options]) =>
+            babylonLoadCpp(
+                engine ?? "",
+                path ?? "",
+                options ?? babylonLoadOptionsCpp("true", "true"),
+            ),
         result: "asset",
         synchronous: true,
     },

@@ -852,6 +852,33 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /begin_scene_mesh_profile/);
 });
 
+test("reaches loadBabylon through the entry compiler's load and refuses an option it does not take", () => {
+    const program = (options: string) => `import { addToScene, createEngine, createSceneContext, loadBabylon, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, await loadBabylon(engine, "https://example.com/a.babylon"${options}));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const lowered = lowerIrSource(program(", { loadCamera: false }"), {
+        fileName: "load-babylon.ts",
+    });
+    assert.ok(lowered.parts.features.has("loader:babylon"));
+    // A literal `false` reaches no camera parser.
+    assert.ok(!lowered.parts.features.has("camera:free"));
+    assert.throws(
+        () =>
+            lowerIrSource(program(", { maxMeshes: 2 }"), {
+                fileName: "load-babylon-max.ts",
+            }),
+        /maxMeshes truncates/,
+    );
+});
+
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

@@ -519,6 +519,13 @@ function spellArgument(
         case "surface":
             return "";
         case "handle":
+            // A handle the program holds boxed (a nullable engine object
+            // viewed as its type) is not one the native call takes.
+            if (operand.handle === undefined)
+                return refuse(
+                    node,
+                    `${operation}'s ${parameter.handle} is held as a dynamic value here, not as its handle.`,
+                );
             return operand.cpp;
         case "number": {
             const value = generationValue(operand.expression);
