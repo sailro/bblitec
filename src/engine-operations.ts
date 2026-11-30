@@ -18,6 +18,11 @@ import {
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
 import {
+    pinnedMeshOptionDefault,
+    transformNodeDefaults,
+    type TransformNodeParameter,
+} from "./pinned-mesh-defaults.js";
+import {
     lightKindFacts,
     type Feature,
     type LightKind,
@@ -130,6 +135,12 @@ export interface EngineOperation {
     readonly features: readonly Feature[];
     /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
     readonly sceneMesh?: string;
+    /** The vertex streams that profile records, for a mesh made from data. */
+    readonly sceneMeshStreams?: {
+        readonly hasUv2: boolean;
+        readonly hasTangents: boolean;
+        readonly hasColors: boolean;
+    };
     /**
      * The family facts of the material a call makes; making one records a
      * scene material slot (`SceneManifest.recordSceneMaterialSlot`).
@@ -293,6 +304,40 @@ export const TORUS_OPTIONS: EngineOptions<[string, string, string]> = {
         option("thickness") ?? "0.5",
         option("tessellation") ?? "16u",
     ],
+    initializer: joinedFields,
+};
+
+/** `createTorusKnotData`'s options: its curve's radius and tube, its two segment counts and its (p, q) winding. */
+const TORUS_KNOT_FIELDS = [
+    "radius",
+    "tube",
+    "radialSegments",
+    "tubularSegments",
+    "p",
+    "q",
+] as const;
+
+/**
+ * `TorusKnotOptions`, doubles: an omitted option is the pinned factory's
+ * own `??` default, folded at generation (`pinnedMeshOptionDefault`).
+ */
+export const TORUS_KNOT_OPTIONS: EngineOptions<string[]> = {
+    names: TORUS_KNOT_FIELDS,
+    forms: Object.fromEntries(
+        TORUS_KNOT_FIELDS.map((name) => [name, "double"] as const),
+    ),
+    fields: (option) =>
+        TORUS_KNOT_FIELDS.map(
+            (name) =>
+                option(name) ??
+                doubleLiteral(
+                    pinnedMeshOptionDefault(
+                        "src/mesh/create-torus-knot.ts",
+                        "createTorusKnotData",
+                        name,
+                    ),
+                ),
+        ),
     initializer: joinedFields,
 };
 
@@ -954,12 +999,60 @@ const sphereOptions = spelledOptions(SPHERE_OPTIONS);
 const boxOptions = spelledOptions(BOX_OPTIONS);
 const groundOptions = spelledOptions(GROUND_OPTIONS);
 const torusOptions = spelledOptions(TORUS_OPTIONS);
+const torusKnotOptions = spelledOptions(TORUS_KNOT_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
 
 const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
 });
+
+/**
+ * `createTransformNode`'s numbers after its name, in order, each at its
+ * native width: the position keeps the pin's double width, as a mesh's
+ * own translation does, since it reaches a matrix column.
+ */
+const TRANSFORM_NODE_NUMBERS: readonly (readonly [
+    TransformNodeParameter,
+    "float" | "double",
+])[] = [
+    ["px", "double"],
+    ["py", "double"],
+    ["pz", "double"],
+    ["qx", "float"],
+    ["qy", "float"],
+    ["qz", "float"],
+    ["qw", "float"],
+    ["sx", "float"],
+    ["sy", "float"],
+    ["sz", "float"],
+];
+
+/**
+ * A transform node's creation (src/scene/transform-node.ts): its name and
+ * numbers spelled, an omitted number the pinned declaration's default
+ * (`transformNodeDefaults`).
+ */
+function transformNodeCreationCpp(
+    engine: string,
+    name: string,
+    numbers: readonly (string | undefined)[],
+): string {
+    const defaults = transformNodeDefaults();
+    const [px, py, pz, qx, qy, qz, qw, sx, sy, sz] = TRANSFORM_NODE_NUMBERS.map(
+        ([parameter, precision], index) =>
+            numbers[index] ??
+            (precision === "double" ? doubleLiteral : floatLiteral)(
+                defaults.get(parameter)!,
+            ),
+    );
+    return (
+        `bbl::create_transform_node(${engine}, ` +
+        `${name}, bbl::Vec3d{${px}, ${py}, ${pz}}, ` +
+        `bbl::Vec4{${qx}, ${qy}, ${qz}, ${qw}}, ` +
+        `bbl::Vec3{${sx}, ${sy}, ${sz}})`
+    );
+}
 
 /** The engine operations by pinned export name (`createSphere`). */
 export const ENGINE_OPERATIONS = operations({
@@ -1151,6 +1244,49 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, options]) =>
             `bbl::create_torus(${engine}, bbl::TorusOptions{${options ?? defaultOptionFields(TORUS_OPTIONS, "double")}})`,
         result: "mesh",
+        synchronous: true,
+    },
+    /** Its mesh arrives through `create_mesh_from_data`: no primitive of its own, no UV2, tangents or colours. */
+    createTorusKnot: {
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
+        features: ["mesh:torus-knot"],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "options",
+                options: torusKnotOptions,
+                precision: "double",
+            },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_torus_knot(${engine}, bbl::TorusKnotOptions{${options ?? defaultOptionFields(TORUS_KNOT_OPTIONS, "double")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    /**
+     * The pin's factory takes no engine: a node is plain data upstream, as
+     * a light is; this port keeps one record collection per engine, so
+     * the node is made on the operation's engine.
+     */
+    createTransformNode: {
+        features: ["mesh:transform-node"],
+        parameters: [
+            { kind: "bag", spell: (name) => name.cpp },
+            ...TRANSFORM_NODE_NUMBERS.map(([, precision]): EngineArgument => ({
+                kind: "number",
+                precision,
+            })),
+        ],
+        required: 1,
+        spell: (engine, [name, ...numbers]) =>
+            transformNodeCreationCpp(engine, name ?? "", numbers),
+        result: "transform-node",
         synchronous: true,
     },
     createFreeCamera: {

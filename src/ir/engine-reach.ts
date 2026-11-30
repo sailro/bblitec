@@ -542,6 +542,7 @@ export function engineReach(
                 kind: "mesh",
                 sceneMeshIndex: sceneManifest.recordSceneMesh(
                     reached.sceneMesh,
+                    reached.sceneMeshStreams,
                 ),
             };
         if (reached.material) {
