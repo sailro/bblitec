@@ -657,6 +657,7 @@ function uiRows(): [string, Speller][] {
                         "Native UI setProperty priority requires an empty string or 'important'.",
                     );
                 const statements = uiStyleWrite({
+                    audited: false,
                     engine: engine(spelling),
                     element: element(
                         call.receiver,

@@ -317,6 +317,8 @@ function engineOriginated(
                 name,
                 value,
                 styleSheet: styleSheetOf(options.storeSpellings.get(node)),
+                auditedStyle:
+                    options.storeSpellings.get(node)?.kind === "audited-style",
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,

@@ -269,10 +269,13 @@ test("writes an element's style as the entry compiler's style rules write it", (
     box.style.borderTop = "solid 1px red";
     box.style.border = shade;
     box.style.background = "none";
-    box.style.background = shade;`),
+    box.style.background = shade;
+    box.style.filter = "brightness(0.5) drop-shadow(2px 2px red)";`),
         { fileName: "dom-style.ts" },
     );
     for (const pattern of [
+        // A known value the entry compiler audits, audited at generation.
+        /bbl::ui_set_style_property\(\w+, \w+box, "filter", std::string\("brightness\(0\.5\) drop-shadow\(2px 2px red\)"\)\);/,
         /bbl::ui_set_style_property\(\w+, \w+box, "color", std::string\("red"\)\);/,
         /bbl::ui_set_style_property\(\w+, \w+box, "opacity", \w+shade\);/,
         // A known border line, rewritten in RmlUi's width, style, color order.
@@ -292,8 +295,8 @@ test("refuses the style writes the entry compiler audits, packages or degrades",
             "The style property backdrop-filter, which the entry compiler accepts degraded, is not spelled yet.",
         ],
         [
-            'box.style.display = "grid";',
-            "A known value of the style property display, which the entry compiler audits at generation, is not spelled yet.",
+            'box.style.filter = "url(#glow)";',
+            "Retained UI style property 'filter' is not lowered",
         ],
         [
             'box.style.borderImage = "url(a.png) 30";',
@@ -313,7 +316,7 @@ test("refuses the style writes the entry compiler audits, packages or degrades",
                     { fileName: "dom-style-refusals.ts" },
                 ),
             (error: unknown) =>
-                error instanceof IrRefusal && error.message.endsWith(message),
+                error instanceof IrRefusal && error.message.includes(message),
             body,
         );
 });

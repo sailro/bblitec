@@ -214,7 +214,15 @@ import {
     isDeterministicRandomRead,
     recordDeterministicRandomArrow,
 } from "../compiler/deterministic-random.js";
-import { libraryGlobal } from "../compiler/symbols.js";
+import {
+    declaredInDomLibrary,
+    libraryGlobal,
+    libraryName,
+} from "../compiler/symbols.js";
+import {
+    auditsUiStyleValue,
+    nativeUiStyleProperty,
+} from "../compiler/ui-style-properties.js";
 import {
     counterWrite,
     staticIndexLoopIterations,
@@ -356,6 +364,8 @@ export type StoreSpelling =
           readonly storage: Parameters<typeof standardDiffuseTexture>[0];
       }
     | { readonly kind: "receive-shadows"; readonly profiled: boolean }
+    /** A style declaration's store of a known value the entry compiler audits, audited. */
+    | { readonly kind: "audited-style" }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
     | {
           readonly kind: "style-sheet";
@@ -2700,7 +2710,38 @@ export function engineReach(
             }
             if (
                 expression.kind !== "assign" ||
-                expression.target.kind !== "property" ||
+                expression.target.kind !== "property"
+            )
+                return;
+            // A known value of a style property the entry compiler audits
+            // at generation (`auditsUiStyleValue`), audited here too.
+            const declaration = expression.target.object.type.getSymbol();
+            if (
+                declaration &&
+                declaredInDomLibrary(declaration) &&
+                libraryName(declaration) === "CSSStyleDeclaration"
+            ) {
+                const native = nativeUiStyleProperty(expression.target.name);
+                const known =
+                    expression.operator === undefined
+                        ? generationValue(expression.value)
+                        : undefined;
+                if (
+                    auditsUiStyleValue(native) &&
+                    typeof known === "string" &&
+                    known !== ""
+                ) {
+                    uiStyles.auditUiStyleDeclarations(
+                        `${native}:${known}`,
+                        expression.value.node,
+                    );
+                    storeSpellings.set(expression.node, {
+                        kind: "audited-style",
+                    });
+                }
+                return;
+            }
+            if (
                 (expression.target.name !== "textContent" &&
                     expression.target.name !== "innerText") ||
                 createdElementTag(expression.target.object) !== "style"

@@ -112,6 +112,8 @@ export interface UiElementStore {
      */
     readonly styleSheet:
         ((engine: string, element: string) => readonly string[]) | undefined;
+    /** Where the store is a style declaration's, whether generation audited its known value (the reach's). */
+    readonly auditedStyle: boolean;
 }
 
 /**
@@ -148,6 +150,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
                     : undefined,
             text,
             important: false,
+            audited: store.auditedStyle,
             refused,
         });
     if (view === "dataset") {
@@ -199,6 +202,8 @@ export interface UiStyleWriteInput {
     /** The value's C++, held as a string; refuses another. */
     readonly text: () => string;
     readonly important: boolean;
+    /** Whether generation audited its known value as the entry compiler does (the reach's). */
+    readonly audited: boolean;
     readonly refused: (message: string) => never;
 }
 
@@ -247,7 +252,12 @@ export function uiStyleWrite(input: UiStyleWriteInput): string {
         refused(
             `A style write of ${css}, whose image is packaged, is not spelled yet.`,
         );
-    if (known !== undefined && known !== "" && auditsUiStyleValue(native))
+    if (
+        known !== undefined &&
+        known !== "" &&
+        auditsUiStyleValue(native) &&
+        !input.audited
+    )
         refused(
             `A known value of the style property ${css}, which the entry compiler audits at generation, is not spelled yet.`,
         );
