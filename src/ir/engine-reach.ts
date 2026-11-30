@@ -3273,6 +3273,9 @@ export function engineReach(
      * run time that records nothing; another refuses, as does a scene's
      * camera out of run order, which run order settles.
      */
+    /** The mesh id stores and light include-set stores reached, each whether in run order. */
+    const idStores: boolean[] = [];
+    const includeStores: boolean[] = [];
     const recordedStore = (
         stored: IrExpression & { kind: "assign" },
         target: Extract<
@@ -3317,6 +3320,44 @@ export function engineReach(
                 stored.node,
                 "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
             );
+        // A mesh's id and a light's include set join when the set is
+        // stored (`includedMeshesDefinition`); the pin joins them at each
+        // frame, so an id written after a set, or either out of run order
+        // while the other is written, is not reached.
+        if (
+            (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
+            name === "id"
+        ) {
+            if (includeStores.length > 0)
+                refuse(
+                    stored.node,
+                    "A mesh id written after a light's includedOnlyMeshIds resolved, which the pin joins at each frame, is not reached yet.",
+                );
+            idStores.push(ordered);
+        }
+        if (owner?.kind === "light" && name === "includedOnlyMeshIds") {
+            const set = unview(stored.value);
+            if (
+                stored.operator !== undefined ||
+                set.kind !== "new-intrinsic" ||
+                set.name !== "Set" ||
+                set.arguments.some((argument) => argument.spread)
+            )
+                refuse(
+                    stored.node,
+                    "A light's includedOnlyMeshIds is a `new Set(...)` made where it is stored.",
+                );
+            if (
+                idStores.some((each) => !each) ||
+                (!ordered && idStores.length > 0)
+            )
+                refuse(
+                    stored.node,
+                    "A light's includedOnlyMeshIds stored out of run order with mesh ids, which the pin joins at each frame, is not reached yet.",
+                );
+            includeStores.push(ordered);
+            reachFeature("light:included-meshes", stored.node);
+        }
         // A mesh's material stored in run order is the one a read sees
         // (`meshMaterial`); stored out of it, none run order knows, and
         // one run order read already refuses.
@@ -4239,6 +4280,7 @@ export function engineReach(
             const name = engineCallName(value);
             const reached = name !== undefined && engineOperation(name);
             if (reached && !outOfOrderReach(name, value, reached)) needs = true;
+            if (joinedStore(value)) needs = true;
             const fn = name === undefined ? programCallee(value) : undefined;
             if (fn && engineFunctions.running.has(fn) && !seen.has(fn)) {
                 seen.add(fn);
@@ -6582,6 +6624,8 @@ const RECORDED_STORES: readonly string[] = [
     "toneMappingEnabled",
     "toneMapping",
     "receiveShadows",
+    "id",
+    "includedOnlyMeshIds",
     ...MATERIAL_COMPOSITION_STORES,
 ];
 
@@ -6592,13 +6636,32 @@ interface EngineFunctions {
 }
 
 /** The functions that run engine operations, themselves or through the program functions they call. */
+/**
+ * A store whose place in run order the engine's state reads: a mesh's id
+ * or a light's include set, which join when the set is stored
+ * (`includedMeshesDefinition`).
+ */
+function joinedStore(expression: IrExpression): boolean {
+    return (
+        expression.kind === "assign" &&
+        expression.target.kind === "property" &&
+        (expression.target.name === "id" ||
+            expression.target.name === "includedOnlyMeshIds") &&
+        engineHandleKind(unview(expression.target.object).type) !== undefined
+    );
+}
+
 function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
     const callees = new Map<IrFunction, Set<IrFunction>>();
     const running = new Set<IrFunction>();
     for (const fn of program.functions) {
         const called = new Set<IrFunction>();
         walkFunction(fn, (expression) => {
-            if (engineCallName(expression) !== undefined) running.add(fn);
+            if (
+                engineCallName(expression) !== undefined ||
+                joinedStore(expression)
+            )
+                running.add(fn);
             else if (
                 expression.kind === "call" &&
                 expression.callee.kind === "function"

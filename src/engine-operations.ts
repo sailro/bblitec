@@ -1565,6 +1565,82 @@ export function renderTextureValueCpp(value: string): string {
     return `bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>(${value}, "a render texture", [](bbl::RenderTargetHandle target) { return bbl::render_target_texture(target); })`;
 }
 
+/**
+ * `Mesh.id`, the join key `lightAffectsMesh` reads against a light's
+ * `includedOnlyMeshIds` (src/render/mesh-light-selection.ts): each mesh's
+ * latest id, in the order of its latest write. A program that restricts a
+ * light at run time keeps them here (`meshIdWriteDefinition`,
+ * `includedMeshesDefinition`); the engine reach refuses an id written
+ * after a light's set resolved against it, which the pin's per-frame join
+ * would see.
+ */
+export function meshIdsDefinition(name: string): NativeLines {
+    const table = "std::vector<std::pair<bbl::MeshHandle, std::string>>";
+    return {
+        prototype: `${table}& ${name}();`,
+        lines: [
+            `${table}& ${name}() {`,
+            `    static ${table} ids;`,
+            "    return ids;",
+            "}",
+        ],
+    };
+}
+
+/** `mesh.id = id`: the mesh's entry moves to the end of the ids (`meshIdsDefinition`, `table`). */
+export function meshIdWriteDefinition(
+    name: string,
+    table: string,
+): NativeLines {
+    return {
+        prototype: `void ${name}(bbl::MeshHandle mesh, std::string id);`,
+        lines: [
+            `void ${name}(bbl::MeshHandle mesh, std::string id) {`,
+            `    auto& ids = ${table}();`,
+            "    std::erase_if(ids, [&](const auto& entry) { return entry.first == mesh; });",
+            "    ids.emplace_back(mesh, std::move(id));",
+            "}",
+        ],
+    };
+}
+
+/**
+ * The meshes a light's `includedOnlyMeshIds` set names when it is stored,
+ * in the set's order, each once (`table`). The pin gates on the set being
+ * non-empty, so one naming no mesh lights nothing: the invalid handle,
+ * which no mesh matches, keeps the list non-empty.
+ */
+export function includedMeshesDefinition(
+    name: string,
+    table: string,
+): NativeLines {
+    return {
+        prototype: `std::vector<bbl::MeshHandle> ${name}(const bbl::ir::Value& set);`,
+        lines: [
+            `std::vector<bbl::MeshHandle> ${name}(const bbl::ir::Value& set) {`,
+            "    std::vector<bbl::MeshHandle> meshes;",
+            "    bool named = false;",
+            "    for (const auto& id : bbl::ir::collect(set)) {",
+            "        named = true;",
+            "        const auto* text = id.get_if<std::string>();",
+            "        if (!text) continue;",
+            `        for (const auto& [mesh, carried] : ${table}())`,
+            "            if (carried == *text && std::find(meshes.begin(), meshes.end(), mesh) == meshes.end())",
+            "                meshes.push_back(mesh);",
+            "    }",
+            "    if (named && meshes.empty()) meshes.push_back(bbl::MeshHandle{});",
+            "    return meshes;",
+            "}",
+        ],
+    };
+}
+
+/** A generated native function: its prototype, then its lines. */
+interface NativeLines {
+    readonly prototype: string;
+    readonly lines: readonly string[];
+}
+
 /** A copy task's creation from its options (`decideCopyTask`). */
 export function copyToTextureTaskCpp(
     engine: string,

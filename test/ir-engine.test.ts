@@ -2625,6 +2625,57 @@ main().catch(console.error);
     );
 });
 
+test("restricts lights to the meshes their ids name, joined where each set is stored, and refuses an id written after", () => {
+    const source = (
+        after: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createGround, createPointLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import type { LightBase } from "babylon-lite";
+const PLANE = { width: 2, height: 3, subdivisions: 2 };
+function restrict(light: LightBase, ids: readonly string[]): void {
+    light.includedOnlyMeshIds = new Set(ids);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    box.id = "box";
+    const ground = createGround(engine, PLANE);
+    ground.id = "ground";
+    const left = createPointLight([-1, 2, 0], 0.5);
+    const right = createPointLight([1, 2, 0], 0.5);
+    const both = ["box", "ground"];
+    restrict(left, ["box"]);
+    restrict(right, [...both]);
+    ${after}
+    addToScene(scene, left);
+    addToScene(scene, right);
+    addToScene(scene, box);
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(""), {
+        fileName: "restricted.ts",
+    });
+    assert.match(cpp, /bbl_write_mesh_id\(\w+_box, std::string\("box"\)\);/);
+    assert.match(
+        cpp,
+        /\.included_meshes = bbl_included_meshes\(bbl::ir::make_set\(/,
+    );
+    assert.match(cpp, /bbl::create_ground\(/);
+    assert.ok(manifest.features.includes("light:included-meshes"));
+    assert.throws(
+        () =>
+            compileIrSource(source('box.id = "late";'), {
+                fileName: "late.ts",
+            }),
+        /A mesh id written after a light's includedOnlyMeshIds resolved/,
+    );
+});
 test("adds the lights of an array literal through a for...of in run order, a shadow generator's light among them", () => {
     const source = (
         added: string,

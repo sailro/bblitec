@@ -72,6 +72,9 @@ import {
     engineOperation,
     meshMaterialAssignmentCpp,
     postProcessParamCpp,
+    includedMeshesDefinition,
+    meshIdWriteDefinition,
+    meshIdsDefinition,
     publishedTextureValueCpp,
     renderTextureValueCpp,
     postProcessUniformsUpdateCpp,
@@ -567,6 +570,31 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     node,
                     "A compound store to an engine property is not spelled yet.",
                 );
+            // `Mesh.id` and a light's `includedOnlyMeshIds`, joined at the
+            // store (`meshIdsDefinition`; the engine reach refuses an id
+            // written after a set resolved).
+            if (object.handle === "mesh" && name === "id") {
+                const table = options.native.define(
+                    "bbl_mesh_ids",
+                    meshIdsDefinition,
+                );
+                const write = options.native.define(
+                    "bbl_write_mesh_id",
+                    (each) => meshIdWriteDefinition(each, table),
+                );
+                return `${write}(${object.cpp}, ${value.text?.() ?? refuse(node, "A mesh's id is a string here.")});`;
+            }
+            if (object.handle === "light" && name === "includedOnlyMeshIds") {
+                const table = options.native.define(
+                    "bbl_mesh_ids",
+                    meshIdsDefinition,
+                );
+                const resolve = options.native.define(
+                    "bbl_included_meshes",
+                    (each) => includedMeshesDefinition(each, table),
+                );
+                return `${recordAt(`${options.engine}.lights`, object.cpp)}.included_meshes = ${resolve}(${value.cpp});`;
+            }
             if (object.handle === "camera" && name === "target")
                 return cameraTargetWrite(
                     recordAt(`${options.engine}.cameras`, object.cpp),

@@ -309,8 +309,10 @@ export function withUnrolledCounter<T>(
 /**
  * The locals never reassigned that hold an array or object literal no read
  * changes (`literalOf`): every read reads a property of the local or of
- * one of its elements, or hands the local or an element to a local of the
- * same kind (a parameter it is passed to, a local an element initializes).
+ * one of its elements, is an engine operation's argument (which leaves it
+ * as it is, `unchangedLocals`), or hands the local or an element to a
+ * local of the same kind (a parameter it is passed to, a local an element
+ * initializes).
  * No store, method call, spread or alias reaches the literal, so a
  * primitive field of it, or of an element literal of it, keeps its value.
  */
@@ -520,7 +522,12 @@ function recordLocalInitializers(program: IrProgram): void {
                     for (const argument of expression.kind === "call"
                         ? expression.arguments
                         : [])
-                        if (!argument.spread) unchanging(argument.value);
+                        if (!argument.spread) {
+                            unchanging(argument.value);
+                            const read = unview(argument.value);
+                            if (read.kind === "local")
+                                count(literalReads, read.local);
+                        }
                 if (
                     expression.kind === "assign" ||
                     expression.kind === "update" ||
@@ -665,10 +672,18 @@ export function generationValue(
             try {
                 const value = generationValue(initializer);
                 // An object or an array the program may mutate after its
-                // declaration: only a primitive's value is its initializer's.
-                return typeof value === "object" && value !== null
-                    ? UNKNOWN_AT_GENERATION
-                    : value;
+                // declaration: only a primitive's value is its initializer's,
+                // or a literal of primitives no read changes
+                // (`readOnlyLiterals`).
+                return typeof value !== "object" ||
+                    value === null ||
+                    (readOnlyLiterals.has(expression.local) &&
+                        Object.values(value).every(
+                            (field) =>
+                                typeof field !== "object" || field === null,
+                        ))
+                    ? value
+                    : UNKNOWN_AT_GENERATION;
             } finally {
                 readingLocals.delete(expression.local);
             }

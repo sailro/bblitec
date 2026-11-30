@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <concepts>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <initializer_list>
@@ -111,9 +112,14 @@ private:
         [[nodiscard]] virtual std::size_t hash() const = 0;
         virtual void trace(const js::TraceVisitor& visitor) const = 0;
     };
+    // A handle's identity: its own equality, else its bytes where they are its whole value
+    // (a plain id struct).
+    template <typename T>
+    static constexpr bool identified =
+        std::equality_comparable<T> || std::has_unique_object_representations_v<T>;
     template <typename T> struct Held final : Base {
         explicit Held(T value) : handle(std::move(value)) {
-            if constexpr (!std::equality_comparable<T>)
+            if constexpr (!identified<T>)
                 throw Unsupported("An engine object whose handle has no identity is held in a "
                                   "dynamic place.");
         }
@@ -122,6 +128,9 @@ private:
             const auto* same = dynamic_cast<const Held*>(&other);
             if constexpr (std::equality_comparable<T>)
                 return same && same->handle == handle;
+            else if constexpr (std::has_unique_object_representations_v<T>)
+                return same && std::memcmp(std::addressof(same->handle), std::addressof(handle),
+                                           sizeof(T)) == 0;
             else
                 return false;
         }
