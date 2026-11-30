@@ -78,6 +78,8 @@ import {
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
     SPLAT_DATA_UPDATE,
+    LIGHT_PARENT_KINDS,
+    lightParentCpp,
     type EngineArgument,
     type PreparedCall,
     type PreparedSpelling,
@@ -183,6 +185,8 @@ export interface EngineEmission {
      * undefined for another read.
      */
     taskTexture(object: EngineOperand, node: ts.Node): string | undefined;
+    /** The declarations the reach lowered for `setAttribute("style", known)` at `node`; undefined for another call. */
+    styleAttribute(node: ts.Node): string | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -658,6 +662,26 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         "scene.camera",
                     ),
                 );
+            // A light's name, which no read names: evaluated and kept
+            // nowhere, as the entry compiler's.
+            if (object.handle === "light" && name === "name")
+                return `static_cast<void>(${value.cpp});`;
+            // A light's parent, a scene node or null (the reach reached
+            // `LIGHT_PARENT_FEATURE`).
+            if (object.handle === "light" && name === "parent")
+                return lightParentCpp(
+                    options.engine,
+                    object.cpp,
+                    generationValue(value.expression) === null
+                        ? undefined
+                        : value.handle &&
+                            LIGHT_PARENT_KINDS.includes(value.handle)
+                          ? value.cpp
+                          : refuse(
+                                node,
+                                "A light's parent other than a mesh, a transform node, an imported root or null is not spelled.",
+                            ),
+                );
             // A mesh's or a splat cloud's name, its record's.
             if (
                 (object.handle === "mesh" || object.handle === "splat-mesh") &&
@@ -1046,6 +1070,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 : undefined,
         taskTexture: (object, node) =>
             options.taskTextures.get(node)?.cpp(object.cpp),
+        styleAttribute: (node) => {
+            const spelling = options.storeSpellings.get(node);
+            return spelling?.kind === "style-attribute"
+                ? spelling.declarations
+                : undefined;
+        },
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>
             object.handle === "task" &&

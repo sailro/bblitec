@@ -1,6 +1,7 @@
 import {
     BOX_OPTIONS,
     ENGINE_OPERATIONS,
+    GROUND_HEIGHT_MAP_OPTIONS,
     GROUND_OPTIONS,
     isSubtreeNodeKind,
     SPHERE_OPTIONS,
@@ -2482,7 +2483,10 @@ function compileCreateGroundFromHeightMap(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    const sceneMeshIndex = context.sceneManifest.recordSceneMesh("ground");
+    const operation = ENGINE_OPERATIONS.createGroundFromHeightMap;
+    const sceneMeshIndex = context.sceneManifest.recordSceneMesh(
+        operation.sceneMesh,
+    );
     context.expectArgumentCount(call, 2, 3);
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));
@@ -2490,27 +2494,23 @@ function compileCreateGroundFromHeightMap(
         context.compileStringLiteral(argumentAt(call, 1)),
         "texture",
     );
-    const options = call.arguments[2]
-        ? context.intrinsicOptions.compileGroundFromHeightMapOptions(
-              call.arguments[2],
-          )
-        : [
-              ...GROUND_OPTIONS.fields(() => undefined, "double"),
-              // createGroundFromHeightMap's own two.
-              "0.0",
-              "1.0",
-          ];
-    context.reachFeature("mesh:ground-heightmap", call);
+    const options =
+        call.arguments[2] &&
+        GROUND_HEIGHT_MAP_OPTIONS.initializer(
+            context.intrinsicOptions.compileGroundFromHeightMapOptions(
+                call.arguments[2],
+            ),
+        );
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp:
-            `bbl::create_ground_from_height_map(${engine.cpp}, ` +
-            `bbl::GroundOptions{${options[0]}, ` +
-            `${options[1]}, ${options[2]}, ` +
-            `bbl::Vec2{${options[3]}, ${options[4]}}}, ` +
-            `${options[5]}, ${options[6]}, ` +
-            `${context.cppString(asset.output)})`,
+        cpp: operation.spell(engine.cpp, [
+            engine.cpp,
+            context.cppString(asset.output),
+            options,
+        ]),
         engineCpp: engine.engineCpp ?? engine.cpp,
         directMorphCompatible: true,
     };

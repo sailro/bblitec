@@ -12,6 +12,7 @@ import {
     BOX_OPTIONS,
     PLANE_OPTIONS,
     GROUND_OPTIONS,
+    heightRangeFields,
     SPHERE_OPTIONS,
     TORUS_OPTIONS,
 } from "../../engine-operations.js";
@@ -166,13 +167,12 @@ export function compileGroundFromHeightMapOptions(
         "minHeight",
         "maxHeight",
     ]);
-    const minHeight = context.objectProperty(object, "minHeight");
-    const maxHeight = context.objectProperty(object, "maxHeight");
     return [
         ...grid,
-        // Pinned defaults from createGroundFromHeightMap: 0 and 1.
-        minHeight ? context.compileNumber(minHeight, "double") : "0.0",
-        maxHeight ? context.compileNumber(maxHeight, "double") : "1.0",
+        ...heightRangeFields((name) => {
+            const bound = context.objectProperty(object, name);
+            return bound && context.compileNumber(bound, "double");
+        }),
     ];
 }
 

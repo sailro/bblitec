@@ -2094,6 +2094,79 @@ main().catch(console.error);
     assert.ok(!features(", { msaaSamples: 1 }").includes("light:point"));
 });
 
+test("loads a splat cloud with a scene's shader plugin, its lanes and its rows", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadSplat, registerScene, startEngine } from "babylon-lite";
+import type { GsShaderFragment } from "babylon-lite";
+const plugin: GsShaderFragment = { id: "tint", fragmentSlots: { GS_FRAGMENT_MAIN_END: "finalColor = vec4<f32>(1.0, 0.0, 0.0, 1.0);" } };
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const splat = await loadSplat(scene, "https://example.com/cloud.splat", [plugin]);
+    splat.position.y = 3;
+    const rows = splat.splatsData;
+    splat.updateData(rows);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "splat.ts" },
+    );
+    assert.match(cpp, /bbl::load_splat\(/);
+    assert.match(cpp, /splat_meshes.*\.position\.y = static_cast<float>/);
+    assert.match(cpp, /bbl::ir::array_buffer_value\(bbl::splat_data\(/);
+    assert.match(cpp, /bbl::update_splat_data\(.*bbl::ir::array_buffer_of\(/);
+    for (const feature of ["loader:splat", "loader:splat-data"] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("builds a ground from a height map, lit by rect area lights parented to a panel", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGroundFromHeightMap, createPbrMaterial, createRectAreaLight, createSceneContext, enableRectAreaLights, registerScene, setPbrGammaAlbedo, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const ground = await createGroundFromHeightMap(engine, "https://example.com/height.png", { width: 10, height: 10, subdivisions: 8, maxHeight: 2 });
+    const material = createPbrMaterial({ baseColorFactor: [1, 1, 1, 1] });
+    setPbrGammaAlbedo(material);
+    ground.material = material;
+    addToScene(scene, ground);
+    const panel = createBox(engine, { width: 2, height: 2, depth: 0.01 });
+    addToScene(scene, panel);
+    const light = createRectAreaLight([0, 0, 0], 2, 2);
+    light.name = "panel light";
+    light.parent = panel;
+    addToScene(scene, light);
+    enableRectAreaLights(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "area.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_ground_from_height_map\(.*bbl::GroundOptions\{10(?:\.0)?, 10(?:\.0)?, 8u, .*\}, 0\.0, 2(?:\.0)?, /,
+    );
+    assert.match(cpp, /bbl::create_rect_area_light\(/);
+    assert.match(cpp, /bbl::set_light_parent\(/);
+    assert.match(cpp, /bbl::enable_rect_area_lights\(/);
+    assert.match(cpp, /bbl::set_pbr_gamma_albedo\(/);
+    for (const feature of [
+        "mesh:ground-heightmap",
+        "light:rect-area-lighting",
+        "light:hierarchy",
+        "material:pbr-gamma-albedo",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
 test("reads a camera's world matrix and its target's lanes", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

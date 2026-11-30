@@ -75,6 +75,9 @@ import {
     sceneContextCreationCpp,
     thinInstanceGpuCullingDefault,
     SPLAT_DATA_UPDATE,
+    LIGHT_PARENT_FEATURE,
+    rectAreaLightingCpp,
+    rectAreaLtcTables,
     type EngineCreationOptions,
     type SpelledField,
 } from "../engine-operations.js";
@@ -642,6 +645,8 @@ export type StoreSpelling =
     | { readonly kind: "post-process-param"; readonly slot: number }
     /** A style declaration's store of a known value the entry compiler audits, audited. */
     | { readonly kind: "audited-style" }
+    /** `setAttribute("style", known)`: its declarations, lowered at generation. */
+    | { readonly kind: "style-attribute"; readonly declarations: string }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
     | {
           readonly kind: "style-sheet";
@@ -1717,6 +1722,16 @@ export function engineReach(
         for (const feature of reached.features)
             reachFeature(feature, call.node);
         reachCallbacks(name, call, reached);
+        // A height map's packaged texture, which the ground displaces by.
+        if (name === "createGroundFromHeightMap") {
+            const { value, url } = knownString(call, 1, name);
+            prepared.set(
+                value,
+                stringLiteral(
+                    assetRegistry.registerAsset(url, "texture").output,
+                ),
+            );
+        }
         if (reached.sceneMesh !== undefined)
             return {
                 kind: "mesh",
@@ -1896,7 +1911,9 @@ export function engineReach(
                 return undefined;
             }
             // The pin's skybox setter stamps the material's composition row.
-            case "setPbrSkybox": {
+            // A stamp on a created PBR material's composition row.
+            case "setPbrSkybox":
+            case "setPbrGammaAlbedo": {
                 const [material] = args;
                 const index =
                     material?.kind === "material"
@@ -1905,9 +1922,11 @@ export function engineReach(
                 if (index === undefined)
                     return refuse(
                         call.node,
-                        "setPbrSkybox takes a PBR material the engine reach knows.",
+                        `${name} takes a PBR material the engine reach knows.`,
                     );
-                sceneManifest.recordScenePbrSkybox(index);
+                if (name === "setPbrSkybox")
+                    sceneManifest.recordScenePbrSkybox(index);
+                else sceneManifest.recordScenePbrGammaAlbedo(index);
                 return undefined;
             }
             case "createRenderTarget": {
@@ -2635,6 +2654,25 @@ export function engineReach(
                     options,
                     spriteAtlasLoadOptionsCpp(
                         spriteAtlasOptions(options, call.node),
+                    ),
+                );
+                return undefined;
+            }
+            // Its decoded tables, packaged here; the call spelled over them.
+            case "enableRectAreaLights": {
+                const tables = rectAreaLtcTables((source) =>
+                    assetPathCpp(
+                        assetRegistry.registerAsset(source, "texture").output,
+                    ),
+                );
+                preparedCalls.set(call, (_engine, [scene]) =>
+                    rectAreaLightingCpp(
+                        scene?.cpp ??
+                            refuse(
+                                call.node,
+                                "enableRectAreaLights takes its scene.",
+                            ),
+                        tables,
                     ),
                 );
                 return undefined;
@@ -3448,9 +3486,10 @@ export function engineReach(
             : reached;
     };
     /**
-     * The feature an engine object's member reaches where the program reads
-     * or calls it, in run order or out of it: a helper read's
-     * (`engine.scRT`, `splat.splatsData`), a splat cloud's `updateData`'s.
+     * The feature an engine object's member reaches where the program reads,
+     * calls or stores it, in run order or out of it: a helper read's
+     * (`engine.scRT`, `splat.splatsData`), a splat cloud's `updateData`'s,
+     * a light's `parent`'s.
      */
     const reachMemberFeature = (value: IrExpression): void => {
         if (value.kind === "property") {
@@ -3467,6 +3506,13 @@ export function engineReach(
             pinnedHandleKind(value.callee.receiver.type) === "splat-mesh"
         )
             reachFeature(SPLAT_DATA_UPDATE.feature, value.node);
+        else if (
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            value.target.name === "parent" &&
+            pinnedHandleKind(value.target.object.type) === "light"
+        )
+            reachFeature(LIGHT_PARENT_FEATURE, value.node);
     };
     /**
      * The shader plugins a `loadSplat` call's third argument lists, an
@@ -3771,6 +3817,7 @@ export function engineReach(
                     : elementOf(owner);
             }
             case "assign": {
+                reachMemberFeature(value);
                 if (
                     ts.isBinaryExpression(value.node) &&
                     frameGraphTransmissionStore(
@@ -4748,6 +4795,37 @@ export function engineReach(
                         expression.node,
                         "A created <style> element held other than in a local from its creation is not reached yet.",
                     );
+            }
+            // A known style attribute, lowered as the entry compiler lowers
+            // one (`lowerUiAttributeLiteral`).
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "intrinsic" &&
+                expression.callee.name === "Element.prototype.setAttribute"
+            ) {
+                const [name, value] = expression.arguments;
+                const attribute =
+                    name && !name.spread
+                        ? generationValue(name.value)
+                        : undefined;
+                const known =
+                    value && !value.spread
+                        ? generationValue(value.value)
+                        : undefined;
+                if (
+                    typeof attribute === "string" &&
+                    attribute.toLowerCase() === "style" &&
+                    typeof known === "string"
+                )
+                    storeSpellings.set(expression.node, {
+                        kind: "style-attribute",
+                        declarations: uiStyles.lowerUiAttributeLiteral(
+                            "style",
+                            known,
+                            value!.value.node,
+                        ),
+                    });
+                return;
             }
             if (
                 expression.kind !== "assign" ||

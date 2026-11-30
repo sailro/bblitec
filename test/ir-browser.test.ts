@@ -124,7 +124,7 @@ test("refuses the element operations the entry compiler lowers by what it knows 
             "Native UI element tag 'bbl-grid-track' is reserved for the retained projection.",
         ],
         [
-            'document.createElement("div").setAttribute("style", "color: red");',
+            'document.createElement("div").setAttribute("style", `color: ${String(Math.random())}`);',
             "The attribute 'style', which the entry compiler lowers by what it knows of the element, is not spelled yet.",
         ],
         [
@@ -270,6 +270,17 @@ test("refuses the element writes the entry compiler lowers by what it knows of t
                 error instanceof IrRefusal && error.message.endsWith(message),
             body,
         );
+});
+
+test("writes a known style attribute as the entry compiler lowers it", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const base = "position:absolute;bottom:12px;";
+    const button = document.createElement("button");
+    button.setAttribute("style", base + "left:10px;");
+    document.body.appendChild(button);`),
+        { fileName: "style-attribute.ts" },
+    );
+    assert.match(cpp, /bbl::ui_set_attribute\(.*"style", ".*left:10px/);
 });
 
 test("stores a value's ToString to an element's DOMString property", () => {

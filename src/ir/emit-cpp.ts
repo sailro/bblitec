@@ -4730,6 +4730,9 @@ class ProgramEmitter {
             string: (operand) => this.stringOf(operand, node),
             number: (operand) => this.numeric(operand, node),
             refuse: (message) => refuse(node, message),
+            styleAttribute: () =>
+                this.engineProgram &&
+                this.engine(node, scope).styleAttribute(node),
         };
     }
 

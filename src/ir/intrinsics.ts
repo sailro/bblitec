@@ -104,6 +104,8 @@ export interface IntrinsicSpelling {
     /** The operand's ToNumber, as a library operation reads a number argument. */
     number(operand: IntrinsicOperand): string;
     refuse(message: string): never;
+    /** The declarations the engine reach lowered for the call where it is `setAttribute("style", known)`. */
+    styleAttribute(): string | undefined;
     /** The C++ naming the program's engine where the call is, or undefined in a program without one. */
     engine(): string | undefined;
 }
@@ -612,7 +614,15 @@ function uiRows(): [string, Speller][] {
             (call, spelling) => {
                 const [name, value] = plainArguments(call, spelling, 2, 2);
                 const attribute = known(name, spelling, "An attribute's name");
-                if (UI_PROJECTED_ATTRIBUTES.has(attribute.toLowerCase()))
+                // A style the reach lowered (its value known).
+                const style =
+                    attribute.toLowerCase() === "style"
+                        ? spelling.styleAttribute()
+                        : undefined;
+                if (
+                    style === undefined &&
+                    UI_PROJECTED_ATTRIBUTES.has(attribute.toLowerCase())
+                )
                     spelling.refuse(
                         `The attribute '${attribute}', which the entry compiler lowers by what it knows of the element, is not spelled yet.`,
                     );
@@ -625,7 +635,9 @@ function uiRows(): [string, Speller][] {
                             "setAttribute's element",
                         ),
                         cppStringLiteral(attribute),
-                        spelling.string(value!),
+                        style === undefined
+                            ? spelling.string(value!)
+                            : cppStringLiteral(style),
                     ),
                     held: "void",
                 };
