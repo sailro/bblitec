@@ -144,6 +144,7 @@ import {
 import { keepsShaderCreations } from "../compiler/shader-derivations.js";
 import { shaderVariantFacts } from "../compiler/values/model.js";
 import {
+    blendDescriptorFeature,
     blendModeCpp,
     pinnedDefaultBlendCpp,
     spriteDepthMode,
@@ -177,6 +178,7 @@ import {
     renderTargetDepthFormat,
     renderTargetOptionsCpp,
 } from "../compiler/render-target-options.js";
+import { parseBlendExport } from "../lowering/pinned-blend-table.js";
 import { pinnedDepthClearValue } from "../lowering/pinned-depth-state.js";
 import { sharedPinnedContext } from "../lowering/context.js";
 import {
@@ -1581,7 +1583,9 @@ export function engineReach(
                         call.node,
                         `${name} without options is not reached yet.`,
                     );
-                prepared.set(options, billboardSystemOptions(options, name));
+                const { cpp, feature } = billboardSystemOptions(options, name);
+                prepared.set(options, cpp);
+                if (feature) reachFeature(feature, options.node);
                 sceneManifest.recordPlainSpriteProgram("billboard");
                 return undefined;
             }
@@ -2660,15 +2664,20 @@ function sprite2DLayerOptions(value: IrExpression): {
 
 /**
  * A sprite or billboard factory's options: a `blendMode` naming one of
- * the pin's `family` descriptor exports, and the `names` options as
- * values generation knows; any other option refuses.
+ * the pin's `family` descriptor exports, with the feature it reaches
+ * (`blendDescriptorFeature`), and the `names` options as values
+ * generation knows; any other option refuses.
  */
 function spriteFactoryOptions(
     value: IrExpression,
     operation: string,
     family: "sprite" | "billboard",
     names: readonly string[],
-): { known: Record<string, GenerationValue>; blend?: string } {
+): {
+    known: Record<string, GenerationValue>;
+    blend?: string;
+    feature?: Feature;
+} {
     const site = value.node;
     const object = unview(value);
     if (object.kind !== "object")
@@ -2678,18 +2687,20 @@ function spriteFactoryOptions(
         );
     const fail = (message: string): never => refuse(site, message);
     let blend: string | undefined;
+    let feature: Feature | undefined;
     const known: Record<string, GenerationValue> = {};
     for (const [index, field] of object.layout.fields.entries()) {
         const part = object.fields[index];
         if (!part) continue;
         if (field.name === "blendMode") {
             const name = engineConstantName(part);
-            blend =
-                name === undefined
-                    ? fail(
-                          `${operation}'s blendMode names a pinned descriptor here.`,
-                      )
-                    : blendModeCpp(family, name, fail);
+            if (name === undefined)
+                return fail(
+                    `${operation}'s blendMode names a pinned descriptor here.`,
+                );
+            blend = blendModeCpp(family, name, fail);
+            const named = parseBlendExport(name);
+            feature = named && blendDescriptorFeature(named);
             continue;
         }
         if (!names.includes(field.name))
@@ -2701,20 +2712,25 @@ function spriteFactoryOptions(
             );
         known[field.name] = knownPart;
     }
-    return { known, ...(blend === undefined ? {} : { blend }) };
+    return {
+        known,
+        ...(blend === undefined ? {} : { blend }),
+        ...(feature === undefined ? {} : { feature }),
+    };
 }
 
 /**
  * A billboard system factory's options struct from options generation
- * knows, over the pin's defaults; a custom shader refuses.
+ * knows, over the pin's defaults, and the feature its blend mode reaches;
+ * a custom shader refuses.
  */
 function billboardSystemOptions(
     value: IrExpression,
     operation: string,
-): string {
+): { readonly cpp: string; readonly feature?: Feature } {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
-    const { known, blend } = spriteFactoryOptions(
+    const { known, blend, feature } = spriteFactoryOptions(
         value,
         operation,
         "billboard",
@@ -2730,7 +2746,7 @@ function billboardSystemOptions(
     const visible = known.visible;
     if (visible !== undefined && typeof visible !== "boolean")
         fail(`${operation}'s visible takes a boolean.`);
-    return billboardSystemOptionsCpp({
+    const cpp = billboardSystemOptionsCpp({
         ...number("capacity"),
         blend:
             blend ??
@@ -2747,6 +2763,7 @@ function billboardSystemOptions(
         textures: "{}",
         textureNames: "{}",
     });
+    return feature === undefined ? { cpp } : { cpp, feature };
 }
 
 /**

@@ -892,6 +892,24 @@ class ProgramEmitter {
                         expression.node,
                     );
                 },
+                asNumber: () => {
+                    const spelled = spelledValue();
+                    return this.convert(
+                        spelled.cpp,
+                        spelled.held,
+                        "number",
+                        expression.node,
+                    );
+                },
+                numberFields: (keys) => {
+                    if (hasEffects(expression, this.accessorsDefined))
+                        return undefined;
+                    const object = this.boxed(spelledValue(), expression.node);
+                    return keys.map(
+                        (key) =>
+                            `bbl::ir::to_number(${typeof key === "number" ? `bbl::ir::element(${object}, ${numberLiteral(key)})` : `bbl::ir::get(${object}, ${stringLiteral(key)}, ${this.cache("PropertyCache")})`})`,
+                    );
+                },
                 asBoolean: () => {
                     const spelled = spelledValue();
                     return this.convert(

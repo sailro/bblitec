@@ -3,7 +3,7 @@ import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { absenceOf, knownCondition, staticBooleanOf } from "../values/model.js";
 import { argumentAt } from "../syntax.js";
-import type { Value } from "../types.js";
+import type { Feature, Value } from "../types.js";
 import { renderClosure } from "../closure-captures.js";
 import type { IntrinsicCallContext } from "./context.js";
 import { validateObjectProperties } from "../option-helpers.js";
@@ -179,12 +179,23 @@ function blendOption(
             `blendMode must be one of the pinned ${family}Blend* descriptors.`,
         );
     }
-    // The cutout mode is the one billboard descriptor with a second
-    // pipeline behind it, so naming it reaches that arm's shader.
-    if (family === "billboard" && named.cutout) {
-        context.reachFeature("sprite:billboard-cutout", node);
-    }
+    const feature = blendDescriptorFeature(named);
+    if (feature) context.reachFeature(feature, node);
     return blendMode.cpp;
+}
+
+/**
+ * The feature a pinned blend descriptor reaches beyond its family's: the
+ * cutout mode is the one billboard descriptor with a second pipeline
+ * behind it, so naming it reaches that arm's shader.
+ */
+export function blendDescriptorFeature(named: {
+    readonly family: string;
+    readonly cutout: boolean;
+}): Feature | undefined {
+    return named.family === "billboard" && named.cutout
+        ? "sprite:billboard-cutout"
+        : undefined;
 }
 
 /**
