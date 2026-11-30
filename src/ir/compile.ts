@@ -14,6 +14,7 @@ import type {
     CompileResult,
     Feature,
 } from "../compiler/types.js";
+import { deploymentLocation } from "../compiler/deployment.js";
 import { entryOptions, type EntryOptions } from "../compiler/entry-options.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
@@ -135,9 +136,11 @@ function lowerIr(
     options: CompileOptions,
 ): IrCompilation {
     const fileName = entryFileName(options);
-    // What generation knows of the browser host and the engine.
-    const facts = refusalOrigin("engine", () => engineStage(ir, checker));
     const resolved = entryOptions(options, fileName);
+    // What generation knows of the browser host and the engine.
+    const facts = refusalOrigin("engine", () =>
+        engineStage(ir, checker, deploymentLocation(resolved, "search")),
+    );
     const reach = refusalOrigin("engine", () =>
         engineReach(ir, facts, sourceFile, resolved, checker, program),
     );

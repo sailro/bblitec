@@ -25,6 +25,30 @@ export const searchParamsMutators: ReadonlySet<string> = new Set([
     "delete",
 ]);
 
+/**
+ * `new URLSearchParams(search).get(key)` for a query generation knows,
+ * folded by the platform's own parser, so it answers exactly what the
+ * reference page sees.
+ */
+export function foldedSearchParamGet(
+    search: string,
+    key: string,
+): string | null {
+    return new URLSearchParams(search).get(key);
+}
+
+/** `new URLSearchParams(search).has(key, value?)`, folded as {@link foldedSearchParamGet}. */
+export function foldedSearchParamHas(
+    search: string,
+    key: string,
+    value?: string,
+): boolean {
+    const parameters = new URLSearchParams(search);
+    return value === undefined
+        ? parameters.has(key)
+        : parameters.has(key, value);
+}
+
 /** Lowered URLSearchParams methods: the native method each calls. */
 const NATIVE_METHODS: ReadonlyMap<string, string> = new Map([
     ["get", "get"],
