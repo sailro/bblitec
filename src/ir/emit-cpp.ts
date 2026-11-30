@@ -52,9 +52,24 @@ import type {
     IrUnaryOperator,
 } from "./model.js";
 import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
-import { engineCallName, unview, type EngineFacts } from "./engine.js";
+import {
+    engineCallName,
+    generationValue,
+    unview,
+    type EngineFacts,
+} from "./engine.js";
+import {
+    CANCELS,
+    SCHEDULERS,
+    engineCancelCpp,
+    engineIntervalCpp,
+    engineTimeout,
+    engineTimeoutCpp,
+} from "../compiler/schedulers.js";
+import { startContinuationHead } from "../compiler/engine-lifecycle.js";
 import type { EngineEmission, EngineOperand } from "./emit-engine.js";
 import { walker, walkFunction } from "./walk.js";
+import { engineHandleKind } from "./storage.js";
 
 /**
  * What emission takes of an engine program: the engine stage's facts, the
@@ -291,6 +306,24 @@ interface SpelledPlace {
 }
 
 const indentUnit = "    ";
+
+/**
+ * The library operations that read every property of their arguments (a
+ * dynamic access): an engine object, whose properties are the engine's, is
+ * refused as their argument (`dynamicReceiver`).
+ */
+const PROPERTY_READING_INTRINSICS: ReadonlySet<string> = new Set([
+    "console.log",
+    "console.error",
+    "console.warn",
+    "console.info",
+    "JSON.stringify",
+    "Object.keys",
+    "Object.values",
+    "Object.entries",
+    "Object.assign",
+    "structuredClone",
+]);
 
 /** The program's `bbl::StoredEngine`, through which a function not owning the engine reaches it (`engineReference`). */
 const storedEngine = "stored_engine";
@@ -806,8 +839,52 @@ class ProgramEmitter {
             };
         }
         const spelled = this.spell(expression, scope);
-        const handle = handleOf(spelled.held);
-        return { cpp: spelled.cpp, expression, ...(handle ? { handle } : {}) };
+        const handle = this.engineTypeOf(expression);
+        if (!handle) return { cpp: spelled.cpp, expression };
+        return {
+            cpp: this.convert(
+                spelled.cpp,
+                spelled.held,
+                `handle:${handle}`,
+                expression.node,
+            ),
+            expression,
+            handle,
+        };
+    }
+
+    /**
+     * The engine object an expression is: its handle as storage holds it,
+     * or, held in a dynamic place, the one its checked type is under any
+     * type assertion (storage's `engineHandleKind`), which a read unboxes
+     * checked.
+     */
+    private engineTypeOf(
+        expression: IrExpression,
+    ): EngineObjectKind | undefined {
+        return (
+            handleOf(held(this.storage.representation(expression))) ??
+            engineHandleKind(unview(expression).type)
+        );
+    }
+
+    /**
+     * A dynamic access of `receiver` (an element, a delete, a spread, a
+     * method call): an engine object's properties are the engine's, which
+     * emission spells through the engine, so one statically known refuses
+     * here. One known only at run time is the runtime's `Unsupported`.
+     */
+    private dynamicReceiver(
+        receiver: IrExpression,
+        access: string,
+        node: ts.Node,
+    ): void {
+        const handle = this.engineTypeOf(receiver);
+        if (handle)
+            refuseEngine(
+                node,
+                `${access} on an engine object (${handle}) is not spelled: its properties are the engine's.`,
+            );
     }
 
     /**
@@ -859,12 +936,35 @@ class ProgramEmitter {
         if (
             value.kind !== "assign" ||
             value.target.kind !== "property" ||
-            !handleOf(held(this.storage.representation(value.target.object)))
+            !this.engineTypeOf(value.target.object)
         )
             return undefined;
         const object = this.engineOperand(value.target.object, scope);
         return this.engine(value.node, scope).write(
             object,
+            value.target.name,
+            this.engineOperand(value.value, scope),
+            value.node,
+            value.operator,
+        );
+    }
+
+    /** `object.<vector>.<component> op= value` on a handle-held object, as statements; undefined for another store. */
+    private engineVectorComponentStore(
+        value: IrExpression,
+        scope: Scope,
+    ): readonly string[] | undefined {
+        if (
+            value.kind !== "assign" ||
+            value.target.kind !== "property" ||
+            value.target.object.kind !== "property" ||
+            !this.engineTypeOf(value.target.object.object)
+        )
+            return undefined;
+        const vector = value.target.object;
+        return this.engine(value.node, scope).vectorComponentWrite(
+            this.engineOperand(vector.object, scope),
+            vector.name,
             value.target.name,
             this.engineOperand(value.value, scope),
             value.node,
@@ -882,9 +982,7 @@ class ProgramEmitter {
             value.callee.kind !== "method" ||
             value.callee.name !== "set" ||
             value.callee.receiver.kind !== "property" ||
-            !handleOf(
-                held(this.storage.representation(value.callee.receiver.object)),
-            )
+            !this.engineTypeOf(value.callee.receiver.object)
         )
             return undefined;
         const vector = value.callee.receiver;
@@ -938,12 +1036,25 @@ class ProgramEmitter {
             if (to === "value") return `(${cpp}, bbl::ir::Value())`;
             return refuse(node, `A value of no type is used as a ${to}.`);
         }
-        // An engine object is its native handle: it never boxes.
-        if (handleOf(from) || handleOf(to))
+        // An engine object is its native handle; in a dynamic place, its handle
+        // boxed (`bbl::ir::EngineObject`), unboxed checked to be one of `to`.
+        const fromHandle = handleOf(from);
+        const toHandle = handleOf(to);
+        if (fromHandle || toHandle) {
+            if (fromHandle === "engine" || toHandle === "engine")
+                return refuseEngine(
+                    node,
+                    "The engine held in a dynamic place is not spelled; another function reaches it through the program's stored engine.",
+                );
+            if (fromHandle && to === "value")
+                return `bbl::ir::box_engine(${cpp})`;
+            if (toHandle && from === "value")
+                return `bbl::ir::unbox_engine<${this.heldType(to, node)}>(${cpp}, ${stringLiteral(`a ${toHandle}`)})`;
             return refuseEngine(
                 node,
-                `An engine object (${from}) is used as a ${to}; it does not box into a dynamic place.`,
+                `An engine object (${from}) is used as a ${to}.`,
             );
+        }
         if (to === "value") return `bbl::ir::box(${cpp})`;
         if (from === "value")
             return `bbl::ir::unbox<${this.heldType(to, node)}>(${cpp})`;
@@ -1419,15 +1530,47 @@ class ProgramEmitter {
                 ? [this.declaration(statement.local, undefined)]
                 : [],
         );
-        return [
-            ...cells,
-            ...block.statements.flatMap((statement) =>
+        const spelled = (statements: readonly IrStatement[]): string[] =>
+            statements.flatMap((statement) =>
                 refusalUnit(
                     statementUnit(statement),
                     () => this.statement(statement, scope),
                     () => [],
                 ),
-            ),
+            );
+        const start = block.statements.findIndex(
+            (statement) =>
+                statement.kind === "expression" &&
+                engineCallName(statement.value) === "startEngine",
+        );
+        const engineLocal = this.engineProgram?.facts.engineLocal;
+        if (start < 0 || !engineLocal)
+            return [...cells, ...spelled(block.statements)];
+        // `startEngine` runs the frame loop: what follows it runs after the
+        // first frame, registered before it (`startContinuationHead`). What
+        // follows an enclosing block would run after the loop ends.
+        if (block !== scope.function.body)
+            refuse(
+                block.statements[start]!.kind === "expression"
+                    ? block.statements[start].value.node
+                    : scope.function.declaration,
+                "A startEngine inside a nested block is not spelled yet.",
+            );
+        const after = block.statements.slice(start + 1);
+        return [
+            ...cells,
+            ...spelled(block.statements.slice(0, start)),
+            ...(after.length > 0
+                ? [
+                      startContinuationHead(
+                          this.engineReference(engineLocal, scope),
+                          "[&]",
+                      ),
+                      ...indent(spelled(after)),
+                      "});",
+                  ]
+                : []),
+            ...spelled([block.statements[start]!]),
         ];
     }
 
@@ -1440,6 +1583,11 @@ class ProgramEmitter {
             case "expression": {
                 const store = this.engineStore(statement.value, scope);
                 if (store !== undefined) return [store];
+                const component = this.engineVectorComponentStore(
+                    statement.value,
+                    scope,
+                );
+                if (component) return [...component];
                 const set = this.engineVectorSet(statement.value, scope);
                 if (set) return [...set];
                 // Its value is discarded: spelled as it is naturally held.
@@ -2080,6 +2228,7 @@ class ProgramEmitter {
                     held: "value",
                 };
             case "object-rest":
+                this.dynamicReceiver(expression.value, "A rest", node);
                 return {
                     cpp: `bbl::ir::object_rest(${this.expression(expression.value, "value", scope)}, {${expression.excluded
                         .map(stringLiteral)
@@ -2157,13 +2306,18 @@ class ProgramEmitter {
                         held: this.localHeld(field),
                     };
                 const object = this.spell(expression.object, scope);
-                const handle = handleOf(object.held);
-                // A handle-held object's property is the engine's.
+                const handle = this.engineTypeOf(expression.object);
+                // An engine object's property is the engine's.
                 if (handle)
                     return this.engineResult(
                         this.engine(node, scope).read(
                             {
-                                cpp: object.cpp,
+                                cpp: this.convert(
+                                    object.cpp,
+                                    object.held,
+                                    `handle:${handle}`,
+                                    node,
+                                ),
                                 expression: expression.object,
                                 handle,
                             },
@@ -2180,6 +2334,11 @@ class ProgramEmitter {
                         node,
                         "An optional link outside its optional chain is not spelled.",
                     );
+                this.dynamicReceiver(
+                    expression.object,
+                    "An element read",
+                    node,
+                );
                 const object = this.operand(expression.object, scope);
                 const key = this.operand(expression.index, scope);
                 return this.sequenced([object, key], ([held, value]) =>
@@ -2417,6 +2576,7 @@ class ProgramEmitter {
                         held: this.localHeld(field),
                     };
                 }
+                this.dynamicReceiver(target.object, "A property store", node);
                 const holder = this.temporary();
                 return {
                     prelude: [
@@ -2468,6 +2628,7 @@ class ProgramEmitter {
                 };
             }
             case "element": {
+                this.dynamicReceiver(target.object, "An element store", node);
                 const index = this.spell(target.index, scope);
                 const holder = this.temporary();
                 const key = this.temporary();
@@ -2811,6 +2972,13 @@ class ProgramEmitter {
                     : test;
             }
             case "in":
+                if (handleOf(right.held))
+                    return refuse(
+                        node,
+                        `An \`in\` test of an engine object (${right.held}) is not spelled: its properties are the engine's.`,
+                    );
+                if (source)
+                    this.dynamicReceiver(source.right, "An `in` test", node);
                 return boxedBoth(
                     "boolean",
                     (l, r) => `bbl::ir::has_property(${r}, ${l})`,
@@ -3005,6 +3173,11 @@ class ProgramEmitter {
                     return `auto ${key} = bbl::ir::property_key(${this.expression(member.key, "value", scope)}); { bbl::ir::PropertyCache uncached; bbl::ir::define(${object}, ${key}, ${this.expression(member.value, "value", scope)}, uncached); }`;
                 }
                 case "spread":
+                    this.dynamicReceiver(
+                        member.value,
+                        "A spread",
+                        member.value.node,
+                    );
                     return `bbl::ir::define_spread(${object}, ${this.expression(member.value, "value", scope)});`;
                 case "accessor": {
                     const half = (fn: IrFunction | undefined): string =>
@@ -3030,6 +3203,7 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): Spelled {
+        this.dynamicReceiver(target.object, "A delete", node);
         const object = this.operand(target.object, scope);
         const boxed: Operand = {
             ...object,
@@ -3105,7 +3279,7 @@ class ProgramEmitter {
             if (!scope.visible.has(local) || !this.celled(local))
                 refuse(
                     node,
-                    `'${local.name}', which ${fn.name || "a function"} captures, is not in scope here.`,
+                    `'${local.name}', which '${fn.name || "a function"}' captures, is not in scope here.`,
                 );
             return this.localName(local);
         });
@@ -3470,6 +3644,7 @@ class ProgramEmitter {
                     node,
                 );
             case "method":
+                this.dynamicReceiver(callee.receiver, "A method call", node);
                 return this.methodCall(
                     this.operand(callee.receiver, scope),
                     callee.receiver,
@@ -3489,6 +3664,13 @@ class ProgramEmitter {
                 const engineName = engineCallName(expression);
                 if (engineName !== undefined)
                     return this.engineCall(engineName, expression, scope);
+                const timer = this.engineTimer(
+                    callee.name,
+                    expression.arguments,
+                    scope,
+                    node,
+                );
+                if (timer) return timer;
                 return this.intrinsicCall(
                     callee.name,
                     callee.receiver && this.operand(callee.receiver, scope),
@@ -3869,6 +4051,7 @@ class ProgramEmitter {
             case "view":
                 return as(this.chainLink(link.value, kind, scope, statements));
             case "property":
+                this.dynamicReceiver(link.object, "An optional read", node);
                 return as(
                     this.propertyRead(
                         object(link.object, link.optional),
@@ -3886,6 +4069,11 @@ class ProgramEmitter {
                     ),
                 );
             case "element": {
+                this.dynamicReceiver(
+                    link.object,
+                    "An optional element read",
+                    node,
+                );
                 const target = object(link.object, link.optional);
                 return as(
                     this.elementRead(
@@ -3899,6 +4087,11 @@ class ProgramEmitter {
                 const callee = link.callee;
                 switch (callee.kind) {
                     case "method": {
+                        this.dynamicReceiver(
+                            callee.receiver,
+                            "An optional method call",
+                            node,
+                        );
                         const receiver = object(
                             callee.receiver,
                             callee.optional,
@@ -4005,15 +4198,88 @@ class ProgramEmitter {
         };
     }
 
-    /** A library operation, spelled by its row of `IR_INTRINSICS`. */
+    /**
+     * A timer of an engine program: on the engine's queues, as the entry
+     * compiler runs it (`engineTimeout` and the engine calls of
+     * schedulers.ts); undefined for another call, or without an engine,
+     * where the realm's event loop runs timers.
+     */
+    private engineTimer(
+        name: string,
+        args: readonly IrArgument[],
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled | undefined {
+        const engineLocal = this.engineProgram?.facts.engineLocal;
+        const cancel = CANCELS.get(name);
+        const kind = cancel ?? SCHEDULERS.get(name);
+        if (!engineLocal || (kind !== "timeout" && kind !== "interval"))
+            return undefined;
+        const engine = this.engineReference(engineLocal, scope);
+        return this.intrinsicCall(
+            name,
+            undefined,
+            args,
+            scope,
+            node,
+            (call, spelling) => {
+                const operands = call.arguments;
+                if (
+                    operands.some((operand) => operand.spread) ||
+                    operands.length !== (cancel ? 1 : 2)
+                )
+                    spelling.refuse(
+                        `'${name}' on an engine takes ${cancel ? "a timer's id" : "a callback and a delay"}.`,
+                    );
+                if (cancel)
+                    return {
+                        cpp: engineCancelCpp(
+                            kind,
+                            engine,
+                            spelling.number(operands[0]!),
+                        ),
+                        held: "void",
+                    };
+                const callback = `bbl::ir::task_callback(${spelling.convert(operands[0]!, "value")})`;
+                if (kind === "interval")
+                    return {
+                        cpp: engineIntervalCpp(
+                            engine,
+                            callback,
+                            spelling.number(operands[1]!),
+                        ),
+                        held: "number",
+                    };
+                const delay = generationValue(args[1]!.value);
+                const timeout = engineTimeout(
+                    typeof delay === "number" ? delay : undefined,
+                );
+                if (timeout.kind === "refused")
+                    return refuse(args[1]!.value.node, timeout.message);
+                return {
+                    cpp: engineTimeoutCpp(timeout, engine, callback),
+                    held: timeout.kind === "timer" ? "number" : "void",
+                };
+            },
+        );
+    }
+
+    /** A library operation, spelled by `speller` (its row of `IR_INTRINSICS`). */
     private intrinsicCall(
         name: string,
         receiver: Operand | undefined,
         args: readonly IrArgument[],
         scope: Scope,
         node: ts.Node,
+        speller = IR_INTRINSICS.get(name),
     ): Spelled {
-        const speller = IR_INTRINSICS.get(name);
+        if (PROPERTY_READING_INTRINSICS.has(name))
+            for (const argument of args)
+                this.dynamicReceiver(
+                    argument.value,
+                    `A call of '${name}'`,
+                    argument.value.node,
+                );
         if (!speller)
             return refuse(
                 node,

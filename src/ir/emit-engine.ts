@@ -19,6 +19,7 @@ import {
     materialColorArrayCpp,
 } from "../compiler/assignments.js";
 import {
+    meshTransformComponentCpp,
     meshTransformSetCpp,
     sceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
@@ -89,6 +90,18 @@ export interface EngineEmission {
         node: ts.Node,
         operator?: IrBinaryOperator | IrLogicalOperator,
     ): string;
+    /**
+     * `object.<vector>.<component> = value` on a handle-held object, as
+     * statements; a compound one (`+=`) applies `operator` to the component.
+     */
+    vectorComponentWrite(
+        object: EngineOperand,
+        vector: string,
+        component: string,
+        value: EngineOperand,
+        node: ts.Node,
+        operator?: IrBinaryOperator | IrLogicalOperator,
+    ): readonly string[];
     /** `object.<vector>.set(...)` on a handle-held object, as statements. */
     vectorSet(
         object: EngineOperand,
@@ -186,10 +199,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             operand.expression.node,
                             `${name}'s frame callback is not one the engine reach walked.`,
                         );
-                    return refuse(
-                        operand.expression.node,
-                        "A frame callback is not spelled yet.",
-                    );
+                    // The function value the runtime calls each frame with its delta.
+                    return `bbl::ir::frame_callback(${operand.cpp})`;
                 }
                 if (parameter.kind !== "prepared")
                     return spellArgument(parameter, operand, name);
@@ -351,6 +362,50 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     `A store to the engine property ${name} of a ${object.handle ?? "value"} is not spelled yet.`,
                 );
             return `${location} = ${spellArgument(parameter, value, name)};`;
+        },
+        vectorComponentWrite: (
+            object,
+            vector,
+            component,
+            value,
+            node,
+            operator,
+        ) => {
+            const transform = sceneNodeTransformDescriptor(vector);
+            if (object.handle === "mesh" && transform) {
+                // JavaScript computes in double and rounds once at a float store.
+                const number = spellArgument(
+                    { kind: "number", precision: "double" },
+                    value,
+                    vector,
+                );
+                const replacement = (current: string): string => {
+                    const result =
+                        operator === undefined
+                            ? number
+                            : `(static_cast<double>(${current}) ${arithmetic(operator, node)} ${number})`;
+                    return transform.precision === "float"
+                        ? `static_cast<float>(${result})`
+                        : result;
+                };
+                const statements = meshTransformComponentCpp(
+                    transform,
+                    options.engine,
+                    object.cpp,
+                    transform.components.findIndex(
+                        (each) => each === component,
+                    ),
+                    {
+                        replacement,
+                        store: (place) => `${place} = ${replacement(place)}`,
+                    },
+                );
+                if (statements) return statements;
+            }
+            return refuse(
+                node,
+                `A store to '${vector}.${component}' of an engine object (${object.handle ?? "value"}) is not spelled yet.`,
+            );
         },
         vectorSet: (object, vector, args, node) => {
             const transform = sceneNodeTransformDescriptor(vector);

@@ -22,6 +22,7 @@ import {
     type PreparedSpelling,
 } from "../engine-operations.js";
 import { emitProgram, type EngineProgram } from "./emit-cpp.js";
+import { uiElementRead, uiElementWrite } from "./emit-dom.js";
 import {
     engineEmission,
     type EngineEmission,
@@ -246,8 +247,14 @@ function compileLowered(lowered: IrCompilation): CompileResult {
     return result;
 }
 
-/** {@link engineEmission}, its refusals of `engine` origin. */
-function engineOriginated(options: EngineEmissionOptions): EngineEmission {
+/**
+ * {@link engineEmission}, its refusals of `engine` origin; a retained UI
+ * element's properties are the DOM's (`emit-dom.ts`).
+ */
+function engineOriginated(
+    options: EngineEmissionOptions,
+    storage: IrStorage,
+): EngineEmission {
     const emission = engineEmission(options);
     const engine = <T>(run: () => T): T => refusalOrigin("engine", run);
     return {
@@ -255,9 +262,38 @@ function engineOriginated(options: EngineEmissionOptions): EngineEmission {
         call: (name, args, node, expression) =>
             engine(() => emission.call(name, args, node, expression)),
         read: (object, name, node) =>
+            uiElementRead(object, name, node) ??
             engine(() => emission.read(object, name, node)),
         write: (object, name, value, node, operator) =>
+            uiElementWrite({
+                object,
+                name,
+                value,
+                string:
+                    storage.representation(value.expression).kind === "string",
+                engine: options.engine,
+                node,
+                compound: operator !== undefined,
+            }) ||
             engine(() => emission.write(object, name, value, node, operator)),
+        vectorComponentWrite: (
+            object,
+            vector,
+            component,
+            value,
+            node,
+            operator,
+        ) =>
+            engine(() =>
+                emission.vectorComponentWrite(
+                    object,
+                    vector,
+                    component,
+                    value,
+                    node,
+                    operator,
+                ),
+            ),
         vectorSet: (object, vector, args, node) =>
             engine(() => emission.vectorSet(object, vector, args, node)),
     };
@@ -274,15 +310,18 @@ function engineProgram(
         facts: lowered.facts,
         absorbed: lowered.absorbed,
         emission: (engineCpp) =>
-            engineOriginated({
-                title: stringLiteral(window.title),
-                width: window.width,
-                height: window.height,
-                engine: engineCpp,
-                prepared: lowered.prepared,
-                frameCallbacks: lowered.frameCallbacks,
-                preparedCalls: lowered.preparedCalls,
-            }),
+            engineOriginated(
+                {
+                    title: stringLiteral(window.title),
+                    width: window.width,
+                    height: window.height,
+                    engine: engineCpp,
+                    prepared: lowered.prepared,
+                    frameCallbacks: lowered.frameCallbacks,
+                    preparedCalls: lowered.preparedCalls,
+                },
+                lowered.storage,
+            ),
         frame: {
             head: [
                 renderMainIncludes({

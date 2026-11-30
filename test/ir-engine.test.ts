@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import type ts from "typescript";
 import { compileSource } from "../src/compiler.js";
+import { CompileError } from "../src/compiler/compile-error.js";
 import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
@@ -351,6 +352,232 @@ main().catch(console.error);
         );
 });
 
+test("spells a frame callback over on_before_render, keeping the locals only it writes", () => {
+    const { cpp } = compileIrSource(
+        `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createDirectionalLight, onBeforeRender, registerScene,
+} from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([0, -1, 0]);
+    addToScene(scene, light);
+    let elapsed = 0;
+    onBeforeRender(scene, (deltaMs) => {
+        elapsed += deltaMs;
+        light.diffuse = [1, 0, 0];
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "frame-callback.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        // The local only the callback writes is declared: a cell the callback shares.
+        "l4_elapsed->init(0.0);",
+        // The callback reaches the engine through the program's stored engine.
+        'bbl::handle_at((*stored_engine).lights, l3_light->ref("light")).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};',
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
+    assert.ok(
+        lines.some((line) =>
+            line.startsWith(
+                "static_cast<void>(bbl::on_before_render(l2_scene, bbl::ir::frame_callback(bbl::ir::Value(bbl::ir::Function(",
+            ),
+        ),
+        `missing the callback's registration in:\n${cpp}`,
+    );
+});
+
+test("writes a mesh transform component through the entry compiler's owner", () => {
+    const { cpp } = compileIrSource(
+        `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createBox, registerScene,
+} from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    box.position.x = 2;
+    box.scaling.y += 0.5;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`,
+        { fileName: "transform-component.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        // A double lane stores the value; a float lane computes in double and rounds once.
+        "bbl::handle_at(l1_engine.meshes, l3_box).position.x = 2.0;",
+        "bbl::handle_at(l1_engine.meshes, l3_box).scaling.y = static_cast<float>((static_cast<double>(bbl::handle_at(l1_engine.meshes, l3_box).scaling.y) + 0.5));",
+        "bbl::mark_mesh_dirty(l1_engine, l3_box);",
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
+});
+
+test("runs an engine program's timers on the engine's queues, as the entry compiler does", () => {
+    const source = (delay: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createDirectionalLight, registerScene,
+} from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([0, -1, 0]);
+    addToScene(scene, light);
+    await registerScene(scene);
+    await startEngine(engine);
+    let ticks = 0;
+    const interval = setInterval(() => {
+        ticks += 1;
+    }, 400);
+    setTimeout(() => clearInterval(interval), ${delay});
+    setTimeout(() => {
+        light.diffuse = [1, 0, 0];
+    }, 0);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("1000"), {
+        fileName: "engine-timers.ts",
+    });
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        "bbl::set_interval(l1_engine, bbl::ir::task_callback(",
+        "static_cast<void>(bbl::set_timeout(l1_engine, bbl::ir::task_callback(",
+        "static_cast<void>(bbl::defer_callback(l1_engine, bbl::ir::task_callback(",
+        "bbl::clear_interval((*stored_engine), ",
+    ])
+        assert.ok(
+            lines.some((line) => line.includes(expected)),
+            `missing:\n${expected}\nin:\n${cpp}`,
+        );
+    // A delay known only at run time is a realm's timer, which an engine has not.
+    assert.throws(
+        () =>
+            compileIrSource(source("ticks"), {
+                fileName: "engine-timers.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "setTimeout delay must be a generation-known finite non-negative number.",
+    );
+});
+
+test("boxes an engine object into dynamic places by its handle, and refuses a dynamic access of one known statically", () => {
+    const source = (use: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createSphere, registerScene,
+} from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    const meshes: Mesh[] = [sphere];
+    ${use}
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("meshes[0]!.position.x = 1;"), {
+        fileName: "boxed-mesh.ts",
+    });
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        "[[maybe_unused]] bbl::ir::Value l4_meshes = bbl::ir::make_array({bbl::ir::box_engine(l3_sphere)});",
+        // Read back from its dynamic place, it is unboxed checked, then written through the engine.
+        'bbl::handle_at(l1_engine.meshes, bbl::ir::unbox_engine<bbl::MeshHandle>(bbl::ir::element(l4_meshes, 0.0), "a mesh")).position.x = 1.0;',
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
+    // Its properties are the engine's: a dynamic access of one refuses at its site.
+    for (const [use, detail] of [
+        [
+            "console.log(Object.keys(meshes[0]!));",
+            "A call of 'Object.keys' on an engine object (mesh) is not spelled: its properties are the engine's.",
+        ],
+        [
+            "delete (meshes[0]! as { name?: string }).name;",
+            "A delete on an engine object (mesh) is not spelled: its properties are the engine's.",
+        ],
+    ] as const)
+        assert.throws(
+            () => compileIrSource(source(use), { fileName: "boxed-mesh.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail === detail &&
+                error.line === 14,
+        );
+});
+
+test("refuses an engine handle's type at the value it types", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+type Engine = Awaited<ReturnType<typeof createEngine>>;
+
+function same(engine: Engine): Engine {
+    return engine;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(same(engine));
+}
+
+main().catch(console.error);
+`,
+                { fileName: "engine-parameter.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            /An engine held outside/.test(error.message) &&
+            // `same`, whose result holds the engine; not the entry's start.
+            error.line === 5 &&
+            error.column === 1,
+    );
+});
+
 test("writes a shader uniform generation resolves to its slot, in order and in a loop", () => {
     const source = `import { createEngine, createSceneContext, createShaderMaterial, createSphere, addToScene, setShaderUniform, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -385,36 +612,4 @@ main().catch(console.error);
     assert.equal(writes.length, 2);
     for (const write of writes)
         assert.match(write, /set_scene_shader_uniform_value\(/);
-});
-
-test("refuses an engine handle's type at the value it types", () => {
-    assert.throws(
-        () =>
-            compileIrSource(
-                `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
-
-type Engine = Awaited<ReturnType<typeof createEngine>>;
-
-function same(engine: Engine): Engine {
-    return engine;
-}
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    await registerScene(createSceneContext(engine));
-    await startEngine(same(engine));
-}
-
-main().catch(console.error);
-`,
-                { fileName: "engine-parameter.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            /An engine held outside/.test(error.message) &&
-            // `same`, whose result holds the engine; not the entry's start.
-            error.line === 5 &&
-            error.column === 1,
-    );
 });

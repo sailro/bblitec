@@ -6,7 +6,7 @@ import { unlessRefused } from "./compile-error.js";
 import { documentEngine } from "./window-events.js";
 import { declaredInDomLibrary, declaredSymbol } from "./symbols.js";
 import { inheritsFrom } from "./type-facts.js";
-import { isDomElementType } from "./data-types.js";
+import { isDomElementType } from "./data-types/dom-handles.js";
 
 /**
  * Whether a type is members picked from DOM element interfaces

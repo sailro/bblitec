@@ -231,6 +231,9 @@ double set_interval(Engine& engine, std::function<void()> callback, double perio
 }
 
 void clear_interval(Engine& engine, double id) {
+    if (!std::isfinite(id) || id < 0.0) {
+        return;
+    }
     const std::uint64_t numeric_id = static_cast<std::uint64_t>(id);
     for (Engine::IntervalCallback& interval : engine.interval_callbacks) {
         if (interval.id == numeric_id) {

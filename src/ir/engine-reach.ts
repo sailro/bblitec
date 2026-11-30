@@ -108,6 +108,7 @@ import type {
 } from "./model.js";
 import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
+import { INTRINSIC_FEATURES } from "./intrinsics.js";
 
 /**
  * What an IR engine program reaches: its features (with their first sites)
@@ -1098,6 +1099,19 @@ export function engineReach(
                 ),
             );
     };
+    // The features the library operations the program calls need.
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic"
+            )
+                return;
+            for (const feature of INTRINSIC_FEATURES.get(
+                expression.callee.name,
+            ) ?? [])
+                reachFeature(feature, expression.node);
+        });
     body(program.entry);
     for (const fn of program.functions)
         if (

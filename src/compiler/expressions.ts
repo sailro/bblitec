@@ -1,4 +1,5 @@
 import { requireWindowHost, windowInputEngine } from "./window-events.js";
+import { engineTimeout, engineTimeoutCpp } from "./schedulers.js";
 import { ApplicationRealmRequired } from "./worker-modules.js";
 import { requireObservedPromise } from "./promise-observations.js";
 import { compileGpuAdapterCall } from "./gpu-adapter.js";
@@ -2757,54 +2758,42 @@ export class ExpressionLowerer {
     }
 
     /**
-     * `setTimeout(callback, 0)` uses the deferred queue the engine drains at
-     * the next frame boundary. A generation-known non-zero delay uses the
-     * conductor's one-shot timer queue, preserving elapsed-time semantics
-     * without introducing a timer thread or a JavaScript-thread marshal.
+     * `setTimeout(callback, delay)` on the engine's queues
+     * (`engineTimeout`, which the IR spells too).
      */
     private compileDeferredCallback(call: ts.CallExpression): Value {
         this.context.expectArgumentCount(call, 2, 2);
         if (!this.context.defaultEngine() && !this.context.options.workers)
             throw new ApplicationRealmRequired();
-        const delay = staticNumberValue(this.context, argumentAt(call, 1));
-        if (delay !== 0) {
-            if (
-                this.context.browserErasure.isBrowserOnlyHandler(
-                    this.context.unwrap(argumentAt(call, 0)),
-                )
-            ) {
-                return { kind: "void", cpp: "" };
-            }
-
-            // A run-time delay is a realm's timer: its task queue schedules
-            // any delay the program computes.
-            if (delay === undefined && !this.context.options.workers)
-                throw new ApplicationRealmRequired();
-            if (delay === undefined || !Number.isFinite(delay) || delay < 0) {
-                this.context.fail(
-                    argumentAt(call, 1),
-                    "setTimeout delay must be a generation-known finite non-negative number.",
-                );
-            }
-            const engine = this.context.requireDefaultEngine(call);
-            const callback = this.context.callbacks.compileFrameCallback(
-                argumentAt(call, 0),
-                "void",
-            );
-            return {
-                kind: "number",
-                cpp: `bbl::set_timeout(${engine}, ${callback}, ${delay})`,
-                impure: true,
-            };
-        }
+        const timeout = engineTimeout(
+            staticNumberValue(this.context, argumentAt(call, 1)),
+        );
+        if (
+            timeout.kind !== "deferred" &&
+            this.context.browserErasure.isBrowserOnlyHandler(
+                this.context.unwrap(argumentAt(call, 0)),
+            )
+        )
+            return { kind: "void", cpp: "" };
+        // A run-time delay is a realm's timer: its task queue schedules
+        // any delay the program computes.
+        if (
+            timeout.kind === "refused" &&
+            timeout.runTime &&
+            !this.context.options.workers
+        )
+            throw new ApplicationRealmRequired();
+        if (timeout.kind === "refused")
+            return this.context.fail(argumentAt(call, 1), timeout.message);
         const engine = this.context.requireDefaultEngine(call);
         const callback = this.context.callbacks.compileFrameCallback(
             argumentAt(call, 0),
             "void",
         );
         return {
-            kind: "void",
-            cpp: `bbl::defer_callback(${engine}, ${callback})`,
+            kind: timeout.kind === "timer" ? "number" : "void",
+            cpp: engineTimeoutCpp(timeout, engine, callback),
+            ...(timeout.kind === "timer" ? { impure: true } : {}),
         };
     }
 
