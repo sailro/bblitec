@@ -9,7 +9,10 @@ import {
     sanitizeCppIdentifier,
 } from "../cpp-literals.js";
 import { CPP_SCALAR } from "../lowering/cpp-types.js";
-import type { SceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
+import {
+    sceneNodeVectorCpp,
+    type SceneNodeTransformDescriptor,
+} from "../scene-node-transform-descriptor.js";
 import { syntaxKindName } from "../source-location.js";
 import { forEachAnalysisNode } from "./analysis-walk.js";
 import {
@@ -3807,14 +3810,7 @@ export function sceneNodeVectorProperties(
     freshData = false,
 ): Record<string, Value> {
     const engine = owner.engineCpp;
-    const vector =
-        owner.kind === "asset-root"
-            ? transform.nativeField === "rotation"
-                ? `bbl::asset_root_rotation(${engine}, ${owner.cpp})`
-                : `${recordAt(`${engine}.assets`, owner.cpp)}.root_${transform.nativeField}`
-            : owner.kind === "scene-node"
-              ? `bbl::scene_node_${transform.nativeField}(${engine}, ${owner.cpp})`
-              : `${recordAt(`${engine}.${owner.kind === "mesh" ? "meshes" : "transform_nodes"}`, owner.cpp)}.${transform.nativeField}`;
+    const vector = sceneNodeVectorCpp(owner.kind, owner.cpp, engine, transform);
     return Object.fromEntries(
         transform.components.map((name) => [
             name,
