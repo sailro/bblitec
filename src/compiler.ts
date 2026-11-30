@@ -423,11 +423,15 @@ import {
     reachesOpaqueCallee,
     sharedFunctionHasCallEffects,
     requiresStaticLoopIteration,
-    runtimeProfileConstructionIntrinsics,
     writtenOnceBegun,
     type ParameterizedResourceLoop,
     type ResourceLoop,
 } from "./compiler/resource-loops.js";
+import {
+    constructAtRunTime,
+    runtimeMeshCreationCpp,
+    runtimeProfileConstructionIntrinsics,
+} from "./compiler/runtime-construction.js";
 import { StaticExpansionBudget } from "./compiler/static-expansion.js";
 import { compileWithRuntimeCaseSplit } from "./compiler/runtime-case-split.js";
 import type {
@@ -3808,13 +3812,18 @@ class Compiler implements LoweringServices {
         const profile =
             runtimeProfileConstructionIntrinsics.has(importedName) &&
             this.isRuntimeResourceConstruction();
-        const mark = this.sceneManifest.compositionMark();
-        const value = compileWithRuntimeCaseSplit(
-            this,
-            call,
-            () => compileRegisteredIntrinsic(this, importedName, call),
-            "held-text",
-        );
+        const compile = () =>
+            compileWithRuntimeCaseSplit(
+                this,
+                call,
+                () => compileRegisteredIntrinsic(this, importedName, call),
+                "held-text",
+            );
+        const value = profile
+            ? constructAtRunTime(this.sceneManifest, compile, (value) =>
+                  value?.kind === "mesh" ? value.sceneMeshIndex : undefined,
+              )
+            : compile();
         if (
             value &&
             [
@@ -3828,14 +3837,15 @@ class Compiler implements LoweringServices {
             this.reachedRenderContextRegistrations.add(importedName);
         }
         if (!profile || !value) return value;
-        this.sceneManifest.recordRuntimeProfiles(mark);
         if (value.kind === "mesh" && value.sceneMeshIndex !== undefined) {
             const index = value.sceneMeshIndex;
-            this.sceneManifest.recordRuntimeMeshProfile(index);
             writable(value).sceneMeshProfileIndex = index;
             delete writable(value).sceneMeshIndex;
-            writable(value).cpp =
-                `(bbl::upstream::begin_scene_mesh_profile(${this.requireEngine(value, call)}, ${index}u), ${value.cpp})`;
+            writable(value).cpp = runtimeMeshCreationCpp(
+                this.requireEngine(value, call),
+                index,
+                value.cpp,
+            );
         }
         return value;
     }

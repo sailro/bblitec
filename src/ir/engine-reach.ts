@@ -1,5 +1,7 @@
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
+import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
+import { holdsOnly } from "../compiler/type-facts.js";
 import {
     executedModuleReference,
     type ExecutedModuleReferenceContext,
@@ -10,6 +12,7 @@ import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
+import { sceneMaterialCreationCpp } from "../compiler/runtime-construction.js";
 import type {
     CompileAsset,
     CompiledNodeMaterial,
@@ -23,10 +26,13 @@ import {
     nodeMaterialCreation,
     type PreparedCall,
     type PreparedSpelling,
+    EFFECT_CLEAR_COLOR_DEFAULT,
+    isSubtreeNodeKind,
+    subtreeVisibleCpp,
+    effectRendererOptionsCpp,
     recordMeshMaterial,
     shaderUniformSlotWriteCpp,
     uniformComponentsFromBag,
-    rememberedSceneMaterialCpp,
     shaderMaterialCreationCpp,
     sprite2DLayerOptionsCpp,
     billboardSystemOptionsCpp,
@@ -35,6 +41,7 @@ import {
 import {
     engineCallName,
     generationValue,
+    callbackFunction,
     engineConstantName,
     generationDocument,
     reachedFunctions,
@@ -61,6 +68,11 @@ import {
 } from "../compiler/intrinsics/asset.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import { standardDiffuseTexture } from "../compiler/assignments.js";
+import {
+    effectBindings,
+    effectWrapperRecord,
+    type EffectBindingEntry,
+} from "../compiler/intrinsics/effect.js";
 import {
     reachSceneShaderProgram,
     reserveShaderDefine,
@@ -131,11 +143,12 @@ export interface EngineReach {
     /** The spellings of the operations' `prepared` arguments. */
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /**
-     * The functions passed as frame callbacks, which the reach walked as
-     * running at a time and a count generation does not know
-     * (`recordsNothingPerCall`): emission spells no other as one.
+     * The functions passed as callbacks the engine calls (each frame, or at
+     * a scene's disposal), which the reach walked as running at a time and
+     * a count generation does not know (`recordsNothingPerCall`):
+     * emission spells no other as one.
      */
-    readonly frameCallbacks: ReadonlySet<IrFunction>;
+    readonly callbacks: ReadonlySet<IrFunction>;
     /** The calls whose whole spelling the reach prepared (`PreparedCall`). */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /** The functions only prepared arguments reach (`absorbedFunctions`), which emission spells none of. */
@@ -205,6 +218,32 @@ export function engineReach(
                     ? uniformComponentsFromBag(value, slot.count)
                     : refuse(call.node, "setShaderUniform takes a value."),
             ),
+        );
+    };
+    /**
+     * `setSubtreeVisible` on a scene node other than a mesh: the subtree's
+     * call, whose kind the node's pinned type settles; its visibility a
+     * boolean the native call takes as it is.
+     */
+    const subtreeVisible = (call: IrExpression): void => {
+        const node = argument(call, 0);
+        const visible = argument(call, 1);
+        if (!node || !visible) return;
+        if (!holdsOnly(visible.type, ["boolean"]))
+            refuse(
+                visible.node,
+                "setSubtreeVisible's visibility is reached as a boolean only.",
+            );
+        const kind = pinnedHandleKind(node.type);
+        if (kind === "mesh") return;
+        if (kind === undefined || !isSubtreeNodeKind(kind))
+            refuse(
+                node.node,
+                "setSubtreeVisible takes a mesh or a scene node the engine reach knows.",
+            );
+        reachFeature("scene:node-transforms", call.node);
+        preparedCalls.set(call, (engine, [target, flag]) =>
+            subtreeVisibleCpp(engine, target?.cpp ?? "", flag?.cpp ?? "", true),
         );
     };
     /** What the reach knows of a local declared once and never reassigned, wherever it is read. */
@@ -497,18 +536,7 @@ export function engineReach(
         if (!reached) return refuseUnknownOperation(name, call);
         for (const feature of reached.features)
             reachFeature(feature, call.node);
-        for (const [index, parameter] of reached.parameters.entries()) {
-            if (parameter.kind !== "frame-callback") continue;
-            const callback = argument(call, index);
-            const closure = callback && unview(callback);
-            if (closure?.kind !== "closure")
-                return refuse(
-                    callback?.node ?? call.node,
-                    `${name}'s frame callback is reached as a function literal only.`,
-                );
-            frameCallbacks.add(closure.function);
-            reachUnorderedFunction(closure.function);
-        }
+        reachCallbacks(name, call, reached);
         if (reached.sceneMesh !== undefined)
             return {
                 kind: "mesh",
@@ -565,6 +593,9 @@ export function engineReach(
             case "setShaderUniform":
                 uniformSlotWrite(call, args[0]);
                 return undefined;
+            case "setSubtreeVisible":
+                subtreeVisible(call);
+                return undefined;
             case "createPbrMaterial": {
                 const props = argument(call, 0);
                 if (!props)
@@ -597,6 +628,25 @@ export function engineReach(
                     },
                 };
             }
+            case "createEffectWrapper": {
+                const options = argument(call, 1);
+                if (!options)
+                    return refuse(
+                        call.node,
+                        "createEffectWrapper takes its descriptor.",
+                    );
+                const index = sceneManifest.recordEffect(
+                    effectWrapperDescriptor(options),
+                );
+                prepared.set(options, `${index}u`);
+                return undefined;
+            }
+            case "createEffectRenderer": {
+                const options = argument(call, 2);
+                if (options)
+                    prepared.set(options, effectRendererOptions(options));
+                return undefined;
+            }
             case "createShaderMaterial": {
                 const options = argument(call, 0);
                 if (!options)
@@ -621,7 +671,7 @@ export function engineReach(
                     options,
                 );
                 prepared.set(options, (engine) =>
-                    rememberedSceneMaterialCpp(
+                    sceneMaterialCreationCpp(
                         engine,
                         slot,
                         shaderMaterialCreationCpp(
@@ -629,6 +679,7 @@ export function engineReach(
                             `${id}u`,
                             transmissive,
                         ),
+                        false,
                     ),
                 );
                 return {
@@ -1021,7 +1072,35 @@ export function engineReach(
      * engine operations lack first, by its name.
      */
     const unordered = new Set<IrFunction>();
-    const frameCallbacks = new Set<IrFunction>();
+    const callbacks = new Set<IrFunction>();
+    /**
+     * An operation's callbacks, wherever the operation runs: each the
+     * function its argument is (`callbackFunction`), which the engine calls
+     * later (each frame, at a scene's disposal), walked out of order and
+     * marked for emission.
+     */
+    const reachCallbacks = (
+        name: string,
+        call: IrExpression,
+        operation: EngineOperation,
+    ): void => {
+        for (const [index, parameter] of operation.parameters.entries()) {
+            if (
+                parameter.kind !== "frame-callback" &&
+                parameter.kind !== "callback"
+            )
+                continue;
+            const callback = argument(call, index);
+            const fn = callback && callbackFunction(callback);
+            if (!fn)
+                refuse(
+                    callback?.node ?? call.node,
+                    `${name}'s callback is reached as a function literal or a local declared with one only.`,
+                );
+            callbacks.add(fn);
+            reachUnorderedFunction(fn);
+        }
+    };
     const reachUnorderedFunction = (fn: IrFunction): void => {
         if (unordered.has(fn)) return;
         unordered.add(fn);
@@ -1090,6 +1169,8 @@ export function engineReach(
                     reachFeature(feature, call.node);
                 if (name === "setShaderUniform")
                     uniformSlotWrite(call, declaredValue(argument(call, 0)));
+                if (name === "setSubtreeVisible") subtreeVisible(call);
+                if (name !== undefined) reachCallbacks(name, call, operation);
             });
         }
         for (const store of stores)
@@ -1142,7 +1223,7 @@ export function engineReach(
         assets,
         assetPayloads,
         prepared,
-        frameCallbacks,
+        callbacks,
         preparedCalls,
         absorbed: absorbedFunctions(program, prepared),
         adaptations: (ordered) =>
@@ -1394,8 +1475,8 @@ function sceneShaderMaterial(
         return fail("createShaderMaterial's attributes are a list of strings.");
     validateShaderAttributes(attributes, fail);
     const uniformDefaults: CompiledShaderUniformDefault[] = [];
-    const uniformList = known.uniforms ?? [];
-    if (!Array.isArray(uniformList))
+    const uniformList = knownList(known.uniforms ?? []);
+    if (!uniformList)
         return fail("createShaderMaterial's uniforms are a list.");
     const uniforms = uniformList.map((entry): string => {
         if (typeof entry === "string") return entry;
@@ -1535,6 +1616,143 @@ const SHADER_MATERIAL_OPTIONS_REACHED: readonly string[] = [
     "transmissive",
     "useThinInstanceColors",
 ];
+
+/**
+ * A `createEffectWrapper` descriptor's record from a descriptor generation
+ * knows (`effectWrapperRecord`, `effectBindings`); an explicit blend and a
+ * custom vertex stage refuse.
+ */
+function effectWrapperDescriptor(value: IrExpression) {
+    const site = value.node;
+    const fail = (message: string): never => refuse(site, message);
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return fail(
+            "createEffectWrapper's descriptor is not an object generation knows here.",
+        );
+    for (const name of Object.keys(known))
+        if (!["name", "fragmentWGSL", "bindings"].includes(name))
+            fail(`createEffectWrapper's '${name}' is not reached yet.`);
+    const { name, fragmentWGSL } = known;
+    const bindings = knownList(known.bindings ?? []);
+    if (name !== undefined && typeof name !== "string")
+        fail("createEffectWrapper's name takes a string.");
+    if (typeof fragmentWGSL !== "string")
+        return fail("createEffectWrapper requires 'fragmentWGSL'.");
+    if (!bindings)
+        return fail("createEffectWrapper 'bindings' is an array literal.");
+    const entries = bindings.map((entry): EffectBindingEntry => {
+        if (!isKnownRecord(entry))
+            return fail("An effect binding is an object literal.");
+        for (const field of Object.keys(entry))
+            if (
+                ![
+                    "name",
+                    "binding",
+                    "kind",
+                    "uniformByteLength",
+                    "textureBinding",
+                    "textureSampleType",
+                    "viewDimension",
+                    "samplerType",
+                ].includes(field)
+            )
+                fail(`An effect binding's '${field}' is not lowered.`);
+        const text = (field: string): string | undefined => {
+            const part = entry[field];
+            if (part === undefined || typeof part === "string") return part;
+            return fail(`An effect binding's ${field} takes a string.`);
+        };
+        const number = (field: string): number | undefined => {
+            const part = entry[field];
+            if (part === undefined || typeof part === "number") return part;
+            return fail(`An effect binding's ${field} takes a number.`);
+        };
+        const kind = text("kind");
+        const binding = number("binding");
+        if (kind === undefined || binding === undefined)
+            return fail("An effect binding declares 'binding' and 'kind'.");
+        const reference = entry.textureBinding;
+        if (
+            reference !== undefined &&
+            typeof reference !== "string" &&
+            typeof reference !== "number"
+        )
+            fail("An effect sampler's textureBinding is a name or a number.");
+        const optional = <Field extends string, Part>(
+            field: Field,
+            part: Part | undefined,
+        ) => (part === undefined ? {} : { [field]: part });
+        return {
+            ...optional("name", text("name")),
+            binding,
+            kind,
+            ...(kind === "uniform"
+                ? optional("uniformByteLength", number("uniformByteLength"))
+                : {}),
+            ...(kind === "texture"
+                ? {
+                      ...optional(
+                          "textureSampleType",
+                          text("textureSampleType"),
+                      ),
+                      ...optional("viewDimension", text("viewDimension")),
+                  }
+                : {}),
+            ...(kind === "sampler"
+                ? {
+                      ...optional("samplerType", text("samplerType")),
+                      ...optional("textureBinding", reference),
+                  }
+                : {}),
+            fail: (_field, message) => fail(message),
+        };
+    });
+    return effectWrapperRecord(
+        typeof name === "string" ? name : undefined,
+        fragmentWGSL,
+        effectBindings(entries),
+        undefined,
+        fail,
+    );
+}
+
+/** `createEffectRenderer`'s options struct from options generation knows. */
+function effectRendererOptions(value: IrExpression): string {
+    const site = value.node;
+    const fail = (message: string): never => refuse(site, message);
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return fail(
+            "createEffectRenderer's options are not an object generation knows here.",
+        );
+    for (const name of Object.keys(known))
+        if (!["name", "clear", "clearColor"].includes(name))
+            fail(
+                `createEffectRenderer's '${name}' is not reached yet: the per-frame 'update' callback is not lowered.`,
+            );
+    const { clear, clearColor } = known;
+    if (clear !== undefined && typeof clear !== "boolean")
+        fail("createEffectRenderer's clear takes a boolean.");
+    if (clearColor !== undefined && !isKnownRecord(clearColor))
+        return fail("createEffectRenderer's clearColor is an object.");
+    const channel = (name: string, fallback: string): string => {
+        const part = clearColor?.[name];
+        if (part === undefined) return fallback;
+        if (typeof part !== "number")
+            return fail(
+                `createEffectRenderer's clearColor.${name} takes a number.`,
+            );
+        return `static_cast<float>(${floatLiteral(part)})`;
+    };
+    return effectRendererOptionsCpp(
+        typeof clear === "boolean" ? String(clear) : "true",
+        clearColor === undefined
+            ? EFFECT_CLEAR_COLOR_DEFAULT
+            : `bbl::Color4{${channel("r", "0.0f")}, ${channel("g", "0.0f")}, ` +
+                  `${channel("b", "0.0f")}, ${channel("a", "1.0f")}}`,
+    );
+}
 
 /** `loadSpriteAtlas`'s options, as generation knows them; refuses others. */
 function spriteAtlasOptions(
@@ -1720,6 +1938,20 @@ const REALM_FEATURES: readonly Feature[] = [
     "platform:window",
     "ui:rml",
 ];
+
+/** Whether a value generation knows is a list (`Array.isArray` types it `any[]`). */
+function isKnownList(
+    value: GenerationValue,
+): value is readonly GenerationValue[] {
+    return Array.isArray(value);
+}
+
+/** A list generation knows, or undefined. */
+function knownList(
+    value: GenerationValue,
+): readonly GenerationValue[] | undefined {
+    return isKnownList(value) ? value : undefined;
+}
 
 /** A list of `count` numbers generation knows, or undefined. */
 function numberLanes(

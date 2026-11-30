@@ -208,9 +208,10 @@ export function compileSceneIntrinsic(
             context.expectKind(scene, "scene", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp:
-                    `bbl::on_scene_dispose(${scene.cpp}, ` +
-                    `${context.callbacks.compileVoidCallback(argumentAt(call, 1))})`,
+                cpp: ENGINE_OPERATIONS.onSceneDispose.spell(scene.cpp, [
+                    scene.cpp,
+                    context.callbacks.compileVoidCallback(argumentAt(call, 1)),
+                ]),
             };
         }
 

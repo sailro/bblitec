@@ -228,7 +228,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         height: 720,
         engine: "v_engine",
         prepared: new Map(),
-        frameCallbacks: new Set(),
+        callbacks: new Set(),
         preparedCalls: new Map(),
     });
     // The entry compiler's main.cpp for scene2, but the camera's two angles,
@@ -704,4 +704,66 @@ main().catch(console.error);
         "ui:rml",
     ] as const)
         assert.ok(lowered.parts.features.has(feature), feature);
+});
+
+test("walks a frame callback a local names, and one an operation out of run order takes", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    let frames = 0;
+    function tick(): void { frames += 1; }
+    const tock = (): void => { frames += 2; };
+    onBeforeRender(scene, tick);
+    for (let i = 0; i < 2; i++) onBeforeRender(scene, tock);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "named-frame-callbacks.ts" },
+    );
+    const callbacks = cpp
+        .split("\n")
+        .filter((line) => line.includes("bbl::ir::frame_callback("));
+    assert.equal(callbacks.length, 2, cpp);
+});
+
+test("spells a mesh's visibility, and walks a scene disposal callback for emission to spell", () => {
+    const program = (
+        dispose: string,
+    ) => `import { createEngine, createSceneContext, createSphere, addToScene, setSubtreeVisible, onSceneDispose, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    for (let i = 0; i < 2; i++) setSubtreeVisible(sphere, i === 0);
+    ${dispose}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(program(""), {
+        fileName: "subtree-visible.ts",
+    });
+    assert.ok(cpp.includes("bbl::set_mesh_visible("), cpp);
+    assert.throws(
+        () =>
+            compileIrSource(
+                program(
+                    "onSceneDispose(scene, () => setSubtreeVisible(sphere, false));",
+                ),
+                {
+                    fileName: "scene-dispose.ts",
+                },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail === "A callback is not spelled yet.",
+    );
 });

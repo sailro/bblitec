@@ -16,7 +16,13 @@ import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { argumentAt } from "../syntax.js";
 import {
+    EFFECT_CLEAR_COLOR_DEFAULT,
+    effectRendererOptionsCpp,
+    ENGINE_OPERATIONS,
+} from "../../engine-operations.js";
+import {
     isStringValue,
+    type CompiledBlendState,
     type EffectBindingManifest,
     type Value,
 } from "../types.js";
@@ -99,7 +105,7 @@ function clearColor(
     const value = object
         ? context.objectProperty(object, "clearColor")
         : undefined;
-    if (!value) return "bbl::Color4{0.0f, 0.0f, 0.0f, 1.0f}";
+    if (!value) return EFFECT_CLEAR_COLOR_DEFAULT;
     const record = context.expectObjectLiteral(value);
     const channel = (name: string, fallback: string): string => {
         const component = context.objectProperty(record, name);
@@ -123,9 +129,202 @@ function clearFlag(
 }
 
 /**
- * The `bindings` array, read as the pin reads it: sorted by binding number,
- * duplicates refused, and each sampler resolved to the texture it pairs with.
+ * A `createEffectWrapper` descriptor's record, the entry compiler's and the
+ * IR's engine reach alike: the pin's own default name when it names none,
+ * and a fragment body that is not empty.
  */
+export function effectWrapperRecord(
+    name: string | undefined,
+    fragment: string,
+    bindings: EffectBindingManifest[],
+    blend: CompiledBlendState | undefined,
+    failFragment: (message: string) => never,
+) {
+    if (fragment.trim().length === 0)
+        failFragment(
+            "createEffectWrapper: 'fragmentWGSL' must be a non-empty WGSL string.",
+        );
+    return {
+        family: "effect" as const,
+        name: name ?? "effect-wrapper",
+        fragment,
+        bindings,
+        ...(blend ? { blend } : {}),
+    };
+}
+
+/**
+ * One `bindings` entry as generation knows it, before `effectBindings`
+ * reads it as the pin does; `fail` refuses at the named field's own site.
+ */
+export interface EffectBindingEntry {
+    readonly name?: string;
+    readonly binding: number;
+    readonly kind: string;
+    readonly uniformByteLength?: number;
+    readonly textureSampleType?: string;
+    readonly viewDimension?: string;
+    readonly samplerType?: string;
+    readonly textureBinding?: string | number;
+    readonly fail: (
+        field:
+            | "entry"
+            | "binding"
+            | "kind"
+            | "textureSampleType"
+            | "viewDimension"
+            | "samplerType"
+            | "textureBinding",
+        message: string,
+    ) => never;
+}
+
+/**
+ * The `bindings` array, read as the pin reads it, the entry compiler's and
+ * the IR's engine reach alike: sorted by binding number, duplicates
+ * refused, and each sampler resolved to the texture it pairs with.
+ */
+export function effectBindings(
+    entries: readonly EffectBindingEntry[],
+): EffectBindingManifest[] {
+    const bindings: EffectBindingManifest[] = [];
+    // Only a sampler has a second pass to run.
+    const samplers: Array<{
+        entry: EffectBindingEntry;
+        manifest: EffectBindingManifest;
+    }> = [];
+    for (const entry of entries) {
+        const { kind, binding } = entry;
+        if (kind !== "uniform" && kind !== "texture" && kind !== "sampler")
+            entry.fail(
+                "kind",
+                "An effect binding is a uniform, a texture, or a sampler.",
+            );
+        if (!Number.isInteger(binding) || binding < 0)
+            entry.fail(
+                "binding",
+                "An effect binding number is a non-negative integer literal.",
+            );
+        if (bindings.some((existing) => existing.binding === binding))
+            entry.fail(
+                "binding",
+                `createEffectWrapper: duplicate binding ${binding}.`,
+            );
+        const manifest: EffectBindingManifest = {
+            name: entry.name ?? "",
+            binding,
+            kind,
+            // The pin aligns a uniform binding's declared length to four and
+            // defaults it to sixteen; both live in `createBindingSlots`.
+            uniformBytes:
+                kind === "uniform" ? align4(entry.uniformByteLength ?? 16) : 0,
+            texture: -1,
+        };
+        if (kind === "texture") {
+            const type = entry.textureSampleType;
+            if (type !== undefined) {
+                if (type !== "float" && type !== "depth")
+                    entry.fail(
+                        "textureSampleType",
+                        "Effect textures support float or depth samples.",
+                    );
+                manifest.textureSampleType = type;
+            }
+            const view = entry.viewDimension;
+            if (
+                view !== undefined &&
+                view !== "2d" &&
+                view !== "2d-array" &&
+                view !== "3d"
+            )
+                entry.fail(
+                    "viewDimension",
+                    "Effect textures take a 2d, a 2d-array or a 3d view.",
+                );
+            // A Texture3D fills a 3d view and only a CSM receiver texture, a
+            // depth array, fills a 2d-array one.
+            if (view === "3d") {
+                if (manifest.textureSampleType === "depth")
+                    entry.fail(
+                        "viewDimension",
+                        "A depth effect texture takes a 2d or a 2d-array view.",
+                    );
+                manifest.viewDimension = "3d";
+            }
+            if (view === "2d-array") {
+                if (manifest.textureSampleType !== "depth")
+                    entry.fail(
+                        "viewDimension",
+                        "A 2d-array effect texture is a depth texture: only getCsmReceiverTexture fills one.",
+                    );
+                manifest.viewDimension = "2d-array";
+            }
+        }
+        bindings.push(manifest);
+        if (kind === "sampler") {
+            const type = entry.samplerType;
+            if (
+                type !== undefined &&
+                type !== "filtering" &&
+                type !== "comparison"
+            )
+                entry.fail(
+                    "samplerType",
+                    "Effect samplers take the filtering or the comparison binding type.",
+                );
+            if (type === "comparison") manifest.comparison = true;
+            samplers.push({ entry, manifest });
+        }
+    }
+    bindings.sort((left, right) => left.binding - right.binding);
+    const textures = bindings.filter((manifest) => manifest.kind === "texture");
+    for (const { entry, manifest } of samplers) {
+        // The pin's own resolution: the texture `textureBinding` identifies
+        // when the descriptor supplies one, the first texture slot otherwise.
+        // `matchesBinding` accepts either the slot's name or its index
+        // printed as a string.
+        const reference = entry.textureBinding;
+        const match =
+            reference === undefined
+                ? textures[0]
+                : typeof reference === "string"
+                  ? textures.find(
+                        (texture) =>
+                            texture.name === reference ||
+                            String(texture.binding) === reference,
+                    )
+                  : textures.find((texture) => texture.binding === reference);
+        const site = reference === undefined ? "entry" : "textureBinding";
+        if (!match)
+            return entry.fail(
+                site,
+                `Effect sampler binding ${manifest.binding} names a texture ` +
+                    "binding the descriptor does not declare, and there is " +
+                    "no texture slot to fall back to.",
+            );
+        // The pin binds the texture's own sampler (`bindGroupEntry`), and the
+        // only depth texture whose sampler compares is a CSM receiver
+        // texture, which is a 2d-array view.
+        if (
+            manifest.comparison
+                ? match.viewDimension !== "2d-array"
+                : match.textureSampleType === "depth"
+        )
+            entry.fail(
+                site,
+                manifest.comparison
+                    ? "A comparison effect sampler samples a 2d-array depth texture, the CSM receiver texture whose sampler compares."
+                    : "A depth effect texture supports textureLoad or, as a 2d-array CSM receiver texture, a comparison sampler; a filtering sampler over it is not lowered.",
+            );
+        // The ORDINAL, not the binding number: a PAL holds its uploaded
+        // textures in the order this list gives them, so resolving to a
+        // position here is what saves both backends a rescan at draw time.
+        manifest.texture = textures.indexOf(match);
+    }
+    return bindings;
+}
+
+/** The `bindings` array as the source writes it (`effectBindings`). */
 function compileBindings(
     context: EffectIntrinsicContext,
     object: ts.ObjectLiteralExpression,
@@ -139,214 +338,97 @@ function compileBindings(
             "createEffectWrapper 'bindings' is an array literal.",
         );
     }
-    const bindings: EffectBindingManifest[] = [];
-    // Only a sampler has a second pass to run, so only a sampler carries the
-    // two nodes that pass needs.
-    const samplers: Array<{
-        entry: ts.ObjectLiteralExpression;
-        reference: ts.Expression | undefined;
-        manifest: EffectBindingManifest;
-    }> = [];
-    for (const element of unwrapped.elements) {
-        const entry = context.expectObjectLiteral(element);
-        validateObjectProperties(
-            context,
-            entry,
-            [
-                "name",
-                "binding",
-                "kind",
-                "uniformByteLength",
-                "textureBinding",
-                "textureSampleType",
-                "viewDimension",
-                "samplerType",
-            ],
-            "Reached effect bindings declare name, binding, kind, " +
-                "uniformByteLength, textureBinding, textureSampleType and " +
-                "viewDimension and samplerType; visibility is not lowered.",
-        );
-        const bindingExpression = context.objectProperty(entry, "binding");
-        const kindExpression = context.objectProperty(entry, "kind");
-        if (!bindingExpression || !kindExpression) {
-            context.fail(
+    return effectBindings(
+        unwrapped.elements.map((element): EffectBindingEntry => {
+            const entry = context.expectObjectLiteral(element);
+            validateObjectProperties(
+                context,
                 entry,
-                "An effect binding declares 'binding' and 'kind'.",
+                [
+                    "name",
+                    "binding",
+                    "kind",
+                    "uniformByteLength",
+                    "textureBinding",
+                    "textureSampleType",
+                    "viewDimension",
+                    "samplerType",
+                ],
+                "Reached effect bindings declare name, binding, kind, " +
+                    "uniformByteLength, textureBinding, textureSampleType and " +
+                    "viewDimension and samplerType; visibility is not lowered.",
             );
-        }
-        const kind = context.compileStaticString(kindExpression);
-        if (kind !== "uniform" && kind !== "texture" && kind !== "sampler") {
-            context.fail(
-                kindExpression,
-                "An effect binding is a uniform, a texture, or a sampler.",
-            );
-        }
-        const nameExpression = context.objectProperty(entry, "name");
-        const uniformExpression = context.objectProperty(
-            entry,
-            "uniformByteLength",
-        );
-        const binding = compileStaticNumber(
-            context,
-            bindingExpression,
-            "an effect binding number",
-        );
-        if (!Number.isInteger(binding) || binding < 0) {
-            context.fail(
-                bindingExpression,
-                "An effect binding number is a non-negative integer literal.",
-            );
-        }
-        if (bindings.some((existing) => existing.binding === binding)) {
-            context.fail(
-                bindingExpression,
-                `createEffectWrapper: duplicate binding ${binding}.`,
-            );
-        }
-        const manifest: EffectBindingManifest = {
-            name: nameExpression
-                ? context.compileStaticString(nameExpression)
-                : "",
-            binding,
-            kind,
-            // The pin aligns a uniform binding's declared length to four and
-            // defaults it to sixteen; both live in `createBindingSlots`.
-            uniformBytes:
-                kind === "uniform"
-                    ? align4(
-                          uniformExpression
-                              ? compileStaticNumber(
+            const property = (name: string) =>
+                context.objectProperty(entry, name);
+            const bindingExpression = property("binding");
+            const kindExpression = property("kind");
+            if (!bindingExpression || !kindExpression)
+                context.fail(
+                    entry,
+                    "An effect binding declares 'binding' and 'kind'.",
+                );
+            const text = (name: string) => {
+                const field = property(name);
+                return field && context.compileStaticString(field);
+            };
+            const kind = context.compileStaticString(kindExpression);
+            const nameText = text("name");
+            const uniformExpression = property("uniformByteLength");
+            const sampleType = text("textureSampleType");
+            const view = text("viewDimension");
+            const samplerType = text("samplerType");
+            const reference = property("textureBinding");
+            const named = reference && context.unwrap(reference);
+            const nodes = {
+                entry,
+                binding: bindingExpression,
+                kind: kindExpression,
+                textureSampleType: property("textureSampleType") ?? entry,
+                viewDimension: property("viewDimension") ?? entry,
+                samplerType: property("samplerType") ?? entry,
+                textureBinding: reference ?? entry,
+            };
+            return {
+                ...(nameText === undefined ? {} : { name: nameText }),
+                binding: compileStaticNumber(
+                    context,
+                    bindingExpression,
+                    "an effect binding number",
+                ),
+                kind,
+                ...(kind === "uniform" && uniformExpression
+                    ? {
+                          uniformByteLength: compileStaticNumber(
+                              context,
+                              uniformExpression,
+                              "an effect uniform byte length",
+                          ),
+                      }
+                    : {}),
+                ...(kind === "texture" && sampleType !== undefined
+                    ? { textureSampleType: sampleType }
+                    : {}),
+                ...(kind === "texture" && view !== undefined
+                    ? { viewDimension: view }
+                    : {}),
+                ...(kind === "sampler" && samplerType !== undefined
+                    ? { samplerType }
+                    : {}),
+                ...(kind === "sampler" && named
+                    ? {
+                          textureBinding: ts.isStringLiteral(named)
+                              ? named.text
+                              : compileStaticNumber(
                                     context,
-                                    uniformExpression,
-                                    "an effect uniform byte length",
-                                )
-                              : 16,
-                      )
-                    : 0,
-            texture: -1,
-        };
-        if (kind === "texture") {
-            const sampleType = context.objectProperty(
-                entry,
-                "textureSampleType",
-            );
-            if (sampleType) {
-                const type = context.compileStaticString(sampleType);
-                if (type !== "float" && type !== "depth") {
-                    context.fail(
-                        sampleType,
-                        "Effect textures support float or depth samples.",
-                    );
-                }
-                manifest.textureSampleType = type;
-            }
-            const dimension = context.objectProperty(entry, "viewDimension");
-            const view = dimension && context.compileStaticString(dimension);
-            if (
-                dimension &&
-                view !== "2d" &&
-                view !== "2d-array" &&
-                view !== "3d"
-            ) {
-                context.fail(
-                    dimension,
-                    "Effect textures take a 2d, a 2d-array or a 3d view.",
-                );
-            }
-            // A Texture3D fills a 3d view and only a CSM receiver texture, a
-            // depth array, fills a 2d-array one.
-            if (dimension && view === "3d") {
-                if (manifest.textureSampleType === "depth") {
-                    context.fail(
-                        dimension,
-                        "A depth effect texture takes a 2d or a 2d-array view.",
-                    );
-                }
-                manifest.viewDimension = "3d";
-            }
-            if (dimension && view === "2d-array") {
-                if (manifest.textureSampleType !== "depth") {
-                    context.fail(
-                        dimension,
-                        "A 2d-array effect texture is a depth texture: only getCsmReceiverTexture fills one.",
-                    );
-                }
-                manifest.viewDimension = "2d-array";
-            }
-        }
-        bindings.push(manifest);
-        if (kind === "sampler") {
-            const samplerType = context.objectProperty(entry, "samplerType");
-            const type =
-                samplerType && context.compileStaticString(samplerType);
-            if (samplerType && type !== "filtering" && type !== "comparison") {
-                context.fail(
-                    samplerType,
-                    "Effect samplers take the filtering or the comparison binding type.",
-                );
-            }
-            if (type === "comparison") manifest.comparison = true;
-            samplers.push({
-                entry,
-                reference: context.objectProperty(entry, "textureBinding"),
-                manifest,
-            });
-        }
-    }
-    bindings.sort((left, right) => left.binding - right.binding);
-    const textures = bindings.filter((manifest) => manifest.kind === "texture");
-    for (const { entry, reference, manifest } of samplers) {
-        // The pin's own resolution: the texture `textureBinding` identifies
-        // when the descriptor supplies one, the first texture slot otherwise.
-        // `matchesBinding` accepts either the slot's name or its index
-        // printed as a string, which is why a reference is read either way.
-        const named = reference ? context.unwrap(reference) : undefined;
-        const match = !named
-            ? textures[0]
-            : ts.isStringLiteral(named)
-              ? textures.find(
-                    (texture) =>
-                        texture.name === named.text ||
-                        String(texture.binding) === named.text,
-                )
-              : textures.find(
-                    (texture) =>
-                        texture.binding ===
-                        compileStaticNumber(
-                            context,
-                            named,
-                            "an effect sampler's textureBinding",
-                        ),
-                );
-        if (!match) {
-            context.fail(
-                reference ?? entry,
-                `Effect sampler binding ${manifest.binding} names a texture ` +
-                    "binding the descriptor does not declare, and there is " +
-                    "no texture slot to fall back to.",
-            );
-        }
-        // The pin binds the texture's own sampler (`bindGroupEntry`), and the
-        // only depth texture whose sampler compares is a CSM receiver
-        // texture, which is a 2d-array view.
-        if (
-            manifest.comparison
-                ? match.viewDimension !== "2d-array"
-                : match.textureSampleType === "depth"
-        ) {
-            context.fail(
-                reference ?? entry,
-                manifest.comparison
-                    ? "A comparison effect sampler samples a 2d-array depth texture, the CSM receiver texture whose sampler compares."
-                    : "A depth effect texture supports textureLoad or, as a 2d-array CSM receiver texture, a comparison sampler; a filtering sampler over it is not lowered.",
-            );
-        }
-        // The ORDINAL, not the binding number: a PAL holds its uploaded
-        // textures in the order this list gives them, so resolving to a
-        // position here is what saves both backends a rescan at draw time.
-        manifest.texture = textures.indexOf(match);
-    }
-    return bindings;
+                                    named,
+                                    "an effect sampler's textureBinding",
+                                ),
+                      }
+                    : {}),
+                fail: (field, message) => context.fail(nodes[field], message),
+            };
+        }),
+    );
 }
 
 export function compileEffectIntrinsic(
@@ -419,10 +501,15 @@ export function compileEffectIntrinsic(
                     },
                 ],
             });
-            context.reachFeature("effect:wrapper", call);
+            for (const feature of ENGINE_OPERATIONS.createEffectWrapper
+                .features)
+                context.reachFeature(feature, call);
             return {
                 kind: "effect-wrapper",
-                cpp: `bbl::create_effect_wrapper(${engine}, ${index}u)`,
+                cpp: ENGINE_OPERATIONS.createEffectWrapper.spell(engine, [
+                    engine,
+                    `${index}u`,
+                ]),
                 engineCpp: engine,
             };
         }
@@ -453,31 +540,30 @@ export function compileEffectIntrinsic(
                 );
             }
             const fragment = context.compileStaticString(fragmentExpression);
-            if (fragment.trim().length === 0) {
-                context.fail(
-                    fragmentExpression,
-                    "createEffectWrapper: 'fragmentWGSL' must be a " +
-                        "non-empty WGSL string.",
-                );
-            }
             const nameExpression = context.objectProperty(object, "name");
             const blendExpression = context.objectProperty(object, "blend");
-            const index = context.sceneManifest.recordEffect({
-                family: "effect",
-                // The pin's own default when the descriptor names none.
-                name: nameExpression
-                    ? context.compileStaticString(nameExpression)
-                    : "effect-wrapper",
-                fragment,
-                bindings: compileBindings(context, object),
-                ...(blendExpression
-                    ? { blend: compileBlendState(context, blendExpression) }
-                    : {}),
-            });
-            context.reachFeature("effect:wrapper", call);
+            const index = context.sceneManifest.recordEffect(
+                effectWrapperRecord(
+                    nameExpression
+                        ? context.compileStaticString(nameExpression)
+                        : undefined,
+                    fragment,
+                    compileBindings(context, object),
+                    blendExpression
+                        ? compileBlendState(context, blendExpression)
+                        : undefined,
+                    (message) => context.fail(fragmentExpression, message),
+                ),
+            );
+            for (const feature of ENGINE_OPERATIONS.createEffectWrapper
+                .features)
+                context.reachFeature(feature, call);
             return {
                 kind: "effect-wrapper",
-                cpp: `bbl::create_effect_wrapper(${engine}, ${index}u)`,
+                cpp: ENGINE_OPERATIONS.createEffectWrapper.spell(engine, [
+                    engine,
+                    `${index}u`,
+                ]),
                 engineCpp: engine,
             };
         }
@@ -586,15 +672,19 @@ export function compileEffectIntrinsic(
                         "the per-frame 'update' callback is not lowered.",
                 );
             }
-            context.reachFeature("effect:wrapper", call);
-            context.reachFeature("renderer:effect", call);
+            for (const feature of ENGINE_OPERATIONS.createEffectRenderer
+                .features)
+                context.reachFeature(feature, call);
             return {
                 kind: "effect-renderer",
-                cpp:
-                    `bbl::create_effect_renderer(${surface.cpp}, ` +
-                    `${wrapper.cpp}, bbl::EffectRendererOptions{` +
-                    `${clearFlag(context, object)}, ` +
-                    `${clearColor(context, object)}})`,
+                cpp: ENGINE_OPERATIONS.createEffectRenderer.spell(surface.cpp, [
+                    surface.cpp,
+                    wrapper.cpp,
+                    effectRendererOptionsCpp(
+                        clearFlag(context, object),
+                        clearColor(context, object),
+                    ),
+                ]),
                 engineCpp: surface.engineCpp ?? surface.cpp,
             };
         }
@@ -607,12 +697,15 @@ export function compileEffectIntrinsic(
                 "effect-renderer",
                 argumentAt(call, 0),
             );
-            context.reachFeature("renderer:effect", call);
+            for (const feature of ENGINE_OPERATIONS.registerEffectRenderer
+                .features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp: `bbl::register_effect_renderer(${
-                    renderer.engineCpp ?? context.requireDefaultEngine(call)
-                }, ${renderer.cpp})`,
+                cpp: ENGINE_OPERATIONS.registerEffectRenderer.spell(
+                    renderer.engineCpp ?? context.requireDefaultEngine(call),
+                    [renderer.cpp],
+                ),
             };
         }
 
