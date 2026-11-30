@@ -145,6 +145,16 @@ export type EngineArgument =
     /** A function the runtime calls once, later, with no arguments (`() => void`): a scene's disposal. */
     | { readonly kind: "callback" }
     /**
+     * A function the runtime calls with each native event record of type
+     * `event`, which `value` spells as the program's value
+     * (`bbl::ir::event_callback`).
+     */
+    | {
+          readonly kind: "event-callback";
+          readonly event: string;
+          readonly value: (record: string) => string;
+      }
+    /**
      * An options bag spelled at run time from its fields (the bag itself
      * as a `SpelledField`): what no generation record depends on.
      */
@@ -1107,6 +1117,19 @@ export function shaderUniformByNameCpp(
 }
 
 /**
+ * `setShaderTexture` on a sampler `slot`: the Texture2D storage the stored
+ * setter binds, its file, pixels or render-target facade alike.
+ */
+export function shaderStoredTextureCpp(
+    engine: string,
+    material: string,
+    slot: string,
+    texture: string,
+): string {
+    return `bbl::set_shader_pixels_texture(${engine}, ${material}, ${slot}, ${texture})`;
+}
+
+/**
  * A uniform write to the slot generation resolved (`shaderUniformSlot`):
  * through the material's scene slot when it has one, guarded the way the
  * scene slot write is, else the material's own; more than four lanes go
@@ -1589,6 +1612,61 @@ export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
     "src/material/pbr/background-dds-environment.ts#addDdsEnvironmentBackground",
 ]);
 
+/**
+ * The pinned `PhysicsCollisionInfo` a collision handler receives, field by
+ * field: its name, what it holds, and its C++ on the generated record.
+ */
+export const PHYSICS_COLLISION_INFO_FIELDS = [
+    [
+        "type",
+        "string",
+        (info: string) =>
+            `std::string(bbl::upstream::physics_collision_type_name(${info}.type))`,
+    ],
+    ["point", "vec3", (info: string) => `${info}.point`],
+    ["normal", "vec3", (info: string) => `${info}.normal`],
+    ["impulse", "number", (info: string) => `${info}.impulse`],
+    ["collider", "physics-body", (info: string) => `${info}.collider`],
+    ["colliderIndex", "number", (info: string) => `${info}.collider_index`],
+    [
+        "collidedAgainst",
+        "physics-body",
+        (info: string) => `${info}.collided_against`,
+    ],
+    [
+        "collidedAgainstIndex",
+        "number",
+        (info: string) => `${info}.collided_against_index`,
+    ],
+    ["distance", "number", (info: string) => `${info}.distance`],
+] as const;
+
+/**
+ * A `PhysicsCollisionInfo` as the IR's program value
+ * (`PHYSICS_COLLISION_INFO_FIELDS`): an object of its fields, a vector an
+ * `{ x, y, z }` object, a body its boxed handle.
+ */
+export function physicsCollisionInfoValueCpp(info: string): string {
+    const object = (keys: readonly string[], values: readonly string[]) =>
+        `bbl::ir::make_object(bbl::ir::Shape::literal({${keys.map((key) => `"${key}"`).join(", ")}}), {${values.join(", ")}})`;
+    return object(
+        PHYSICS_COLLISION_INFO_FIELDS.map(([name]) => name),
+        PHYSICS_COLLISION_INFO_FIELDS.map(([, kind, member]) => {
+            const field = member(info);
+            return kind === "vec3"
+                ? object(
+                      ["x", "y", "z"],
+                      ["x", "y", "z"].map(
+                          (lane) => `bbl::ir::box(${field}.${lane})`,
+                      ),
+                  )
+                : kind === "physics-body"
+                  ? `bbl::ir::box_engine(${field})`
+                  : `bbl::ir::box(${field})`;
+        }),
+    );
+}
+
 /** The engine operations by pinned export name (`createSphere`). */
 export const ENGINE_OPERATIONS = operations({
     /**
@@ -1668,6 +1746,22 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [handle("engine")],
         required: 1,
         spell: (_engine, [engine]) => `bbl::stop_engine(${engine})`,
+        synchronous: true,
+    },
+    /** Its handler takes each `PhysicsCollisionInfo` (`physicsCollisionInfoValueCpp`). */
+    onPhysicsCollision: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            {
+                kind: "event-callback",
+                event: "bbl::upstream::PhysicsCollisionInfo",
+                value: (record) => physicsCollisionInfoValueCpp(record),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [world, callback]) =>
+            `bbl::upstream::on_physics_collision(${world}, ${callback})`,
         synchronous: true,
     },
     onPhysicsAfterStep: {
@@ -2244,6 +2338,16 @@ export const ENGINE_OPERATIONS = operations({
         result: "render-target-texture",
         synchronous: true,
     },
+    /** A render target alone: its descriptor prepared as `createRenderTargetTexture`'s. */
+    createRenderTarget: {
+        features: ["frame-graph:resources"],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: (engine, [options]) =>
+            `bbl::create_render_target(${engine}, ${options})`,
+        result: "render-target",
+        synchronous: true,
+    },
     /** Its options a bag (`effectTaskOptionsFromBag`); it renders into a scene's frame graph. */
     createEffectRenderTask: {
         features: ["effect:wrapper", "effect:task", "renderer:scene"],
@@ -2726,6 +2830,24 @@ export const ENGINE_OPERATIONS = operations({
                 name ?? "",
                 value ?? "",
             ),
+        synchronous: true,
+    },
+    /**
+     * Its sampler by name: the slot the material's program declares it at
+     * where the engine reach knows the program and the name (prepared,
+     * `shaderTextureSlot`), else the pin's run-time lookup; its texture
+     * held as Texture2D storage, which the stored setter binds.
+     */
+    setShaderTexture: {
+        features: ["material:shader"],
+        parameters: [
+            handle("material"),
+            { kind: "bag", spell: (name) => name.cpp },
+            handle("texture"),
+        ],
+        required: 3,
+        spell: (engine, [material, name, texture]) =>
+            `[&](const bbl::MaterialHandle material) { ${shaderStoredTextureCpp(engine, "material", `bbl::shader_texture_slot_by_name(${engine}, material, ${name}, false)`, texture ?? "")}; }(${material})`,
         synchronous: true,
     },
     /** Its descriptor, which generation records, is prepared as its index (`recordEffect`). */

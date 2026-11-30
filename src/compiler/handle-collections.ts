@@ -66,16 +66,12 @@ import type {
 } from "./types.js";
 import {
     asIndex,
+    declaresPunctualLights,
     glbJsonText,
     instantiatedPrimitiveRecords,
     isGaussianSplatPrimitive,
 } from "../gltf-document.js";
-import {
-    asRecords,
-    asString,
-    isRecord,
-    type JsonObject,
-} from "../json-fields.js";
+import { asRecords, asString, type JsonObject } from "../json-fields.js";
 
 import type { CompiledMeshWalk } from "../gltf-mesh-walks.js";
 import { recordAt } from "./record-access.js";
@@ -2859,15 +2855,7 @@ export class HandleCollections {
 
     /** Whether a glTF document declares punctual lights, the loader's only appended entities. */
     private appendsGltfEntities(asset: CompileAsset, node: ts.Node): boolean {
-        const extensions = this.readAssetDocument(asset, node).extensions;
-        const lights = isRecord(extensions)
-            ? extensions.KHR_lights_punctual
-            : undefined;
-        return (
-            isRecord(lights) &&
-            Array.isArray(lights.lights) &&
-            lights.lights.length > 0
-        );
+        return declaresPunctualLights(this.readAssetDocument(asset, node));
     }
 
     /**

@@ -21,6 +21,7 @@ import type {
     CompileAsset,
     CompiledBlendState,
     CompiledNodeMaterial,
+    CompiledShaderSampler,
     CompiledShaderUniformDefault,
     Feature,
     Value,
@@ -38,6 +39,7 @@ import {
     isSubtreeNodeKind,
     subtreeVisibleCpp,
     effectRendererOptionsCpp,
+    shaderStoredTextureCpp,
     shaderUniformSlotWriteCpp,
     uniformComponentsFromBag,
     shaderMaterialCreationCpp,
@@ -66,6 +68,7 @@ import {
     generationDocument,
     localInitializer,
     loopIterable,
+    unchangedLocal,
     rewriteBlocks,
     withUnrolledCounter,
     reachedFunctions,
@@ -91,6 +94,7 @@ import {
     imageSkyboxFacesCpp,
     NO_ENVIRONMENT_OPTIONS,
     registerBabylonLoad,
+    gltfEntitiesSoleRoot,
     registerGltfContainer,
     texture2DLoadSpelling,
     textureAddressMode,
@@ -156,7 +160,12 @@ import {
 } from "../compiler/intrinsics/effect.js";
 import {
     reachSceneShaderProgram,
+    checkShaderSamplerCount,
+    reserveSamplerPair,
+    shaderTextureSlot,
     reserveShaderDefine,
+    shaderSamplerSampleType,
+    shaderSamplerViewDimension,
     shaderDepthBias,
     shaderUniformSlot,
     shaderDepthCompare,
@@ -263,8 +272,10 @@ import type {
     IrProgram,
     IrStatement,
 } from "./model.js";
-import { refuse, refusalUnit, statementUnit } from "./refusal.js";
+import { IrRefusal, refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
+import { engineHandleKind } from "./storage.js";
+import { definesAccessors, hasEffects } from "./effects.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
 import type { NodeParticleGraphSource } from "../pinned-node-particle.js";
@@ -297,6 +308,7 @@ import {
     staticIndexLoopShape,
 } from "../compiler/counted-loops.js";
 import { MAX_STATIC_ITERATIONS } from "../compiler/static-expansion.js";
+import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { vectorLanes } from "./emit-engine.js";
 
@@ -351,6 +363,126 @@ export interface EngineReach {
     adaptations(features: readonly Feature[]): CompileAdaptation[];
 }
 
+/**
+ * The spellings the reach records by node, which emission spells once:
+ * a node walked on several paths (a loop's iterations, a function's calls)
+ * spells the same on each (`same`, its spelling compared), or refuses;
+ * where a spelling cannot be compared, a second record refuses.
+ */
+class PathSpellings<K, V> extends Map<K, V> {
+    constructor(
+        private readonly site: (key: K) => ts.Node,
+        private readonly spelled?: (value: V, key: K) => string,
+    ) {
+        super();
+    }
+
+    override set(key: K, value: V): this {
+        const recorded = this.get(key);
+        if (
+            recorded !== undefined &&
+            recorded !== value &&
+            (!this.spelled ||
+                this.spelled(recorded, key) !== this.spelled(value, key))
+        )
+            refuse(
+                this.site(key),
+                "An engine operation the reach walks on several paths (a loop's iterations, a function's calls), spelled differently on them, is not reached yet.",
+            );
+        return super.set(key, value);
+    }
+}
+
+/**
+ * A prepared call spelled over placeholders of its operands (`probedOperand`):
+ * what generation decided of it, which two paths compare. One that refuses
+ * over them compares with none.
+ */
+function probedCall(spell: PreparedCall, call: IrExpression): string {
+    try {
+        return spell(
+            "engine",
+            call.kind === "call"
+                ? call.arguments.map((each, index) =>
+                      probedOperand(each.value, `$${index}`),
+                  )
+                : [],
+        );
+    } catch (error) {
+        if (!(error instanceof IrRefusal)) throw error;
+        return `\0${unprobed++}`;
+    }
+}
+let unprobed = 0;
+
+/** An operand as a placeholder of its run-time spelling, shaped as its literal. */
+function probedOperand(value: IrExpression, cpp: string): SpelledField {
+    const read = unview(value);
+    return {
+        cpp,
+        lanes: (count) =>
+            Array.from({ length: count }, (_, index) => `${cpp}[${index}]`),
+        fail: (message) => refuse(value.node, message),
+        ...(read.kind === "array"
+            ? {
+                  elements: () =>
+                      read.elements.map((element, index) =>
+                          probedOperand(element.value, `${cpp}[${index}]`),
+                      ),
+              }
+            : {}),
+        ...(read.kind === "object"
+            ? {
+                  names: read.layout.fields.map((field) => field.name),
+                  field: (name: string) => {
+                      const field = objectField(value, name);
+                      return field && probedOperand(field, `${cpp}.${name}`);
+                  },
+              }
+            : {}),
+    };
+}
+
+/**
+ * A load that reads its asset at generation: an asset the program's
+ * public root does not hold (a page entry's, compiled without its page)
+ * refuses at the load.
+ */
+function readingAsset<T>(site: ts.Node, read: () => T): T {
+    try {
+        return read();
+    } catch (error) {
+        if (
+            error instanceof Error &&
+            "code" in error &&
+            error.code === "ENOENT"
+        )
+            refuse(
+                site,
+                "An asset a load reads at generation is not in the program's public root.",
+            );
+        throw error;
+    }
+}
+
+/**
+ * The engine's sample count from the count `createEngine` names
+ * (`EngineReach.engineMsaaSamples`), as the entry compiler's
+ * `knownEngineSampleCount` reads it.
+ */
+export function engineSamples(named: 1 | 4 | undefined): 1 | 4 | undefined {
+    return knownEngineSampleCount(
+        named === undefined ? {} : { msaaSamples: named },
+    );
+}
+
+/** A counted loop: its counter, its literal start and the count generation knows. */
+interface CountedLoop {
+    readonly counter: IrLocal;
+    readonly start: number;
+    readonly iterations: number;
+}
+
 /** What the reach knows of a value an engine operation made. */
 type Reached =
     | { readonly kind: "engine" }
@@ -401,6 +533,11 @@ type Reached =
           readonly kind: "particle-system";
           readonly set: number;
           readonly system: number;
+      }
+    /** A glTF container's `entities`, and one of them, by its container's asset. */
+    | {
+          readonly kind: "asset-entities" | "asset-entity";
+          readonly asset?: CompileAsset;
       }
     /** An array literal's elements (what `await Promise.all([...])` settles into). */
     | {
@@ -468,10 +605,22 @@ export function engineReach(
     const featureSites = new Map<Feature, string>();
     const assets = new Map<string, CompileAsset>();
     const assetPayloads = new Map<string, string>();
-    const prepared = new Map<IrExpression, PreparedSpelling>();
-    const preparedCalls = new Map<IrExpression, PreparedCall>();
+    // Each spelling one per node, the same on every path the reach walks
+    // it on (`walkIterations`, a function followed per call).
+    const prepared = new PathSpellings<IrExpression, PreparedSpelling>(
+        (each) => each.node,
+        (spelling) =>
+            typeof spelling === "string" ? spelling : spelling("engine"),
+    );
+    const preparedCalls = new PathSpellings<IrExpression, PreparedCall>(
+        (each) => each.node,
+        probedCall,
+    );
     const runtimeMeshes = new Map<IrExpression, number>();
-    const storeSpellings = new Map<ts.Node, StoreSpelling>();
+    const storeSpellings = new PathSpellings<ts.Node, StoreSpelling>(
+        (node) => node,
+        (spelling) => JSON.stringify(spelling),
+    );
     let engineMsaaSamples: 1 | 4 | undefined;
     let engineCreation: EngineCreationOptions = {};
     /**
@@ -516,6 +665,38 @@ export function engineReach(
                 value
                     ? uniformComponentsFromBag(value, slot.count)
                     : refuse(call.node, "setShaderUniform takes a value."),
+            ),
+        );
+    };
+    /**
+     * `setShaderTexture` on a shader material whose program the reach
+     * knows, by a name generation knows: the sampler slot its program
+     * declares the name at (`shaderTextureSlot`), the entry compiler's;
+     * otherwise the operation's run-time lookup by name.
+     */
+    const textureSlotWrite = (
+        call: IrExpression,
+        material: Reached | undefined,
+    ): void => {
+        const name = argument(call, 1);
+        const known = name && generationValue(name);
+        if (material?.kind !== "material") return;
+        const variant = material.value.shaderVariant;
+        if (variant === undefined || typeof known !== "string") return;
+        const slot = shaderTextureSlot(
+            sceneManifest,
+            variant,
+            known,
+            call.node,
+            (message) => refuse(call.node, message),
+        );
+        preparedCalls.set(call, (engine, [target, , texture]) =>
+            shaderStoredTextureCpp(
+                engine,
+                target?.cpp ?? "",
+                `${slot}u`,
+                texture?.cpp ??
+                    refuse(call.node, "setShaderTexture takes a texture."),
             ),
         );
     };
@@ -701,6 +882,8 @@ export function engineReach(
         sourceFile,
     });
     const values = new Map<IrLocal, Reached>();
+    /** Whether a property read may run a getter's code (`definesAccessors`). */
+    const accessorReads = definesAccessors(program);
     let scenes = 0;
     /** What `executedModuleReference` reads: the program's symbols and its file. */
     const moduleReferences: ExecutedModuleReferenceContext = {
@@ -798,9 +981,30 @@ export function engineReach(
         );
     };
     /**
+     * `engine.msaaSamples`, read directly or through a local never
+     * reassigned: the engine's own sample count (`knownEngineSampleCount`,
+     * the entry compiler's).
+     */
+    const msaaSamplesRead = (value: IrExpression): 1 | 4 | undefined => {
+        const read = unview(value);
+        const initializer =
+            read.kind === "local" && !read.local.reassigned
+                ? localInitializer(read.local)
+                : undefined;
+        const at = initializer ? unview(initializer) : read;
+        const owner =
+            at.kind === "property" && at.name === "msaaSamples"
+                ? unview(at.object)
+                : undefined;
+        return owner?.kind === "local" &&
+            values.get(owner.local)?.kind === "engine"
+            ? engineSamples(engineMsaaSamples)
+            : undefined;
+    };
+    /**
      * A render target's descriptor generation knows, as the entry compiler
      * spells it (`renderTargetOptionsCpp` over the shared tables): fixed
-     * extents and a sample count of 1 or 4 generation knows, a colour format
+     * extents or the engine's surface, and a sample count of 1 or 4 generation knows, a colour format
      * named or the engine's own (`engine.format`), a depth format.
      */
     const renderTargetDescriptor = (
@@ -842,7 +1046,9 @@ export function engineReach(
                 "Render targets require the pinned default depthClearValue.",
             );
         const samplesField = field("samples");
-        const count = samplesField ? generationValue(samplesField) : 1;
+        const count = samplesField
+            ? (msaaSamplesRead(samplesField) ?? generationValue(samplesField))
+            : 1;
         if (count !== 1 && count !== 4)
             return refuse(
                 samplesField?.node ?? bag.node,
@@ -855,7 +1061,13 @@ export function engineReach(
             sized.layout.fields.every(
                 (each) => each.name === "width" || each.name === "height",
             );
+        // The engine itself sizes a target to its surface: no extents of
+        // its own, as the entry compiler's `renderTargetSize` reads it.
+        const surfaceSized =
+            sized?.kind === "local" &&
+            values.get(sized.local)?.kind === "engine";
         const extent = (name: "width" | "height"): string => {
+            if (surfaceSized) return "0u";
             const lane = fixed && size ? objectField(size, name) : undefined;
             const value = lane && generationValue(lane);
             if (
@@ -1325,7 +1537,9 @@ export function engineReach(
                         "A glTF container whose cameras the program enables is not reached yet.",
                     );
                 const { value, url } = knownString(call, 1, name);
-                const { asset } = registerGltfContainer(gltf, call.node, url);
+                const { asset } = readingAsset(call.node, () =>
+                    registerGltfContainer(gltf, call.node, url),
+                );
                 prepared.set(value, assetPathCpp(asset.output));
                 return { kind: "asset", asset };
             }
@@ -1411,6 +1625,20 @@ export function engineReach(
                 reachFeature("frame-graph:task-material-override", call.node);
                 return undefined;
             }
+            case "createRenderTarget": {
+                const options = argument(call, 0);
+                if (!options)
+                    return refuse(
+                        call.node,
+                        "createRenderTarget takes its descriptor.",
+                    );
+                const descriptor = renderTargetDescriptor(options);
+                prepared.set(options, descriptor.cpp);
+                return {
+                    kind: "render-target",
+                    signature: descriptor.signature,
+                };
+            }
             case "createRenderTargetTexture": {
                 const options = argument(call, 1);
                 if (!options)
@@ -1441,6 +1669,9 @@ export function engineReach(
                 return undefined;
             case "setShaderUniform":
                 uniformSlotWrite(call, args[0]);
+                return undefined;
+            case "setShaderTexture":
+                textureSlotWrite(call, args[0]);
                 return undefined;
             case "setSubtreeVisible":
                 subtreeVisible(call);
@@ -1925,6 +2156,7 @@ export function engineReach(
                 const { name, id, transmissive } = sceneShaderMaterial(
                     sceneManifest,
                     options,
+                    accessorReads,
                 );
                 prepared.set(options, (engine) =>
                     sceneMaterialCreationCpp(
@@ -2513,6 +2745,69 @@ export function engineReach(
                 `A store to the property ${name} of a scene's mesh at run time is not reached yet.`,
             );
     };
+    /**
+     * A store the reach records (`RECORDED_STORES`), on what it reached of
+     * its object (`owner`), in run order or out of it (`ordered`). On an
+     * object the reach does not know: a store to a program object's own
+     * property (a type no engine handle's) is not the engine's, and a record
+     * field that composes nothing, on a material whose type view proves its
+     * family (`materialTypeFamily`, the entry compiler's), is one store at
+     * run time that records nothing; another refuses, as does a scene's
+     * camera out of run order, which run order settles.
+     */
+    const recordedStore = (
+        stored: IrExpression & { kind: "assign" },
+        target: Extract<
+            (IrExpression & { kind: "assign" })["target"],
+            { kind: "property" }
+        >,
+        owner: Reached | undefined,
+        value: Reached | undefined,
+        ordered: boolean,
+    ): void => {
+        const name = target.name;
+        if (!owner) {
+            const object = checker.getNonNullableType(
+                unview(target.object).type,
+            );
+            if (
+                !(object.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) &&
+                !engineHandleKind(object)
+            )
+                return;
+            const field = materialRecordField(name);
+            if (
+                field &&
+                !MATERIAL_COMPOSITION_STORES.includes(name) &&
+                materialFieldHolds(
+                    field.family,
+                    materialTypeFamily(
+                        checker.getNonNullableType(target.object.type),
+                    ),
+                )
+            )
+                return;
+            refuse(
+                stored.node,
+                ordered
+                    ? "A store the engine reach records, on an engine object it does not know, is not reached yet."
+                    : "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
+            );
+        }
+        if (!ordered && name === "camera")
+            refuse(
+                stored.node,
+                "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
+            );
+        store(
+            owner,
+            name,
+            value,
+            stored.node,
+            stored.value,
+            stored.operator === undefined,
+        );
+    };
 
     /**
      * The program function a call calls: by name, or through a local
@@ -2526,38 +2821,60 @@ export function engineReach(
               : call.callee.kind === "value"
                 ? callbackFunction(call.callee.value)
                 : undefined;
-    /** What the reach knows of a member of what it reached: a scene's camera, its image processing. */
+    /** What the reach knows of a member of what it reached: a scene's camera, its image processing, a container's entities. */
     const member = (
         owner: Reached | undefined,
         name: string,
     ): Reached | undefined =>
-        owner?.kind === "particle-set" && name === "systems"
-            ? { kind: "particle-systems", set: owner.set }
-            : owner?.kind === "light" && name === "shadowGenerator"
-              ? lightShadowGenerator(owner.value)
-              : owner?.kind === "runtime-mesh" && name === "material"
-                ? {
-                      kind: "material",
-                      value: {
-                          kind: "material",
-                          cpp: "",
-                          ...carriedMaterialFacts({ kind: "mesh", cpp: "" }),
-                      },
-                  }
-                : owner?.kind === "render-target-texture"
-                  ? renderTargetTextureMember(owner, name)
-                  : owner?.kind !== "scene"
-                    ? undefined
-                    : name === "camera"
-                      ? owner.camera
-                      : name === "imageProcessing"
-                        ? { kind: "image-processing" }
-                        : name === "meshes"
-                          ? { kind: "runtime-meshes" }
-                          : undefined;
+        owner?.kind === "asset" && name === "entities"
+            ? {
+                  kind: "asset-entities",
+                  ...(owner.asset ? { asset: owner.asset } : {}),
+              }
+            : owner?.kind === "particle-set" && name === "systems"
+              ? { kind: "particle-systems", set: owner.set }
+              : owner?.kind === "light" && name === "shadowGenerator"
+                ? lightShadowGenerator(owner.value)
+                : owner?.kind === "runtime-mesh" && name === "material"
+                  ? {
+                        kind: "material",
+                        value: {
+                            kind: "material",
+                            cpp: "",
+                            ...carriedMaterialFacts({ kind: "mesh", cpp: "" }),
+                        },
+                    }
+                  : owner?.kind === "render-target-texture"
+                    ? renderTargetTextureMember(owner, name)
+                    : owner?.kind !== "scene"
+                      ? undefined
+                      : name === "camera"
+                        ? owner.camera
+                        : name === "imageProcessing"
+                          ? { kind: "image-processing" }
+                          : name === "meshes"
+                            ? { kind: "runtime-meshes" }
+                            : undefined;
+    /**
+     * What run order bound to a local: an array literal's elements only
+     * while every read leaves them as they are (`unchangedLocal`).
+     */
+    const bound = (local: IrLocal): Reached | undefined => {
+        const reached = values.get(local);
+        return reached?.kind === "tuple" && !unchangedLocal(local)
+            ? undefined
+            : reached;
+    };
     /** What the reach knows of an element of what it reached, at a run-time index. */
     const elementOf = (owner: Reached | undefined): Reached | undefined =>
-        owner?.kind === "runtime-meshes" ? { kind: "runtime-mesh" } : undefined;
+        owner?.kind === "runtime-meshes"
+            ? { kind: "runtime-mesh" }
+            : owner?.kind === "asset-entities"
+              ? { ...owner, kind: "asset-entity" }
+              : undefined;
+    /** The reactions the operand of the await being walked registered, run when it has (`then`). */
+    let reactions: (() => void)[] | undefined;
+
     const expression = (
         value: IrExpression,
         awaited = false,
@@ -2566,11 +2883,21 @@ export function engineReach(
             case "view":
                 return expression(value.value, awaited);
             // An await a realm program keeps: the function goes on, in
-            // order, once what it awaits settles.
-            case "await":
-                return expression(value.value, true);
+            // order, once what it awaits settles; the reactions its
+            // operand registered (`then`) run first, in their order.
+            case "await": {
+                const outer = reactions;
+                reactions = [];
+                try {
+                    const settled = expression(value.value, true);
+                    for (const react of reactions) react();
+                    return settled;
+                } finally {
+                    reactions = outer;
+                }
+            }
             case "local":
-                return values.get(value.local);
+                return bound(value.local);
             case "property": {
                 // An engine object a helper reads (`engine.scRT`) reaches
                 // its feature.
@@ -2585,9 +2912,51 @@ export function engineReach(
             case "call": {
                 const name = engineCallName(value);
                 if (name === undefined) {
+                    // \`Promise.all([...])\` a realm program keeps: its
+                    // elements run in order, once each, and it settles
+                    // their tuple.
+                    const listed =
+                        value.callee.kind === "intrinsic" &&
+                        value.callee.name === "Promise.all" &&
+                        value.callee.receiver === undefined &&
+                        value.arguments.length === 1 &&
+                        !value.arguments[0]!.spread
+                            ? unview(value.arguments[0]!.value)
+                            : undefined;
+                    if (listed?.kind === "array") return expression(listed);
+                    // \`promise.then(onFulfilled)\` an await settles: the
+                    // promise runs in order, and the function literal, called
+                    // once with what it settles, once the await's operand
+                    // has run (\`reactions\`).
+                    const queue = reactions;
+                    const reaction =
+                        queue &&
+                        value.callee.kind === "intrinsic" &&
+                        value.callee.name === "Promise.prototype.then" &&
+                        value.arguments.length === 1 &&
+                        !value.arguments[0]!.spread
+                            ? unview(value.arguments[0]!.value)
+                            : undefined;
+                    const promise =
+                        value.callee.kind === "intrinsic"
+                            ? value.callee.receiver
+                            : undefined;
+                    if (queue && reaction?.kind === "closure" && promise) {
+                        const settled = expression(promise, true);
+                        queue.push(() =>
+                            follow(
+                                reaction.function,
+                                [promise],
+                                [settled],
+                                value.node,
+                            ),
+                        );
+                        return undefined;
+                    }
                     // The entry wrapper a realm program keeps asynchronous,
-                    // `main().catch(handler)`: `main` runs in order, the
-                    // handler out of order.
+                    // `main().catch(handler)`: `main` runs in order, its
+                    // parameters bound to its arguments, the handler out of
+                    // order.
                     const caught =
                         value.callee.kind === "intrinsic" &&
                         value.callee.name === "Promise.prototype.catch"
@@ -2599,7 +2968,14 @@ export function engineReach(
                         wrapper.callee.kind === "function" &&
                         wrapper.callee.function === facts.entryWrapper
                     ) {
-                        body(wrapper.callee.function);
+                        follow(
+                            wrapper.callee.function,
+                            wrapper.arguments.map((argument) => argument.value),
+                            wrapper.arguments.map((argument) =>
+                                expression(argument.value),
+                            ),
+                            wrapper.node,
+                        );
                         for (const argument of caught ? value.arguments : [])
                             reachUnordered(argument.value);
                         return undefined;
@@ -2635,8 +3011,12 @@ export function engineReach(
                     // A program function running engine operations, called
                     // here in the order the program runs: followed, its
                     // parameters bound to what its arguments reached, when
-                    // this is its one call; walked out of run order with
-                    // its other call sites otherwise.
+                    // this is its one call, or when its body runs an
+                    // operation that reaches no other way out of run order
+                    // (`needsRunOrder`) and each of its calls is one the
+                    // program runs in order (`followedCalls`): one walk per
+                    // call path. Walked out of run order with its other call
+                    // sites otherwise.
                     if (called && engineFunctions.running.has(called)) {
                         const fn = called;
                         const args = value.arguments.map((argument) => {
@@ -2647,16 +3027,19 @@ export function engineReach(
                                 );
                             return expression(argument.value);
                         });
-                        return calledOnce(fn)
-                            ? follow(
-                                  fn,
-                                  value.arguments.map(
-                                      (argument) => argument.value,
-                                  ),
-                                  args,
-                                  value.node,
-                              )
-                            : bindAtRunTime(fn, args);
+                        if (
+                            !calledOnce(fn) &&
+                            ((referenced.has(fn) && !calledDirectly.has(fn)) ||
+                                !needsRunOrder(fn.body))
+                        )
+                            return bindAtRunTime(fn, args);
+                        followedCalls.add(value);
+                        return follow(
+                            fn,
+                            value.arguments.map((argument) => argument.value),
+                            args,
+                            value.node,
+                        );
                     }
                     reachUnordered(value);
                     return undefined;
@@ -2665,7 +3048,13 @@ export function engineReach(
                     expression(argument.value),
                 );
                 const reached = operation(name, value, args);
-                atRunTime.set(value, reached);
+                // Walked on several paths (`walkIterations`, a function
+                // followed per call), what it made is each path's: a read
+                // out of run order knows none.
+                atRunTime.set(
+                    value,
+                    atRunTime.has(value) ? undefined : reached,
+                );
                 return reached;
             }
             // An array literal's elements run in order, once each.
@@ -2733,7 +3122,18 @@ export function engineReach(
                     return undefined;
                 }
                 const stored = expression(value.value);
-                if (value.target.kind === "property")
+                if (
+                    value.target.kind === "property" &&
+                    RECORDED_STORES.includes(value.target.name)
+                )
+                    recordedStore(
+                        value,
+                        value.target,
+                        expression(value.target.object),
+                        stored,
+                        true,
+                    );
+                else if (value.target.kind === "property")
                     store(
                         expression(value.target.object),
                         value.target.name,
@@ -2762,19 +3162,17 @@ export function engineReach(
         }).block(loop.body);
         return steps;
     };
-    let unrolledIterations = 0;
+    let walkedIterations = 0;
     /**
-     * A counted loop of generation steps, walked once per iteration with
-     * its counter at the iteration's value (`staticIndexLoopShape`), its
-     * count generation's: a literal start up by one to a bound generation
-     * knows, the counter written nowhere else, within the compilation's
-     * budget (`MAX_STATIC_ITERATIONS`). Every statement of its body is
-     * generation's, so the loop goes with them.
+     * A counted loop's shape (`staticIndexLoopShape`) where generation
+     * knows its count: a literal start up by one to a bound generation
+     * knows, the counter written nowhere else.
      */
-    const unroll = (loop: IrStatement & { kind: "loop" }): void => {
+    const countedLoop = (
+        loop: IrStatement & { kind: "loop" },
+    ): CountedLoop | undefined => {
         const test = loop.test && unview(loop.test);
-        const site = loop.test?.node ?? sourceFile;
-        const statement_ = site.parent;
+        const statement_ = loop.test?.node.parent;
         const shape =
             !loop.testAfter && statement_ && ts.isForStatement(statement_)
                 ? staticIndexLoopShape(moduleReferences.symbols, statement_)
@@ -2788,29 +3186,50 @@ export function engineReach(
                 : undefined;
         const symbol =
             shape && moduleReferences.symbols.valueSymbol(shape.indexBinding);
-        if (
-            !shape ||
-            !statement_ ||
-            !ts.isForStatement(statement_) ||
-            counter?.kind !== "local" ||
-            iterations === undefined ||
-            !symbol ||
-            counterWrite(checker, symbol, statement_.statement)
-        )
+        return shape &&
+            statement_ &&
+            ts.isForStatement(statement_) &&
+            counter?.kind === "local" &&
+            iterations !== undefined &&
+            symbol &&
+            !counterWrite(checker, symbol, statement_.statement)
+            ? { counter: counter.local, start: shape.start, iterations }
+            : undefined;
+    };
+    /**
+     * A counted loop walked once per iteration, in run order, its counter
+     * at the iteration's value, within the compilation's budget
+     * (`MAX_STATIC_ITERATIONS`).
+     */
+    const walkIterations = (
+        loop: IrStatement & { kind: "loop" },
+        counted: CountedLoop,
+    ): void => {
+        walkedIterations += counted.iterations;
+        if (walkedIterations > MAX_STATIC_ITERATIONS)
+            refuse(
+                loop.test?.node ?? sourceFile,
+                `The engine reach walks ${MAX_STATIC_ITERATIONS} static loop iterations at most.`,
+            );
+        for (let index = 0; index < counted.iterations; index++)
+            withUnrolledCounter(counted.counter, counted.start + index, () => {
+                for (const inner of loop.body.statements) statement(inner);
+            });
+    };
+    /**
+     * A counted loop of generation steps, walked once per iteration
+     * (`countedLoop`, `walkIterations`). Every statement of its body is
+     * generation's, so the loop goes with them.
+     */
+    const unroll = (loop: IrStatement & { kind: "loop" }): void => {
+        const site = loop.test?.node ?? sourceFile;
+        const counted = countedLoop(loop);
+        if (!counted)
             return refuse(
                 site,
                 "A loop of generation steps unrolls from a literal start up by one to a bound generation knows, its counter written nowhere else.",
             );
-        unrolledIterations += iterations;
-        if (unrolledIterations > MAX_STATIC_ITERATIONS)
-            refuse(
-                site,
-                `The loops of generation steps unroll ${MAX_STATIC_ITERATIONS} static iterations at most.`,
-            );
-        for (let index = 0; index < iterations; index++)
-            withUnrolledCounter(counter.local, shape.start + index, () => {
-                for (const inner of loop.body.statements) statement(inner);
-            });
+        walkIterations(loop, counted);
         if (
             !loop.body.statements.every(
                 (inner) =>
@@ -2822,6 +3241,33 @@ export function engineReach(
                 "A loop mixing generation steps and run-time code is not reached yet.",
             );
         unrolled.add(loop);
+    };
+    /**
+     * A loop whose body runs an engine operation that reaches no other way
+     * out of run order (`needsRunOrder`), counted (`countedLoop`) and
+     * left by no jump: walked once per iteration, the loop kept, each
+     * spelling the walk prepares the same on every iteration
+     * (`PathSpellings`). Whether it was; any other loop is walked out of
+     * run order.
+     */
+    const iterate = (loop: IrStatement & { kind: "loop" }): boolean => {
+        if (!needsRunOrder(loop.body)) return false;
+        let jumps = false;
+        walker(
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "break" ||
+                    statement.kind === "continue" ||
+                    statement.kind === "return"
+                )
+                    jumps = true;
+            },
+        ).block(loop.body);
+        const counted = jumps ? undefined : countedLoop(loop);
+        if (!counted) return false;
+        walkIterations(loop, counted);
+        return true;
     };
     /** What `recordDeterministicRandomArrow` reads of the program. */
     const randomContext = {
@@ -2940,7 +3386,22 @@ export function engineReach(
         else if (each.kind === "loop" && unrollable(each)) unroll(each);
         else if (each.kind === "return")
             return { returned: each.value && expression(each.value) };
-        else reachUnordered({ statements: [each] });
+        // A `try` without a handler runs its block in order, then its
+        // finalizer, a `return` of the block included; a handler runs only
+        // when something throws, which run order does not walk.
+        else if (each.kind === "try" && !each.handler) {
+            let result: { returned: Reached | undefined } | undefined;
+            for (const inner of each.body.statements) {
+                result = statement(inner);
+                if (result) break;
+            }
+            for (const inner of each.finalizer?.statements ?? []) {
+                const finished = statement(inner);
+                if (finished) return finished;
+            }
+            return result;
+        } else if (each.kind !== "loop" || !iterate(each))
+            reachUnordered({ statements: [each] });
         return undefined;
     };
     /** A function's body in run order; what its last statement, a `return`, returns. */
@@ -2961,6 +3422,8 @@ export function engineReach(
     };
     const followed = new Set<IrFunction>();
     const following = new Set<IrFunction>();
+    /** The calls of program functions the reach followed in run order. */
+    const followedCalls = new Set<IrExpression>();
     /**
      * A function called once in run order, walked at its call: each
      * parameter bound to what its argument reached (`passed`, `args`). A
@@ -3039,7 +3502,8 @@ export function engineReach(
         for (const [index, parameter] of operation.parameters.entries()) {
             if (
                 parameter.kind !== "frame-callback" &&
-                parameter.kind !== "callback"
+                parameter.kind !== "callback" &&
+                parameter.kind !== "event-callback"
             )
                 continue;
             const callback = argument(call, index);
@@ -3116,9 +3580,80 @@ export function engineReach(
      */
     const atRunTime = new Map<IrExpression, Reached | undefined>();
     /**
-     * An engine operation out of run order: one that records nothing per
-     * call (`recordsNothingPerCall`, a mesh's `addToScene`) as in run
-     * order; a construction by a
+     * What run order bound a value to, read without reaching anything: a
+     * local's bound value, else its initializer's, else, for a `for...of`
+     * binding, an element of its iterable's (`elementOf`); a member of those.
+     */
+    const boundValue = (value: IrExpression): Reached | undefined => {
+        const read = unview(value);
+        if (read.kind === "property")
+            return member(boundValue(read.object), read.name);
+        if (read.kind !== "local") return undefined;
+        const bound = values.get(read.local);
+        if (bound || read.local.reassigned) return bound;
+        const initializer = localInitializer(read.local);
+        if (initializer) return boundValue(initializer);
+        const iterated = loopIterable(read.local);
+        return iterated && elementOf(boundValue(iterated));
+    };
+    /**
+     * How an engine operation reaches out of run order: `whole`, as in run
+     * order, where it records nothing per call (`recordsNothingPerCall`, a
+     * mesh's `addToScene`); `profile` where a factory with a runtime
+     * profile constructs (`constructAtRunTime`); undefined where it does
+     * not reach there.
+     */
+    const outOfOrderReach = (
+        name: string,
+        call: IrExpression,
+        operation: EngineOperation,
+    ): "whole" | "profile" | undefined => {
+        // A mesh added to a scene records nothing, nor does an entity of a
+        // glTF container whose entities are its root alone
+        // (`gltfEntitiesSoleRoot`); a light adds to the scene's lights,
+        // which run order counts.
+        const added = argument(call, 1);
+        const entity = added && boundValue(added);
+        if (
+            recordsNothingPerCall(operation) ||
+            (name === "addToScene" &&
+                added !== undefined &&
+                (pinnedHandleKind(added.type) === "mesh" ||
+                    (entity?.kind === "asset-entity" &&
+                        entity.asset !== undefined &&
+                        gltfEntitiesSoleRoot(gltf, call.node, entity.asset) ===
+                            true)))
+        )
+            return "whole";
+        return runtimeProfileConstructionIntrinsics.has(name)
+            ? "profile"
+            : undefined;
+    };
+    /**
+     * Whether a block runs, itself or through the program functions it
+     * calls, an engine operation that does not reach out of run order
+     * (`outOfOrderReach`): walked there, it would refuse.
+     */
+    const needsRunOrder = (
+        block: IrBlock,
+        seen = new Set<IrFunction>(),
+    ): boolean => {
+        let needs = false;
+        walker((value) => {
+            const name = engineCallName(value);
+            const reached = name !== undefined && engineOperation(name);
+            if (reached && !outOfOrderReach(name, value, reached)) needs = true;
+            const fn = name === undefined ? programCallee(value) : undefined;
+            if (fn && engineFunctions.running.has(fn) && !seen.has(fn)) {
+                seen.add(fn);
+                if (needsRunOrder(fn.body, seen)) needs = true;
+            }
+        }).block(block);
+        return needs;
+    };
+    /**
+     * An engine operation out of run order (`outOfOrderReach`): one that
+     * records nothing per call as in run order; a construction by a
      * factory with a runtime profile through the run-time consequences
      * both pipelines share (`constructAtRunTime`), a mesh drawing through
      * its profile (`runtimeMeshes`); any other refuses.
@@ -3142,16 +3677,10 @@ export function engineReach(
                     : [],
                 true,
             );
-        // A mesh added to a scene records nothing; a light adds to the
-        // scene's lights, which run order counts.
-        const added = argument(call, 1);
-        const addsMesh =
-            name === "addToScene" &&
-            added !== undefined &&
-            pinnedHandleKind(added.type) === "mesh";
+        const how = outOfOrderReach(name, call, reached);
         let value: Reached | undefined;
-        if (recordsNothingPerCall(reached) || addsMesh) value = reach();
-        else if (runtimeProfileConstructionIntrinsics.has(name)) {
+        if (how === "whole") value = reach();
+        else if (how === "profile") {
             value = constructAtRunTime(sceneManifest, reach, (made) =>
                 made?.kind === "mesh" ? made.sceneMeshIndex : undefined,
             );
@@ -3182,7 +3711,7 @@ export function engineReach(
             const iterable = loopIterable(read.local);
             return iterable
                 ? elementOf(runtimeValue(iterable))
-                : (values.get(read.local) ??
+                : (bound(read.local) ??
                       runtimeValue(localInitializer(read.local)));
         }
         if (read.kind === "property")
@@ -3251,8 +3780,7 @@ export function engineReach(
             });
         }
         // A store records as in run order, on what the reach knows of its
-        // object and value; a scene's camera, which run order settles,
-        // refuses.
+        // object and value (`recordedStore`).
         for (const stored of stores)
             reach(stored, () => {
                 if (
@@ -3260,78 +3788,106 @@ export function engineReach(
                     stored.target.kind !== "property"
                 )
                     return;
-                const owner = runtimeValue(stored.target.object);
-                // A record field that composes nothing, on a material whose
-                // type view proves its family (`materialTypeFamily`, the
-                // entry compiler's): one store at run time, nothing recorded.
-                const field = !owner && materialRecordField(stored.target.name);
-                if (
-                    field &&
-                    !MATERIAL_COMPOSITION_STORES.includes(stored.target.name) &&
-                    materialFieldHolds(
-                        field.family,
-                        materialTypeFamily(
-                            checker.getNonNullableType(
-                                stored.target.object.type,
-                            ),
-                        ),
-                    )
-                )
-                    return;
-                if (!owner || stored.target.name === "camera")
-                    refuse(
-                        stored.node,
-                        "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
-                    );
-                store(
-                    owner,
-                    stored.target.name,
+                recordedStore(
+                    stored,
+                    stored.target,
+                    runtimeValue(stored.target.object),
                     runtimeValue(stored.value),
-                    stored.node,
-                    stored.value,
-                    stored.operator === undefined,
+                    false,
                 );
             });
     };
     // The features the library operations the program calls need, and
     // each program function's callers.
     const callers = new Map<IrFunction, IrFunction[]>();
+    const callSites = new Map<IrFunction, IrExpression[]>();
     const referenced = new Set<IrFunction>();
+    const localReads = new Map<IrLocal, number>();
+    const calleeReads = new Map<IrLocal, IrExpression[]>();
+    const declaredWith = new Map<IrLocal, IrFunction>();
     const speedRatioStores: (IrExpression & { kind: "assign" })[] = [];
     for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (engineCallName(expression) === "createPropertyAnimationGroup")
-                propertyGroups = true;
-            if (
-                expression.kind === "assign" &&
-                expression.target.kind === "property" &&
-                expression.target.name === "speedRatio" &&
-                pinnedHandleKind(expression.target.object.type) ===
-                    "animation-group"
-            )
-                speedRatioStores.push(expression);
-            if (expression.kind === "closure")
-                referenced.add(expression.function);
-            if (
-                expression.kind === "call" &&
-                expression.callee.kind === "function"
-            )
-                callers.set(expression.callee.function, [
-                    ...(callers.get(expression.callee.function) ?? []),
-                    fn,
-                ]);
-            const name =
-                expression.kind === "call" &&
-                expression.callee.kind === "intrinsic"
-                    ? expression.callee.name
-                    : expression.kind === "global"
-                      ? expression.name
-                      : undefined;
-            for (const feature of (name !== undefined &&
-                INTRINSIC_FEATURES.get(name)) ||
-                [])
-                reachFeature(feature, expression.node);
-        });
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "local")
+                    localReads.set(
+                        expression.local,
+                        (localReads.get(expression.local) ?? 0) + 1,
+                    );
+                const callee =
+                    expression.kind === "call" &&
+                    expression.callee.kind === "value"
+                        ? unview(expression.callee.value)
+                        : undefined;
+                if (callee?.kind === "local")
+                    calleeReads.set(callee.local, [
+                        ...(calleeReads.get(callee.local) ?? []),
+                        expression,
+                    ]);
+                if (
+                    engineCallName(expression) ===
+                    "createPropertyAnimationGroup"
+                )
+                    propertyGroups = true;
+                if (
+                    expression.kind === "assign" &&
+                    expression.target.kind === "property" &&
+                    expression.target.name === "speedRatio" &&
+                    pinnedHandleKind(expression.target.object.type) ===
+                        "animation-group"
+                )
+                    speedRatioStores.push(expression);
+                if (expression.kind === "closure")
+                    referenced.add(expression.function);
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "function"
+                ) {
+                    callers.set(expression.callee.function, [
+                        ...(callers.get(expression.callee.function) ?? []),
+                        fn,
+                    ]);
+                    callSites.set(expression.callee.function, [
+                        ...(callSites.get(expression.callee.function) ?? []),
+                        expression,
+                    ]);
+                }
+                const name =
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic"
+                        ? expression.callee.name
+                        : expression.kind === "global"
+                          ? expression.name
+                          : undefined;
+                for (const feature of (name !== undefined &&
+                    INTRINSIC_FEATURES.get(name)) ||
+                    [])
+                    reachFeature(feature, expression.node);
+            },
+            (statement) => {
+                const initializer =
+                    statement.kind === "declare" && statement.initializer
+                        ? unview(statement.initializer)
+                        : undefined;
+                if (
+                    statement.kind === "declare" &&
+                    !statement.local.reassigned &&
+                    initializer?.kind === "closure"
+                )
+                    declaredWith.set(statement.local, initializer.function);
+            },
+        );
+    // A function a local never reassigned is declared with, every read of
+    // the local a call of it (`const plane = (...) => ...; plane(a);`):
+    // its calls are all direct, as a declared function's.
+    const calledDirectly = new Set<IrFunction>();
+    for (const [local, fn] of declaredWith) {
+        const sites = calleeReads.get(local) ?? [];
+        if (localReads.get(local) !== sites.length) continue;
+        calledDirectly.add(fn);
+        callSites.set(fn, sites);
+    }
     // A glTF group's speed ratio, wherever it is stored (the writer runs
     // at run time): a property group's is its manager's, which the reach
     // does not tell apart by its pinned type.
@@ -3367,6 +3923,21 @@ export function engineReach(
                 facts.entryWrapper?.declaration ?? sourceFile,
             );
     body(program.entry);
+    // A function followed per call path ran in order at each call it
+    // followed; one also called out of run order would reach that call
+    // through what run order recorded.
+    for (const fn of followed)
+        for (const call of calledOnce(fn) ? [] : (callSites.get(fn) ?? []))
+            if (!followedCalls.has(call))
+                refusalUnit(
+                    undefined,
+                    () =>
+                        refuse(
+                            call.node,
+                            "A function running engine operations that record per call, called in run order and out of it, is not reached yet.",
+                        ),
+                    () => undefined,
+                );
     // The functions run order did not follow, each after the callers
     // whose call sites bind its parameters.
     const deferred = new Set(
@@ -3704,6 +4275,7 @@ function billboardSystemOptions(
 function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
+    reads: boolean,
 ): {
     readonly name: string;
     readonly id: number;
@@ -3724,6 +4296,17 @@ function sceneShaderMaterial(
         if (!SHADER_MATERIAL_OPTIONS_REACHED.includes(field.name))
             fail(`createShaderMaterial's '${field.name}' is not reached yet.`);
         const knownPart = generationValue(part);
+        // The pin carries a name onto the material without reading it
+        // back: one generation does not know names the program by its
+        // position (`reachSceneShaderProgram`), its evaluation, which the
+        // prepared options drop, running no code (`reads`: the program's
+        // accessors).
+        if (
+            knownPart === UNKNOWN_AT_GENERATION &&
+            field.name === "name" &&
+            !hasEffects(part, reads)
+        )
+            continue;
         if (knownPart === UNKNOWN_AT_GENERATION)
             return refuse(
                 part.node,
@@ -3807,6 +4390,61 @@ function sceneShaderMaterial(
             return separator < 1 ? signature : signature.slice(0, separator);
         }),
     );
+    // Each sampler a name or a typed declaration, as the entry compiler
+    // reads them (`shaderSamplerSampleType`, `shaderSamplerViewDimension`).
+    const samplerList = knownList(known.samplers ?? []);
+    if (!samplerList)
+        return fail("createShaderMaterial's samplers are a list.");
+    const samplerDeclarations = samplerList.map(
+        (entry): CompiledShaderSampler => {
+            const declaration =
+                typeof entry === "string" ? { name: entry } : entry;
+            if (!isKnownRecord(declaration))
+                return fail(
+                    "Shader samplers must be names or declaration object literals.",
+                );
+            for (const key of Object.keys(declaration))
+                if (
+                    ![
+                        "name",
+                        "sampleType",
+                        "viewDimension",
+                        "comparison",
+                    ].includes(key)
+                )
+                    fail(
+                        `Shader sampler declaration does not support '${key}'.`,
+                    );
+            const { name, sampleType, viewDimension, comparison } = declaration;
+            if (typeof name !== "string")
+                return fail("Shader sampler declaration requires a name.");
+            if (
+                (sampleType !== undefined && typeof sampleType !== "string") ||
+                (viewDimension !== undefined &&
+                    typeof viewDimension !== "string") ||
+                (comparison !== undefined && typeof comparison !== "boolean")
+            )
+                return fail(
+                    "A shader sampler declaration's sampleType and viewDimension are strings, its comparison a boolean.",
+                );
+            reserveSamplerPair("sampler", name, generatedNames, fail);
+            return {
+                name,
+                sampleType:
+                    sampleType === undefined
+                        ? comparison
+                            ? "depth"
+                            : "float"
+                        : shaderSamplerSampleType(sampleType, fail),
+                viewDimension:
+                    viewDimension === undefined
+                        ? "2d"
+                        : shaderSamplerViewDimension(viewDimension, fail),
+                comparison: comparison ?? false,
+            };
+        },
+    );
+    checkShaderSamplerCount(samplerDeclarations.length, fail);
     const declaredDefines = known.defines ?? {};
     if (!isKnownRecord(declaredDefines))
         return fail("createShaderMaterial's defines are an object.");
@@ -3854,8 +4492,8 @@ function sceneShaderMaterial(
             attributes,
             uniforms,
             uniformDefaults,
-            samplers: [],
-            samplerDeclarations: [],
+            samplers: samplerDeclarations.map(({ name }) => name),
+            samplerDeclarations,
             storageBuffers: [],
             defines,
             needAlphaBlending,
@@ -3890,6 +4528,7 @@ const SHADER_MATERIAL_OPTIONS_REACHED: readonly string[] = [
     "fragmentSource",
     "attributes",
     "uniforms",
+    "samplers",
     "defines",
     "needAlphaBlending",
     "blendMode",

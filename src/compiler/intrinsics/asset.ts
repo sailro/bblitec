@@ -57,10 +57,12 @@ import {
     requireStableRetainedDescriptor,
 } from "../retained-descriptor.js";
 import {
+    declaresPunctualLights,
     externalGltfResourceUri,
     externalGltfResourceUris,
     gltfDocumentFromBytes,
 } from "../../gltf-document.js";
+import type { JsonObject } from "../../json-fields.js";
 import { pinnedGltfThinInstanceSelection } from "../../pinned-gltf-feature-selection.js";
 import {
     validateObjectProperties,
@@ -685,22 +687,62 @@ export function registerGltfContainer(
     if (!context.options.readAssetBytes) return identity;
     let instancing = gltfThinInstanceSelections.get(asset);
     if (instancing === undefined) {
-        const document = gltfDocumentFromBytes(
-            context.options.readAssetBytes(
-                context.assetPayloads.get(asset.source) ?? asset.source,
-                context.options.fileName,
-            ),
+        instancing = pinnedGltfThinInstanceSelection()(
+            gltfContainerDocument(context, call, asset),
         );
-        if (!document)
-            context.fail(
-                call,
-                `Cannot read the glTF document for '${asset.source}'.`,
-            );
-        instancing = pinnedGltfThinInstanceSelection()(document);
         gltfThinInstanceSelections.set(asset, instancing);
     }
     if (instancing) context.reachFeature("mesh:thin-instances", call);
     return identity;
+}
+
+/** A glTF container's document, read from its asset's bytes (its inline payload's). */
+function gltfContainerDocument(
+    context: GltfContainerContext,
+    call: ts.Node,
+    asset: CompileAsset,
+): JsonObject {
+    const read = context.options.readAssetBytes;
+    const document =
+        read &&
+        gltfDocumentFromBytes(
+            read(
+                context.assetPayloads.get(asset.source) ?? asset.source,
+                context.options.fileName,
+            ),
+        );
+    return (
+        document ??
+        context.fail(
+            call,
+            `Cannot read the glTF document for '${asset.source}'.`,
+        )
+    );
+}
+
+/** Per glTF asset, whether its container's entities are its root alone. */
+const gltfSoleRoots = new EmissionWeakMap<CompileAsset, boolean>();
+
+/**
+ * Whether a glTF container's entities are its synthetic root alone: its
+ * document declares no punctual lights (`declaresPunctualLights`), the
+ * loader's only appended entities. Undefined where generation reads no
+ * asset bytes.
+ */
+export function gltfEntitiesSoleRoot(
+    context: GltfContainerContext,
+    call: ts.Node,
+    asset: CompileAsset,
+): boolean | undefined {
+    if (!context.options.readAssetBytes) return undefined;
+    let sole = gltfSoleRoots.get(asset);
+    if (sole === undefined) {
+        sole = !declaresPunctualLights(
+            gltfContainerDocument(context, call, asset),
+        );
+        gltfSoleRoots.set(asset, sole);
+    }
+    return sole;
 }
 
 /** `loadGltf`'s value: the container load of `pathCpp` (a promise in a realm). */
