@@ -425,3 +425,17 @@ test("appends to the document's body, and spread nodes in order", () => {
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("ui:rml"));
 });
+
+test("queries every element a literal selector matches, as an array of them boxed", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const panel = document.createElement("div");
+    for (const card of document.querySelectorAll(".card")) card.remove();
+    console.log(panel.querySelectorAll("span").length);`),
+        { fileName: "dom-query-all.ts" },
+    );
+    for (const pattern of [
+        /bbl::ir::engine_array\(bbl::ui_query_elements\(\w+, \{\}, \{/,
+        /bbl::ir::engine_array\(bbl::ui_query_elements\(\w+, \w+panel, \{/,
+    ])
+        assert.match(cpp, pattern);
+});

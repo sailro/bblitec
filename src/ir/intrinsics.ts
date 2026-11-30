@@ -24,6 +24,7 @@ import {
     uiFindElementByIdCpp,
     uiMatchesElementCpp,
     uiQueryElementCpp,
+    uiQueryElementsCpp,
     uiRemoveChildCpp,
     uiRemoveCpp,
     uiSetAttributeCpp,
@@ -465,7 +466,23 @@ function uiRows(): [string, Speller][] {
             )})`,
             held: "value",
         });
+    /** Every element a query matches under `root`, as an array of them boxed. */
+    const queryAll =
+        (root: "document" | "receiver"): Speller =>
+        (call, spelling) => ({
+            cpp: `bbl::ir::engine_array(${uiQueryElementsCpp(
+                engine(spelling),
+                root === "document"
+                    ? "{}"
+                    : element(call.receiver, spelling, "A query's element"),
+                selectors(call, spelling),
+            )})`,
+            held: "value",
+        });
     return [
+        ["document.querySelectorAll", queryAll("document")],
+        ["Document.prototype.querySelectorAll", queryAll("document")],
+        ["ParentNode.prototype.querySelectorAll", queryAll("receiver")],
         [
             "ChildNode.prototype.remove",
             (call, spelling) => {
