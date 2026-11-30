@@ -11,7 +11,11 @@ import type {
     IrProgram,
     IrStatement,
 } from "./model.js";
-import { walkFunction, walker } from "./walk.js";
+import { rewriteFunction, walkFunction, walker } from "./walk.js";
+import {
+    foldedSearchParamGet,
+    foldedSearchParamHas,
+} from "../compiler/search-params.js";
 import { refuse, refusalUnit } from "./refusal.js";
 
 /**
@@ -63,6 +67,7 @@ export interface EngineFacts {
 export function engineStage(
     program: IrProgram,
     checker: ts.TypeChecker,
+    search?: string,
 ): EngineFacts {
     let engine = false;
     for (const fn of program.functions)
@@ -78,6 +83,7 @@ export function engineStage(
             erasedBrowser: [],
             engineLocal: undefined,
         };
+    if (search !== undefined) foldPageSearch(program, search);
     // A top-level await settles in the entry itself.
     const topLevel = program.entry.async
         ? (settleAwaits(program.entry, checker) ?? [])
@@ -85,6 +91,7 @@ export function engineStage(
     const wrapper = settleEntryWrapper(program, checker);
     recordLocalInitializers(program);
     foldShaderSources(program);
+    foldQueries(program);
     const realm = program.functions.some((fn) => fn.async);
     return {
         engine,
@@ -295,6 +302,19 @@ export function generationValue(
                     return UNKNOWN_AT_GENERATION;
             }
         }
+        case "logical": {
+            const left = generationValue(expression.left);
+            if (left === UNKNOWN_AT_GENERATION) return left;
+            const takesRight =
+                expression.operator === "||"
+                    ? !left
+                    : expression.operator === "&&"
+                      ? Boolean(left)
+                      : left === null || left === undefined;
+            return takesRight ? generationValue(expression.right) : left;
+        }
+        case "call":
+            return generationCall(expression);
         case "array": {
             const elements: GenerationValue[] = [];
             for (const element of expression.elements) {
@@ -321,6 +341,145 @@ export function generationValue(
         default:
             return UNKNOWN_AT_GENERATION;
     }
+}
+
+/**
+ * A library call generation answers, as the entry compiler's browser
+ * evaluation does: `parseFloat` of a known string, and a read of a query
+ * a `URLSearchParams` built from a known text holds (search-params.ts).
+ */
+function generationCall(
+    call: IrExpression & { kind: "call" },
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (
+        call.callee.kind !== "intrinsic" ||
+        call.arguments.some((argument) => argument.spread)
+    )
+        return UNKNOWN_AT_GENERATION;
+    const values = call.arguments.map((argument) =>
+        generationValue(argument.value),
+    );
+    const [first, second] = values;
+    switch (call.callee.name) {
+        case "parseFloat":
+            return values.length === 1 && typeof first === "string"
+                ? parseFloat(first)
+                : UNKNOWN_AT_GENERATION;
+        case "URLSearchParams.prototype.get":
+        case "URLSearchParams.prototype.has": {
+            const query =
+                call.callee.receiver && generationQuery(call.callee.receiver);
+            if (query === undefined || typeof first !== "string")
+                return UNKNOWN_AT_GENERATION;
+            if (call.callee.name.endsWith(".get"))
+                return values.length === 1
+                    ? foldedSearchParamGet(query, first)
+                    : UNKNOWN_AT_GENERATION;
+            return values.length === 1
+                ? foldedSearchParamHas(query, first)
+                : values.length === 2 && typeof second === "string"
+                  ? foldedSearchParamHas(query, first, second)
+                  : UNKNOWN_AT_GENERATION;
+        }
+        default:
+            return UNKNOWN_AT_GENERATION;
+    }
+}
+
+/**
+ * The text of the query a value is at generation: a `URLSearchParams`
+ * built from a known string, or held by a local never reassigned.
+ */
+function generationQuery(expression: IrExpression): string | undefined {
+    const read = unview(expression);
+    const query =
+        read.kind === "local" ? localInitializers.get(read.local) : read;
+    const built = query && unview(query);
+    if (
+        built?.kind !== "new-intrinsic" ||
+        built.name !== "URLSearchParams" ||
+        built.arguments.length > 1 ||
+        built.arguments.some((argument) => argument.spread)
+    )
+        return undefined;
+    const [text] = built.arguments;
+    if (!text) return "";
+    const value = generationValue(text.value);
+    return typeof value === "string" ? value : undefined;
+}
+
+/** Whether an expression reads a query object (`params.get(key)`). */
+function readsQuery(expression: IrExpression): boolean {
+    let reads = false;
+    walker((value) => {
+        if (
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name.startsWith("URLSearchParams.prototype.")
+        )
+            reads = true;
+    }).expression(expression);
+    return reads;
+}
+
+/**
+ * Reads the page's search (`location.search`) as the value generation
+ * knows (the deployment's, `deploymentLocation`), as the entry compiler
+ * folds it.
+ */
+function foldPageSearch(program: IrProgram, search: string): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) =>
+            expression.kind === "global" &&
+            expression.name === "location.search"
+                ? {
+                      node: expression.node,
+                      type: expression.type,
+                      kind: "constant",
+                      value: search,
+                  }
+                : undefined,
+        );
+}
+
+/**
+ * Declares the value a read of a query object built from a known text
+ * has at generation, as the entry compiler folds it, then erases the query
+ * objects nothing reads any more: building one runs no code.
+ */
+function foldQueries(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (
+                statement.kind !== "declare" ||
+                !statement.initializer ||
+                !readsQuery(statement.initializer)
+            )
+                return undefined;
+            const value = generationValue(statement.initializer);
+            return value === UNKNOWN_AT_GENERATION ||
+                (typeof value === "object" && value !== null)
+                ? undefined
+                : {
+                      ...statement,
+                      initializer: {
+                          node: statement.initializer.node,
+                          type: statement.initializer.type,
+                          kind: "constant",
+                          value,
+                      },
+                  };
+        });
+    const reads = localReads(program);
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) =>
+            statement.kind === "declare" &&
+            statement.initializer &&
+            !reads.has(statement.local) &&
+            generationQuery(statement.initializer) !== undefined
+                ? null
+                : undefined,
+        );
 }
 
 /** The pinned export an engine call calls (`createSphere`), or undefined for any other expression. */

@@ -408,6 +408,7 @@ window.setTimeout(() => console.log("ran"), 0);
     return t.test("runs natively", { skip: !native }, () => {
         runGeneratedProgram(native!, "ir-browser/window-timers", cpp, {
             expectedOutput: "ran\n",
+            flags: OBSERVE_CONSOLE_FLAGS,
         });
     });
 });
@@ -440,4 +441,37 @@ test("queries every element a literal selector matches, as an array of them boxe
         /bbl::ir::engine_array\(bbl::ui_query_elements\(\w+, \w+panel, \{/,
     ])
         assert.match(cpp, pattern);
+});
+
+test("folds the page's query at generation in the engine stage, as the entry compiler does", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const params = new URLSearchParams(window.location.search);
+    const shouldFreeze = params.has("freeze");
+    const seekTimeParam = parseFloat(params.get("seekTime") || "");
+    const missing = params.get("missing");
+    const literal = new URLSearchParams("a=1").get("a");
+    console.log(shouldFreeze, seekTimeParam, missing, literal);`),
+        { fileName: "search-fold.ts", search: "?seekTime=1.5&freeze" },
+    );
+    // The reads are their values, the query objects never built.
+    assert.doesNotMatch(cpp, /SearchParams/);
+    for (const pattern of [
+        /bool \w+shouldFreeze = true;/,
+        /double \w+seekTimeParam = 1\.5;/,
+        /\w+missing = bbl::ir::Value\(bbl::js::Null\{\}\);/,
+        /\w+literal = [^;]*"1"/,
+    ])
+        assert.match(cpp, pattern);
+    // A query object read otherwise is built at run time, which the IR
+    // does not spell yet.
+    assert.throws(
+        () =>
+            compileIrSource(
+                engineProgram(`    const params = new URLSearchParams(location.search);
+    console.log(params.toString());`),
+                { fileName: "search-runtime.ts", search: "?a=1" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal && /URLSearchParams/.test(error.message),
+    );
 });
