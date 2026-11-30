@@ -43,10 +43,18 @@ export function tableEntry(
     key: string,
     node: ts.Node,
 ): string {
+    return tableEntryOr(option, key, (message) => context.fail(node, message));
+}
+
+/** A string's entry, or the option's refusal through `fail`. */
+export function tableEntryOr(
+    option: TableOption,
+    key: string,
+    fail: (message: string) => never,
+): string {
     return Object.prototype.hasOwnProperty.call(option.table, key)
         ? option.table[key]!
-        : context.fail(
-              node,
+        : fail(
               typeof option.refusal === "string"
                   ? option.refusal
                   : option.refusal(key),
