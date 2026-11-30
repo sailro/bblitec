@@ -1079,7 +1079,7 @@ export function reachLedgerProgram(
  * avoids repeating their AST composition before structural registration.
  */
 export function reachFoldedShaderProgram(
-    context: ShaderMaterialContext,
+    context: Pick<ShaderMaterialContext, "sceneManifest" | "fail">,
     node: ts.Node,
     name: string,
     family: string,

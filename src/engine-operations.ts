@@ -1657,6 +1657,19 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * The pin's grid, a ShaderMaterial generation folds from its options
+     * (`reachFoldedGridMaterial`): the engine reach spells its creation
+     * and its uniform writes whole (`gridUniformWritesCpp`).
+     */
+    createGridMaterial: {
+        features: ["material:shader", "renderer:scene"],
+        parameters: [{ kind: "prepared" }],
+        required: 0,
+        spell: (_engine, [creation]) => creation ?? "",
+        result: "material",
+        synchronous: true,
+    },
+    /**
      * An image skybox: its six faces from a base URL and an extension
      * (`imageSkyboxFacesCpp`, the engine reach's to prepare, the extension
      * with them), its size the pin's 100 where omitted.

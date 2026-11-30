@@ -153,6 +153,14 @@ import {
 import { keepsShaderCreations } from "../compiler/shader-derivations.js";
 import { shaderVariantFacts } from "../compiler/values/model.js";
 import {
+    booleanOptions,
+    GRID_MATERIAL_OPTIONS_REFUSAL,
+    numberOptions,
+    reachFoldedGridMaterial,
+    tripleOptions,
+} from "../compiler/grid-material.js";
+import { gridUniformWritesCpp } from "../compiler/intrinsics/material.js";
+import {
     blendModeCpp,
     pinnedDefaultBlendCpp,
     spriteDepthMode,
@@ -1675,6 +1683,41 @@ export function engineReach(
                     ),
                 );
                 return { kind: "texture", storage: "file" };
+            }
+            // The pin's grid, folded from options generation knows.
+            case "createGridMaterial": {
+                const options = argument(call, 0);
+                const slot = sceneManifest.recordSceneMaterialSlot();
+                const grid = reachFoldedGridMaterial(
+                    { sceneManifest, fail: refuse },
+                    call.node,
+                    options ? gridOptions(options) : {},
+                );
+                preparedCalls.set(call, (engine) => {
+                    const creation = sceneMaterialCreationCpp(
+                        engine,
+                        slot,
+                        shaderMaterialCreationCpp(engine, `${grid.id}u`, false),
+                        atRunTime,
+                    );
+                    const writes = gridUniformWritesCpp(
+                        engine,
+                        "material",
+                        grid,
+                    );
+                    return writes.length === 0
+                        ? creation
+                        : `[&]() { const auto material = ${creation}; ${writes.map((write) => `${write};`).join(" ")} return material; }()`;
+                });
+                return {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        ...shaderVariantFacts([grid.name]),
+                        ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
+                    },
+                };
             }
             // A container's variant, folded to one selection for the whole
             // run (`selectGltfVariant`); the call is erased.
@@ -3556,6 +3599,47 @@ function engineOptions(options: IrExpression): {
                 : {}),
         },
     };
+}
+
+/**
+ * `createGridMaterial`'s options, an object literal of values generation
+ * knows, as the pinned factory takes them: its name, its numbers, its
+ * flags and its three-lane values (`reachGridMaterial`'s).
+ */
+function gridOptions(options: IrExpression): Record<string, unknown> {
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "createGridMaterial's options are an object literal here.",
+        );
+    const read: Record<string, unknown> = {};
+    for (const field of object.layout.fields) {
+        const at = objectField(options, field.name);
+        const value = at ? generationValue(at) : undefined;
+        const site = at?.node ?? options.node;
+        const kind =
+            field.name === "name"
+                ? "string"
+                : (numberOptions as readonly string[]).includes(field.name)
+                  ? "number"
+                  : (booleanOptions as readonly string[]).includes(field.name)
+                    ? "boolean"
+                    : (tripleOptions as readonly string[]).includes(field.name)
+                      ? "triple"
+                      : refuse(options.node, GRID_MATERIAL_OPTIONS_REFUSAL);
+        const lanes =
+            kind === "triple" && value !== UNKNOWN_AT_GENERATION
+                ? numberLanes(value, 3)
+                : undefined;
+        if (kind === "triple" ? !lanes : typeof value !== kind)
+            refuse(
+                site,
+                `GridMaterial option '${field.name}' is a ${kind === "triple" ? "three-number array" : kind} generation knows here.`,
+            );
+        read[field.name] = lanes ?? value;
+    }
+    return read;
 }
 
 /** A prepared call's operand `index` as emission spells it; a call that passes none refuses. */

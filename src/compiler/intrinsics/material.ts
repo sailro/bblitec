@@ -72,6 +72,7 @@ import type {
 } from "../types.js";
 import { recordAt } from "../record-access.js";
 import { sceneMaterialCreationCpp } from "../runtime-construction.js";
+import type { ReachedGridMaterial } from "../grid-material.js";
 import {
     pbrMaterialOptionsCpp,
     pbrMaterialSettings,
@@ -827,6 +828,22 @@ function compileEnableSceneTransmission(
     };
 }
 
+/**
+ * A grid material's typed uniforms, each the value the factory computed
+ * and the material normalized to float32, written at its offset.
+ */
+export function gridUniformWritesCpp(
+    engine: string,
+    material: string,
+    grid: ReachedGridMaterial,
+): string[] {
+    return grid.uniforms.map(
+        (uniform) =>
+            `bbl::set_shader_uniform_value(${engine}, ${material}, ` +
+            `${uniform.offset}u, ${uniform.values.map(float32Literal).join(", ")})`,
+    );
+}
+
 function compileCreateGridMaterial(
     context: MaterialIntrinsicContext,
     call: ts.CallExpression,
@@ -857,16 +874,8 @@ function compileCreateGridMaterial(
             runtimeProfile,
         ),
     });
-    // Each typed uniform carries the value the factory computed and the
-    // material normalized to float32.
-    for (const uniform of grid.uniforms) {
-        context.emit({
-            kind: "expression",
-            code:
-                `bbl::set_shader_uniform_value(${engine}, ${material}, ` +
-                `${uniform.offset}u, ${uniform.values.map(float32Literal).join(", ")});`,
-        });
-    }
+    for (const write of gridUniformWritesCpp(engine, material, grid))
+        context.emit({ kind: "expression", code: `${write};` });
     return {
         kind: "material",
         cpp: material,

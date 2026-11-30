@@ -1439,6 +1439,31 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /_tasks|_config/);
 });
 
+test("folds a grid material from its options through the entry compiler's grid factory", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createGridMaterial, createGround, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const ground = createGround(engine, { width: 4, height: 4 });
+    ground.material = createGridMaterial({ gridRatio: 0.5, mainColor: [0, 0, 0], antialias: true });
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "grid.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_shader_material\(\w+, \d+u\).*bbl::set_shader_uniform_value\(/s,
+    );
+    assert.ok(manifest.features.includes("material:shader"));
+});
+
 test("reaches an image skybox's faces and a glTF variant selection through the entry compiler's owners", () => {
     const skybox = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, loadSkybox, registerScene, startEngine } from "babylon-lite";

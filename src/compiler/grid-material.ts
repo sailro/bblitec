@@ -35,20 +35,24 @@ export interface ReachedGridMaterial {
 }
 
 /** The option keys whose values are numbers, booleans and triples. */
-const numberOptions = [
+export const numberOptions = [
     "gridRatio",
     "majorUnitFrequency",
     "minorUnitVisibility",
     "opacity",
     "visibility",
 ] as const;
-const booleanOptions = [
+export const booleanOptions = [
     "antialias",
     "preMultiplyAlpha",
     "useMaxLine",
     "backFaceCulling",
 ] as const;
-const tripleOptions = ["mainColor", "lineColor", "gridOffset"] as const;
+export const tripleOptions = ["mainColor", "lineColor", "gridOffset"] as const;
+
+/** A grid options bag naming another option. */
+export const GRID_MATERIAL_OPTIONS_REFUSAL =
+    "Grid material options fold at generation: name, colors, spacing, offset, line frequency and visibility, opacity, antialiasing, premultiplication, max-line composition, visibility and culling, each static; an opacity texture is not supported.";
 
 /**
  * The scene's options object, evaluated at generation. The factory builds
@@ -65,7 +69,7 @@ function staticGridOptions(
         context,
         object,
         ["name", ...numberOptions, ...booleanOptions, ...tripleOptions],
-        "Grid material options fold at generation: name, colors, spacing, offset, line frequency and visibility, opacity, antialiasing, premultiplication, max-line composition, visibility and culling, each static; an opacity texture is not supported.",
+        GRID_MATERIAL_OPTIONS_REFUSAL,
     );
     const options: Record<string, unknown> = {};
     const name = context.objectProperty(object, "name");
@@ -255,9 +259,19 @@ export function reachGridMaterial(
     call: ts.CallExpression,
     optionsExpression: ts.Expression | undefined,
 ): ReachedGridMaterial {
-    const options = optionsExpression
-        ? staticGridOptions(context, optionsExpression)
-        : {};
+    return reachFoldedGridMaterial(
+        context,
+        call,
+        optionsExpression ? staticGridOptions(context, optionsExpression) : {},
+    );
+}
+
+/** The grid a `createGridMaterial` call built from its options, each one generation knows (`reachGridMaterial`). */
+export function reachFoldedGridMaterial(
+    context: Pick<ShaderMaterialContext, "sceneManifest" | "fail">,
+    call: ts.Node,
+    options: Record<string, unknown>,
+): ReachedGridMaterial {
     let folded: ReturnType<typeof foldGridMaterial>;
     try {
         folded = foldGridMaterial(options);
