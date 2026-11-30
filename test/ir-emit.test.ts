@@ -29,6 +29,7 @@ import type {
     IrStatement,
 } from "../src/ir/model.js";
 import {
+    OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
@@ -638,16 +639,14 @@ function nodeRun(source: string): {
                 },
             }).outputText,
             {
-                // Only what console.log prints is compared: the other
-                // methods write to stderr in Node.
-                console: {
-                    log: (...values: unknown[]) =>
-                        lines.push(format(...values)),
-                    error: () => undefined,
-                    warn: () => undefined,
-                    info: () => undefined,
-                    debug: () => undefined,
-                },
+                // What every console method prints, in order, as the
+                // fixtures observe it (`OBSERVE_CONSOLE_FLAGS`).
+                console: Object.fromEntries(
+                    ["log", "error", "warn", "info", "debug"].map((method) => [
+                        method,
+                        (...values: unknown[]) => lines.push(format(...values)),
+                    ]),
+                ),
                 exports: {},
             },
         );
@@ -676,11 +675,15 @@ function check(
             if (expected.uncaught === undefined) {
                 runGeneratedProgram(native!, `ir-emit/${name}`, cpp, {
                     expectedOutput: expected.stdout,
+                    flags: OBSERVE_CONSOLE_FLAGS,
                 });
                 return;
             }
             assert.throws(
-                () => runGeneratedProgram(native!, `ir-emit/${name}`, cpp),
+                () =>
+                    runGeneratedProgram(native!, `ir-emit/${name}`, cpp, {
+                        flags: OBSERVE_CONSOLE_FLAGS,
+                    }),
                 (error: Error) => {
                     assert.match(error.message, /exit 1 \(0x1\)/);
                     assert.ok(
@@ -1380,6 +1383,7 @@ try {
         () => {
             runGeneratedProgram(native!, "ir-emit/private-names", cpp, {
                 expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
             });
         },
     );
@@ -1462,6 +1466,7 @@ attempt("strict delete", () => strictDelete(object as { a?: number }));
         () => {
             runGeneratedProgram(native!, "ir-emit/frozen", cpp, {
                 expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
             });
         },
     );
@@ -1554,6 +1559,7 @@ console.log(order.join(", "));
         () => {
             runGeneratedProgram(native!, "ir-emit/completions", cpp, {
                 expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
             });
         },
     );
@@ -1591,6 +1597,7 @@ try {
         () => {
             runGeneratedProgram(native!, "ir-emit/regexps", cpp, {
                 expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
             });
         },
     );
@@ -1646,6 +1653,7 @@ console.log(stamp() > 1e12);
         () => {
             runGeneratedProgram(native!, "ir-emit/dates", cpp, {
                 expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
             });
         },
     );
@@ -1720,12 +1728,13 @@ try { inner.return(undefined); } catch (error) { console.log(error === failure);
         () => {
             runGeneratedProgram(native!, "ir-emit/generators", cpp, {
                 expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
             });
         },
     );
 });
 
-test("console methods other than log run their arguments and write nothing, as the entry compiler erases them", (t) => {
+test("console methods run their arguments, also called through a value", (t) => {
     const source = `
 let n = 0;
 function next(): number {
@@ -1742,16 +1751,34 @@ console.log(n);
 `;
     const { cpp } = compileIrSource(source, { fileName: "console-erased.ts" });
     const expected = nodeRun(source);
-    assert.equal(expected.stdout, "6\n");
+    assert.equal(expected.uncaught, undefined);
     return t.test(
         "generated C++ prints what Node prints",
         { skip: !native },
         () => {
             runGeneratedProgram(native!, "ir-emit/console-erased", cpp, {
                 expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
             });
         },
     );
+});
+
+test("a product build of a console program writes nothing, its arguments still run", (t) => {
+    const source = `
+let n = 0;
+console.log("written only where observed", ++n);
+const log = console.log;
+log(++n);
+if (n !== 2) throw new Error("arguments " + n);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "console-product.ts" });
+    assert.ok(!cpp.includes("BBL_IR_OBSERVE_CONSOLE"), cpp);
+    return t.test("runs natively", { skip: !native }, () => {
+        runGeneratedProgram(native!, "ir-emit/console-product", cpp, {
+            expectedOutput: "",
+        });
+    });
 });
 
 test("emission refuses what it does not spell at the IR node's site", () => {

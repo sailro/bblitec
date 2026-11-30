@@ -107,6 +107,9 @@ type Speller = (
 
 const infinity = "std::numeric_limits<double>::infinity()";
 
+/** The console methods programs call, also as function values: each is erased. */
+const CONSOLE_METHODS = ["log", "error", "warn", "info", "debug"] as const;
+
 /** The arguments, none spread, between `min` and `max` of them. */
 function plainArguments(
     call: IntrinsicCall,
@@ -1065,26 +1068,12 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     Speller
 >([
     ...mathRows(),
-    [
-        "console.log",
-        (call, spelling) => ({
-            cpp: `bbl::ir::console_log({${plainArguments(
-                call,
-                spelling,
-                0,
-                Number.POSITIVE_INFINITY,
-            )
-                .map((argument) => spelling.convert(argument, "value"))
-                .join(", ")}})`,
-            held: "void",
-        }),
-    ],
-    // The other console methods are browser instrumentation, which the
-    // entry compiler erases: their arguments run, and nothing is written.
-    ...["error", "warn", "info", "debug"].map((method): [string, Speller] => [
+    // Browser instrumentation, which the entry compiler erases: the
+    // arguments run, and nothing is written (`console_erased`).
+    ...CONSOLE_METHODS.map((method): [string, Speller] => [
         `console.${method}`,
         (call, spelling) => ({
-            cpp: `static_cast<void>(${spelling.array(spreadableArguments(call, spelling, 0))})`,
+            cpp: `bbl::ir::console_erased(${spelling.array(spreadableArguments(call, spelling, 0))})`,
             held: "void",
         }),
     ]),
@@ -1658,8 +1647,10 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
  */
 export const IR_GLOBAL_FUNCTIONS: ReadonlyMap<string, number | "variadic"> =
     new Map<string, number | "variadic">([
-        ["console.error", "variadic"],
-        ["console.warn", "variadic"],
+        ...CONSOLE_METHODS.map((method): [string, "variadic"] => [
+            `console.${method}`,
+            "variadic",
+        ]),
         ...[
             "Number",
             "Boolean",

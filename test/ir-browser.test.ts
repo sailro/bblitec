@@ -4,6 +4,7 @@ import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
 import { RefusalInventory } from "../src/ir/inventory.js";
 import { IrRefusal } from "../src/ir/refusal.js";
 import {
+    OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "./native-fixture.js";
@@ -28,6 +29,7 @@ console.log(start >= 0, end >= start, sum);
     return t.test("runs natively", { skip: !native }, () => {
         runGeneratedProgram(native!, "ir-browser/performance-now", cpp, {
             expectedOutput: "true true 499500\n",
+            flags: OBSERVE_CONSOLE_FLAGS,
         });
     });
 });

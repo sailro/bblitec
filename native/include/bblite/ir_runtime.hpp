@@ -4312,8 +4312,21 @@ namespace detail {
     return detail::format_value(context, value, 0);
 }
 
-/** `console.log(...values)`: strings as they are, every other value inspected, on stdout. */
-inline void console_log(std::initializer_list<Value> values) {
+// Test-only: a translation unit defining it as 1 observes console calls.
+#ifndef BBL_IR_OBSERVE_CONSOLE
+#define BBL_IR_OBSERVE_CONSOLE 0
+#endif
+
+/**
+ * A console method's call (`console.log(...values)`, `console.error`, ...):
+ * its arguments were evaluated, and nothing is written, as the browser
+ * erasure decides (docs/features.md). Only the IR test fixtures define
+ * `BBL_IR_OBSERVE_CONSOLE` as 1, and the compiler never emits it: their
+ * programs then print each call's line on stdout (strings as they are,
+ * every other value inspected), which a test compares with Node's.
+ */
+inline void console_erased([[maybe_unused]] const Array<Value>& values) {
+#if BBL_IR_OBSERVE_CONSOLE
     std::string line;
     bool first = true;
     for (const auto& value : values) {
@@ -4323,7 +4336,7 @@ inline void console_log(std::initializer_list<Value> values) {
                 if ((*text)[index] == '%' &&
                     std::string_view("sjdOoifc%").find((*text)[index + 1]) !=
                         std::string_view::npos)
-                    throw Unsupported("console.log format specifiers are not represented.");
+                    throw Unsupported("console format specifiers are not represented.");
         if (!first)
             line += ' ';
         first = false;
@@ -4331,6 +4344,7 @@ inline void console_log(std::initializer_list<Value> values) {
     }
     line += '\n';
     std::fwrite(line.data(), 1, line.size(), stdout);
+#endif
 }
 
 // ── exceptions ────────────────────────────────────────────────────────
