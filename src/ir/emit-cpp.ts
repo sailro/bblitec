@@ -763,6 +763,10 @@ class ProgramEmitter {
      */
     private engine(node: ts.Node, scope?: Scope): EngineEmission {
         const program = this.engineProgram;
+        // A realm program without an engine (a page): its engine objects are
+        // its document's, the window's.
+        if (program?.facts.realm && !program.facts.engine)
+            return this.engineSpelling(program, WINDOW_DOCUMENT_ENGINE_CPP);
         if (!program?.facts.engine)
             return refuseEngine(
                 node,
@@ -774,7 +778,14 @@ class ProgramEmitter {
                 node,
                 "An engine program without createEngine.",
             );
-        const engine = this.engineReference(local, scope);
+        return this.engineSpelling(program, this.engineReference(local, scope));
+    }
+
+    /** The engine spelling over `engine`, the C++ naming the engine there, made once. */
+    private engineSpelling(
+        program: EngineProgram,
+        engine: string,
+    ): EngineEmission {
         let spelling = this.engineSpellings.get(engine);
         if (!spelling) {
             spelling = program.emission(engine);

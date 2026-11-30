@@ -776,6 +776,34 @@ main().catch(console.error);
     );
 });
 
+test("runs a page without an engine as a realm program on the window's document", () => {
+    const result = compileIrSource(
+        `const panel = document.createElement("div");
+panel.textContent = "ready";
+document.body.append(panel);
+`,
+        { fileName: "page-no-engine.ts" },
+    );
+    const { cpp } = result;
+    // As the entry compiler's: a window application, no scene registered.
+    assert.match(cpp, /return bbl::pal::run_window_application\(/);
+    assert.ok(cpp.includes("bbl::ir::start_entry(&bbl_program::entry);"), cpp);
+    assert.ok(!cpp.includes("bbl_register_scene"), cpp);
+    assert.ok(!cpp.includes("stored_engine"), cpp);
+    assert.ok(
+        cpp.includes(
+            'bbl::ui_create_element(bbl::pal::window_document_engine(), "div")',
+        ),
+        cpp,
+    );
+    for (const feature of [
+        "platform:workers",
+        "platform:window",
+        "ui:rml",
+    ] as const)
+        assert.ok(result.manifest.features.includes(feature), feature);
+});
+
 test("finds a realm program's engine canvas as the entry compiler does", () => {
     const realm = (
         lookup: string,

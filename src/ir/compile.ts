@@ -257,7 +257,9 @@ function compileLowered(lowered: IrCompilation): CompileResult {
             const cpp = emitProgram(
                 lowered.ir,
                 lowered.storage,
-                lowered.facts.engine
+                // A realm program without an engine (a page) runs in the
+                // window application all the same, on its document.
+                lowered.facts.engine || lowered.facts.realm
                     ? engineProgram(lowered, features)
                     : undefined,
             );
@@ -379,20 +381,24 @@ function engineProgram(
                               workers: {
                                   namespace: undefined,
                                   declarations: "",
-                                  hasEngine: true,
+                                  hasEngine: lowered.facts.engine,
                               },
                           }
                         : {}),
                 }),
                 meshProfileFallbackCpp(includes),
-                "namespace bblscene {",
-                "",
-                registration.prototype,
-                "",
-                ...registration.lines,
-                "",
-                "}  // namespace bblscene",
-                "",
+                ...(lowered.facts.engine
+                    ? [
+                          "namespace bblscene {",
+                          "",
+                          registration.prototype,
+                          "",
+                          ...registration.lines,
+                          "",
+                          "}  // namespace bblscene",
+                          "",
+                      ]
+                    : []),
             ].join("\n"),
             // A realm application runs its entry as the window realm's
             // initialization, on the realm's loop.
