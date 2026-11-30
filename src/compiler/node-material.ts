@@ -27,6 +27,7 @@ import {
     argumentAt,
     stringLiteralText,
     unwrapExpression as unwrapLoaderExpression,
+    type SupportedFunction,
 } from "./syntax.js";
 import type {
     CompiledNodeMaterial,
@@ -229,6 +230,26 @@ export function compileBlockLoader(
                 "over pinned block emitter modules.",
         );
     }
+    return {
+        blockEmitters: closedSwitchBlockEmitters(
+            context.checker,
+            declaration,
+            (node, message) => context.fail(node, message),
+        ),
+    };
+}
+
+/**
+ * A closed switch block loader's emitters: one class-name parameter and
+ * one switch on it, each case returning one pinned `material/node/blocks`
+ * module's awaited `emitter` export, its default throwing. The entry
+ * compiler's and the IR's engine reach alike.
+ */
+export function closedSwitchBlockEmitters(
+    checker: ts.TypeChecker,
+    declaration: SupportedFunction,
+    fail: (node: ts.Node, message: string) => never,
+): NodeMaterialBlockEmitter[] {
     if (
         declaration.parameters.length !== 1 ||
         !ts.isIdentifier(declaration.parameters[0]!.name) ||
@@ -237,7 +258,7 @@ export function compileBlockLoader(
         declaration.body.statements.length !== 1 ||
         !ts.isSwitchStatement(declaration.body.statements[0]!)
     ) {
-        context.fail(
+        fail(
             declaration,
             "A node material blockLoader is one parameter and one closed " +
                 "switch statement.",
@@ -248,10 +269,10 @@ export function compileBlockLoader(
     const discriminant = unwrapLoaderExpression(statement.expression);
     if (
         !ts.isIdentifier(discriminant) ||
-        declaredSymbol(context.checker, discriminant) !==
-            declaredSymbol(context.checker, parameter)
+        declaredSymbol(checker, discriminant) !==
+            declaredSymbol(checker, parameter)
     ) {
-        context.fail(
+        fail(
             statement.expression,
             "A node material blockLoader switch must dispatch on its class " +
                 "name parameter.",
@@ -268,7 +289,7 @@ export function compileBlockLoader(
                 clause.statements.length !== 1 ||
                 !ts.isThrowStatement(clause.statements[0]!)
             ) {
-                context.fail(
+                fail(
                     clause,
                     "A node material blockLoader default arm must contain " +
                         "one throw statement.",
@@ -283,7 +304,7 @@ export function compileBlockLoader(
             !ts.isReturnStatement(clause.statements[0]!) ||
             !clause.statements[0].expression
         ) {
-            context.fail(
+            fail(
                 clause,
                 "Each node material blockLoader case must return one pinned " +
                     "block emitter.",
@@ -291,7 +312,7 @@ export function compileBlockLoader(
         }
         const className = clause.expression.text;
         if (classNames.has(className)) {
-            context.fail(
+            fail(
                 clause.expression,
                 `A node material blockLoader repeats '${className}'.`,
             );
@@ -305,7 +326,7 @@ export function compileBlockLoader(
             !ts.isPropertyAccessExpression(returned) ||
             returned.name.text !== "emitter"
         ) {
-            context.fail(
+            fail(
                 returned,
                 "A node material blockLoader case returns only a pinned " +
                     "material/node/blocks module's emitter export.",
@@ -313,7 +334,7 @@ export function compileBlockLoader(
         }
         const awaited = unwrapLoaderExpression(returned.expression);
         if (!ts.isAwaitExpression(awaited)) {
-            context.fail(
+            fail(
                 awaited,
                 "A node material blockLoader case must await its pinned " +
                     "block module import.",
@@ -328,7 +349,7 @@ export function compileBlockLoader(
                 : undefined;
         const specifier = specifierNode && stringLiteralText(specifierNode);
         if (specifierNode === undefined || specifier === undefined) {
-            context.fail(
+            fail(
                 imported,
                 "A node material blockLoader case must dynamically import " +
                     "one pinned block module.",
@@ -339,14 +360,14 @@ export function compileBlockLoader(
         );
         const module = prefix ? specifier.slice(prefix.length) : "";
         if (!/^material\/node\/blocks\/[a-z0-9][a-z0-9-]*\.js$/.test(module)) {
-            context.fail(
+            fail(
                 specifierNode,
                 "A node material blockLoader may import only the pinned " +
                     "material/node/blocks emitter modules.",
             );
         }
         if (!pinnedNodeBlockModuleInventory().has(module)) {
-            context.fail(
+            fail(
                 specifierNode,
                 `A node material blockLoader module '${specifier}' does ` +
                     "not exist in the pinned material/node/blocks inventory.",
@@ -355,20 +376,20 @@ export function compileBlockLoader(
         emitters.push({ className, module });
     }
     if (!hasRefusingDefault) {
-        context.fail(
+        fail(
             statement.caseBlock,
             "A node material blockLoader switch requires a refusing default " +
                 "arm.",
         );
     }
     if (emitters.length === 0) {
-        context.fail(
+        fail(
             statement.caseBlock,
             "A node material blockLoader switch must map at least one class " +
                 "to a pinned block emitter.",
         );
     }
-    return { blockEmitters: emitters };
+    return emitters;
 }
 
 /**

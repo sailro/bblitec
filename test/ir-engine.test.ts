@@ -1030,6 +1030,42 @@ main().catch(console.error);
     );
 });
 
+test("composes a node material's closed switch block loader, which no run spells", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+async function loadBlock(className: string): Promise<unknown> {
+    switch (className) {
+        case "InputBlock":
+            return (await import("babylon-lite/material/node/blocks/input-block.js")).emitter;
+        default:
+            throw new Error(className);
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, blockLoader: loadBlock });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-switch-loader.ts" },
+    );
+    assert.doesNotMatch(cpp, /loadBlock|input-block|create_realm_engine/);
+    assert.deepEqual(manifest.nodeMaterials?.[0]?.blockEmitters, [
+        {
+            className: "InputBlock",
+            module: "material/node/blocks/input-block.js",
+        },
+    ]);
+});
+
 test("holds an engine handle's type as the program's stored engine", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";

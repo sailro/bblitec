@@ -6,8 +6,9 @@ import {
     executedModuleReference,
     type ExecutedModuleReferenceContext,
 } from "../compiler/assets.js";
-import { unwrapExpression } from "../compiler/syntax.js";
+import { isSupportedFunction, unwrapExpression } from "../compiler/syntax.js";
 import {
+    closedSwitchBlockEmitters,
     registerNodeMaterial,
     selectedBlockEmitters,
 } from "../compiler/node-material.js";
@@ -600,9 +601,10 @@ export function engineReach(
     let engineCreation: EngineCreationOptions = {};
     /**
      * What generation consumes whole (a node-particle build or step, the
-     * Math.random seed of a bake): the statements holding them, the locals
-     * holding what they made and the loops unrolled for them, which the
-     * reach erases once it has walked the program.
+     * Math.random seed of a bake, a block loader's function): the
+     * statements holding them, the locals holding what they made and the
+     * loops unrolled for them, which the reach erases once it has walked
+     * the program.
      */
     const generated = new Set<IrExpression>();
     const generationLocals = new Set<IrLocal>();
@@ -1207,10 +1209,9 @@ export function engineReach(
      * A node material's graph from its options: an inline JSON string, or
      * the module export generation runs (`executedModuleReference`); its
      * `textures`, an object literal of Texture2D storage keyed by the
-     * binding names the graph reads them under; its `blockLoader`, a
-     * selection `createNodeMaterialBlockLoader` made, which generation
-     * consumes. The options the reach does not follow yet (shadow
-     * generators, a closed switch loader) refuse.
+     * binding names the graph reads them under; its `blockLoader`
+     * (`nodeBlockEmitters`), which generation consumes. The options the
+     * reach does not follow yet (shadow generators) refuse.
      */
     const nodeMaterialDocument = (
         bag: IrExpression | undefined,
@@ -1233,13 +1234,7 @@ export function engineReach(
             else if (field.name === "textures")
                 textureNames.push(...nodeMaterialTextureNames(value));
             else if (field.name === "blockLoader") {
-                const loader = runtimeValue(value);
-                if (loader?.kind !== "node-block-loader")
-                    refuse(
-                        value.node,
-                        "A node material's blockLoader is a selection createNodeMaterialBlockLoader made.",
-                    );
-                blockEmitters = loader.blockEmitters;
+                blockEmitters = nodeBlockEmitters(value);
                 consumedOptions.add(value);
             } else if (field.name === "hasInstances") {
                 const known = generationValue(value);
@@ -1288,6 +1283,30 @@ export function engineReach(
         return { kind: "module", ...reference, ...common };
     };
 
+    /**
+     * A node material's `blockLoader`: a selection
+     * `createNodeMaterialBlockLoader` made, or a program function that is a
+     * closed switch over pinned block modules (`closedSwitchBlockEmitters`).
+     */
+    const nodeBlockEmitters = (
+        loader: IrExpression,
+    ): NonNullable<CompiledNodeMaterial["blockEmitters"]> => {
+        const selection = runtimeValue(loader);
+        if (selection?.kind === "node-block-loader")
+            return selection.blockEmitters;
+        const declaration = callbackFunction(loader)?.declaration;
+        if (declaration && isSupportedFunction(declaration)) {
+            // The local a function declaration binds goes with it: only
+            // generation reads it (`eraseGenerated`).
+            const read = unview(loader);
+            if (read.kind === "local") generationLocals.add(read.local);
+            return closedSwitchBlockEmitters(checker, declaration, refuse);
+        }
+        return refuse(
+            loader.node,
+            "A node material's blockLoader is a selection createNodeMaterialBlockLoader made or a closed switch over pinned block modules.",
+        );
+    };
     /**
      * A node material's `textures`: an object literal's names, each a
      * texture held as Texture2D storage, as the entry compiler admits them;
@@ -3120,12 +3139,25 @@ export function engineReach(
                 }
                 return undefined;
             });
+        // A closure captures an erased local no more.
+        for (const fn of program.functions) {
+            const kept = fn.captures.filter(
+                (local) => !generationLocals.has(local),
+            );
+            fn.captures.splice(0, fn.captures.length, ...kept);
+        }
+        // A consumed option is read at generation only.
+        const inConsumedOptions = new Set<IrExpression>();
+        for (const option of consumedOptions)
+            walker((each) => {
+                inConsumedOptions.add(each);
+            }).expression(option);
         for (const fn of program.functions)
             walkFunction(fn, (value) => {
-                if (consumed(value))
+                if (consumed(value) && !inConsumedOptions.has(value))
                     refuse(
                         value.node,
-                        "A value a node-particle bake consumed is read at run time.",
+                        "A value generation consumed is read at run time.",
                     );
             });
         if (
