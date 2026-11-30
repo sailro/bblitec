@@ -1679,11 +1679,16 @@ class ProgramEmitter {
         return `bbl::js::Ref<bbl::ir::Binding<${this.heldType(this.localHeld(local), local.declaration)}>>`;
     }
 
-    /** A function's parameter list: its cells, its receiver, its parameters. */
+    /**
+     * A function's parameter list: its cells, its receiver, its parameters,
+     * each maybe unused: a read emission folds to what generation knows
+     * reads none of them.
+     */
     private parameterList(fn: IrFunction): string {
         return [
             ...this.cellCaptures(fn).map(
-                (local) => `${this.cellType(local)} ${this.localName(local)}`,
+                (local) =>
+                    `[[maybe_unused]] ${this.cellType(local)} ${this.localName(local)}`,
             ),
             ...(this.withSelf.has(fn)
                 ? ["[[maybe_unused]] const bbl::ir::Value& self"]
@@ -1851,7 +1856,8 @@ class ProgramEmitter {
         ];
         const parameters = [
             ...this.cellCaptures(fn).map(
-                (local) => `${this.cellType(local)} ${this.localName(local)}`,
+                (local) =>
+                    `[[maybe_unused]] ${this.cellType(local)} ${this.localName(local)}`,
             ),
             ...(this.withSelf.has(fn)
                 ? ["[[maybe_unused]] bbl::ir::Value self"]
