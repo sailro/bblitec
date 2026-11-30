@@ -29,8 +29,12 @@ import {
     type PositiveIntegerContext,
 } from "../option-helpers.js";
 import { knownCondition } from "../values/model.js";
-import { resolvedLineColor } from "../line-material.js";
+import {
+    resolvedLineColor,
+    type LineMaterialPermutation,
+} from "../line-material.js";
 import { floatLiteral } from "../../cpp-literals.js";
+import { ENGINE_OPERATIONS } from "../../engine-operations.js";
 
 export interface LineIntrinsicContext
     extends
@@ -73,7 +77,7 @@ const LINE_MATERIAL_OPTIONS = [
 const GEOMETRY_OPTIONS = ["name", "lines", "colors", "material"] as const;
 
 /** The options a reached `createLineSystem` may name. */
-const LINE_SYSTEM_OPTIONS = [
+export const LINE_SYSTEM_OPTIONS = [
     "name",
     "lines",
     "colors",
@@ -199,7 +203,7 @@ interface LineSystemShape {
     readonly points: boolean;
 }
 
-const LINE_SYSTEM_SHAPE: LineSystemShape = {
+export const LINE_SYSTEM_SHAPE: LineSystemShape = {
     options: LINE_SYSTEM_OPTIONS,
     supported:
         "Reached line systems support name, lines, colors, color, vertex alpha, thin instances and a material.",
@@ -292,37 +296,83 @@ function compileLineSystem(
         variantName,
         supplied ?? options,
     );
-    if (!permutation) {
-        context.fail(
-            supplied ?? options,
-            "A line system's material comes from createLineMaterial.",
-        );
-    }
-    if (permutation.useVertexColor !== (colors !== undefined)) {
-        // The pin throws this at load; the compiler knows both
-        // halves, so it refuses here instead.
-        context.fail(
-            supplied ?? options,
-            "createLineSystem requires material.useVertexColor to match the line color-buffer layout.",
-        );
-    }
+    checkLineSystemPermutation(permutation, colors !== undefined, (message) =>
+        context.fail(supplied ?? options, message),
+    );
     const sceneMeshIndex = context.sceneManifest.recordSceneMesh("from-data", {
         hasUv2: false,
         hasTangents: false,
         hasColors: colors !== undefined,
     });
-    reachLineFeatures(context, call);
-    context.reachFeature("mesh:from-data", call);
+    for (const feature of ENGINE_OPERATIONS.createLineSystem.features)
+        context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp:
-            `bbl::create_line_system(${engine.cpp}, ` +
-            `${context.cppString(meshName)}, ` +
-            `${lines.cpp}, ${colors?.cpp ?? "{}"}, ` +
-            `${materialCpp})`,
+        cpp: lineSystemCreationCpp(
+            engine.cpp,
+            context.cppString(meshName),
+            lines.cpp,
+            colors?.cpp,
+            materialCpp,
+        ),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
+}
+
+/** A line system's creation: its mesh name, its rows of points and of colours, and its material. */
+export function lineSystemCreationCpp(
+    engine: string,
+    name: string,
+    lines: string,
+    colors: string | undefined,
+    material: string,
+): string {
+    return `bbl::create_line_system(${engine}, ${name}, ${lines}, ${colors ?? "{}"}, ${material})`;
+}
+
+/**
+ * A line system's material variant checked against the colour layout of its
+ * geometry, as the pin checks it at load (the compiler knows both halves,
+ * so it refuses here instead): a line factory's program, its vertex colours
+ * where the geometry carries colours.
+ */
+export function checkLineSystemPermutation(
+    permutation: LineMaterialPermutation | undefined,
+    hasColors: boolean,
+    fail: (message: string) => never,
+): void {
+    if (!permutation)
+        fail("A line system's material comes from createLineMaterial.");
+    if (permutation.useVertexColor !== hasColors)
+        fail(
+            "createLineSystem requires material.useVertexColor to match the line color-buffer layout.",
+        );
+}
+
+/** A line material's thin-instance flags, as the pin requires them together. */
+export function checkLineThinInstanceFlags(
+    useThinInstances: boolean,
+    useThinInstanceColors: boolean,
+    fail: (message: string) => never,
+): void {
+    if (useThinInstanceColors && !useThinInstances)
+        fail(
+            "createLineMaterial requires useThinInstances when useThinInstanceColors is enabled.",
+        );
+}
+
+/** Rows of per-point values generation knows, as the nested C++ data the generated flatten reads. */
+export function lineRowsCpp(
+    type: "bbl::Vec3" | "bbl::Vec4",
+    rows: readonly (readonly (readonly number[])[])[],
+): string {
+    return `std::vector<std::vector<${type}>>{${rows
+        .map(
+            (row) =>
+                `{${row.map((lanes) => `${type}{${lanes.map(floatLiteral).join(", ")}}`).join(", ")}}`,
+        )
+        .join(", ")}}`;
 }
 
 /**
@@ -434,12 +484,11 @@ function lineMaterialFlags(
     };
     const useThinInstances = flag("useThinInstances", false);
     const useThinInstanceColors = flag("useThinInstanceColors", false);
-    if (useThinInstanceColors && !useThinInstances) {
-        context.fail(
-            options!,
-            "createLineMaterial requires useThinInstances when useThinInstanceColors is enabled.",
-        );
-    }
+    checkLineThinInstanceFlags(
+        useThinInstances,
+        useThinInstanceColors,
+        (message) => context.fail(options!, message),
+    );
     const colorExpression = options
         ? context.objectProperty(options, "color")
         : undefined;

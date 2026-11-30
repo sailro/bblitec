@@ -1657,6 +1657,67 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * A line system: its polylines flattened by the generated flatten into a
+     * mesh made from data, drawn by the line variant its flags settle; the
+     * engine reach spells it whole (`lineSystemCreationCpp`).
+     */
+    createLineSystem: {
+        features: [
+            "mesh:lines",
+            "material:shader",
+            "renderer:scene",
+            "mesh:from-data",
+        ],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [, creation]) => creation ?? "",
+        result: "mesh",
+        synchronous: true,
+    },
+    /**
+     * The pin's grid, a ShaderMaterial generation folds from its options
+     * (`reachFoldedGridMaterial`): the engine reach spells its creation
+     * and its uniform writes whole (`gridUniformWritesCpp`).
+     */
+    createGridMaterial: {
+        features: ["material:shader", "renderer:scene"],
+        parameters: [{ kind: "prepared" }],
+        required: 0,
+        spell: (_engine, [creation]) => creation ?? "",
+        result: "material",
+        synchronous: true,
+    },
+    /**
+     * An image skybox: its six faces from a base URL and an extension
+     * (`imageSkyboxFacesCpp`, the engine reach's to prepare, the extension
+     * with them), its size the pin's 100 where omitted.
+     */
+    loadSkybox: {
+        features: ["background:image-skybox"],
+        parameters: [
+            handle("scene"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [scene, faces, , size]) =>
+            `bbl::load_image_skybox(${scene}, ${faces}, ${size ?? "100.0"})`,
+        synchronous: true,
+    },
+    /**
+     * A glTF container's material variant, which generation folds to one
+     * selection for the whole run (`selectGltfVariant`): the engine reach
+     * erases the call, which spells nothing.
+     */
+    selectVariant: {
+        features: ["loader:gltf-variants"],
+        parameters: [handle("asset"), { kind: "absorbed" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    /**
      * The two renderables `loadEnvironment`'s deferred builder can push,
      * reached without it (src/material/pbr/background-dds-environment.ts);
      * its options are the engine reach's to prepare
@@ -2138,6 +2199,23 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [effect, data]) =>
             `bbl::set_effect_uniforms(${engine}, ${effect}, ${data})`,
+        synchronous: true,
+    },
+    /**
+     * Its binding a name or number generation knows (`effectBindingKeyCpp`,
+     * prepared); its texture held as Texture2D storage, whose solid or
+     * render-target facade the native setter binds as its source.
+     */
+    setEffectTexture: {
+        features: [],
+        parameters: [
+            handle("effect-wrapper"),
+            { kind: "prepared" },
+            handle("texture"),
+        ],
+        required: 3,
+        spell: (engine, [effect, key, texture]) =>
+            `bbl::set_effect_texture(${engine}, ${effect}, ${key}, ${texture})`,
         synchronous: true,
     },
     /** Its options a bag (`renderTaskOptionsFromBag`). */

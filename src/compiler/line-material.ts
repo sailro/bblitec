@@ -55,7 +55,7 @@ export interface LineMaterialPermutation {
 }
 
 export function reachLineMaterialProgram(
-    context: ShaderMaterialContext,
+    context: Pick<ShaderMaterialContext, "sceneManifest" | "fail">,
     node: ts.Node,
     options: ReachedLineMaterial,
 ): { name: string; id: number } {
@@ -85,7 +85,7 @@ export function reachLineMaterialProgram(
  * shader material the line factory did not build.
  */
 export function lineMaterialPermutation(
-    context: ShaderMaterialContext,
+    context: Pick<ShaderMaterialContext, "sceneManifest">,
     name: string,
     node: ts.Node,
 ): LineMaterialPermutation | undefined {

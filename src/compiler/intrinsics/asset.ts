@@ -1334,30 +1334,41 @@ function compileLoadSkybox(
     context.expectArgumentCount(call, 3, 4);
     const scene = context.compileValue(argumentAt(call, 0));
     context.expectKind(scene, "scene", argumentAt(call, 0));
-    const baseUrl = context.compileStringLiteral(argumentAt(call, 1));
-    const extension = context.compileStringLiteral(argumentAt(call, 2));
-    // Pinned loadCubeTexture face suffix order: layers 0-5.
-    const faceAssets = ["_px", "_nx", "_py", "_ny", "_pz", "_nz"].map(
-        (suffix) =>
-            context.assetRegistry.registerAsset(
-                `${baseUrl}${suffix}${extension}`,
-                "texture",
-            ),
+    const faces = imageSkyboxFacesCpp(
+        context.assetRegistry,
+        context.compileStringLiteral(argumentAt(call, 1)),
+        context.compileStringLiteral(argumentAt(call, 2)),
     );
     const size = call.arguments[3]
         ? context.compileNumber(call.arguments[3], "double")
-        : "100.0";
-    context.reachFeature("background:image-skybox", call);
+        : undefined;
+    const operation = ENGINE_OPERATIONS.loadSkybox;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::load_image_skybox(${scene.cpp}, ` +
-            `std::array<std::string, 6>{` +
-            faceAssets
-                .map((asset) => `${assetPathCpp(asset.output)}`)
-                .join(", ") +
-            `}, ${size})`,
+        cpp: operation.spell(scene.cpp, [scene.cpp, faces, undefined, size]),
     };
+}
+
+/**
+ * `loadSkybox`'s six faces, `<base><suffix><extension>` in the pinned
+ * `loadCubeTexture`'s layer order, each registered as the package's asset.
+ */
+export function imageSkyboxFacesCpp(
+    assetRegistry: Pick<AssetRegistry, "registerAsset">,
+    baseUrl: string,
+    extension: string,
+): string {
+    const faces = ["_px", "_nx", "_py", "_ny", "_pz", "_nz"].map((suffix) =>
+        assetPathCpp(
+            assetRegistry.registerAsset(
+                `${baseUrl}${suffix}${extension}`,
+                "texture",
+            ).output,
+        ),
+    );
+    return `std::array<std::string, 6>{${faces.join(", ")}}`;
 }
 
 function compileLoadEnvironment(

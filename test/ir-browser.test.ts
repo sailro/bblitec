@@ -175,11 +175,66 @@ test("writes an element's text and the string attributes it reflects through the
         assert.match(cpp, pattern);
 });
 
+test("lowers a created <style> element's sheet and an element's click listener as the entry compiler does", () => {
+    const page = (
+        body: string,
+    ) => `const sheet = document.createElement("style");
+${body}
+document.head.append(sheet);
+const button = document.createElement("button");
+button.className = "toggle";
+button.addEventListener("click", () => {
+    button.textContent = "pressed";
+});
+document.body.append(button);
+`;
+    const { cpp } = compileIrSource(
+        page(`sheet.textContent = \`.toggle { color: #102030; }\`;`),
+        { fileName: "dom-sheet.ts" },
+    );
+    for (const pattern of [
+        /bbl::ui_clear_style_rules\([\w:]+\(\), \w+sheet[^;]*\); bbl::ui_add_class_style\([\w:]+\(\), \w+sheet[^;]*, "toggle", "color:#102030;"\);/,
+        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", bbl::ir::listener_identity\(listener\), bbl::ir::event_listener<std::remove_cvref_t<const bbl::PlatformMouseEvent&>>\(listener\), false, false, /,
+    ])
+        assert.match(cpp, pattern);
+    for (const [body, message] of [
+        [
+            "sheet.textContent = String(Math.random());",
+            "A <style> element's text is a sheet generation knows here, stored whole.",
+        ],
+        [
+            "sheet.textContent = `.toggle { orphans: 2; }`;",
+            "Retained UI style property 'orphans' is not lowered",
+        ],
+    ] as const)
+        assert.throws(
+            () => compileIrSource(page(body), { fileName: "dom-sheet.ts" }),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.includes(message),
+            body,
+        );
+    assert.throws(
+        () =>
+            compileIrSource(
+                page("").replace(
+                    "() => {",
+                    "(event: MouseEvent) => { void event;",
+                ),
+                { fileName: "dom-sheet.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "A DOM listener other than a function the call creates, declaring no parameter, is not spelled yet.",
+            ),
+    );
+});
+
 test("refuses the element writes the entry compiler lowers by what it knows of the element", () => {
     for (const [body, message] of [
         [
             'document.createElement("style").textContent = "p {}";',
-            "A created <style> element is not spelled yet.",
+            "A created <style> element held other than in a local from its creation is not reached yet.",
         ],
         [
             'document.createElement("div").textContent = null;',
@@ -214,10 +269,13 @@ test("writes an element's style as the entry compiler's style rules write it", (
     box.style.borderTop = "solid 1px red";
     box.style.border = shade;
     box.style.background = "none";
-    box.style.background = shade;`),
+    box.style.background = shade;
+    box.style.filter = "brightness(0.5) drop-shadow(2px 2px red)";`),
         { fileName: "dom-style.ts" },
     );
     for (const pattern of [
+        // A known value the entry compiler audits, audited at generation.
+        /bbl::ui_set_style_property\(\w+, \w+box, "filter", std::string\("brightness\(0\.5\) drop-shadow\(2px 2px red\)"\)\);/,
         /bbl::ui_set_style_property\(\w+, \w+box, "color", std::string\("red"\)\);/,
         /bbl::ui_set_style_property\(\w+, \w+box, "opacity", \w+shade\);/,
         // A known border line, rewritten in RmlUi's width, style, color order.
@@ -237,8 +295,8 @@ test("refuses the style writes the entry compiler audits, packages or degrades",
             "The style property backdrop-filter, which the entry compiler accepts degraded, is not spelled yet.",
         ],
         [
-            'box.style.display = "grid";',
-            "A known value of the style property display, which the entry compiler audits at generation, is not spelled yet.",
+            'box.style.filter = "url(#glow)";',
+            "Retained UI style property 'filter' is not lowered",
         ],
         [
             'box.style.borderImage = "url(a.png) 30";',
@@ -258,7 +316,7 @@ test("refuses the style writes the entry compiler audits, packages or degrades",
                     { fileName: "dom-style-refusals.ts" },
                 ),
             (error: unknown) =>
-                error instanceof IrRefusal && error.message.endsWith(message),
+                error instanceof IrRefusal && error.message.includes(message),
             body,
         );
 });

@@ -177,7 +177,7 @@ const DOM_LISTENER_FAMILIES = {
     },
 } as const;
 
-type DomListenerFamily = keyof typeof DOM_LISTENER_FAMILIES;
+export type DomListenerFamily = keyof typeof DOM_LISTENER_FAMILIES;
 type NamedDomListenerFamily = Exclude<DomListenerFamily, "custom">;
 
 /** The families with names, in the order they claim a type. */
@@ -251,7 +251,32 @@ export function isCustomDomEventName(type: string): boolean {
 }
 
 /** The shared dispatch family a DOM event name joins, if any. */
-function domListenerFamily(type: string): DomListenerFamily | undefined {
+/** The C++ type of the event a family's listener takes (`const bbl::PlatformMouseEvent&`). */
+export function domListenerEventCpp(family: DomListenerFamily): string {
+    return DOM_LISTENER_FAMILIES[family].event.cppType;
+}
+
+/**
+ * A listener's native addition to a family (`bbl::on_dom_<family>`):
+ * `prefix` its engine, target and type, then its identity, its callback,
+ * its options and, under a signal, its lease (`listenerAddition`).
+ */
+export function domListenerOnCpp(
+    family: DomListenerFamily,
+    prefix: string,
+    identity: string,
+    listener: string,
+    options: Pick<ListenerOptions, "capture" | "once" | "passive">,
+    lease = "",
+): string {
+    return (
+        `bbl::on_dom_${family}(${prefix}, ${identity}, ${listener}, ` +
+        `${options.capture}, ${options.once}, ${options.passive}${lease})`
+    );
+}
+
+/** The listener family that dispatches `type`, or undefined for a type no family does. */
+export function domListenerFamily(type: string): DomListenerFamily | undefined {
     const named = NAMED_FAMILIES.find((family) =>
         DOM_LISTENER_FAMILIES[family].names.has(type),
     );
@@ -774,11 +799,15 @@ export function emitDomEventListener(
     );
     context.emit({
         kind: "expression",
-        code: `${listenerAddition(
-            options.signal,
-            (lease) =>
-                `bbl::on_dom_${family}(${prefix}, ${compiled.identity}, ${listener}, ` +
-                `${options.capture}, ${options.once}, ${options.passive}${lease})`,
+        code: `${listenerAddition(options.signal, (lease) =>
+            domListenerOnCpp(
+                family,
+                prefix,
+                compiled.identity,
+                listener,
+                options,
+                lease,
+            ),
         )};`,
     });
     return true;

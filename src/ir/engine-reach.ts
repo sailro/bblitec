@@ -84,6 +84,7 @@ import {
     environmentLoad,
     KTX_SUFFIXES_LITERAL,
     ktxContainerCandidates,
+    imageSkyboxFacesCpp,
     NO_ENVIRONMENT_OPTIONS,
     registerBabylonLoad,
     registerGltfContainer,
@@ -141,6 +142,7 @@ import {
 import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
 import { reachThinInstanceGpuCulling } from "../compiler/intrinsics/mesh.js";
 import {
+    effectBindingKeyCpp,
     effectBindings,
     effectWrapperRecord,
     type EffectBindingEntry,
@@ -157,6 +159,27 @@ import {
 } from "../compiler/shader-material.js";
 import { keepsShaderCreations } from "../compiler/shader-derivations.js";
 import { shaderVariantFacts } from "../compiler/values/model.js";
+import {
+    booleanOptions,
+    GRID_MATERIAL_OPTIONS_REFUSAL,
+    numberOptions,
+    reachFoldedGridMaterial,
+    tripleOptions,
+} from "../compiler/grid-material.js";
+import { gridUniformWritesCpp } from "../compiler/intrinsics/material.js";
+import {
+    checkLineSystemPermutation,
+    checkLineThinInstanceFlags,
+    LINE_SYSTEM_OPTIONS,
+    LINE_SYSTEM_SHAPE,
+    lineRowsCpp,
+    lineSystemCreationCpp,
+} from "../compiler/intrinsics/line.js";
+import {
+    lineMaterialPermutation,
+    reachLineMaterialProgram,
+    type ReachedLineMaterial,
+} from "../compiler/line-material.js";
 import {
     blendDescriptorFeature,
     blendModeCpp,
@@ -211,6 +234,7 @@ import type {
 } from "./model.js";
 import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
+import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
 import type { NodeParticleGraphSource } from "../pinned-node-particle.js";
 import {
@@ -227,7 +251,15 @@ import {
     isDeterministicRandomRead,
     recordDeterministicRandomArrow,
 } from "../compiler/deterministic-random.js";
-import { libraryGlobal } from "../compiler/symbols.js";
+import {
+    declaredInDomLibrary,
+    libraryGlobal,
+    libraryName,
+} from "../compiler/symbols.js";
+import {
+    auditsUiStyleValue,
+    nativeUiStyleProperty,
+} from "../compiler/ui-style-properties.js";
 import {
     counterWrite,
     staticIndexLoopIterations,
@@ -304,7 +336,8 @@ type Reached =
     | { readonly kind: "runtime-meshes" }
     | { readonly kind: "runtime-mesh" }
     | { readonly kind: "material"; readonly value: Value }
-    | { readonly kind: "asset" }
+    /** A loaded container: a glTF one's packaged asset, whose generation facts the program's calls record. */
+    | { readonly kind: "asset"; readonly asset?: CompileAsset }
     | {
           readonly kind: "texture";
           readonly storage: "file" | "pixels" | "render";
@@ -340,13 +373,52 @@ type Reached =
           readonly values: readonly (Reached | undefined)[];
       };
 
+/** The intrinsics creating an element of a tag. */
+const CREATE_ELEMENT: readonly string[] = [
+    "document.createElement",
+    "Document.prototype.createElement",
+];
+
+/**
+ * The tag, in lower case, of the element a local never reassigned holds
+ * from its creation (`const sheet = document.createElement("style")`);
+ * undefined for another value.
+ */
+function createdElementTag(expression: IrExpression): string | undefined {
+    const read = unview(expression);
+    const created =
+        read.kind === "local" ? localInitializer(read.local) : undefined;
+    const call = created && unview(created);
+    if (
+        call?.kind !== "call" ||
+        call.callee.kind !== "intrinsic" ||
+        !CREATE_ELEMENT.includes(call.callee.name)
+    )
+        return undefined;
+    const [tag] = call.arguments;
+    const known = tag && !tag.spread ? unview(tag.value) : undefined;
+    return known?.kind === "constant" && typeof known.value === "string"
+        ? known.value.toLowerCase()
+        : undefined;
+}
+
 /** What emission spells a recorded store from (`EngineReach.storeSpellings`). */
 export type StoreSpelling =
     | {
           readonly kind: "diffuse-texture";
           readonly storage: Parameters<typeof standardDiffuseTexture>[0];
       }
-    | { readonly kind: "receive-shadows"; readonly profiled: boolean };
+    | { readonly kind: "receive-shadows"; readonly profiled: boolean }
+    /** A style declaration's store of a known value the entry compiler audits, audited. */
+    | { readonly kind: "audited-style" }
+    /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
+    | {
+          readonly kind: "style-sheet";
+          readonly statements: (
+              engine: string,
+              element: string,
+          ) => readonly string[];
+      };
 
 export function engineReach(
     program: IrProgram,
@@ -580,6 +652,19 @@ export function engineReach(
         fail,
         reachFeature,
     };
+    /** The retained style lowering the entry compiler's UI lowers with (`UiStyleLowering`). */
+    const uiStyles = new UiStyleLowering({
+        assetRegistry,
+        // The IR takes no host page: no sheet of its file, no URL its
+        // document resolves.
+        attributeRefusalsTo: (_site, materialize) => materialize(),
+        cppString: stringLiteral,
+        fail,
+        failAtFile: (message) => refuse(sourceFile, message),
+        options: {},
+        reachFeature,
+        sourceFile,
+    });
     const values = new Map<IrLocal, Reached>();
     let scenes = 0;
     /** What `executedModuleReference` reads: the program's symbols and its file. */
@@ -1071,7 +1156,7 @@ export function engineReach(
                 const { value, url } = knownString(call, 1, name);
                 const { asset } = registerGltfContainer(gltf, call.node, url);
                 prepared.set(value, assetPathCpp(asset.output));
-                return { kind: "asset" };
+                return { kind: "asset", asset };
             }
             case "loadBabylon": {
                 const { value, url } = knownString(call, 1, name);
@@ -1519,6 +1604,26 @@ export function engineReach(
                     prepared.set(options, effectRendererOptions(options));
                 return undefined;
             }
+            // The binding a name or number generation knows.
+            case "setEffectTexture": {
+                const key = argument(call, 1);
+                const known = key && generationValue(key);
+                if (
+                    !key ||
+                    (typeof known !== "string" && typeof known !== "number")
+                )
+                    return refuse(
+                        key?.node ?? call.node,
+                        "setEffectTexture takes a binding name or number generation knows here.",
+                    );
+                prepared.set(
+                    key,
+                    typeof known === "number"
+                        ? effectBindingKeyCpp("number", doubleLiteral(known))
+                        : effectBindingKeyCpp("string", stringLiteral(known)),
+                );
+                return undefined;
+            }
             case "createShaderMaterial": {
                 const options = argument(call, 0);
                 if (!options)
@@ -1722,6 +1827,128 @@ export function engineReach(
                     compressedTextureLoadCpp(engine, paths, false),
                 );
                 return { kind: "texture", storage: "file" };
+            }
+            // A line system of polylines generation knows, drawn by the line
+            // variant its flags settle.
+            case "createLineSystem": {
+                const options = argument(call, 1);
+                if (!options || unview(options).kind !== "object")
+                    return refuse(
+                        call.node,
+                        "createLineSystem's options are an object literal here.",
+                    );
+                const system = lineSystemOptions(options);
+                checkLineThinInstanceFlags(
+                    system.flags.useThinInstances,
+                    system.flags.useThinInstanceColors,
+                    (message) => refuse(options.node, message),
+                );
+                const context = { sceneManifest, fail: refuse };
+                const variant = reachLineMaterialProgram(
+                    context,
+                    call.node,
+                    system.flags,
+                );
+                sceneManifest.recordSceneMaterialSlot();
+                checkLineSystemPermutation(
+                    lineMaterialPermutation(context, variant.name, call.node),
+                    system.colors !== undefined,
+                    (message) => refuse(options.node, message),
+                );
+                const sceneMeshIndex = sceneManifest.recordSceneMesh(
+                    "from-data",
+                    {
+                        hasUv2: false,
+                        hasTangents: false,
+                        hasColors: system.colors !== undefined,
+                    },
+                );
+                preparedCalls.set(call, (_engine, [engine]) => {
+                    const owner =
+                        engine?.cpp ??
+                        refuse(call.node, "createLineSystem takes its engine.");
+                    return lineSystemCreationCpp(
+                        owner,
+                        stringLiteral(system.name),
+                        lineRowsCpp("bbl::Vec3", system.lines),
+                        system.colors &&
+                            lineRowsCpp("bbl::Vec4", system.colors),
+                        `bbl::create_shader_material(${owner}, ${variant.id}u)`,
+                    );
+                });
+                return { kind: "mesh", sceneMeshIndex };
+            }
+            // The pin's grid, folded from options generation knows.
+            case "createGridMaterial": {
+                const options = argument(call, 0);
+                const slot = sceneManifest.recordSceneMaterialSlot();
+                const grid = reachFoldedGridMaterial(
+                    { sceneManifest, fail: refuse },
+                    call.node,
+                    options ? gridOptions(options) : {},
+                );
+                preparedCalls.set(call, (engine) => {
+                    const creation = sceneMaterialCreationCpp(
+                        engine,
+                        slot,
+                        shaderMaterialCreationCpp(engine, `${grid.id}u`, false),
+                        atRunTime,
+                    );
+                    const writes = gridUniformWritesCpp(
+                        engine,
+                        "material",
+                        grid,
+                    );
+                    return writes.length === 0
+                        ? creation
+                        : `[&]() { const auto material = ${creation}; ${writes.map((write) => `${write};`).join(" ")} return material; }()`;
+                });
+                return {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        ...shaderVariantFacts([grid.name]),
+                        ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
+                    },
+                };
+            }
+            // A container's variant, folded to one selection for the whole
+            // run (`selectGltfVariant`); the call is erased.
+            case "selectVariant": {
+                const [container] = args;
+                if (
+                    container?.kind !== "asset" ||
+                    container.asset?.kind !== "gltf"
+                )
+                    return refuse(
+                        call.node,
+                        "selectVariant requires the container a glTF load returned.",
+                    );
+                if (atRunTime)
+                    refuse(
+                        call.node,
+                        "selectVariant out of run order is not reached yet: generation folds it to one selection for the whole run.",
+                    );
+                const { url } = knownString(call, 1, name);
+                assetRegistry.selectGltfVariant(
+                    container.asset,
+                    url,
+                    call.node,
+                );
+                generated.add(call);
+                return undefined;
+            }
+            // An image skybox's six faces from a base URL and an extension
+            // generation knows.
+            case "loadSkybox": {
+                const { value, url: base } = knownString(call, 1, name);
+                const { url: extension } = knownString(call, 2, name);
+                prepared.set(
+                    value,
+                    imageSkyboxFacesCpp(assetRegistry, base, extension),
+                );
+                return undefined;
             }
             // Its options, each a value generation knows, as the entry
             // compiler reads them; the rotation it refuses after is not
@@ -2836,6 +3063,100 @@ export function engineReach(
         reachUnorderedFunction(next);
     }
 
+    // A created <style> element's text is its sheet, lowered at generation
+    // as the entry compiler lowers it (`UiStyleLowering`): the element held
+    // in a local from its creation, which its text's stores name.
+    const heldCreations = new Set<IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    !statement.local.reassigned
+                )
+                    heldCreations.add(unview(statement.initializer));
+            },
+        );
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "intrinsic" &&
+                CREATE_ELEMENT.includes(expression.callee.name) &&
+                !heldCreations.has(expression)
+            ) {
+                const [tag] = expression.arguments;
+                const known =
+                    tag && !tag.spread ? unview(tag.value) : undefined;
+                if (
+                    known?.kind === "constant" &&
+                    typeof known.value === "string" &&
+                    known.value.toLowerCase() === "style"
+                )
+                    refuse(
+                        expression.node,
+                        "A created <style> element held other than in a local from its creation is not reached yet.",
+                    );
+            }
+            if (
+                expression.kind !== "assign" ||
+                expression.target.kind !== "property"
+            )
+                return;
+            // A known value of a style property the entry compiler audits
+            // at generation (`auditsUiStyleValue`), audited here too.
+            const declaration = expression.target.object.type.getSymbol();
+            if (
+                declaration &&
+                declaredInDomLibrary(declaration) &&
+                libraryName(declaration) === "CSSStyleDeclaration"
+            ) {
+                const native = nativeUiStyleProperty(expression.target.name);
+                const known =
+                    expression.operator === undefined
+                        ? generationValue(expression.value)
+                        : undefined;
+                if (
+                    auditsUiStyleValue(native) &&
+                    typeof known === "string" &&
+                    known !== ""
+                ) {
+                    uiStyles.auditUiStyleDeclarations(
+                        `${native}:${known}`,
+                        expression.value.node,
+                    );
+                    storeSpellings.set(expression.node, {
+                        kind: "audited-style",
+                    });
+                }
+                return;
+            }
+            if (
+                (expression.target.name !== "textContent" &&
+                    expression.target.name !== "innerText") ||
+                createdElementTag(expression.target.object) !== "style"
+            )
+                return;
+            const sheet =
+                expression.operator === undefined
+                    ? generationValue(expression.value)
+                    : undefined;
+            if (typeof sheet !== "string")
+                refuse(
+                    expression.value.node,
+                    "A <style> element's text is a sheet generation knows here, stored whole.",
+                );
+            const lowered = uiStyles.lowerUiStyleSheet(sheet, expression.node);
+            storeSpellings.set(expression.node, {
+                kind: "style-sheet",
+                statements: (engine, element) =>
+                    uiStyles.uiStyleSheetCpp(engine, element, lowered),
+            });
+        });
+
     eraseGenerated();
     sceneManifest.settle();
 
@@ -2872,10 +3193,7 @@ export function engineReach(
                     options: {},
                     assets,
                     sceneManifest,
-                    ui: {
-                        uiDegradedStyleProperties: new Set(),
-                        uiScopedSheetSelectors: new Set(),
-                    },
+                    ui: { styles: uiStyles },
                 },
                 ordered,
             ),
@@ -3633,6 +3951,179 @@ function engineOptions(options: IrExpression): {
                 : {}),
         },
     };
+}
+
+/**
+ * `createLineSystem`'s options, an object literal generation knows: its
+ * mesh name, its rows of `{ x, y, z }` points and of `{ r, g, b, a }`
+ * colours (one per point, as the pin checks), and its material's flags
+ * through the pin's defaults (`lineMaterialFlags`'); a supplied
+ * `material` is not reached yet.
+ */
+function lineSystemOptions(options: IrExpression): {
+    readonly name: string;
+    readonly lines: number[][][];
+    readonly colors?: number[][][];
+    readonly flags: ReachedLineMaterial & {
+        useThinInstances: boolean;
+        useThinInstanceColors: boolean;
+    };
+} {
+    const object = unview(options);
+    const names: readonly string[] = LINE_SYSTEM_OPTIONS;
+    if (
+        object.kind !== "object" ||
+        object.layout.fields.some((field) => !names.includes(field.name))
+    )
+        return refuse(options.node, LINE_SYSTEM_SHAPE.supported);
+    if (objectField(options, "material"))
+        refuse(
+            options.node,
+            "A line system given a material is not reached yet.",
+        );
+    const document = (name: string) => {
+        const field = objectField(options, name);
+        return field ? generationDocument(field) : undefined;
+    };
+    const rows = (
+        name: string,
+        lanes: readonly string[],
+    ): number[][][] | undefined => {
+        const value = document(name);
+        if (value === undefined) return undefined;
+        const read = (
+            value === UNKNOWN_AT_GENERATION ? undefined : knownList(value)
+        )?.map((row) =>
+            knownList(row)?.map((point) => recordLanes(point, lanes)),
+        );
+        if (
+            !read ||
+            !read.every(
+                (row): row is number[][] =>
+                    row !== undefined &&
+                    row.every((point) => point !== undefined),
+            )
+        )
+            return refuse(
+                options.node,
+                `createLineSystem's ${name} are rows of { ${lanes.join(", ")} } generation knows here.`,
+            );
+        return read;
+    };
+    const lines =
+        rows("lines", ["x", "y", "z"]) ??
+        refuse(options.node, LINE_SYSTEM_SHAPE.missing);
+    const colors = rows("colors", ["r", "g", "b", "a"]);
+    if (colors) {
+        if (colors.length !== lines.length)
+            refuse(
+                options.node,
+                "Line system data requires one color row per line.",
+            );
+        if (colors.some((row, index) => row.length !== lines[index]!.length))
+            refuse(
+                options.node,
+                "Line system data requires one color per point.",
+            );
+    }
+    const flag = (name: string, fallback: boolean): boolean => {
+        const value = document(name);
+        if (value === undefined) return fallback;
+        return typeof value === "boolean"
+            ? value
+            : refuse(
+                  options.node,
+                  `createLineSystem's ${name} is a boolean generation knows here.`,
+              );
+    };
+    const name = document("name");
+    if (name !== undefined && typeof name !== "string")
+        refuse(
+            options.node,
+            "createLineSystem's name is a string generation knows here.",
+        );
+    const color = document("color");
+    const colorLanes =
+        color === undefined
+            ? undefined
+            : recordLanes(color, ["r", "g", "b", "a"]);
+    if (color !== undefined && !(colorLanes && isRgba(colorLanes)))
+        refuse(
+            options.node,
+            "createLineSystem's color is an { r, g, b, a } generation knows here.",
+        );
+    return {
+        name: typeof name === "string" ? name : LINE_SYSTEM_SHAPE.name,
+        lines,
+        ...(colors ? { colors } : {}),
+        flags: {
+            // createLineSystem infers the vertex-colour fork from the
+            // geometry rather than taking it as an option.
+            useVertexColor: colors !== undefined,
+            useVertexAlpha: flag("useVertexAlpha", true),
+            useThinInstances: flag("useThinInstances", false),
+            useThinInstanceColors: flag("useThinInstanceColors", false),
+            ...(colorLanes && isRgba(colorLanes) ? { color: colorLanes } : {}),
+        },
+    };
+}
+
+/** A record's numbers at `lanes`, in order, where generation knows each; undefined otherwise. */
+function recordLanes(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    lanes: readonly string[],
+): number[] | undefined {
+    if (value === UNKNOWN_AT_GENERATION || !isKnownRecord(value))
+        return undefined;
+    const numbers = lanes
+        .map((lane) => value[lane])
+        .filter((lane): lane is number => typeof lane === "number");
+    return numbers.length === lanes.length ? numbers : undefined;
+}
+
+function isRgba(lanes: number[]): lanes is [number, number, number, number] {
+    return lanes.length === 4;
+}
+
+/**
+ * `createGridMaterial`'s options, an object literal of values generation
+ * knows, as the pinned factory takes them: its name, its numbers, its
+ * flags and its three-lane values (`reachGridMaterial`'s).
+ */
+function gridOptions(options: IrExpression): Record<string, unknown> {
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "createGridMaterial's options are an object literal here.",
+        );
+    const read: Record<string, unknown> = {};
+    for (const field of object.layout.fields) {
+        const at = objectField(options, field.name);
+        const value = at ? generationValue(at) : undefined;
+        const site = at?.node ?? options.node;
+        const kind =
+            field.name === "name"
+                ? "string"
+                : (numberOptions as readonly string[]).includes(field.name)
+                  ? "number"
+                  : (booleanOptions as readonly string[]).includes(field.name)
+                    ? "boolean"
+                    : (tripleOptions as readonly string[]).includes(field.name)
+                      ? "triple"
+                      : refuse(options.node, GRID_MATERIAL_OPTIONS_REFUSAL);
+        const lanes =
+            kind === "triple" && value !== UNKNOWN_AT_GENERATION
+                ? numberLanes(value, 3)
+                : undefined;
+        if (kind === "triple" ? !lanes : typeof value !== kind)
+            refuse(
+                site,
+                `GridMaterial option '${field.name}' is a ${kind === "triple" ? "three-number array" : kind} generation knows here.`,
+            );
+        read[field.name] = lanes ?? value;
+    }
+    return read;
 }
 
 /** A prepared call's operand `index` as emission spells it; a call that passes none refuses. */

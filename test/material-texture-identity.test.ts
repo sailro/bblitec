@@ -303,3 +303,138 @@ int main() {
         "111",
     );
 });
+
+const RENDER_TARGET_BUMP_REFUSAL =
+    "Standard bumpTexture binds a texture of its own texels; a render target's texture does not bind there.";
+
+test("refuses a render target's texture on the Standard bump slot at compile time", () => {
+    assert.throws(
+        () =>
+            compileSource(`
+        import {createEngine,createRenderTargetTexture,createStandardMaterial,setStandardBumpTexture} from "@babylonjs/lite";
+        const engine=await createEngine(new OffscreenCanvas(1,1));
+        const target=createRenderTargetTexture(engine,{format:"rgba8unorm",samples:1,size:{width:4,height:4}});
+        const material=createStandardMaterial();
+        setStandardBumpTexture(material,target.texture);
+    `),
+        (error: Error) => error.message.includes(RENDER_TARGET_BUMP_REFUSAL),
+    );
+});
+
+test("refuses a render target's texture held as data on the Standard bump slot at run time", (t) => {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
+    }
+    const lowerer = new FactoryLowerer(new LoweringContext());
+    const standard = lowerer.lowerStandardMaterialSetters({
+        solid: false,
+        pixels: false,
+        diffuseFile: false,
+        diffuse: false,
+        emissive: false,
+        emissiveFile: false,
+        bumpFile: true,
+        uvTransform: false,
+        plugins: false,
+        pluginTextures: false,
+    }).source;
+    const functions = [
+        cppFunction(
+            lowerer.lowerStandardMaterialFactory().source,
+            "MaterialHandle create_standard_material(",
+        ),
+        cppFunction(standard, "MaterialRecord& standard_slot_material("),
+        cppFunction(standard, "void set_standard_bump_texture("),
+    ].join("\n");
+    const directory = resolve("artifacts/test-material-render-texture-bump");
+    mkdirSync(directory, { recursive: true });
+    const input = resolve(directory, "check.cpp"),
+        executable = resolve(directory, "check.exe");
+    writeFileSync(
+        input,
+        `#include <bblite/runtime.hpp>
+#include <iostream>
+namespace bbl {
+${functions}
+}
+int main() {
+    bbl::Engine engine;
+    bbl::RenderTargetRecord target;
+    target.has_color = true;
+    target.samples = 1;
+    engine.render_targets.push_back(target);
+    bbl::RenderTextureRef reference;
+    reference.target = bbl::RenderTargetHandle{0};
+    const bbl::FileTexture facade = bbl::retained_render_texture(engine, reference);
+    const auto material = bbl::create_standard_material(engine);
+    try {
+        bbl::set_standard_bump_texture(engine, material, bbl::StoredTexture{facade});
+    } catch (const std::runtime_error& error) {
+        std::cout << error.what() << "\\n";
+    }
+    std::cout << !engine.materials[material.value].bump_texture.render_source << "\\n";
+}`,
+    );
+    runNativeFixtureCompiler(tools, [
+        "/Od",
+        input,
+        `/Fe:${executable}`,
+        `/Fo:${resolve(directory, "check.obj")}`,
+    ]);
+    assert.deepEqual(
+        execFileSync(executable, [], { encoding: "utf8" })
+            .trim()
+            .split(/\r?\n/),
+        [RENDER_TARGET_BUMP_REFUSAL, "1"],
+    );
+});
+
+test("refuses a render target's texture held as data on a material plugin texture at run time", (t) => {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
+    }
+    const directory = resolve("artifacts/test-material-render-texture-plugin");
+    mkdirSync(directory, { recursive: true });
+    const input = resolve(directory, "check.cpp"),
+        executable = resolve(directory, "check.exe");
+    writeFileSync(
+        input,
+        `#include <bblite/runtime.hpp>
+#include <cstdlib>
+#include <iostream>
+namespace bbl {
+// Neither arm is reached: the render target's facade refuses first.
+void add_material_plugin_pixels_texture(Engine&, MaterialHandle, const PixelsTexture&, std::string, std::string) { std::abort(); }
+void add_material_plugin_file_texture(Engine&, MaterialHandle, const FileTexture&, std::string, std::string) { std::abort(); }
+}
+int main() {
+    bbl::Engine engine;
+    bbl::RenderTargetRecord target;
+    target.has_color = true;
+    target.samples = 1;
+    engine.render_targets.push_back(target);
+    bbl::RenderTextureRef reference;
+    reference.target = bbl::RenderTargetHandle{0};
+    const bbl::FileTexture facade = bbl::retained_render_texture(engine, reference);
+    try {
+        bbl::add_material_plugin_texture(engine, bbl::MaterialHandle{0}, bbl::StoredTexture{facade}, "oneT", "oneS");
+    } catch (const std::runtime_error& error) {
+        std::cout << error.what() << "\\n";
+    }
+}`,
+    );
+    runNativeFixtureCompiler(tools, [
+        "/Od",
+        input,
+        `/Fe:${executable}`,
+        `/Fo:${resolve(directory, "check.obj")}`,
+    ]);
+    assert.equal(
+        execFileSync(executable, [], { encoding: "utf8" }).trim(),
+        "MaterialPlugin texture oneT binds a texture of its own texels; a render target's texture does not bind there.",
+    );
+});

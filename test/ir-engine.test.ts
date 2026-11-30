@@ -366,6 +366,75 @@ main().catch(console.error);
         );
 });
 
+test("spells the canvas that is the engine's surface as the engine: its size reads, no lookup, no parameter", () => {
+    const source = (use: string) => `import {
+    addToScene, attachControl, startEngine, createEngine, createSceneContext,
+    createArcRotateCamera, createSphere, registerScene,
+} from "babylon-lite";
+import type { SceneContext } from "babylon-lite";
+
+function frame(scene: SceneContext, canvas: HTMLCanvasElement): void {
+    const camera = createArcRotateCamera(0, canvas.clientHeight / 720, canvas.width / 256, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    attachControl(camera, canvas, scene);
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    ${use}
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    frame(scene, canvas);
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    // Write-only dataset instrumentation, whatever its value runs.
+    canvas.dataset.size = JSON.stringify({ width: canvas.width });
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source(""), {
+        fileName: "surface-canvas.ts",
+    });
+    // The size reads are the engine's dimensions, as the entry compiler
+    // spells them; the canvas parameter and its argument are gone.
+    assert.ok(
+        cpp.includes("static_cast<double>((*stored_engine).options.width)"),
+        cpp,
+    );
+    assert.ok(cpp.includes("(*stored_engine).canvas_client_height"), cpp);
+    assert.match(
+        cpp,
+        /bbl::ir::Value f\d+_frame\(\[\[maybe_unused\]\] bbl::Scene l\d+_scene\) \{/,
+    );
+    assert.match(cpp, /static_cast<void>\(f\d+_frame\(l\d+_scene\)\);/);
+    assert.match(
+        cpp,
+        /bbl::attach_control\(\(\*stored_engine\), l\d+_camera, l\d+_scene,/,
+    );
+    assert.doesNotMatch(cpp, /getElementById|dataset|stringify/);
+    // A read before createEngine has no engine to answer it; any other use
+    // of the surface refuses.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("const early = canvas.width; console.log(early);"),
+                {
+                    fileName: "surface-canvas.ts",
+                },
+            ),
+        /A host operation before the program's createEngine runs is not spelled\./,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("console.log(canvas);"), {
+                fileName: "surface-canvas.ts",
+            }),
+        /The canvas that is the engine's surface is read here other than/,
+    );
+});
+
 test("spells a frame callback over on_before_render, keeping the locals only it writes", () => {
     const { cpp } = compileIrSource(
         `import {
@@ -502,6 +571,28 @@ main().catch(console.error);
             error instanceof CompileError &&
             error.detail ===
                 "setTimeout delay must be a generation-known finite non-negative number.",
+    );
+});
+
+test("runs an animation frame request on the engine's frame, in a realm program too", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, startEngine } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await startEngine(engine);
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    canvas.dataset.ready = "true";
+}
+
+main().catch(console.error);
+`,
+        { fileName: "animation-frame.ts" },
+    );
+    assert.match(
+        cpp,
+        /static_cast<double>\(bbl::request_animation_frame\(\(\*(?:stored_engine|l\d+_engine)\), bbl::ir::frame_callback\(/,
     );
 });
 
@@ -1678,6 +1769,100 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /_tasks|_config/);
 });
 
+test("reaches a line system of polylines generation knows through the entry compiler's owners", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createLineSystem, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const LINES = [[{ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 0 }]] as const;
+const COLORS = [[{ r: 1, g: 0, b: 0, a: 1 }, { r: 0, g: 1, b: 0, a: 0.5 }]] as const;
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createLineSystem(engine, { name: "lines", lines: LINES, colors: COLORS }));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "line-system.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_line_system\(\w+, "lines", std::vector<std::vector<bbl::Vec3>>\{\{bbl::Vec3\{0\.0f, 0\.0f, 0\.0f\}, bbl::Vec3\{1\.0f, 1\.0f, 0\.0f\}\}\}, std::vector<std::vector<bbl::Vec4>>\{\{.+\}\}, bbl::create_shader_material\(\w+, \d+u\)\)/,
+    );
+    for (const feature of ["mesh:lines", "mesh:from-data", "material:shader"])
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("folds a grid material from its options through the entry compiler's grid factory", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createGridMaterial, createGround, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const ground = createGround(engine, { width: 4, height: 4 });
+    ground.material = createGridMaterial({ gridRatio: 0.5, mainColor: [0, 0, 0], antialias: true });
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "grid.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_shader_material\(\w+, \d+u\).*bbl::set_shader_uniform_value\(/s,
+    );
+    assert.ok(manifest.features.includes("material:shader"));
+});
+
+test("reaches an image skybox's faces and a glTF variant selection through the entry compiler's owners", () => {
+    const skybox = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, loadSkybox, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await loadSkybox(scene, "textures/skybox", ".jpg");
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "skybox.ts" },
+    );
+    assert.match(
+        skybox.cpp,
+        /bbl::load_image_skybox\(\w+, std::array<std::string, 6>\{(?:[^,}]+, ){5}[^,}]+\}, 100\.0\)/,
+    );
+    assert.equal(skybox.manifest.assets.length, 6);
+    const variant = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, selectVariant, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "shoe.glb");
+    selectVariant(container, "beach");
+    addToScene(scene, container);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "variant.ts" },
+    );
+    assert.ok(variant.manifest.features.includes("loader:gltf-variants"));
+    assert.equal(variant.manifest.assets[0]?.selectedVariant, "beach");
+    assert.doesNotMatch(variant.cpp, /selectVariant|beach/);
+});
+
 test("reaches enableMirroredMeshes through the operations table", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableMirroredMeshes, registerScene, startEngine } from "babylon-lite";
@@ -2295,4 +2480,53 @@ main().catch(console.error);
             (error: unknown) =>
                 error instanceof CompileError && error.detail === detail,
         );
+});
+
+test("binds an effect texture by a binding name generation knows, a solid texture through its Texture2D storage", () => {
+    const source = (key: string) => `import {
+    createEffectRenderer, createEffectWrapper, createEngine, createSolidTexture2D,
+    registerEffectRenderer, setEffectTexture, startEngine,
+} from "babylon-lite";
+
+const FRAGMENT_WGSL = \`@group(0) @binding(0) var inputTexture:texture_2d<f32>;
+@group(0) @binding(1) var inputSampler:sampler;
+@fragment fn effectFragment(input:EffectVertexOutput)->@location(0) vec4<f32>{return textureSample(inputTexture,inputSampler,input.uv);}\`;
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const texture = createSolidTexture2D(engine, 0.25, 0.5, 1, 1);
+    const effect = createEffectWrapper(engine, {
+        name: "effect-texture",
+        fragmentWGSL: FRAGMENT_WGSL,
+        bindings: [
+            { name: "inputTexture", binding: 0, kind: "texture" },
+            { name: "inputSampler", binding: 1, kind: "sampler", textureBinding: "inputTexture" },
+        ],
+    });
+    setEffectTexture(effect, ${key}, texture);
+    registerEffectRenderer(createEffectRenderer(engine, effect, { name: "effect-texture", clear: true }));
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source('"inputTexture"'), {
+        fileName: "effect-texture.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::set_effect_texture\(l\d+_engine, l\d+_effect, bbl::EffectBindingKey\{std::string\("inputTexture"\)\}, l\d+_texture\)/,
+    );
+    assert.match(
+        compileIrSource(source("0"), { fileName: "effect-texture.ts" }).cpp,
+        /bbl::EffectBindingKey\{static_cast<double>\(0\.0\)\}/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("String(Math.random())"), {
+                fileName: "effect-texture.ts",
+            }),
+        /setEffectTexture takes a binding name or number generation knows here\./,
+    );
 });

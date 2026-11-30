@@ -32,7 +32,11 @@ import {
     type PreparedSpelling,
 } from "../engine-operations.js";
 import { emitProgram, type EngineProgram } from "./emit-cpp.js";
-import { uiElementRead, uiElementWrite } from "./emit-dom.js";
+import {
+    uiElementRead,
+    uiElementWrite,
+    type UiElementStore,
+} from "./emit-dom.js";
 import {
     engineEmission,
     NativeDefinitions,
@@ -312,6 +316,9 @@ function engineOriginated(
                 object,
                 name,
                 value,
+                styleSheet: styleSheetOf(options.storeSpellings.get(node)),
+                auditedStyle:
+                    options.storeSpellings.get(node)?.kind === "audited-style",
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
@@ -345,6 +352,13 @@ function engineOriginated(
         vectorSet: (object, vector, args, node) =>
             engine(() => emission.vectorSet(object, vector, args, node)),
     };
+}
+
+/** The statements of a created `<style>` element's sheet, where the reach recorded its text's store as one. */
+function styleSheetOf(
+    spelling: StoreSpelling | undefined,
+): UiElementStore["styleSheet"] {
+    return spelling?.kind === "style-sheet" ? spelling.statements : undefined;
 }
 
 /** What emission takes of an engine program: its facts, its window, the frame its features select. */

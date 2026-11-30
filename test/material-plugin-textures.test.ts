@@ -41,7 +41,7 @@ const INLINE_PNG =
  * declaration it is about; everything around it is the smallest scene a
  * Standard plugin material needs.
  */
-function pluginScene(plugin: string, before = ""): string {
+function pluginScene(plugin: string, before = "", setup = ""): string {
     return `
         import {
             addToScene,
@@ -66,6 +66,7 @@ function pluginScene(plugin: string, before = ""): string {
                 1,
             );
             const tint = await loadTexture2D(engine, "${INLINE_PNG}", {});
+            ${setup}
             const material = createStandardMaterial();
             material.plugins = [${plugin}];
             const box = createBox(engine, { width: 1, height: 1, depth: 1 });
@@ -475,6 +476,32 @@ test("refuses getActiveTextures naming a different texture than bindTextures", (
     assert.match(
         message,
         /reports a different texture at position 0 than it binds there/,
+    );
+});
+
+test("refuses a render target's texture a plugin binds at compile time", () => {
+    const message = refusal(
+        pluginScene(
+            `{
+            name: "rendered",
+            getSamplers: () => [{ texture: "oneT", sampler: "oneS" }],
+            getCustomCode: (shaderType) =>
+                    shaderType === "fragment"
+                        ? { CUSTOM_FRAGMENT_UPDATE_ALPHA: "let unused = 0.0;" }
+                        : null,
+            bindTextures: (out) => { out.push({ texture: rendered }); },
+            getActiveTextures: (out) => { out.push(rendered); },
+        }`,
+            `import { createRenderTargetTexture } from "@babylonjs/lite";`,
+            `const rendered = createRenderTargetTexture(engine, { format: "rgba8unorm", samples: 1, size: { width: 4, height: 4 } }).texture;`,
+        ),
+    );
+
+    assert.ok(
+        message.includes(
+            `MaterialPlugin "rendered" bindTextures binds a texture of its own texels; a render target's texture does not bind there.`,
+        ),
+        message,
     );
 });
 
