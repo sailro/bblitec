@@ -1269,19 +1269,34 @@ class ProgramEmitter {
         )
             return undefined;
         const vector = value.callee.receiver;
-        return this.engine(value.node, scope).vectorSet(
-            this.engineOperand(vector.object, scope),
+        const object = this.engineOperand(vector.object, scope);
+        const [only] = value.arguments;
+        if (!only?.spread || value.arguments.length !== 1)
+            return this.engine(value.node, scope).vectorSet(
+                object,
+                vector.name,
+                value.arguments.map((argument) => {
+                    if (argument.spread)
+                        refuseEngine(
+                            argument.value.node,
+                            "A spread argument of an engine vector's set beside others is not spelled.",
+                        );
+                    return this.engineOperand(argument.value, scope);
+                }),
+                value.node,
+            );
+        // One array value spread: bound once, then read lane by lane.
+        const bindings: EngineBinding[] = [];
+        const statements = this.engine(value.node, scope).vectorSet(
+            object,
             vector.name,
-            value.arguments.map((argument) => {
-                if (argument.spread)
-                    refuseEngine(
-                        argument.value.node,
-                        "A spread argument of an engine vector's set is not spelled.",
-                    );
-                return this.engineOperand(argument.value, scope);
-            }),
+            { spread: this.engineOperand(only.value, scope, bindings) },
             value.node,
         );
+        return [
+            ...bindings.flatMap((binding) => binding.statements),
+            ...statements,
+        ];
     }
 
     /** `object.<method>(...)` on a handle-held object, as a statement; undefined for another call. */

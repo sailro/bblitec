@@ -251,6 +251,7 @@ import type { PostProcessOptionValue } from "../compiler/types.js";
 import {
     postProcessComposite,
     postProcessEffect,
+    postProcessParamSlot,
 } from "../post-process-effects.js";
 import {
     recordShadowTaskCasters,
@@ -519,7 +520,12 @@ type Reached =
     /** A shadow generator, by its record (`SceneManifest.recordShadowGenerator`). */
     | { readonly kind: "shadow-generator"; readonly index: number }
     /** A post-process pass or composite. */
-    | { readonly kind: "post-process-task" }
+    /** A post-process pass or composite, by its factory's name. */
+    | {
+          readonly kind: "post-process-task";
+          readonly intrinsic: string;
+          readonly composite: boolean;
+      }
     /** A geometry renderer task, by what it was asked to write. */
     | {
           readonly kind: "geometry-task";
@@ -612,6 +618,8 @@ export type StoreSpelling =
           readonly storage: Parameters<typeof standardDiffuseTexture>[0];
       }
     | { readonly kind: "receive-shadows"; readonly profiled: boolean }
+    /** A plain post-process effect's settable option, its parameter slot. */
+    | { readonly kind: "post-process-param"; readonly slot: number }
     /** A style declaration's store of a known value the entry compiler audits, audited. */
     | { readonly kind: "audited-style" }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
@@ -1311,7 +1319,11 @@ export function engineReach(
             preparedCalls.set(call, (engine, operands) =>
                 postProcessTaskCpp(engine, decided.cpp(spellings(operands))),
             );
-            return { kind: "post-process-task" };
+            return {
+                kind: "post-process-task",
+                intrinsic: name,
+                composite: false,
+            };
         }
         const decided = decidePostProcessComposite(
             descriptor,
@@ -1326,7 +1338,7 @@ export function engineReach(
                 decided.cpp(spellings(operands)),
             ),
         );
-        return { kind: "post-process-task" };
+        return { kind: "post-process-task", intrinsic: name, composite: true };
     };
     let pbrMaterialCalls = 0;
     /**
@@ -2828,6 +2840,25 @@ export function engineReach(
         stored: IrExpression,
         plain: boolean,
     ): void => {
+        // A plain effect's settable option, into its parameter slot
+        // (`postProcessParamSlot`), which emission spells.
+        if (owner?.kind === "post-process-task") {
+            if (owner.composite)
+                refuse(
+                    node,
+                    `A store to a composite post-process task's '${name}' is not reached yet.`,
+                );
+            const slot =
+                postProcessParamSlot(owner.intrinsic, name) ??
+                refuse(
+                    node,
+                    `Post-process effect '${owner.intrinsic}' has no settable option '${name}'.`,
+                );
+            if (!plain)
+                refuse(node, "A post-process option takes a plain store.");
+            storeSpellings.set(node, { kind: "post-process-param", slot });
+            return;
+        }
         // A material's record field store: one family's member
         // (`materialRecordField`) on a material of that family, and what
         // the store changes of composition is recorded as the entry

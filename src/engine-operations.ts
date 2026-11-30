@@ -3146,6 +3146,19 @@ export function postProcessOutputTargetCpp(
     return `${recordAt(`${engine}.frame_tasks`, task)}.post_process.output_target`;
 }
 
+/**
+ * A plain post-process effect's parameter `slot` (`postProcessParamSlot`):
+ * a task recording one pass, so its parameter vector is that pass's; the
+ * backend rewrites the uniform block from it when `updateUniforms` asks.
+ */
+export function postProcessParamCpp(
+    engine: string,
+    task: string,
+    slot: number,
+): string {
+    return `${recordAt(`${engine}.frame_tasks`, task)}.post_process.passes[0].params[${slot}]`;
+}
+
 /** A post-process pass's creation from its options (`decidePostProcessTask`). */
 export function postProcessTaskCpp(engine: string, options: string): string {
     return `bbl::create_post_process_task(${engine}, ${options})`;

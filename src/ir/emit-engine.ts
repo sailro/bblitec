@@ -71,6 +71,7 @@ import {
     realmEngineStartCpp,
     engineOperation,
     meshMaterialAssignmentCpp,
+    postProcessParamCpp,
     postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
@@ -151,11 +152,15 @@ export interface EngineEmission {
         node: ts.Node,
         operator?: IrBinaryOperator | IrLogicalOperator,
     ): readonly string[];
-    /** `object.<vector>.set(...)` on a handle-held object, as statements. */
+    /**
+     * `object.<vector>.set(...)` on a handle-held object, as statements:
+     * its arguments listed, or one array value spread (`set(...lanes)`),
+     * read lane by lane.
+     */
     vectorSet(
         object: EngineOperand,
         vector: string,
-        args: readonly EngineOperand[],
+        args: readonly EngineOperand[] | { readonly spread: EngineOperand },
         node: ts.Node,
     ): readonly string[];
     /**
@@ -551,6 +556,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         name,
                     ),
                 );
+            // A plain post-process effect's settable option, into the
+            // parameter slot the engine reach resolved.
+            const param = options.storeSpellings.get(node);
+            if (
+                object.handle === "task" &&
+                param?.kind === "post-process-param"
+            )
+                return `${postProcessParamCpp(options.engine, object.cpp, param.slot)} = ${spellArgument({ kind: "number", precision: "double" }, value, name)};`;
             // A Standard material's diffuse texture, through the setter of
             // its storage the engine reach prepared: the IR holds a texture
             // as a `bbl::StoredTexture`, and the reach prepares only the file
@@ -916,6 +929,19 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 count: number,
                 precision: "float" | "double",
             ): string[] => {
+                if ("spread" in args) {
+                    const lanes =
+                        args.spread.lanes?.(count) ??
+                        refuse(
+                            args.spread.expression.node,
+                            `A spread argument of ${vector}.set is an array value here.`,
+                        );
+                    return lanes.map((lane) =>
+                        precision === "float"
+                            ? `static_cast<float>(${lane})`
+                            : lane,
+                    );
+                }
                 if (args.length !== count)
                     refuse(node, `${vector}.set takes ${count} numbers.`);
                 return args.map((arg) =>
