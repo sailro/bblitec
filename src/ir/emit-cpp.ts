@@ -69,8 +69,14 @@ import {
     engineTimeoutCpp,
 } from "../compiler/schedulers.js";
 import { startContinuationHead } from "../compiler/engine-lifecycle.js";
-import type { EngineEmission, EngineOperand } from "./emit-engine.js";
+import type {
+    EngineEmission,
+    EngineOperand,
+    EngineSpelled,
+    NativeDefinitions,
+} from "./emit-engine.js";
 import { definesAccessors, hasEffects } from "./effects.js";
+import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
 
@@ -83,6 +89,8 @@ export interface EngineProgram {
     readonly facts: EngineFacts;
     /** The functions only generation runs (`absorbedFunctions`): not spelled. */
     readonly absorbed: ReadonlySet<IrFunction>;
+    /** The native functions its operations reached, defined at namespace scope. */
+    readonly native: NativeDefinitions;
     readonly emission: (engine: string) => EngineEmission;
     readonly frame: {
         /** What precedes the IR runtime: the includes and the scene registration wrapper. */
@@ -437,6 +445,8 @@ class ProgramEmitter {
 
     /** The engine spelling of an engine program, over its engine's local. */
     private readonly engineSpellings = new Map<string, EngineEmission>();
+    /** Whether the engine's local is declared at the point emission spells. */
+    private engineDeclared = false;
 
     public constructor(
         private readonly program: IrProgram,
@@ -490,8 +500,13 @@ class ProgramEmitter {
         );
         for (const fn of [entry, ...functions, ...this.constructors])
             this.lines(fn, () => {
-                // The engine frame runs no event loop (`standaloneMainCpp`).
-                if (fn.async && this.engineProgram)
+                // A synchronous engine frame runs no event loop
+                // (`standaloneMainCpp`); a realm application's does.
+                if (
+                    fn.async &&
+                    this.engineProgram &&
+                    !this.engineProgram.facts.realm
+                )
                     refuseEngine(
                         fn.declaration,
                         "An async function in an engine program is not spelled yet.",
@@ -545,6 +560,7 @@ class ProgramEmitter {
                 : []),
             ...this.caches,
             ...this.globalDefinitions,
+            ...(this.engineProgram?.native.cpp() ?? []),
             "",
             ...functions.flatMap((fn) =>
                 this.lines(fn, () => [`${this.functionHead(fn)};`]),
@@ -565,7 +581,11 @@ class ProgramEmitter {
             ...definitions.flat(),
             "} // namespace bbl_program",
             frame
-                ? frame.main("        bbl_program::entry();")
+                ? frame.main(
+                      this.engineProgram?.facts.realm
+                          ? "        bbl::ir::start_entry(&bbl_program::entry);"
+                          : "        bbl_program::entry();",
+                  )
                 : "\nint main() { return bbl::ir::run(&bbl_program::entry); }\n",
         ].join("\n");
     }
@@ -770,9 +790,29 @@ class ProgramEmitter {
      * `bbl::StoredEngine`, which throws once the engine is gone.
      */
     private engineReference(engine: IrLocal, scope: Scope | undefined): string {
-        return scope?.function.locals.includes(engine)
-            ? this.localName(engine)
-            : `(*${storedEngine})`;
+        if (!scope?.function.locals.includes(engine))
+            return `(*${storedEngine})`;
+        // A realm application's engine is owned (`std::shared_ptr<bbl::Engine>`).
+        return this.engineProgram?.facts.realm
+            ? `(*${this.localName(engine)})`
+            : this.localName(engine);
+    }
+
+    /**
+     * The engine a host operation runs on (its document, its timers), which
+     * the function creating it holds only once its createEngine runs.
+     */
+    private hostEngineReference(
+        engine: IrLocal,
+        scope: Scope | undefined,
+        node: ts.Node,
+    ): string {
+        if (scope?.function.locals.includes(engine) && !this.engineDeclared)
+            return refuseEngine(
+                node,
+                "A host operation before the program's createEngine runs is not spelled.",
+            );
+        return this.engineReference(engine, scope);
     }
 
     /**
@@ -919,17 +959,28 @@ class ProgramEmitter {
     }
 
     /**
-     * What an engine operation or read yields: its handle, or a native value
-     * held as storage holds `expression`; an operation yielding no handle
+     * What an engine operation or read yields: its handle, a native field's
+     * primitive converted to the form storage holds `expression` in, or a
+     * native value held as storage holds it; an operation yielding no handle
      * is a statement.
      */
     private engineResult(
-        spelled: { readonly cpp: string; readonly handle?: EngineObjectKind },
+        spelled: EngineSpelled,
         held: Held,
+        node: ts.Node,
     ): Spelled {
+        if (spelled.primitive)
+            return {
+                cpp: this.convert(spelled.cpp, spelled.primitive, held, node),
+                held,
+            };
         return {
             cpp: spelled.cpp,
-            held: spelled.handle ? `handle:${spelled.handle}` : held,
+            held: spelled.handle
+                ? `handle:${spelled.handle}`
+                : spelled.value
+                  ? "value"
+                  : held,
         };
     }
 
@@ -960,7 +1011,7 @@ class ProgramEmitter {
                 node,
                 `The engine operation ${name} is not spelled yet.`,
             );
-        if (bindings.length === 0) return this.engineResult(call, "void");
+        if (bindings.length === 0) return this.engineResult(call, "void", node);
         // The tuples read lane by lane run first, in source order: any other
         // argument part that runs code would run after them.
         const bound = new Set(bindings.map((binding) => binding.expression));
@@ -997,6 +1048,7 @@ class ProgramEmitter {
                 cpp: `[&]() { ${statements.join(" ")} return ${call.cpp}; }()`,
             },
             "void",
+            node,
         );
     }
 
@@ -1489,6 +1541,7 @@ class ProgramEmitter {
                     local.declaration,
                     "The engine held in a local declared without createEngine's result is not spelled yet.",
                 );
+            this.engineDeclared = true;
             return `auto ${name} = ${value}; ${storedEngine} = bbl::StoredEngine(${name});`;
         }
         const type = this.heldType(this.localHeld(local), local.declaration);
@@ -1676,7 +1729,8 @@ class ProgramEmitter {
                 engineCallName(statement.value) === "startEngine",
         );
         const engineLocal = this.engineProgram?.facts.engineLocal;
-        if (start < 0 || !engineLocal)
+        // A realm application awaits its engine's start instead.
+        if (start < 0 || !engineLocal || this.engineProgram?.facts.realm)
             return [...cells, ...spelled(block.statements)];
         // `startEngine` runs the frame loop: what follows it runs after the
         // first frame, registered before it (`startContinuationHead`). What
@@ -1731,13 +1785,30 @@ class ProgramEmitter {
             }
             case "declare": {
                 const local = statement.local;
-                const value =
-                    statement.initializer &&
-                    this.expression(
-                        statement.initializer,
-                        this.localHeld(local),
-                        scope,
-                    );
+                // `await createEngine(canvas)`: the native creation completes
+                // before it returns, as the entry compiler spells it; the
+                // engine is held as its creation holds it, not as the promise
+                // its call's type says.
+                const created =
+                    statement.initializer && unview(statement.initializer);
+                const creation =
+                    local === this.engineProgram?.facts.engineLocal &&
+                    created?.kind === "await"
+                        ? this.unconverted(created.value, scope)
+                        : undefined;
+                const value = creation
+                    ? this.convert(
+                          creation.cpp,
+                          creation.held,
+                          this.localHeld(local),
+                          local.declaration,
+                      )
+                    : statement.initializer &&
+                      this.expression(
+                          statement.initializer,
+                          this.localHeld(local),
+                          scope,
+                      );
                 // A captured local's cell is its block's (`block`).
                 if (this.celled(local))
                     return [
@@ -2527,6 +2598,7 @@ class ProgramEmitter {
                             node,
                         ),
                         held(this.storage.representation(expression)),
+                        node,
                     );
                 const object = this.spell(expression.object, scope);
                 return this.propertyRead(object, expression.name, node);
@@ -4405,7 +4477,12 @@ class ProgramEmitter {
     ): IntrinsicSpelling {
         const engine = this.engineProgram?.facts.engineLocal;
         return {
-            engine: () => engine && this.engineReference(engine, scope),
+            // A realm application's document is the window's, whose engine
+            // exists before the program creates its own.
+            engine: () =>
+                this.engineProgram?.facts.realm
+                    ? WINDOW_DOCUMENT_ENGINE_CPP
+                    : engine && this.hostEngineReference(engine, scope, node),
             array: (operands) =>
                 this.argumentArray(
                     operands.map((operand) => ({
@@ -4439,11 +4516,13 @@ class ProgramEmitter {
         node: ts.Node,
     ): Spelled | undefined {
         const engineLocal = this.engineProgram?.facts.engineLocal;
+        // A realm application's timers are its loop's (`set_timer`).
+        if (this.engineProgram?.facts.realm) return undefined;
         const cancel = CANCELS.get(name);
         const kind = cancel ?? SCHEDULERS.get(name);
         if (!engineLocal || (kind !== "timeout" && kind !== "interval"))
             return undefined;
-        const engine = this.engineReference(engineLocal, scope);
+        const engine = this.hostEngineReference(engineLocal, scope, node);
         return this.intrinsicCall(
             name,
             undefined,

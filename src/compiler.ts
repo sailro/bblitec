@@ -143,7 +143,10 @@ import {
 import { promoteLiveTextData } from "./compiler/intrinsics/text.js";
 import { emitSplatStreamAssignment } from "./compiler/splat-stream-surface.js";
 import { emitLibraryNodeParent } from "./compiler/lowered-record-surface.js";
-import { surfaceResizeFunction } from "./compiler/surface-pixel-ratio.js";
+import {
+    surfaceResizeFunction,
+    surfaceResizeInstallCpp,
+} from "./compiler/surface-pixel-ratio.js";
 import { retainedOptions } from "./compiler/intrinsics/retained-options.js";
 import { compileNodeInputMutation } from "./compiler/node-input-surface.js";
 import { checkNodeGeometryMutation } from "./compiler/node-geometry-admission.js";
@@ -5447,16 +5450,15 @@ class Compiler implements LoweringServices {
         });
         const engine = this.realmEngine(cppName);
         this.registerNativeBindingType(cppName, engine.type);
-        // The pin's createEngine resizes its surface once, and every frame
-        // head and cap write runs the same resize: a DOM canvas's backing
-        // store has this one writer.
-        if (this.options.workers) {
-            const resize = surfaceResizeFunction(this);
+        // A DOM canvas's backing store has this one writer.
+        if (this.options.workers)
             this.emit({
                 kind: "expression",
-                code: `bbl::install_surface_resize(*${cppName}, &${resize}, &${resize}_auxiliary);`,
+                code: surfaceResizeInstallCpp(
+                    cppName,
+                    surfaceResizeFunction(this),
+                ),
             });
-        }
         this.engineCreationInsertion = this.body.length;
         if (this.options.workers)
             this.engineCreationExecution = {

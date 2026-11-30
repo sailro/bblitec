@@ -5,6 +5,7 @@ import {
     meshProfileFallbackCpp,
     renderMainIncludes,
     standaloneMainCpp,
+    windowApplicationMainCpp,
 } from "../compiler/output-projection.js";
 import {
     createCompilerProgram,
@@ -19,6 +20,11 @@ import { deploymentLocation } from "../compiler/deployment.js";
 import { entryOptions, type EntryOptions } from "../compiler/entry-options.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
+    UPDATE_WINDOW_DOCUMENT_CPP,
+    uiPrimaryCanvasCpp,
+    WINDOW_DOCUMENT_ENGINE_CPP,
+} from "../compiler/ui-operations.js";
+import {
     sceneRegistrationDefinition,
     type PreparedCall,
     type PreparedSpelling,
@@ -27,6 +33,7 @@ import { emitProgram, type EngineProgram } from "./emit-cpp.js";
 import { uiElementRead, uiElementWrite } from "./emit-dom.js";
 import {
     engineEmission,
+    NativeDefinitions,
     type EngineEmission,
     type EngineEmissionOptions,
 } from "./emit-engine.js";
@@ -273,12 +280,16 @@ function engineOriginated(
 ): EngineEmission {
     const emission = engineEmission(options);
     const engine = <T>(run: () => T): T => refusalOrigin("engine", run);
+    // A realm application's document is the window's.
+    const documentEngine = options.realm
+        ? WINDOW_DOCUMENT_ENGINE_CPP
+        : options.engine;
     return {
         handleType: (handle) => engine(() => emission.handleType(handle)),
         call: (name, args, node, expression) =>
             engine(() => emission.call(name, args, node, expression)),
         read: (object, name, node) =>
-            uiElementRead(object, name, options.engine, node) ??
+            uiElementRead(object, name, documentEngine, options.realm, node) ??
             engine(() => emission.read(object, name, node)),
         write: (object, name, value, node, operator) =>
             uiElementWrite({
@@ -287,7 +298,8 @@ function engineOriginated(
                 value,
                 string:
                     storage.representation(value.expression).kind === "string",
-                engine: options.engine,
+                engine: documentEngine,
+                realm: options.realm,
                 node,
                 compound: operator !== undefined,
             }) ||
@@ -326,9 +338,11 @@ function engineProgram(
         features: [...features],
         runtimeMeshProfiles: lowered.runtimeMeshes.size > 0,
     };
+    const native = new NativeDefinitions();
     return {
         facts: lowered.facts,
         absorbed: lowered.absorbed,
+        native,
         emission: (engineCpp) =>
             engineOriginated(
                 {
@@ -340,6 +354,8 @@ function engineProgram(
                     callbacks: lowered.callbacks,
                     preparedCalls: lowered.preparedCalls,
                     runtimeMeshes: lowered.runtimeMeshes,
+                    realm: lowered.facts.realm,
+                    native,
                 },
                 lowered.storage,
             ),
@@ -353,6 +369,16 @@ function engineProgram(
                     throwReached: false,
                     postProcessCompositeCount: 0,
                     screenSpaceTaskCount: 0,
+                    // A realm application's headers: its loop, its realm engine.
+                    ...(lowered.facts.realm
+                        ? {
+                              workers: {
+                                  namespace: undefined,
+                                  declarations: "",
+                                  hasEngine: true,
+                              },
+                          }
+                        : {}),
                 }),
                 meshProfileFallbackCpp(includes),
                 "namespace bblscene {",
@@ -364,7 +390,36 @@ function engineProgram(
                 "}  // namespace bblscene",
                 "",
             ].join("\n"),
-            main: (entry) => standaloneMainCpp({ body: entry }),
+            // A realm application runs its entry as the window realm's
+            // initialization, on the realm's loop.
+            main: (entry) =>
+                lowered.facts.realm
+                    ? windowApplicationMainCpp({
+                          body: realmBody(lowered.facts, entry),
+                          waitForCanvasReady: lowered.facts.canvasReadyGate,
+                          windowOptions: `bbl::EngineOptions{${stringLiteral(window.title)}, ${window.width}, ${window.height}}`,
+                      })
+                    : standaloneMainCpp({ body: entry }),
         },
     };
+}
+
+/**
+ * A realm application's initialization, as the entry compiler's host
+ * prologue: the document's primary canvas made under each id the program
+ * looks it up by (`primaryCanvasIds`), the window document brought up to
+ * date, then the entry.
+ */
+function realmBody(facts: EngineFacts, entry: string): string {
+    const canvases = facts.primaryCanvasIds.map(
+        (id) =>
+            `        static_cast<void>(${uiPrimaryCanvasCpp(WINDOW_DOCUMENT_ENGINE_CPP, stringLiteral(id))});`,
+    );
+    return [
+        ...canvases,
+        ...(canvases.length > 0
+            ? [`        ${UPDATE_WINDOW_DOCUMENT_CPP}`]
+            : []),
+        entry,
+    ].join("\n");
 }

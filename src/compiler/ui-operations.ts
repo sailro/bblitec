@@ -116,6 +116,21 @@ export function opensCanvasReadyGate(
     return tag === "canvas" && property === "ready";
 }
 
+/** The window realm's document engine: the one a window application's document and its primary canvas live on. */
+export const WINDOW_DOCUMENT_ENGINE_CPP = "bbl::pal::window_document_engine()";
+
+/**
+ * The document's primary canvas, created on first use under the id the
+ * program looks it up by (`id` the C++ of the string), so a lookup by
+ * that id finds the element the engine renders into.
+ */
+export function uiPrimaryCanvasCpp(engine: string, id: string): string {
+    return `bbl::ui_primary_canvas(${engine}, ${id})`;
+}
+
+/** The window document brought up to date once its host elements are made. */
+export const UPDATE_WINDOW_DOCUMENT_CPP = "bbl::pal::update_window_document();";
+
 /** A dataset member's value: its data attribute's, absent where it has none. */
 export function uiDatasetValueCpp(
     engine: string,

@@ -421,6 +421,28 @@ export function engineCreationCpp(
     return `bbl::create_engine(bbl::EngineOptions{${title}, ${width}, ${height}})`;
 }
 
+/**
+ * The engine a realm application opens (`createEngine` in a realm
+ * program): owned (`std::shared_ptr<bbl::Engine>`), rendering into the
+ * window's canvas element `canvas` (a `bbl::UiElementHandle`).
+ */
+export function realmEngineCreationCpp(
+    title: string,
+    width: number,
+    height: number,
+    canvas: string,
+): string {
+    return `bbl::pal::create_realm_engine(bbl::EngineOptions{${title}, ${width}, ${height}}, bbl::pal::window_canvas(${canvas}))`;
+}
+
+/**
+ * A realm engine's start (`startEngine` in a realm program): its frames on
+ * the realm's loop, a `js::Promise<js::PromiseVoid>` of its first frame.
+ */
+export function realmEngineStartCpp(engine: string): string {
+    return `bbl::pal::start_realm_engine(bbl::pal::owned_engine(${engine}))`;
+}
+
 /** `scene.camera = camera`: the scene keeps the camera's handle. */
 export function sceneCameraAssignmentCpp(
     scene: string,
