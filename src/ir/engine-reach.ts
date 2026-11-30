@@ -234,6 +234,7 @@ import type {
 } from "./model.js";
 import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
+import { engineHandleKind } from "./storage.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
 import type { NodeParticleGraphSource } from "../pinned-node-particle.js";
@@ -2214,6 +2215,69 @@ export function engineReach(
                 `A store to the property ${name} of a scene's mesh at run time is not reached yet.`,
             );
     };
+    /**
+     * A store the reach records (`RECORDED_STORES`), on what it reached of
+     * its object (`owner`), in run order or out of it (`ordered`). On an
+     * object the reach does not know: a store to a program object's own
+     * property (a type no engine handle's) is not the engine's, and a record
+     * field that composes nothing, on a material whose type view proves its
+     * family (`materialTypeFamily`, the entry compiler's), is one store at
+     * run time that records nothing; another refuses, as does a scene's
+     * camera out of run order, which run order settles.
+     */
+    const recordedStore = (
+        stored: IrExpression & { kind: "assign" },
+        target: Extract<
+            (IrExpression & { kind: "assign" })["target"],
+            { kind: "property" }
+        >,
+        owner: Reached | undefined,
+        value: Reached | undefined,
+        ordered: boolean,
+    ): void => {
+        const name = target.name;
+        if (!owner) {
+            const object = checker.getNonNullableType(
+                unview(target.object).type,
+            );
+            if (
+                !(object.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) &&
+                !engineHandleKind(object)
+            )
+                return;
+            const field = materialRecordField(name);
+            if (
+                field &&
+                !MATERIAL_COMPOSITION_STORES.includes(name) &&
+                materialFieldHolds(
+                    field.family,
+                    materialTypeFamily(
+                        checker.getNonNullableType(target.object.type),
+                    ),
+                )
+            )
+                return;
+            refuse(
+                stored.node,
+                ordered
+                    ? "A store the engine reach records, on an engine object it does not know, is not reached yet."
+                    : "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
+            );
+        }
+        if (!ordered && name === "camera")
+            refuse(
+                stored.node,
+                "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
+            );
+        store(
+            owner,
+            name,
+            value,
+            stored.node,
+            stored.value,
+            stored.operator === undefined,
+        );
+    };
 
     /**
      * The program function a call calls: by name, or through a local
@@ -2406,7 +2470,18 @@ export function engineReach(
                     return undefined;
                 }
                 const stored = expression(value.value);
-                if (value.target.kind === "property")
+                if (
+                    value.target.kind === "property" &&
+                    RECORDED_STORES.includes(value.target.name)
+                )
+                    recordedStore(
+                        value,
+                        value.target,
+                        expression(value.target.object),
+                        stored,
+                        true,
+                    );
+                else if (value.target.kind === "property")
                     store(
                         expression(value.target.object),
                         value.target.name,
@@ -2924,8 +2999,7 @@ export function engineReach(
             });
         }
         // A store records as in run order, on what the reach knows of its
-        // object and value; a scene's camera, which run order settles,
-        // refuses.
+        // object and value (`recordedStore`).
         for (const stored of stores)
             reach(stored, () => {
                 if (
@@ -2933,36 +3007,12 @@ export function engineReach(
                     stored.target.kind !== "property"
                 )
                     return;
-                const owner = runtimeValue(stored.target.object);
-                // A record field that composes nothing, on a material whose
-                // type view proves its family (`materialTypeFamily`, the
-                // entry compiler's): one store at run time, nothing recorded.
-                const field = !owner && materialRecordField(stored.target.name);
-                if (
-                    field &&
-                    !MATERIAL_COMPOSITION_STORES.includes(stored.target.name) &&
-                    materialFieldHolds(
-                        field.family,
-                        materialTypeFamily(
-                            checker.getNonNullableType(
-                                stored.target.object.type,
-                            ),
-                        ),
-                    )
-                )
-                    return;
-                if (!owner || stored.target.name === "camera")
-                    refuse(
-                        stored.node,
-                        "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
-                    );
-                store(
-                    owner,
-                    stored.target.name,
+                recordedStore(
+                    stored,
+                    stored.target,
+                    runtimeValue(stored.target.object),
                     runtimeValue(stored.value),
-                    stored.node,
-                    stored.value,
-                    stored.operator === undefined,
+                    false,
                 );
             });
     };

@@ -711,6 +711,47 @@ main().catch(console.error);
     );
 });
 
+test("refuses a recorded store on an engine object the reach does not know, and leaves a program object's own", () => {
+    const source = (body: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createSphere, createStandardMaterial, registerScene,
+} from "babylon-lite";
+import type { Camera, Mesh } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const meshes: Mesh[] = [];
+    meshes.push(createSphere(engine));
+${body}
+    addToScene(scene, meshes[0]!);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    // A program object's `camera` is its own property, which records nothing.
+    compileIrSource(
+        source(`    const rig: { camera?: Camera } = {};
+    rig.camera = scene.camera;`),
+        { fileName: "recorded-store.ts" },
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("    meshes[0]!.material = createStandardMaterial();"),
+                { fileName: "recorded-store.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A store the engine reach records, on an engine object it does not know, is not reached yet.",
+    );
+});
+
 test("holds an engine handle's type as the program's stored engine", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
