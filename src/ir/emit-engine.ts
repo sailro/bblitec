@@ -26,6 +26,13 @@ import {
     meshTransformSetCpp,
     sceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
+import {
+    SCENE_IMAGE_PROCESSING_PROPERTIES,
+    sceneImageProcessingNumberPlace,
+    sceneToneMappingCpp,
+    sceneToneMappingEnabledCpp,
+} from "../compiler/scene-image-processing.js";
+import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { recordAt } from "../compiler/record-access.js";
 import {
     lightKindFacts,
@@ -46,6 +53,7 @@ import {
 } from "../engine-operations.js";
 import {
     callbackFunction,
+    engineConstantName,
     generationValue,
     unview,
     UNKNOWN_AT_GENERATION,
@@ -428,6 +436,45 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     },
                 );
                 if (statements) return statements;
+            }
+            // The scene's image processing, by the entry compiler's owner.
+            if (object.handle === "scene" && vector === "imageProcessing") {
+                if (!SCENE_IMAGE_PROCESSING_PROPERTIES.includes(component))
+                    return refuse(
+                        node,
+                        `Unsupported image-processing property '${component}'.`,
+                    );
+                if (operator === undefined) {
+                    if (component === "toneMappingEnabled") {
+                        const enabled = generationValue(value.expression);
+                        if (typeof enabled !== "boolean")
+                            return refuse(
+                                node,
+                                "imageProcessing.toneMappingEnabled takes a boolean generation knows here.",
+                            );
+                        return [
+                            sceneToneMappingEnabledCpp(
+                                object.cpp,
+                                String(enabled),
+                            ),
+                        ];
+                    }
+                    if (component === "toneMapping") {
+                        const record = engineConstantName(value.expression);
+                        if (
+                            record === undefined ||
+                            !toneMappingExportNames().includes(record)
+                        )
+                            return refuse(
+                                node,
+                                `A scene's tone mapping is one of the pinned records: ${toneMappingExportNames().join(", ")}.`,
+                            );
+                        return [sceneToneMappingCpp(object.cpp, record)];
+                    }
+                    return [
+                        `${sceneImageProcessingNumberPlace(object.cpp, component)} = ${spellArgument({ kind: "number", precision: "float" }, value, component)};`,
+                    ];
+                }
             }
             return refuse(
                 node,

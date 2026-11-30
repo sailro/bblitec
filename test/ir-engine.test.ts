@@ -1031,3 +1031,53 @@ main().catch(console.error);
         cpp,
     );
 });
+
+test("stores a scene's image processing as the entry compiler does", () => {
+    const source = (
+        store: string,
+    ) => `import { createEngine, createSceneContext, registerScene, startEngine, StandardToneMapping } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    ${store}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source(`scene.imageProcessing.toneMappingEnabled = false;
+    scene.imageProcessing.exposure = 0.85;
+    scene.imageProcessing.contrast = 1.15;
+    scene.imageProcessing.toneMapping = StandardToneMapping;`),
+        { fileName: "image-processing.ts" },
+    );
+    const lines = cpp.split("\n").map((line) => line.trim());
+    for (const expected of [
+        "l2_scene.environment.tone_mapping_enabled = false;",
+        "l2_scene.environment.exposure = 0.85f;",
+        "l2_scene.environment.contrast = 1.15f;",
+        'l2_scene.environment.tone_mapping = "StandardToneMapping";',
+    ])
+        assert.ok(
+            lines.includes(expected),
+            `missing line:\n${expected}\nin:\n${cpp}`,
+        );
+    for (const [store, detail] of [
+        [
+            "scene.imageProcessing.toneMappingEnabled = Math.random() > 2;",
+            "imageProcessing.toneMappingEnabled takes a boolean generation knows here.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(store), {
+                    fileName: "image-processing.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
+});
