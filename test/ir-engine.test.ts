@@ -1295,8 +1295,8 @@ main().catch(console.error);
 test("follows a helper with a defaulted and a rest parameter, its default reached at the call", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
-import type { EngineContext, Mesh, SceneContext, StandardMaterial } from "babylon-lite";
-function addBoxes(engine: EngineContext, scene: SceneContext, material: StandardMaterial = createStandardMaterial(), ...sizes: number[]): Mesh {
+import type { EngineContext, Mesh, SceneContext } from "babylon-lite";
+function addBoxes(engine: EngineContext, scene: SceneContext, material: ReturnType<typeof createStandardMaterial> = createStandardMaterial(), ...sizes: number[]): Mesh {
     const box = createBox(engine, 1);
     box.material = material;
     addToScene(scene, box);
