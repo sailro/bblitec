@@ -997,6 +997,64 @@ main().catch(console.error);
     );
 });
 
+test("spells a colour's and a camera target's lanes at run time where generation does not know them", () => {
+    const source = (color: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createBox, createStandardMaterial, registerScene } from "babylon-lite";
+
+const TARGET = { x: 1, y: 2, z: 3 };
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, TARGET);
+    const paint = (color: ${color}): void => {
+        const box = createBox(engine, 1);
+        const material = createStandardMaterial();
+        material.diffuseColor = color;
+        box.material = material;
+        addToScene(scene, box);
+    };
+    paint([0.1, 0.2, 0.3]);
+    for (let i = 0; i < 3; i++) {
+        const box = createBox(engine, 1);
+        const material = createStandardMaterial();
+        material.diffuseColor = [i / 2, 0.4, 0.5];
+        box.material = material;
+        addToScene(scene, box);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("[number, number, number]"), {
+        fileName: "runtime-lanes.ts",
+    });
+    // An object's fields by name, a tuple's by element, a literal's elements.
+    assert.match(
+        cpp,
+        /bbl::create_arc_rotate_camera\(\w+, 0\.0, 1\.0, 5\.0, bbl::Vec3d\{bbl::ir::to_number\(bbl::ir::get\(\w+\.ref\("TARGET"\), "x", cache_\d+\)\), /,
+    );
+    assert.match(
+        cpp,
+        /bbl::js::Array<double>\{bbl::ir::to_number\(bbl::ir::element\(\w+, 0\.0\)\), bbl::ir::to_number\(bbl::ir::element\(\w+, 1\.0\)\), bbl::ir::to_number\(bbl::ir::element\(\w+, 2\.0\)\)\}/,
+    );
+    assert.match(cpp, /bbl::js::Array<double>\{\(\w+ \/ 2\.0\), 0\.4, 0\.5\}/);
+    // An array whose type proves no lanes.
+    assert.throws(
+        () =>
+            compileIrSource(source("number[]"), {
+                fileName: "runtime-lanes-array.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "diffuseColor takes a list of 3 numbers: one generation knows, an array literal, or a tuple.",
+    );
+});
+
 test("runs a page without an engine as a realm program on the window's document", () => {
     const result = compileIrSource(
         `const panel = document.createElement("div");
