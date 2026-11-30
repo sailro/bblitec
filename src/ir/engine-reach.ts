@@ -50,6 +50,8 @@ import {
     engineConstantName,
     generationDocument,
     localInitializer,
+    rewriteBlocks,
+    withUnrolledCounter,
     reachedFunctions,
     unsettledAwait,
     unview,
@@ -147,6 +149,28 @@ import type {
 import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
+import type { NodeParticleGraphSource } from "../pinned-node-particle.js";
+import {
+    PARTICLE_BUILD_OPTIONS,
+    PARTICLE_BUILD_OPTIONS_REFUSAL,
+    particleBillboardCpp,
+    particleBillboardSyncCpp,
+    recordParticleBillboard,
+    recordParticleBillboardSync,
+    recordParticleStep,
+    requireOneParticleKind,
+} from "../compiler/intrinsics/particle.js";
+import {
+    isDeterministicRandomRead,
+    recordDeterministicRandomArrow,
+} from "../compiler/deterministic-random.js";
+import { libraryGlobal } from "../compiler/symbols.js";
+import {
+    counterWrite,
+    staticIndexLoopIterations,
+    staticIndexLoopShape,
+} from "../compiler/counted-loops.js";
+import { MAX_STATIC_ITERATIONS } from "../compiler/static-expansion.js";
 import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import { vectorLanes } from "./emit-engine.js";
 
@@ -204,6 +228,18 @@ type Reached =
     | { readonly kind: "sprite-layer"; readonly depth: string }
     /** A scene's `imageProcessing`. */
     | { readonly kind: "image-processing" }
+    /** A node-particle graph, a set generation builds, its systems, one of them. */
+    | {
+          readonly kind: "particle-graph";
+          readonly graph: NodeParticleGraphSource;
+      }
+    | { readonly kind: "particle-set"; readonly set: number }
+    | { readonly kind: "particle-systems"; readonly set: number }
+    | {
+          readonly kind: "particle-system";
+          readonly set: number;
+          readonly system: number;
+      }
     /** An array literal's elements (what `await Promise.all([...])` settles into). */
     | {
           readonly kind: "tuple";
@@ -226,6 +262,15 @@ export function engineReach(
     const prepared = new Map<IrExpression, PreparedSpelling>();
     const preparedCalls = new Map<IrExpression, PreparedCall>();
     const runtimeMeshes = new Map<IrExpression, number>();
+    /**
+     * What generation consumes whole (a node-particle build or step, the
+     * Math.random seed of a bake): the statements holding them, the locals
+     * holding what they made and the loops unrolled for them, which the
+     * reach erases once it has walked the program.
+     */
+    const generated = new Set<IrExpression>();
+    const generationLocals = new Set<IrLocal>();
+    const unrolled = new Set<IrStatement>();
     /**
      * `setShaderUniform` on a shader material the reach knows, by a name
      * generation knows: the write to the slot generation resolves
@@ -290,6 +335,91 @@ export function engineReach(
     };
     let registered = false;
     let started = false;
+    /** What the node-particle bake's records read: the IR decides run order itself. */
+    const particleBake = {
+        get sceneManifest() {
+            return sceneManifest;
+        },
+        fail: (node: ts.Node, message: string): never => refuse(node, message),
+        isRuntimeResourceConstruction: () => false,
+    };
+    /**
+     * A node-particle graph: a JSON document generation knows, or a scene
+     * module's export (or zero-argument factory) generation runs.
+     */
+    const particleGraph = (source: IrExpression): NodeParticleGraphSource => {
+        const document = generationDocument(source);
+        if (document !== UNKNOWN_AT_GENERATION) {
+            const graph: unknown =
+                typeof document === "string" ? JSON.parse(document) : document;
+            if (!isPlainRecord(graph))
+                return refuse(
+                    source.node,
+                    "A node-particle graph is a JSON object.",
+                );
+            return { kind: "literal", graph };
+        }
+        const read = unview(source);
+        const reference =
+            read.kind === "call"
+                ? read.arguments.length === 0
+                    ? executedModule(read)
+                    : undefined
+                : ts.isExpression(read.node)
+                  ? executedModuleReference(moduleReferences, read.node)
+                  : undefined;
+        if (!reference)
+            return refuse(
+                source.node,
+                "A node-particle graph must be a static JSON literal or a module export this compiler can run at generation.",
+            );
+        return {
+            kind: "module",
+            module: reference.module,
+            exportName: reference.exportName,
+            ...(read.kind === "call" ? { args: [] } : {}),
+        };
+    };
+    /** A build's emitter and texture base URL, values generation knows. */
+    const particleBuildOptions = (
+        options: IrExpression | undefined,
+    ): {
+        emitter: readonly [number, number, number];
+        textureBaseUrl?: string;
+    } => {
+        const object = options && unview(options);
+        if (!options) return { emitter: [0, 0, 0] };
+        if (object?.kind !== "object")
+            return refuse(
+                options.node,
+                "A node-particle build's options are an object literal here.",
+            );
+        if (
+            object.layout.fields.some(
+                (field) => !PARTICLE_BUILD_OPTIONS.includes(field.name),
+            )
+        )
+            refuse(options.node, PARTICLE_BUILD_OPTIONS_REFUSAL);
+        const emitter = objectField(options, "emitter");
+        const lanes = emitter && vectorLanes(generationValue(emitter));
+        if (emitter && lanes?.length !== 3)
+            refuse(
+                emitter.node,
+                "A node-particle build's emitter is an { x, y, z } generation knows.",
+            );
+        const base = objectField(options, "textureBaseUrl");
+        const url = base && generationValue(base);
+        if (base && typeof url !== "string")
+            refuse(
+                base.node,
+                "A node-particle build's textureBaseUrl is a string generation knows.",
+            );
+        const [x = 0, y = 0, z = 0] = lanes ?? [];
+        return {
+            emitter: [x, y, z],
+            ...(typeof url === "string" ? { textureBaseUrl: url } : {}),
+        };
+    };
     /** Whether the program creates a property animation group. */
     let propertyGroups = false;
     const sceneManifest = new SceneManifestRecorder({
@@ -750,6 +880,115 @@ export function engineReach(
             case "setSubtreeVisible":
                 subtreeVisible(call);
                 return undefined;
+            // The node-particle family's frozen path: generation builds and
+            // steps each set, the bake draws it; what generation consumes
+            // the reach erases (`generated`).
+            case "parseNodeParticleSource": {
+                const source = argument(call, 0);
+                if (!source)
+                    return refuse(
+                        call.node,
+                        "parseNodeParticleSource takes its graph.",
+                    );
+                generated.add(call);
+                return { kind: "particle-graph", graph: particleGraph(source) };
+            }
+            case "buildNodeParticleSet":
+            case "buildNodeParticleSetWithBlendModes":
+            case "buildNodeParticleSetWithNoiseTextures": {
+                const graph = args[2];
+                if (graph?.kind !== "particle-graph")
+                    return refuse(
+                        call.node,
+                        `${name} takes a graph parseNodeParticleSource parsed.`,
+                    );
+                requireOneParticleKind(particleBake, false, call.node);
+                const options = particleBuildOptions(argument(call, 3));
+                const sets = sceneManifest.reachedNodeParticles.sets;
+                sets.push({ graph: graph.graph, builder: name, ...options });
+                generated.add(call);
+                return { kind: "particle-set", set: sets.length - 1 };
+            }
+            case "startParticleSystem":
+            case "stopParticleSystem":
+            case "animateParticleSystem": {
+                const [system] = args;
+                if (system?.kind !== "particle-system")
+                    return refuse(
+                        call.node,
+                        "This particle system did not come from a built node-particle set.",
+                    );
+                const { set, system: index } = system;
+                const ratio =
+                    name === "animateParticleSystem"
+                        ? generationValue(argument(call, 1) ?? call)
+                        : undefined;
+                if (
+                    name === "animateParticleSystem" &&
+                    typeof ratio !== "number"
+                )
+                    refuse(
+                        call.node,
+                        "animateParticleSystem's scaled ratio is a number generation knows.",
+                    );
+                recordParticleStep(
+                    particleBake,
+                    typeof ratio === "number"
+                        ? { op: "animate", set, system: index, ratio }
+                        : {
+                              op:
+                                  name === "startParticleSystem"
+                                      ? "start"
+                                      : "stop",
+                              set,
+                              system: index,
+                          },
+                    call.node,
+                );
+                generated.add(call);
+                return undefined;
+            }
+            case "createParticleBillboard": {
+                const [system] = args;
+                if (system?.kind !== "particle-system")
+                    return refuse(
+                        call.node,
+                        "This particle system did not come from a built node-particle set.",
+                    );
+                recordParticleBillboard(
+                    particleBake,
+                    system.set,
+                    system.system,
+                    call.node,
+                );
+                preparedCalls.set(call, (engine) =>
+                    particleBillboardCpp(engine, system.set, system.system),
+                );
+                return undefined;
+            }
+            case "syncParticleBillboard": {
+                const [system] = args;
+                if (system?.kind !== "particle-system")
+                    return refuse(
+                        call.node,
+                        "This particle system did not come from a built node-particle set.",
+                    );
+                recordParticleBillboardSync(
+                    particleBake,
+                    system.set,
+                    system.system,
+                    call.node,
+                );
+                preparedCalls.set(call, (engine, [, billboard]) =>
+                    particleBillboardSyncCpp(
+                        engine,
+                        system.set,
+                        system.system,
+                        billboard?.cpp ?? "",
+                    ),
+                );
+                return undefined;
+            }
             // A primitive physics aggregate: its pinned shape type by name,
             // its options numbers generation knows.
             case "createPhysicsAggregate": {
@@ -1154,13 +1393,15 @@ export function engineReach(
         owner: Reached | undefined,
         name: string,
     ): Reached | undefined =>
-        owner?.kind !== "scene"
-            ? undefined
-            : name === "camera"
-              ? owner.camera
-              : name === "imageProcessing"
-                ? { kind: "image-processing" }
-                : undefined;
+        owner?.kind === "particle-set" && name === "systems"
+            ? { kind: "particle-systems", set: owner.set }
+            : owner?.kind !== "scene"
+              ? undefined
+              : name === "camera"
+                ? owner.camera
+                : name === "imageProcessing"
+                  ? { kind: "image-processing" }
+                  : undefined;
     const expression = (
         value: IrExpression,
         awaited = false,
@@ -1252,11 +1493,40 @@ export function engineReach(
                 const owner = expression(value.object);
                 const index = generationValue(value.index);
                 if (typeof index !== "number") reachUnordered(value.index);
+                if (
+                    owner?.kind === "particle-systems" &&
+                    typeof index === "number"
+                )
+                    return {
+                        kind: "particle-system",
+                        set: owner.set,
+                        system: index,
+                    };
                 return owner?.kind === "tuple" && typeof index === "number"
                     ? owner.values[index]
                     : undefined;
             }
             case "assign": {
+                // `Math.random = <arrow>`: a frozen bake's seed, which
+                // generation runs before the steps after it; any other
+                // store of it is emission's to refuse.
+                if (
+                    sceneManifest.reachedNodeParticles.sets.length > 0 &&
+                    value.target.kind === "property" &&
+                    value.target.name === "random" &&
+                    unview(value.target.object).kind === "global" &&
+                    ts.isBinaryExpression(value.node) &&
+                    ts.isPropertyAccessExpression(value.node.left) &&
+                    isDeterministicRandomRead(randomContext, value.node.left)
+                ) {
+                    recordDeterministicRandomArrow(
+                        randomContext,
+                        value.node,
+                        checker,
+                    );
+                    generated.add(value);
+                    return undefined;
+                }
                 const stored = expression(value.value);
                 if (value.target.kind === "property")
                     store(
@@ -1276,6 +1546,168 @@ export function engineReach(
         }
     };
 
+    /** Whether a loop's body steps a generation bake (`EngineOperation.generation`). */
+    const unrollable = (loop: IrStatement & { kind: "loop" }): boolean => {
+        let steps = false;
+        walker((value) => {
+            const name = engineCallName(value);
+            if (name !== undefined && engineOperation(name)?.generation)
+                steps = true;
+        }).block(loop.body);
+        return steps;
+    };
+    let unrolledIterations = 0;
+    /**
+     * A counted loop of generation steps, walked once per iteration with
+     * its counter at the iteration's value (`staticIndexLoopShape`), its
+     * count generation's: a literal start up by one to a bound generation
+     * knows, the counter written nowhere else, within the compilation's
+     * budget (`MAX_STATIC_ITERATIONS`). Every statement of its body is
+     * generation's, so the loop goes with them.
+     */
+    const unroll = (loop: IrStatement & { kind: "loop" }): void => {
+        const test = loop.test && unview(loop.test);
+        const site = loop.test?.node ?? sourceFile;
+        const statement_ = site.parent;
+        const shape =
+            !loop.testAfter && statement_ && ts.isForStatement(statement_)
+                ? staticIndexLoopShape(moduleReferences.symbols, statement_)
+                : undefined;
+        const counter = test?.kind === "binary" ? unview(test.left) : undefined;
+        const bound =
+            test?.kind === "binary" ? generationValue(test.right) : undefined;
+        const iterations =
+            shape && typeof bound === "number"
+                ? staticIndexLoopIterations(shape, bound)
+                : undefined;
+        const symbol =
+            shape && moduleReferences.symbols.valueSymbol(shape.indexBinding);
+        if (
+            !shape ||
+            !statement_ ||
+            !ts.isForStatement(statement_) ||
+            counter?.kind !== "local" ||
+            iterations === undefined ||
+            !symbol ||
+            counterWrite(checker, symbol, statement_.statement)
+        )
+            return refuse(
+                site,
+                "A loop of generation steps unrolls from a literal start up by one to a bound generation knows, its counter written nowhere else.",
+            );
+        unrolledIterations += iterations;
+        if (unrolledIterations > MAX_STATIC_ITERATIONS)
+            refuse(
+                site,
+                `The loops of generation steps unroll ${MAX_STATIC_ITERATIONS} static iterations at most.`,
+            );
+        for (let index = 0; index < iterations; index++)
+            withUnrolledCounter(counter.local, shape.start + index, () => {
+                for (const inner of loop.body.statements) statement(inner);
+            });
+        if (
+            !loop.body.statements.every(
+                (inner) =>
+                    inner.kind === "expression" && generated.has(inner.value),
+            )
+        )
+            refuse(
+                site,
+                "A loop mixing generation steps and run-time code is not reached yet.",
+            );
+        unrolled.add(loop);
+    };
+    /** What `recordDeterministicRandomArrow` reads of the program. */
+    const randomContext = {
+        libraryGlobal: (expression: ts.Expression) =>
+            libraryGlobal(checker, expression),
+        get sceneManifest() {
+            return sceneManifest;
+        },
+        fail: (node: ts.Node, message: string): never => refuse(node, message),
+    };
+    /**
+     * Erases what generation consumed (`generated`): its statements, the
+     * loops unrolled for it and the locals holding what it made; a call
+     * whose spelling the reach prepared reads such a local as a constant
+     * standing for it, and any other read refuses. The seed a bake ran
+     * leaves no run-time Math.random read behind.
+     */
+    const eraseGenerated = (): void => {
+        const consumed = (value: IrExpression): boolean => {
+            const read = unview(value);
+            return read.kind === "local" && generationLocals.has(read.local);
+        };
+        const standIn = (call: IrExpression): IrExpression | undefined => {
+            const prepared =
+                call.kind === "call" ? preparedCalls.get(call) : undefined;
+            if (call.kind !== "call" || !prepared) return undefined;
+            if (!call.arguments.some((each) => consumed(each.value)))
+                return undefined;
+            const rebuilt: IrExpression = {
+                ...call,
+                arguments: call.arguments.map((each) =>
+                    consumed(each.value)
+                        ? {
+                              ...each,
+                              value: {
+                                  node: each.value.node,
+                                  type: checker.getNumberType(),
+                                  kind: "constant",
+                                  value: 0,
+                              },
+                          }
+                        : each,
+                ),
+            };
+            preparedCalls.set(rebuilt, prepared);
+            return rebuilt;
+        };
+        for (const fn of program.functions)
+            rewriteBlocks(fn.body, (each) => {
+                if (each.kind === "expression") {
+                    if (generated.has(each.value)) return null;
+                    const rebuilt = standIn(each.value);
+                    return rebuilt && { kind: "expression", value: rebuilt };
+                }
+                if (each.kind === "loop" && unrolled.has(each)) return null;
+                if (each.kind === "declare") {
+                    if (generationLocals.has(each.local)) return null;
+                    const rebuilt =
+                        each.initializer && standIn(each.initializer);
+                    return rebuilt && { ...each, initializer: rebuilt };
+                }
+                return undefined;
+            });
+        for (const fn of program.functions)
+            walkFunction(fn, (value) => {
+                if (consumed(value))
+                    refuse(
+                        value.node,
+                        "A value a node-particle bake consumed is read at run time.",
+                    );
+            });
+        if (
+            !sceneManifest.reachedNodeParticles.steps.some(
+                (step) => step.op === "random",
+            )
+        )
+            return;
+        const absorbed = absorbedFunctions(program, prepared);
+        for (const fn of program.functions)
+            if (!absorbed.has(fn))
+                walkFunction(fn, (value) => {
+                    if (
+                        value.kind === "call" &&
+                        value.callee.kind === "intrinsic" &&
+                        value.callee.name === "Math.random"
+                    )
+                        refuse(
+                            value.node,
+                            "A Math.random read at run time, after a node-particle bake's seed replaced it at generation, is not reached.",
+                        );
+                });
+    };
     /** A statement in run order; a `return`'s value is what it returns. */
     const statement = (
         each: IrStatement,
@@ -1284,7 +1716,20 @@ export function engineReach(
         else if (each.kind === "declare") {
             const reached = each.initializer && expression(each.initializer);
             if (reached) values.set(each.local, reached);
-        } else if (each.kind === "return")
+            if (
+                reached?.kind === "particle-graph" ||
+                reached?.kind === "particle-set" ||
+                reached?.kind === "particle-system"
+            )
+                generationLocals.add(each.local);
+        } else if (each.kind === "block")
+            // A block runs its statements once, in order.
+            for (const inner of each.body.statements) {
+                const result = statement(inner);
+                if (result) return result;
+            }
+        else if (each.kind === "loop" && unrollable(each)) unroll(each);
+        else if (each.kind === "return")
             return { returned: each.value && expression(each.value) };
         else reachUnordered({ statements: [each] });
         return undefined;
@@ -1646,6 +2091,7 @@ export function engineReach(
         reachUnorderedFunction(next);
     }
 
+    eraseGenerated();
     sceneManifest.settle();
 
     const positions = (nodes: readonly ts.Node[]): Set<number> =>

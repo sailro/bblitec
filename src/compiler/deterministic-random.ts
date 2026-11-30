@@ -76,7 +76,7 @@ export function isDeterministicRandomRead(
 
 /** TypeScript-only expression forms an arrow's text may not carry. */
 function refuseTypeSyntax(
-    context: DeterministicRandomContext,
+    context: Pick<DeterministicRandomContext, "fail">,
     arrow: ts.ArrowFunction,
 ): void {
     const visit = (node: ts.Node): void => {
@@ -158,7 +158,7 @@ function seedFactoryJs(factory: ts.FunctionDeclaration): string {
  * moving.
  */
 function capturedDeclarations(
-    context: DeterministicRandomContext,
+    context: Pick<DeterministicRandomContext, "libraryGlobal" | "fail">,
     arrow: ts.ArrowFunction | ts.FunctionDeclaration,
     checker: ts.TypeChecker,
 ): string[] {
@@ -339,6 +339,23 @@ export function emitDeterministicRandomInstall(
         });
         return true;
     }
+    recordDeterministicRandomArrow(context, expression, checker);
+    return true;
+}
+
+/**
+ * Record `Math.random = <arrow>` as a frozen bake's seed: the arrow's text
+ * and the numeric locals it closes over travel to the driver, which runs
+ * them before the steps that follow; the assignment lowers to nothing.
+ */
+export function recordDeterministicRandomArrow(
+    context: Pick<
+        DeterministicRandomContext,
+        "libraryGlobal" | "sceneManifest" | "fail"
+    >,
+    expression: ts.BinaryExpression,
+    checker: ts.TypeChecker,
+): void {
     if (!ts.isArrowFunction(expression.right)) {
         context.fail(
             expression,
@@ -367,7 +384,6 @@ export function emitDeterministicRandomInstall(
         declarations: capturedDeclarations(context, arrow, checker),
         arrow: arrow.getText(),
     });
-    return true;
 }
 
 /**

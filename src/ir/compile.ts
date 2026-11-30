@@ -170,6 +170,10 @@ function lowerIr(
             source: fileName,
             assets: [...reach.assets.values()],
             assetPayloads: reach.assetPayloads,
+            // The frozen sets generation builds, which the driver bakes.
+            ...(reach.sceneManifest.reachedNodeParticles.sets.length > 0
+                ? { nodeParticles: reach.sceneManifest.reachedNodeParticles }
+                : {}),
         },
         inputs: localFiles,
         options: resolved,

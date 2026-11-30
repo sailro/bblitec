@@ -143,8 +143,22 @@ function graphSource(
     };
 }
 
+/** The options a node-particle build takes. */
+export const PARTICLE_BUILD_OPTIONS: readonly string[] = [
+    "emitter",
+    "textureBaseUrl",
+];
+export const PARTICLE_BUILD_OPTIONS_REFUSAL =
+    "Reached node-particle builds take 'emitter' and 'textureBaseUrl'; an emitter world matrix is not lowered.";
+
+/** What the node-particle bake's records read of a compilation. */
+export type ParticleBakeContext = Pick<
+    ParticleIntrinsicContext,
+    "sceneManifest" | "fail" | "isRuntimeResourceConstruction"
+>;
+
 /** Whether a live pure-2D binding already took this set. */
-function isLive(context: ParticleIntrinsicContext, set: number): boolean {
+function isLive(context: ParticleBakeContext, set: number): boolean {
     return context.sceneManifest.reachedNodeParticles.sprite2d.some(
         (binding) => binding.set === set && binding.live === true,
     );
@@ -370,8 +384,8 @@ function buildOptions(
     validateObjectProperties(
         context,
         options,
-        ["emitter", "textureBaseUrl"],
-        "Reached node-particle builds take 'emitter' and 'textureBaseUrl'; an emitter world matrix is not lowered.",
+        PARTICLE_BUILD_OPTIONS,
+        PARTICLE_BUILD_OPTIONS_REFUSAL,
     );
     const emitter = emitterVector(
         context,
@@ -413,7 +427,7 @@ function systemOf(
 
 /** Whether a `createParticleBillboard` already froze this system. */
 function isFrozen(
-    context: ParticleIntrinsicContext,
+    context: ParticleBakeContext,
     set: number,
     system: number,
 ): boolean {
@@ -431,7 +445,7 @@ function isFrozen(
  * wrong pose.
  */
 function requireUnbaked(
-    context: ParticleIntrinsicContext,
+    context: ParticleBakeContext,
     set: number,
     system: number,
     node: ts.Node,
@@ -462,6 +476,107 @@ function requireUnbaked(
                 "binding; a scene step on a live system is not lowered.",
         );
     }
+}
+
+/**
+ * Refuse a set whose kind differs from the program's others: native
+ * provider-backed and generation-only sets must observe one Math.random
+ * sequence.
+ */
+export function requireOneParticleKind(
+    context: Pick<ParticleBakeContext, "sceneManifest" | "fail">,
+    native: boolean,
+    node: ts.Node,
+): void {
+    if (
+        context.sceneManifest.reachedNodeParticles.sets.some(
+            (set) => !!set.native !== native,
+        )
+    )
+        context.fail(
+            node,
+            "Native provider-backed and generation-only particle sets cannot share one program; their simulations must observe one Math.random sequence.",
+        );
+}
+
+/** A frozen system's lifecycle or animation step, which the bake replays in order. */
+export function recordParticleStep(
+    context: ParticleBakeContext,
+    step:
+        | { op: "start" | "stop"; set: number; system: number }
+        | { op: "animate"; set: number; system: number; ratio: number },
+    node: ts.Node,
+): void {
+    requireUnbaked(context, step.set, step.system, node);
+    context.sceneManifest.reachedNodeParticles.steps.push(step);
+}
+
+/** A frozen system's billboard: the bake's state, once per system. */
+export function recordParticleBillboard(
+    context: ParticleBakeContext,
+    set: number,
+    system: number,
+    node: ts.Node,
+): void {
+    if (context.sceneManifest.reachedNodeParticles.sets[set]?.native)
+        context.fail(
+            node,
+            "Provider-backed particle systems draw through registerNodeParticleSet; the explicit billboard bridge only carries frozen state.",
+        );
+    if (!isFrozen(context, set, system))
+        context.sceneManifest.reachedNodeParticles.billboards.push({
+            set,
+            system,
+        });
+}
+
+/** The billboard a frozen system's bake draws through. */
+export function particleBillboardCpp(
+    engine: string,
+    set: number,
+    system: number,
+): string {
+    return `bbl::upstream::create_node_particle_billboard(${engine}, ${set}, ${system})`;
+}
+
+/**
+ * A billboard's one write of its system's frozen state: the generated sync
+ * appends to a system the generated create just made, so the pin's own
+ * clearBillboardSprites is the identity there and a second call would
+ * double every particle.
+ */
+export function recordParticleBillboardSync(
+    context: Pick<ParticleBakeContext, "sceneManifest" | "fail">,
+    set: number,
+    system: number,
+    node: ts.Node,
+): void {
+    const frozen = context.sceneManifest.reachedNodeParticles.billboards.find(
+        (candidate) => candidate.set === set && candidate.system === system,
+    );
+    if (!frozen)
+        return context.fail(
+            node,
+            "syncParticleBillboard writes the billboard " +
+                "createParticleBillboard made for this system.",
+        );
+    if (frozen.synced)
+        context.fail(
+            node,
+            "This particle system was already synced; the bake " +
+                "carries one state.",
+        );
+    writable(frozen).synced = true;
+}
+
+/** `syncParticleBillboard`'s write of a frozen system into its billboard. */
+export function particleBillboardSyncCpp(
+    engine: string,
+    set: number,
+    system: number,
+    billboard: string,
+): string {
+    return `bbl::upstream::sync_node_particle_billboard(${engine}, ${set}, ${system}, ${billboard})`;
 }
 
 export function compileParticleIntrinsic(
@@ -603,16 +718,7 @@ export function compileParticleIntrinsic(
                     "A provider-backed particle set must be built before recurring frame callbacks; each build needs its own native identity.",
                 );
             }
-            if (
-                context.sceneManifest.reachedNodeParticles.sets.some(
-                    (set) => !!set.native !== !!provider,
-                )
-            ) {
-                context.fail(
-                    call,
-                    "Native provider-backed and generation-only particle sets cannot share one program; their simulations must observe one Math.random sequence.",
-                );
-            }
+            requireOneParticleKind(context, !!provider, call);
             // A flow-map graph derives its view-projection from the
             // scene's camera during the build, so the driver replays that
             // camera; a builder that reaches the arm without a recordable
@@ -663,12 +769,18 @@ export function compileParticleIntrinsic(
                     cpp: `bbl::upstream::${importedName === "startParticleSystem" ? "start" : "stop"}_native_node_particle_system(${set}, ${system})`,
                 };
             }
-            requireUnbaked(context, set, system, call);
-            context.sceneManifest.reachedNodeParticles.steps.push({
-                op: importedName === "startParticleSystem" ? "start" : "stop",
-                set,
-                system,
-            });
+            recordParticleStep(
+                context,
+                {
+                    op:
+                        importedName === "startParticleSystem"
+                            ? "start"
+                            : "stop",
+                    set,
+                    system,
+                },
+                call,
+            );
             return { kind: "void", cpp: "" };
         }
 
@@ -683,36 +795,23 @@ export function compileParticleIntrinsic(
                     cpp: `bbl::upstream::animate_native_node_particle_system(${set}, ${system}, ${context.compileNumber(argumentAt(call, 1), "double")})`,
                 };
             }
-            requireUnbaked(context, set, system, call);
             const ratio = compileStaticNumber(
                 context,
                 argumentAt(call, 1),
                 "animateParticleSystem's scaled ratio",
             );
-            context.sceneManifest.reachedNodeParticles.steps.push({
-                op: "animate",
-                set,
-                system,
-                ratio,
-            });
+            recordParticleStep(
+                context,
+                { op: "animate", set, system, ratio },
+                call,
+            );
             return { kind: "void", cpp: "" };
         }
 
         case "createParticleBillboard": {
             context.expectArgumentCount(call, 1, 1);
             const { value, set, system } = systemOf(context, call);
-            if (context.sceneManifest.reachedNodeParticles.sets[set]?.native) {
-                context.fail(
-                    call,
-                    "Provider-backed particle systems draw through registerNodeParticleSet; the explicit billboard bridge only carries frozen state.",
-                );
-            }
-            if (!isFrozen(context, set, system)) {
-                context.sceneManifest.reachedNodeParticles.billboards.push({
-                    set,
-                    system,
-                });
-            }
+            recordParticleBillboard(context, set, system, call);
             const engineCpp =
                 value.engineCpp ?? context.requireDefaultEngine(call);
             context.reachFeature("sprite:billboard", call);
@@ -724,9 +823,7 @@ export function compileParticleIntrinsic(
             // the baked mode rather than from this call site.
             return {
                 kind: "billboard-system",
-                cpp:
-                    "bbl::upstream::create_node_particle_billboard(" +
-                    `${engineCpp}, ${set}, ${system})`,
+                cpp: particleBillboardCpp(engineCpp, set, system),
                 engineCpp,
             };
         }
@@ -740,37 +837,12 @@ export function compileParticleIntrinsic(
                 "billboard-system",
                 argumentAt(call, 1),
             );
-            const frozen =
-                context.sceneManifest.reachedNodeParticles.billboards.find(
-                    (candidate) =>
-                        candidate.set === set && candidate.system === system,
-                );
-            if (!frozen) {
-                context.fail(
-                    call,
-                    "syncParticleBillboard writes the billboard " +
-                        "createParticleBillboard made for this system.",
-                );
-            }
-            // One frozen state, one write: the generated sync appends to a
-            // system the generated create just made, so the pin's own
-            // clearBillboardSprites is the identity there and a second call
-            // would double every particle.
-            if (frozen.synced) {
-                context.fail(
-                    call,
-                    "This particle system was already synced; the bake " +
-                        "carries one state.",
-                );
-            }
-            writable(frozen).synced = true;
+            recordParticleBillboardSync(context, set, system, call);
             const engineCpp =
                 billboard.engineCpp ?? context.requireDefaultEngine(call);
             context.emit({
                 kind: "expression",
-                code:
-                    "bbl::upstream::sync_node_particle_billboard(" +
-                    `${engineCpp}, ${set}, ${system}, ${billboard.cpp});`,
+                code: `${particleBillboardSyncCpp(engineCpp, set, system, billboard.cpp)};`,
             });
             return { kind: "void", cpp: "" };
         }

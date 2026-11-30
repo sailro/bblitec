@@ -47,11 +47,7 @@ import {
     sceneNodeTransformDescriptor,
     type SceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
-import {
-    staticIndexLoopShape,
-    staticIndexLoopIterations,
-    loopBoundMayChange,
-} from "./resource-loops.js";
+import { loopBoundMayChange } from "./resource-loops.js";
 import {
     integerCounterRead,
     integerLoopConditionCpp,
@@ -132,7 +128,11 @@ import { ownEntries } from "./object-statics.js";
 import { ASSIGNMENT_OPERATORS } from "../lowering/pinned-operators.js";
 import { renderNativeEmission } from "./native-statements.js";
 import { isNativeInertCall } from "./native-inert-calls.js";
-import { counterWrite } from "./counted-loops.js";
+import {
+    counterWrite,
+    staticIndexLoopIterations,
+    staticIndexLoopShape,
+} from "./counted-loops.js";
 
 import { knownCondition, ownKeysKnown } from "./values/model.js";
 import { staticStringCoercion } from "./expressions.js";

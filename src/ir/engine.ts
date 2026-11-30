@@ -198,6 +198,22 @@ const parameterArguments = new WeakMap<IrLocal, readonly IrExpression[]>();
 
 /** The locals `generationValue` is reading through, so a cycle is unknown. */
 const readingLocals = new Set<IrLocal>();
+/** The counters of the loops the engine reach unrolls, each at its iteration's value. */
+const unrolledCounters = new Map<IrLocal, number>();
+
+/** Runs `run` with generation reading `counter` as `value` (a loop the engine reach unrolls). */
+export function withUnrolledCounter<T>(
+    counter: IrLocal,
+    value: number,
+    run: () => T,
+): T {
+    unrolledCounters.set(counter, value);
+    try {
+        return run();
+    } finally {
+        unrolledCounters.delete(counter);
+    }
+}
 /**
  * The locals never reassigned the program only reads properties of
  * (`INFO.cellWidthPx`): no store, call, alias or escape reaches their
@@ -323,6 +339,8 @@ export function generationValue(
         case "view":
             return generationValue(expression.value);
         case "local": {
+            const counter = unrolledCounters.get(expression.local);
+            if (counter !== undefined) return counter;
             if (parameterArguments.has(expression.local)) {
                 const known = knownArgument(expression.local);
                 return known ? generationValue(known) : UNKNOWN_AT_GENERATION;
@@ -1112,7 +1130,7 @@ function settleIn(
  * blocks nested in it, in place; the statements it rewrote, as they were.
  * `null` erases a statement.
  */
-function rewriteBlocks(
+export function rewriteBlocks(
     block: IrBlock,
     rewrite: (statement: IrStatement) => IrStatement | null | undefined,
 ): IrStatement[] {

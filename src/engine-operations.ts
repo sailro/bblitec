@@ -138,6 +138,8 @@ export interface EngineOperation {
     readonly held?: (result: string) => string;
     /** The features a call reaches, in order (`reachFeatureIn`). */
     readonly features: readonly Feature[];
+    /** Whether generation consumes a call whole (a bake's build or step): it spells nothing. */
+    readonly generation?: true;
     /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
     readonly sceneMesh?: string;
     /** The vertex streams that profile records, for a mesh made from data. */
@@ -1137,6 +1139,27 @@ const gltfGroupOperation = (
     synchronous: true,
 });
 
+/**
+ * An operation generation consumes whole (a node-particle build or step):
+ * its arguments absorbed, its call spelling nothing, which the engine
+ * reach erases.
+ */
+function generationStep(
+    parameters: number,
+    required = parameters,
+): EngineOperation {
+    return {
+        features: [],
+        generation: true,
+        parameters: Array.from({ length: parameters }, (): EngineArgument => ({
+            kind: "absorbed",
+        })),
+        required,
+        spell: () => "",
+        synchronous: true,
+    };
+}
+
 const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
@@ -1285,6 +1308,35 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [world, mesh, shape, options]) =>
             `bbl::upstream::create_physics_aggregate(${world}, ${mesh}, bbl::upstream::PhysicsShapeType::${shape}, ${options})`,
         result: "physics-aggregate",
+        synchronous: true,
+    },
+    /**
+     * The node-particle family's frozen path: generation builds and steps
+     * each set (`reachedNodeParticles`), and the bake draws it; what
+     * generation consumes spells nothing (the engine reach erases it).
+     */
+    parseNodeParticleSource: generationStep(1),
+    buildNodeParticleSet: generationStep(4, 3),
+    buildNodeParticleSetWithBlendModes: generationStep(4, 3),
+    buildNodeParticleSetWithNoiseTextures: generationStep(4, 3),
+    startParticleSystem: generationStep(1),
+    stopParticleSystem: generationStep(1),
+    animateParticleSystem: generationStep(2),
+    /** A frozen system's billboard, its set and system the reach's (`particleBillboardCpp`). */
+    createParticleBillboard: {
+        features: ["sprite:billboard", "particle:node"],
+        parameters: [{ kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        result: "billboard-system",
+        synchronous: true,
+    },
+    /** Its system the reach's (`particleBillboardSyncCpp`). */
+    syncParticleBillboard: {
+        features: [],
+        parameters: [{ kind: "absorbed" }, handle("billboard-system")],
+        required: 2,
+        spell: () => "",
         synchronous: true,
     },
     /** Its limits' types are the engine reach's to check: each a number. */
