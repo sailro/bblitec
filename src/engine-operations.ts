@@ -145,6 +145,50 @@ export const LIGHT_PARENT_KINDS: readonly string[] = [
     "asset-root",
 ];
 
+/** A processed area-light image, packaged at `path` (`processAreaLightTexture`). */
+export function processedAreaLightImageCpp(
+    engine: string,
+    path: string,
+): string {
+    return `bbl::process_area_light_texture(${engine}, ${path})`;
+}
+
+/** A texture stored as a rect area light's emission that the processor did not produce, marked unprocessed. */
+export function unprocessedAreaLightImageCpp(texture: string): string {
+    return `(static_cast<void>(${texture}), bbl::unprocessed_area_light_image())`;
+}
+
+/** `light.emissionTexture = image` on a rect area light, `undefined` for null. */
+export function rectAreaLightEmissionCpp(
+    engine: string,
+    light: string,
+    image: string | undefined,
+): string {
+    return `bbl::set_rect_area_light_emission(${engine}, ${light}, ${image ?? "nullptr"});`;
+}
+
+/**
+ * `setStandardEmissiveTexture(material, texture)`: a file texture's arm or
+ * a render texture's, which only a render target's depth sample type
+ * distinguishes in the composed variant; the feature each reaches.
+ */
+export function standardEmissiveTexture(
+    engine: string,
+    material: string,
+    texture: string,
+    file: boolean,
+): { readonly cpp: string; readonly feature: Feature } {
+    return file
+        ? {
+              cpp: `bbl::set_standard_emissive_file_texture(${engine}, ${material}, ${texture})`,
+              feature: "material:standard-emissive-file-texture",
+          }
+        : {
+              cpp: `bbl::set_standard_emissive_texture(${engine}, ${material}, ${texture})`,
+              feature: "material:standard-emissive-render-texture",
+          };
+}
+
 /** The `Sprite2DProps` fields the pinned writer reads. */
 const SPRITE_2D_PROPS: readonly string[] = [
     "positionPx",
@@ -2845,6 +2889,28 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [splat]) =>
             `bbl::bake_current_transform_into_vertices(${engine}, ${splat})`,
+        synchronous: true,
+    },
+    /**
+     * The pin's processor over a loaded texture, run at generation: its
+     * image (`processedAreaLightImageCpp`, which the engine reach spells)
+     * typed as the pin's `Texture2D`, held only where a light's
+     * `emissionTexture` store takes it whole (the reach refuses another use).
+     */
+    processAreaLightTexture: {
+        features: ["light:rect-area-emission"],
+        parameters: [handle("engine"), handle("texture")],
+        required: 2,
+        spell: () => "",
+        result: "texture",
+        synchronous: true,
+    },
+    /** Its file or render texture arm is `standardEmissiveTextureCpp`'s, which the engine reach chooses. */
+    setStandardEmissiveTexture: {
+        features: [],
+        parameters: [handle("material"), handle("texture")],
+        required: 2,
+        spell: () => "",
         synchronous: true,
     },
     /** Its features, file and options are `registerBabylonLoad`'s. */

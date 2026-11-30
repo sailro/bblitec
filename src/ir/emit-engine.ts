@@ -80,6 +80,8 @@ import {
     SPLAT_DATA_UPDATE,
     LIGHT_PARENT_KINDS,
     lightParentCpp,
+    rectAreaLightEmissionCpp,
+    unprocessedAreaLightImageCpp,
     type EngineArgument,
     type PreparedCall,
     type PreparedSpelling,
@@ -677,6 +679,25 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // nowhere, as the entry compiler's.
             if (object.handle === "light" && name === "name")
                 return `static_cast<void>(${value.cpp});`;
+            // A rect area light's emission: the image the reach processed
+            // (`storeSpellings`), null, or another texture, unprocessed.
+            if (object.handle === "light" && name === "emissionTexture") {
+                const spelling = options.storeSpellings.get(node);
+                return rectAreaLightEmissionCpp(
+                    options.engine,
+                    object.cpp,
+                    spelling?.kind === "area-light-emission"
+                        ? value.cpp
+                        : generationValue(value.expression) === null
+                          ? undefined
+                          : value.handle === "texture"
+                            ? unprocessedAreaLightImageCpp(value.cpp)
+                            : refuse(
+                                  node,
+                                  "A rect area light's emission other than a processed image, a texture or null is not spelled.",
+                              ),
+                );
+            }
             // A light's parent, a scene node or null (the reach reached
             // `LIGHT_PARENT_FEATURE`).
             if (object.handle === "light" && name === "parent")

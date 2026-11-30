@@ -3072,6 +3072,8 @@ import {
     LIGHT_PARENT_KINDS,
     lightParentCpp,
     postProcessParamCpp,
+    rectAreaLightEmissionCpp,
+    unprocessedAreaLightImageCpp,
 } from "../engine-operations.js";
 import {
     SCREEN_SPACE_SCALAR_SETTINGS,
@@ -3909,14 +3911,16 @@ function emitTargetPropertyAssignment(
                 context.expectKind(image, "texture", expression.right);
             context.expectSameEngine(target, image, expression);
         }
-        const value = !image
-            ? "nullptr"
-            : image.kind === "area-light-image"
-              ? image.cpp
-              : `(static_cast<void>(${image.cpp}), bbl::unprocessed_area_light_image())`;
         context.emit({
             kind: "expression",
-            code: `bbl::set_rect_area_light_emission(${context.requireEngine(target, expression)}, ${target.cpp}, ${value});`,
+            code: rectAreaLightEmissionCpp(
+                context.requireEngine(target, expression),
+                target.cpp,
+                image &&
+                    (image.kind === "area-light-image"
+                        ? image.cpp
+                        : unprocessedAreaLightImageCpp(image.cpp)),
+            ),
         });
         return true;
     }

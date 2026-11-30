@@ -2167,6 +2167,52 @@ main().catch(console.error);
         assert.ok(manifest.features.includes(feature), feature);
 });
 
+test("stores a processed area-light image as a rect area light's emission", () => {
+    const source = (stored: string) => `import { addToScene, createArcRotateCamera, createEngine, createRectAreaLight, createSceneContext, createStandardMaterial, enableRectAreaLights, loadTexture2D, processAreaLightTexture, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createRectAreaLight([0, 0, 0], 2, 2);
+    const texture = await loadTexture2D(engine, "https://example.com/panel.png", { srgb: false });
+    ${stored}
+    const material = createStandardMaterial();
+    setStandardEmissiveTexture(material, texture);
+    addToScene(scene, light);
+    enableRectAreaLights(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("light.emissionTexture = await processAreaLightTexture(engine, texture);"),
+        { fileName: "area-image.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::set_rect_area_light_emission\(.*bbl::process_area_light_texture\(/,
+    );
+    assert.match(cpp, /bbl::set_standard_emissive_file_texture\(/);
+    for (const feature of [
+        "light:rect-area-emission",
+        "material:standard-emissive-file-texture",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    // Held elsewhere, the image is no texture the native side keeps.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "const image = await processAreaLightTexture(engine, texture);\n    light.emissionTexture = image;",
+                ),
+                { fileName: "area-image.ts" },
+            ),
+        /A processed area-light image other than stored to a light's emissionTexture is not spelled yet/,
+    );
+});
+
 test("reads a camera's world matrix and its target's lanes", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

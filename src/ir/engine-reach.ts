@@ -75,6 +75,8 @@ import {
     sceneContextCreationCpp,
     thinInstanceGpuCullingDefault,
     SPLAT_DATA_UPDATE,
+    standardEmissiveTexture,
+    processedAreaLightImageCpp,
     LIGHT_PARENT_FEATURE,
     rectAreaLightingCpp,
     rectAreaLtcTables,
@@ -168,6 +170,7 @@ import {
     materialRecordProperties,
     materialTypeFamily,
     standardDiffuseTexture,
+    storedDiffuseOperand,
 } from "../compiler/assignments.js";
 import {
     carriedMaterialFacts,
@@ -302,9 +305,16 @@ import { pinnedDepthClearValue } from "../lowering/pinned-depth-state.js";
 import { sharedPinnedContext } from "../lowering/context.js";
 import {
     loadTexture2DOptionFields,
+    pinnedAddressMode,
+    pinnedTextureFilter,
     pixelsTextureNamedOptions,
     pixelsTextureOptionsCpp,
 } from "../pinned-address-modes.js";
+import type { Texture2DOptions } from "@babylonjs/lite";
+import {
+    areaLightImageSource,
+    type AreaLightImageRequest,
+} from "../pinned-rect-area-lights.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import type {
     IrBlock,
@@ -567,7 +577,11 @@ type Reached =
     | {
           readonly kind: "texture";
           readonly storage: "file" | "pixels" | "render";
+          /** A file load whose source and options generation knows, which `processAreaLightTexture` replays. */
+          readonly load?: AreaLightImageRequest;
       }
+    /** `processAreaLightTexture`'s image. */
+    | { readonly kind: "area-light-image" }
     /** `createRenderTargetTexture`'s result: its descriptor's signature. */
     | {
           readonly kind: "render-target-texture";
@@ -649,6 +663,8 @@ export type StoreSpelling =
     | { readonly kind: "post-process-param"; readonly slot: number }
     /** A style declaration's store of a known value the entry compiler audits, audited. */
     | { readonly kind: "audited-style" }
+    /** A rect area light's `emissionTexture` store of the image `processAreaLightTexture` made. */
+    | { readonly kind: "area-light-emission" }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
     | { readonly kind: "style-attribute"; readonly declarations: string }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
@@ -2702,14 +2718,89 @@ export function engineReach(
             case "loadTexture2D": {
                 const { value, url } = knownString(call, 1, name);
                 const asset = assetRegistry.registerAsset(url, "texture");
+                const { settings, loaderOptions } = texture2DSettings(
+                    argument(call, 2),
+                    call.node,
+                );
                 prepared.set(
                     value,
-                    texture2DLoadSpelling(
-                        assetPathCpp(asset.output),
-                        texture2DSettings(argument(call, 2), call.node),
-                    ),
+                    texture2DLoadSpelling(assetPathCpp(asset.output), settings),
                 );
-                return { kind: "texture", storage: "file" };
+                return {
+                    kind: "texture",
+                    storage: "file",
+                    ...(loaderOptions
+                        ? {
+                              load: {
+                                  source: url.startsWith("data:")
+                                      ? url
+                                      : asset.source,
+                                  loaderOptions,
+                              },
+                          }
+                        : {}),
+                };
+            }
+            // The pin's processor run at generation over the same load
+            // (`packagedAreaLightImage`), its levels packaged; a light's
+            // `emissionTexture` store takes the image (`storeSpellings`).
+            // A file texture's arm or a render texture's.
+            case "setStandardEmissiveTexture": {
+                const texture = args[1];
+                if (texture?.kind !== "texture" || texture.storage !== "file")
+                    return refuse(
+                        call.node,
+                        "setStandardEmissiveTexture of a texture other than a loaded file's is not reached yet.",
+                    );
+                reachFeature(
+                    standardEmissiveTexture("", "", "", true).feature,
+                    call.node,
+                );
+                preparedCalls.set(
+                    call,
+                    (engine, [material, file]) =>
+                        standardEmissiveTexture(
+                            engine,
+                            material?.cpp ??
+                                refuse(
+                                    call.node,
+                                    "setStandardEmissiveTexture takes its material.",
+                                ),
+                            // The IR holds a texture as a
+                            // `bbl::StoredTexture`, whose file one this is.
+                            storedDiffuseOperand(
+                                "file",
+                                `bbl::StoredTexture{${
+                                    file?.cpp ??
+                                    refuse(
+                                        call.node,
+                                        "setStandardEmissiveTexture takes its texture.",
+                                    )
+                                }}`,
+                            ),
+                            true,
+                        ).cpp,
+                );
+                return undefined;
+            }
+            case "processAreaLightTexture": {
+                const source = args[1];
+                if (source?.kind !== "texture" || !source.load)
+                    return refuse(
+                        call.node,
+                        "processAreaLightTexture is reached for a loadTexture2D texture whose source and options generation knows: the processed image is baked from that load.",
+                    );
+                const asset = assetRegistry.registerAsset(
+                    areaLightImageSource(source.load),
+                    "texture",
+                );
+                asset.areaLightImage = source.load;
+                const path = assetPathCpp(asset.output);
+                preparedCalls.set(call, (engine) =>
+                    processedAreaLightImageCpp(engine, path),
+                );
+                unstoredAreaLightImages.add(call);
+                return { kind: "area-light-image" };
             }
             // The candidate containers, each packaged, as the entry
             // compiler reads its suffixes (`ktxContainerCandidates`).
@@ -3481,6 +3572,8 @@ export function engineReach(
                               : name === "meshes"
                                 ? { kind: "runtime-meshes" }
                                 : undefined;
+    /** The `processAreaLightTexture` calls no light's `emissionTexture` store takes whole. */
+    const unstoredAreaLightImages = new Set<IrExpression>();
     /** The material run order last stored on each scene mesh. */
     const meshMaterials = new Map<number, Reached>();
     /** The scene meshes a store out of run order gives a material, which run order then does not know. */
@@ -3511,7 +3604,7 @@ export function engineReach(
      */
     const reachMemberFeature = (value: IrExpression): void => {
         if (value.kind === "property") {
-            const owner = pinnedHandleKind(value.object.type);
+            const owner = engineHandleKind(value.object.type);
             const helper =
                 owner &&
                 (helperHandleRead(owner, value.name, "", "") ??
@@ -3521,14 +3614,14 @@ export function engineReach(
             value.kind === "call" &&
             value.callee.kind === "method" &&
             value.callee.name === "updateData" &&
-            pinnedHandleKind(value.callee.receiver.type) === "splat-mesh"
+            engineHandleKind(value.callee.receiver.type) === "splat-mesh"
         )
             reachFeature(SPLAT_DATA_UPDATE.feature, value.node);
         else if (
             value.kind === "assign" &&
             value.target.kind === "property" &&
             value.target.name === "parent" &&
-            pinnedHandleKind(value.target.object.type) === "light"
+            engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
     };
@@ -3890,6 +3983,19 @@ export function engineReach(
                     return undefined;
                 }
                 const stored = expression(value.value);
+                // A rect area light's emission, a processed image.
+                const image = unview(value.value);
+                if (
+                    value.target.kind === "property" &&
+                    value.target.name === "emissionTexture" &&
+                    stored?.kind === "area-light-image" &&
+                    unstoredAreaLightImages.delete(
+                        image.kind === "await" ? unview(image.value) : image,
+                    )
+                )
+                    storeSpellings.set(value.node, {
+                        kind: "area-light-emission",
+                    });
                 if (
                     value.target.kind === "property" &&
                     RECORDED_STORES.includes(value.target.name)
@@ -5113,6 +5219,11 @@ export function engineReach(
             });
         });
 
+    for (const call of unstoredAreaLightImages)
+        refuse(
+            call.node,
+            "A processed area-light image other than stored to a light's emissionTexture is not spelled yet.",
+        );
     eraseGenerated();
     sceneManifest.settle();
 
@@ -5820,13 +5931,31 @@ function spriteAtlasOptions(
     };
 }
 
-/** `loadTexture2D`'s settings from its options, as generation knows them; refuses others. */
+/**
+ * `loadTexture2D`'s settings from its options, as generation knows them,
+ * and the options as the pin's `Texture2DOptions` (`loaderOptions`), for a
+ * generation-time replay of the load (`processAreaLightTexture`); refuses
+ * others.
+ */
 function texture2DSettings(
     value: IrExpression | undefined,
     site: ts.Node,
-): Texture2DLoadSettings {
+): {
+    settings: Texture2DLoadSettings;
+    loaderOptions: Texture2DOptions | undefined;
+} {
     const settings = defaultTexture2DLoadSettings();
-    if (!value) return settings;
+    // Without a pinned spelling for one of them, none (as the entry
+    // compiler records them).
+    let loaderOptions: Texture2DOptions | undefined = {};
+    const record = <Name extends keyof Texture2DOptions>(
+        name: Name,
+        option: Texture2DOptions[Name] | undefined,
+    ): void => {
+        if (option === undefined) loaderOptions = undefined;
+        else if (loaderOptions) loaderOptions[name] = option;
+    };
+    if (!value) return { settings, loaderOptions };
     const known = generationValue(value);
     if (!isKnownRecord(known))
         return refuse(
@@ -5849,13 +5978,16 @@ function texture2DSettings(
             if (name === "minFilter" || name === "magFilter") {
                 tableEntry({ fail }, textureFilter, field, site);
                 settings[name] = field;
-            } else
+                record(name, pinnedTextureFilter(field));
+            } else {
                 settings[name] = tableEntry(
                     { fail },
                     textureAddressMode,
                     field,
                     site,
                 );
+                record(name, pinnedAddressMode(field));
+            }
             continue;
         }
         if (
@@ -5868,8 +6000,9 @@ function texture2DSettings(
         if (typeof field !== "boolean")
             refuse(site, `loadTexture2D's ${name} takes a boolean.`);
         settings[name] = field;
+        record(name, field);
     }
-    return settings;
+    return { settings, loaderOptions };
 }
 
 /**

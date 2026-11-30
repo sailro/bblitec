@@ -5,6 +5,7 @@ import {
     shaderMaterialCreationCpp,
     shaderUniformByNameCpp,
     shaderUniformSlotWriteCpp,
+    standardEmissiveTexture,
     uniformLanesCpp,
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
@@ -1038,25 +1039,17 @@ function compileSetStandardEmissiveTexture(
     // Which arm the composed variant takes follows from that: only
     // a render target carries `_sampleType === "depth"`, which is
     // what selects the extension's unfilterable-float binding.
-    if (texture.kind === "texture" && texture.textureFile) {
-        context.reachFeature("material:standard-emissive-file-texture", call);
-        return {
-            kind: "void",
-            cpp:
-                `bbl::set_standard_emissive_file_texture(` +
-                `${context.requireEngine(material, call)}, ` +
-                `${material.cpp}, ${texture.cpp})`,
-        };
-    }
-    context.expectKind(texture, "render-texture", argumentAt(call, 1));
-    context.reachFeature("material:standard-emissive-render-texture", call);
-    return {
-        kind: "void",
-        cpp:
-            `bbl::set_standard_emissive_texture(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${texture.cpp})`,
-    };
+    const file = texture.kind === "texture" && !!texture.textureFile;
+    if (!file)
+        context.expectKind(texture, "render-texture", argumentAt(call, 1));
+    const emissive = standardEmissiveTexture(
+        context.requireEngine(material, call),
+        material.cpp,
+        texture.cpp,
+        file,
+    );
+    context.reachFeature(emissive.feature, call);
+    return { kind: "void", cpp: emissive.cpp };
 }
 
 function compileMarkMaterialUboDirty(
