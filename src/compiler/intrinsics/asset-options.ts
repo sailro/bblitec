@@ -110,6 +110,16 @@ export function compileEnvironmentOptions(
  * loader's zero-means-default spelling, because `computeSceneSize` is
  * handed it as `userSkyboxSize` with no default of its own on this path.
  */
+export const DDS_ENVIRONMENT_BACKGROUND_OPTIONS = {
+    names: ["groundTextureUrl", "skyboxUrl", "skyboxSize", "enableNoise"],
+    refusal:
+        "DDS environment background options support groundTextureUrl, skyboxUrl, skyboxSize, and enableNoise.",
+    required: (name: string): string =>
+        `addDdsEnvironmentBackground requires ${name}.`,
+    /** The pin's own default, which every `loadEnvironment` background carries too. */
+    enableNoise: true,
+} as const;
+
 export function compileDdsEnvironmentBackgroundOptions(
     context: AssetOptionContext,
     expression: ts.Expression,
@@ -123,15 +133,15 @@ export function compileDdsEnvironmentBackgroundOptions(
     validateObjectProperties(
         context,
         object,
-        ["groundTextureUrl", "skyboxUrl", "skyboxSize", "enableNoise"],
-        "DDS environment background options support groundTextureUrl, skyboxUrl, skyboxSize, and enableNoise.",
+        DDS_ENVIRONMENT_BACKGROUND_OPTIONS.names,
+        DDS_ENVIRONMENT_BACKGROUND_OPTIONS.refusal,
     );
     const required = (name: string): ts.Expression => {
         const property = context.objectProperty(object, name);
         if (!property) {
             context.fail(
                 object,
-                `addDdsEnvironmentBackground requires ${name}.`,
+                DDS_ENVIRONMENT_BACKGROUND_OPTIONS.required(name),
             );
         }
         return property;
@@ -147,7 +157,7 @@ export function compileDdsEnvironmentBackgroundOptions(
         enableNoise: compileOptionalStaticBoolean(
             context,
             context.objectProperty(object, "enableNoise"),
-            true,
+            DDS_ENVIRONMENT_BACKGROUND_OPTIONS.enableNoise,
             "enableNoise",
         ),
     };

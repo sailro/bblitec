@@ -1,5 +1,8 @@
 import ts from "typescript";
-import { engineOperation } from "../engine-operations.js";
+import {
+    engineOperation,
+    PINNED_SUBPATH_OPERATIONS,
+} from "../engine-operations.js";
 import { moduleRelativeUrl } from "../compiler/deployment.js";
 import {
     isImportMetaUrlSyntax,
@@ -848,12 +851,19 @@ export function knownArgument(parameter: IrLocal): IrExpression | undefined {
     }
 }
 
-/** The pinned export an engine call calls (`createSphere`), or undefined for any other expression. */
+/**
+ * The pinned export an engine call calls (`createSphere`): the package
+ * entry's, or a subpath module's the operations table names
+ * (`PINNED_SUBPATH_OPERATIONS`); undefined for any other expression.
+ */
 export function engineCallName(expression: IrExpression): string | undefined {
     if (expression.kind !== "call" || expression.callee.kind !== "intrinsic")
         return undefined;
     const [module, name] = expression.callee.name.split("#");
-    return module === PINNED_PACKAGE ? name : undefined;
+    return module === PINNED_PACKAGE ||
+        PINNED_SUBPATH_OPERATIONS.has(expression.callee.name)
+        ? name
+        : undefined;
 }
 
 /** The pinned export an engine constant reads (`spriteBlendAlpha`), or undefined for any other expression. */

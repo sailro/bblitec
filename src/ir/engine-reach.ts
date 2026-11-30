@@ -79,6 +79,7 @@ import {
     BABYLON_LOAD_OPTIONS,
     BABYLON_LOAD_OPTIONS_REFUSAL,
     defaultTexture2DLoadSettings,
+    ddsEnvironmentBackgroundOptionsCpp,
     environmentLoad,
     NO_ENVIRONMENT_OPTIONS,
     registerBabylonLoad,
@@ -105,8 +106,13 @@ import {
     physicsShapeParametersCpp,
     SHAPE_PARAMETERS,
 } from "../physics-shape-parameters.js";
-import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import {
+    DDS_ENVIRONMENT_BACKGROUND_OPTIONS,
+    ENVIRONMENT_OPTION_NAMES,
+} from "../compiler/intrinsics/asset-options.js";
+import {
+    FRAME_GRAPH_TRANSMISSION,
+    frameGraphTransmissionStore,
     GLTF_GROUP_SPEED_RATIO_FEATURES,
     materialValueFamily,
     recordMaterialDraw,
@@ -1668,6 +1674,76 @@ export function engineReach(
                 );
                 return { kind: "texture", storage: "file" };
             }
+            // Its options, each a value generation knows, as the entry
+            // compiler reads them; the rotation it refuses after is not
+            // reached by the IR (setEnvironmentRotation refuses).
+            case "addDdsEnvironmentBackground": {
+                const options = argument(call, 1);
+                const object = options && unview(options);
+                if (!options || object?.kind !== "object")
+                    return refuse(
+                        call.node,
+                        "addDdsEnvironmentBackground's options are an object literal here.",
+                    );
+                const names: readonly string[] =
+                    DDS_ENVIRONMENT_BACKGROUND_OPTIONS.names;
+                if (
+                    object.layout.fields.some(
+                        (field) => !names.includes(field.name),
+                    )
+                )
+                    refuse(
+                        options.node,
+                        DDS_ENVIRONMENT_BACKGROUND_OPTIONS.refusal,
+                    );
+                const known = (name: string) => {
+                    const field = objectField(options, name);
+                    return field && generationValue(field);
+                };
+                const text = (name: string): string => {
+                    const value = known(name);
+                    return typeof value === "string"
+                        ? value
+                        : refuse(
+                              options.node,
+                              value === undefined
+                                  ? DDS_ENVIRONMENT_BACKGROUND_OPTIONS.required(
+                                        name,
+                                    )
+                                  : `addDdsEnvironmentBackground's ${name} is a string generation knows here.`,
+                          );
+                };
+                const size = known("skyboxSize");
+                const noise = known("enableNoise");
+                if (noise !== undefined && typeof noise !== "boolean")
+                    refuse(
+                        options.node,
+                        "addDdsEnvironmentBackground's enableNoise is a boolean generation knows here.",
+                    );
+                prepared.set(
+                    options,
+                    ddsEnvironmentBackgroundOptionsCpp(assetRegistry, {
+                        groundTextureUrl: text("groundTextureUrl"),
+                        skyboxUrl: text("skyboxUrl"),
+                        skyboxSize:
+                            typeof size === "number"
+                                ? doubleLiteral(size)
+                                : refuse(
+                                      options.node,
+                                      size === undefined
+                                          ? DDS_ENVIRONMENT_BACKGROUND_OPTIONS.required(
+                                                "skyboxSize",
+                                            )
+                                          : "addDdsEnvironmentBackground's skyboxSize is a number generation knows here.",
+                                  ),
+                        enableNoise:
+                            typeof noise === "boolean"
+                                ? noise
+                                : DDS_ENVIRONMENT_BACKGROUND_OPTIONS.enableNoise,
+                    }),
+                );
+                return undefined;
+            }
             case "loadEnvironment": {
                 const { value, url } = knownString(call, 1, name);
                 const load = environmentLoad(
@@ -1702,6 +1778,47 @@ export function engineReach(
         }
     };
 
+    /** The frame graph's transmission stores (`frameGraphTransmissionStore`), each the `getFrameGraph` call it spells as. */
+    const transmissionStores = new Map<IrExpression, IrExpression>();
+    /**
+     * `getFrameGraph(scene)._tasks[i]._config.transmission = { copyCount: 1 }`:
+     * the scene's transmission opt-in (`FRAME_GRAPH_TRANSMISSION`), which
+     * the store becomes (`eraseGenerated`), its `getFrameGraph` call
+     * spelling it whole.
+     */
+    const frameGraphTransmission = (store: IrExpression): void => {
+        if (store.kind !== "assign" || store.target.kind !== "property")
+            return refuse(store.node, "A frame-graph transmission store.");
+        let at = unview(store.target.object);
+        while (at.kind === "property" || at.kind === "element")
+            at = unview(at.object);
+        const call = at;
+        const [scene] = call.kind === "call" ? call.arguments : [];
+        if (engineCallName(call) !== "getFrameGraph" || !scene)
+            return refuse(
+                store.node,
+                "A frame-graph transmission store reads getFrameGraph's own task.",
+            );
+        if (unview(store.value).kind !== "object")
+            refuse(store.value.node, FRAME_GRAPH_TRANSMISSION.options);
+        const copyCount = objectField(store.value, "copyCount");
+        if (!copyCount || generationValue(copyCount) !== 1)
+            refuse(store.value.node, FRAME_GRAPH_TRANSMISSION.copyCount);
+        if (expression(scene.value)?.kind !== "scene")
+            refuse(
+                scene.value.node,
+                "getFrameGraph takes a scene the engine reach knows.",
+            );
+        for (const feature of FRAME_GRAPH_TRANSMISSION.features)
+            reachFeature(feature, store.node);
+        preparedCalls.set(call, (_engine, [owner]) =>
+            FRAME_GRAPH_TRANSMISSION.cpp(
+                owner?.cpp ??
+                    refuse(store.node, "getFrameGraph takes its scene."),
+            ),
+        );
+        transmissionStores.set(store, call);
+    };
     /** A store to an engine object's property; `plain` for `=`, not a compound one. */
     const store = (
         owner: Reached | undefined,
@@ -1951,6 +2068,20 @@ export function engineReach(
                     : undefined;
             }
             case "assign": {
+                if (
+                    ts.isBinaryExpression(value.node) &&
+                    frameGraphTransmissionStore(
+                        {
+                            unwrap: unwrapExpression,
+                            importedName: (node) =>
+                                moduleReferences.symbols.importedName(node),
+                        },
+                        value.node,
+                    )
+                ) {
+                    frameGraphTransmission(value);
+                    return undefined;
+                }
                 // `Math.random = <arrow>`: a frozen bake's seed, which
                 // generation runs before the steps after it; any other
                 // store of it is emission's to refuse.
@@ -2112,6 +2243,9 @@ export function engineReach(
             rewriteBlocks(fn.body, (each) => {
                 if (each.kind === "expression") {
                     if (generated.has(each.value)) return null;
+                    const transmission = transmissionStores.get(each.value);
+                    if (transmission)
+                        return { kind: "expression", value: transmission };
                     const rebuilt = standIn(each.value);
                     return rebuilt && { kind: "expression", value: rebuilt };
                 }

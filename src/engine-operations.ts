@@ -1516,6 +1516,15 @@ function sceneTaskAdd(atStart: boolean): EngineOperation {
     };
 }
 
+/**
+ * The pinned subpath modules' exports that are engine operations, by their
+ * qualified name (`<module>#<export>`): the package entry's are the
+ * table's by their export name alone.
+ */
+export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
+    "src/material/pbr/background-dds-environment.ts#addDdsEnvironmentBackground",
+]);
+
 /** The engine operations by pinned export name (`createSphere`). */
 export const ENGINE_OPERATIONS = operations({
     /**
@@ -1645,6 +1654,37 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [{ kind: "absorbed" }, handle("billboard-system")],
         required: 2,
         spell: () => "",
+        synchronous: true,
+    },
+    /**
+     * The two renderables `loadEnvironment`'s deferred builder can push,
+     * reached without it (src/material/pbr/background-dds-environment.ts);
+     * its options are the engine reach's to prepare
+     * (`ddsEnvironmentBackgroundOptionsCpp`).
+     */
+    addDdsEnvironmentBackground: {
+        features: [
+            "background:dds-environment",
+            "background:ground",
+            "background:skybox",
+        ],
+        parameters: [handle("scene"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [scene, options]) =>
+            `bbl::add_dds_environment_background(${scene}, ${options})`,
+        synchronous: true,
+    },
+    /**
+     * A scene's frame graph, which a native scene copy carries (its task
+     * list included); the engine reach spells its transmission store whole
+     * (`FRAME_GRAPH_TRANSMISSION`).
+     */
+    getFrameGraph: {
+        features: [],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) => scene ?? "",
+        result: "frame-graph",
         synchronous: true,
     },
     /**
