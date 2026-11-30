@@ -821,6 +821,29 @@ main().catch(console.error);
     );
 });
 
+test("reaches an array literal's engine operations in run order, and its elements", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const [sphere, , box] = [createSphere(engine), 0, createBox(engine)];
+    sphere.material = createStandardMaterial();
+    addToScene(scene, sphere);
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "array-operations.ts" },
+    );
+    // Each construction is definite: walked once, in run order.
+    assert.doesNotMatch(cpp, /begin_scene_mesh_profile/);
+});
+
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

@@ -304,6 +304,18 @@ export function generationValue(
         case "binary": {
             const left = generationValue(expression.left);
             const right = generationValue(expression.right);
+            // A string concatenation, its parts as JavaScript's `String` writes them.
+            const part = (value: typeof left) =>
+                typeof value === "string" ||
+                typeof value === "number" ||
+                typeof value === "boolean";
+            if (
+                expression.operator === "+" &&
+                (typeof left === "string" || typeof right === "string") &&
+                part(left) &&
+                part(right)
+            )
+                return String(left) + String(right);
             if (typeof left !== "number" || typeof right !== "number")
                 return UNKNOWN_AT_GENERATION;
             switch (expression.operator) {

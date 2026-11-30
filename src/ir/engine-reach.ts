@@ -177,7 +177,12 @@ type Reached =
     | { readonly kind: "material"; readonly value: Value }
     | { readonly kind: "asset" }
     | { readonly kind: "texture"; readonly storage: "file" }
-    | { readonly kind: "sprite-layer"; readonly depth: string };
+    | { readonly kind: "sprite-layer"; readonly depth: string }
+    /** An array literal's elements (what `await Promise.all([...])` settles into). */
+    | {
+          readonly kind: "tuple";
+          readonly values: readonly (Reached | undefined)[];
+      };
 
 export function engineReach(
     program: IrProgram,
@@ -995,6 +1000,26 @@ export function engineReach(
                     expression(argument.value),
                 );
                 return operation(name, value, args);
+            }
+            // An array literal's elements run in order, once each.
+            case "array":
+                if (value.elements.some((element) => element.spread)) {
+                    reachUnordered(value);
+                    return undefined;
+                }
+                return {
+                    kind: "tuple",
+                    values: value.elements.map((element) =>
+                        expression(element.value),
+                    ),
+                };
+            case "element": {
+                const owner = expression(value.object);
+                const index = generationValue(value.index);
+                if (typeof index !== "number") reachUnordered(value.index);
+                return owner?.kind === "tuple" && typeof index === "number"
+                    ? owner.values[index]
+                    : undefined;
             }
             case "assign": {
                 const stored = expression(value.value);
