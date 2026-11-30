@@ -1065,6 +1065,103 @@ main().catch(console.error);
         assert.match(cpp, pattern);
 });
 
+test("reaches what a helper called out of run order returns, through a local closure", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createCylinder, createEngine, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const col = () => {
+        const m = createStandardMaterial();
+        m.diffuseColor = [1, 0, 0];
+        return m;
+    };
+    const sphere = createSphere(engine);
+    sphere.material = col();
+    const box = createBox(engine);
+    box.material = col();
+    const cylinder = createCylinder(engine, { height: 2, diameter: 1 });
+    cylinder.material = col();
+    addToScene(scene, sphere);
+    addToScene(scene, box);
+    addToScene(scene, cylinder);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "helper-material.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_cylinder\(\w+, bbl::CylinderOptions\{2\.0, 1\.0, 1\.0, .+, false\}\)/,
+    );
+});
+
+test("erases a canvas's dataset writes through a local holding its dataset", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const data = canvas.dataset;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+    data.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "dataset-alias.ts" },
+    );
+    assert.doesNotMatch(cpp, /canvas|dataset|data-ready/);
+});
+
+test("bakes a frozen node-particle system's steps at generation and erases them", () => {
+    const { cpp, nodeParticles } = compileIrSource(
+        `import { addBillboardSystemToScene, animateParticleSystem, buildNodeParticleSet, createArcRotateCamera, createEngine, createParticleBillboard, createSceneContext, parseNodeParticleSource, registerScene, startEngine, startParticleSystem, syncParticleBillboard } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+const STEPS = 3;
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const graph = parseNodeParticleSource(GRAPH);
+    const set = await buildNodeParticleSet(engine, scene, graph, { emitter: { x: 0, y: 1, z: 0 } });
+    const system = set.systems[0]!;
+    let seed = 1;
+    Math.random = () => {
+        const x = Math.sin(seed++) * 10000;
+        return x - Math.floor(x);
+    };
+    startParticleSystem(system);
+    for (let i = 0; i < STEPS; i++) animateParticleSystem(system, 1);
+    const billboard = createParticleBillboard(system);
+    syncParticleBillboard(system, billboard);
+    addBillboardSystemToScene(scene, billboard);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-particles.ts" },
+    );
+    for (const pattern of [
+        /bbl::upstream::create_node_particle_billboard\(\w+, 0, 0\)/,
+        /bbl::upstream::sync_node_particle_billboard\(\w+, 0, 0, \w+billboard\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.doesNotMatch(cpp, /Math|random|animate|buildNodeParticle/);
+    assert.deepEqual(
+        nodeParticles?.steps.map((step) => step.op),
+        ["random", "start", "animate", "animate", "animate"],
+    );
+});
+
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

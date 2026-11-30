@@ -1099,13 +1099,14 @@ test("a body's final return is read through loop-control.ts", () => {
 
 test("a counted loop's shape is parsed by counted-loops.ts", () => {
     // countedLoopShape reads `for (let i = start; i < bound; i++)` once; the
-    // static unroller, the native integer counter, the bounds-check facts and
-    // the length-growth proof each apply only their own policy to it.
+    // static unrollers (staticIndexLoopShape, beside it), the native integer
+    // counter, the bounds-check facts and the length-growth proof each apply
+    // only their own policy to it.
     assert.deepEqual(declarationOwners("countedLoopShape"), [
         "src/compiler/counted-loops.ts",
     ]);
     for (const path of [
-        "src/compiler/resource-loops.ts",
+        "src/compiler/counted-loops.ts",
         "src/compiler/integer-loops.ts",
         "src/compiler/data-lowering.ts",
         "src/compiler/array-length-growth.ts",

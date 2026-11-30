@@ -138,6 +138,8 @@ export interface EngineOperation {
     readonly held?: (result: string) => string;
     /** The features a call reaches, in order (`reachFeatureIn`). */
     readonly features: readonly Feature[];
+    /** Whether generation consumes a call whole (a bake's build or step): it spells nothing. */
+    readonly generation?: true;
     /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
     readonly sceneMesh?: string;
     /** The vertex streams that profile records, for a mesh made from data. */
@@ -298,6 +300,55 @@ export const GROUND_OPTIONS: EngineOptions<
     // The UV scale's lanes are a `bbl::Vec2`.
     initializer: ([width, height, subdivisions, u, v]) =>
         `${width}, ${height}, ${subdivisions}, bbl::Vec2{${u}, ${v}}`,
+};
+
+/**
+ * `CylinderOptions`: its height, the two ends (`diameter` the pin's
+ * shorthand for both, each end overriding it), tessellation and
+ * subdivisions, each default the factory's own `??` value; and whether
+ * the scene named a zero top, a question about the named option.
+ */
+export const CYLINDER_OPTIONS: EngineOptions<
+    [string, string, string, string, string, string]
+> = {
+    // In the order the entry compiler compiles them: the shorthand first.
+    names: [
+        "diameter",
+        "height",
+        "diameterTop",
+        "diameterBottom",
+        "tessellation",
+        "subdivisions",
+    ],
+    forms: {
+        height: "double",
+        diameter: "double",
+        diameterTop: "double",
+        diameterBottom: "double",
+        tessellation: "double",
+        subdivisions: "double",
+    },
+    fields: (option) => {
+        const pinned = (local: string): string =>
+            doubleLiteral(
+                pinnedMeshOptionDefault(
+                    "src/mesh/create-cylinder.ts",
+                    "createCylinderData",
+                    local,
+                ),
+            );
+        const diameter = option("diameter");
+        const top = option("diameterTop");
+        return [
+            option("height") ?? pinned("height"),
+            top ?? diameter ?? pinned("diameterTop"),
+            option("diameterBottom") ?? diameter ?? pinned("diameterBottom"),
+            option("tessellation") ?? pinned("tessellation"),
+            option("subdivisions") ?? pinned("subdivisions"),
+            top === undefined ? "false" : `(${top} == 0.0)`,
+        ];
+    },
+    initializer: joinedFields,
 };
 
 /** `PlaneOptions`: each side defaulting to `size`, which defaults to 1; floats. */
@@ -1039,6 +1090,7 @@ const groundOptions = spelledOptions(GROUND_OPTIONS);
 const torusOptions = spelledOptions(TORUS_OPTIONS);
 const torusKnotOptions = spelledOptions(TORUS_KNOT_OPTIONS);
 const planeOptions = spelledOptions(PLANE_OPTIONS);
+const cylinderOptions = spelledOptions(CYLINDER_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
 
 /**
@@ -1108,6 +1160,27 @@ const gltfGroupOperation = (
         gltfGroupOperationCpp(operation, engine, group ?? ""),
     synchronous: true,
 });
+
+/**
+ * An operation generation consumes whole (a node-particle build or step):
+ * its arguments absorbed, its call spelling nothing, which the engine
+ * reach erases.
+ */
+function generationStep(
+    parameters: number,
+    required = parameters,
+): EngineOperation {
+    return {
+        features: [],
+        generation: true,
+        parameters: Array.from({ length: parameters }, (): EngineArgument => ({
+            kind: "absorbed",
+        })),
+        required,
+        spell: () => "",
+        synchronous: true,
+    };
+}
 
 const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
@@ -1268,6 +1341,35 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [world, mesh, shape, options]) =>
             `bbl::upstream::create_physics_aggregate(${world}, ${mesh}, bbl::upstream::PhysicsShapeType::${shape}, ${options})`,
         result: "physics-aggregate",
+        synchronous: true,
+    },
+    /**
+     * The node-particle family's frozen path: generation builds and steps
+     * each set (`reachedNodeParticles`), and the bake draws it; what
+     * generation consumes spells nothing (the engine reach erases it).
+     */
+    parseNodeParticleSource: generationStep(1),
+    buildNodeParticleSet: generationStep(4, 3),
+    buildNodeParticleSetWithBlendModes: generationStep(4, 3),
+    buildNodeParticleSetWithNoiseTextures: generationStep(4, 3),
+    startParticleSystem: generationStep(1),
+    stopParticleSystem: generationStep(1),
+    animateParticleSystem: generationStep(2),
+    /** A frozen system's billboard, its set and system the reach's (`particleBillboardCpp`). */
+    createParticleBillboard: {
+        features: ["sprite:billboard", "particle:node"],
+        parameters: [{ kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        result: "billboard-system",
+        synchronous: true,
+    },
+    /** Its system the reach's (`particleBillboardSyncCpp`). */
+    syncParticleBillboard: {
+        features: [],
+        parameters: [{ kind: "absorbed" }, handle("billboard-system")],
+        required: 2,
+        spell: () => "",
         synchronous: true,
     },
     /** Its limits' types are the engine reach's to check: each a number. */
@@ -1529,6 +1631,25 @@ export const ENGINE_OPERATIONS = operations({
         spell: (engine, [name, ...numbers]) =>
             transformNodeCreationCpp(engine, name ?? "", numbers),
         result: "transform-node",
+        synchronous: true,
+    },
+    /** A data mesh: its profile records no second UV, tangents or colours. */
+    createCylinder: {
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
+        features: ["mesh:cylinder"],
+        parameters: [
+            handle("engine"),
+            { kind: "options", options: cylinderOptions, precision: "double" },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_cylinder(${engine}, bbl::CylinderOptions{${options ?? defaultOptionFields(CYLINDER_OPTIONS, "double")}})`,
+        result: "mesh",
         synchronous: true,
     },
     createPlane: {

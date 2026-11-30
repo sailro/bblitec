@@ -198,6 +198,22 @@ const parameterArguments = new WeakMap<IrLocal, readonly IrExpression[]>();
 
 /** The locals `generationValue` is reading through, so a cycle is unknown. */
 const readingLocals = new Set<IrLocal>();
+/** The counters of the loops the engine reach unrolls, each at its iteration's value. */
+const unrolledCounters = new Map<IrLocal, number>();
+
+/** Runs `run` with generation reading `counter` as `value` (a loop the engine reach unrolls). */
+export function withUnrolledCounter<T>(
+    counter: IrLocal,
+    value: number,
+    run: () => T,
+): T {
+    unrolledCounters.set(counter, value);
+    try {
+        return run();
+    } finally {
+        unrolledCounters.delete(counter);
+    }
+}
 /**
  * The locals never reassigned the program only reads properties of
  * (`INFO.cellWidthPx`): no store, call, alias or escape reaches their
@@ -323,6 +339,8 @@ export function generationValue(
         case "view":
             return generationValue(expression.value);
         case "local": {
+            const counter = unrolledCounters.get(expression.local);
+            if (counter !== undefined) return counter;
             if (parameterArguments.has(expression.local)) {
                 const known = knownArgument(expression.local);
                 return known ? generationValue(known) : UNKNOWN_AT_GENERATION;
@@ -1112,7 +1130,7 @@ function settleIn(
  * blocks nested in it, in place; the statements it rewrote, as they were.
  * `null` erases a statement.
  */
-function rewriteBlocks(
+export function rewriteBlocks(
     block: IrBlock,
     rewrite: (statement: IrStatement) => IrStatement | null | undefined,
 ): IrStatement[] {
@@ -1233,29 +1251,31 @@ function eraseBrowserHost(
             }
             return undefined;
         });
-    // The canvas and the timings, once nothing reads them; a closure that
+    // The canvas and the timings, once nothing reads them (an alias of the
+    // canvas's dataset erased first frees the canvas); a closure that
     // captured one (for an erased write) captures it no more.
-    const reads = localReads(program);
     const gone = new Set<IrLocal>();
-    for (const fn of program.functions)
-        rewriteBlocks(fn.body, (statement) => {
-            if (statement.kind !== "declare" || reads.has(statement.local))
-                return undefined;
-            if (canvases.has(statement.local)) {
-                if (statement.initializer)
-                    erased.push(statement.initializer.node);
+    for (let erasing = true; erasing;) {
+        erasing = false;
+        const reads = localReads(program);
+        for (const fn of program.functions)
+            rewriteBlocks(fn.body, (statement) => {
+                if (statement.kind !== "declare" || reads.has(statement.local))
+                    return undefined;
+                if (canvases.has(statement.local)) {
+                    if (statement.initializer)
+                        erased.push(statement.initializer.node);
+                } else if (
+                    statement.initializer === undefined ||
+                    statement.local.reassigned ||
+                    !isInstrumentation(statement.initializer)
+                )
+                    return undefined;
                 gone.add(statement.local);
+                erasing = true;
                 return null;
-            }
-            if (
-                statement.initializer === undefined ||
-                statement.local.reassigned ||
-                !isInstrumentation(statement.initializer)
-            )
-                return undefined;
-            gone.add(statement.local);
-            return null;
-        });
+            });
+    }
     for (const fn of program.functions) {
         const kept = fn.captures.filter((local) => !gone.has(local));
         fn.captures.splice(0, fn.captures.length, ...kept);
@@ -1417,6 +1437,13 @@ function isCanvasDataset(
     canvases: ReadonlySet<IrLocal>,
 ): boolean {
     const dataset = unview(expression);
+    // Through a local never reassigned that holds it (`const data = canvas.dataset`).
+    if (dataset.kind === "local") {
+        const initializer = localInitializers.get(dataset.local);
+        return (
+            initializer !== undefined && isCanvasDataset(initializer, canvases)
+        );
+    }
     if (dataset.kind !== "property" || dataset.name !== "dataset") return false;
     const owner = unview(dataset.object);
     return owner.kind === "local" && canvases.has(owner.local);

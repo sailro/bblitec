@@ -1,5 +1,6 @@
 import ts from "typescript";
 import { bindingRebinds } from "./binding-rebinds.js";
+import type { CompilerSymbols } from "./symbols.js";
 import {
     isDeclaredInside,
     isUpdateExpression,
@@ -157,4 +158,51 @@ function step(
     if (expression.operatorToken.kind === ts.SyntaxKind.MinusEqualsToken)
         return { step: { sign: -1, amount: expression.right } };
     return {};
+}
+
+/** A counted loop from a literal start up by one to its bound (`staticIndexLoopShape`). */
+export interface StaticIndexLoop {
+    indexBinding: ts.Identifier;
+    start: number;
+    end: ts.Expression;
+    inclusive: boolean;
+}
+
+/** Count the admitted integer range without dropping an inclusive endpoint. */
+export function staticIndexLoopIterations(
+    shape: StaticIndexLoop,
+    end: number,
+): number | undefined {
+    if (!Number.isSafeInteger(end)) return undefined;
+    const count = Math.max(0, end - shape.start + Number(shape.inclusive));
+    return Number.isSafeInteger(count) ? count : undefined;
+}
+
+/** The counted form shared by the static unroller and composition analysis. */
+export function staticIndexLoopShape(
+    symbols: Pick<CompilerSymbols, "valueSymbol">,
+    statement: ts.ForStatement,
+): StaticIndexLoop | undefined {
+    const shape = countedLoopShape(statement, (identifier) =>
+        symbols.valueSymbol(identifier),
+    );
+    const condition = shape?.condition;
+    // A literal start, an upward bound and a step of one.
+    if (
+        !shape ||
+        !ts.isNumericLiteral(shape.start) ||
+        !condition ||
+        condition.mirrored ||
+        (condition.operator !== "<" && condition.operator !== "<=") ||
+        !stepsUpByOne(shape)
+    )
+        return undefined;
+    const start = Number(shape.start.text);
+    if (!Number.isSafeInteger(start) || start < 0) return undefined;
+    return {
+        indexBinding: shape.binding,
+        start,
+        end: condition.bound,
+        inclusive: condition.operator === "<=",
+    };
 }
