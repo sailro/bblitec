@@ -797,6 +797,49 @@ main().catch(console.error);
         );
 });
 
+test("names a shader material whose name generation does not know by its position", () => {
+    const source = `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createBox, createShaderMaterial, registerScene,
+} from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+
+const VERTEX = \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);return out;}\`;
+const FRAGMENT = \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+@fragment fn mainFragment(input:VertexOutput)->@location(0) vec4<f32>{return vec4<f32>(1.0);}\`;
+
+function panel(engine: EngineContext, scene: SceneContext, name: string): void {
+    const box = createBox(engine);
+    box.material = createShaderMaterial({
+        name,
+        vertexSource: VERTEX,
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+    });
+    addToScene(scene, box);
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    panel(engine, scene, "left");
+    panel(engine, scene, "right");
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "shader-name.ts" });
+    // One program, named by its position: the pin never reads a name back.
+    assert.match(cpp, /bbl::create_shader_material\(\(\*stored_engine\), 0u\)/);
+    assert.doesNotMatch(cpp, /create_shader_material\(\(\*stored_engine\), 1u\)/);
+});
+
 test("holds an engine handle's type as the program's stored engine", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";

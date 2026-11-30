@@ -236,6 +236,7 @@ import type {
 import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
+import { definesAccessors, hasEffects } from "./effects.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
 import type { NodeParticleGraphSource } from "../pinned-node-particle.js";
@@ -668,6 +669,8 @@ export function engineReach(
         sourceFile,
     });
     const values = new Map<IrLocal, Reached>();
+    /** Whether a property read may run a getter's code (`definesAccessors`). */
+    const accessorReads = definesAccessors(program);
     let scenes = 0;
     /** What `executedModuleReference` reads: the program's symbols and its file. */
     const moduleReferences: ExecutedModuleReferenceContext = {
@@ -1648,6 +1651,7 @@ export function engineReach(
                 const { name, id, transmissive } = sceneShaderMaterial(
                     sceneManifest,
                     options,
+                    accessorReads,
                 );
                 prepared.set(options, (engine) =>
                     sceneMaterialCreationCpp(
@@ -3438,6 +3442,7 @@ function billboardSystemOptions(
 function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
+    reads: boolean,
 ): {
     readonly name: string;
     readonly id: number;
@@ -3458,6 +3463,17 @@ function sceneShaderMaterial(
         if (!SHADER_MATERIAL_OPTIONS_REACHED.includes(field.name))
             fail(`createShaderMaterial's '${field.name}' is not reached yet.`);
         const knownPart = generationValue(part);
+        // The pin carries a name onto the material without reading it
+        // back: one generation does not know names the program by its
+        // position (`reachSceneShaderProgram`), its evaluation, which the
+        // prepared options drop, running no code (`reads`: the program's
+        // accessors).
+        if (
+            knownPart === UNKNOWN_AT_GENERATION &&
+            field.name === "name" &&
+            !hasEffects(part, reads)
+        )
+            continue;
         if (knownPart === UNKNOWN_AT_GENERATION)
             return refuse(
                 part.node,
