@@ -1497,6 +1497,49 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /_tasks|_config/);
 });
 
+test("reaches an image skybox's faces and a glTF variant selection through the entry compiler's owners", () => {
+    const skybox = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, loadSkybox, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await loadSkybox(scene, "textures/skybox", ".jpg");
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "skybox.ts" },
+    );
+    assert.match(
+        skybox.cpp,
+        /bbl::load_image_skybox\(\w+, std::array<std::string, 6>\{(?:[^,}]+, ){5}[^,}]+\}, 100\.0\)/,
+    );
+    assert.equal(skybox.manifest.assets.length, 6);
+    const variant = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, selectVariant, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "shoe.glb");
+    selectVariant(container, "beach");
+    addToScene(scene, container);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "variant.ts" },
+    );
+    assert.ok(variant.manifest.features.includes("loader:gltf-variants"));
+    assert.equal(variant.manifest.assets[0]?.selectedVariant, "beach");
+    assert.doesNotMatch(variant.cpp, /selectVariant|beach/);
+});
+
 test("reaches enableMirroredMeshes through the operations table", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableMirroredMeshes, registerScene, startEngine } from "babylon-lite";

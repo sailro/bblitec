@@ -1657,6 +1657,36 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * An image skybox: its six faces from a base URL and an extension
+     * (`imageSkyboxFacesCpp`, the engine reach's to prepare, the extension
+     * with them), its size the pin's 100 where omitted.
+     */
+    loadSkybox: {
+        features: ["background:image-skybox"],
+        parameters: [
+            handle("scene"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [scene, faces, , size]) =>
+            `bbl::load_image_skybox(${scene}, ${faces}, ${size ?? "100.0"})`,
+        synchronous: true,
+    },
+    /**
+     * A glTF container's material variant, which generation folds to one
+     * selection for the whole run (`selectGltfVariant`): the engine reach
+     * erases the call, which spells nothing.
+     */
+    selectVariant: {
+        features: ["loader:gltf-variants"],
+        parameters: [handle("asset"), { kind: "absorbed" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    /**
      * The two renderables `loadEnvironment`'s deferred builder can push,
      * reached without it (src/material/pbr/background-dds-environment.ts);
      * its options are the engine reach's to prepare

@@ -81,6 +81,7 @@ import {
     defaultTexture2DLoadSettings,
     ddsEnvironmentBackgroundOptionsCpp,
     environmentLoad,
+    imageSkyboxFacesCpp,
     NO_ENVIRONMENT_OPTIONS,
     registerBabylonLoad,
     registerGltfContainer,
@@ -291,7 +292,8 @@ type Reached =
     | { readonly kind: "light"; readonly value: Value }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     | { readonly kind: "material"; readonly value: Value }
-    | { readonly kind: "asset" }
+    /** A loaded container: a glTF one's packaged asset, whose generation facts the program's calls record. */
+    | { readonly kind: "asset"; readonly asset?: CompileAsset }
     | {
           readonly kind: "texture";
           readonly storage: "file" | "pixels" | "render";
@@ -1058,7 +1060,7 @@ export function engineReach(
                 const { value, url } = knownString(call, 1, name);
                 const { asset } = registerGltfContainer(gltf, call.node, url);
                 prepared.set(value, assetPathCpp(asset.output));
-                return { kind: "asset" };
+                return { kind: "asset", asset };
             }
             case "loadBabylon": {
                 const { value, url } = knownString(call, 1, name);
@@ -1677,6 +1679,43 @@ export function engineReach(
                     ),
                 );
                 return { kind: "texture", storage: "file" };
+            }
+            // A container's variant, folded to one selection for the whole
+            // run (`selectGltfVariant`); the call is erased.
+            case "selectVariant": {
+                const [container] = args;
+                if (
+                    container?.kind !== "asset" ||
+                    container.asset?.kind !== "gltf"
+                )
+                    return refuse(
+                        call.node,
+                        "selectVariant requires the container a glTF load returned.",
+                    );
+                if (atRunTime)
+                    refuse(
+                        call.node,
+                        "selectVariant out of run order is not reached yet: generation folds it to one selection for the whole run.",
+                    );
+                const { url } = knownString(call, 1, name);
+                assetRegistry.selectGltfVariant(
+                    container.asset,
+                    url,
+                    call.node,
+                );
+                generated.add(call);
+                return undefined;
+            }
+            // An image skybox's six faces from a base URL and an extension
+            // generation knows.
+            case "loadSkybox": {
+                const { value, url: base } = knownString(call, 1, name);
+                const { url: extension } = knownString(call, 2, name);
+                prepared.set(
+                    value,
+                    imageSkyboxFacesCpp(assetRegistry, base, extension),
+                );
+                return undefined;
             }
             // Its options, each a value generation knows, as the entry
             // compiler reads them; the rotation it refuses after is not
