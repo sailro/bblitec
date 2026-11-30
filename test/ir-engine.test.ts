@@ -1439,6 +1439,32 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /_tasks|_config/);
 });
 
+test("reaches a line system of polylines generation knows through the entry compiler's owners", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createLineSystem, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const LINES = [[{ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 0 }]] as const;
+const COLORS = [[{ r: 1, g: 0, b: 0, a: 1 }, { r: 0, g: 1, b: 0, a: 0.5 }]] as const;
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createLineSystem(engine, { name: "lines", lines: LINES, colors: COLORS }));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "line-system.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_line_system\(\w+, "lines", std::vector<std::vector<bbl::Vec3>>\{\{bbl::Vec3\{0\.0f, 0\.0f, 0\.0f\}, bbl::Vec3\{1\.0f, 1\.0f, 0\.0f\}\}\}, std::vector<std::vector<bbl::Vec4>>\{\{.+\}\}, bbl::create_shader_material\(\w+, \d+u\)\)/,
+    );
+    for (const feature of ["mesh:lines", "mesh:from-data", "material:shader"])
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
 test("folds a grid material from its options through the entry compiler's grid factory", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createGridMaterial, createGround, createSceneContext, registerScene, startEngine } from "babylon-lite";

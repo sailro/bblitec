@@ -1657,6 +1657,24 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * A line system: its polylines flattened by the generated flatten into a
+     * mesh made from data, drawn by the line variant its flags settle; the
+     * engine reach spells it whole (`lineSystemCreationCpp`).
+     */
+    createLineSystem: {
+        features: [
+            "mesh:lines",
+            "material:shader",
+            "renderer:scene",
+            "mesh:from-data",
+        ],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [, creation]) => creation ?? "",
+        result: "mesh",
+        synchronous: true,
+    },
+    /**
      * The pin's grid, a ShaderMaterial generation folds from its options
      * (`reachFoldedGridMaterial`): the engine reach spells its creation
      * and its uniform writes whole (`gridUniformWritesCpp`).

@@ -161,6 +161,19 @@ import {
 } from "../compiler/grid-material.js";
 import { gridUniformWritesCpp } from "../compiler/intrinsics/material.js";
 import {
+    checkLineSystemPermutation,
+    checkLineThinInstanceFlags,
+    LINE_SYSTEM_OPTIONS,
+    LINE_SYSTEM_SHAPE,
+    lineRowsCpp,
+    lineSystemCreationCpp,
+} from "../compiler/intrinsics/line.js";
+import {
+    lineMaterialPermutation,
+    reachLineMaterialProgram,
+    type ReachedLineMaterial,
+} from "../compiler/line-material.js";
+import {
     blendModeCpp,
     pinnedDefaultBlendCpp,
     spriteDepthMode,
@@ -1683,6 +1696,56 @@ export function engineReach(
                     ),
                 );
                 return { kind: "texture", storage: "file" };
+            }
+            // A line system of polylines generation knows, drawn by the line
+            // variant its flags settle.
+            case "createLineSystem": {
+                const options = argument(call, 1);
+                if (!options || unview(options).kind !== "object")
+                    return refuse(
+                        call.node,
+                        "createLineSystem's options are an object literal here.",
+                    );
+                const system = lineSystemOptions(options);
+                checkLineThinInstanceFlags(
+                    system.flags.useThinInstances,
+                    system.flags.useThinInstanceColors,
+                    (message) => refuse(options.node, message),
+                );
+                const context = { sceneManifest, fail: refuse };
+                const variant = reachLineMaterialProgram(
+                    context,
+                    call.node,
+                    system.flags,
+                );
+                sceneManifest.recordSceneMaterialSlot();
+                checkLineSystemPermutation(
+                    lineMaterialPermutation(context, variant.name, call.node),
+                    system.colors !== undefined,
+                    (message) => refuse(options.node, message),
+                );
+                const sceneMeshIndex = sceneManifest.recordSceneMesh(
+                    "from-data",
+                    {
+                        hasUv2: false,
+                        hasTangents: false,
+                        hasColors: system.colors !== undefined,
+                    },
+                );
+                preparedCalls.set(call, (_engine, [engine]) => {
+                    const owner =
+                        engine?.cpp ??
+                        refuse(call.node, "createLineSystem takes its engine.");
+                    return lineSystemCreationCpp(
+                        owner,
+                        stringLiteral(system.name),
+                        lineRowsCpp("bbl::Vec3", system.lines),
+                        system.colors &&
+                            lineRowsCpp("bbl::Vec4", system.colors),
+                        `bbl::create_shader_material(${owner}, ${variant.id}u)`,
+                    );
+                });
+                return { kind: "mesh", sceneMeshIndex };
             }
             // The pin's grid, folded from options generation knows.
             case "createGridMaterial": {
@@ -3599,6 +3662,138 @@ function engineOptions(options: IrExpression): {
                 : {}),
         },
     };
+}
+
+/**
+ * `createLineSystem`'s options, an object literal generation knows: its
+ * mesh name, its rows of `{ x, y, z }` points and of `{ r, g, b, a }`
+ * colours (one per point, as the pin checks), and its material's flags
+ * through the pin's defaults (`lineMaterialFlags`'); a supplied
+ * `material` is not reached yet.
+ */
+function lineSystemOptions(options: IrExpression): {
+    readonly name: string;
+    readonly lines: number[][][];
+    readonly colors?: number[][][];
+    readonly flags: ReachedLineMaterial & {
+        useThinInstances: boolean;
+        useThinInstanceColors: boolean;
+    };
+} {
+    const object = unview(options);
+    const names: readonly string[] = LINE_SYSTEM_OPTIONS;
+    if (
+        object.kind !== "object" ||
+        object.layout.fields.some((field) => !names.includes(field.name))
+    )
+        return refuse(options.node, LINE_SYSTEM_SHAPE.supported);
+    if (objectField(options, "material"))
+        refuse(
+            options.node,
+            "A line system given a material is not reached yet.",
+        );
+    const document = (name: string) => {
+        const field = objectField(options, name);
+        return field ? generationDocument(field) : undefined;
+    };
+    const rows = (
+        name: string,
+        lanes: readonly string[],
+    ): number[][][] | undefined => {
+        const value = document(name);
+        if (value === undefined) return undefined;
+        const read = (
+            value === UNKNOWN_AT_GENERATION ? undefined : knownList(value)
+        )?.map((row) =>
+            knownList(row)?.map((point) => recordLanes(point, lanes)),
+        );
+        if (
+            !read ||
+            !read.every(
+                (row): row is number[][] =>
+                    row !== undefined &&
+                    row.every((point) => point !== undefined),
+            )
+        )
+            return refuse(
+                options.node,
+                `createLineSystem's ${name} are rows of { ${lanes.join(", ")} } generation knows here.`,
+            );
+        return read;
+    };
+    const lines =
+        rows("lines", ["x", "y", "z"]) ??
+        refuse(options.node, LINE_SYSTEM_SHAPE.missing);
+    const colors = rows("colors", ["r", "g", "b", "a"]);
+    if (colors) {
+        if (colors.length !== lines.length)
+            refuse(
+                options.node,
+                "Line system data requires one color row per line.",
+            );
+        if (colors.some((row, index) => row.length !== lines[index]!.length))
+            refuse(
+                options.node,
+                "Line system data requires one color per point.",
+            );
+    }
+    const flag = (name: string, fallback: boolean): boolean => {
+        const value = document(name);
+        if (value === undefined) return fallback;
+        return typeof value === "boolean"
+            ? value
+            : refuse(
+                  options.node,
+                  `createLineSystem's ${name} is a boolean generation knows here.`,
+              );
+    };
+    const name = document("name");
+    if (name !== undefined && typeof name !== "string")
+        refuse(
+            options.node,
+            "createLineSystem's name is a string generation knows here.",
+        );
+    const color = document("color");
+    const colorLanes =
+        color === undefined
+            ? undefined
+            : recordLanes(color, ["r", "g", "b", "a"]);
+    if (color !== undefined && !(colorLanes && isRgba(colorLanes)))
+        refuse(
+            options.node,
+            "createLineSystem's color is an { r, g, b, a } generation knows here.",
+        );
+    return {
+        name: typeof name === "string" ? name : LINE_SYSTEM_SHAPE.name,
+        lines,
+        ...(colors ? { colors } : {}),
+        flags: {
+            // createLineSystem infers the vertex-colour fork from the
+            // geometry rather than taking it as an option.
+            useVertexColor: colors !== undefined,
+            useVertexAlpha: flag("useVertexAlpha", true),
+            useThinInstances: flag("useThinInstances", false),
+            useThinInstanceColors: flag("useThinInstanceColors", false),
+            ...(colorLanes && isRgba(colorLanes) ? { color: colorLanes } : {}),
+        },
+    };
+}
+
+/** A record's numbers at `lanes`, in order, where generation knows each; undefined otherwise. */
+function recordLanes(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    lanes: readonly string[],
+): number[] | undefined {
+    if (value === UNKNOWN_AT_GENERATION || !isKnownRecord(value))
+        return undefined;
+    const numbers = lanes
+        .map((lane) => value[lane])
+        .filter((lane): lane is number => typeof lane === "number");
+    return numbers.length === lanes.length ? numbers : undefined;
+}
+
+function isRgba(lanes: number[]): lanes is [number, number, number, number] {
+    return lanes.length === 4;
 }
 
 /**
