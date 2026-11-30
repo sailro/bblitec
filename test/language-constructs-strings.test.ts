@@ -421,6 +421,28 @@ check(
 );
 
 check(
+    "url-search-params",
+    `
+    const params = new URLSearchParams("?a=1&b=x%20y&a=2&c");
+    if (params.get("a") !== "1" || params.get("b") !== "x y" || params.get("c") !== "" || params.get("z") !== null)
+        throw new Error("get");
+    if (!params.has("a") || params.has("z") || !params.has("a", "2") || params.has("a", "3")) throw new Error("has");
+    const alias = params;
+    alias.set("a", "9");
+    alias.delete("c");
+    if (params.get("a") !== "9" || params.has("c") || params.toString() !== "a=9&b=x+y") throw new Error("set and delete");
+    params.delete("b", "nope");
+    if (!params.has("b")) throw new Error("delete of another value");
+    if (new URLSearchParams("").toString() !== "") throw new Error("empty");
+    function read(query: string, key: string): number {
+        const value = new URLSearchParams(query).get(key);
+        return value === null ? -1 : parseFloat(value);
+    }
+    if (read("x=2.5", "x") !== 2.5 || read("x=2.5", "y") !== -1) throw new Error("run-time key");
+`,
+);
+
+check(
     "string-append-storage",
     `
     class Log {

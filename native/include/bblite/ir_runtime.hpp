@@ -561,6 +561,11 @@ struct DateState {
     js::Date date;
 };
 
+/** A URLSearchParams: its ordered query list (`js::SearchParams`), which its aliases share. */
+struct SearchParamsState {
+    js::SearchParams params;
+};
+
 /**
  * A generator object: its coroutine's iterator (`js::Iterator`, the shared
  * generator frame), which runs the body to its next `co_yield`.
@@ -572,7 +577,7 @@ struct GeneratorState {
 
 using Internal =
     std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer, IteratorState,
-                 js::Promise<Value>, RegExpState, DateState, GeneratorState>;
+                 js::Promise<Value>, RegExpState, DateState, SearchParamsState, GeneratorState>;
 
 namespace detail {
 /** A typed array's elements, where `internal` holds a typed array. */
@@ -2789,6 +2794,111 @@ template <typename T> Value typed_of_static(const Value&, Array<Value> arguments
 }
 } // namespace detail
 
+// URLSearchParams: the runtime's js::SearchParams, the entry compiler's.
+
+namespace detail {
+[[nodiscard]] inline Value construct_search_params(Array<Value> arguments);
+inline Value search_params_get_method(const Value& self, Array<Value> arguments);
+inline Value search_params_has_method(const Value& self, Array<Value> arguments);
+inline Value search_params_set_method(const Value& self, Array<Value> arguments);
+inline Value search_params_delete_method(const Value& self, Array<Value> arguments);
+inline Value search_params_string_method(const Value& self, Array<Value> arguments);
+} // namespace detail
+
+inline const Class search_params_class{"URLSearchParams",
+                                       nullptr,
+                                       {{"get", &detail::search_params_get_method},
+                                        {"has", &detail::search_params_has_method},
+                                        {"set", &detail::search_params_set_method},
+                                        {"delete", &detail::search_params_delete_method},
+                                        {"toString", &detail::search_params_string_method}},
+                                       {},
+                                       &detail::construct_search_params,
+                                       {}};
+
+/** The query list of the URLSearchParams `value` is; a TypeError for another value. */
+[[nodiscard]] inline const js::SearchParams& search_params_of(const Value& value) {
+    if (const auto* state = detail::internal_of<SearchParamsState>(value))
+        return state->params;
+    throw js::NamedError("TypeError", "this is not a URLSearchParams object.");
+}
+
+/**
+ * `new URLSearchParams(init)`: a string's query, its `?` stripped, or none;
+ * a record or a list of pairs is not supported yet.
+ */
+[[nodiscard]] inline Value new_search_params(const Value& init = Value()) {
+    if (init.is<ObjectRef>() || init.is<Array<Value>>())
+        throw Unsupported(
+            "A URLSearchParams of a record or of a list of pairs is not supported yet.");
+    return detail::make_builtin(search_params_class,
+                                SearchParamsState{js::SearchParams(
+                                    init.is<Undefined>() ? std::string() : to_string(init))});
+}
+
+/** `params.get(name)`: the first value of `name`, or null. */
+[[nodiscard]] inline Value search_params_get(const Value& params, const std::string& name) {
+    auto found = search_params_of(params).get(name);
+    return found.has_value() ? Value(std::move(found.value())) : Value(Null{});
+}
+
+/** `params.has(name)`, or `params.has(name, value)`. */
+[[nodiscard]] inline bool search_params_has(const Value& params, const std::string& name,
+                                            const std::optional<std::string>& value = {}) {
+    const auto& query = search_params_of(params);
+    return value ? query.has(name, *value) : query.has(name);
+}
+
+/** `params.set(name, value)`. */
+inline void search_params_set(const Value& params, const std::string& name,
+                              const std::string& value) {
+    search_params_of(params).set(name, value);
+}
+
+/** `params.delete(name)`, or `params.delete(name, value)`. */
+inline void search_params_delete(const Value& params, const std::string& name,
+                                 const std::optional<std::string>& value = {}) {
+    const auto& query = search_params_of(params);
+    if (value)
+        query.remove(name, *value);
+    else
+        query.remove(name);
+}
+
+/** `params.toString()`: the list serialized as a query, without its `?`. */
+[[nodiscard]] inline std::string search_params_string(const Value& params) {
+    return search_params_of(params).to_string();
+}
+
+namespace detail {
+inline Value construct_search_params(Array<Value> arguments) {
+    return new_search_params(argument(arguments, 0));
+}
+/** The optional second argument of `has` and `delete`: absent where undefined. */
+inline std::optional<std::string> search_params_value(const Array<Value>& arguments) {
+    const Value& value = argument(arguments, 1);
+    return value.is<Undefined>() ? std::nullopt : std::optional<std::string>(to_string(value));
+}
+inline Value search_params_get_method(const Value& self, Array<Value> arguments) {
+    return search_params_get(self, to_string(argument(arguments, 0)));
+}
+inline Value search_params_has_method(const Value& self, Array<Value> arguments) {
+    return Value(
+        search_params_has(self, to_string(argument(arguments, 0)), search_params_value(arguments)));
+}
+inline Value search_params_set_method(const Value& self, Array<Value> arguments) {
+    search_params_set(self, to_string(argument(arguments, 0)), to_string(argument(arguments, 1)));
+    return Value();
+}
+inline Value search_params_delete_method(const Value& self, Array<Value> arguments) {
+    search_params_delete(self, to_string(argument(arguments, 0)), search_params_value(arguments));
+    return Value();
+}
+inline Value search_params_string_method(const Value& self, Array<Value>) {
+    return Value(search_params_string(self));
+}
+} // namespace detail
+
 // ── object literals, rest, delete, classes as values ────────────────
 
 /**
@@ -3368,6 +3478,11 @@ inline Value function_apply(const Value& function, const Value& self, const Valu
     if (at < 0 || at >= length)
         return Value();
     return Value(js::string_char_at(text, at));
+}
+
+/** `parseFloat(text)`: ToString, then the decimal prefix after white space (`js::parse_float`). */
+[[nodiscard]] inline double parse_float(const Value& text) {
+    return js::parse_float(to_string(text));
 }
 
 /** `parseInt(text, radix)`: ToString, ToInt32 of the radix (0 for none), NaN outside 2..36. */
