@@ -127,6 +127,14 @@ export function engineAnimationFrameCpp(
     return `bbl::request_animation_frame(${engine}, ${callback})`;
 }
 
+/** An engine's `cancelAnimationFrame(id)`, `id` the request's as a double. */
+export function engineCancelAnimationFrameCpp(
+    engine: string,
+    identifier: string,
+): string {
+    return `bbl::cancel_animation_frame(${engine}, static_cast<std::size_t>(${identifier}))`;
+}
+
 /** An engine's `clearTimeout(id)` or `clearInterval(id)`. */
 export function engineCancelCpp(
     kind: "timeout" | "interval",

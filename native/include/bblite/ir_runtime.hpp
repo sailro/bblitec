@@ -854,6 +854,22 @@ template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const cha
     throw js::NamedError("TypeError", type_of(value) + " is not " + kind);
 }
 
+/**
+ * An array of boxed engine objects as the native list of their handles of a `T` an operation
+ * takes (`engine_array`'s inverse); a TypeError for another value or element.
+ */
+template <typename T>
+[[nodiscard]] std::vector<T> engine_handles(const Value& values, const char* kind) {
+    const auto* array = values.get_if<Array<Value>>();
+    if (!array)
+        throw js::NamedError("TypeError", type_of(values) + " is not an array");
+    std::vector<T> handles;
+    handles.reserve(array->size());
+    for (const auto& value : *array)
+        handles.push_back(unbox_engine<T>(value, kind));
+    return handles;
+}
+
 [[nodiscard]] inline std::string to_string(const Value& value);
 
 /** ToNumber. */
@@ -4985,6 +5001,28 @@ inline void clear_timer(const Value& id = Value()) {
     const auto* number = id.get_if<double>();
     if (number && *number >= 1.0 && std::trunc(*number) == *number)
         pal::EventLoop::current().clear_timer(static_cast<pal::EventLoop::TimerId>(*number));
+}
+
+/**
+ * `requestAnimationFrame(callback)` in a realm without an engine: the
+ * callback runs at the window's next frame with its timestamp; the
+ * request's id.
+ */
+inline double request_animation_frame(const Value& callback) {
+    if (!callback.is<Function>())
+        throw js::NamedError("TypeError", "The \"callback\" argument must be of type function.");
+    return static_cast<double>(pal::EventLoop::current().request_animation_frame(
+        [callback](double timestamp) {
+            static_cast<void>(call(callback, Value(), Array<Value>{Value(timestamp)}));
+        }));
+}
+
+/** `cancelAnimationFrame(id)`: an id that names no request does nothing. */
+inline void cancel_animation_frame(const Value& id = Value()) {
+    const auto* number = id.get_if<double>();
+    if (number && *number >= 1.0 && std::trunc(*number) == *number)
+        pal::EventLoop::current().cancel_animation_frame(
+            static_cast<pal::EventLoop::AnimationFrameId>(*number));
 }
 
 /** `queueMicrotask(callback)`. */

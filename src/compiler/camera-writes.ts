@@ -7,6 +7,7 @@ import { recordAt } from "./record-access.js";
 import {
     cameraScalarWrite,
     cameraVectorComponentWrite,
+    cameraVectorField,
 } from "./camera-setters.js";
 
 interface CameraWriteContext extends Pick<
@@ -96,9 +97,7 @@ export function cameraNumberWrite(
         if (
             !vector &&
             ts.isPropertyAccessExpression(ownerExpression) &&
-            ["target", "position", "upVector"].includes(
-                ownerExpression.name.text,
-            ) &&
+            cameraVectorField(ownerExpression.name.text) !== undefined &&
             isCameraExpression(context, ownerExpression.expression)
         ) {
             vector = context.compileValue(ownerExpression).cameraVector;

@@ -642,17 +642,24 @@ export function compilePositiveInteger(
     expression: ts.Expression,
 ): string {
     const unwrapped = context.resolveStaticExpression(expression);
-    const value = compileStaticNumber(context, unwrapped, "A count");
-    if (!Number.isInteger(value) || value <= 0) {
-        context.fail(unwrapped, "Expected a positive integer literal.");
-    }
+    return positiveCountLiteral(
+        compileStaticNumber(context, unwrapped, "A count"),
+        (message) => context.fail(unwrapped, message),
+    );
+}
+
+/** A positive count as its native literal (`512u`); `fail` refuses another number. */
+export function positiveCountLiteral(
+    value: number,
+    fail: (message: string) => never,
+): string {
+    if (!Number.isInteger(value) || value <= 0)
+        fail("Expected a positive integer literal.");
     // The literal is a 32-bit native count.
-    if (value > 0xffff_ffff) {
-        context.fail(
-            unwrapped,
+    if (value > 0xffff_ffff)
+        fail(
             `A count of ${value} exceeds the 32-bit native count (4294967295).`,
         );
-    }
     return `${value}u`;
 }
 

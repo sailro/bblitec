@@ -135,6 +135,17 @@ export function canvasSizeCpp(
         : `static_cast<double>(${engine}.options.${property.axis})`;
 }
 
+/** The window size dimension the library global `name` (`innerWidth`, `innerHeight`) reads; undefined for another. */
+export function windowViewportAxis(
+    name: string | undefined,
+): "width" | "height" | undefined {
+    return name === "innerWidth"
+        ? "width"
+        : name === "innerHeight"
+          ? "height"
+          : undefined;
+}
+
 /** The window size dimension `innerWidth` or `innerHeight` reads, bare or as a member of the global object. */
 export function windowViewportDimension(
     context: Pick<LoweringServices, "libraryGlobal">,
@@ -153,12 +164,7 @@ export function windowViewportDimension(
         spelled !== "innerHeight"
     )
         return undefined;
-    const name = context.libraryGlobal(node);
-    return name === "innerWidth"
-        ? "width"
-        : name === "innerHeight"
-          ? "height"
-          : undefined;
+    return windowViewportAxis(context.libraryGlobal(node));
 }
 
 /**

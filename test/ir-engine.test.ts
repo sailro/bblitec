@@ -502,6 +502,31 @@ main().catch(console.error);
     );
 });
 
+test("reads the window's size as the engine's surface size outside a realm", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, createArcRotateCamera, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, window.innerHeight / 720, innerWidth / 256, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "window-size.ts" },
+    );
+    assert.ok(
+        cpp.includes("static_cast<double>(l1_engine.options.height)"),
+        cpp,
+    );
+    assert.ok(
+        cpp.includes("static_cast<double>(l1_engine.options.width)"),
+        cpp,
+    );
+});
+
 test("spells a frame callback over on_before_render, keeping the locals only it writes", () => {
     const { cpp } = compileIrSource(
         `import {
@@ -2288,6 +2313,180 @@ main().catch(console.error);
     );
 });
 
+test("creates a PBR material from props evaluated at run time, in source order, before the creation", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const channel = canvas.width > 0 ? 0.25 : 0.75;
+    const box = createBox(engine);
+    box.material = createPbrMaterial({
+        baseColorTexture: createSolidTexture2D(engine, 0.2, 0.6, 1, 1),
+        baseColorFactor: [channel, 0.4, 0.9, 1],
+        environmentIntensity: 0.5,
+    });
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "pbr-props.ts" },
+    );
+    const texture = cpp.indexOf(
+        "const auto& pbr_props_0_baseColorTexture = bbl::solid_texture_file(bbl::create_solid_texture(",
+    );
+    const channel = cpp.indexOf(
+        "const double pbr_props_0_baseColorFactor_0 = l3_channel;",
+    );
+    const creation = cpp.indexOf("bbl::create_pbr_material(");
+    assert.ok(texture >= 0 && texture < channel && channel < creation, cpp);
+    assert.ok(
+        cpp.includes(
+            ".base_color_factor = bbl::Color4{static_cast<float>(pbr_props_0_baseColorFactor_0), ",
+        ),
+        cpp,
+    );
+    assert.ok(cpp.includes(".environment_intensity = 0.5f"), cpp);
+    assert.ok(cpp.includes(".source_environment_intensity = 0.5;"), cpp);
+    assert.ok(
+        cpp.includes(
+            "bbl::MaterialTextureSlot::base_color, pbr_props_0_baseColorTexture);",
+        ),
+        cpp,
+    );
+});
+
+test("refuses a PBR base colour factor the program keeps an array of", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const color = [1, 0, 0, 1];
+    const box = createBox(engine);
+    box.material = createPbrMaterial({ baseColorFactor: color });
+    color[1] = 1;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+                { fileName: "pbr-kept-factor.ts" },
+            ),
+        /baseColorFactor is an array literal of four channels here/,
+    );
+});
+
+test("configures a scene's default render task and its samples as the entry compiler does", () => {
+    const scene = (engineOptions: string, options: string) =>
+        compileIrSource(
+            `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas${engineOptions});
+    const keep = canvas.width > 0;
+    const scene = createSceneContext(engine${options});
+    void keep;
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine, 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "scene-defaults.ts" },
+        ).cpp;
+    assert.ok(
+        !scene("", "").includes("configure_scene_render_defaults"),
+        scene("", ""),
+    );
+    assert.ok(
+        scene("", ", { defaultRenderTask: false }").includes(
+            "bbl::configure_scene_render_defaults(bbl::create_scene_context(l1_engine), false, 4u)",
+        ),
+    );
+    assert.ok(
+        scene(", { msaaSamples: 1 }", "").includes(
+            "bbl::configure_scene_render_defaults(bbl::create_scene_context(l1_engine), true, 1u)",
+        ),
+    );
+    assert.match(
+        scene("", ", { defaultRenderTask: keep }"),
+        /configure_scene_render_defaults\(bbl::create_scene_context\(l1_engine\), l\d+_keep, 4u\)/,
+    );
+});
+
+test("creates a shadow generator on its light from its factory's row, its casters recorded", () => {
+    const source = (
+        casters: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createGround, createPcfSpotlightShadowGenerator, createSceneContext, createSpotLight, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    camera.nearPlane = 1;
+    scene.camera = camera;
+    const ground = createGround(engine, { width: 10, height: 10 });
+    ground.receiveShadows = true;
+    addToScene(scene, ground);
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const light = createSpotLight([0, 5, 0], [0, -1, 0], 1.2, 2);
+    addToScene(scene, light);
+    light.shadowGenerator = createPcfSpotlightShadowGenerator(engine, light, { mapSize: 512, near: camera.nearPlane });
+    ${casters}
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source("setShadowTaskCasterMeshes(light.shadowGenerator, [box]);"),
+        { fileName: "spot-shadow.ts" },
+    );
+    assert.ok(
+        cpp.includes(
+            ".shadow_generator = [&] { const auto shadow_options_0_near = ",
+        ),
+        cpp,
+    );
+    assert.ok(
+        cpp.includes(
+            "return bbl::create_pcf_spotlight_shadow_generator(l1_engine, l6_light, ",
+        ),
+        cpp,
+    );
+    assert.ok(cpp.includes("bbl::PcfSpotShadowOptions{512u, "), cpp);
+    assert.ok(cpp.includes("std::vector<bbl::MeshHandle>{l5_box}"), cpp);
+    assert.ok(cpp.includes("bbl::register_scene_with_shadow_support("), cpp);
+    const records = (casters: string) =>
+        JSON.stringify(
+            lowerIrSource(source(casters), {
+                fileName: "spot-shadow.ts",
+            }).parts.records([]),
+        );
+    assert.match(
+        records("setShadowTaskCasterMeshes(light.shadowGenerator, [box]);"),
+        /"shadowGenerators":\[\{"kind":"pcf-spot","lightIndex":0,"casters":\[\{"meshIndex":1,/,
+    );
+    assert.match(
+        records(
+            "const casters = [box]; setShadowTaskCasterMeshes(light.shadowGenerator, casters);",
+        ),
+        /"dynamicCasters":true/,
+    );
+});
+
 test("reaches the frame graph's transmission store and a DDS environment background through the entry compiler's owners", () => {
     const { cpp, manifest } = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, getFrameGraph, registerScene, startEngine, type RenderTask } from "babylon-lite";
@@ -3080,4 +3279,46 @@ main().catch(console.error);
             }),
         /setEffectTexture takes a binding name or number generation knows here\./,
     );
+});
+
+test("creates a bloom composite over a render target, its uniforms updated", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addTask, addTaskAtStart, addToScene, createArcRotateCamera, createBloomPostProcessTask, createBox, createEngine, createRenderTarget, createRenderTask, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine, 1));
+    const source = createRenderTarget({ lbl: "source", format: engine.format, dFormat: "depth24plus-stencil8", samples: 1, size: { width: 256, height: 256 } });
+    const task = createRenderTask({ name: "source", rt: source, clrColor: scene.clearColor, clr: true }, engine, scene);
+    const bloom = createBloomPostProcessTask({ name: "bloom", sourceTexture: source, targetTexture: engine.scRT, threshold: 0.1, weight: 2, kernel: 64 }, engine, scene);
+    addTaskAtStart(scene, task);
+    addTask(scene, bloom);
+    await registerScene(scene);
+    bloom.updateUniforms();
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "bloom.ts" },
+    );
+    assert.match(
+        cpp,
+        /l\d+_source = bbl::create_render_target\(\w+, \[&\]\(\) \{ auto options = bbl::RenderTargetOptions\{1u, true, true, false, 256u, 256u\};/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_composite_post_process_task_0\(\w+, bbl::PostProcessCompositeInputs\{"bloom", \w+, \{\}, bbl::swapchain_render_target\(\w+\), /,
+    );
+    assert.match(
+        cpp,
+        /#include <bblite\/upstream\/frame_graph_post_process\.hpp>/,
+    );
+    assert.match(
+        cpp,
+        /bbl::RenderTaskOptions\{std::string\("source"\), \w+, \w+\.clear_color, true,/,
+    );
+    assert.match(cpp, /bbl::update_post_process_uniforms\(\w+, \w+_bloom\);/);
+    assert.ok(manifest.features.includes("renderer:post-process"));
 });

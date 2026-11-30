@@ -93,6 +93,8 @@ export interface IrCompilation {
     readonly callbacks: ReadonlySet<IrFunction>;
     /** The functions only prepared arguments reach, which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
+    /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
+    readonly postProcessCompositeCount: number;
 }
 
 /**
@@ -207,6 +209,8 @@ function lowerIr(
         storeSpellings: reach.storeSpellings,
         engineCreation: reach.engineCreation,
         absorbed: reach.absorbed,
+        postProcessCompositeCount:
+            reach.sceneManifest.postProcessComposites.length,
     };
 }
 
@@ -355,6 +359,10 @@ function engineOriginated(
             ),
         vectorSet: (object, vector, args, node) =>
             engine(() => emission.vectorSet(object, vector, args, node)),
+        colorField: (object, name, kind) =>
+            engine(() => emission.colorField(object, name, kind)),
+        method: (object, method, args, node) =>
+            engine(() => emission.method(object, method, args, node)),
     };
 }
 
@@ -410,7 +418,8 @@ function engineProgram(
                     imageDecodeReached: false,
                     jsRandomReached: false,
                     throwReached: false,
-                    postProcessCompositeCount: 0,
+                    postProcessCompositeCount:
+                        lowered.postProcessCompositeCount,
                     screenSpaceTaskCount: 0,
                     // A realm application's headers: its loop, its realm engine.
                     ...(lowered.facts.realm

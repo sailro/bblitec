@@ -56,6 +56,10 @@ import {
     physicsPrimitiveShapeCpp,
     madeMaterialFacts,
     requiredLimitsCpp,
+    frameGraphTaskFeatures,
+    postProcessCompositeCpp,
+    postProcessTaskCpp,
+    sceneContextCreationCpp,
     thinInstanceGpuCullingDefault,
     type EngineCreationOptions,
     type SpelledField,
@@ -137,7 +141,10 @@ import {
     materialTypeFamily,
     standardDiffuseTexture,
 } from "../compiler/assignments.js";
-import { carriedMaterialFacts } from "../compiler/properties.js";
+import {
+    carriedMaterialFacts,
+    helperHandleRead,
+} from "../compiler/properties.js";
 import { blendStateOf } from "../compiler/blend-state.js";
 import {
     ENGINE_OPTIONS,
@@ -214,12 +221,36 @@ import {
 } from "../lowering/pinned-factory-defaults.js";
 import {
     decidePbrMaterialOptions,
+    type DecidedPbrMaterialOptions,
     PBR_MATERIAL_OPTION_NAMES,
     PBR_WHITE_FALLBACK_CPP,
     pbrMaterialOptionsCpp,
+    pbrMaterialSettings,
     type PbrMaterialOptionValues,
+    type PbrSlotTextures,
 } from "../compiler/intrinsics/material-options.js";
 import { tableEntry } from "../compiler/table-options.js";
+import {
+    decidePostProcessComposite,
+    decidePostProcessTask,
+    type TaskDescriptor,
+    type TaskSpellings,
+} from "../compiler/intrinsics/post-process-options.js";
+import type { PinnedOptionKind } from "../compiler/intrinsics/pinned-options.js";
+import type { PostProcessOptionValue } from "../compiler/types.js";
+import {
+    postProcessComposite,
+    postProcessEffect,
+} from "../post-process-effects.js";
+import {
+    recordShadowTaskCasters,
+    SHADOW_GENERATOR_FACTORIES,
+    shadowGeneratorOptionCpp,
+    type ShadowGeneratorFactory,
+    type ShadowOptionSource,
+} from "../compiler/shadow-generator-factories.js";
+import { positiveCountLiteral } from "../compiler/option-helpers.js";
+import { writable } from "../compiler/emission-transaction.js";
 import {
     RENDER_TARGET_OPTION_NAMES,
     RENDER_TARGET_OPTIONS_REFUSAL,
@@ -463,6 +494,10 @@ type Reached =
     /** A camera, by the factory that made it. */
     | { readonly kind: "camera"; readonly factory: string }
     | { readonly kind: "light"; readonly value: Value }
+    /** A shadow generator, by its record (`SceneManifest.recordShadowGenerator`). */
+    | { readonly kind: "shadow-generator"; readonly index: number }
+    /** A post-process pass or composite. */
+    | { readonly kind: "post-process-task" }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     /**
      * A scene's meshes, a run-time list, and one of them: a mesh no scene
@@ -1116,13 +1151,87 @@ export function engineReach(
         };
     };
     /**
-     * `createPbrMaterial`'s props as values generation knows: its textures
-     * the program's own, attached after creation; the props whose settings
-     * the emission does not finish yet refuse.
+     * A post-process pass or composite of the pin's effect tables, as the
+     * entry compiler decides it (`decidePostProcessTask`,
+     * `decidePostProcessComposite`): recorded in reach order, its
+     * descriptor's textures, target and camera spelled at run time. A
+     * texture other than a render target is not reached yet.
+     */
+    const postProcessCall = (name: string, call: IrExpression): Reached => {
+        if (postProcessEffect(name)?.internal)
+            refuse(
+                call.node,
+                `'${name}' is a composite's own pass, not a scene entry point.`,
+            );
+        const options =
+            argument(call, 0) ??
+            refuse(call.node, `${name} takes its descriptor.`);
+        for (const feature of frameGraphTaskFeatures(
+            argument(call, 2) !== undefined,
+        ))
+            reachFeature(feature, call.node);
+        const descriptor = reachedTaskDescriptor(options, pinnedEnumArgument);
+        for (const texture of ["sourceTexture", ...postProcessTextures(name)]) {
+            const value = objectField(options, texture);
+            if (value && pinnedHandleKind(value.type) !== "render-target")
+                refuse(
+                    value.node,
+                    `A frame-graph task's ${texture} other than a render target is not reached yet.`,
+                );
+        }
+        const targets = new Set(
+            descriptor.names.filter((each) => {
+                const value = objectField(options, each);
+                return (
+                    value !== undefined &&
+                    pinnedHandleKind(value.type) === "render-target" &&
+                    descriptor.namesTarget(each)
+                );
+            }),
+        );
+        const spellings = (operands: readonly SpelledField[]) =>
+            spelledTaskDescriptor(
+                spelledOperand(call, name, operands)(0),
+                targets,
+            );
+        if (postProcessEffect(name)) {
+            const decided = decidePostProcessTask(
+                descriptor,
+                name,
+                sceneManifest.postProcessTasks.length,
+            );
+            sceneManifest.recordPostProcessTask(decided.manifest);
+            preparedCalls.set(call, (engine, operands) =>
+                postProcessTaskCpp(engine, decided.cpp(spellings(operands))),
+            );
+            return { kind: "post-process-task" };
+        }
+        const decided = decidePostProcessComposite(
+            descriptor,
+            name,
+            sceneManifest.postProcessComposites.length,
+        );
+        sceneManifest.recordPostProcessComposite(decided.manifest, call.node);
+        preparedCalls.set(call, (engine, operands) =>
+            postProcessCompositeCpp(
+                engine,
+                decided.manifest.compositeIndex,
+                decided.cpp(spellings(operands)),
+            ),
+        );
+        return { kind: "post-process-task" };
+    };
+    let pbrMaterialCalls = 0;
+    /**
+     * `createPbrMaterial`'s props: the values generation knows, and the
+     * ones emission evaluates at run time (`PbrRunTimeProps`): the textures,
+     * the program's own, attached after creation, and an array literal's
+     * base colour channels. The props the emission does not finish yet
+     * refuse.
      */
     const pbrMaterialValues = (
         props: IrExpression,
-    ): PbrMaterialOptionValues => {
+    ): { options: PbrMaterialOptionValues; runTime: PbrRunTimeProps } => {
         const object = unview(props);
         if (object.kind !== "object")
             return refuse(
@@ -1146,19 +1255,35 @@ export function engineReach(
                     `createPbrMaterial's '${option.name}' is not reached by the IR pipeline yet.`,
                 );
         }
-        for (const name of ["baseColorTexture", "ormTexture"]) {
+        // Locals of the creation's own block, one set per call.
+        const prefix = `pbr_props_${pbrMaterialCalls++}`;
+        const bindings: PbrRunTimeProps["bindings"] = [];
+        const textures: PbrSlotTextures = {
+            baseColor: undefined,
+            orm: undefined,
+            normal: undefined,
+        };
+        const slots = [
+            ["baseColorTexture", "baseColor"],
+            ["ormTexture", "orm"],
+            ["normalTexture", "normal"],
+        ] as const;
+        for (const [name, slot] of slots) {
             const texture = field(name);
-            // Held in a local, the texture is made before the material, as
-            // the props evaluate before the call.
-            if (
-                texture &&
-                (unview(texture).kind !== "local" ||
-                    expression(texture)?.kind !== "texture")
-            )
+            if (!texture) continue;
+            // The slot takes the texture whole, whatever made it
+            // (`set_pbr_texture`); an absent one is the pin's white.
+            if (pinnedHandleKind(texture.type) !== "texture")
                 refuse(
                     texture.node,
-                    `createPbrMaterial's ${name} is a texture the engine reach does not know.`,
+                    `createPbrMaterial's ${name} is a texture here.`,
                 );
+            const local = `${prefix}_${name}`;
+            bindings.push({
+                field: name,
+                statement: (value) => `const auto& ${local} = ${value.cpp};`,
+            });
+            textures[slot] = local;
         }
         const number = (name: string) => {
             const value = field(name);
@@ -1183,13 +1308,31 @@ export function engineReach(
             return known;
         };
         const doubleSided = flag("doubleSided");
-        return {
+        const environmentIntensity = number("environmentIntensity");
+        const normalTextureScale = number("normalTextureScale");
+        const baseColorFactor = pbrBaseColorFactor(
+            field("baseColorFactor"),
+            prefix,
+            bindings,
+        );
+        const options: PbrMaterialOptionValues = {
             hasBaseColorTexture: field("baseColorTexture") !== undefined,
+            ...(field("normalTexture")
+                ? {
+                      normalTexture: normalTextureScale
+                          ? { scale: normalTextureScale.cpp }
+                          : {},
+                  }
+                : {}),
+            ...(baseColorFactor ? { baseColorFactor } : {}),
             metallicFactor: number("metallicFactor"),
             roughnessFactor: number("roughnessFactor"),
             directIntensity: number("directIntensity"),
-            environmentIntensity: undefined,
-            environmentIntensityProperty: undefined,
+            environmentIntensity,
+            // The props' own number, which the material keeps for a read.
+            environmentIntensityProperty:
+                environmentIntensity &&
+                doubleLiteral(environmentIntensity.value),
             alpha: number("alpha"),
             alphaBlend: flag("alphaBlend") ?? false,
             reflectance: number("reflectance"),
@@ -1204,6 +1347,7 @@ export function engineReach(
             enableSpecularAA: flag("enableSpecularAA") ?? false,
             usePhysicalLightFalloff: flag("usePhysicalLightFalloff") ?? true,
         };
+        return { options, runTime: { bindings, textures } };
     };
     /**
      * A node material's graph from its options: an inline JSON string, or
@@ -1411,6 +1555,8 @@ export function engineReach(
                     lightIdentity: {},
                 },
             };
+        if (postProcessEffect(name) || postProcessComposite(name))
+            return postProcessCall(name, call);
         switch (name) {
             case "createEngine": {
                 const options = argument(call, 1);
@@ -1425,7 +1571,31 @@ export function engineReach(
                 }
                 return { kind: "engine" };
             }
-            case "createSceneContext":
+            case "createSceneContext": {
+                const choice = sceneDefaultRenderTask(argument(call, 1));
+                const samples = `${engineMsaaSamples ?? 4}u`;
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const creation = reached.spell(engine, [at(0).cpp]);
+                    if (choice !== undefined)
+                        return sceneContextCreationCpp(
+                            creation,
+                            { cpp: String(choice), known: choice },
+                            samples,
+                        );
+                    const field = at(1).field?.("defaultRenderTask");
+                    return sceneContextCreationCpp(
+                        creation,
+                        {
+                            cpp:
+                                field?.boolean?.() ??
+                                at(1).fail(
+                                    "createSceneContext's defaultRenderTask is not spelled.",
+                                ),
+                        },
+                        samples,
+                    );
+                });
                 return {
                     kind: "scene",
                     value: {
@@ -1434,6 +1604,7 @@ export function engineReach(
                         sceneTopologyState: { lights: [] },
                     },
                 };
+            }
             case "createArcRotateCamera":
             case "createFreeCamera":
             case "createDefaultCamera":
@@ -1870,20 +2041,18 @@ export function engineReach(
                         call.node,
                         "createPbrMaterial takes its props.",
                     );
+                const { options, runTime } = pbrMaterialValues(props);
                 const decided = decidePbrMaterialOptions(
                     sceneManifest,
-                    pbrMaterialValues(props),
+                    options,
                 );
-                const texture = (name: string) =>
-                    objectField(props, name) === undefined
-                        ? PBR_WHITE_FALLBACK_CPP
-                        : undefined;
-                prepared.set(
-                    props,
-                    pbrMaterialOptionsCpp(
+                preparedCalls.set(call, (engine, operands) =>
+                    createdPbrMaterialCpp(
+                        engine,
                         decided,
-                        texture("baseColorTexture"),
-                        texture("ormTexture"),
+                        runTime,
+                        spelledOperand(call, name, operands)(0),
+                        (struct) => reached.spell(engine, [struct]),
                     ),
                 );
                 return {
@@ -1894,6 +2063,116 @@ export function engineReach(
                         scenePbrMaterialIndex: decided.scenePbrMaterialIndex,
                     },
                 };
+            }
+            // A shadow generator of its factory's row, on its light: the
+            // options a generated artifact or the record's flag takes are
+            // generation's, the rest spelled at run time.
+            case "createPcfSpotlightShadowGenerator":
+            case "createPcfDirectionalShadowGenerator":
+            case "createCsmDirectionalShadowGenerator":
+            case "createEsmDirectionalShadowGenerator": {
+                const spec = SHADOW_GENERATOR_FACTORIES[name];
+                const light = args[1];
+                if (!spec || light?.kind !== "light")
+                    return refuse(
+                        call.node,
+                        `${name} takes a light the engine reach knows.`,
+                    );
+                if (light.value.lightKind !== spec.lightKind)
+                    refuse(
+                        call.node,
+                        `${spec.article} takes a ${spec.lightKind} light, received a ${light.value.lightKind ?? "unknown"} light.`,
+                    );
+                const options = shadowGeneratorOptions(spec, argument(call, 2));
+                // The row the generator's recorded resources sit at.
+                const esmIndex =
+                    spec.kind === "esm-directional"
+                        ? `${sceneManifest.esmGeneratorOrdinal()}u`
+                        : undefined;
+                const { lightIdentity } = light.value;
+                const index = sceneManifest.recordShadowGenerator({
+                    kind: spec.kind,
+                    // A generator made before its light joins a scene is
+                    // patched to the light's slot when it does.
+                    lightIndex: lightIdentity?.sceneLightIndex ?? -1,
+                    ...(lightIdentity ? { lightIdentity } : {}),
+                    ...(spec.kind === "esm-directional"
+                        ? { esm: options.sizes }
+                        : {}),
+                });
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return shadowGeneratorCpp(
+                        spec,
+                        options,
+                        operands[2],
+                        esmIndex,
+                        `shadow_options_${index}`,
+                        (struct) =>
+                            reached.spell(engine, ["", at(1).cpp, struct]),
+                    );
+                });
+                return { kind: "shadow-generator", index };
+            }
+            // The casters of a generator the reach knows, or of one the run
+            // selects (`recordShadowTaskCasters`): an array literal's
+            // meshes, or a list the run builds.
+            case "setShadowTaskCasterMeshes": {
+                const [generator, list] = args;
+                const generatorArgument = argument(call, 0);
+                const casters = argument(call, 1);
+                if (!generatorArgument || !casters)
+                    return refuse(
+                        call.node,
+                        "setShadowTaskCasterMeshes takes its generator and its casters.",
+                    );
+                if (
+                    generator?.kind !== "shadow-generator" &&
+                    pinnedHandleKind(generatorArgument.type) !==
+                        "shadow-generator"
+                )
+                    refuse(
+                        generatorArgument.node,
+                        "A shadow generator the engine reach does not know.",
+                    );
+                const literal = unview(casters);
+                if (literal.kind === "array")
+                    for (const element of literal.elements)
+                        if (
+                            !element.spread &&
+                            pinnedHandleKind(element.value.type) !== "mesh"
+                        )
+                            refuse(
+                                element.value.node,
+                                "A shadow generator's caster is a mesh here.",
+                            );
+                recordShadowTaskCasters(
+                    sceneManifest,
+                    generator?.kind === "shadow-generator"
+                        ? generator.index
+                        : undefined,
+                    literal.kind === "array" && list?.kind === "tuple"
+                        ? list.values.map((each) =>
+                              each?.kind === "mesh"
+                                  ? each.sceneMeshIndex
+                                  : undefined,
+                          )
+                        : undefined,
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const meshes = at(1);
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        meshes.elements
+                            ? `std::vector<bbl::MeshHandle>{${meshes
+                                  .elements()
+                                  .map((mesh) => mesh.cpp)
+                                  .join(", ")}}`
+                            : `bbl::ir::engine_handles<bbl::MeshHandle>(${meshes.cpp}, "a mesh")`,
+                    ]);
+                });
+                return undefined;
             }
             case "createEffectWrapper": {
                 const options = argument(call, 1);
@@ -2404,6 +2683,7 @@ export function engineReach(
                 return undefined;
             }
             case "registerScene":
+            case "registerSceneWithShadowSupport":
                 registered = true;
                 return undefined;
             case "startEngine":
@@ -2535,6 +2815,25 @@ export function engineReach(
             if (value) owner.camera = value;
             return;
         }
+        // The pin's `ShadowTask` walks `scene.lights` and its receiver
+        // slots come from the same walk, so the generator is reachable from
+        // the light, where a later `setShadowTaskCasterMeshes(light.
+        // shadowGenerator, ...)` reads it back.
+        if (owner?.kind === "light" && name === "shadowGenerator") {
+            if (!plain)
+                refuse(node, "A light's shadowGenerator takes a plain store.");
+            if (
+                value?.kind !== "shadow-generator" ||
+                !owner.value.lightIdentity
+            )
+                return refuse(
+                    node,
+                    "A light's shadow generator the engine reach does not know.",
+                );
+            writable(owner.value.lightIdentity).shadowGeneratorIndex =
+                value.index;
+            return;
+        }
         // Composition keeps both tone-mapping states once a scene writes it.
         if (
             owner?.kind === "image-processing" &&
@@ -2662,26 +2961,28 @@ export function engineReach(
               }
             : owner?.kind === "particle-set" && name === "systems"
               ? { kind: "particle-systems", set: owner.set }
-              : owner?.kind === "runtime-mesh" && name === "material"
-                ? {
-                      kind: "material",
-                      value: {
-                          kind: "material",
-                          cpp: "",
-                          ...carriedMaterialFacts({ kind: "mesh", cpp: "" }),
-                      },
-                  }
-                : owner?.kind === "render-target-texture"
-                  ? renderTargetTextureMember(owner, name)
-                  : owner?.kind !== "scene"
-                    ? undefined
-                    : name === "camera"
-                      ? owner.camera
-                      : name === "imageProcessing"
-                        ? { kind: "image-processing" }
-                        : name === "meshes"
-                          ? { kind: "runtime-meshes" }
-                          : undefined;
+              : owner?.kind === "light" && name === "shadowGenerator"
+                ? lightShadowGenerator(owner.value)
+                : owner?.kind === "runtime-mesh" && name === "material"
+                  ? {
+                        kind: "material",
+                        value: {
+                            kind: "material",
+                            cpp: "",
+                            ...carriedMaterialFacts({ kind: "mesh", cpp: "" }),
+                        },
+                    }
+                  : owner?.kind === "render-target-texture"
+                    ? renderTargetTextureMember(owner, name)
+                    : owner?.kind !== "scene"
+                      ? undefined
+                      : name === "camera"
+                        ? owner.camera
+                        : name === "imageProcessing"
+                          ? { kind: "image-processing" }
+                          : name === "meshes"
+                            ? { kind: "runtime-meshes" }
+                            : undefined;
     /**
      * What run order bound to a local: an array literal's elements only
      * while every read leaves them as they are (`unchangedLocal`).
@@ -2725,8 +3026,17 @@ export function engineReach(
             }
             case "local":
                 return bound(value.local);
-            case "property":
-                return member(expression(value.object), value.name);
+            case "property": {
+                // An engine object a helper reads (`engine.scRT`) reaches
+                // its feature.
+                const owner = expression(value.object);
+                const helper =
+                    owner?.kind === "engine"
+                        ? helperHandleRead("engine", value.name, "", "")
+                        : undefined;
+                if (helper?.feature) reachFeature(helper.feature, value.node);
+                return member(owner, value.name);
+            }
             case "call": {
                 const name = engineCallName(value);
                 if (name === undefined) {
@@ -2796,6 +3106,23 @@ export function engineReach(
                         );
                         for (const argument of caught ? value.arguments : [])
                             reachUnordered(argument.value);
+                        return undefined;
+                    }
+                    // A post-process pass's `updateUniforms`, which engine
+                    // emission spells.
+                    if (
+                        value.callee.kind === "method" &&
+                        value.callee.name === "updateUniforms" &&
+                        pinnedHandleKind(value.callee.receiver.type) === "task"
+                    ) {
+                        if (
+                            expression(value.callee.receiver)?.kind !==
+                            "post-process-task"
+                        )
+                            refuse(
+                                value.node,
+                                "updateUniforms is a post-process pass method.",
+                            );
                         return undefined;
                     }
                     // An asynchronous function running engine operations
@@ -4634,17 +4961,464 @@ function texture2DSettings(
 }
 
 /**
- * The `createPbrMaterial` props the IR's engine reach does not follow yet:
- * a run-time base colour factor's storage, the normal-map arm, the
- * environment intensity the program may read back, and plugins.
+ * Whether `createSceneContext`'s options keep its default render task, the
+ * pin's `options?.defaultRenderTask !== false`: generation's choice, or
+ * undefined for a boolean the run decides. Options other than an object
+ * literal, or a choice of another type, are not reached yet.
  */
-const PBR_OPTIONS_NOT_REACHED: readonly string[] = [
-    "baseColorFactor",
-    "normalTexture",
-    "normalTextureScale",
-    "environmentIntensity",
-    "plugins",
-];
+function sceneDefaultRenderTask(
+    options: IrExpression | undefined,
+): boolean | undefined {
+    if (!options) return true;
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "createSceneContext's options are an object literal here.",
+        );
+    for (const field of object.layout.fields)
+        if (field.name !== "defaultRenderTask")
+            refuse(
+                options.node,
+                `createSceneContext has no option '${field.name}'.`,
+            );
+    const choice = objectField(options, "defaultRenderTask");
+    if (!choice) return true;
+    const known = generationValue(choice);
+    if (known === undefined) return true;
+    if (typeof known === "boolean") return known;
+    if (known !== UNKNOWN_AT_GENERATION || !holdsOnly(choice.type, ["boolean"]))
+        refuse(
+            choice.node,
+            "createSceneContext's defaultRenderTask is a boolean here.",
+        );
+    return undefined;
+}
+
+/** The member of the pinned enum `enumName` a value names, by name or by the value generation knows. */
+type PinnedEnumMember = (
+    value: IrExpression,
+    enumName: string,
+) => string | undefined;
+
+/** The texture options a post-process pass or composite binds after its source. */
+function postProcessTextures(name: string): readonly string[] {
+    return (
+        postProcessEffect(name)?.extraTextures ??
+        postProcessComposite(name)?.extraTextures ??
+        []
+    );
+}
+
+/**
+ * A frame-graph task's descriptor, an object literal, as generation knows
+ * it (`TaskDescriptor`): a value it does not know refuses where the pass
+ * composition takes it.
+ */
+function reachedTaskDescriptor(
+    options: IrExpression,
+    enumMember: PinnedEnumMember,
+): TaskDescriptor {
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "A frame-graph task's descriptor is an object literal here.",
+        );
+    const known = (
+        name: string,
+    ): {
+        value: IrExpression;
+        known: GenerationValue | typeof UNKNOWN_AT_GENERATION;
+    } => {
+        const value =
+            objectField(options, name) ??
+            refuse(options.node, `Frame-graph task requires ${name}.`);
+        return { value, known: generationValue(value) };
+    };
+    return {
+        fail: (node, message) => refuse(node, message),
+        site: options.node,
+        names: object.layout.fields.map((field) => field.name),
+        property: (name) => objectField(options, name)?.node,
+        knownString: (name) => {
+            const { value, known: text } = known(name);
+            return typeof text === "string"
+                ? text
+                : refuse(
+                      value.node,
+                      `A frame-graph task's ${name} is a string generation knows here.`,
+                  );
+        },
+        knownNumber: (name, label) => {
+            const { value, known: number } = known(name);
+            return typeof number === "number"
+                ? number
+                : refuse(
+                      value.node,
+                      `${label} is a number generation knows here.`,
+                  );
+        },
+        optionValue: (name, label, kind) => {
+            const { value, known: option } = known(name);
+            return knownOptionValue(value, option, label, kind, enumMember);
+        },
+        namesTarget: (name) => {
+            const value = objectField(options, name);
+            const target = value && generationValue(value);
+            return (
+                value !== undefined && target !== undefined && target !== null
+            );
+        },
+    };
+}
+
+/**
+ * A pinned factory option of the shape its config declares, from the value
+ * generation knows (the entry compiler's `compileOptionValue` rule).
+ */
+function knownOptionValue(
+    value: IrExpression,
+    known: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    label: string,
+    kind: PinnedOptionKind,
+    enumMember: PinnedEnumMember,
+): PostProcessOptionValue {
+    const fail = (shape: string): never =>
+        refuse(value.node, `${label} is ${shape} generation knows here.`);
+    const number = (lane: unknown): number =>
+        typeof lane === "number" ? lane : fail("a number");
+    switch (kind.kind) {
+        case "triple":
+            return Array.isArray(known)
+                ? known.map(number)
+                : fail("a numeric triple");
+        case "vector":
+        case "viewport": {
+            const fields =
+                kind.kind === "vector"
+                    ? ["x", "y"]
+                    : ["x", "y", "width", "height"];
+            if (
+                !isPlainRecord(known) ||
+                Object.keys(known).length !== fields.length ||
+                !fields.every((field) => field in known)
+            )
+                return fail(`a ${kind.kind}, exactly ${fields.join(", ")},`);
+            const lane = (field: string) => number(known[field]);
+            return kind.kind === "vector"
+                ? { x: lane("x"), y: lane("y") }
+                : {
+                      x: lane("x"),
+                      y: lane("y"),
+                      width: lane("width"),
+                      height: lane("height"),
+                  };
+        }
+        case "boolean":
+            return typeof known === "boolean" ? known : fail("a boolean");
+        case "string":
+            return typeof known === "string" ? known : fail("a string");
+        case "enum": {
+            const member = enumMember(value, kind.name);
+            return member === undefined
+                ? fail(`a member of the pin's ${kind.name}`)
+                : { pinnedEnum: kind.name, member };
+        }
+        case "number":
+            return number(known);
+    }
+}
+
+/**
+ * A frame-graph task's descriptor as emission spells it at run time
+ * (`TaskSpellings`): `targets` the render-target options naming a target.
+ */
+function spelledTaskDescriptor(
+    bag: SpelledField,
+    targets: ReadonlySet<string>,
+): TaskSpellings {
+    const field = (name: string) =>
+        bag.field?.(name) ?? bag.fail(`The task's ${name} is not spelled.`);
+    const spelled = (spelling: string | undefined, name: string) =>
+        spelling ?? bag.fail(`The task's ${name} is not spelled here.`);
+    return {
+        texture: (name) => `bbl::render_target_texture(${field(name).cpp})`,
+        target: (name) =>
+            targets.has(name) ? field(name).cpp : "bbl::RenderTargetHandle{}",
+        sourceTarget: (name) => field(name).cpp,
+        camera: (name) => field(name).cpp,
+        task: (name) => field(name).cpp,
+        condition: (name) => spelled(field(name).boolean?.(), name),
+        number: (name, lane) =>
+            spelled(field(name).field?.(lane)?.number?.(), `${name}.${lane}`),
+    };
+}
+
+/** The light's shadow generator, where a store gave it one. */
+function lightShadowGenerator(light: Value): Reached | undefined {
+    const index = light.lightIdentity?.shadowGeneratorIndex;
+    return index === undefined
+        ? undefined
+        : { kind: "shadow-generator", index };
+}
+
+/**
+ * A shadow generator factory's options (an object literal of its row's
+ * names) as the reach decides them: what generation knows of each, and the
+ * sizes of the artifacts generation makes from them, which their row
+ * decides (`shadowGeneratorOptionCpp`).
+ */
+interface ShadowGeneratorOptions {
+    readonly known: ReadonlyMap<
+        string,
+        GenerationValue | typeof UNKNOWN_AT_GENERATION
+    >;
+    readonly sizes: Record<string, number>;
+}
+
+function shadowGeneratorOptions(
+    spec: ShadowGeneratorFactory,
+    options: IrExpression | undefined,
+): ShadowGeneratorOptions {
+    const known = new Map<
+        string,
+        GenerationValue | typeof UNKNOWN_AT_GENERATION
+    >();
+    const sizes: Record<string, number> = {};
+    if (!options) return { known, sizes };
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            `${spec.article}'s options are an object literal here.`,
+        );
+    const names = [...spec.options, ...(spec.unread ?? [])];
+    for (const field of object.layout.fields) {
+        if (!names.includes(field.name))
+            refuse(
+                options.node,
+                `${spec.article} has no option '${field.name}'.`,
+            );
+        const value = objectField(options, field.name);
+        if (!value) continue;
+        const generation = generationValue(value);
+        known.set(field.name, generation);
+        // What generation decides, decided now; the rest is the run's.
+        if (
+            spec.generationResolved.includes(field.name) ||
+            field.name === "forceRefreshEveryFrame"
+        )
+            shadowGeneratorOptionCpp(
+                spec,
+                field.name,
+                shadowOptionSource(generation, (message) =>
+                    refuse(value.node, message),
+                ),
+                sizes,
+            );
+    }
+    return { known, sizes };
+}
+
+/**
+ * A shadow generator option for its row's spelling: what generation knows
+ * of it, and its run-time spellings from `field`, the operand emission
+ * spells (none where the reach decides it).
+ */
+function shadowOptionSource(
+    known: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    fail: (message: string) => never,
+    field?: SpelledField,
+): ShadowOptionSource {
+    const run = (spelling: (() => string) | undefined) =>
+        spelling?.() ?? fail("This option is not spelled at run time here.");
+    return {
+        knownBoolean: () => (typeof known === "boolean" ? known : undefined),
+        knownNumber: () => (typeof known === "number" ? known : undefined),
+        count: () =>
+            typeof known === "number"
+                ? positiveCountLiteral(known, fail)
+                : fail("Expected a positive integer literal."),
+        number: () => run(field?.number),
+        condition: () => run(field?.boolean),
+        fail,
+    };
+}
+
+/**
+ * A shadow generator's creation: its options' struct over the row's
+ * defaults, an option generation does not know bound first, in source
+ * order, as the options evaluate before the call; one the factory never
+ * reads evaluated and dropped.
+ */
+function shadowGeneratorCpp(
+    spec: ShadowGeneratorFactory,
+    options: ShadowGeneratorOptions,
+    bag: SpelledField | undefined,
+    esmIndex: string | undefined,
+    prefix: string,
+    create: (struct: string) => string,
+): string {
+    const resolved = new Map(Object.entries(spec.defaults));
+    if (esmIndex !== undefined) resolved.set("esmIndex", esmIndex);
+    const bindings: string[] = [];
+    for (const name of bag?.names ?? []) {
+        const field = bag?.field?.(name);
+        const known = options.known.get(name);
+        if (!field || known === undefined) continue;
+        const runTime = known === UNKNOWN_AT_GENERATION;
+        if (spec.unread?.includes(name)) {
+            if (runTime) bindings.push(`static_cast<void>(${field.cpp});`);
+            continue;
+        }
+        const spelled = shadowGeneratorOptionCpp(
+            spec,
+            name,
+            shadowOptionSource(known, field.fail, field),
+            {},
+        );
+        const local = `${prefix}_${name}`;
+        if (runTime) bindings.push(`const auto ${local} = ${spelled};`);
+        resolved.set(name, runTime ? local : spelled);
+    }
+    const struct = `${spec.optionsStruct}{${spec.emitted
+        .map((name) => {
+            // Every option has its row's default; the ESM row's ordinal is set above.
+            const spelled = resolved.get(name);
+            if (spelled === undefined)
+                throw new Error(`${spec.article} has no default for ${name}.`);
+            return spelled;
+        })
+        .join(", ")}}`;
+    const creation = create(struct);
+    return bindings.length === 0
+        ? creation
+        : `[&] { ${bindings.join(" ")} return ${creation}; }()`;
+}
+
+/** The `createPbrMaterial` props the IR's engine reach does not follow yet. */
+const PBR_OPTIONS_NOT_REACHED: readonly string[] = ["plugins"];
+
+/**
+ * The `createPbrMaterial` props emission evaluates at run time: each a
+ * statement binding a local of the creation's block from the field, in
+ * the props' source order, and the bound textures by slot.
+ */
+interface PbrRunTimeProps {
+    readonly bindings: {
+        readonly field: string;
+        readonly statement: (value: SpelledField) => string;
+    }[];
+    readonly textures: PbrSlotTextures;
+}
+
+/**
+ * `createPbrMaterial`'s `baseColorFactor`: four channels generation knows,
+ * or an array literal's four channels, each bound at run time. The pin
+ * keeps the array by identity; a fresh literal is reachable only through
+ * the material, so its channels are the factor. Another array, which the
+ * program may go on writing, is not reached yet.
+ */
+function pbrBaseColorFactor(
+    factor: IrExpression | undefined,
+    prefix: string,
+    bindings: PbrRunTimeProps["bindings"],
+): PbrMaterialOptionValues["baseColorFactor"] {
+    if (!factor) return undefined;
+    const literal = unview(factor);
+    if (
+        literal.kind !== "array" ||
+        literal.elements.length !== 4 ||
+        literal.elements.some((element) => element.spread)
+    )
+        return refuse(
+            factor.node,
+            "createPbrMaterial's baseColorFactor is an array literal of four channels here.",
+        );
+    const color = (channels: readonly string[]) =>
+        `bbl::Color4{${channels.join(", ")}}`;
+    const value = generationValue(factor);
+    const known =
+        value === UNKNOWN_AT_GENERATION ? undefined : numberLanes(value, 4);
+    if (known && isFourChannels(known) && known.every(Number.isFinite))
+        return {
+            cpp: color(known.map(floatLiteral)),
+            storageCpp: "{}",
+            value: known,
+        };
+    const local = `${prefix}_baseColorFactor`;
+    bindings.push({
+        field: "baseColorFactor",
+        statement: (value) =>
+            (
+                value.elements?.() ??
+                value.fail("The base colour factor is not an array literal.")
+            )
+                .map(
+                    (channel, index) =>
+                        `const double ${local}_${index} = ${channel.number?.() ?? channel.fail("A base colour channel is not a number here.")};`,
+                )
+                .join(" "),
+    });
+    return {
+        cpp: color(
+            [0, 1, 2, 3].map(
+                (index) => `static_cast<float>(${local}_${index})`,
+            ),
+        ),
+        storageCpp: "{}",
+    };
+}
+
+/** Four lanes: a colour's channels. */
+function isFourChannels(
+    lanes: readonly number[],
+): lanes is [number, number, number, number] {
+    return lanes.length === 4;
+}
+
+/**
+ * A created PBR material: the props emission evaluates at run time bound
+ * first, in source order, as the props evaluate before the call; the
+ * creation from the decided options, a slot whose texture attaches after
+ * it taking the neutral white (`pbrMaterialOptionsCpp`); then its textures
+ * attached and its own settings (`pbrMaterialSettings`).
+ */
+function createdPbrMaterialCpp(
+    engine: string,
+    decided: DecidedPbrMaterialOptions,
+    runTime: PbrRunTimeProps,
+    props: SpelledField,
+    create: (options: string) => string,
+): string {
+    const { textures } = runTime;
+    const creation = create(
+        pbrMaterialOptionsCpp(
+            decided,
+            textures.baseColor === undefined
+                ? PBR_WHITE_FALLBACK_CPP
+                : undefined,
+            textures.orm === undefined ? PBR_WHITE_FALLBACK_CPP : undefined,
+        ),
+    );
+    const bindings = (props.names ?? []).flatMap((name) =>
+        runTime.bindings
+            .filter((binding) => binding.field === name)
+            .map((binding) =>
+                binding.statement(
+                    props.field?.(name) ??
+                        props.fail(
+                            `createPbrMaterial's ${name} is not spelled.`,
+                        ),
+                ),
+            ),
+    );
+    const settings = pbrMaterialSettings(decided, textures);
+    if (bindings.length === 0 && settings.length === 0) return creation;
+    const material = "created_pbr_material";
+    return `[&] { ${bindings.join(" ")} auto ${material} = ${creation}; ${settings.map((setting) => setting(engine, material)).join(" ")} return ${material}; }()`;
+}
 
 /**
  * `createEngine`'s options, an object literal of values generation knows:
