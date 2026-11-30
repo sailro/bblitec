@@ -1189,6 +1189,35 @@ main().catch(console.error);
     );
 });
 
+test("follows a helper with a defaulted and a rest parameter, its default reached at the call", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Mesh, SceneContext, StandardMaterial } from "babylon-lite";
+function addBoxes(engine: EngineContext, scene: SceneContext, material: StandardMaterial = createStandardMaterial(), ...sizes: number[]): Mesh {
+    const box = createBox(engine, 1);
+    box.material = material;
+    addToScene(scene, box);
+    return box;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addBoxes(engine, scene, undefined, 1, 2);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "helper-parameters.ts" },
+    );
+    assert.match(cpp, /bbl::create_box\(/);
+    // The default, reached at the call, makes the box's material.
+    assert.match(cpp, /bbl::create_standard_material\(/);
+    assert.match(cpp, /bbl::set_mesh_material\(/);
+});
+
 test("erases a canvas's dataset writes through a local holding its dataset", () => {
     const { cpp } = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
