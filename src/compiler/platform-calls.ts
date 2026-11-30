@@ -44,6 +44,7 @@ import {
     uiCreateElementCpp,
     uiClassNameRefusal,
     uiElementTagRefusal,
+    uiFindElementByIdCpp,
     uiSetAttributeCpp,
 } from "./ui-operations.js";
 import {
@@ -1594,7 +1595,15 @@ export class PlatformCalls {
             if (!tag || id === undefined || optionalReceiver)
                 return {
                     kind: "data",
-                    cpp: `bbl::ui_find_element_by_id(${engine}, ${byId ? this.ui.uiStringCpp(argumentAt(call, 0), "element id") : this.context.cppString(id!)})`,
+                    cpp: uiFindElementByIdCpp(
+                        engine,
+                        byId
+                            ? this.ui.uiStringCpp(
+                                  argumentAt(call, 0),
+                                  "element id",
+                              )
+                            : this.context.cppString(id!),
+                    ),
                     dataType: {
                         kind: "optional",
                         inner: { kind: "handle", handle: "ui-element" },

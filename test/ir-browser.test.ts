@@ -306,13 +306,46 @@ test("sets, reads and removes style properties by name through the style rules",
     assert.throws(
         () =>
             compileIrSource(
-                engineProgram(`    document.createElement("div").style.setProperty("color", "red", "high");`),
+                engineProgram(
+                    `    document.createElement("div").style.setProperty("color", "red", "high");`,
+                ),
                 { fileName: "dom-style-priority.ts" },
             ),
         (error: unknown) =>
             error instanceof IrRefusal &&
             error.message.endsWith(
                 "Native UI setProperty priority requires an empty string or 'important'.",
+            ),
+    );
+});
+
+test("looks an element up by id as the element or null, held boxed", () => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(`    const status = document.getElementById("status");
+    status?.setAttribute("data-state", "ready");`),
+        { fileName: "dom-lookup.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::Value \w+status = bbl::ir::nullable_engine\(bbl::ui_find_element_by_id\(\w+, std::string\("status"\)\)\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ui_set_attribute\(\w+, bbl::ir::unbox_engine<bbl::UiElementHandle>\(/,
+    );
+    assert.ok(manifest.features.includes("ui:rml"));
+    assert.throws(
+        () =>
+            compileIrSource(
+                'console.log(document.getElementById("status"));\n',
+                {
+                    fileName: "dom-lookup-without-engine.ts",
+                },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "A DOM operation in a program without its engine is not spelled yet.",
             ),
     );
 });

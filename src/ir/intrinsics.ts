@@ -20,6 +20,7 @@ import {
     uiClassNameRefusal,
     uiCreateElementCpp,
     uiElementTagRefusal,
+    uiFindElementByIdCpp,
     uiSetAttributeCpp,
 } from "../compiler/ui-operations.js";
 import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
@@ -411,9 +412,26 @@ function uiRows(): [string, Speller][] {
                       held: "boolean",
                   };
         };
+    // The element of an id, or null: held as a value, boxed.
+    const getElementById: Speller = (call, spelling) => {
+        const [id] = plainArguments(call, spelling, 1, 1);
+        return {
+            cpp: `bbl::ir::nullable_engine(${uiFindElementByIdCpp(
+                engine(spelling),
+                id?.held === "string"
+                    ? id.cpp
+                    : spelling.refuse(
+                          "An element id not held as a string is not spelled yet.",
+                      ),
+            )})`,
+            held: "value",
+        };
+    };
     return [
         ["document.createElement", createElement],
         ["Document.prototype.createElement", createElement],
+        ["document.getElementById", getElementById],
+        ["Document.prototype.getElementById", getElementById],
         [
             "Node.prototype.appendChild",
             (call, spelling) => {
