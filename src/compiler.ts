@@ -199,6 +199,7 @@ import {
     browserEnvironmentValue,
     constInitializer,
 } from "./compiler/browser-erasure.js";
+import { isCanvasElement } from "./compiler/browser-helper-call.js";
 import {
     moduleRelativeUrl,
     nativeModuleOrigin,
@@ -580,12 +581,6 @@ const NULLABLE_VAT_RESOURCE_TYPES = new EmissionMap<
     string,
     { kind: ValueKind; cppType: string }
 >([["VatHandle", { kind: "vat-handle", cppType: "bbl::VatHandle" }]]);
-
-/** The two DOM types a drawing surface is declared as. */
-const CANVAS_TYPE_NAMES: ReadonlySet<string> = new EmissionSet([
-    "HTMLCanvasElement",
-    "OffscreenCanvas",
-]);
 
 /** The closure key for a callback the program evaluates once, at module scope. */
 const unownedCallbackScope: object = {};
@@ -10992,19 +10987,7 @@ class Compiler implements LoweringServices {
      * name is not a canvas, and neither is a member without a symbol.
      */
     public isCanvasElement(expression: ts.Expression): boolean {
-        const type = this.checker.getTypeAtLocation(expression);
-        const members = unionMembers(type);
-        return (
-            members.length > 0 &&
-            members.every((member) => {
-                const symbol = member.getSymbol();
-                return (
-                    symbol !== undefined &&
-                    CANVAS_TYPE_NAMES.has(symbol.getName()) &&
-                    declaredInDomLibrary(symbol)
-                );
-            })
-        );
+        return isCanvasElement(this.checker, expression);
     }
 
     /**

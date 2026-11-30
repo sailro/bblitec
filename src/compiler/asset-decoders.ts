@@ -3,6 +3,7 @@ import { argumentAt, propertyKey } from "./syntax.js";
 import type { LoweringServices } from "./lowering-services.js";
 import { isGlobalUndefined } from "./symbols.js";
 import type { Value } from "./types.js";
+import type { AssetRegistry } from "./asset-registry.js";
 
 type Context = Pick<
     LoweringServices,
@@ -15,6 +16,44 @@ type Context = Pick<
     | "fail"
     | "runGenerationFunction"
 >;
+
+/**
+ * `setDracoBaseUrl(url)` / `setMeshoptBaseUrl(url)`: the decoder files
+ * beside `url` become the packaging pass's inputs. A generation-time
+ * effect alone: the call spells nothing natively.
+ */
+export function configureDecoderBase(
+    registry: Pick<
+        AssetRegistry,
+        "setAssetDecoderConfiguration" | "resolveBundledAsset"
+    >,
+    name: "setDracoBaseUrl" | "setMeshoptBaseUrl",
+    url: string,
+    node: ts.Node,
+): void {
+    const base = url.endsWith("/") ? url : `${url}/`;
+    registry.setAssetDecoderConfiguration(
+        name === "setMeshoptBaseUrl"
+            ? {
+                  meshopt: {
+                      javascript: registry.resolveBundledAsset(
+                          `${base}meshopt_decoder.js`,
+                      ),
+                  },
+              }
+            : {
+                  draco: {
+                      javascript: registry.resolveBundledAsset(
+                          `${base}draco_decoder.js`,
+                      ),
+                      wasm: registry.resolveBundledAsset(
+                          `${base}draco_decoder.wasm`,
+                      ),
+                  },
+              },
+        node,
+    );
+}
 
 /** A decoder's URL and, for KTX2, its transcoders' overrides by format. */
 interface DecoderUrls {
@@ -31,35 +70,8 @@ export function compileAssetDecoderConfiguration(
     const { url, overrides } =
         spreadDecoderUrls(context, name, call) ??
         literalDecoderUrls(context, name, call);
-    if (name === "setMeshoptBaseUrl") {
-        const base = url.endsWith("/") ? url : `${url}/`;
-        context.assetRegistry.setAssetDecoderConfiguration(
-            {
-                meshopt: {
-                    javascript: context.assetRegistry.resolveBundledAsset(
-                        `${base}meshopt_decoder.js`,
-                    ),
-                },
-            },
-            call,
-        );
-        return { kind: "void", cpp: "" };
-    }
-    if (name === "setDracoBaseUrl") {
-        const base = url.endsWith("/") ? url : `${url}/`;
-        context.assetRegistry.setAssetDecoderConfiguration(
-            {
-                draco: {
-                    javascript: context.assetRegistry.resolveBundledAsset(
-                        `${base}draco_decoder.js`,
-                    ),
-                    wasm: context.assetRegistry.resolveBundledAsset(
-                        `${base}draco_decoder.wasm`,
-                    ),
-                },
-            },
-            call,
-        );
+    if (name === "setMeshoptBaseUrl" || name === "setDracoBaseUrl") {
+        configureDecoderBase(context.assetRegistry, name, url, call);
         return { kind: "void", cpp: "" };
     }
     const wasmUrls =

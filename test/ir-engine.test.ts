@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
 import { compileSource } from "../src/compiler.js";
 import { CompileError } from "../src/compiler/compile-error.js";
@@ -853,7 +854,9 @@ main().catch(console.error);
 });
 
 test("reaches loadBabylon through the entry compiler's load and refuses an option it does not take", () => {
-    const program = (options: string) => `import { addToScene, createEngine, createSceneContext, loadBabylon, registerScene, startEngine } from "babylon-lite";
+    const program = (
+        options: string,
+    ) => `import { addToScene, createEngine, createSceneContext, loadBabylon, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -877,6 +880,134 @@ main().catch(console.error);
             }),
         /maxMeshes truncates/,
     );
+});
+
+test("writes an ArcRotate camera's limits through the shared native write", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, setCameraLimits, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const span = 2;
+    setCameraLimits(camera, { upperBetaLimit: 1.5, lowerRadiusLimit: span * 2 }, scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "camera-limits.ts" },
+    );
+    // upperBetaLimit is bit 3, lowerRadiusLimit bit 4.
+    assert.match(
+        cpp,
+        /bbl::write_camera_limits\(\w+, \w+, 24u, std::array<std::optional<double>, 6>\{std::nullopt, std::nullopt, std::nullopt, 1\.5, .+, std::nullopt\}\)/,
+    );
+});
+
+test("reaches a Havok world and its primitive aggregates through the entry compiler's owners", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, createSphere, onBeforeRender, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    onBeforeRender(scene, () => {
+        canvas.dataset.drawCalls = String(engine.drawCallCount);
+    });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    createPhysicsAggregate(world, sphere, PhysicsShapeType.SPHERE, { mass: 1, restitution: 0.75 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "havok-aggregate.ts" },
+    );
+    for (const pattern of [
+        /bbl::upstream::create_havok_world\(\w+, bbl::Vec3d\{0\.0, -9\.8, 0\.0\}\)/,
+        /bbl::upstream::create_physics_aggregate\(\w+, \w+, bbl::upstream::PhysicsShapeType::SPHERE, bbl::upstream::PhysicsAggregateOptions\{1\.0, bbl::js::Nullable<double>\{\}, bbl::js::Nullable<double>\{0\.75\}, /,
+    ])
+        assert.match(cpp, pattern);
+    // The frame callback's canvas write is erased, and so is its capture.
+    assert.doesNotMatch(cpp, /canvas/);
+});
+
+test("records a scene's tone-mapping enable write for composition", () => {
+    const program = (
+        store: string,
+    ) => `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${store}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const mutable = (store: string) =>
+        JSON.stringify(
+            lowerIrSource(program(store), {
+                fileName: "tone-mapping.ts",
+            }).parts.records([]),
+        ).includes('"mutableToneMappingEnabled":true');
+    assert.equal(
+        mutable("scene.imageProcessing.toneMappingEnabled = false;"),
+        true,
+    );
+    assert.equal(mutable(""), false);
+    // The curve a scene selects is the pinned record composition splices.
+    const curve = JSON.stringify(
+        lowerIrSource(
+            program(
+                "scene.imageProcessing.toneMapping = StandardToneMapping;",
+            ).replace(
+                "registerScene, startEngine",
+                "registerScene, StandardToneMapping, startEngine",
+            ),
+            { fileName: "tone-mapping-curve.ts" },
+        ).parts.records([]),
+    );
+    assert.ok(curve.includes('"toneMapping":"StandardToneMapping"'), curve);
+});
+
+test("reads a scene's animation groups as an array of their handles", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createSceneContext, goToFrame, loadGltf, pauseAnimation, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, await loadGltf(engine, "https://example.com/model.glb"));
+    const seek = 0 / 0;
+    for (const g of scene.animationGroups) {
+        goToFrame(g, seek * 60);
+        pauseAnimation(g);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "animation-groups.ts" },
+    );
+    for (const pattern of [
+        /bbl::ir::engine_array\(\w+\.animation_groups\)/,
+        // A frame generation folds to NaN is the limit it is.
+        /bbl::go_to_frame\(\w+, \w+, std::numeric_limits<double>::quiet_NaN\(\), false\)/,
+        /bbl::pause_animation\(\w+, \w+\)/,
+    ])
+        assert.match(cpp, pattern);
 });
 
 test("walks a frame callback a local names, and one an operation out of run order takes", () => {
@@ -1002,6 +1133,86 @@ export {};
     );
     assert.ok(cpp.includes('"/models/ship.glb"'), cpp);
     assert.ok(!cpp.includes("demoAssetUrl"), cpp);
+});
+
+test("reads a parameter as the argument every call site passes, as the entry compiler's inlined call does", () => {
+    const program = (
+        calls: string,
+    ) => `import { addToScene, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+function addBox(engine: Parameters<typeof createBox>[0], scene: ReturnType<typeof createSceneContext>, size: number): void {
+    addToScene(scene, createBox(engine, { size }));
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+${calls}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        program("    addBox(engine, scene, 2);\n    addBox(engine, scene, 2);"),
+        { fileName: "parameter-argument.ts" },
+    );
+    assert.match(cpp, /bbl::BoxOptions\{2\.0f, 2\.0f, 2\.0f\}/);
+    // Call sites passing different values leave the parameter a run-time one.
+    assert.throws(
+        () =>
+            compileIrSource(
+                program(
+                    "    addBox(engine, scene, 2);\n    addBox(engine, scene, 3);",
+                ),
+                { fileName: "parameter-arguments.ts" },
+            ),
+        /generation knows/,
+    );
+});
+
+test("folds a module-relative asset through a parameter only where every call site passes import.meta.url", () => {
+    const program = (
+        calls: string,
+    ) => `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+function demoAssetUrl(path: string, moduleUrl: string): string {
+    const url = new URL(path, moduleUrl);
+    return url.href;
+}
+function configure(moduleUrl: string): void {
+    const base = demoAssetUrl("./", moduleUrl);
+    console.log(base);
+}
+${calls}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+export {};
+`;
+    assert.match(
+        staged(program("configure(import.meta.url);")).dump,
+        /declare base#\d+ = constant\("\/"\)/,
+    );
+    // A string equal to the module URL is not one: provenance, not value;
+    // and a parameter no call site passes is not one either.
+    for (const calls of [
+        `configure(import.meta.url);\nconfigure(${JSON.stringify(nativeModuleUrl)});`,
+        "",
+    ])
+        assert.doesNotMatch(
+            staged(program(calls)).dump,
+            /declare base#\d+ = constant/,
+        );
 });
 
 test("unboxes an engine operand under a type assertion by the asserted type, checked", () => {

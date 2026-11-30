@@ -5,14 +5,22 @@ import {
     isImportMetaUrlSyntax,
     moduleRelativeAssetHelper,
 } from "../compiler/module-relative-assets.js";
+import { definesAccessors, hasEffects } from "./effects.js";
+import {
+    isEffectFunction,
+    passedArgument,
+} from "../compiler/parameter-effects.js";
 import { opensCanvasReadyGate } from "../compiler/ui-operations.js";
-import { CompilerSymbols, libraryName } from "../compiler/symbols.js";
+import {
+    CompilerSymbols,
+    libraryName,
+    pinnedConstantProperty,
+} from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import {
     implicitEngineCanvasIds,
     type PrimaryCanvasContext,
 } from "../compiler/browser-erasure.js";
-import { definesAccessors, hasEffects } from "./effects.js";
 import { PINNED_PACKAGE } from "./frontend.js";
 import type {
     IrArgument,
@@ -109,18 +117,20 @@ export function engineStage(
             entryWrapper: undefined,
             realm: false,
             settledAwaits: [],
-            erasedBrowser: [],
+            erasedBrowser: program.erasedBrowser,
             primaryCanvasIds: [],
             canvasReadyGate: false,
             engineLocal: undefined,
         };
     if (search !== undefined) foldPageSearch(program, search);
+    foldPinnedConstants(program, checker);
     // A top-level await settles in the entry itself.
     const topLevel = program.entry.async
         ? (settleAwaits(program.entry, checker) ?? [])
         : [];
     const wrapper = settleEntryWrapper(program, checker);
     recordLocalInitializers(program);
+    recordParameterArguments(program, checker);
     foldShaderSources(program);
     foldModuleRelativeAssets(program, checker);
     // The folds replaced initializers: what follows reads the folded ones.
@@ -133,7 +143,10 @@ export function engineStage(
         entryWrapper: wrapper?.function,
         realm,
         settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
-        erasedBrowser: eraseBrowserHost(program, checker, realm, canvases),
+        erasedBrowser: [
+            ...program.erasedBrowser,
+            ...eraseBrowserHost(program, checker, realm, canvases),
+        ],
         primaryCanvasIds: realm
             ? implicitEngineCanvasIds(canvas, new Set(), (message) =>
                   refuse(canvas.sourceFile, message),
@@ -174,6 +187,15 @@ const PINNED_WGSL_TAG: readonly string[] = [
     "src/shader/wgsl.ts#wgsl",
 ];
 
+/**
+ * The arguments each call site passes a parameter of a function the program
+ * only calls directly, where every call reads that argument through the
+ * parameter (`passedArgument`, the entry compiler's inlined-argument
+ * rule): a read of the parameter has their value at generation when they
+ * all have the same primitive one.
+ */
+const parameterArguments = new WeakMap<IrLocal, readonly IrExpression[]>();
+
 /** The locals `generationValue` is reading through, so a cycle is unknown. */
 const readingLocals = new Set<IrLocal>();
 /**
@@ -183,6 +205,52 @@ const readingLocals = new Set<IrLocal>();
  * keeps its value.
  */
 const readOnlyRecords = new WeakSet<IrLocal>();
+
+function recordParameterArguments(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    const calls = new Map<IrFunction, IrExpression[]>();
+    const values = new Set<IrFunction>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "closure") values.add(expression.function);
+            else if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function"
+            ) {
+                const list = calls.get(expression.callee.function) ?? [];
+                list.push(expression);
+                calls.set(expression.callee.function, list);
+            }
+        });
+    for (const [fn, list] of calls) {
+        const declaration = fn.declaration;
+        if (values.has(fn) || !isEffectFunction(declaration)) continue;
+        fn.parameters.forEach((parameter, index) => {
+            const source = declaration.parameters[index];
+            if (
+                !source ||
+                parameter.rest ||
+                parameter.initializer ||
+                parameter.local.reassigned
+            )
+                return;
+            const passed = list.map((call) =>
+                call.kind === "call" &&
+                ts.isCallExpression(call.node) &&
+                call.arguments
+                    .slice(0, index + 1)
+                    .every((each) => !each.spread) &&
+                passedArgument(checker, call.node, declaration, source)
+                    ? call.arguments[index]?.value
+                    : undefined,
+            );
+            if (passed.every((argument) => argument !== undefined))
+                parameterArguments.set(parameter.local, passed);
+        });
+    }
+}
 
 function recordLocalInitializers(program: IrProgram): void {
     const reads = new Map<IrLocal, number>();
@@ -255,6 +323,10 @@ export function generationValue(
         case "view":
             return generationValue(expression.value);
         case "local": {
+            if (parameterArguments.has(expression.local)) {
+                const known = knownArgument(expression.local);
+                return known ? generationValue(known) : UNKNOWN_AT_GENERATION;
+            }
             const initializer = localInitializers.get(expression.local);
             if (!initializer || readingLocals.has(expression.local))
                 return UNKNOWN_AT_GENERATION;
@@ -465,18 +537,29 @@ function generationQuery(expression: IrExpression): string | undefined {
     return typeof value === "string" ? value : undefined;
 }
 
-/** Whether an expression reads a query object (`params.get(key)`). */
-function readsQuery(expression: IrExpression): boolean {
-    let reads = false;
+/** The reads of a query object (`params.get(key)`) an expression makes. */
+function queryReads(expression: IrExpression): IrExpression[] {
+    const reads: IrExpression[] = [];
     walker((value) => {
         if (
             value.kind === "call" &&
             value.callee.kind === "intrinsic" &&
             value.callee.name.startsWith("URLSearchParams.prototype.")
         )
-            reads = true;
+            reads.push(value);
     }).expression(expression);
     return reads;
+}
+
+/** Whether a call's receiver and arguments run no code (`hasEffects`). */
+function operandsRunNoCode(call: IrExpression, reads: boolean): boolean {
+    if (call.kind !== "call") return false;
+    const receiver =
+        call.callee.kind === "intrinsic" ? call.callee.receiver : undefined;
+    return (
+        (!receiver || !hasEffects(receiver, reads)) &&
+        call.arguments.every((argument) => !hasEffects(argument.value, reads))
+    );
 }
 
 /**
@@ -534,6 +617,9 @@ function foldModuleRelativeAssets(
 function isModuleUrl(expression: IrExpression): boolean {
     const read = unview(expression);
     if (read.kind === "local") {
+        // A parameter every call site passes a module URL (`passedArguments`).
+        const passed = passedArguments(read.local);
+        if (passed) return passed.every(isModuleUrl);
         const initializer = localInitializers.get(read.local);
         return initializer !== undefined && isModuleUrl(initializer);
     }
@@ -542,6 +628,35 @@ function isModuleUrl(expression: IrExpression): boolean {
         ts.isExpression(read.node) &&
         isImportMetaUrlSyntax(unwrapExpression(read.node))
     );
+}
+
+/**
+ * Reads a pinned constant's member (`PhysicsShapeType.SPHERE`) as the
+ * constant it is (`pinnedConstantProperty`), as the entry compiler reads
+ * one: the pin declares no object holding it.
+ */
+function foldPinnedConstants(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "property" ||
+                engineConstantName(expression.object) === undefined ||
+                !ts.isPropertyAccessExpression(expression.node)
+            )
+                return undefined;
+            const value = pinnedConstantProperty(checker, expression.node);
+            return value === undefined
+                ? undefined
+                : {
+                      node: expression.node,
+                      type: expression.type,
+                      kind: "constant",
+                      value,
+                  };
+        });
 }
 
 /**
@@ -566,16 +681,20 @@ function foldPageSearch(program: IrProgram, search: string): void {
 
 /**
  * Declares the value a read of a query object built from a known text
- * has at generation, as the entry compiler folds it, then erases the query
- * objects nothing reads any more: building one runs no code.
+ * has at generation, as the entry compiler folds it, where the reads'
+ * receivers and arguments run no code; then erases the query objects
+ * nothing reads any more: building one runs no code.
  */
 function foldQueries(program: IrProgram): void {
+    const accessors = definesAccessors(program);
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "declare" || !statement.initializer)
+                return undefined;
+            const reads = queryReads(statement.initializer);
             if (
-                statement.kind !== "declare" ||
-                !statement.initializer ||
-                !readsQuery(statement.initializer)
+                reads.length === 0 ||
+                !reads.every((read) => operandsRunNoCode(read, accessors))
             )
                 return undefined;
             const value = generationValue(statement.initializer);
@@ -602,6 +721,40 @@ function foldQueries(program: IrProgram): void {
                 ? null
                 : undefined,
         );
+}
+
+/**
+ * The arguments the call sites pass a parameter, one per site, where every
+ * site passes it through the parameter (`parameterArguments`); undefined
+ * for another local. A caller checking a property of the argument (its
+ * provenance) checks each.
+ */
+export function passedArguments(
+    parameter: IrLocal,
+): readonly IrExpression[] | undefined {
+    return parameterArguments.get(parameter);
+}
+
+/**
+ * The argument every call site passes a parameter (`parameterArguments`),
+ * where generation knows them all to have the same primitive value: the
+ * first of them; undefined otherwise.
+ */
+export function knownArgument(parameter: IrLocal): IrExpression | undefined {
+    const passed = passedArguments(parameter);
+    if (!passed || passed.length === 0 || readingLocals.has(parameter))
+        return undefined;
+    readingLocals.add(parameter);
+    try {
+        const [first, ...rest] = passed.map(generationValue);
+        return first !== UNKNOWN_AT_GENERATION &&
+            (typeof first !== "object" || first === null) &&
+            rest.every((value) => Object.is(value, first))
+            ? passed[0]
+            : undefined;
+    } finally {
+        readingLocals.delete(parameter);
+    }
 }
 
 /** The pinned export an engine call calls (`createSphere`), or undefined for any other expression. */
@@ -1080,8 +1233,10 @@ function eraseBrowserHost(
             }
             return undefined;
         });
-    // The canvas and the timings, once nothing reads them.
+    // The canvas and the timings, once nothing reads them; a closure that
+    // captured one (for an erased write) captures it no more.
     const reads = localReads(program);
+    const gone = new Set<IrLocal>();
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind !== "declare" || reads.has(statement.local))
@@ -1089,14 +1244,22 @@ function eraseBrowserHost(
             if (canvases.has(statement.local)) {
                 if (statement.initializer)
                     erased.push(statement.initializer.node);
+                gone.add(statement.local);
                 return null;
             }
-            return statement.initializer !== undefined &&
-                !statement.local.reassigned &&
-                isInstrumentation(statement.initializer)
-                ? null
-                : undefined;
+            if (
+                statement.initializer === undefined ||
+                statement.local.reassigned ||
+                !isInstrumentation(statement.initializer)
+            )
+                return undefined;
+            gone.add(statement.local);
+            return null;
         });
+    for (const fn of program.functions) {
+        const kept = fn.captures.filter((local) => !gone.has(local));
+        fn.captures.splice(0, fn.captures.length, ...kept);
+    }
     return erased;
 }
 

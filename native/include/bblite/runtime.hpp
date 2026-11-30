@@ -531,6 +531,7 @@ struct HierarchyInstancePoolHandle {
 
 struct AnimationGroupHandle {
     std::uint32_t value = invalid_handle;
+    [[nodiscard]] bool operator==(const AnimationGroupHandle&) const = default;
 };
 
 struct RenderTargetHandle {

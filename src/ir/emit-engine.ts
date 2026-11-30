@@ -6,6 +6,7 @@ import {
 import {
     cameraRecordField,
     fieldLocation,
+    handleCollectionLocation,
     fieldValueKind,
 } from "../compiler/properties.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
@@ -40,7 +41,7 @@ import {
     type LightKind,
     type Value,
 } from "../compiler/types.js";
-import { doubleLiteral, floatLiteral } from "../cpp-literals.js";
+import { doubleCpp, doubleLiteral, floatLiteral } from "../cpp-literals.js";
 import {
     engineCreationCpp,
     engineOperation,
@@ -254,6 +255,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // `scene.camera`: the scene keeps the camera's handle.
             if (object.handle === "scene" && name === "camera")
                 return { cpp: `${object.cpp}.camera`, handle: "camera" };
+            // A collection of engine objects (`scene.animationGroups`): an
+            // array of their handles, boxed.
+            const collection =
+                object.handle &&
+                handleCollectionLocation(
+                    object.handle,
+                    name,
+                    object.cpp,
+                    options.engine,
+                );
+            if (collection)
+                return { cpp: `bbl::ir::engine_array(${collection})` };
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -576,10 +589,14 @@ function spellArgument(
             return operand.cpp;
         case "number": {
             const value = generationValue(operand.expression);
+            // A value generation knows; NaN and the infinities spelled as
+            // the limits they are.
             if (typeof value === "number")
-                return parameter.precision === "float"
-                    ? floatLiteral(value)
-                    : doubleLiteral(value);
+                return parameter.precision === "double"
+                    ? doubleCpp(value)
+                    : Number.isFinite(value)
+                      ? floatLiteral(value)
+                      : `static_cast<float>(${doubleCpp(value)})`;
             return parameter.precision === "float"
                 ? `static_cast<float>(${operand.cpp})`
                 : operand.cpp;
@@ -830,7 +847,7 @@ function vectorLanes2(
 }
 
 /** A three-lane value's lanes: `[x, y, z]` or `{ x, y, z }`. */
-function vectorLanes(
+export function vectorLanes(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
 ): readonly number[] | undefined {
     if (value === UNKNOWN_AT_GENERATION || value === null) return undefined;

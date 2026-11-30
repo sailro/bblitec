@@ -109,7 +109,7 @@ import {
     isEffectFunction,
     libraryWrittenArgument,
     parameterIsReadOnly,
-    parameterIsRebound,
+    passedArgument,
     parameterOnlyRead,
     parameterPresenceTested,
 } from "./parameter-effects.js";
@@ -600,7 +600,7 @@ export function functionUsesDynamicThis(
  * assignment, an increment, and a method call that mutates.
  *
  * `parameterIsReadOnly` and `returnedValueCanMove` ask different questions of
- * the root — "is it this parameter" and "does it outlive the call" — but they
+ * the root - "is it this parameter" and "does it outlive the call" - but they
  * recognize a write the same way, so a family added here has to reach one
  * place rather than several.
  *
@@ -890,8 +890,8 @@ function visitEnclosing(
  * whose initializer `aliasingInitializer` accepts extends the set (queueing
  * another pass), and the first node `mutates` accepts ends the scan. What
  * counts as an alias-creating initializer and as a mutation site is the
- * per-kind half the callers keep — arrays and plain objects recognize
- * writes differently — and `mutates` may itself extend the set through
+ * per-kind half the callers keep - arrays and plain objects recognize
+ * writes differently - and `mutates` may itself extend the set through
  * `addAlias` (the object walk follows call arguments into parameters).
  * A walk that tracks members too says through `aliasingMember` which name
  * a destructuring binds out of `source` (`const { b } = record`,
@@ -1165,7 +1165,7 @@ function finalReturnExpression(
  * have to hold together for that, and both are checked here, because either one
  * alone covers most reached functions:
  *
- * - the returned expression READS state that outlives one call — a binding the
+ * - the returned expression READS state that outlives one call - a binding the
  *   module declares above the function (what a returned closure keeps), or one
  *   of its own parameters, which passes by native reference; and
  * - the body WRITES such a binding.
@@ -1362,8 +1362,8 @@ type TypeParameterResolver = Pick<DataTypeRegistry, "resolveTypeParameter">;
  * generic user-function surface.  Recursive-group discovery needs to ignore
  * them and let the real call dispatch decide, while an actually reached
  * unsupported call still fails through `resolveFunctionDeclaration` itself.
- * The generation-time Canvas2D probe asks the same question — "is this a
- * declaration the lowerers could accept?" — so it resolves through here too.
+ * The generation-time Canvas2D probe asks the same question - "is this a
+ * declaration the lowerers could accept?" - so it resolves through here too.
  * The strict form's fail contract stays `never`; this wrapper is the one
  * probe shape, converting the refusal into an undefined result.
  */
@@ -1971,50 +1971,15 @@ export class UserFunctionLowerer {
         )
             return undefined;
         const invocation = this.invocations.get(declaration);
-        const index = declaration.parameters.indexOf(parameter);
-        const argument = invocation?.call.arguments[index];
-        if (
-            !invocation ||
-            !argument ||
-            scopeOf(identifier) !== invocation.scope ||
-            calledDeclaration(this.checker, invocation.call) !== declaration ||
-            invocation.call.arguments
-                .slice(0, index + 1)
-                .some(ts.isSpreadElement) ||
-            (held === "object"
-                ? parameterIsRebound(this.checker, declaration, parameter.name)
-                : !parameterIsReadOnly(
-                      this.checker,
-                      declaration,
-                      parameter.name,
-                  ))
-        )
+        if (!invocation || scopeOf(identifier) !== invocation.scope)
             return undefined;
-        const foreign = someAnalysisNode(
-            argument,
-            (node) => {
-                if (
-                    node.kind === ts.SyntaxKind.ThisKeyword ||
-                    node.kind === ts.SyntaxKind.SuperKeyword ||
-                    (ts.isMetaProperty(node) &&
-                        node.keywordToken === ts.SyntaxKind.NewKeyword)
-                )
-                    return true;
-                if (!ts.isIdentifier(node)) return false;
-                const binding = resolvedSymbol(
-                    this.checker,
-                    node,
-                )?.valueDeclaration;
-                return binding
-                    ? ts.findAncestor(
-                          binding,
-                          (owner) => owner === declaration,
-                      ) !== undefined
-                    : node.text === "arguments";
-            },
-            { types: "skip", names: "references" },
+        return passedArgument(
+            this.checker,
+            invocation.call,
+            declaration,
+            parameter,
+            held,
         );
-        return foreign ? undefined : argument;
     }
 
     private readonly directCallCache = new EmissionMap<

@@ -1489,6 +1489,55 @@ export function parameterIsReadOnly(
     });
 }
 
+/**
+ * The argument a call passes a parameter, when the parameter's reads in
+ * the function's body read that argument as written: the call calls the
+ * function, no spread precedes the argument, the parameter is read-only
+ * (with `held` `"object"`, never rebound: it may be written through),
+ * and the argument names nothing the function declares and no invocation
+ * context (`this`, `super`, `new.target`, `arguments`).
+ */
+export function passedArgument(
+    checker: ts.TypeChecker,
+    call: ts.CallExpression,
+    fn: EffectFunction,
+    parameter: ts.ParameterDeclaration,
+    held: "value" | "object" = "value",
+): ts.Expression | undefined {
+    const index = fn.parameters.indexOf(parameter);
+    const argument = call.arguments[index];
+    if (
+        !argument ||
+        !ts.isIdentifier(parameter.name) ||
+        calledDeclaration(checker, call) !== fn ||
+        call.arguments.slice(0, index + 1).some(ts.isSpreadElement) ||
+        (held === "object"
+            ? parameterIsRebound(checker, fn, parameter.name)
+            : !parameterIsReadOnly(checker, fn, parameter.name))
+    )
+        return undefined;
+    const foreign = someAnalysisNode(
+        argument,
+        (node) => {
+            if (
+                node.kind === ts.SyntaxKind.ThisKeyword ||
+                node.kind === ts.SyntaxKind.SuperKeyword ||
+                (ts.isMetaProperty(node) &&
+                    node.keywordToken === ts.SyntaxKind.NewKeyword)
+            )
+                return true;
+            if (!ts.isIdentifier(node)) return false;
+            const binding = resolvedSymbol(checker, node)?.valueDeclaration;
+            return binding
+                ? ts.findAncestor(binding, (owner) => owner === fn) !==
+                      undefined
+                : node.text === "arguments";
+        },
+        { types: "skip", names: "references" },
+    );
+    return foreign ? undefined : argument;
+}
+
 /** Whether a function rebinds a parameter: its name then no longer holds the argument. */
 export function parameterIsRebound(
     checker: ts.TypeChecker,

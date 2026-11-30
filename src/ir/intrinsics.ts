@@ -753,14 +753,6 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
         ),
     );
 
-/** Rows of window globals, under their names and as the window's members. */
-function windowed(rows: [string, Speller][]): [string, Speller][] {
-    return rows.flatMap(([name, speller]): [string, Speller][] => [
-        [name, speller],
-        [`window.${name}`, speller],
-    ]);
-}
-
 /** Promises, timers and the realm's end. */
 function promiseRows(): [string, Speller][] {
     const timer =
@@ -799,35 +791,20 @@ function promiseRows(): [string, Speller][] {
             "Promise.prototype.finally",
             dynamicFunction("promise_finally", 0, 1, "value", "value"),
         ],
-        // The schedulers and their cancels, by the names schedulers.ts owns;
-        // they are the window's too (`window.setTimeout` is `setTimeout`).
-        ...windowed(
-            [...SCHEDULERS].flatMap(([name, kind]): [string, Speller][] =>
-                kind === "timeout" || kind === "interval"
-                    ? [[name, timer(kind === "interval")]]
-                    : kind === "microtask"
-                      ? [
-                            [
-                                name,
-                                dynamicFunction(
-                                    "queue_microtask",
-                                    1,
-                                    1,
-                                    "void",
-                                ),
-                            ],
-                        ]
-                      : [],
-            ),
+        // The schedulers and their cancels, by the names schedulers.ts owns.
+        ...[...SCHEDULERS].flatMap(([name, kind]): [string, Speller][] =>
+            kind === "timeout" || kind === "interval"
+                ? [[name, timer(kind === "interval")]]
+                : kind === "microtask"
+                  ? [[name, dynamicFunction("queue_microtask", 1, 1, "void")]]
+                  : [],
         ),
-        ...windowed(
-            [...CANCELS].flatMap(([name, kind]): [string, Speller][] =>
-                kind === "timeout" || kind === "interval"
-                    ? [[name, dynamicFunction("clear_timer", 0, 1, "void")]]
-                    : [],
-            ),
+        ...[...CANCELS].flatMap(([name, kind]): [string, Speller][] =>
+            kind === "timeout" || kind === "interval"
+                ? [[name, dynamicFunction("clear_timer", 0, 1, "void")]]
+                : [],
         ),
-        ["globalThis.close", dynamicFunction("close_realm", 0, 0, "void")],
+        ["close", dynamicFunction("close_realm", 0, 0, "void")],
     ];
 }
 
@@ -1390,12 +1367,10 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             };
         },
     ],
-    ...["parseInt", "Number.parseInt", "globalThis.parseInt"].map(
-        (name): [string, Speller] => [
-            name,
-            dynamicFunction("parse_int", 1, 2, "number"),
-        ],
-    ),
+    ...["parseInt", "Number.parseInt"].map((name): [string, Speller] => [
+        name,
+        dynamicFunction("parse_int", 1, 2, "number"),
+    ]),
     ["Array.prototype.sort", arrayMethod("array_sort", ["value"], 0, "value")],
     ...(
         [

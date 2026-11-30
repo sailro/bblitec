@@ -13,10 +13,20 @@ import type { EngineObjectKind } from "./compiler/data-types/handles.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
 import { solidTextureFileCpp } from "./compiler/pbr-texture-slots.js";
 import {
+    CAMERA_LIMIT_PROPERTIES,
+    cameraLimitsCpp,
+    cameraLimitsWrite,
+} from "./compiler/camera-setters.js";
+import {
     billboardSystemDefaults,
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
+import {
+    pinnedMeshOptionDefault,
+    transformNodeDefaults,
+    type TransformNodeParameter,
+} from "./pinned-mesh-defaults.js";
 import {
     lightKindFacts,
     type Feature,
@@ -130,6 +140,12 @@ export interface EngineOperation {
     readonly features: readonly Feature[];
     /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
     readonly sceneMesh?: string;
+    /** The vertex streams that profile records, for a mesh made from data. */
+    readonly sceneMeshStreams?: {
+        readonly hasUv2: boolean;
+        readonly hasTangents: boolean;
+        readonly hasColors: boolean;
+    };
     /**
      * The family facts of the material a call makes; making one records a
      * scene material slot (`SceneManifest.recordSceneMaterialSlot`).
@@ -304,6 +320,40 @@ export const TORUS_OPTIONS: EngineOptions<[string, string, string]> = {
         option("thickness") ?? "0.5",
         option("tessellation") ?? "16u",
     ],
+    initializer: joinedFields,
+};
+
+/** `createTorusKnotData`'s options: its curve's radius and tube, its two segment counts and its (p, q) winding. */
+const TORUS_KNOT_FIELDS = [
+    "radius",
+    "tube",
+    "radialSegments",
+    "tubularSegments",
+    "p",
+    "q",
+] as const;
+
+/**
+ * `TorusKnotOptions`, doubles: an omitted option is the pinned factory's
+ * own `??` default, folded at generation (`pinnedMeshOptionDefault`).
+ */
+export const TORUS_KNOT_OPTIONS: EngineOptions<string[]> = {
+    names: TORUS_KNOT_FIELDS,
+    forms: Object.fromEntries(
+        TORUS_KNOT_FIELDS.map((name) => [name, "double"] as const),
+    ),
+    fields: (option) =>
+        TORUS_KNOT_FIELDS.map(
+            (name) =>
+                option(name) ??
+                doubleLiteral(
+                    pinnedMeshOptionDefault(
+                        "src/mesh/create-torus-knot.ts",
+                        "createTorusKnotData",
+                        name,
+                    ),
+                ),
+        ),
     initializer: joinedFields,
 };
 
@@ -965,6 +1015,7 @@ const sphereOptions = spelledOptions(SPHERE_OPTIONS);
 const boxOptions = spelledOptions(BOX_OPTIONS);
 const groundOptions = spelledOptions(GROUND_OPTIONS);
 const torusOptions = spelledOptions(TORUS_OPTIONS);
+const torusKnotOptions = spelledOptions(TORUS_KNOT_OPTIONS);
 const planeOptions = spelledOptions(PLANE_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
 
@@ -981,6 +1032,14 @@ export function gltfGoToFrameCpp(
     withEngine: boolean,
 ): string {
     return `bbl::go_to_frame(${engine}, ${group}, ${frame}, ${withEngine ? "true" : "false"})`;
+}
+
+/** `createHavokWorld`'s world over `scene`, its gravity the pin's default where omitted. */
+export function havokWorldCpp(
+    scene: string,
+    gravity: string | undefined,
+): string {
+    return `bbl::upstream::create_havok_world(${scene}, ${gravity ?? "bbl::upstream::pinned_default_gravity()"})`;
 }
 
 /** `loadBabylon` of the packaged file at `path`, its options as `babylonLoadOptionsCpp` spells them. */
@@ -1033,6 +1092,53 @@ const handle = (kind: EngineObjectKind): EngineArgument => ({
     handle: kind,
 });
 
+/**
+ * `createTransformNode`'s numbers after its name, in order, each at its
+ * native width: the position keeps the pin's double width, as a mesh's
+ * own translation does, since it reaches a matrix column.
+ */
+const TRANSFORM_NODE_NUMBERS: readonly (readonly [
+    TransformNodeParameter,
+    "float" | "double",
+])[] = [
+    ["px", "double"],
+    ["py", "double"],
+    ["pz", "double"],
+    ["qx", "float"],
+    ["qy", "float"],
+    ["qz", "float"],
+    ["qw", "float"],
+    ["sx", "float"],
+    ["sy", "float"],
+    ["sz", "float"],
+];
+
+/**
+ * A transform node's creation (src/scene/transform-node.ts): its name and
+ * numbers spelled, an omitted number the pinned declaration's default
+ * (`transformNodeDefaults`).
+ */
+function transformNodeCreationCpp(
+    engine: string,
+    name: string,
+    numbers: readonly (string | undefined)[],
+): string {
+    const defaults = transformNodeDefaults();
+    const [px, py, pz, qx, qy, qz, qw, sx, sy, sz] = TRANSFORM_NODE_NUMBERS.map(
+        ([parameter, precision], index) =>
+            numbers[index] ??
+            (precision === "double" ? doubleLiteral : floatLiteral)(
+                defaults.get(parameter)!,
+            ),
+    );
+    return (
+        `bbl::create_transform_node(${engine}, ` +
+        `${name}, bbl::Vec3d{${px}, ${py}, ${pz}}, ` +
+        `bbl::Vec4{${qx}, ${qy}, ${qz}, ${qw}}, ` +
+        `bbl::Vec3{${sx}, ${sy}, ${sz}})`
+    );
+}
+
 /** The engine operations by pinned export name (`createSphere`). */
 export const ENGINE_OPERATIONS = operations({
     /**
@@ -1081,6 +1187,79 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [camera, , scene]) =>
             attachControlCpp(engine, camera ?? "", scene ?? ""),
+        synchronous: true,
+    },
+    /**
+     * The physics engine module a scene loads (`await HavokPhysics(...)`)
+     * carries nothing: a native build reaches its solver through the PAL.
+     */
+    createHavokWorld: {
+        features: ["physics:world"],
+        parameters: [
+            handle("scene"),
+            { kind: "absorbed" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [scene, , gravity]) =>
+            havokWorldCpp(scene ?? "", gravity),
+        result: "physics-world",
+        synchronous: true,
+    },
+    /** The pin's own end of the render loop: a flag the frame conductor reads. */
+    stopEngine: {
+        features: [],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: (_engine, [engine]) => `bbl::stop_engine(${engine})`,
+        synchronous: true,
+    },
+    onPhysicsAfterStep: {
+        features: [],
+        parameters: [handle("physics-world"), { kind: "frame-callback" }],
+        required: 2,
+        spell: (_engine, [world, callback]) =>
+            `bbl::upstream::on_physics_after_step(${world}, ${callback})`,
+        synchronous: true,
+    },
+    /** Its shape type and options are the engine reach's to prepare. */
+    createPhysicsAggregate: {
+        features: ["physics:aggregate"],
+        parameters: [
+            handle("physics-world"),
+            handle("mesh"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 4,
+        spell: (_engine, [world, mesh, shape, options]) =>
+            `bbl::upstream::create_physics_aggregate(${world}, ${mesh}, bbl::upstream::PhysicsShapeType::${shape}, ${options})`,
+        result: "physics-aggregate",
+        synchronous: true,
+    },
+    /** Its limits' types are the engine reach's to check: each a number. */
+    setCameraLimits: {
+        features: ["camera:arc-rotate"],
+        parameters: [
+            handle("camera"),
+            {
+                kind: "bag",
+                spell: (limits) => {
+                    if (!limits.names || !limits.field)
+                        return limits.fail(
+                            "setCameraLimits takes its limits as an object literal.",
+                        );
+                    const field = limits.field;
+                    return cameraLimitsCpp(
+                        CAMERA_LIMIT_PROPERTIES.map((name) => field(name)?.cpp),
+                    );
+                },
+            },
+            handle("scene"),
+        ],
+        required: 2,
+        spell: (engine, [camera, limits]) =>
+            cameraLimitsWrite(engine, camera ?? "", limits ?? ""),
         synchronous: true,
     },
     attachFreeControl: {
@@ -1223,6 +1402,85 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, options]) =>
             `bbl::create_torus(${engine}, bbl::TorusOptions{${options ?? defaultOptionFields(TORUS_OPTIONS, "double")}})`,
         result: "mesh",
+        synchronous: true,
+    },
+    /** The decoder files beside the URL become packaging inputs (`configureDecoderBase`): nothing is spelled. */
+    setDracoBaseUrl: {
+        features: [],
+        parameters: [{ kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        synchronous: true,
+    },
+    setMeshoptBaseUrl: {
+        features: [],
+        parameters: [{ kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        synchronous: true,
+    },
+    /**
+     * Its pixels are a scene module's zero-argument producer's, baked at
+     * generation (the packaged asset's path), or a run-time Uint8Array;
+     * its options the sampler and sRGB aggregate `pixelsTextureOptionsCpp`
+     * spells, when any are named.
+     */
+    createTexture2DFromPixels: {
+        features: ["texture:pixels"],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "prepared" },
+        ],
+        required: 4,
+        spell: (_engine, [engine, pixels, width, height, options]) =>
+            `bbl::create_texture_2d_from_pixels(${engine}, ${pixels}, ${width}, ${height}${options ? `, ${options}` : ""})`,
+        result: "texture",
+        synchronous: true,
+    },
+    /** Its mesh arrives through `create_mesh_from_data`: no primitive of its own, no UV2, tangents or colours. */
+    createTorusKnot: {
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
+        features: ["mesh:torus-knot"],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "options",
+                options: torusKnotOptions,
+                precision: "double",
+            },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_torus_knot(${engine}, bbl::TorusKnotOptions{${options ?? defaultOptionFields(TORUS_KNOT_OPTIONS, "double")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    /**
+     * The pin's factory takes no engine: a node is plain data upstream, as
+     * a light is; this port keeps one record collection per engine, so
+     * the node is made on the operation's engine.
+     */
+    createTransformNode: {
+        features: ["mesh:transform-node"],
+        parameters: [
+            { kind: "bag", spell: (name) => name.cpp },
+            ...TRANSFORM_NODE_NUMBERS.map(([, precision]): EngineArgument => ({
+                kind: "number",
+                precision,
+            })),
+        ],
+        required: 1,
+        spell: (engine, [name, ...numbers]) =>
+            transformNodeCreationCpp(engine, name ?? "", numbers),
+        result: "transform-node",
         synchronous: true,
     },
     createPlane: {

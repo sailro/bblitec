@@ -59,6 +59,7 @@ import {
 } from "./engine.js";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import { assetPathCpp } from "../compiler/assets.js";
+import { configureDecoderBase } from "../compiler/asset-decoders.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
 import {
     BABYLON_LOAD_OPTIONS,
@@ -75,6 +76,15 @@ import {
     type EnvironmentLoadOptions,
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
+import {
+    AGGREGATE_OPTIONS,
+    nullablePhysicsLaneCpp,
+    PHYSICS_AGGREGATE_OPTIONS_REFUSAL,
+    physicsAggregateOptionsCpp,
+    physicsShapeTypeMember,
+    pinnedShapeTypeName,
+    SHAPE_PARAMETERS,
+} from "../compiler/intrinsics/physics.js";
 import { ENVIRONMENT_OPTION_NAMES } from "../compiler/intrinsics/asset-options.js";
 import { standardDiffuseTexture } from "../compiler/assignments.js";
 import {
@@ -103,7 +113,10 @@ import {
     spriteAtlasSampling,
     type SpriteAtlasLoadOptions,
 } from "../compiler/intrinsics/sprite.js";
-import { spriteAtlasAssetSource } from "../executed-module-assets.js";
+import {
+    pixelsAssetSource,
+    spriteAtlasAssetSource,
+} from "../executed-module-assets.js";
 import {
     billboardSystemDefaults,
     loadSpriteAtlasDefaults,
@@ -117,7 +130,11 @@ import {
     type PbrMaterialOptionValues,
 } from "../compiler/intrinsics/material-options.js";
 import { tableEntry } from "../compiler/table-options.js";
-import { loadTexture2DOptionFields } from "../pinned-address-modes.js";
+import {
+    loadTexture2DOptionFields,
+    pixelsTextureNamedOptions,
+    pixelsTextureOptionsCpp,
+} from "../pinned-address-modes.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import type {
     IrBlock,
@@ -130,6 +147,8 @@ import type {
 import { refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
+import { toneMappingExportNames } from "../pinned-tone-mapping.js";
+import { vectorLanes } from "./emit-engine.js";
 
 /**
  * What an IR engine program reaches: its features (with their first sites)
@@ -175,13 +194,16 @@ export interface EngineReach {
 type Reached =
     | { readonly kind: "engine" }
     | { readonly kind: "scene"; readonly value: Value; camera?: Reached }
-    | { readonly kind: "camera" }
+    /** A camera, by the factory that made it. */
+    | { readonly kind: "camera"; readonly factory: string }
     | { readonly kind: "light"; readonly value: Value }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     | { readonly kind: "material"; readonly value: Value }
     | { readonly kind: "asset" }
-    | { readonly kind: "texture"; readonly storage: "file" }
+    | { readonly kind: "texture"; readonly storage: "file" | "pixels" }
     | { readonly kind: "sprite-layer"; readonly depth: string }
+    /** A scene's `imageProcessing`. */
+    | { readonly kind: "image-processing" }
     /** An array literal's elements (what `await Promise.all([...])` settles into). */
     | {
           readonly kind: "tuple";
@@ -361,6 +383,63 @@ export function engineReach(
         return assetRegistry.registerAsset(
             spriteAtlasAssetSource(reference.module, reference.exportName),
             "sprite-atlas",
+        );
+    };
+    /**
+     * `createTexture2DFromPixels`'s pixels, a scene module's zero-argument
+     * producer generation runs and bakes (`pixelsAssetSource`), and its
+     * sampler and sRGB options generation knows, prepared as the entry
+     * compiler spells them; a run-time Uint8Array is not reached yet.
+     */
+    const pixelsTexture = (call: IrExpression): void => {
+        const pixels = argument(call, 1);
+        const produced = pixels && unview(pixels);
+        const reference =
+            produced?.kind === "call" ? executedModule(produced) : undefined;
+        if (!pixels || produced?.kind !== "call" || !reference)
+            return refuse(
+                pixels?.node ?? call.node,
+                "createTexture2DFromPixels takes a scene module's pixel producer generation runs; a run-time Uint8Array is not reached yet.",
+            );
+        if (produced.arguments.length !== 0)
+            refuse(produced.node, "A pixel buffer factory takes no arguments.");
+        prepared.set(
+            pixels,
+            assetPathCpp(
+                assetRegistry.registerAsset(
+                    pixelsAssetSource(reference.module, reference.exportName),
+                    "pixels",
+                ).output,
+            ),
+        );
+        const options = argument(call, 4);
+        if (!options) return;
+        const known = generationValue(options);
+        if (known === null || typeof known !== "object" || Array.isArray(known))
+            return refuse(
+                options.node,
+                "createTexture2DFromPixels's options are not an object generation knows here.",
+            );
+        const fail = (message: string): never => refuse(options.node, message);
+        prepared.set(
+            options,
+            pixelsTextureOptionsCpp(
+                pixelsTextureNamedOptions(
+                    Object.entries(known).map(
+                        ([field, value]) =>
+                            [
+                                field,
+                                typeof value === "string" ||
+                                typeof value === "boolean"
+                                    ? value
+                                    : undefined,
+                            ] as const,
+                    ),
+                    fail,
+                    "createTexture2DFromPixels",
+                ),
+                fail,
+            ),
         );
     };
     /**
@@ -559,6 +638,7 @@ export function engineReach(
                 kind: "mesh",
                 sceneMeshIndex: sceneManifest.recordSceneMesh(
                     reached.sceneMesh,
+                    reached.sceneMeshStreams,
                 ),
             };
         if (reached.material) {
@@ -593,7 +673,7 @@ export function engineReach(
             case "createArcRotateCamera":
             case "createFreeCamera":
             case "createDefaultCamera":
-                return { kind: "camera" };
+                return { kind: "camera", factory: name };
             case "loadGltf": {
                 if (features.has("loader:gltf-cameras"))
                     refuse(
@@ -652,12 +732,77 @@ export function engineReach(
             }
             case "createSolidTexture2D":
                 return { kind: "texture", storage: "file" };
+            case "createTexture2DFromPixels":
+                pixelsTexture(call);
+                return { kind: "texture", storage: "pixels" };
+            case "setDracoBaseUrl":
+            case "setMeshoptBaseUrl":
+                configureDecoderBase(
+                    assetRegistry,
+                    name,
+                    knownString(call, 0, name).url,
+                    call.node,
+                );
+                return undefined;
             case "setShaderUniform":
                 uniformSlotWrite(call, args[0]);
                 return undefined;
             case "setSubtreeVisible":
                 subtreeVisible(call);
                 return undefined;
+            // A primitive physics aggregate: its pinned shape type by name,
+            // its options numbers generation knows.
+            case "createPhysicsAggregate": {
+                const shape = argument(call, 2);
+                const options = argument(call, 3);
+                if (!shape || !options)
+                    return refuse(
+                        call.node,
+                        "createPhysicsAggregate takes its shape type and options.",
+                    );
+                const known = generationValue(shape);
+                const member = ts.isExpression(shape.node)
+                    ? pinnedShapeTypeName(
+                          moduleReferences.symbols,
+                          shape.node,
+                          typeof known === "number" ? known : undefined,
+                      )
+                    : undefined;
+                prepared.set(
+                    shape,
+                    physicsShapeTypeMember(member, false, (message) =>
+                        refuse(shape.node, message),
+                    ),
+                );
+                prepared.set(options, physicsAggregateOptions(options));
+                return undefined;
+            }
+            // An ArcRotate camera's limits, each a number; a limit typed
+            // optional (the entry compiler's nullable arm) is not spelled.
+            case "setCameraLimits": {
+                const [camera] = args;
+                if (
+                    camera?.kind === "camera" &&
+                    camera.factory === "createFreeCamera"
+                )
+                    refuse(
+                        call.node,
+                        "setCameraLimits requires an ArcRotateCamera.",
+                    );
+                const limits = argument(call, 1);
+                const fields = limits && unview(limits);
+                if (fields?.kind === "object")
+                    for (const field of fields.fields)
+                        if (
+                            generationValue(field) !== undefined &&
+                            !holdsOnly(field.type, ["number"])
+                        )
+                            refuse(
+                                field.node,
+                                "A camera limit is reached as a number only.",
+                            );
+                return undefined;
+            }
             // The group operations the engine spells for a glTF group; a
             // property group shares its pinned type, and its manager
             // drives it.
@@ -942,6 +1087,12 @@ export function engineReach(
                     node,
                     "A diffuse texture the engine reach does not know.",
                 );
+            // Emission holds the diffuse texture as the file one it reads.
+            if (value.storage !== "file")
+                refuse(
+                    node,
+                    "A diffuse texture made from pixels is not reached yet.",
+                );
             const { setter, features: reached } = standardDiffuseTexture(
                 value.storage,
             );
@@ -951,6 +1102,25 @@ export function engineReach(
         }
         if (owner?.kind === "scene" && name === "camera") {
             if (value) owner.camera = value;
+            return;
+        }
+        // Composition keeps both tone-mapping states once a scene writes it.
+        if (
+            owner?.kind === "image-processing" &&
+            name === "toneMappingEnabled"
+        ) {
+            sceneManifest.recordToneMappingEnabledMutation();
+            return;
+        }
+        // The curve is one of the pin's `ToneMapping` records, whose WGSL
+        // composition splices into the PBR fragment; engine emission
+        // refuses any other value. (`exposure` and `contrast` writes
+        // record nothing: their TAA admission matters only with TAA,
+        // which the IR does not reach yet.)
+        if (owner?.kind === "image-processing" && name === "toneMapping") {
+            const curve = engineConstantName(stored);
+            if (curve !== undefined && toneMappingExportNames().includes(curve))
+                sceneManifest.selectToneMapping(curve, stored.node);
             return;
         }
         if (
@@ -967,6 +1137,18 @@ export function engineReach(
             refuse(node, "A mesh material the engine reach does not know.");
     };
 
+    /** What the reach knows of a member of what it reached: a scene's camera, its image processing. */
+    const member = (
+        owner: Reached | undefined,
+        name: string,
+    ): Reached | undefined =>
+        owner?.kind !== "scene"
+            ? undefined
+            : name === "camera"
+              ? owner.camera
+              : name === "imageProcessing"
+                ? { kind: "image-processing" }
+                : undefined;
     const expression = (
         value: IrExpression,
         awaited = false,
@@ -980,12 +1162,8 @@ export function engineReach(
                 return expression(value.value, true);
             case "local":
                 return values.get(value.local);
-            case "property": {
-                const owner = expression(value.object);
-                return owner?.kind === "scene" && value.name === "camera"
-                    ? owner.camera
-                    : undefined;
-            }
+            case "property":
+                return member(expression(value.object), value.name);
             case "call": {
                 const name = engineCallName(value);
                 if (name === undefined) {
@@ -1294,6 +1472,8 @@ export function engineReach(
                 ? undefined
                 : (values.get(read.local) ??
                       runtimeValue(localInitializer(read.local)));
+        if (read.kind === "property")
+            return member(runtimeValue(read.object), read.name);
         const name = engineCallName(read);
         return name === undefined ? undefined : constructAt(name, read);
     };
@@ -2129,6 +2309,75 @@ const PBR_OPTIONS_NOT_REACHED: readonly string[] = [
     "plugins",
 ];
 
+/**
+ * `createPhysicsAggregate`'s options from values generation knows
+ * (`physicsAggregateOptionsCpp`): its mass, friction, restitution and
+ * whether it starts asleep; a shape or a geometry override is not reached
+ * yet.
+ */
+function physicsAggregateOptions(options: IrExpression): string {
+    const object = unview(options);
+    if (object.kind !== "object")
+        return refuse(
+            options.node,
+            "createPhysicsAggregate's options are an object literal here.",
+        );
+    const names: readonly string[] = AGGREGATE_OPTIONS;
+    for (const field of object.layout.fields)
+        if (!names.includes(field.name))
+            refuse(options.node, PHYSICS_AGGREGATE_OPTIONS_REFUSAL);
+    if (objectField(options, "shape"))
+        refuse(
+            options.node,
+            "createPhysicsAggregate's shape is not reached yet.",
+        );
+    const number = (name: string): string | undefined => {
+        const field = objectField(options, name);
+        if (!field) return undefined;
+        const value = generationValue(field);
+        return typeof value === "number"
+            ? doubleLiteral(value)
+            : refuse(
+                  field.node,
+                  `createPhysicsAggregate's ${name} is a number generation knows here.`,
+              );
+    };
+    const asleep = objectField(options, "startAsleep");
+    const startAsleep = asleep && generationValue(asleep);
+    if (asleep && typeof startAsleep !== "boolean")
+        refuse(
+            asleep.node,
+            "createPhysicsAggregate's startAsleep is a boolean generation knows here.",
+        );
+    return physicsAggregateOptionsCpp({
+        mass:
+            number("mass") ??
+            refuse(
+                options.node,
+                "createPhysicsAggregate's options name its mass.",
+            ),
+        friction: nullablePhysicsLaneCpp("number", number("friction")),
+        restitution: nullablePhysicsLaneCpp("number", number("restitution")),
+        // Each geometry override a number or an { x, y, z } generation knows.
+        geometry: SHAPE_PARAMETERS.map(([pinned, , shape]) => {
+            if (shape === "number")
+                return nullablePhysicsLaneCpp(shape, number(pinned));
+            const field = objectField(options, pinned);
+            const lanes = field && vectorLanes(generationValue(field));
+            if (field && !lanes)
+                refuse(
+                    field.node,
+                    `createPhysicsAggregate's ${pinned} is an { x, y, z } generation knows here.`,
+                );
+            return nullablePhysicsLaneCpp(
+                shape,
+                lanes && `bbl::Vec3d{${lanes.map(doubleLiteral).join(", ")}}`,
+            );
+        }),
+        startAsleep: String(startAsleep === true),
+    });
+}
+
 /** An object literal's field `name`, through views; undefined when it has none. */
 function objectField(
     expression: IrExpression,
@@ -2288,6 +2537,8 @@ const RECORDED_STORES: readonly string[] = [
     "diffuseTexture",
     "camera",
     "material",
+    "toneMappingEnabled",
+    "toneMapping",
 ];
 
 /** The functions running engine operations, and the await keeping each asynchronous one so. */
