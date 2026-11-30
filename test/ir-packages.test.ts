@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createCompilerProgram } from "../src/compiler/program.js";
-import { engineStage } from "../src/ir/engine.js";
+import { engineStage, irPrimaryCanvasContext } from "../src/ir/engine.js";
 import { lowerProgram } from "../src/ir/frontend.js";
 import { printProgram } from "../src/ir/print.js";
 
@@ -39,5 +39,12 @@ main().catch(console.error);
         !lines.some((line) => line.includes("locateFile")),
         lines.join("\n"),
     );
-    assert.equal(engineStage(ir, checker).realm, false);
+    assert.equal(
+        engineStage(
+            ir,
+            checker,
+            irPrimaryCanvasContext(program, checker, sourceFile),
+        ).realm,
+        false,
+    );
 });

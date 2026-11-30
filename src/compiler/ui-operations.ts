@@ -104,6 +104,18 @@ export function uiDatasetAttribute(property: string): string {
     return `data-${property.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
 }
 
+/**
+ * Whether writing `dataset[property]` on an element of `tag` opens the
+ * window capture's readiness gate: a canvas's `data-ready`, which a
+ * window application's capture waits for.
+ */
+export function opensCanvasReadyGate(
+    tag: string | undefined,
+    property: string,
+): boolean {
+    return tag === "canvas" && property === "ready";
+}
+
 /** A dataset member's value: its data attribute's, absent where it has none. */
 export function uiDatasetValueCpp(
     engine: string,

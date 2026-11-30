@@ -5,8 +5,13 @@ import {
     isImportMetaUrlSyntax,
     moduleRelativeAssetHelper,
 } from "../compiler/module-relative-assets.js";
-import { libraryName } from "../compiler/symbols.js";
+import { opensCanvasReadyGate } from "../compiler/ui-operations.js";
+import { CompilerSymbols, libraryName } from "../compiler/symbols.js";
 import { unwrapExpression } from "../compiler/syntax.js";
+import {
+    implicitEngineCanvasIds,
+    type PrimaryCanvasContext,
+} from "../compiler/browser-erasure.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { PINNED_PACKAGE } from "./frontend.js";
 import type {
@@ -38,7 +43,9 @@ import { refuse, refusalUnit } from "./refusal.js";
  * - The canvas a program finds is the PAL surface: an engine operation's
  *   canvas argument becomes `undefined`, its `dataset` instrumentation
  *   writes are erased, and so is the canvas itself, and the timings
- *   (`performance.now()`), once nothing else reads them.
+ *   (`performance.now()`), once nothing else reads them. A realm
+ *   program's canvas is the window document's primary canvas instead:
+ *   `createEngine` keeps it, and so do its `dataset` writes.
  * - A module-relative asset helper's call against the module's own URL
  *   (`demoAssetUrl("./model.glb", import.meta.url)`), its path known,
  *   is the package path the entry compiler folds it to.
@@ -67,6 +74,17 @@ export interface EngineFacts {
     /** The canvas lookups and instrumentation writes the stage erased. */
     readonly erasedBrowser: readonly ts.Node[];
     /**
+     * A realm program's primary canvas ids (`implicitEngineCanvasIds`):
+     * the engine canvas the realm main creates in the window document
+     * before the entry runs. At most one; none outside a realm.
+     */
+    readonly primaryCanvasIds: readonly string[];
+    /**
+     * Whether a realm program writes its canvas's `dataset.ready`
+     * (`opensCanvasReadyGate`): the window capture waits for it.
+     */
+    readonly canvasReadyGate: boolean;
+    /**
      * The local holding the program's engine (`createEngine`'s result):
      * the engine every operation runs on. A program creating several
      * refuses.
@@ -77,6 +95,7 @@ export interface EngineFacts {
 export function engineStage(
     program: IrProgram,
     checker: ts.TypeChecker,
+    canvas: PrimaryCanvasContext,
     search?: string,
 ): EngineFacts {
     let engine = false;
@@ -91,6 +110,8 @@ export function engineStage(
             realm: false,
             settledAwaits: [],
             erasedBrowser: [],
+            primaryCanvasIds: [],
+            canvasReadyGate: false,
             engineLocal: undefined,
         };
     if (search !== undefined) foldPageSearch(program, search);
@@ -106,12 +127,19 @@ export function engineStage(
     recordLocalInitializers(program);
     foldQueries(program);
     const realm = program.functions.some((fn) => fn.async);
+    const canvases = canvasLocals(program);
     return {
         engine,
         entryWrapper: wrapper?.function,
         realm,
         settledAwaits: [...topLevel, ...(wrapper?.settled ?? [])],
-        erasedBrowser: eraseBrowserHost(program, checker, realm),
+        erasedBrowser: eraseBrowserHost(program, checker, realm, canvases),
+        primaryCanvasIds: realm
+            ? implicitEngineCanvasIds(canvas, new Set(), (message) =>
+                  refuse(canvas.sourceFile, message),
+              )
+            : [],
+        canvasReadyGate: realm && writesCanvasReady(program, canvases),
         engineLocal: engineLocal(program),
     };
 }
@@ -136,6 +164,10 @@ export const UNKNOWN_AT_GENERATION = Symbol("unknown at generation");
  * primitive has its initializer's value at generation.
  */
 const localInitializers = new WeakMap<IrLocal, IrExpression>();
+/** The initializer of a local the program never reassigns after its declaration (`localInitializers`). */
+export function localInitializer(local: IrLocal): IrExpression | undefined {
+    return localInitializers.get(local);
+}
 /** The pin's `wgsl` tag, through the package entry or its own module. */
 const PINNED_WGSL_TAG: readonly string[] = [
     `${PINNED_PACKAGE}#wgsl`,
@@ -300,6 +332,18 @@ export function generationValue(
         case "binary": {
             const left = generationValue(expression.left);
             const right = generationValue(expression.right);
+            // A string concatenation, its parts as JavaScript's `String` writes them.
+            const part = (value: typeof left) =>
+                typeof value === "string" ||
+                typeof value === "number" ||
+                typeof value === "boolean";
+            if (
+                expression.operator === "+" &&
+                (typeof left === "string" || typeof right === "string") &&
+                part(left) &&
+                part(right)
+            )
+                return String(left) + String(right);
             if (typeof left !== "number" || typeof right !== "number")
                 return UNKNOWN_AT_GENERATION;
             switch (expression.operator) {
@@ -1001,12 +1045,8 @@ function eraseBrowserHost(
     program: IrProgram,
     checker: ts.TypeChecker,
     realm: boolean,
+    canvases: ReadonlySet<IrLocal>,
 ): ts.Node[] {
-    const canvases = new Set<IrLocal>();
-    for (const fn of program.functions)
-        for (const local of fn.locals)
-            if (libraryName(local.type) === "HTMLCanvasElement")
-                canvases.add(local);
     if (canvases.size === 0) return [];
     const expandoReads = globalExpandoReads(program);
     const erased: ts.Node[] = [];
@@ -1014,7 +1054,8 @@ function eraseBrowserHost(
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind === "expression") {
                 if (
-                    isInstrumentationWrite(statement.value, canvases) ||
+                    (!realm &&
+                        isInstrumentationWrite(statement.value, canvases)) ||
                     isUnreadGlobalExpando(statement.value, expandoReads)
                 ) {
                     erased.push(statement.value.node);
@@ -1057,6 +1098,81 @@ function eraseBrowserHost(
                 : undefined;
         });
     return erased;
+}
+
+/** The program's locals holding a canvas. */
+function canvasLocals(program: IrProgram): Set<IrLocal> {
+    const canvases = new Set<IrLocal>();
+    for (const fn of program.functions)
+        for (const local of fn.locals)
+            if (libraryName(local.type) === "HTMLCanvasElement")
+                canvases.add(local);
+    return canvases;
+}
+
+/**
+ * What the engine canvas ids read of an IR program (`engineCanvasIds`):
+ * its files and their symbols; the IR pipeline takes no host page.
+ */
+export function irPrimaryCanvasContext(
+    program: ts.Program,
+    checker: ts.TypeChecker,
+    sourceFile: ts.SourceFile,
+): PrimaryCanvasContext {
+    return {
+        checker,
+        sourceFile,
+        sourceFiles: () => program.getSourceFiles(),
+        symbols: new CompilerSymbols(checker),
+        unwrap: unwrapExpression,
+        options: {},
+    };
+}
+
+/** Whether the program writes a canvas's `dataset.ready`. */
+function writesCanvasReady(
+    program: IrProgram,
+    canvases: ReadonlySet<IrLocal>,
+): boolean {
+    let ready = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            for (const property of canvasDatasetWrites(expression, canvases))
+                if (opensCanvasReadyGate("canvas", property)) ready = true;
+        });
+    return ready;
+}
+
+/**
+ * The `dataset` properties an expression writes on a canvas: `key` of
+ * `canvas.dataset.key = value`, the fields of the object literals
+ * `Object.assign(canvas.dataset, {...})` copies.
+ */
+function canvasDatasetWrites(
+    expression: IrExpression,
+    canvases: ReadonlySet<IrLocal>,
+): string[] {
+    if (expression.kind === "assign")
+        return expression.target.kind === "property" &&
+            isCanvasDataset(expression.target.object, canvases)
+            ? [expression.target.name]
+            : [];
+    if (
+        expression.kind !== "call" ||
+        expression.callee.kind !== "intrinsic" ||
+        expression.callee.name !== "Object.assign" ||
+        expression.callee.receiver !== undefined
+    )
+        return [];
+    const [target, ...sources] = expression.arguments;
+    if (!target || target.spread || !isCanvasDataset(target.value, canvases))
+        return [];
+    return sources.flatMap((source) => {
+        const object = unview(source.value);
+        return !source.spread && object.kind === "object"
+            ? object.layout.fields.map((field) => field.name)
+            : [];
+    });
 }
 
 /**

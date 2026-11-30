@@ -10,6 +10,7 @@ import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import {
     BOX_OPTIONS,
+    PLANE_OPTIONS,
     GROUND_OPTIONS,
     SPHERE_OPTIONS,
     TORUS_OPTIONS,
@@ -183,17 +184,15 @@ export function compilePlaneOptions(
     validateObjectProperties(
         context,
         object,
-        ["size", "width", "height"],
+        PLANE_OPTIONS.names,
         "Plane options support only size, width, and height.",
     );
-    const size = context.objectProperty(object, "size");
-    const width = context.objectProperty(object, "width");
-    const height = context.objectProperty(object, "height");
-    const compiledSize = size ? context.compileNumber(size, "float") : "1.0f";
-    return [
-        width ? context.compileNumber(width, "float") : compiledSize,
-        height ? context.compileNumber(height, "float") : compiledSize,
-    ];
+    const compiled = new EmissionMap<string, string>();
+    for (const name of PLANE_OPTIONS.names) {
+        const option = context.objectProperty(object, name);
+        if (option) compiled.set(name, context.compileNumber(option, "float"));
+    }
+    return PLANE_OPTIONS.fields((name) => compiled.get(name), "float");
 }
 
 export function compileSphereOptions(

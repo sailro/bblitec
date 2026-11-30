@@ -19,7 +19,12 @@ import type {
 } from "../types.js";
 import type { AssetRegistry } from "../asset-registry.js";
 import type { EntryOptions } from "../entry-options.js";
-import { ENGINE_OPERATIONS, gltfLoadCpp } from "../../engine-operations.js";
+import {
+    ENGINE_OPERATIONS,
+    babylonLoadCpp,
+    babylonLoadOptionsCpp,
+    gltfLoadCpp,
+} from "../../engine-operations.js";
 import { stringLiteral } from "../../cpp-literals.js";
 import type { IntrinsicCallContext } from "./context.js";
 import { assetPathCpp, splatContainerByLoader } from "../assets.js";
@@ -568,6 +573,65 @@ function gltfResourcesReadable(source: string, entryFileName: string): boolean {
 
 const gltfThinInstanceSelections = new EmissionWeakMap<CompileAsset, boolean>();
 
+/** The options `loadBabylon` takes. */
+export const BABYLON_LOAD_OPTIONS: readonly string[] = [
+    "loadCamera",
+    "loadTextures",
+];
+// `maxMeshes` stops the pinned loader's node pass partway through, so
+// the container it returns holds fewer meshes than the file declares --
+// and a scene reading the container's flattened renderables is answered
+// with the record the generated loader built from every visible node.
+// Accepting the option silently would hand that scene meshes the pin
+// never loaded, so the two names the loader does take are named and
+// anything else refuses.
+export const BABYLON_LOAD_OPTIONS_REFUSAL =
+    "loadBabylon takes loadCamera and loadTextures; " +
+    "maxMeshes truncates the pinned loader's node " +
+    "pass, which the generated loader does not.";
+
+/**
+ * One `loadBabylon` of `source`, its `loadCamera` and `loadTextures`
+ * spelled as C++ booleans: the packaged file with the texture modes the
+ * generated loader builds, the features it reaches, and its call.
+ */
+export function registerBabylonLoad(
+    context: Pick<GltfContainerContext, "reachFeature"> & {
+        readonly assetRegistry: Pick<AssetRegistry, "registerAsset">;
+    },
+    site: ts.Node,
+    source: string,
+    loadCamera: string,
+    loadTextures: string,
+): { asset: CompileAsset; cpp: (engine: string) => string } {
+    const asset = context.assetRegistry.registerAsset(source, "babylon");
+    const textureModes =
+        knownCondition(loadTextures) === true
+            ? [true]
+            : knownCondition(loadTextures) === false
+              ? [false]
+              : [false, true];
+    writable(asset).babylonTextureModes = [
+        ...new Set([...(asset.babylonTextureModes ?? []), ...textureModes]),
+    ];
+    // The pin imports its camera parser only when `loadCamera !== false`
+    // (load-babylon.ts), so a literal `false` reaches no camera factory.
+    if (knownCondition(loadCamera) !== false)
+        context.reachFeature("camera:free", site);
+    context.reachFeature("loader:babylon", site);
+    context.reachFeature("material:standard", site);
+    context.reachFeature("renderer:scene", site);
+    return {
+        asset,
+        cpp: (engine) =>
+            babylonLoadCpp(
+                engine,
+                assetPathCpp(asset.output),
+                babylonLoadOptionsCpp(loadCamera, loadTextures),
+            ),
+    };
+}
+
 /** What a glTF container load reads of its compilation: the entry compiler's, or the IR's engine reach. */
 export interface GltfContainerContext {
     readonly assetRegistry: Pick<
@@ -871,21 +935,11 @@ function compileLoadBabylon(
     let loadCamera = "true",
         loadTextures = "true";
     if (call.arguments[2]) {
-        // `maxMeshes` stops the pinned loader's node pass partway
-        // through, so the container it returns holds fewer meshes
-        // than the file declares -- and a scene reading the
-        // container's flattened renderables is answered with the
-        // record the generated loader built from every visible
-        // node. Accepting the option silently would hand that
-        // scene meshes the pin never loaded, so the two names the
-        // loader does take are named and anything else refuses.
         validateObjectProperties(
             context,
             context.expectObjectLiteral(call.arguments[2]),
-            ["loadCamera", "loadTextures"],
-            "loadBabylon takes loadCamera and loadTextures; " +
-                "maxMeshes truncates the pinned loader's node " +
-                "pass, which the generated loader does not.",
+            BABYLON_LOAD_OPTIONS,
+            BABYLON_LOAD_OPTIONS_REFUSAL,
         );
         const options = context.expectObjectLiteral(call.arguments[2]);
         const camera = context.objectProperty(options, "loadCamera");
@@ -893,26 +947,17 @@ function compileLoadBabylon(
         if (camera) loadCamera = context.compileBoolean(camera);
         if (textures) loadTextures = context.compileBoolean(textures);
     }
-    const asset = context.assetRegistry.registerAsset(source, "babylon");
-    const textureModes =
-        knownCondition(loadTextures) === true
-            ? [true]
-            : knownCondition(loadTextures) === false
-              ? [false]
-              : [false, true];
-    writable(asset).babylonTextureModes = [
-        ...new Set([...(asset.babylonTextureModes ?? []), ...textureModes]),
-    ];
-    // The pin imports its camera parser only when `loadCamera !== false`
-    // (load-babylon.ts), so a literal `false` reaches no camera factory.
-    if (knownCondition(loadCamera) !== false)
-        context.reachFeature("camera:free", call);
-    context.reachFeature("loader:babylon", call);
-    context.reachFeature("material:standard", call);
-    context.reachFeature("renderer:scene", call);
+    const load = registerBabylonLoad(
+        context,
+        call,
+        source,
+        loadCamera,
+        loadTextures,
+    );
+    const asset = load.asset;
     return {
         kind: "asset",
-        cpp: `bbl::load_babylon(${engine.cpp}, ${assetPathCpp(asset.output)}, ${loadCamera}, ${loadTextures})`,
+        cpp: load.cpp(engine.cpp),
         engineCpp: engine.engineCpp ?? engine.cpp,
         // The container's own materialized document, as `loadGltf`
         // carries it. It is what lets a later read ask this

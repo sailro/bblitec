@@ -25,6 +25,11 @@ export function cameraScalarWrite(
     return `${bbl}write_camera_scalar(${record}, &${bbl}CameraRecord::${field}, ${value})`;
 }
 
+/** A store of a camera's whole target, a `Vec3d`. */
+export function cameraTargetWrite(record: string, value: string): string {
+    return `${record}.target = ${value};`;
+}
+
 /** A call to the generated setter of one camera vector component. */
 export function cameraVectorComponentWrite(
     record: string,

@@ -893,6 +893,22 @@ export type MainIncludeProjection = Pick<
     | "screenSpaceTaskCount"
 >;
 
+/**
+ * The runtime mesh profiles' begin without a renderer, where no draw reads
+ * composition profiles: it does nothing. Empty where the renderer's plan
+ * header declares it, or where nothing begins one.
+ */
+export function meshProfileFallbackCpp(
+    projection: Pick<MainCppProjection, "features" | "runtimeMeshProfiles">,
+): string {
+    return projection.runtimeMeshProfiles &&
+        !projection.features.includes("renderer:scene")
+        ? `namespace bbl::upstream {
+inline void begin_scene_mesh_profile(Engine&, std::uint32_t) {}
+}`
+        : "";
+}
+
 /** main.cpp's includes: the runtime, the PAL, and the headers its features and reached storage need. */
 export function renderMainIncludes(projection: MainIncludeProjection): string {
     const {
@@ -1192,12 +1208,8 @@ ${options.body}
 }
 
 export function renderMainCpp(projection: MainCppProjection): ApplicationCpp {
-    const {
-        features,
-        jsRandomReached,
-        renderDataPreamble,
-        staticNativeDeclarations,
-    } = projection;
+    const { jsRandomReached, renderDataPreamble, staticNativeDeclarations } =
+        projection;
     // The body is finished, so a local nothing referenced is now
     // decidable — mark those, and only those.
     const patterns = nativeDeclarationPatterns(projection.nativeDeclarations);
@@ -1221,13 +1233,7 @@ export function renderMainCpp(projection: MainCppProjection): ApplicationCpp {
         preambleSections.push(staticNativeDeclarations.join("\n"));
     }
     const dataPreamble = renderDataPreamble();
-    // Without a renderer no draw reads composition profiles.
-    const meshProfileFallback =
-        projection.runtimeMeshProfiles && !features.includes("renderer:scene")
-            ? `namespace bbl::upstream {
-inline void begin_scene_mesh_profile(Engine&, std::uint32_t) {}
-}`
-            : "";
+    const meshProfileFallback = meshProfileFallbackCpp(projection);
     if (meshProfileFallback) preambleSections.push(meshProfileFallback);
     if (dataPreamble.standalone.length > 0) {
         preambleSections.push(dataPreamble.standalone);

@@ -26,6 +26,7 @@ import {
     uiAppendTextCpp,
     uiCreateElementCpp,
     uiDatasetAttribute,
+    opensCanvasReadyGate,
     uiDocumentRootCpp,
     uiElementTagRefusal,
     uiSetAttributeCpp,
@@ -181,6 +182,7 @@ import { packagedUrlAssets, readablePackagedAsset } from "./static-fetch.js";
 import {
     canvasContextIds,
     engineCanvasIds,
+    implicitEngineCanvasIds,
     isImplicitPrimaryCanvasLookup,
     primaryCanvasIds,
 } from "./browser-erasure.js";
@@ -6459,7 +6461,7 @@ export class UiProjection {
         value: Value,
         site: ts.Expression,
     ): void {
-        if (property === "ready" && element.uiTag === "canvas")
+        if (opensCanvasReadyGate(element.uiTag, property))
             this.windowCanvasReadyGate = true;
         const name = uiDatasetAttribute(property);
         this.context.reachJsData();
@@ -7499,15 +7501,13 @@ export class UiProjection {
             this.context.options.workers &&
             !this.context.options.workers.namespace &&
             this.context.defaultEngine()
-                ? [...engineCanvasIds(this.context)].filter(
-                      (id) => !this.nativeHostUiTags().has(id),
+                ? implicitEngineCanvasIds(
+                      this.context,
+                      this.nativeHostUiTags(),
+                      (message) => this.context.failAtFile(message),
                   )
                 : [];
         if (!hostUi && primaryIds.length === 0) return [];
-        if (primaryIds.length > 1)
-            this.context.failAtFile(
-                "Multiple implicit engine canvases require explicit host elements.",
-            );
         if (this.context.options.workers)
             this.context.reachFeature(
                 "platform:window",
