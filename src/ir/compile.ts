@@ -16,7 +16,11 @@ import type {
 } from "../compiler/types.js";
 import { entryOptions, type EntryOptions } from "../compiler/entry-options.js";
 import { stringLiteral } from "../cpp-literals.js";
-import { sceneRegistrationDefinition } from "../engine-operations.js";
+import {
+    sceneRegistrationDefinition,
+    type PreparedCall,
+    type PreparedSpelling,
+} from "../engine-operations.js";
 import { emitProgram, type EngineProgram } from "./emit-cpp.js";
 import { uiElementRead, uiElementWrite } from "./emit-dom.js";
 import {
@@ -54,7 +58,9 @@ export interface IrCompilation {
     /** Its name, window, search, deployment and asset reads, resolved. */
     readonly options: EntryOptions;
     /** The spellings the engine reach prepared for engine operations' arguments. */
-    readonly prepared: ReadonlyMap<IrExpression, string>;
+    readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
+    /** The calls whose whole spelling the engine reach prepared. */
+    readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /** The functions the engine reach walked as frame callbacks. */
     readonly frameCallbacks: ReadonlySet<IrFunction>;
     /** The functions only prepared arguments reach, which emission spells none of. */
@@ -124,7 +130,7 @@ function entryFileName(options: CompileOptions): string {
 
 /** The stages after the frontend, over its IR. */
 function lowerIr(
-    { checker, sourceFile, localFiles }: CompilerProgram,
+    { program, checker, sourceFile, localFiles }: CompilerProgram,
     ir: IrProgram,
     options: CompileOptions,
 ): IrCompilation {
@@ -133,7 +139,7 @@ function lowerIr(
     const facts = refusalOrigin("engine", () => engineStage(ir, checker));
     const resolved = entryOptions(options, fileName);
     const reach = refusalOrigin("engine", () =>
-        engineReach(ir, facts, sourceFile, resolved, checker),
+        engineReach(ir, facts, sourceFile, resolved, checker, program),
     );
     return {
         ir,
@@ -154,6 +160,7 @@ function lowerIr(
         options: resolved,
         prepared: reach.prepared,
         frameCallbacks: reach.frameCallbacks,
+        preparedCalls: reach.preparedCalls,
         absorbed: reach.absorbed,
     };
 }
@@ -252,8 +259,8 @@ function engineOriginated(
     const engine = <T>(run: () => T): T => refusalOrigin("engine", run);
     return {
         handleType: (handle) => engine(() => emission.handleType(handle)),
-        call: (name, args, node) =>
-            engine(() => emission.call(name, args, node)),
+        call: (name, args, node, expression) =>
+            engine(() => emission.call(name, args, node, expression)),
         read: (object, name, node) =>
             uiElementRead(object, name, options.engine, node) ??
             engine(() => emission.read(object, name, node)),
@@ -311,6 +318,7 @@ function engineProgram(
                     engine: engineCpp,
                     prepared: lowered.prepared,
                     frameCallbacks: lowered.frameCallbacks,
+                    preparedCalls: lowered.preparedCalls,
                 },
                 lowered.storage,
             ),

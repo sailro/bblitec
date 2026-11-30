@@ -789,6 +789,112 @@ function billboardPropsFromBag(props: SpelledField, operation: string): string {
     });
 }
 
+/**
+ * What the engine reach prepared for a `prepared` argument: its spelling,
+ * or one over the C++ naming the engine, which emission knows.
+ */
+export type PreparedSpelling = string | ((engine: string) => string);
+
+/**
+ * A created shader material of variant `id`, remembered in its scene
+ * material slot; a `transmissive` one marks the renderables it builds,
+ * which a transmission grab then waits for.
+ */
+export function shaderMaterialCreationCpp(
+    engine: string,
+    id: string,
+    transmissive: boolean,
+): string {
+    const created = `bbl::create_shader_material(${engine}, ${id})`;
+    return transmissive
+        ? `bbl::mark_shader_material_transmissive(${engine}, ${created})`
+        : created;
+}
+
+/**
+ * `setShaderUniform` by the uniform's name, resolved at run time: a
+ * number, or a value of numeric lanes (`bbl::set_shader_uniform` reads
+ * its `size()` and its indices).
+ */
+export function shaderUniformByNameCpp(
+    engine: string,
+    material: string,
+    name: string,
+    value: string,
+): string {
+    return `bbl::set_shader_uniform(${engine}, ${material}, ${name}, ${value})`;
+}
+
+/**
+ * A uniform write to the slot generation resolved (`shaderUniformSlot`):
+ * through the material's scene slot when it has one, guarded the way the
+ * scene slot write is, else the material's own; more than four lanes go
+ * through one array.
+ */
+export function shaderUniformSlotWriteCpp(
+    engine: string,
+    material: string,
+    sceneMaterialSlot: number | undefined,
+    offset: number,
+    components: readonly string[],
+): string {
+    if (components.length > 4) {
+        const target =
+            sceneMaterialSlot === undefined
+                ? material
+                : `${engine}.scene_material_slots[${sceneMaterialSlot}u]`;
+        const guard =
+            sceneMaterialSlot === undefined
+                ? ""
+                : `if (${sceneMaterialSlot}u >= ${engine}.scene_material_slots.size() || ${target}.value == bbl::invalid_handle) return; `;
+        return `([&]() { const std::array<float, ${components.length}> values{${components.join(", ")}}; ${guard}bbl::set_shader_uniform_values(${engine}, ${target}, ${offset}u, ${components.length}u, values.data()); }())`;
+    }
+    return sceneMaterialSlot === undefined
+        ? `bbl::set_shader_uniform_value(${engine}, ${material}, ${offset}u, ${components.join(", ")})`
+        : `bbl::set_scene_shader_uniform_value(${engine}, ${sceneMaterialSlot}u, ${offset}u, ${components.join(", ")})`;
+}
+
+/**
+ * The whole call the engine reach prepared, spelled over the engine's C++
+ * and the call's operands as run-time spellings: a uniform write to the
+ * slot generation resolved.
+ */
+export type PreparedCall = (
+    engine: string,
+    args: readonly SpelledField[],
+) => string;
+
+/**
+ * A uniform value's `count` float lanes, spelled at run time: a number, or
+ * an array literal of the uniform's lanes.
+ */
+export function uniformComponentsFromBag(
+    value: SpelledField,
+    count: number,
+): string[] {
+    if (count === 1) return [`static_cast<float>(${value.cpp})`];
+    const lanes = value.elements?.();
+    if (!lanes || lanes.length !== count)
+        return value.fail(
+            `A ${count}-lane shader uniform value is spelled from an array literal of its lanes only.`,
+        );
+    return lanes.map((lane) => `static_cast<float>(${lane.cpp})`);
+}
+
+/** A literal list of numeric lanes, as the native uniform writers read one. */
+export function uniformLanesCpp(lanes: readonly string[]): string {
+    return `std::array<double, ${lanes.length}>{${lanes.join(", ")}}`;
+}
+
+/** A material creation remembered in scene material slot `slot`. */
+export function rememberedSceneMaterialCpp(
+    engine: string,
+    slot: number,
+    creation: string,
+): string {
+    return `bbl::remember_scene_material(${engine}, ${slot}u, ${creation})`;
+}
+
 /** `registerScene(scene)`: the program's registration wrapper, which the entry defines. */
 export function sceneRegistrationCpp(scene: string): string {
     return `bblscene::bbl_register_scene(${scene})`;
@@ -1235,6 +1341,48 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [scene, system]) =>
             `bbl::add_billboard_system(${scene}, ${system})`,
+        synchronous: true,
+    },
+    /**
+     * The options are the scene-local program `reachSceneShaderProgram`
+     * registers; the reach prepares the remembered creation over the
+     * engine (`shaderMaterialCreationCpp`).
+     */
+    createShaderMaterial: {
+        features: ["material:shader", "renderer:scene"],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: (_engine, [creation]) => creation ?? "",
+        result: "material",
+        synchronous: true,
+    },
+    /**
+     * By the uniform's name, which the native runtime resolves (the entry
+     * compiler writes a known program's slot directly).
+     */
+    setShaderUniform: {
+        features: ["material:shader"],
+        parameters: [
+            handle("material"),
+            { kind: "bag", spell: (name) => name.cpp },
+            {
+                kind: "bag",
+                spell: (value) => {
+                    const lanes = value.elements?.();
+                    return lanes
+                        ? uniformLanesCpp(lanes.map((lane) => lane.cpp))
+                        : value.cpp;
+                },
+            },
+        ],
+        required: 3,
+        spell: (engine, [material, name, value]) =>
+            shaderUniformByNameCpp(
+                engine,
+                material ?? "",
+                name ?? "",
+                value ?? "",
+            ),
         synchronous: true,
     },
     onBeforeRender: {

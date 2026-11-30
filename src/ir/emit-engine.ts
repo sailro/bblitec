@@ -37,6 +37,8 @@ import {
     meshMaterialAssignmentCpp,
     sceneCameraAssignmentCpp,
     type EngineArgument,
+    type PreparedCall,
+    type PreparedSpelling,
     type SpelledField,
 } from "../engine-operations.js";
 import {
@@ -73,6 +75,7 @@ export interface EngineEmission {
         name: string,
         args: readonly EngineOperand[],
         node: ts.Node,
+        expression: IrExpression,
     ): EngineSpelled | undefined;
     /** A property read on a handle-held object. */
     read(object: EngineOperand, name: string, node: ts.Node): EngineSpelled;
@@ -143,7 +146,9 @@ export interface EngineEmissionOptions {
      * The spellings the engine reach prepared for `prepared` arguments
      * (`src/ir/engine-reach.ts`), by argument.
      */
-    readonly prepared: ReadonlyMap<IrExpression, string>;
+    readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
+    /** The calls whose whole spelling the engine reach prepared, by call. */
+    readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /** The functions the engine reach walked as frame callbacks; no other spells as one. */
     readonly frameCallbacks: ReadonlySet<IrFunction>;
 }
@@ -151,7 +156,7 @@ export interface EngineEmissionOptions {
 export function engineEmission(options: EngineEmissionOptions): EngineEmission {
     return {
         handleType: engineObjectCppType,
-        call: (name, args, node) => {
+        call: (name, args, node, expression) => {
             const operation = engineOperation(name);
             if (!operation) return undefined;
             if (args.length < operation.required)
@@ -172,6 +177,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           options.height,
                       )
                     : options.engine;
+            const preparedCall = options.preparedCalls.get(expression);
+            if (preparedCall)
+                return {
+                    cpp: preparedCall(
+                        engine,
+                        args.map((operand) => spelledField(operand, name)),
+                    ),
+                    ...(operation.result ? { handle: operation.result } : {}),
+                };
             const spelled = operation.parameters.map((parameter, index) => {
                 const operand = args[index];
                 if (!operand || parameter.kind === "absorbed") return undefined;
@@ -196,7 +210,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         operand.expression.node,
                         `${name}'s argument has no spelling the engine reach prepared.`,
                     );
-                return prepared;
+                return typeof prepared === "function"
+                    ? prepared(engine)
+                    : prepared;
             });
             const cpp = operation.spell(engine, spelled);
             const finished =
@@ -259,7 +275,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // one, which it holds.
             if (object.handle === "material" && name === "diffuseTexture") {
                 const setter = options.prepared.get(value.expression);
-                if (setter === undefined)
+                if (typeof setter !== "string")
                     return refuse(
                         node,
                         "A diffuse texture the engine reach did not prepare.",
