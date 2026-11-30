@@ -767,3 +767,66 @@ main().catch(console.error);
             error.detail === "A callback is not spelled yet.",
     );
 });
+
+test("folds a module-relative asset helper's call against import.meta.url to the package path", () => {
+    const { ir, dump } =
+        staged(`import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+function demoAssetUrl(path: string, moduleUrl: string): string {
+    const url = new URL(path, moduleUrl);
+    url.pathname = url.pathname.replace("/lite/bundle/demos/", "/bundle/demos/");
+    return url.href;
+}
+const base = import.meta.url;
+const MODEL = demoAssetUrl("./models/ship.glb", base);
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    console.log(MODEL, demoAssetUrl("https://example.com/a.png", import.meta.url), demoAssetUrl("./b.png", "https://other.invalid/"));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+export {};
+`);
+    for (const pattern of [
+        // Through a local declared with import.meta.url, as the entry compiler's binding.
+        /declare MODEL#\d+ = constant\("\/models\/ship\.glb"\)/,
+        // An absolute URL is itself.
+        /constant\("https:\/\/example\.com\/a\.png"\)/,
+        // Against another base, the call stays.
+        /call\(function\(demoAssetUrl@\d+\), constant\("\.\/b\.png"\), constant\("https:\/\/other\.invalid\/"\)\)/,
+    ])
+        assert.match(dump, pattern);
+    assert.ok(ir.functions.some((fn) => fn.name === "demoAssetUrl"));
+    // Where every call folds, no call reaches the helper: it is absorbed, so
+    // emission spells none of its body (`new URL`).
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+
+function demoAssetUrl(path: string, moduleUrl: string): string {
+    const url = new URL(path, moduleUrl);
+    return url.href;
+}
+const MODEL = demoAssetUrl("./models/ship.glb", import.meta.url);
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    console.log(MODEL);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+export {};
+`,
+        { fileName: "asset-fold.ts" },
+    );
+    assert.ok(cpp.includes('"/models/ship.glb"'), cpp);
+    assert.ok(!cpp.includes("demoAssetUrl"), cpp);
+});

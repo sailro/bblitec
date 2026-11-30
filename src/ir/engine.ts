@@ -1,6 +1,13 @@
-import type ts from "typescript";
+import ts from "typescript";
 import { engineOperation } from "../engine-operations.js";
+import { moduleRelativeUrl } from "../compiler/deployment.js";
+import {
+    isImportMetaUrlSyntax,
+    moduleRelativeAssetHelper,
+} from "../compiler/module-relative-assets.js";
 import { libraryName } from "../compiler/symbols.js";
+import { unwrapExpression } from "../compiler/syntax.js";
+import { definesAccessors, hasEffects } from "./effects.js";
 import { PINNED_PACKAGE } from "./frontend.js";
 import type {
     IrArgument,
@@ -32,6 +39,9 @@ import { refuse, refusalUnit } from "./refusal.js";
  *   canvas argument becomes `undefined`, its `dataset` instrumentation
  *   writes are erased, and so is the canvas itself, and the timings
  *   (`performance.now()`), once nothing else reads them.
+ * - A module-relative asset helper's call against the module's own URL
+ *   (`demoAssetUrl("./model.glb", import.meta.url)`), its path known,
+ *   is the package path the entry compiler folds it to.
  *
  * Anything else of the browser stays, and emission refuses it. A program
  * that reaches no engine operation is left as it is.
@@ -91,6 +101,9 @@ export function engineStage(
     const wrapper = settleEntryWrapper(program, checker);
     recordLocalInitializers(program);
     foldShaderSources(program);
+    foldModuleRelativeAssets(program, checker);
+    // The folds replaced initializers: what follows reads the folded ones.
+    recordLocalInitializers(program);
     foldQueries(program);
     const realm = program.functions.some((fn) => fn.async);
     return {
@@ -420,6 +433,71 @@ function readsQuery(expression: IrExpression): boolean {
             reads = true;
     }).expression(expression);
     return reads;
+}
+
+/**
+ * A module-relative asset helper's call (`moduleRelativeAssetHelper`)
+ * against the module's own URL, its path a string generation knows, as the
+ * package path the entry compiler folds it to (`moduleRelativeUrl`). Its
+ * operands run no code (`hasEffects`): the fold drops their evaluation.
+ * A helper no call reaches any more is absorbed, so emission spells none.
+ */
+function foldModuleRelativeAssets(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    const reads = definesAccessors(program);
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "function" ||
+                expression.arguments.length !== 2 ||
+                expression.arguments.some((argument) => argument.spread)
+            )
+                return undefined;
+            const declaration = expression.callee.function.declaration;
+            const replacements = ts.isFunctionDeclaration(declaration)
+                ? moduleRelativeAssetHelper(checker, declaration)
+                : undefined;
+            const [path, moduleUrl] = expression.arguments;
+            if (
+                !replacements ||
+                !isModuleUrl(moduleUrl!.value) ||
+                hasEffects(path!.value, reads)
+            )
+                return undefined;
+            const text = generationValue(path!.value);
+            const folded =
+                typeof text === "string"
+                    ? moduleRelativeUrl(text, replacements)
+                    : undefined;
+            return folded === undefined
+                ? undefined
+                : {
+                      node: expression.node,
+                      type: expression.type,
+                      kind: "constant",
+                      value: folded,
+                  };
+        });
+}
+
+/**
+ * Whether a value is the module's own URL: `import.meta.url`, or a local
+ * never reassigned declared with it, as the entry compiler's binding reads it.
+ */
+function isModuleUrl(expression: IrExpression): boolean {
+    const read = unview(expression);
+    if (read.kind === "local") {
+        const initializer = localInitializers.get(read.local);
+        return initializer !== undefined && isModuleUrl(initializer);
+    }
+    return (
+        read.kind === "constant" &&
+        ts.isExpression(read.node) &&
+        isImportMetaUrlSyntax(unwrapExpression(read.node))
+    );
 }
 
 /**
