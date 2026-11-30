@@ -132,7 +132,7 @@ test("groups an element property the IR does not spell as browser work", () => {
     try {
         compileIrSource(
             engineProgram(`    const label = document.createElement("span");
-    label.textContent = "score";`),
+    label.tabIndex = 2;`),
             { fileName: "dom-property.ts" },
             "collect",
         );
@@ -147,9 +147,56 @@ test("groups an element property the IR does not spell as browser work", () => {
         inventory.report().classes.map((each) => [each.construct, each.group]),
         [
             [
-                "A store to the DOM property textContent of an element is not spelled yet.",
+                "A store to the DOM property tabIndex of an element is not spelled yet.",
                 "browser/DOM",
             ],
         ],
     );
+});
+
+test("writes an element's text and the string attributes it reflects through the entry compiler's UI operations", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const image = document.createElement("img");
+    const score: string = String(42);
+    image.textContent = score;
+    image.className = "badge";
+    image.alt = "score " + score;`),
+        { fileName: "dom-properties.ts" },
+    );
+    for (const pattern of [
+        /bbl::ui_set_text\(\w+, \w+image, \w+score\);/,
+        /bbl::ui_set_attribute\(\w+, \w+image, "class", [^;]*"badge"[^;]*\);/,
+        /bbl::ui_set_declared_attribute\(\w+, \w+image, \{"img", "input", "area"\}, "alt", "alt", [^;]*\);/,
+    ])
+        assert.match(cpp, pattern);
+});
+
+test("refuses the element writes the entry compiler lowers by what it knows of the element", () => {
+    for (const [body, message] of [
+        [
+            'document.createElement("style").textContent = "p {}";',
+            "A created <style> element is not spelled yet.",
+        ],
+        [
+            'document.createElement("div").textContent = null;',
+            "A store of a value not held as a string to the DOM property textContent is not spelled yet.",
+        ],
+        [
+            'const link = document.createElement("a");\n    link.href = "/next";',
+            "A store to the DOM property href of an element is not spelled yet.",
+        ],
+        [
+            'const box = document.createElement("div");\n    box.className += " open";',
+            "A compound store to the DOM property className is not spelled yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(engineProgram(`    ${body}`), {
+                    fileName: "dom-writes.ts",
+                }),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.endsWith(message),
+            body,
+        );
 });

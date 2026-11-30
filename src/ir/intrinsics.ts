@@ -339,6 +339,9 @@ function uiRows(): [string, Speller][] {
         if (lower === "video")
             spelling.refuse("A created video element is not spelled yet.");
         if (lower === "caption") spelling.refuse(CAPTION_ELEMENT_REFUSAL);
+        // Their text is a style sheet or a script, which the IR does not lower.
+        if (lower === "style" || lower === "script")
+            spelling.refuse(`A created <${lower}> element is not spelled yet.`);
         return {
             cpp: uiCreateElementCpp(engine(spelling), cppStringLiteral(lower)),
             held: "handle:ui-element",

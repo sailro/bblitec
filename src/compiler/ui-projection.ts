@@ -1,10 +1,16 @@
 import { isUiTreeRead } from "./properties.js";
 import {
+    UI_IDL_ATTRIBUTES,
+    UI_REFLECTED_ATTRIBUTES,
+    type UiIdlAttribute,
+    type UiReflectedAttribute,
     uiAppendChildCpp,
     uiAppendTextCpp,
     uiCreateElementCpp,
     uiElementTagRefusal,
     uiSetAttributeCpp,
+    uiSetDeclaredAttributeCpp,
+    uiSetTextCpp,
 } from "./ui-operations.js";
 import { numberConstantValue } from "./number-intrinsics.js";
 import {
@@ -462,13 +468,6 @@ interface UiProjectionContext extends Pick<
     | "userFunctions"
 > {}
 
-/** String IDL attributes reflecting one content attribute. */
-interface UiReflectedAttribute {
-    attribute: string;
-    readable: boolean;
-    /** The elements declaring the attribute, when not every HTML element does. */
-    tags?: readonly string[];
-}
 /** The document methods that find retained elements (`isNativeHostUiLookup`). */
 const DOCUMENT_LOOKUPS: ReadonlySet<string> = new Set([
     "getElementById",
@@ -558,197 +557,6 @@ interface UiPackagedImageSource {
 
 /** Elements whose `value` property is their form value. */
 const UI_FORM_VALUE_TAGS = ["textarea", "input", "select", "option", "output"];
-
-const UI_REFLECTED_ATTRIBUTES: ReadonlyMap<string, UiReflectedAttribute> =
-    new Map<string, UiReflectedAttribute>([
-        ["id", { attribute: "id", readable: true }],
-        ["className", { attribute: "class", readable: true }],
-        ["lang", { attribute: "lang", readable: true }],
-        ["title", { attribute: "title", readable: true }],
-        // ARIA reflection: the `role` content attribute.
-        ["role", { attribute: "role", readable: true }],
-        ["type", { attribute: "type", readable: false }],
-        ...["min", "max", "step", "pattern"].map(
-            (name): [string, UiReflectedAttribute] => [
-                name,
-                { attribute: name, readable: true, tags: ["input"] },
-            ],
-        ),
-        [
-            "alt",
-            {
-                attribute: "alt",
-                readable: true,
-                tags: ["img", "input", "area"],
-            },
-        ],
-        [
-            "placeholder",
-            {
-                attribute: "placeholder",
-                readable: true,
-                tags: ["input", "textarea"],
-            },
-        ],
-        ["htmlFor", { attribute: "for", readable: true, tags: ["label"] }],
-        // A loading hint: its getter is the normalized keyword, not lowered.
-        [
-            "loading",
-            { attribute: "loading", readable: false, tags: ["img", "iframe"] },
-        ],
-        // Its getter is the URL resolved against the document, not lowered.
-        ["href", { attribute: "href", readable: false, tags: ["a", "area"] }],
-        // Its getter is the IDL-exposed autofill value, which is not lowered.
-        [
-            "autocomplete",
-            {
-                attribute: "autocomplete",
-                readable: false,
-                tags: ["input", "textarea", "select", "form"],
-            },
-        ],
-    ]);
-
-/** The `inputmode` keywords (HTML), its missing and invalid states both reading "". */
-const UI_INPUT_MODES = [
-    "none",
-    "text",
-    "tel",
-    "url",
-    "email",
-    "numeric",
-    "decimal",
-    "search",
-];
-
-/**
- * Element IDL attributes whose HTML getter or setter is more than plain
- * string reflection, one entry per group of elements declaring them
- * (`tags`, when not every HTML element does). On another element the
- * member has a lowering of its own, or none, unless `refusedElsewhere`.
- * A video has no decoder (docs/fidelity.md): its `muted` is its state,
- * which the `muted` attribute does not reflect, and it reads back a media
- * element whose sources never load.
- */
-type UiIdlAttribute = {
-    tags?: readonly string[];
-    refusedElsewhere?: true;
-} & (
-    | { kind: "script-async" }
-    /**
-     * A URL attribute, read resolved against the document URL. A write
-     * fetches a script, an image generation packages, or nothing (a media
-     * source no decoder loads).
-     */
-    | {
-          kind: "url";
-          attribute: "src" | "poster";
-          fetches: "script" | "image" | "none";
-      }
-    | { kind: "max-length" }
-    | { kind: "draggable" }
-    | { kind: "spellcheck" }
-    /**
-     * An enumerated attribute: `missing` is the keyword of its missing and
-     * invalid value default, `empty` of its empty value default.
-     */
-    | {
-          kind: "enumerated";
-          attribute: string;
-          keywords: readonly string[];
-          missing?: string;
-          empty?: string;
-      }
-    | { kind: "scroll"; left: boolean }
-    /** An `unsigned long` dimension attribute; an img's getter reads its size. */
-    | { kind: "dimension" }
-    | { kind: "muted" }
-    | { kind: "paused" }
-    | { kind: "readback"; value: "ended" | "currentTime" | "duration" }
-);
-
-const UI_IDL_ATTRIBUTES: ReadonlyMap<string, readonly UiIdlAttribute[]> =
-    new Map<string, readonly UiIdlAttribute[]>([
-        ["async", [{ kind: "script-async", tags: ["script"] }]],
-        [
-            "src",
-            [
-                {
-                    kind: "url",
-                    attribute: "src",
-                    fetches: "script",
-                    tags: ["script"],
-                },
-                {
-                    kind: "url",
-                    attribute: "src",
-                    fetches: "none",
-                    tags: ["video"],
-                },
-            ],
-        ],
-        [
-            "poster",
-            [
-                {
-                    kind: "url",
-                    attribute: "poster",
-                    fetches: "image",
-                    tags: ["video"],
-                },
-            ],
-        ],
-        [
-            "maxLength",
-            [
-                {
-                    kind: "max-length",
-                    tags: ["input", "textarea"],
-                    refusedElsewhere: true,
-                },
-            ],
-        ],
-        ["draggable", [{ kind: "draggable" }]],
-        ["spellcheck", [{ kind: "spellcheck" }]],
-        [
-            "inputMode",
-            [
-                {
-                    kind: "enumerated",
-                    attribute: "inputmode",
-                    keywords: UI_INPUT_MODES,
-                },
-            ],
-        ],
-        [
-            "preload",
-            [
-                // Missing or invalid: Chromium's Metadata state; empty: Automatic.
-                {
-                    kind: "enumerated",
-                    attribute: "preload",
-                    keywords: ["none", "metadata", "auto"],
-                    missing: "metadata",
-                    empty: "auto",
-                    tags: ["video"],
-                },
-            ],
-        ],
-        ["scrollLeft", [{ kind: "scroll", left: true }]],
-        ["scrollTop", [{ kind: "scroll", left: false }]],
-        ...["width", "height"].map((property): [string, UiIdlAttribute[]] => [
-            property,
-            [{ kind: "dimension", tags: ["img", "video"] }],
-        ]),
-        ["muted", [{ kind: "muted", tags: ["video"] }]],
-        ["paused", [{ kind: "paused", tags: ["video"] }]],
-        ...(["ended", "currentTime", "duration"] as const).map(
-            (value): [string, UiIdlAttribute[]] => [
-                value,
-                [{ kind: "readback", value, tags: ["video"] }],
-            ],
-        ),
-    ]);
 
 /**
  * The `type` keywords of the elements whose `type` is an enumerated
@@ -7366,9 +7174,7 @@ export class UiProjection {
             }
             this.context.emit({
                 kind: "expression",
-                code:
-                    `bbl::ui_set_text(${engine}, ${element.cpp}, ` +
-                    `${textCpp});`,
+                code: `${uiSetTextCpp(engine, element.cpp, textCpp)};`,
             });
             return;
         }
@@ -7442,12 +7248,25 @@ export class UiProjection {
             );
             this.context.emit({
                 kind: "expression",
-                code: checkedTags
-                    ? `bbl::ui_set_declared_attribute(${engine}, ${element.cpp}, ` +
-                      `{${checkedTags.map((tag) => this.context.cppString(tag)).join(", ")}}, ` +
-                      `${this.context.cppString(property)}, ${this.context.cppString(attribute)}, ${value});`
-                    : `bbl::ui_set_attribute(${engine}, ${element.cpp}, ` +
-                      `${this.context.cppString(attribute)}, ${value});`,
+                code: `${
+                    checkedTags
+                        ? uiSetDeclaredAttributeCpp(
+                              engine,
+                              element.cpp,
+                              checkedTags.map((tag) =>
+                                  this.context.cppString(tag),
+                              ),
+                              this.context.cppString(property),
+                              this.context.cppString(attribute),
+                              value,
+                          )
+                        : uiSetAttributeCpp(
+                              engine,
+                              element.cpp,
+                              this.context.cppString(attribute),
+                              value,
+                          )
+                };`,
             });
             return;
         }
