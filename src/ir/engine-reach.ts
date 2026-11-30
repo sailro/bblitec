@@ -1726,7 +1726,14 @@ export function engineReach(
                             return expression(argument.value);
                         });
                         return calledOnce(fn)
-                            ? follow(fn, args, value.node)
+                            ? follow(
+                                  fn,
+                                  value.arguments.map(
+                                      (argument) => argument.value,
+                                  ),
+                                  args,
+                                  value.node,
+                              )
                             : bindAtRunTime(fn, args);
                     }
                     reachUnordered(value);
@@ -2014,8 +2021,19 @@ export function engineReach(
     };
     const followed = new Set<IrFunction>();
     const following = new Set<IrFunction>();
+    /**
+     * A function called once in run order, walked at its call: each
+     * parameter bound to what its argument reached (`passed`, `args`). A
+     * defaulted one whose argument is absent, or undefined at generation,
+     * binds what its initializer reaches, walked there as JavaScript runs
+     * it; where generation does not know whether the argument is undefined
+     * (no engine object reached, which never is), the initializer runs at
+     * a time it does not know. A rest parameter's list is the run's: its
+     * arguments were reached at the call.
+     */
     const follow = (
         fn: IrFunction,
+        passed: readonly IrExpression[],
         args: readonly (Reached | undefined)[],
         site: ts.Node,
     ): Reached | undefined => {
@@ -2025,12 +2043,15 @@ export function engineReach(
                 "A recursive function running engine operations is not reached yet.",
             );
         for (const [index, parameter] of fn.parameters.entries()) {
-            if (parameter.rest || parameter.initializer)
-                refuse(
-                    parameter.local.declaration,
-                    "A rest or defaulted parameter of a function the engine reach follows is not reached yet.",
-                );
-            const reached = args[index];
+            const argument = passed[index];
+            let reached = parameter.rest ? undefined : args[index];
+            const known = argument && generationValue(argument);
+            if (parameter.initializer && !reached) {
+                if (known === undefined)
+                    reached = expression(parameter.initializer);
+                else if (known === UNKNOWN_AT_GENERATION)
+                    reachUnordered(parameter.initializer);
+            }
             if (reached) values.set(parameter.local, reached);
             else values.delete(parameter.local);
         }
@@ -2119,18 +2140,20 @@ export function engineReach(
         return returns.length === 1 ? runtimeValue(returned) : undefined;
     };
     /**
-     * A function walked out of run order, once: each parameter bound to
-     * what every call site passes it when they all pass the same.
+     * A function walked out of run order, once: each parameter but a rest
+     * one bound to what every call site passes it when they all pass the
+     * same; its initializers run at a time generation does not know.
      */
     const reachUnorderedFunction = (fn: IrFunction): void => {
         if (unordered.has(fn)) return;
         unordered.add(fn);
         const sites = bindings.get(fn) ?? [];
         for (const [index, parameter] of fn.parameters.entries()) {
-            const first = sites[0]?.[index];
+            const first = parameter.rest ? undefined : sites[0]?.[index];
             if (first && sites.every((site) => site[index] === first))
                 values.set(parameter.local, first);
             else values.delete(parameter.local);
+            if (parameter.initializer) reachUnordered(parameter.initializer);
         }
         reachUnordered(fn.body);
     };
