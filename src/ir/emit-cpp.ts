@@ -883,6 +883,15 @@ class ProgramEmitter {
                         ? `bbl::ir::typed_array<${element === "f32" ? "float" : "std::uint32_t"}>(${spelled.cpp}, ${stringLiteral(what)})`
                         : undefined;
                 },
+                text: () => {
+                    const spelled = spelledValue();
+                    return this.convert(
+                        spelled.cpp,
+                        spelled.held,
+                        "string",
+                        expression.node,
+                    );
+                },
                 // An array value read lane by lane: bound once, before the call.
                 ...(bindings
                     ? {
