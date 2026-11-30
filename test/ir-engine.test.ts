@@ -997,6 +997,44 @@ main().catch(console.error);
     );
 });
 
+test("adds a light pushed to a scene's lights as addToScene does, refusing a push whose length is read", () => {
+    const source = (push: string) =>
+        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createDirectionalLight, createSphere, registerScene } from "babylon-lite";
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([-1, -2, -1], 1);
+${push}
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("    scene.lights.push(light);"), {
+        fileName: "scene-light-push.ts",
+    });
+    assert.match(cpp, /bbl::add_to_scene\(\w+_scene, \w+_light\)/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "    const count = scene.lights.push(light);\n    console.log(count);",
+                ),
+                { fileName: "scene-light-push-length.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            /a push to a scene's lights whose length is read/.test(
+                error.message,
+            ),
+    );
+});
+
 test("spells a colour's and a camera target's lanes at run time where generation does not know them", () => {
     const source = (color: string) =>
         `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createBox, createStandardMaterial, registerScene } from "babylon-lite";
