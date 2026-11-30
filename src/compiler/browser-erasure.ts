@@ -13,7 +13,9 @@ import {
 } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
 import {
+    deploymentLocation,
     deploymentUrl,
+    locationProperty,
     moduleRelativeUrl,
     nativeModuleUrl,
 } from "./deployment.js";
@@ -77,7 +79,11 @@ import {
     libraryInterfaceType,
     constInitializerOf,
 } from "./symbols.js";
-import { searchParamsMutators } from "./search-params.js";
+import {
+    foldedSearchParamGet,
+    foldedSearchParamHas,
+    searchParamsMutators,
+} from "./search-params.js";
 import { foldMathCall, mathMemberCall } from "./math-intrinsics.js";
 import type { Value } from "./types.js";
 import { staticStringValue } from "./types.js";
@@ -642,40 +648,9 @@ export function browserDeploymentValue(
 ): string | boolean | null | undefined {
     const unwrapped = context.unwrap(expression);
     if (!ts.isPropertyAccessExpression(unwrapped)) return undefined;
-    if (
-        context.libraryGlobal(unwrapped.expression) === "location" &&
-        [
-            "origin",
-            "href",
-            "pathname",
-            "search",
-            "hash",
-            "host",
-            "hostname",
-            "port",
-            "protocol",
-        ].includes(unwrapped.name.text)
-    ) {
-        if (
-            context.options.runtimeLocationSearch &&
-            ["search", "href"].includes(unwrapped.name.text)
-        )
-            return undefined;
-        const url = deploymentUrl(context.options);
-        url.search = context.options.search;
-        return url[
-            unwrapped.name.text as
-                | "origin"
-                | "href"
-                | "pathname"
-                | "search"
-                | "hash"
-                | "host"
-                | "hostname"
-                | "port"
-                | "protocol"
-        ];
-    }
+    const property = locationProperty(unwrapped.name.text);
+    if (property && context.libraryGlobal(unwrapped.expression) === "location")
+        return deploymentLocation(context.options, property);
     const env = unwrapped.expression;
     if (
         ts.isPropertyAccessExpression(env) &&
@@ -2426,7 +2401,6 @@ export class BrowserErasure {
                         ? this.browserValueOf(argument)
                         : undefined;
                     if (key?.kind !== "string") return undefined;
-                    const parameters = new URLSearchParams(owner.search);
                     if (method === "has") {
                         const valueArgument = unwrapped.arguments[1];
                         const value = valueArgument
@@ -2436,13 +2410,16 @@ export class BrowserErasure {
                             return undefined;
                         return {
                             kind: "boolean",
-                            value:
+                            value: foldedSearchParamHas(
+                                owner.search,
+                                key.value,
                                 value?.kind === "string"
-                                    ? parameters.has(key.value, value.value)
-                                    : parameters.has(key.value),
+                                    ? value.value
+                                    : undefined,
+                            ),
                         };
                     }
-                    const found = parameters.get(key.value);
+                    const found = foldedSearchParamGet(owner.search, key.value);
                     return found === null
                         ? { kind: "null" }
                         : { kind: "string", value: found };
