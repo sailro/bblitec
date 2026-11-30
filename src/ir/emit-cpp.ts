@@ -283,6 +283,12 @@ interface FinallyFrame {
     }[];
 }
 
+/** A tuple an engine operation reads lane by lane: bound once, before the call. */
+interface EngineBinding {
+    readonly expression: IrExpression;
+    readonly statements: readonly string[];
+}
+
 /** The function whose body is being spelled. */
 interface Scope {
     readonly function: IrFunction;
@@ -816,6 +822,7 @@ class ProgramEmitter {
     private engineOperand(
         expression: IrExpression,
         scope: Scope,
+        bindings?: EngineBinding[],
     ): EngineOperand {
         const object = unview(expression);
         const spell = () => this.spell(expression, scope).cpp;
@@ -827,7 +834,7 @@ class ProgramEmitter {
                 expression,
                 elements: () =>
                     object.elements.map((element) =>
-                        this.engineOperand(element.value, scope),
+                        this.engineOperand(element.value, scope, bindings),
                     ),
             };
         if (object.kind === "object") {
@@ -841,13 +848,46 @@ class ProgramEmitter {
                         (field) => field.name === name,
                     );
                     const value = object.fields[index];
-                    return value && this.engineOperand(value, scope);
+                    return value && this.engineOperand(value, scope, bindings);
                 },
             };
         }
         const spelled = this.spell(expression, scope);
         const handle = this.engineTypeOf(expression);
-        if (!handle) return { cpp: spelled.cpp, expression };
+        if (!handle)
+            return {
+                cpp: spelled.cpp,
+                expression,
+                // An array value read lane by lane: bound once, before the call.
+                ...(bindings && spelled.held === "value"
+                    ? {
+                          lanes: (
+                              count: number,
+                              check?: (size: string) => string,
+                          ) => {
+                              const tuple = this.temporary();
+                              bindings.push({
+                                  expression,
+                                  statements: [
+                                      `const bbl::ir::Value ${tuple} = ${spelled.cpp};`,
+                                      ...(check
+                                          ? [
+                                                check(
+                                                    `bbl::ir::tuple_size(${tuple})`,
+                                                ),
+                                            ]
+                                          : []),
+                                  ],
+                              });
+                              return Array.from(
+                                  { length: count },
+                                  (_, index) =>
+                                      `bbl::ir::tuple_number(${tuple}, ${index})`,
+                              );
+                          },
+                      }
+                    : {}),
+            };
         // The program's engine itself: its local where it is created, else its stored engine.
         const read = unview(expression);
         const engineLocal = this.engineProgram?.facts.engineLocal;
@@ -927,13 +967,14 @@ class ProgramEmitter {
         scope: Scope,
     ): Spelled {
         const node = expression.node;
+        const bindings: EngineBinding[] = [];
         const args = expression.arguments.map((argument) => {
             if (argument.spread)
                 refuseEngine(
                     argument.value.node,
                     "A spread argument of an engine operation is not spelled.",
                 );
-            return this.engineOperand(argument.value, scope);
+            return this.engineOperand(argument.value, scope, bindings);
         });
         const call = this.engine(node, scope).call(
             name,
@@ -946,7 +987,44 @@ class ProgramEmitter {
                 node,
                 `The engine operation ${name} is not spelled yet.`,
             );
-        return this.engineResult(call, "void");
+        if (bindings.length === 0) return this.engineResult(call, "void");
+        // The tuples read lane by lane run first, in source order: any other
+        // argument part that runs code would run after them.
+        const bound = new Set(bindings.map((binding) => binding.expression));
+        const runsCodeOutside = (value: IrExpression): boolean => {
+            if (bound.has(value)) return false;
+            const read = unview(value);
+            if (read.kind === "object")
+                return read.fields.some(runsCodeOutside);
+            if (read.kind === "array")
+                return read.elements.some((element) =>
+                    runsCodeOutside(element.value),
+                );
+            return hasEffects(value, this.accessorsDefined);
+        };
+        if (
+            expression.arguments.some((argument) =>
+                runsCodeOutside(argument.value),
+            )
+        )
+            refuseEngine(
+                node,
+                "An engine operation reading a tuple lane by lane beside arguments that run code is not spelled yet.",
+            );
+        const statements = [...bindings]
+            .sort(
+                (left, right) =>
+                    left.expression.node.getStart() -
+                    right.expression.node.getStart(),
+            )
+            .flatMap((binding) => binding.statements);
+        return this.engineResult(
+            {
+                ...call,
+                cpp: `[&]() { ${statements.join(" ")} return ${call.cpp}; }()`,
+            },
+            "void",
+        );
     }
 
     /** A store to a handle-held object's property, as a statement; undefined for another store. */
