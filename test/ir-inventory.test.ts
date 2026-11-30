@@ -1,23 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import ts from "typescript";
+import { createCompilerProgram } from "../src/compiler/program.js";
 import { functionOwner, functionOwnerName } from "../src/compiler/syntax.js";
 import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
 import { RefusalInventory } from "../src/ir/inventory.js";
-import { IrRefusal } from "../src/ir/refusal.js";
+import { IrRefusal, refusalOrigin } from "../src/ir/refusal.js";
 
 // Independent refusals of the frontend and of emission, each followed by
-// code that still lowers.
+// code that still lowers: constructs refused by design (a namespace, a
+// top-level `this`, `eval`, which no native program has), so coverage
+// growing elsewhere keeps them refused.
 const refusing = `namespace N { export const x = 1; }
 let total = 0;
 const t = this;
-function* count(): Generator<number> {
-    yield 1;
-    yield 2;
-}
-const pattern = /a+/;
+const evaluated: unknown = eval("1");
 total += 1;
-console.log(total, t, pattern);
+console.log(total, t, evaluated);
 `;
 
 function collected(source: string): IrRefusals {
@@ -43,14 +42,9 @@ test("collect mode reports every refused construct, past each, and yields no res
             ["a namespace", 1, "namespace N { export const x = 1; }"],
             ["`this` at a module's top level", 3, "const t = this;"],
             [
-                "A generator function is not spelled yet.",
+                "The library operation eval is not spelled yet.",
                 4,
-                "function* count(): Generator<number> {\n    yield 1;\n    yield 2;\n}",
-            ],
-            [
-                "A regular expression is not spelled yet.",
-                8,
-                "const pattern = /a+/;",
+                'const evaluated: unknown = eval("1");',
             ],
         ],
     );
@@ -96,8 +90,8 @@ class Derived extends base() {
 }
 const made = new Derived();
 const again = new Derived();
-const pattern = /a+/;
-console.log(made, again, pattern);
+const evaluated: unknown = eval("1");
+console.log(made, again, evaluated);
 `;
     const inventory = new RefusalInventory(".");
     const refused = collected(source);
@@ -118,7 +112,13 @@ console.log(made, again, pattern);
             ["language", 1, 1, 5],
         "a read of a binding a skipped unit declares": ["cascade", 2, 2, 0],
         "a class expression": ["language", 1, 1, 1],
-        "A regular expression is not spelled yet.": ["language", 1, 1, 1],
+        // `eval` is the default library's.
+        "The library operation eval is not spelled yet.": [
+            "engine/platform",
+            1,
+            1,
+            1,
+        ],
     });
     const extending = entry.refusals.findIndex(
         (each) => each.unit[0] === 2 && each.unit[1] === 4,
@@ -137,33 +137,31 @@ console.log(made, again, pattern);
 });
 
 test("groups the engine's refusals as engine and platform work, whatever their site", () => {
-    const refused =
-        collected(`import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
-
-async function later(): Promise<number> {
-    return 1;
-}
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    await registerScene(createSceneContext(engine));
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-void later();
-`);
+    // A test-only refusal of engine origin at a site naming no library
+    // declaration: the site alone would group it as language.
+    const { checker, sourceFile } = createCompilerProgram(
+        "function later(): number {\n    return 1;\n}\nlater();\n",
+        "ir-inventory-origin.ts",
+    );
+    const site = sourceFile.statements[0];
+    assert.ok(site);
+    const refusal = refusalOrigin(
+        "engine",
+        () => new IrRefusal(site, "an engine-origin test refusal", "test"),
+    );
     const inventory = new RefusalInventory(".");
-    inventory.add("ir-inventory.ts", refused);
-    const later = inventory
-        .report()
-        .classes.find(
-            (each) =>
-                each.construct ===
-                "An async function in an engine program is not spelled yet.",
-        );
-    assert.ok(later);
-    assert.equal(later.group, "engine/platform");
-    assert.equal(later.first[0]?.line, 3);
+    inventory.add(
+        "ir-inventory-origin.ts",
+        new IrRefusals(
+            { value: undefined, refusals: [{ refusal, unit: site }] },
+            checker,
+            [sourceFile],
+        ),
+    );
+    assert.deepEqual(
+        inventory
+            .report()
+            .classes.map((each) => [each.construct, each.group, each.weight]),
+        [["an engine-origin test refusal", "engine/platform", 3]],
+    );
 });

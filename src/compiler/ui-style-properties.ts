@@ -306,6 +306,34 @@ export function rewrittenUiStyleValue(property: string, value: string): string {
     return canonicalUiTransformOrigin(value);
 }
 
+/**
+ * A CSSOM property name as `setProperty` and its kin take it: a custom
+ * property exactly, any other ASCII-insensitively (lower-cased).
+ */
+export function cssPropertyName(name: string): string {
+    return name.startsWith("--")
+        ? name
+        : name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+}
+
+/** `style.removeProperty(property)` (native CSS spelling, as C++): its old value. */
+export function uiRemoveStylePropertyCpp(
+    engine: string,
+    element: string,
+    property: string,
+): string {
+    return `bbl::ui_remove_style_property(${engine}, ${element}, ${property})`;
+}
+
+/** `style.getPropertyValue(property)` (native CSS spelling, as C++). */
+export function uiGetStylePropertyCpp(
+    engine: string,
+    element: string,
+    property: string,
+): string {
+    return `bbl::ui_get_style_property(${engine}, ${element}, ${property})`;
+}
+
 /** A style write: `property` (native CSS spelling, as C++) set to `value`. */
 export function uiSetStylePropertyCpp(
     engine: string,

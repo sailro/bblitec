@@ -579,6 +579,72 @@ main().catch(console.error);
         );
 });
 
+test("reads a tuple-valued option lane by lane, the tuple evaluated once before the call", () => {
+    const source = (props: string) => `import {
+    addBillboardSpriteIndex, addBillboardSystemToScene, createEngine, createFacingBillboardSystem,
+    createSceneContext, loadSpriteAtlas, registerScene, startEngine,
+} from "babylon-lite";
+
+function tint(alpha: number): number[] {
+    return [1, 1, 1, alpha];
+}
+
+let frame = 0;
+function next(): number {
+    return frame++;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const atlas = await loadSpriteAtlas(engine, "sprites.png", { gridSize: [16, 16] });
+    const billboards = createFacingBillboardSystem(atlas, { capacity: 2 });
+    addBillboardSpriteIndex(billboards, ${props});
+    addBillboardSystemToScene(scene, billboards);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source("{ position: [0, 0, 0], sizeWorld: [1, 1], color: tint(0.5) }"),
+        { fileName: "lanes.ts" },
+    );
+    const call = cpp
+        .split("\n")
+        .map((line) => line.trim())
+        .find((line) => line.includes("bbl::add_billboard_sprite_index("));
+    assert.ok(call, cpp);
+    assert.match(
+        call,
+        /^static_cast<void>\(\[&\]\(\) \{ const bbl::ir::Value (t\d+) = f\d+_tint\(0\.5\); return bbl::add_billboard_sprite_index\(/,
+    );
+    const tuple = /const bbl::ir::Value (t\d+)/.exec(call)![1]!;
+    assert.ok(
+        call.includes(
+            `bbl::Vec4d{${[0, 1, 2, 3].map((lane) => `bbl::ir::tuple_number(${tuple}, ${lane})`).join(", ")}}`,
+        ),
+        call,
+    );
+    // The tuple runs first: beside another argument part that runs code, the call refuses.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "{ position: [0, 0, 0], sizeWorld: [1, 1], frame: next(), color: tint(0.5) }",
+                ),
+                { fileName: "lanes.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "An engine operation reading a tuple lane by lane beside arguments that run code is not spelled yet." &&
+            error.line === 21,
+    );
+});
+
 test("writes a shader uniform generation resolves to its slot, in order and in a loop", () => {
     const source = `import { createEngine, createSceneContext, createShaderMaterial, createSphere, addToScene, setShaderUniform, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {

@@ -126,7 +126,10 @@ export interface EngineOperand {
      * doubles, the operand evaluated once; undefined when it is not
      * array-valued.
      */
-    readonly lanes?: (count: number) => readonly string[] | undefined;
+    readonly lanes?: (
+        count: number,
+        check?: (size: string) => string,
+    ) => readonly string[] | undefined;
 }
 
 /** What an engine operation or read yields: its C++ and its handle kind, if it yields a handle. */
