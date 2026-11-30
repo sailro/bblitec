@@ -1648,6 +1648,18 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * The opt-in that reaches the pin's winding resolution through a
+     * dynamic import, awaited upstream because that import is: the awaited
+     * value is void.
+     */
+    enableMirroredMeshes: {
+        features: ["mesh:mirrored"],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) => `bbl::enable_mirrored_meshes(${scene})`,
+        synchronous: true,
+    },
+    /**
      * A mesh's thin-instance pool: its matrices either typed view the pin
      * retains unchanged, and their count; the pool is generation's record
      * (`recordThinInstanceMesh`).

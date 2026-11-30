@@ -1465,6 +1465,27 @@ main().catch(console.error);
     );
 });
 
+test("reaches enableMirroredMeshes through the operations table", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableMirroredMeshes, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine));
+    await enableMirroredMeshes(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "mirrored.ts" },
+    );
+    assert.match(cpp, /bbl::enable_mirrored_meshes\(\w+\)/);
+    assert.ok(manifest.features.includes("mesh:mirrored"));
+});
+
 test("reaches a mesh's thin-instance pool and its colors through the entry compiler's records", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableThinInstanceGpuCulling, registerScene, setThinInstanceColors, setThinInstances, startEngine } from "babylon-lite";
