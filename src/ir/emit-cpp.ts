@@ -3227,6 +3227,8 @@ class ProgramEmitter {
         const spelled = speller(
             {
                 name,
+                // Read as a value, the global is a function the program calls.
+                construct: false,
                 receiver: undefined,
                 arguments: Array.from({ length: arity }, (_, index) => ({
                     cpp: `bbl::ir::argument(arguments, ${index})`,
@@ -4406,6 +4408,7 @@ class ProgramEmitter {
                 return speller(
                     {
                         name,
+                        construct: ts.isNewExpression(node),
                         receiver: receiver
                             ? intrinsic(receiver, values[0]!, undefined)
                             : undefined,

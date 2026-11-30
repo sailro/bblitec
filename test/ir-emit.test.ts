@@ -1590,15 +1590,70 @@ try {
     );
 });
 
+test("dates keep their time value and UTC fields as JavaScript does", (t) => {
+    const source = `
+const epoch = new Date(5);
+const copy = new Date(epoch);
+console.log(epoch.getTime(), copy.getTime(), copy !== epoch, epoch instanceof Date, typeof epoch);
+console.log(JSON.stringify({ when: epoch, never: new Date(NaN) }));
+console.log(epoch, [new Date(NaN)]);
+console.log(+epoch, epoch.valueOf() < Date.now(), copy.setTime(8.64e15 + 1), copy.getTime());
+const shape: { getTime(): number; toISOString(): string } = epoch;
+console.log(shape.getTime(), shape.toISOString());
+try {
+    new Date(NaN).toISOString();
+} catch (error) {
+    console.log((error as Error).name);
+}
+const stamp = Date.now;
+console.log(stamp() > 1e12);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "dates.ts" });
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    // Local time is the platform's: its forms refuse at their site.
+    for (const [use, detail] of [
+        [
+            'new Date("2020-01-01")',
+            "A Date parsed from a string reads local time, which is not spelled yet.",
+        ],
+        [
+            "new Date(2020, 1)",
+            "A Date of calendar fields reads them in local time, which is not spelled yet.",
+        ],
+        [
+            "new Date(5).getFullYear()",
+            "The library operation Date.prototype.getFullYear is not spelled yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(`console.log(${use});`, {
+                    fileName: "local-dates.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/dates", cpp, {
+                expectedOutput: expected.stdout,
+            });
+        },
+    );
+});
+
 test("emission refuses what it does not spell at the IR node's site", () => {
     const source = `
 function* wait(): Generator<number> { yield 1; }
 const value = Math.cbrt(8);
-const later = new Date();
+const later = Date();
 `;
     const b = new IrBuilder("refusals", source);
     const later = b.local(b.entry, "later");
-    const date = b.nodes(ts.isNewExpression)[0]!;
+    const date = b.nodes(ts.isCallExpression)[1]!;
     b.entry.body.statements.push(
         b.declare(later, {
             ...b.intrinsic("Date", later.type, undefined),
@@ -1610,7 +1665,8 @@ const later = new Date();
         () => emitProgram(b.program(), storage),
         (error: unknown) =>
             error instanceof CompileError &&
-            error.detail === "The library operation Date is not spelled yet." &&
+            error.detail ===
+                "Date called without new is the local time as a string, which is not spelled yet." &&
             error.line === 4 &&
             error.column === 15,
     );

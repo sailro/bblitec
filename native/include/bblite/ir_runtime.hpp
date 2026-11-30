@@ -554,8 +554,13 @@ struct RegExpState {
     std::string flags;
 };
 
+/** A Date: its time value (`js::Date`), which the `js::date_*` helpers read and write. */
+struct DateState {
+    js::Date date;
+};
+
 using Internal = std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer,
-                              IteratorState, js::Promise<Value>, RegExpState>;
+                              IteratorState, js::Promise<Value>, RegExpState, DateState>;
 
 namespace detail {
 /** A typed array's elements, where `internal` holds a typed array. */
@@ -833,8 +838,13 @@ template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const cha
                 return js::number_from_string(held);
             else if constexpr (std::is_same_v<Held, BigInt>)
                 throw js::NamedError("TypeError", "Cannot convert a BigInt value to a number");
-            else
+            else {
+                // A Date's number is its time value (`valueOf`).
+                if constexpr (std::is_same_v<Held, ObjectRef>)
+                    if (const auto* date = std::get_if<DateState>(&held->internal))
+                        return *date->date;
                 return js::number_from_string(to_string(value));
+            }
         },
         value.storage());
 }
@@ -882,6 +892,9 @@ namespace detail {
                 }
                 if (const auto* regexp = std::get_if<RegExpState>(&held->internal))
                     return "/" + regexp->source + "/" + regexp->flags;
+                if (std::holds_alternative<DateState>(held->internal))
+                    throw Unsupported("A Date's string form is in local time, which this runtime "
+                                      "does not represent.");
                 return "[object Object]";
             } else if constexpr (std::is_same_v<Held, EngineObject>)
                 return "[object Object]";
@@ -1734,6 +1747,15 @@ namespace detail {
 [[nodiscard]] inline Value construct_array_buffer(Array<Value> arguments);
 [[nodiscard]] inline Value construct_regexp(Array<Value> arguments);
 [[nodiscard]] inline Value regexp_test_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value construct_date(Array<Value> arguments);
+[[nodiscard]] inline Value date_time_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value date_set_time_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value date_iso_string_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value date_json_method(const Value& self, Array<Value> arguments);
+template <js::DateField Field>
+[[nodiscard]] Value date_get_utc_method(const Value& self, Array<Value> arguments);
+template <js::DateField Field, std::size_t Arity>
+[[nodiscard]] Value date_set_utc_method(const Value& self, Array<Value> arguments);
 template <typename T> [[nodiscard]] Value construct_typed(Array<Value> arguments);
 /** `Float32Array.from(values, map)` and `Float32Array.of(...values)` on the class's value. */
 template <typename T>
@@ -1804,6 +1826,33 @@ inline const Class array_buffer_class{
     "ArrayBuffer", nullptr, {}, {}, &detail::construct_array_buffer, {}};
 inline const Class regexp_class{
     "RegExp", nullptr, {{"test", &detail::regexp_test_method}}, {}, &detail::construct_regexp, {}};
+/** Date: its time value and its UTC fields; local time is the platform's, which this runtime is not. */
+inline const Class date_class{
+    "Date",
+    nullptr,
+    {{"getTime", &detail::date_time_method},
+     {"valueOf", &detail::date_time_method},
+     {"setTime", &detail::date_set_time_method},
+     {"toISOString", &detail::date_iso_string_method},
+     {"toJSON", &detail::date_json_method},
+     {"getUTCFullYear", &detail::date_get_utc_method<js::DateField::year>},
+     {"getUTCMonth", &detail::date_get_utc_method<js::DateField::month>},
+     {"getUTCDate", &detail::date_get_utc_method<js::DateField::date>},
+     {"getUTCDay", &detail::date_get_utc_method<js::DateField::weekday>},
+     {"getUTCHours", &detail::date_get_utc_method<js::DateField::hours>},
+     {"getUTCMinutes", &detail::date_get_utc_method<js::DateField::minutes>},
+     {"getUTCSeconds", &detail::date_get_utc_method<js::DateField::seconds>},
+     {"getUTCMilliseconds", &detail::date_get_utc_method<js::DateField::milliseconds>},
+     {"setUTCFullYear", &detail::date_set_utc_method<js::DateField::year, 3>},
+     {"setUTCMonth", &detail::date_set_utc_method<js::DateField::month, 2>},
+     {"setUTCDate", &detail::date_set_utc_method<js::DateField::date, 1>},
+     {"setUTCHours", &detail::date_set_utc_method<js::DateField::hours, 4>},
+     {"setUTCMinutes", &detail::date_set_utc_method<js::DateField::minutes, 3>},
+     {"setUTCSeconds", &detail::date_set_utc_method<js::DateField::seconds, 2>},
+     {"setUTCMilliseconds", &detail::date_set_utc_method<js::DateField::milliseconds, 1>}},
+    {},
+    &detail::construct_date,
+    {}};
 
 namespace detail {
 /** A typed array class's table, by its element type. */
@@ -2416,6 +2465,93 @@ inline Value construct_array_buffer(Array<Value> arguments) {
 [[nodiscard]] inline bool regexp_test(const Value& regexp, const std::string& text) {
     return detail::regexp_of(regexp, "test").regexp.test(text);
 }
+
+// ── Date ─────────────────────────────────────────────────────────────
+
+/** A Date of a time value, clipped (`new Date(milliseconds)`). */
+[[nodiscard]] inline Value make_date(double milliseconds) {
+    return detail::make_builtin(date_class, DateState{js::make_date(milliseconds)});
+}
+
+/** The time value of the Date `value` is; a TypeError for another value. */
+[[nodiscard]] inline const js::Date& date_of(const Value& value) {
+    if (const auto* state = detail::internal_of<DateState>(value))
+        return state->date;
+    throw js::NamedError("TypeError", "this is not a Date object.");
+}
+
+/**
+ * `new Date(value)`: a Date's time value, else the value as a number; a
+ * string is parsed in local time, which this runtime does not represent.
+ */
+[[nodiscard]] inline Value new_date(const Value& value) {
+    if (const auto* state = detail::internal_of<DateState>(value))
+        return make_date(*state->date);
+    if (value.is<std::string>())
+        throw Unsupported("A Date parsed from a string reads local time, which this runtime does "
+                          "not represent.");
+    return make_date(to_number(value));
+}
+
+/** `date.getTime()` and `date.valueOf()`. */
+[[nodiscard]] inline double date_time(const Value& date) { return *date_of(date); }
+
+/** `date.setTime(milliseconds)`: stores and returns the clipped time value. */
+inline double date_set_time(const Value& date, double milliseconds) {
+    const js::Date& time = date_of(date);
+    return *time = js::date_time_clip(milliseconds);
+}
+
+/** `date.toISOString()`: a RangeError for an invalid date. */
+[[nodiscard]] inline std::string date_iso_string(const Value& date) {
+    const js::Date& time = date_of(date);
+    if (!std::isfinite(*time))
+        throw js::NamedError("RangeError", "Invalid time value");
+    return js::date_iso_string(time);
+}
+
+namespace detail {
+inline Value construct_date(Array<Value> arguments) {
+    if (arguments.size() > 1)
+        throw Unsupported("A Date of calendar fields reads them in local time, which this "
+                          "runtime does not represent.");
+    return arguments.empty() ? make_date(js::epoch_milliseconds()) : new_date(arguments[0]);
+}
+inline Value date_time_method(const Value& self, Array<Value>) { return Value(date_time(self)); }
+inline Value date_set_time_method(const Value& self, Array<Value> arguments) {
+    const js::Date& time = date_of(self);
+    return Value(*time = js::date_time_clip(to_number(argument(arguments, 0))));
+}
+inline Value date_iso_string_method(const Value& self, Array<Value>) {
+    return Value(date_iso_string(self));
+}
+/** `date.toJSON()`: its ISO form, null for an invalid date. */
+inline Value date_json_method(const Value& self, Array<Value>) {
+    return std::isfinite(date_time(self)) ? Value(date_iso_string(self)) : Value(Null{});
+}
+template <js::DateField Field> Value date_get_utc_method(const Value& self, Array<Value>) {
+    return Value(js::date_utc_field(date_of(self), Field));
+}
+/** A `setUTC<Field>` called dynamically: up to `Arity` fields, a missing first one NaN. */
+template <js::DateField Field, std::size_t Arity>
+Value date_set_utc_method(const Value& self, Array<Value> arguments) {
+    const js::Date& date = date_of(self);
+    const std::size_t count = std::clamp<std::size_t>(arguments.size(), 1, Arity);
+    double fields[4] = {};
+    for (std::size_t index = 0; index < count; ++index)
+        fields[index] = to_number(argument(arguments, index));
+    switch (count) {
+    case 1:
+        return Value(js::date_set_utc(date, Field, {fields[0]}));
+    case 2:
+        return Value(js::date_set_utc(date, Field, {fields[0], fields[1]}));
+    case 3:
+        return Value(js::date_set_utc(date, Field, {fields[0], fields[1], fields[2]}));
+    default:
+        return Value(js::date_set_utc(date, Field, {fields[0], fields[1], fields[2], fields[3]}));
+    }
+}
+} // namespace detail
 
 /**
  * `text.replace(pattern, replacement)` and `replaceAll`: a RegExp or a
@@ -3607,6 +3743,12 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                     throw js::NamedError("TypeError", "Converting circular structure to JSON");
                 open.push_back(identity);
                 if constexpr (std::is_same_v<Held, ObjectRef>) {
+                    // A Date's JSON form is its `toJSON`.
+                    if (std::holds_alternative<DateState>(held->internal)) {
+                        open.pop_back();
+                        json_value(writer, date_json_method(value, {}), open);
+                        return;
+                    }
                     writer.begin_object();
                     if (const auto* numbers = detail::typed_numbers_of(held->internal))
                         for (std::size_t index = 0; index < typed_length(*numbers); ++index) {
@@ -4017,6 +4159,11 @@ namespace detail {
     const std::string name(object.shape->owner()->name);
     if (const auto* regexp = std::get_if<RegExpState>(&object.internal))
         return "/" + regexp->source + "/" + regexp->flags;
+    if (const auto* date = std::get_if<DateState>(&object.internal)) {
+        if (!own_keys(object).empty())
+            throw Unsupported("console.log of a Date with own properties is not represented.");
+        return std::isfinite(*date->date) ? js::date_iso_string(date->date) : "Invalid Date";
+    }
     const auto* collection = std::get_if<Collection>(&object.internal);
     const auto* numbers = detail::typed_numbers_of(object.internal);
     if (!collection && !numbers)
