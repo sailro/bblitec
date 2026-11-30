@@ -1370,7 +1370,7 @@ function surfaceCanvasLocals(
         return read.kind === "local" && surfaces.has(read.local);
     };
     const calls = directCalls(program);
-    for (let growing = surfaces.size > 0; growing; ) {
+    for (let growing = surfaces.size > 0; growing;) {
         growing = false;
         for (const [fn, list] of calls)
             fn.parameters.forEach((parameter, index) => {
@@ -1424,7 +1424,7 @@ function dropSurfaceParameters(
     // A call rebuilt here is not entered: a call to a dropping function in
     // its arguments is rebuilt by the next pass, each call once.
     const rebuilt = new Set<ts.Node>();
-    for (let changed = true; changed; ) {
+    for (let changed = true; changed;) {
         changed = false;
         for (const fn of program.functions)
             rewriteFunction(fn, (expression) => {

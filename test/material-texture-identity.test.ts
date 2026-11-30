@@ -384,7 +384,9 @@ int main() {
         `/Fo:${resolve(directory, "check.obj")}`,
     ]);
     assert.deepEqual(
-        execFileSync(executable, [], { encoding: "utf8" }).trim().split(/\r?\n/),
+        execFileSync(executable, [], { encoding: "utf8" })
+            .trim()
+            .split(/\r?\n/),
         [RENDER_TARGET_BUMP_REFUSAL, "1"],
     );
 });
