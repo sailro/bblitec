@@ -21,8 +21,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <concepts>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -32,6 +34,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -79,10 +82,76 @@ struct Hole {
     friend bool operator==(Hole, Hole) = default;
 };
 
+/**
+ * An engine object in a dynamic place (a mesh in an array, a WeakMap's key):
+ * its native handle, which is its identity, so values of one handle are one
+ * object (`===`, SameValueZero, collection keys). Its properties are the
+ * engine's, which emission spells through the engine: a dynamic access of
+ * one is `Unsupported` (`dynamic_engine_object`).
+ */
+class EngineObject {
+public:
+    template <typename T>
+    explicit EngineObject(T handle) : held_(std::make_shared<const Held<T>>(std::move(handle))) {}
+    /** Its handle, where it is one of a `T`. */
+    template <typename T> [[nodiscard]] const T* get_if() const {
+        const auto* held = dynamic_cast<const Held<T>*>(held_.get());
+        return held ? &held->handle : nullptr;
+    }
+    [[nodiscard]] std::size_t hash() const { return held_->hash(); }
+    [[nodiscard]] friend bool operator==(const EngineObject& left, const EngineObject& right) {
+        return left.held_->equals(*right.held_);
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const { held_->trace(visitor); }
+
+private:
+    struct Base {
+        virtual ~Base() = default;
+        [[nodiscard]] virtual bool equals(const Base& other) const = 0;
+        [[nodiscard]] virtual std::size_t hash() const = 0;
+        virtual void trace(const js::TraceVisitor& visitor) const = 0;
+    };
+    template <typename T> struct Held final : Base {
+        explicit Held(T value) : handle(std::move(value)) {
+            if constexpr (!std::equality_comparable<T>)
+                throw Unsupported("An engine object whose handle has no identity is held in a "
+                                  "dynamic place.");
+        }
+        T handle;
+        [[nodiscard]] bool equals(const Base& other) const override {
+            const auto* same = dynamic_cast<const Held*>(&other);
+            if constexpr (std::equality_comparable<T>)
+                return same && same->handle == handle;
+            else
+                return false;
+        }
+        [[nodiscard]] std::size_t hash() const override {
+            if constexpr (requires { std::hash<T>{}(handle); })
+                return std::hash<T>{}(handle);
+            else if constexpr (std::has_unique_object_representations_v<T>)
+                return std::hash<std::string_view>{}(std::string_view(
+                    reinterpret_cast<const char*>(std::addressof(handle)), sizeof(T)));
+            else
+                return typeid(T).hash_code();
+        }
+        void trace(const js::TraceVisitor& visitor) const override { visitor(handle); }
+    };
+    std::shared_ptr<const Base> held_;
+};
+
+namespace detail {
+/** A dynamic access of an engine object, whose properties emission spells through the engine. */
+[[noreturn]] inline void dynamic_engine_object(const char* access) {
+    throw Unsupported(std::string("An engine object's ") + access +
+                      " is not represented dynamically: emission spells its properties through "
+                      "the engine.");
+}
+} // namespace detail
+
 class Value {
 public:
     using Storage = std::variant<Undefined, Null, bool, double, std::string, BigInt, ObjectRef,
-                                 Array<Value>, Function, Hole>;
+                                 Array<Value>, Function, Hole, EngineObject>;
 
     Value() = default;
     explicit Value(Undefined) {}
@@ -99,6 +168,7 @@ public:
     }
     explicit Value(Array<Value> value) : storage_(std::move(value)) {}
     explicit Value(Hole) : storage_(Hole{}) {}
+    explicit Value(EngineObject value) : storage_(std::move(value)) {}
     explicit Value(Function value) {
         if (!value)
             throw std::logic_error("A function value without its function.");
@@ -333,6 +403,8 @@ struct KeyHash {
                     return std::hash<const void*>{}(held.identity());
                 else if constexpr (std::is_same_v<Held, Function>)
                     return std::hash<std::size_t>{}(held.identity());
+                else if constexpr (std::is_same_v<Held, EngineObject>)
+                    return held.hash();
                 else
                     return 4u + key.storage().index();
             },
@@ -375,7 +447,10 @@ struct Collection {
         return found == index.end() ? std::nullopt : std::optional<std::size_t>(found->second);
     }
     void put(const Value& key, Value value) {
-        if (weak() && !(key.is<ObjectRef>() || key.is<Array<Value>>() || key.is<Function>()))
+        // An engine object is an object too; its handle, its identity, has no
+        // lifetime a weak entry could follow, so its entry lasts with the collection.
+        if (weak() && !(key.is<ObjectRef>() || key.is<Array<Value>>() || key.is<Function>() ||
+                        key.is<EngineObject>()))
             throw js::NamedError("TypeError", kind == Kind::weak_map
                                                   ? "Invalid value used as weak map key"
                                                   : "Invalid value used in weak set");
@@ -611,7 +686,8 @@ namespace detail {
                 return "string";
             else if constexpr (std::is_same_v<Held, BigInt>)
                 return "bigint";
-            else if constexpr (std::is_same_v<Held, ObjectRef>)
+            else if constexpr (std::is_same_v<Held, ObjectRef> ||
+                               std::is_same_v<Held, EngineObject>)
                 return "object";
             else if constexpr (std::is_same_v<Held, Array<Value>>)
                 return "array";
@@ -690,6 +766,19 @@ template <typename T> [[nodiscard]] std::optional<T> present(const Value& value)
     return type_name(value);
 }
 
+/** An engine object held in a dynamic place: its handle boxed (`EngineObject`). */
+template <typename T> [[nodiscard]] Value box_engine(T handle) {
+    return Value(EngineObject(std::move(handle)));
+}
+
+/** The engine object a dynamic place holds, as its handle of a `T`; a TypeError for another value. */
+template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const char* kind) {
+    if (const auto* object = value.get_if<EngineObject>())
+        if (const auto* handle = object->get_if<T>())
+            return *handle;
+    throw js::NamedError("TypeError", type_of(value) + " is not " + kind);
+}
+
 [[nodiscard]] inline std::string to_string(const Value& value);
 
 /** ToNumber. */
@@ -758,7 +847,9 @@ namespace detail {
                         message ? to_string(held->slots[*message]) : "");
                 }
                 return "[object Object]";
-            } else if constexpr (std::is_same_v<Held, Array<Value>>)
+            } else if constexpr (std::is_same_v<Held, EngineObject>)
+                return "[object Object]";
+            else if constexpr (std::is_same_v<Held, Array<Value>>)
                 return array_join(held);
             else
                 throw Unsupported("A function's string form is its source text, which this runtime "
@@ -801,7 +892,8 @@ namespace detail {
 namespace detail {
 /** A ToPrimitive operand of `+` and the relational operators: objects read as strings. */
 [[nodiscard]] inline Value primitive(const Value& value) {
-    if (value.is<ObjectRef>() || value.is<Array<Value>>() || value.is<Function>())
+    if (value.is<ObjectRef>() || value.is<Array<Value>>() || value.is<Function>() ||
+        value.is<EngineObject>())
         return Value(to_string(value));
     return value;
 }
@@ -912,6 +1004,28 @@ template <typename Numbers, typename BigInts>
     if (!function)
         throw js::NamedError("TypeError", type_of(callee) + " is not a function");
     return (*function)(self, std::move(arguments));
+}
+
+/**
+ * A program's function value the engine calls back with `Args`, as values.
+ * It traces the function, so the callbacks holding it keep its closure alive.
+ */
+template <typename... Args> struct ProgramCallback {
+    Value function;
+    void operator()(Args... arguments) const {
+        static_cast<void>(call(function, Value(), Array<Value>{Value(arguments)...}));
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
+};
+
+/** A frame callback (`onBeforeRender`'s): called each frame with its delta in milliseconds. */
+[[nodiscard]] inline js::Callback<void(double)> frame_callback(Value function) {
+    return js::Callback<void(double)>(ProgramCallback<double>{std::move(function)});
+}
+
+/** A timer's task on the engine's queues: called with no argument. */
+[[nodiscard]] inline std::function<void()> task_callback(Value function) {
+    return ProgramCallback<>{std::move(function)};
 }
 
 /** The function value a read of a class method yields: one per method, so it keeps one identity. */
@@ -1172,6 +1286,8 @@ inline std::map<std::size_t, Value>& function_properties() {
             return detail::object_prototype_member(key);
         return Value();
     }
+    if (object.is<EngineObject>())
+        detail::dynamic_engine_object("property read");
     if (is_nullish(object))
         detail::nullish_property(object, key, "read");
     if (const auto* values = object.get_if<Array<Value>>()) {
@@ -1316,6 +1432,8 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
                              target.shape->is_dictionary() ? nullptr : &cache);
         return;
     }
+    if (object.is<EngineObject>())
+        detail::dynamic_engine_object("property write");
     if (is_nullish(object))
         detail::nullish_property(object, key, "set");
     if (const auto* values = object.get_if<Array<Value>>()) {
@@ -1423,6 +1541,8 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
         if (const Value* own = detail::function_own_properties(*function))
             if ((*own->get_if<ObjectRef>())->shape->find(name))
                 return true;
+    if (object.is<EngineObject>())
+        detail::dynamic_engine_object("`in` test");
     throw js::NamedError("TypeError", "Cannot use 'in' operator to search for '" + name + "' in " +
                                           to_string(object));
 }
@@ -2286,6 +2406,8 @@ own_keys(const Object& object);
 template <typename Visit>
 void each_own_property(const Value& source, std::initializer_list<std::string_view> excluded,
                        Visit visit) {
+    if (source.is<EngineObject>())
+        detail::dynamic_engine_object("own properties");
     const auto kept = [&](std::string_view key) {
         return std::find(excluded.begin(), excluded.end(), key) == excluded.end();
     };
@@ -2334,6 +2456,8 @@ inline void define_spread(const Value& object, const Value& source) {
  */
 inline bool remove(const Value& object, std::string_view key,
                    Strictness strictness = Strictness::strict) {
+    if (object.is<EngineObject>())
+        detail::dynamic_engine_object("property delete");
     if (const auto* reference = object.get_if<ObjectRef>()) {
         Object& target = **reference;
         if (const auto slot = target.shape->find(key)) {
@@ -3090,6 +3214,8 @@ own_keys(const Object& object) {
 
 /** `Object.keys`. */
 [[nodiscard]] inline Value object_keys(const Value& value) {
+    if (value.is<EngineObject>())
+        detail::dynamic_engine_object("keys");
     Array<Value> keys;
     if (const auto* reference = value.get_if<ObjectRef>()) {
         // A typed array's elements are its own index keys, before its properties.
@@ -3284,6 +3410,8 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                 writer.string(held);
             else if constexpr (std::is_same_v<Held, BigInt>)
                 throw js::NamedError("TypeError", "Do not know how to serialize a BigInt");
+            else if constexpr (std::is_same_v<Held, EngineObject>)
+                detail::dynamic_engine_object("JSON form");
             else if constexpr (std::is_same_v<Held, Undefined> || std::is_same_v<Held, Function> ||
                                std::is_same_v<Held, Hole>)
                 writer.null_value(); // An array slot; an object member is skipped before.
@@ -3616,6 +3744,8 @@ group_array_elements(const Inspection& context, std::vector<std::string> output,
 
 [[nodiscard]] inline std::string format_value(Inspection& context, const Value& value,
                                               std::size_t recurse_times) {
+    if (value.is<EngineObject>())
+        detail::dynamic_engine_object("printed form");
     if (const auto* text = value.get_if<std::string>())
         return format_string(*text, context);
     if (const auto* number = value.get_if<double>())

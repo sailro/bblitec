@@ -996,7 +996,7 @@ export function representationOf(
  * The engine object a type is: a pinned handle type, or a pinned interface
  * extending one (`ArcRotateCamera` is a `Camera`).
  */
-function engineHandleKind(type: ts.Type): HandleKind | undefined {
+export function engineHandleKind(type: ts.Type): HandleKind | undefined {
     const own = pinnedHandleKind(type);
     if (own || !declaredIn(type.symbol, "babylon")) return own;
     // The handle kinds of the pinned types it extends, each the nearest.

@@ -2368,10 +2368,6 @@ export function emitPropertyAssignment(
         // over a different collection. What differs is the dirty signal: a
         // cloud's world matrix is re-derived per frame rather than cached,
         // so nothing has to be marked.
-        const record =
-            mesh.kind === "splat-mesh"
-                ? { collection: "splat_meshes", bumpsTransformVersion: false }
-                : { collection: "meshes", bumpsTransformVersion: true };
         if (mesh.kind === "splat-mesh") {
             // All three TRS lanes compose in `build_splat_world`, so a
             // component write is the same statement over a different lane.
@@ -2397,66 +2393,52 @@ export function emitPropertyAssignment(
                         "rotation and scaling.",
                 );
             }
-        } else {
-            context.expectKind(mesh, "mesh", left.expression.expression);
-        }
-        if (trsVector.meshSetter) {
-            const component = trsVector.components[axis];
-            if (!component) {
-                context.fail(
-                    left.name,
-                    `Unsupported rotationQuaternion axis '${left.name.text}'.`,
-                );
-            }
+            const component = trsVector.components[axis]!;
             const engine = context.requireEngine(mesh, expression);
-            const current = `${recordAt(`${engine}.meshes`, mesh.cpp)}.${trsVector.nativeField}.${component}`;
-            const replacement = numericFieldValue(
-                context,
-                current,
-                operator,
-                expression.right,
-                trsVector.precision,
-            );
             context.emit({
                 kind: "expression",
-                code:
-                    `bbl::${trsVector.meshSetter}(${engine}, ${mesh.cpp}, ${trsVector.cppType}{` +
-                    trsVector.components
-                        .map((lane) =>
-                            lane === component
-                                ? replacement
-                                : `${recordAt(`${engine}.meshes`, mesh.cpp)}.${trsVector.nativeField}.${lane}`,
-                        )
-                        .join(", ") +
-                    `}, false);`,
+                code: `${numericFieldStore(
+                    context,
+                    `${recordAt(`${engine}.splat_meshes`, mesh.cpp)}.${trsVector.nativeField}.${component}`,
+                    operator,
+                    expression.right,
+                    "float",
+                )};`,
             });
             return;
         }
-        const component = trsVector.components[axis]!;
+        context.expectKind(mesh, "mesh", left.expression.expression);
         const engine = context.requireEngine(mesh, expression);
         // A mesh's translation is kept at the pin's own width, so the
         // component spelling writes it there too: narrowing here and
         // widening back into the field would round a large-world
         // coordinate to the float32 grid, which is the whole reason the
         // field is a double.
-        context.emit({
-            kind: "expression",
-            code: `${numericFieldStore(
-                context,
-                `${recordAt(`${engine}.${record.collection}`, mesh.cpp)}.${trsVector.nativeField}.${component}`,
-                operator,
-                expression.right,
-                record.collection === "meshes" ? trsVector.precision : "float",
-            )};`,
-        });
-        // The world-matrix state's `markLocalDirty`: mark_mesh_dirty pushes
-        // it through the subtree the parent setter registered.
-        if (record.bumpsTransformVersion) {
-            context.emit({
-                kind: "expression",
-                code: `bbl::mark_mesh_dirty(${engine}, ${mesh.cpp});`,
-            });
-        }
+        const statements =
+            meshTransformComponentCpp(trsVector, engine, mesh.cpp, axis, {
+                replacement: (current) =>
+                    numericFieldValue(
+                        context,
+                        current,
+                        operator,
+                        expression.right,
+                        trsVector.precision,
+                    ),
+                store: (place) =>
+                    numericFieldStore(
+                        context,
+                        place,
+                        operator,
+                        expression.right,
+                        trsVector.precision,
+                    ),
+            }) ??
+            context.fail(
+                left.name,
+                `Unsupported ${left.expression.name.text} axis '${left.name.text}'.`,
+            );
+        for (const code of statements)
+            context.emit({ kind: "expression", code });
         return;
     }
 
@@ -2972,6 +2954,7 @@ import {
 } from "./material-plugin.js";
 import {
     isTrsVectorName,
+    meshTransformComponentCpp,
     sceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
 import { lightKindFacts } from "./types.js";

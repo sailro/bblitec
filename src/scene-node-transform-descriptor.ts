@@ -124,6 +124,45 @@ export function meshTransformSetCpp(
     ];
 }
 
+/**
+ * `mesh.<lane>.<component> op= value`: the statements writing one
+ * component (`axis`) of a mesh's lane. A lane with a mesh setter is
+ * written whole through it, the component's new value from its current
+ * place (`replacement`) and the others kept; another is a store at its
+ * place in the mesh record (`store`) and the world-matrix state's
+ * `markLocalDirty`. Undefined for an axis the lane has not.
+ */
+export function meshTransformComponentCpp(
+    transform: SceneNodeTransformDescriptor,
+    engine: string,
+    mesh: string,
+    axis: number,
+    value: {
+        readonly replacement: (current: string) => string;
+        readonly store: (place: string) => string;
+    },
+): string[] | undefined {
+    const component = transform.components[axis];
+    if (!component) return undefined;
+    const lane = `${recordAt(`${engine}.meshes`, mesh)}.${transform.nativeField}`;
+    if (transform.meshSetter)
+        return [
+            `bbl::${transform.meshSetter}(${engine}, ${mesh}, ${transform.cppType}{` +
+                transform.components
+                    .map((each) =>
+                        each === component
+                            ? value.replacement(`${lane}.${each}`)
+                            : `${lane}.${each}`,
+                    )
+                    .join(", ") +
+                `}, false);`,
+        ];
+    return [
+        `${value.store(`${lane}.${component}`)};`,
+        `bbl::mark_mesh_dirty(${engine}, ${mesh});`,
+    ];
+}
+
 export function isTrsVectorName(
     name: string,
 ): name is SceneNodeTransformDescriptor["sourceProperty"] {

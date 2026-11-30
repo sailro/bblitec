@@ -1,4 +1,5 @@
 import { domRectSnapshotCpp } from "./dom-rects.js";
+import { engineCancelCpp, engineIntervalCpp } from "./schedulers.js";
 import { domPointOrigin, domScreenCtm } from "./dom-geometry.js";
 import { compileWebPlatformCall } from "./web-platform.js";
 import { journaled } from "./emission-transaction.js";
@@ -662,7 +663,7 @@ export class PlatformCalls {
                 );
                 return {
                     kind: "number",
-                    cpp: `bbl::set_interval(${engine}, ${callback}, ${delay})`,
+                    cpp: engineIntervalCpp(engine, callback, delay),
                     impure: true,
                 };
             }
@@ -675,7 +676,7 @@ export class PlatformCalls {
                         this.context,
                         argumentAt(call, 0),
                         (identifier) =>
-                            `bbl::clear_interval(${engine}, ${identifier})`,
+                            engineCancelCpp("interval", engine, identifier),
                     ),
                 };
             }
@@ -688,7 +689,7 @@ export class PlatformCalls {
                         this.context,
                         argumentAt(call, 0),
                         (identifier) =>
-                            `bbl::clear_timeout(${engine}, ${identifier})`,
+                            engineCancelCpp("timeout", engine, identifier),
                     ),
                 };
             }

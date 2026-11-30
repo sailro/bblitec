@@ -251,6 +251,24 @@ function engineOriginated(options: EngineEmissionOptions): EngineEmission {
             engine(() => emission.read(object, name, node)),
         write: (object, name, value, node, operator) =>
             engine(() => emission.write(object, name, value, node, operator)),
+        vectorComponentWrite: (
+            object,
+            vector,
+            component,
+            value,
+            node,
+            operator,
+        ) =>
+            engine(() =>
+                emission.vectorComponentWrite(
+                    object,
+                    vector,
+                    component,
+                    value,
+                    node,
+                    operator,
+                ),
+            ),
         vectorSet: (object, vector, args, node) =>
             engine(() => emission.vectorSet(object, vector, args, node)),
     };

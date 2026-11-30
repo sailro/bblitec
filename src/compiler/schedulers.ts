@@ -69,3 +69,61 @@ export function cancelledSchedulerOf(
     const name = libraryGlobal(checker, callee);
     return name === undefined ? undefined : CANCELS.get(name);
 }
+
+/**
+ * How an engine runs `setTimeout(callback, delay)`, by the delay generation
+ * knows: a zero delay on the deferred queue the engine drains at the next
+ * frame boundary, another finite one of at least 0 on the conductor's
+ * one-shot timer queue (elapsed-time semantics, no timer thread). A delay
+ * known only at run time (`runTime`) is a realm's timer queue, which an
+ * engine has not; an invalid one refuses.
+ */
+export type EngineTimeout =
+    | { readonly kind: "deferred" }
+    | { readonly kind: "timer"; readonly delay: number }
+    | {
+          readonly kind: "refused";
+          readonly runTime: boolean;
+          readonly message: string;
+      };
+
+export function engineTimeout(delay: number | undefined): EngineTimeout {
+    if (delay === 0) return { kind: "deferred" };
+    if (delay !== undefined && Number.isFinite(delay) && delay >= 0)
+        return { kind: "timer", delay };
+    return {
+        kind: "refused",
+        runTime: delay === undefined,
+        message:
+            "setTimeout delay must be a generation-known finite non-negative number.",
+    };
+}
+
+/** An engine's `setTimeout` call: void on the deferred queue, the timer's id on the timer queue. */
+export function engineTimeoutCpp(
+    timeout: Exclude<EngineTimeout, { kind: "refused" }>,
+    engine: string,
+    callback: string,
+): string {
+    return timeout.kind === "deferred"
+        ? `bbl::defer_callback(${engine}, ${callback})`
+        : `bbl::set_timeout(${engine}, ${callback}, ${timeout.delay})`;
+}
+
+/** An engine's `setInterval(callback, period)`: the interval's id. */
+export function engineIntervalCpp(
+    engine: string,
+    callback: string,
+    period: string,
+): string {
+    return `bbl::set_interval(${engine}, ${callback}, ${period})`;
+}
+
+/** An engine's `clearTimeout(id)` or `clearInterval(id)`. */
+export function engineCancelCpp(
+    kind: "timeout" | "interval",
+    engine: string,
+    identifier: string,
+): string {
+    return `bbl::clear_${kind}(${engine}, ${identifier})`;
+}

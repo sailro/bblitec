@@ -982,12 +982,7 @@ export class EngineLifecycle {
                       ? `[remaining = ${frames}u]() mutable { return --remaining == 0; }`
                       : undefined;
             nested = [
-                resolved === undefined
-                    ? `${indent}bbl::defer_start_continuation(` +
-                      `${mark.engine}, ${captures}() {`
-                    : `${indent}bbl::defer_start_continuation_until(` +
-                      `${mark.engine}, ${resolved}, ` +
-                      `${captures}() {`,
+                `${indent}${startContinuationHead(mark.engine, captures, resolved)}`,
                 ...[...parts[part]!.lines, ...nested].map(
                     (line) => `${step}${line}`,
                 ),
@@ -1000,4 +995,21 @@ export class EngineLifecycle {
             );
         this.context.body.splice(index, 0, ...nested.map(verbatimEmission));
     }
+}
+
+/**
+ * The head of a run of statements the engine runs after its first frame
+ * (`bbl::defer_start_continuation`), or once `until` holds
+ * (`bbl::defer_start_continuation_until`): `startEngine` runs the frame
+ * loop, so what follows it in the source registers before it. The run and
+ * `});` follow the head.
+ */
+export function startContinuationHead(
+    engine: string,
+    captures: string,
+    until?: string,
+): string {
+    return until === undefined
+        ? `bbl::defer_start_continuation(${engine}, ${captures}() {`
+        : `bbl::defer_start_continuation_until(${engine}, ${until}, ${captures}() {`;
 }
