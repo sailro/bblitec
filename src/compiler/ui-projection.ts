@@ -1,5 +1,21 @@
 import { isUiTreeRead } from "./properties.js";
 import {
+    DEGRADED_UI_STYLE_PROPERTIES,
+    INERT_UI_STYLE_PROPERTIES,
+    PROJECTED_UI_STYLE_PROPERTIES,
+    UI_BACKGROUND_RESETS,
+    UI_LOWERED_STYLE_VALUES,
+    UI_SHORTHAND_RESETS,
+    auditsUiStyleValue,
+    canonicalUiTransformOrigin,
+    cssStylePropertyName,
+    isCustomStyleProperty,
+    nativeUiStyleProperty,
+    rewrittenUiStyleValue,
+    uiBackgroundShorthandCpp,
+    uiSetStylePropertyCpp,
+} from "./ui-style-properties.js";
+import {
     UI_IDL_ATTRIBUTES,
     UI_REFLECTED_ATTRIBUTES,
     type UiIdlAttribute,
@@ -114,7 +130,6 @@ import {
     isUiLayoutProperty,
     supportedUiLayoutValue,
     uiCssLength,
-    uiLogicalSpacingProperties,
 } from "../ui-layout.js";
 import {
     uiStyleSelectorCppKind,
@@ -1856,10 +1871,6 @@ export class UiProjection {
             : name.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
     }
 
-    private static isCustomStyleProperty(name: string): boolean {
-        return /^--[A-Za-z0-9_-]+$/.test(name) && !name.startsWith("--bbl-");
-    }
-
     public tryUiStaticString(expression: ts.Expression): string | undefined {
         try {
             return this.context.evaluator.compileStringLiteral(expression);
@@ -2361,159 +2372,6 @@ export class UiProjection {
     /** @unjournaled innerHTML sources whose closed domain is plain text (a pure analysis result). */
     private readonly uiPlainMarkupTexts = new Set<ts.Node>();
 
-    private static readonly PROJECTED_UI_STYLE_PROPERTIES =
-        new EmissionSet<string>([
-            ...uiLogicalSpacingProperties,
-            ...UI_SVG_PRESENTATION_PROPERTIES,
-            "accent-color",
-            "appearance",
-            "-webkit-appearance",
-            "aspect-ratio",
-            "align-content",
-            "align-items",
-            "align-self",
-            "animation",
-            "animation-delay",
-            "animation-duration",
-            "transition-duration",
-            "background",
-            "background-color",
-            "background-clip",
-            "background-image",
-            "background-size",
-            "background-position",
-            "background-repeat",
-            "background-origin",
-            "background-attachment",
-            "border",
-            "border-color",
-            "border-top",
-            "border-right",
-            "border-bottom",
-            "border-left",
-            "border-width",
-            "border-top-width",
-            "border-right-width",
-            "border-bottom-width",
-            "border-left-width",
-            "border-top-color",
-            "border-right-color",
-            "border-bottom-color",
-            "border-left-color",
-            "border-style",
-            "border-top-style",
-            "border-right-style",
-            "border-bottom-style",
-            "border-left-style",
-            "border-image",
-            ...UI_BORDER_IMAGE_LONGHANDS,
-            "border-radius",
-            "border-collapse",
-            "border-spacing",
-            "box-sizing",
-            "box-shadow",
-            "bottom",
-            "color",
-            "color-scheme",
-            "contain",
-            "clip",
-            "clip-path",
-            "clear",
-            "column-gap",
-            "cursor",
-            "display",
-            "-webkit-box-orient",
-            "-webkit-line-clamp",
-            "grid-template-columns",
-            "grid-template-areas",
-            "grid-area",
-            "grid-column",
-            "grid-row",
-            "grid-auto-columns",
-            "grid-auto-rows",
-            "grid-auto-flow",
-            "isolation",
-            "container-type",
-            "grid-template-rows",
-            "flex",
-            "flex-basis",
-            "flex-direction",
-            "flex-flow",
-            "flex-grow",
-            "flex-shrink",
-            "flex-wrap",
-            "filter",
-            "float",
-            "font",
-            "font-family",
-            "font-size",
-            "font-style",
-            "font-weight",
-            "gap",
-            "height",
-            "inset",
-            "justify-content",
-            "justify-items",
-            "justify-self",
-            "left",
-            "letter-spacing",
-            "line-height",
-            "margin",
-            "margin-bottom",
-            "margin-left",
-            "margin-right",
-            "margin-top",
-            "max-height",
-            "max-width",
-            "min-height",
-            "min-width",
-            "object-fit",
-            "opacity",
-            "order",
-            "overflow",
-            "overflow-x",
-            "overflow-y",
-            "overflow-wrap",
-            "overscroll-behavior",
-            "overscroll-behavior-x",
-            "overscroll-behavior-y",
-            "padding",
-            "padding-bottom",
-            "padding-left",
-            "padding-right",
-            "padding-top",
-            "pointer-events",
-            "place-items",
-            "position",
-            "right",
-            "row-gap",
-            "resize",
-            "scale",
-            "scrollbar-gutter",
-            "scrollbar-width",
-            "scrollbar-color",
-            "table-layout",
-            "text-align",
-            "text-decoration",
-            "text-shadow",
-            "text-transform",
-            "text-overflow",
-            "top",
-            "transform",
-            "transform-origin",
-            "transition",
-            "transition-delay",
-            "transition-duration",
-            "vertical-align",
-            "visibility",
-            "white-space",
-            "word-break",
-            "word-wrap",
-            "width",
-            "z-index",
-            "zoom",
-        ]);
-
     /**
      * Reached hints with no rendering semantics in the retained projection:
      * `will-change`/`touch-action`/`user-select` and proximity
@@ -2607,23 +2465,6 @@ export class UiProjection {
         `^${uiCssLength([...UiProjection.UI_STYLE_LENGTH_UNITS, "%"], "+-")}$`,
     );
 
-    private static readonly INERT_UI_STYLE_PROPERTIES = new EmissionSet<string>(
-        [
-            "-webkit-user-select",
-            "-webkit-tap-highlight-color",
-            "-webkit-touch-callout",
-            "-webkit-user-drag",
-            "image-rendering",
-            "list-style",
-            "list-style-type",
-            "scroll-snap-align",
-            "scroll-snap-type",
-            "touch-action",
-            "user-select",
-            "will-change",
-        ],
-    );
-
     /**
      * Whether strict admission passes `property: value` as an inert hint:
      * deferred mode then has nothing to defer for it.
@@ -2632,45 +2473,13 @@ export class UiProjection {
         property: string,
         value: string | undefined,
     ): boolean {
-        if (!UiProjection.INERT_UI_STYLE_PROPERTIES.has(property)) return false;
+        if (!INERT_UI_STYLE_PROPERTIES.has(property)) return false;
         const keywords = UiProjection.PRESENTATION_KEYWORDS.get(property);
         return (
             !keywords ||
             (value !== undefined &&
                 keywords.includes(value.trim().toLowerCase()))
         );
-    }
-
-    /**
-     * Reached properties the projection accepts WITHOUT a native rendering:
-     * box shadows need saved layer textures and inverse masks, unsupported
-     * backdrop functions have no projection, and RmlUi has no numeral
-     * variants. Each acceptance is recorded per scene in the
-     * `substituted-ui-runtime` fidelity adaptation.
-     */
-    private static readonly DEGRADED_UI_STYLE_PROPERTIES =
-        new EmissionSet<string>([
-            "-webkit-backdrop-filter",
-            "backdrop-filter",
-            "font-feature-settings",
-            "font-variant-numeric",
-        ]);
-
-    /**
-     * CSS admits two transform-origin keywords in either order; RmlUi's
-     * shorthand reads the horizontal one first.
-     */
-    private static readonly UI_TRANSFORM_ORIGIN_KEYWORDS =
-        /^\s*(left|center|right|top|bottom)\s+(left|center|right|top|bottom)(\s+[^\s]+)?\s*$/i;
-
-    private static canonicalUiTransformOrigin(value: string): string {
-        const keywords = UiProjection.UI_TRANSFORM_ORIGIN_KEYWORDS.exec(value);
-        if (!keywords) return value;
-        const [, first, second, depth] = keywords;
-        return /^(?:top|bottom)$/i.test(first!) ||
-            /^(?:left|right)$/i.test(second!)
-            ? `${second!} ${first!}${depth ?? ""}`
-            : value;
     }
 
     /**
@@ -2877,11 +2686,11 @@ export class UiProjection {
         const message =
             `Retained UI style property '${property}' is not lowered: ` +
             `${reason}. The projected surface is ` +
-            `${[...UiProjection.PROJECTED_UI_STYLE_PROPERTIES].join(", ")}; ` +
+            `${[...PROJECTED_UI_STYLE_PROPERTIES].join(", ")}; ` +
             "accepted with a recorded degradation: " +
-            `${[...UiProjection.DEGRADED_UI_STYLE_PROPERTIES].join(", ")}; ` +
+            `${[...DEGRADED_UI_STYLE_PROPERTIES].join(", ")}; ` +
             "accepted inert hints: " +
-            `${[...UiProjection.INERT_UI_STYLE_PROPERTIES].join(", ")}.`;
+            `${[...INERT_UI_STYLE_PROPERTIES].join(", ")}.`;
         if (site) this.context.fail(site, message);
         this.context.failAtFile(message);
     }
@@ -2954,7 +2763,7 @@ export class UiProjection {
                 .toLowerCase();
             if (property.length === 0) return;
             this.refuseUnresolvableMath(property, literalValue, site);
-            if (UiProjection.isCustomStyleProperty(property)) return;
+            if (isCustomStyleProperty(property)) return;
             if (
                 property === "contain" &&
                 !UiProjection.admitsUiContain(literalValue)
@@ -3114,7 +2923,7 @@ export class UiProjection {
             if (
                 property === "transform-origin" &&
                 !/^(?:(?:left|center|right|top|bottom)|(?:0|[+-]?\d+(?:\.\d+)?(?:px|em|rem|%))|(?:left|center|right|0|[+-]?\d+(?:\.\d+)?(?:px|em|rem|%))\s+(?:top|center|bottom|0|[+-]?\d+(?:\.\d+)?(?:px|em|rem|%))(?:\s+(?:0|[+-]?\d+(?:\.\d+)?(?:px|em|rem)))?)$/.test(
-                    UiProjection.canonicalUiTransformOrigin(literalValue),
+                    canonicalUiTransformOrigin(literalValue),
                 )
             ) {
                 this.uiStyleRefusal(
@@ -3316,7 +3125,7 @@ export class UiProjection {
                     property,
                     "only normal and the numeral variant features tnum, lnum, pnum and onum are accepted, with a recorded degradation",
                 );
-            if (UiProjection.DEGRADED_UI_STYLE_PROPERTIES.has(property)) {
+            if (DEGRADED_UI_STYLE_PROPERTIES.has(property)) {
                 this.uiDegradedStyleProperties.add(property);
                 return;
             }
@@ -3345,7 +3154,7 @@ export class UiProjection {
                 /^-?\d+(?:\.\d+)?px$/.test(literalValue)
             )
                 return;
-            if (UiProjection.INERT_UI_STYLE_PROPERTIES.has(property)) return;
+            if (INERT_UI_STYLE_PROPERTIES.has(property)) return;
             if (property === "filter" && !clipsGradientToText) {
                 if (!supportedUiFilter(declaration.slice(colon + 1))) {
                     this.uiStyleRefusal(
@@ -3456,7 +3265,7 @@ export class UiProjection {
             ) {
                 this.uiStyleRefusal(site, property, "expected auto or isolate");
             }
-            if (UiProjection.PROJECTED_UI_STYLE_PROPERTIES.has(property)) {
+            if (PROJECTED_UI_STYLE_PROPERTIES.has(property)) {
                 return;
             }
             this.uiStyleRefusal(
@@ -3473,15 +3282,15 @@ export class UiProjection {
      * runtime string.
      */
     public auditUiStylePropertyName(cssName: string, site: ts.Node): void {
-        cssName = UiProjection.cssStylePropertyName(cssName);
-        if (UiProjection.isCustomStyleProperty(cssName)) return;
-        if (UiProjection.DEGRADED_UI_STYLE_PROPERTIES.has(cssName)) {
+        cssName = cssStylePropertyName(cssName);
+        if (isCustomStyleProperty(cssName)) return;
+        if (DEGRADED_UI_STYLE_PROPERTIES.has(cssName)) {
             this.uiDegradedStyleProperties.add(cssName);
             return;
         }
         if (
-            UiProjection.INERT_UI_STYLE_PROPERTIES.has(cssName) ||
-            UiProjection.PROJECTED_UI_STYLE_PROPERTIES.has(cssName)
+            INERT_UI_STYLE_PROPERTIES.has(cssName) ||
+            PROJECTED_UI_STYLE_PROPERTIES.has(cssName)
         ) {
             return;
         }
@@ -3492,44 +3301,9 @@ export class UiProjection {
         );
     }
 
-    /** CSSStyleDeclaration camelCase to the CSS spelling consumed by RmlUi. */
-    public nativeUiStyleProperty(property: string): string {
-        const cssName = UiProjection.cssStylePropertyName(property);
-        if (cssName.startsWith("--")) return cssName;
-        if (cssName === "webkit-appearance" || cssName === "-webkit-appearance")
-            return "appearance";
-        return cssName === "background"
-            ? "background-color"
-            : cssName === "word-wrap"
-              ? "overflow-wrap"
-              : nativeUiImageProperty(cssName);
-    }
-
-    private static cssStylePropertyName(property: string): string {
-        if (property === "cssFloat") return "float";
-        const css = property.startsWith("--")
-            ? property
-            : property.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
-        return css.startsWith("webkit-") ? `-${css}` : css;
-    }
-
-    /** The `background` longhands besides the colour, at their initial values. */
-    private static readonly UI_BACKGROUND_RESETS: readonly (readonly [
-        string,
-        string,
-    ])[] = uiBackgroundLonghands();
-
-    private static readonly UI_SHORTHAND_RESETS: ReadonlyMap<
-        string,
-        readonly (readonly [string, string])[]
-    > = new Map([
-        ["background", UiProjection.UI_BACKGROUND_RESETS],
-        ["border", [["border-image", "none"]]],
-    ]);
-
     /** The longhands a shorthand resets, at their initial values. */
     private static uiShorthandResetStyle(property: string): string {
-        return (UiProjection.UI_SHORTHAND_RESETS.get(property) ?? [])
+        return (UI_SHORTHAND_RESETS.get(property) ?? [])
             .map(([name, value]) => `${name}:${value};`)
             .join("");
     }
@@ -3582,7 +3356,7 @@ export class UiProjection {
             return [...longhands];
         }
         return [
-            ...UiProjection.UI_BACKGROUND_RESETS.map(
+            ...UI_BACKGROUND_RESETS.map(
                 ([name, initial]) => [name, keyword ?? initial] as const,
             ),
             [
@@ -3649,35 +3423,18 @@ export class UiProjection {
                   );
     }
 
-    /** Properties whose values RmlUi reads in its own grammar. */
-    private static readonly UI_LOWERED_STYLE_VALUES = new EmissionSet([
-        "border-image",
-        ...UI_BORDER_IMAGE_LONGHANDS,
-        ...UI_BORDER_LINE_PROPERTIES,
-        "transform-origin",
-    ]);
-
     /** One property value in RmlUi's grammar, for declaration lists and style writes. */
     private lowerUiStyleValue(
         property: string,
         value: string,
         site?: ts.Node,
     ): string {
-        if (UI_BORDER_LINE_PROPERTIES.includes(property)) {
-            // RmlUi's border shorthands read width, style and color in that
-            // order and reset nothing they omit; spell every CSS value so.
-            const important = /\s*!important\s*$/i.exec(value);
-            const line = uiBorderLine(
-                important ? value.slice(0, important.index) : value,
-            );
-            return line === undefined
-                ? value
-                : line + (important ? " !important" : "");
-        }
+        if (UI_BORDER_LINE_PROPERTIES.includes(property))
+            return rewrittenUiStyleValue(property, value);
         return property === "border-image" ||
             UI_BORDER_IMAGE_LONGHANDS.has(property)
             ? this.lowerUiBorderImage(property, value, site)
-            : UiProjection.canonicalUiTransformOrigin(value);
+            : rewrittenUiStyleValue(property, value);
     }
 
     /** `border-image` or one of its longhands, its raster source packaged. */
@@ -3768,9 +3525,7 @@ export class UiProjection {
             const colon = declaration.indexOf(":");
             authoredDeclarations.push(
                 colon >= 0 &&
-                    UiProjection.isCustomStyleProperty(
-                        declaration.slice(0, colon).trim(),
-                    )
+                    isCustomStyleProperty(declaration.slice(0, colon).trim())
                     ? `\u0002${customDeclarations.push(declaration) - 1}\u0002`
                     : declaration,
             );
@@ -3792,17 +3547,14 @@ export class UiProjection {
                     .slice(0, colon)
                     .trim()
                     .toLowerCase();
-                if (
-                    colon >= 0 &&
-                    UiProjection.INERT_UI_STYLE_PROPERTIES.has(property)
-                )
+                if (colon >= 0 && INERT_UI_STYLE_PROPERTIES.has(property))
                     return;
                 let lowered = declaration;
                 if (colon >= 0 && property === "-webkit-appearance") {
                     lowered = `appearance:${declaration.slice(colon + 1)}`;
                 } else if (
                     colon >= 0 &&
-                    UiProjection.UI_LOWERED_STYLE_VALUES.has(property)
+                    UI_LOWERED_STYLE_VALUES.has(property)
                 ) {
                     lowered = `${property}:${this.lowerUiStyleValue(property, declaration.slice(colon + 1), site)}`;
                 } else if (colon >= 0 && isUiLayoutProperty(property)) {
@@ -7333,7 +7085,7 @@ export class UiProjection {
         knownValue?: Value,
         important = false,
     ): void {
-        const nativeProperty = this.nativeUiStyleProperty(property);
+        const nativeProperty = nativeUiStyleProperty(property);
         const knownString = knownValue
             ? knownValue.staticString
             : this.tryUiStaticString(valueExpression);
@@ -7371,22 +7123,7 @@ export class UiProjection {
             "style_receiver",
         );
         const engine = this.context.requireEngine(styleElement, site);
-        if (
-            [
-                "filter",
-                "overflow-wrap",
-                "word-break",
-                "transform-origin",
-                "transition",
-                "animation",
-                "animation-duration",
-                "transition-duration",
-                "grid-area",
-                "grid-template-areas",
-                "clip-path",
-            ].includes(nativeProperty) ||
-            isUiLayoutProperty(nativeProperty)
-        ) {
+        if (auditsUiStyleValue(nativeProperty)) {
             const value = knownString;
             if (value !== undefined && value !== "")
                 this.auditUiStyleDeclarations(
@@ -7404,7 +7141,7 @@ export class UiProjection {
                       site,
                       "UI border-image requires a generation-known string.",
                   ))
-                : UiProjection.UI_LOWERED_STYLE_VALUES.has(nativeProperty)
+                : UI_LOWERED_STYLE_VALUES.has(nativeProperty)
                   ? knownString
                   : undefined;
         const styleValue =
@@ -7432,7 +7169,7 @@ export class UiProjection {
         }
         // A shorthand resets the longhands it omits, once its value is
         // evaluated, before it sets the ones it names.
-        const resets = UiProjection.UI_SHORTHAND_RESETS.get(property) ?? [];
+        const resets = UI_SHORTHAND_RESETS.get(property) ?? [];
         let written = styleValue;
         if (
             resets.length > 0 &&
@@ -7450,14 +7187,12 @@ export class UiProjection {
         for (const [name, value] of resets) {
             this.context.emit({
                 kind: "expression",
-                code: `bbl::ui_set_style_property(${engine}, ${styleElement.cpp}, ${this.context.cppString(this.nativeUiStyleProperty(name))}, ${this.context.cppString(value)});`,
+                code: `${uiSetStylePropertyCpp(engine, styleElement.cpp, this.context.cppString(nativeUiStyleProperty(name)), this.context.cppString(value))};`,
             });
         }
         this.context.emit({
             kind: "expression",
-            code:
-                `bbl::${important ? "ui_set_important_style_property" : "ui_set_style_property"}(${engine}, ${styleElement.cpp}, ` +
-                `${this.context.cppString(nativeProperty)}, ${written});`,
+            code: `${uiSetStylePropertyCpp(engine, styleElement.cpp, this.context.cppString(nativeProperty), written, important)};`,
         });
     }
 
@@ -7478,23 +7213,14 @@ export class UiProjection {
             known === undefined
                 ? pinCpp(this.context, value, "background", "const auto&")
                 : value;
-        const keywordOr = (initial: string): string =>
-            known === undefined
-                ? `bbl::ui_background_longhand(${shorthand}, ${this.context.cppString(initial)})`
-                : this.context.cppString(cssWideKeyword(known) ?? initial);
-        const declarations = UiProjection.UI_BACKGROUND_RESETS.map(
-            ([name, initial]) =>
-                [nativeUiImageProperty(name), keywordOr(initial)] as const,
-        );
-        for (const [name, cpp] of declarations)
-            this.context.emit({
-                kind: "expression",
-                code: `bbl::ui_set_style_property(${engine}, ${element}, ${this.context.cppString(name)}, ${cpp});`,
-            });
-        this.context.emit({
-            kind: "expression",
-            code: `bbl::ui_set_background(${engine}, ${element}, ${shorthand});`,
-        });
+        for (const code of uiBackgroundShorthandCpp(
+            engine,
+            element,
+            known,
+            shorthand,
+            (text) => this.context.cppString(text),
+        ))
+            this.context.emit({ kind: "expression", code: `${code};` });
     }
 
     public removeUiStyleProperty(
@@ -7502,7 +7228,7 @@ export class UiProjection {
         property: string,
         site: ts.Expression,
     ): Value {
-        const nativeProperty = this.nativeUiStyleProperty(property);
+        const nativeProperty = nativeUiStyleProperty(property);
         this.auditUiStylePropertyName(property, site);
         const engine = this.context.requireEngine(element, site);
         return {
