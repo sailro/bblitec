@@ -53,6 +53,7 @@ import {
 } from "./engine.js";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import { assetPathCpp } from "../compiler/assets.js";
+import { configureDecoderBase } from "../compiler/asset-decoders.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
 import {
     defaultTexture2DLoadSettings,
@@ -658,6 +659,15 @@ export function engineReach(
             case "createTexture2DFromPixels":
                 pixelsTexture(call);
                 return { kind: "texture", storage: "pixels" };
+            case "setDracoBaseUrl":
+            case "setMeshoptBaseUrl":
+                configureDecoderBase(
+                    assetRegistry,
+                    name,
+                    knownString(call, 0, name).url,
+                    call.node,
+                );
+                return undefined;
             case "setShaderUniform":
                 uniformSlotWrite(call, args[0]);
                 return undefined;

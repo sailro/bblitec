@@ -1246,6 +1246,21 @@ export const ENGINE_OPERATIONS = operations({
         result: "mesh",
         synchronous: true,
     },
+    /** The decoder files beside the URL become packaging inputs (`configureDecoderBase`): nothing is spelled. */
+    setDracoBaseUrl: {
+        features: [],
+        parameters: [{ kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        synchronous: true,
+    },
+    setMeshoptBaseUrl: {
+        features: [],
+        parameters: [{ kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        synchronous: true,
+    },
     /**
      * Its pixels are a scene module's zero-argument producer's, baked at
      * generation (the packaged asset's path), or a run-time Uint8Array;
