@@ -134,6 +134,20 @@ console.log(made, again, evaluated);
     );
     assert.deepEqual(entry.lines, { reached: 9, skipped: 7, lowered: 2 });
     assert.deepEqual(report.lines, entry.lines);
+    // The entry's first refusal blocks it: the one a compile stops at.
+    assert.deepEqual(
+        report.classes
+            .filter((each) => each.blocks > 0)
+            .map((each) => [each.construct, each.entries, each.blocks]),
+        [[entry.refusals[0]?.construct, 1, 1]],
+    );
+    // In throw mode, the compile stops at that refusal.
+    assert.throws(
+        () => compileIrSource(source, { fileName: "ir-inventory.ts" }),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.construct === entry.refusals[0]?.construct,
+    );
 });
 
 test("groups the engine's refusals as engine and platform work, whatever their site", () => {

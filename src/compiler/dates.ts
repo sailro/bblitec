@@ -168,29 +168,6 @@ const DATE_FIELDS: ReadonlyMap<string, string> = new EmissionMap([
     ["Milliseconds", "milliseconds"],
 ]);
 
-/**
- * A Date field getter: `getUTC<Field>` reads the time value as UTC, `get<Field>`
- * as local time in the host time zone, which the locale PAL resolves.
- */
-function compileDateFieldGetter(
-    lowerer: DataLowerer,
-    call: ts.CallExpression,
-    owner: Value,
-    method: string,
-): Value | undefined {
-    const utc = method.startsWith("getUTC");
-    const field = DATE_FIELDS.get(method.slice(utc ? 6 : 3));
-    if (!method.startsWith("get") || field === undefined) return undefined;
-    const context = lowerer.context;
-    context.expectArgumentCount(call, 0, 0);
-    if (!utc) context.reachFeature("data:locale", call);
-    return {
-        kind: "number",
-        cpp: `bbl::${utc ? "js::date_utc_field" : "pal::date_local_field"}(${owner.cpp}, bbl::js::DateField::${field})`,
-        dataType: { kind: "number" },
-    };
-}
-
 /** How many fields each `set<Field>`/`setUTC<Field>` setter takes, from its own on. */
 const DATE_SETTER_ARITY: ReadonlyMap<string, number> = new EmissionMap([
     ["FullYear", 3],
@@ -203,30 +180,83 @@ const DATE_SETTER_ARITY: ReadonlyMap<string, number> = new EmissionMap([
 ]);
 
 /**
- * A Date field setter: the fields from its own on, as many as it is
- * given, replace those of the time value read as UTC (`setUTC<Field>`) or
- * as local time (`set<Field>`); it stores and returns the new time value.
+ * A Date field method: a getter (`getUTC<Field>` reads the time value as
+ * UTC, `get<Field>` as local time in the host time zone, which the locale
+ * PAL resolves), or a setter taking up to `arity` fields from its own on,
+ * which replace those of the time value read the same way.
  */
-function compileDateFieldSetter(
+export interface DateFieldMethod {
+    readonly setter: boolean;
+    readonly utc: boolean;
+    readonly field: string;
+    readonly arity: number;
+}
+
+/** The Date method names `dateFieldMethod` classifies, a getter's and a setter's for each field. */
+export const DATE_FIELD_METHODS: readonly string[] = [...DATE_FIELDS.keys()]
+    .flatMap((name) => [
+        `get${name}`,
+        `getUTC${name}`,
+        `set${name}`,
+        `setUTC${name}`,
+    ])
+    .filter((method) => dateFieldMethod(method) !== undefined);
+
+/** `method` as a Date field getter or setter, or undefined for another method. */
+export function dateFieldMethod(method: string): DateFieldMethod | undefined {
+    const setter = method.startsWith("set");
+    if (!setter && !method.startsWith("get")) return undefined;
+    const utc = method.startsWith(setter ? "setUTC" : "getUTC");
+    const name = method.slice(utc ? 6 : 3);
+    const field = DATE_FIELDS.get(name);
+    const arity = setter ? DATE_SETTER_ARITY.get(name) : 0;
+    return field === undefined || arity === undefined
+        ? undefined
+        : { setter, utc, field, arity };
+}
+
+/**
+ * A Date field method's call on `date` (the C++ of a `bbl::js::Date`): a
+ * getter's read, or a setter's store of `fields` (numbers), which returns
+ * the new time value.
+ */
+export function dateFieldMethodCpp(
+    method: DateFieldMethod,
+    date: string,
+    fields: readonly string[],
+): string {
+    const field = `bbl::js::DateField::${method.field}`;
+    return method.setter
+        ? `bbl::${method.utc ? "js::date_set_utc" : "pal::date_set_local"}(${date}, ${field}, {${fields.join(", ")}})`
+        : `bbl::${method.utc ? "js::date_utc_field" : "pal::date_local_field"}(${date}, ${field})`;
+}
+
+/** A Date field getter or setter (`dateFieldMethod`). */
+function compileDateField(
     lowerer: DataLowerer,
     call: ts.CallExpression,
     owner: Value,
     method: string,
 ): Value | undefined {
-    const utc = method.startsWith("setUTC");
-    const name = method.slice(utc ? 6 : 3);
-    const field = DATE_FIELDS.get(name);
-    const arity = DATE_SETTER_ARITY.get(name);
-    if (!method.startsWith("set") || field === undefined || arity === undefined)
-        return undefined;
+    const spec = dateFieldMethod(method);
+    if (!spec) return undefined;
     const context = lowerer.context;
+    if (!spec.setter) {
+        context.expectArgumentCount(call, 0, 0);
+        if (!spec.utc) context.reachFeature("data:locale", call);
+        return {
+            kind: "number",
+            cpp: dateFieldMethodCpp(spec, owner.cpp, []),
+            dataType: { kind: "number" },
+        };
+    }
     if (call.arguments.some(ts.isSpreadElement))
         context.fail(
             call,
             `Date.${method} takes its fields as separate arguments.`,
         );
-    context.expectArgumentCount(call, 1, arity);
-    if (!utc) context.reachFeature("data:locale", call);
+    context.expectArgumentCount(call, 1, spec.arity);
+    if (!spec.utc) context.reachFeature("data:locale", call);
     const receiver = context.bindings.pinValueToTemporary(
         owner,
         "date_receiver",
@@ -236,7 +266,7 @@ function compileDateFieldSetter(
     );
     return {
         kind: "number",
-        cpp: `bbl::${utc ? "js::date_set_utc" : "pal::date_set_local"}(${receiver.cpp}, bbl::js::DateField::${field}, {${fields.join(", ")}})`,
+        cpp: dateFieldMethodCpp(spec, receiver.cpp, fields),
         dataType: { kind: "number" },
         impure: true,
     };
@@ -269,13 +299,22 @@ function dateFieldsCpp(
     lowerer: DataLowerer,
     args: readonly ts.Expression[],
 ): string {
+    return dateUtcArgumentsCpp(
+        args.map((argument) => lowerer.compileNumberArgument(argument, "")),
+    );
+}
+
+/**
+ * `bbl::js::date_utc`'s seven arguments from up to seven given fields (the
+ * C++ of numbers): a missing year is NaN, a missing month 0, a missing day
+ * 1 and a missing time field 0.
+ */
+export function dateUtcArgumentsCpp(fields: readonly string[]): string {
     const defaults = ["std::numeric_limits<double>::quiet_NaN()", "0.0", "1.0"];
-    return Array.from({ length: 7 }, (_, index) => {
-        const argument = args[index];
-        return argument
-            ? lowerer.compileNumberArgument(argument, "")
-            : (defaults[index] ?? "0.0");
-    }).join(", ");
+    return Array.from(
+        { length: 7 },
+        (_, index) => fields[index] ?? defaults[index] ?? "0.0",
+    ).join(", ");
 }
 
 export function compileDateMethod(
@@ -286,9 +325,7 @@ export function compileDateMethod(
 ): Value {
     const context = lowerer.context;
     context.reachJsData();
-    const field =
-        compileDateFieldGetter(lowerer, call, owner, method) ??
-        compileDateFieldSetter(lowerer, call, owner, method);
+    const field = compileDateField(lowerer, call, owner, method);
     if (field) return field;
     switch (method) {
         case "getTimezoneOffset":

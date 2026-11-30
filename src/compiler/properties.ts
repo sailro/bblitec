@@ -16,7 +16,11 @@
 // what they *do*, not in which field they name.
 import { readShaderMaterialFact } from "./shader-material-views.js";
 import { nativeUiStyleProperty } from "./ui-style-properties.js";
-import { uiDatasetAttribute, uiDatasetValueCpp } from "./ui-operations.js";
+import {
+    uiDatasetAttribute,
+    uiDatasetValueCpp,
+    uiDocumentRootCpp,
+} from "./ui-operations.js";
 import { EVENT_TYPE_MEMBER, foreignEventTypes } from "./dom-listeners.js";
 import { AbsentRecordProperties } from "./absent-record-properties.js";
 import { callbackFunction } from "./user-functions.js";
@@ -2926,7 +2930,7 @@ export class PropertyAccessLowerer {
                 cpp:
                     property === "activeElement"
                         ? `bbl::ui_active_element(${engine})`
-                        : `bbl::ui_document_root(${engine}, bbl::UiDocumentPart::${part})`,
+                        : uiDocumentRootCpp(engine, part),
                 engineCpp: engine,
                 dataType: { kind: "handle", handle: "ui-element" },
             };

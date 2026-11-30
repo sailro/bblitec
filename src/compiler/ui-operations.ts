@@ -125,6 +125,60 @@ export function uiDatasetValueCpp(
     return `bbl::ui_dataset_value(${engine}, ${element}, ${attribute})`;
 }
 
+/**
+ * `root.querySelector(selectors)` (`closest`: `element.closest`): the
+ * first element the selector list (`uiSelectorListCpp`) matches, or none.
+ * A document's root is `{}`.
+ */
+export function uiQueryElementCpp(
+    engine: string,
+    root: string,
+    selectors: string,
+    closest = false,
+): string {
+    return `bbl::ui_query_element(${engine}, ${root}, ${selectors}${closest ? ", bbl::UiQueryMode::Closest" : ""})`;
+}
+
+/** `root.querySelectorAll(selectors)`: every element the list matches. */
+export function uiQueryElementsCpp(
+    engine: string,
+    root: string,
+    selectors: string,
+): string {
+    return `bbl::ui_query_elements(${engine}, ${root}, ${selectors})`;
+}
+
+/** `element.matches(selectors)`. */
+export function uiMatchesElementCpp(
+    engine: string,
+    element: string,
+    selectors: string,
+): string {
+    return `bbl::ui_matches_element(${engine}, ${element}, ${selectors})`;
+}
+
+/** A document root: `document.documentElement` (`Html`), `head`, `body`. */
+export function uiDocumentRootCpp(
+    engine: string,
+    part: "Html" | "Head" | "Body",
+): string {
+    return `bbl::ui_document_root(${engine}, bbl::UiDocumentPart::${part})`;
+}
+
+/** `node.remove()`: out of its parent, if it has one. */
+export function uiRemoveCpp(engine: string, node: string): string {
+    return `bbl::ui_remove(${engine}, ${node})`;
+}
+
+/** `parent.removeChild(child)`. */
+export function uiRemoveChildCpp(
+    engine: string,
+    parent: string,
+    child: string,
+): string {
+    return `bbl::ui_remove_child(${engine}, ${parent}, ${child})`;
+}
+
 /** `document.getElementById(id)`: the element, or none. */
 export function uiFindElementByIdCpp(engine: string, id: string): string {
     return `bbl::ui_find_element_by_id(${engine}, ${id})`;

@@ -6,15 +6,30 @@
 // reached, lowered and skipped, time and memory) and <out>/inventory.md.
 // Usage, from the repository root after `npm run build`:
 //   node --max-old-space-size=16384 tools/ir-inventory.mjs [--out <dir>] [--root <dir>] [--previous <inventory.json>] <entry.ts>...
+//   node --max-old-space-size=16384 tools/ir-inventory.mjs --registry [--out <dir>] [--previous <inventory.json>]
 // `--out` defaults to artifacts/inventory; site files are named relative to
 // `--root` (default: the working directory); `--previous` adds each class's
-// and the lines' change since an earlier inventory. An entry the stages crash
-// on (anything but a refusal) is reported and makes the exit code 1.
+// and the lines' change since an earlier inventory. `--registry` takes every
+// registry scene instead, with its registry options the IR pipeline takes
+// (TAKEN_OPTIONS; the others, a host page's, are counted as not taken), and
+// ranks the classes by the scenes they block (the first refusal of each). An
+// entry the stages crash on (anything but a refusal) is reported and makes the
+// exit code 1.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { readAssetBytesSync } from "../dist/src/compiler/asset-bytes-sync.js";
-import { compileIrSource, IrRefusals } from "../dist/src/ir/compile.js";
+import {
+    compileIrSource,
+    IrRefusals,
+    TAKEN_OPTIONS,
+} from "../dist/src/ir/compile.js";
+import { pinnedLabPublicUrl } from "../dist/src/pinned-lab-public.js";
+import {
+    registrySceneCompileOptions,
+    sceneReferencePage,
+    scenes,
+} from "../dist/src/scene-registry.js";
 import { RefusalInventory } from "../dist/src/ir/inventory.js";
 
 const { values, positionals } = parseArgs({
@@ -22,12 +37,13 @@ const { values, positionals } = parseArgs({
         out: { type: "string", default: "artifacts/inventory" },
         root: { type: "string", default: "." },
         previous: { type: "string" },
+        registry: { type: "boolean", default: false },
     },
     allowPositionals: true,
 });
-if (positionals.length === 0)
+if ((positionals.length === 0) === !values.registry)
     throw new Error(
-        "Usage: node tools/ir-inventory.mjs [--out <dir>] [--root <dir>] <entry.ts>...",
+        "Usage: node tools/ir-inventory.mjs [--out <dir>] [--root <dir>] (<entry.ts>... | --registry)",
     );
 const out = resolve(values.out);
 /** @typedef {{ construct: string, group: string, occurrences: number, weight: number }} PreviousClass */
@@ -43,27 +59,79 @@ const before = new Map(
 );
 const inventory = new RefusalInventory(resolve(values.root));
 
-/** @typedef {{ entry: string, seconds: number, outcome: "refused" | "compiled" | "crashed", crash?: string }} EntryRun */
+/**
+ * An entry to compile: its name, its source file, the compile options it
+ * takes, and the registry options the IR pipeline does not take.
+ * @typedef {{ entry: string, file: string, options: () => import("../dist/src/compiler/types.js").CompileOptions, dropped: () => string[] }} Target
+ */
+/** @type {Target[]} */
+const targets = values.registry
+    ? scenes.map((scene) => {
+          const file = resolve(scene.source);
+          const registered = () =>
+              Object.entries(registrySceneCompileOptions(scene));
+          return {
+              entry: scene.id,
+              file,
+              // A page's public directory is its scene's, which the page
+              // options the IR does not take would carry; root-relative
+              // assets resolve on the lab's public URL, as `scene` compiles.
+              options: () => ({
+                  publicUrl: pinnedLabPublicUrl(),
+                  ...Object.fromEntries(
+                      registered().filter(([option]) =>
+                          TAKEN_OPTIONS.has(option),
+                      ),
+                  ),
+                  ...(sceneReferencePage(scene).publicDir === undefined
+                      ? {}
+                      : { publicDir: sceneReferencePage(scene).publicDir }),
+                  readAssetBytes: readAssetBytesSync,
+              }),
+              dropped: () =>
+                  registered()
+                      .filter(
+                          ([option, value]) =>
+                              value !== undefined && !TAKEN_OPTIONS.has(option),
+                      )
+                      .map(([option]) => option),
+          };
+      })
+    : positionals.map((path) => {
+          const file = resolve(path);
+          return {
+              entry: relative(resolve(values.root), file).replace(/\\/g, "/"),
+              file,
+              options: () => ({
+                  fileName: file,
+                  readAssetBytes: readAssetBytesSync,
+              }),
+              dropped: () => [],
+          };
+      });
+/** @typedef {{ entry: string, seconds: number, outcome: "refused" | "compiled" | "crashed", dropped: string[], crash?: string }} EntryRun */
 /** @type {EntryRun[]} */
 const runs = [];
 const started = performance.now();
-for (const path of positionals) {
-    const entry = resolve(path);
+for (const target of targets) {
     const entryStarted = performance.now();
     /** @type {EntryRun["outcome"]} */
     let outcome = "compiled";
     /** @type {string | undefined} */
     let crash;
+    /** @type {string[]} */
+    let dropped = [];
     try {
+        dropped = target.dropped();
         compileIrSource(
-            readFileSync(entry, "utf8"),
-            { fileName: entry, readAssetBytes: readAssetBytesSync },
+            readFileSync(target.file, "utf8"),
+            target.options(),
             "collect",
         );
     } catch (error) {
         if (error instanceof IrRefusals) {
             outcome = "refused";
-            inventory.add(entry, error);
+            inventory.add(target.entry, error);
         } else {
             outcome = "crashed";
             crash =
@@ -73,8 +141,14 @@ for (const path of positionals) {
         }
     }
     const seconds = (performance.now() - entryStarted) / 1000;
-    runs.push({ entry: path, seconds, outcome, ...(crash ? { crash } : {}) });
-    console.error(`${path}: ${outcome} in ${seconds.toFixed(1)} s`);
+    runs.push({
+        entry: target.entry,
+        seconds,
+        outcome,
+        dropped,
+        ...(crash ? { crash } : {}),
+    });
+    console.error(`${target.entry}: ${outcome} in ${seconds.toFixed(1)} s`);
 }
 
 const report = inventory.report();
@@ -137,12 +211,38 @@ function markdown() {
         group.weight += each.weight;
         groups.set(each.group, group);
     }
-    const ranked = report.classes.filter((each) => each.group !== "cascade");
+    // The registry's classes rank by the scenes they block; a program's by weight.
+    const ranked = report.classes
+        .filter((each) => each.group !== "cascade")
+        .sort((a, b) =>
+            values.registry
+                ? b.blocks - a.blocks ||
+                  b.entries - a.entries ||
+                  b.weight - a.weight
+                : 0,
+        );
+    /** @type {Map<string, number>} */
+    const dropped = new Map();
+    for (const run of runs)
+        for (const option of run.dropped)
+            dropped.set(option, (dropped.get(option) ?? 0) + 1);
+    const outcomes = ["compiled", "refused", "crashed"].map(
+        (outcome) =>
+            `${runs.filter((run) => run.outcome === outcome).length} ${outcome}`,
+    );
     return [
         "# IR refusal inventory",
         "",
-        `Entries: ${positionals.join(", ")}. ${measured.seconds.toFixed(0)} s, peak RSS ${measured.peakRssMiB.toFixed(0)} MiB.`,
+        values.registry
+            ? `Registry scenes: ${runs.length} (${outcomes.join(", ")}). ${measured.seconds.toFixed(0)} s, peak RSS ${measured.peakRssMiB.toFixed(0)} MiB.`
+            : `Entries: ${positionals.join(", ")}. ${measured.seconds.toFixed(0)} s, peak RSS ${measured.peakRssMiB.toFixed(0)} MiB.`,
         "",
+        ...(dropped.size > 0
+            ? [
+                  `Registry options the IR pipeline does not take, by scenes: ${[...dropped].map(([option, scenes]) => `${option} ${scenes}`).join(", ")}.`,
+                  "",
+              ]
+            : []),
         "| Lines | Reached | Lowered | Skipped |",
         "| --- | ---: | ---: | ---: |",
         `| All entries | ${count(report.lines.reached)} | ${count(report.lines.lowered)} | ${count(report.lines.skipped)} |`,
@@ -155,8 +255,7 @@ function markdown() {
         "| --- | --- | ---: | ---: | --- |",
         ...runs.map((run) => {
             const entry = report.entries.find(
-                (each) =>
-                    resolve(values.root, each.entry) === resolve(run.entry),
+                (each) => each.entry === run.entry,
             );
             const stopped = entry?.stopped;
             return `| ${cell(run.entry)} | ${run.outcome} | ${run.seconds.toFixed(1)} | ${entry?.refusals.length ?? 0} | ${stopped ? cell(`${stopped.file}:${stopped.line} ${stopped.message}`) : run.crash ? cell(run.crash.split("\n")[0] ?? "") : ""} |`;
@@ -169,26 +268,28 @@ function markdown() {
                 `| ${group} | ${tally.classes} | ${tally.occurrences} | ${tally.weight} |`,
         ),
         "",
-        "## Classes, ranked by weight",
+        values.registry
+            ? "## Classes, ranked by the entries they block"
+            : "## Classes, ranked by weight",
         "",
-        "Weight: lines of the units skipped for the class, cascades included, each line counted once.",
+        "Blocks: entries whose first refusal (where a compile stops) is the class. Weight: lines of the units skipped for the class, cascades included, each line counted once.",
         "",
         ...(previous
             ? [
                   `Changes since ${values.previous}: skipped lines ${delta(report.lines.skipped, previous.lines.skipped).slice(3)}.`,
                   "",
-                  "| # | Was | Construct | Group | Occurrences | Δ | Sites | Weight | Δ |",
-                  "| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+                  "| # | Was | Construct | Group | Blocks | Entries | Occurrences | Δ | Sites | Weight | Δ |",
+                  "| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
               ]
             : [
-                  "| # | Construct | Group | Occurrences | Sites | Weight |",
-                  "| ---: | --- | --- | ---: | ---: | ---: |",
+                  "| # | Construct | Group | Blocks | Entries | Occurrences | Sites | Weight |",
+                  "| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |",
               ]),
         ...ranked.map((each, index) => {
             const then = before.get(each.construct);
             return previous
-                ? `| ${index + 1} | ${then?.rank ?? ""} | ${cell(each.construct)} | ${each.group} | ${each.occurrences}${delta(each.occurrences, then?.occurrences)} | ${each.sites} | ${each.weight}${delta(each.weight, then?.weight)} |`
-                : `| ${index + 1} | ${cell(each.construct)} | ${each.group} | ${each.occurrences} | ${each.sites} | ${each.weight} |`;
+                ? `| ${index + 1} | ${then?.rank ?? ""} | ${cell(each.construct)} | ${each.group} | ${each.blocks} | ${each.entries} | ${each.occurrences}${delta(each.occurrences, then?.occurrences)} | ${each.sites} | ${each.weight}${delta(each.weight, then?.weight)} |`
+                : `| ${index + 1} | ${cell(each.construct)} | ${each.group} | ${each.blocks} | ${each.entries} | ${each.occurrences} | ${each.sites} | ${each.weight} |`;
         }),
         ...(previous
             ? [

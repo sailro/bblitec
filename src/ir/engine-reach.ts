@@ -1390,16 +1390,24 @@ export function engineReach(
                 propertyGroups = true;
             if (expression.kind === "closure")
                 referenced.add(expression.function);
-            if (expression.kind !== "call") return;
-            if (expression.callee.kind === "function")
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function"
+            )
                 callers.set(expression.callee.function, [
                     ...(callers.get(expression.callee.function) ?? []),
                     fn,
                 ]);
-            if (expression.callee.kind !== "intrinsic") return;
-            for (const feature of INTRINSIC_FEATURES.get(
-                expression.callee.name,
-            ) ?? [])
+            const name =
+                expression.kind === "call" &&
+                expression.callee.kind === "intrinsic"
+                    ? expression.callee.name
+                    : expression.kind === "global"
+                      ? expression.name
+                      : undefined;
+            for (const feature of (name !== undefined &&
+                INTRINSIC_FEATURES.get(name)) ||
+                [])
                 reachFeature(feature, expression.node);
         });
     /** Whether the program calls `fn` at one site, and takes it as a value nowhere. */

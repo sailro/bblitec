@@ -10,6 +10,12 @@ import {
     PERFORMANCE_MILLISECONDS_CPP,
 } from "../compiler/clocks.js";
 import { CANCELS, SCHEDULERS } from "../compiler/schedulers.js";
+import {
+    DATE_FIELD_METHODS,
+    dateFieldMethod,
+    dateFieldMethodCpp,
+    dateUtcArgumentsCpp,
+} from "../compiler/dates.js";
 import type { Feature } from "../compiler/types.js";
 import { CAPTION_ELEMENT_REFUSAL } from "../compiler/dom-lowerings.js";
 import {
@@ -19,10 +25,17 @@ import {
     uiClassCpp,
     uiClassNameRefusal,
     uiCreateElementCpp,
+    uiDocumentRootCpp,
     uiElementTagRefusal,
     uiFindElementByIdCpp,
+    uiMatchesElementCpp,
+    uiQueryElementCpp,
+    uiQueryElementsCpp,
+    uiRemoveChildCpp,
+    uiRemoveCpp,
     uiSetAttributeCpp,
 } from "../compiler/ui-operations.js";
+import { uiQuerySelectorList, uiSelectorListCpp } from "../ui-selector.js";
 import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
 import { regexpConstruction } from "../compiler/regexp-unicode.js";
 import {
@@ -67,6 +80,8 @@ export interface IntrinsicOperand {
 
 export interface IntrinsicCall {
     readonly name: string;
+    /** Whether the call is a construction (`new Date()`), not a call (`Date()`). */
+    readonly construct: boolean;
     readonly receiver: IntrinsicOperand | undefined;
     readonly arguments: readonly IntrinsicOperand[];
 }
@@ -98,6 +113,9 @@ type Speller = (
 ) => SpelledIntrinsic;
 
 const infinity = "std::numeric_limits<double>::infinity()";
+
+/** The console methods programs call, also as function values: each is erased. */
+const CONSOLE_METHODS = ["log", "error", "warn", "info", "debug"] as const;
 
 /** The arguments, none spread, between `min` and `max` of them. */
 function plainArguments(
@@ -427,7 +445,101 @@ function uiRows(): [string, Speller][] {
             held: "value",
         };
     };
+    // A query's literal selector list, as retained queries parse it.
+    const selectors = (
+        call: IntrinsicCall,
+        spelling: IntrinsicSpelling,
+    ): string => {
+        const [argument] = plainArguments(call, spelling, 1, 1);
+        const source = argument?.constant?.value;
+        const list = uiQuerySelectorList(
+            typeof source === "string"
+                ? source
+                : spelling.refuse(
+                      "A query selector generation does not know is not spelled yet.",
+                  ),
+        );
+        return "refusal" in list
+            ? spelling.refuse(list.refusal)
+            : uiSelectorListCpp(list, cppStringLiteral);
+    };
+    /** The first element a query matches under `root` (the document's `{}`), or null, held boxed. */
+    const query =
+        (root: "document" | "receiver", closest = false): Speller =>
+        (call, spelling) => ({
+            cpp: `bbl::ir::nullable_engine(${uiQueryElementCpp(
+                engine(spelling),
+                root === "document"
+                    ? "{}"
+                    : element(call.receiver, spelling, "A query's element"),
+                selectors(call, spelling),
+                closest,
+            )})`,
+            held: "value",
+        });
+    /** Every element a query matches under `root`, as an array of them boxed. */
+    const queryAll =
+        (root: "document" | "receiver"): Speller =>
+        (call, spelling) => ({
+            cpp: `bbl::ir::engine_array(${uiQueryElementsCpp(
+                engine(spelling),
+                root === "document"
+                    ? "{}"
+                    : element(call.receiver, spelling, "A query's element"),
+                selectors(call, spelling),
+            )})`,
+            held: "value",
+        });
     return [
+        ["document.querySelectorAll", queryAll("document")],
+        ["Document.prototype.querySelectorAll", queryAll("document")],
+        ["ParentNode.prototype.querySelectorAll", queryAll("receiver")],
+        [
+            "ChildNode.prototype.remove",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: uiRemoveCpp(
+                        engine(spelling),
+                        element(call.receiver, spelling, "A removed node"),
+                    ),
+                    held: "void",
+                };
+            },
+        ],
+        [
+            "Node.prototype.removeChild",
+            (call, spelling) => {
+                const [child] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: uiRemoveChildCpp(
+                        engine(spelling),
+                        element(
+                            call.receiver,
+                            spelling,
+                            "removeChild's parent",
+                        ),
+                        element(child, spelling, "A removed child"),
+                    ),
+                    held: "handle:ui-element",
+                };
+            },
+        ],
+        ["document.querySelector", query("document")],
+        ["Document.prototype.querySelector", query("document")],
+        ["ParentNode.prototype.querySelector", query("receiver")],
+        ["Element.prototype.closest", query("receiver", true)],
+        [
+            "Element.prototype.matches",
+            (call, spelling) => ({
+                cpp: uiMatchesElementCpp(
+                    engine(spelling),
+                    element(call.receiver, spelling, "A matched element"),
+                    selectors(call, spelling),
+                ),
+                held: "boolean",
+            }),
+        ],
         ["document.createElement", createElement],
         ["Document.prototype.createElement", createElement],
         ["document.getElementById", getElementById],
@@ -459,6 +571,13 @@ function uiRows(): [string, Speller][] {
                     "append's parent",
                 );
                 const native = engine(spelling);
+                // Spread nodes come as one array of values: each a string,
+                // a text node's, or an element, unboxed checked.
+                if (call.arguments.some((argument) => argument.spread))
+                    return {
+                        cpp: `[&](const bbl::UiElementHandle parent) { for (const auto& node : ${spelling.array(call.arguments)}) { if (const auto* text = node.get_if<std::string>()) ${uiAppendTextCpp(native, "parent", "*text")}; else static_cast<void>(${uiAppendChildCpp(native, "parent", 'bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")')}); } }(${parent})`,
+                        held: "void",
+                    };
                 const nodes = plainArguments(
                     call,
                     spelling,
@@ -596,14 +715,51 @@ function uiRows(): [string, Speller][] {
     ];
 }
 
+/**
+ * The library globals read as values that are the program's engine's
+ * document (`document.body`): each a retained UI element, spelled on the
+ * engine where it is read (`IntrinsicSpelling.engine`).
+ */
+export const IR_GLOBAL_VALUES: ReadonlyMap<
+    string,
+    (spelling: IntrinsicSpelling) => SpelledIntrinsic
+> = new Map(
+    (
+        [
+            ["document.documentElement", "Html"],
+            ["document.head", "Head"],
+            ["document.body", "Body"],
+        ] as const
+    ).map(([name, part]) => [
+        name,
+        (spelling: IntrinsicSpelling): SpelledIntrinsic => ({
+            cpp: uiDocumentRootCpp(
+                spelling.engine() ??
+                    spelling.refuse(
+                        "A DOM operation in a program without its engine is not spelled yet.",
+                    ),
+                part,
+            ),
+            held: "handle:ui-element",
+        }),
+    ]),
+);
+
 /** The features an intrinsic's native operations need, reached where it is called. */
 export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
     new Map(
-        uiRows().map(([name]): [string, readonly Feature[]] => [
-            name,
-            ["ui:rml"],
-        ]),
+        [...uiRows().map(([name]) => name), ...IR_GLOBAL_VALUES.keys()].map(
+            (name): [string, readonly Feature[]] => [name, ["ui:rml"]],
+        ),
     );
+
+/** Rows of window globals, under their names and as the window's members. */
+function windowed(rows: [string, Speller][]): [string, Speller][] {
+    return rows.flatMap(([name, speller]): [string, Speller][] => [
+        [name, speller],
+        [`window.${name}`, speller],
+    ]);
+}
 
 /** Promises, timers and the realm's end. */
 function promiseRows(): [string, Speller][] {
@@ -643,18 +799,33 @@ function promiseRows(): [string, Speller][] {
             "Promise.prototype.finally",
             dynamicFunction("promise_finally", 0, 1, "value", "value"),
         ],
-        // The schedulers and their cancels, by the names schedulers.ts owns.
-        ...[...SCHEDULERS].flatMap(([name, kind]): [string, Speller][] =>
-            kind === "timeout" || kind === "interval"
-                ? [[name, timer(kind === "interval")]]
-                : kind === "microtask"
-                  ? [[name, dynamicFunction("queue_microtask", 1, 1, "void")]]
-                  : [],
+        // The schedulers and their cancels, by the names schedulers.ts owns;
+        // they are the window's too (`window.setTimeout` is `setTimeout`).
+        ...windowed(
+            [...SCHEDULERS].flatMap(([name, kind]): [string, Speller][] =>
+                kind === "timeout" || kind === "interval"
+                    ? [[name, timer(kind === "interval")]]
+                    : kind === "microtask"
+                      ? [
+                            [
+                                name,
+                                dynamicFunction(
+                                    "queue_microtask",
+                                    1,
+                                    1,
+                                    "void",
+                                ),
+                            ],
+                        ]
+                      : [],
+            ),
         ),
-        ...[...CANCELS].flatMap(([name, kind]): [string, Speller][] =>
-            kind === "timeout" || kind === "interval"
-                ? [[name, dynamicFunction("clear_timer", 0, 1, "void")]]
-                : [],
+        ...windowed(
+            [...CANCELS].flatMap(([name, kind]): [string, Speller][] =>
+                kind === "timeout" || kind === "interval"
+                    ? [[name, dynamicFunction("clear_timer", 0, 1, "void")]]
+                    : [],
+            ),
         ),
         ["globalThis.close", dynamicFunction("close_realm", 0, 0, "void")],
     ];
@@ -728,6 +899,144 @@ export function regexpLiteralCpp(
     const construction = regexpConstruction(pattern, flags, site);
     if ("refusal" in construction) return spelling.refuse(construction.refusal);
     return `bbl::ir::make_regexp(${construction.cpp}, ${source}, ${cppStringLiteral(flags)})`;
+}
+
+/**
+ * Date: its time value and its UTC fields, by the entry compiler's rules
+ * (`dateFieldMethod`, `dateUtcArgumentsCpp`). Local time (a string form,
+ * calendar fields, `get<Field>`) is the platform's, which these rows do
+ * not reach.
+ */
+function dateRows(): [string, Speller][] {
+    const date = (call: IntrinsicCall, spelling: IntrinsicSpelling) =>
+        `bbl::ir::date_of(${receiver(call, spelling, "value")})`;
+    const fieldRows = DATE_FIELD_METHODS.flatMap(
+        (method): [string, Speller][] => {
+            const spec = dateFieldMethod(method);
+            if (!spec?.utc) return [];
+            return [
+                [
+                    `Date.prototype.${method}`,
+                    (call, spelling) => {
+                        const fields = plainArguments(
+                            call,
+                            spelling,
+                            spec.setter ? 1 : 0,
+                            spec.arity,
+                        ).map((field) => spelling.number(field));
+                        return {
+                            cpp: dateFieldMethodCpp(
+                                spec,
+                                date(call, spelling),
+                                fields,
+                            ),
+                            held: "number",
+                        };
+                    },
+                ],
+            ];
+        },
+    );
+    return [
+        [
+            "Date",
+            (call, spelling) => {
+                if (!call.construct)
+                    spelling.refuse(
+                        "Date called without new is the local time as a string, which is not spelled yet.",
+                    );
+                if (call.arguments.length > 1)
+                    spelling.refuse(
+                        "A Date of calendar fields reads them in local time, which is not spelled yet.",
+                    );
+                const [value] = plainArguments(call, spelling, 0, 1);
+                if (value?.held === "string")
+                    spelling.refuse(
+                        "A Date parsed from a string reads local time, which is not spelled yet.",
+                    );
+                return {
+                    cpp: !value
+                        ? `bbl::ir::make_date(${EPOCH_MILLISECONDS_CPP})`
+                        : value.held === "number"
+                          ? `bbl::ir::make_date(${value.cpp})`
+                          : `bbl::ir::new_date(${spelling.convert(value, "value")})`,
+                    held: "value",
+                };
+            },
+        ],
+        [
+            "Date.UTC",
+            (call, spelling) => ({
+                cpp: `bbl::js::date_utc(${dateUtcArgumentsCpp(
+                    plainArguments(call, spelling, 0, 7).map((field) =>
+                        spelling.number(field),
+                    ),
+                )})`,
+                held: "number",
+            }),
+        ],
+        ...["getTime", "valueOf"].map((method): [string, Speller] => [
+            `Date.prototype.${method}`,
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `bbl::ir::date_time(${receiver(call, spelling, "value")})`,
+                    held: "number",
+                };
+            },
+        ]),
+        [
+            "Date.prototype.setTime",
+            (call, spelling) => {
+                const [time] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::ir::date_set_time(${receiver(call, spelling, "value")}, ${spelling.number(time!)})`,
+                    held: "number",
+                };
+            },
+        ],
+        [
+            "Date.prototype.toISOString",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `bbl::ir::date_iso_string(${receiver(call, spelling, "value")})`,
+                    held: "string",
+                };
+            },
+        ],
+        ...fieldRows,
+    ];
+}
+
+/**
+ * An iterator's `next()` and a generator's `next()` and `return(value)`.
+ * A value `next(v)` passes in is evaluated and unread: a yield's value
+ * is not spelled.
+ */
+function iteratorRows(): [string, Speller][] {
+    const step = (call: IntrinsicCall, spelling: IntrinsicSpelling) => {
+        const [given] = plainArguments(call, spelling, 0, 1);
+        const next = `bbl::ir::iterator_step(${receiver(call, spelling, "value")})`;
+        return {
+            cpp: given ? `(static_cast<void>(${given.cpp}), ${next})` : next,
+            held: "value" as const,
+        };
+    };
+    return [
+        ["Iterator.prototype.next", step],
+        ["Generator.prototype.next", step],
+        [
+            "Generator.prototype.return",
+            (call, spelling) => {
+                const [value] = plainArguments(call, spelling, 0, 1);
+                return {
+                    cpp: `bbl::ir::generator_return(${receiver(call, spelling, "value")}, ${value ? spelling.convert(value, "value") : "bbl::ir::Value()"})`,
+                    held: "value",
+                };
+            },
+        ],
+    ];
 }
 
 /** Map, Set, WeakMap and WeakSet: their constructions and methods. */
@@ -919,20 +1228,15 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     Speller
 >([
     ...mathRows(),
-    [
-        "console.log",
+    // Browser instrumentation, which the entry compiler erases: the
+    // arguments run, and nothing is written (`console_erased`).
+    ...CONSOLE_METHODS.map((method): [string, Speller] => [
+        `console.${method}`,
         (call, spelling) => ({
-            cpp: `bbl::ir::console_log({${plainArguments(
-                call,
-                spelling,
-                0,
-                Number.POSITIVE_INFINITY,
-            )
-                .map((argument) => spelling.convert(argument, "value"))
-                .join(", ")}})`,
+            cpp: `bbl::ir::console_erased(${spelling.array(spreadableArguments(call, spelling, 0))})`,
             held: "void",
         }),
-    ],
+    ]),
     [
         "Array.prototype.push",
         (call, spelling) => ({
@@ -1466,6 +1770,8 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...uiRows(),
     ...collectionRows(),
     ...regexpRows(),
+    ...dateRows(),
+    ...iteratorRows(),
     ...typedArrayRows(),
     [
         "ArrayBuffer",
@@ -1496,27 +1802,34 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
 ]);
 /**
  * The library globals a program reads as function values, each the row of
- * `IR_INTRINSICS` of its name called with this many arguments.
+ * `IR_INTRINSICS` of its name called with this many arguments, or, for a
+ * variadic one, with every argument the function value is called with.
  */
-export const IR_GLOBAL_FUNCTIONS: ReadonlyMap<string, number> = new Map([
-    ...[
-        "Number",
-        "Boolean",
-        "String",
-        "isFinite",
-        "isNaN",
-        "Array.isArray",
-    ].map((name): [string, number] => [name, 1]),
-    ...["isFinite", "isNaN", "isInteger", "isSafeInteger"].map(
-        (name): [string, number] => [`Number.${name}`, 1],
-    ),
-    ...[...MATH_MEMBERS]
-        .filter(([, row]) => !row.variadic)
-        .map(([member, row]): [string, number] => [
-            `Math.${member}`,
-            row.arity,
+export const IR_GLOBAL_FUNCTIONS: ReadonlyMap<string, number | "variadic"> =
+    new Map<string, number | "variadic">([
+        ...CONSOLE_METHODS.map((method): [string, "variadic"] => [
+            `console.${method}`,
+            "variadic",
         ]),
-]);
+        ...[
+            "Number",
+            "Boolean",
+            "String",
+            "isFinite",
+            "isNaN",
+            "Array.isArray",
+        ].map((name): [string, number] => [name, 1]),
+        ["Date.now", 0],
+        ...["isFinite", "isNaN", "isInteger", "isSafeInteger"].map(
+            (name): [string, number] => [`Number.${name}`, 1],
+        ),
+        ...[...MATH_MEMBERS]
+            .filter(([, row]) => !row.variadic)
+            .map(([member, row]): [string, number] => [
+                `Math.${member}`,
+                row.arity,
+            ]),
+    ]);
 
 /** The library's error classes, as the runtime's class tables: `instanceof` and `extends` read them. */
 export const IR_ERROR_CLASSES: ReadonlyMap<string, string> = new Map([
@@ -1540,6 +1853,7 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
             ["Promise", "bbl::ir::promise_class"],
             ["Set", "bbl::ir::set_class"],
             ["RegExp", "bbl::ir::regexp_class"],
+            ["Date", "bbl::ir::date_class"],
             ["WeakMap", "bbl::ir::weak_map_class"],
             ["WeakSet", "bbl::ir::weak_set_class"],
             ["ArrayBuffer", "bbl::ir::array_buffer_class"],

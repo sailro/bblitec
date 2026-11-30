@@ -1,9 +1,8 @@
 import ts from "typescript";
 import {
-    parseUiSelectorSequence,
     parseUiSelectorTemplate,
-    splitUiSelectorList,
-    uiSelectorSequenceCpp,
+    uiQuerySelectorList,
+    uiSelectorListCpp,
     type UiSelectorStep,
     type UiSelectorTemplateValue,
 } from "../ui-selector.js";
@@ -52,17 +51,10 @@ function literalSequences(
     site: ts.Node,
     source: string,
 ): UiSelectorStep[][] {
-    const sequences = splitUiSelectorList(source).map(
-        (part) =>
-            parseUiSelectorSequence(part, { preserveNames: true }) ??
-            context.fail(
-                site,
-                `Retained DOM query selector '${part}' is not lowered.`,
-            ),
-    );
-    if (!sequences.length)
-        context.fail(site, "Retained DOM query requires a selector.");
-    return sequences;
+    const sequences = uiQuerySelectorList(source);
+    return "refusal" in sequences
+        ? context.fail(site, sequences.refusal)
+        : sequences;
 }
 
 /** Static texts and runtime operands of a template or string concatenation. */
@@ -157,8 +149,7 @@ export function uiQuerySelectorCpp(
         sequences: readonly UiSelectorStep[][],
         value = quote,
         capturing = false,
-    ): string =>
-        `{${sequences.map((sequence) => uiSelectorSequenceCpp(sequence, value, capturing)).join(", ")}}`;
+    ): string => uiSelectorListCpp(sequences, value, capturing);
     if (selector.kind === "literal") return list(selector.sequences);
     context.reachJsData();
     if (selector.kind === "choice") {

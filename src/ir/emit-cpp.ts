@@ -25,6 +25,7 @@ import {
     IR_ERROR_CLASSES,
     IR_GLOBAL_CLASSES,
     IR_GLOBAL_FUNCTIONS,
+    IR_GLOBAL_VALUES,
     IR_INTRINSICS,
     regexpLiteralCpp,
     type Held,
@@ -302,6 +303,8 @@ interface Scope {
     readonly finallies: FinallyFrame[];
     /** Whether the body is an async function's coroutine: it returns with `co_return`. */
     readonly async: boolean;
+    /** Whether the body is a generator's coroutine: it yields with `co_yield` and returns with `co_return;`. */
+    readonly generator: boolean;
     /**
      * The trailing argument a write or a delete takes: none in strict code
      * (the runtime's default), `Strictness::sloppy` in sloppy code, where a
@@ -534,10 +537,10 @@ class ProgramEmitter {
                         fn.declaration,
                         "An async function in an engine program is not spelled yet.",
                     );
-                if (fn.generator)
+                if (fn.generator && fn.async)
                     refuse(
                         fn.declaration,
-                        "A generator function is not spelled yet.",
+                        "An async generator function is not spelled yet.",
                     );
                 return [];
             });
@@ -1478,6 +1481,7 @@ class ProgramEmitter {
             targets: [],
             finallies: [],
             async: fn.async,
+            generator: fn.generator,
             strictness: strictCode(fn.declaration)
                 ? ""
                 : ", bbl::ir::Strictness::sloppy",
@@ -1528,23 +1532,33 @@ class ProgramEmitter {
     }
 
     private functionBody(fn: IrFunction, scope: Scope): string[] {
+        return [
+            ...this.parameterPrologue(fn, scope),
+            ...this.bodyStatements(fn, scope),
+        ];
+    }
+
+    /** The body's statements, then its end: running off it returns undefined, which only a dynamic result holds. */
+    private bodyStatements(fn: IrFunction, scope: Scope): string[] {
         const body = this.block(fn.body, scope);
-        // Running off the end returns undefined, which only a dynamic result holds.
-        const end = scope.async
-            ? ["co_return bbl::ir::Value();"]
-            : scope.result === "void"
-              ? []
-              : scope.result === "value"
-                ? ["return bbl::ir::Value();"]
-                : [
-                      'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
-                  ];
-        return [...this.parameterPrologue(fn, scope), ...body, ...end];
+        const end = scope.generator
+            ? ["co_return;"]
+            : scope.async
+              ? ["co_return bbl::ir::Value();"]
+              : scope.result === "void"
+                ? []
+                : scope.result === "value"
+                  ? ["return bbl::ir::Value();"]
+                  : [
+                        'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
+                    ];
+        return [...body, ...end];
     }
 
     private functionDefinition(fn: IrFunction): string[] {
         const result = held(this.resultRepresentation(fn));
         const scope = this.scopeOf(fn, result);
+        if (fn.generator) return this.generatorDefinition(fn, scope);
         if (!fn.async)
             return [
                 `${this.functionHead(fn)} {`,
@@ -1573,6 +1587,66 @@ class ProgramEmitter {
             "",
             `${this.functionHead(fn)} {`,
             `${indentUnit}return bbl::ir::promise_object(${coroutine}(${inputs.map((input) => `std::move(${input})`).join(", ")}));`,
+            "}",
+            "",
+        ];
+    }
+
+    /**
+     * A generator function: its call binds the parameters (their defaults
+     * run then) and returns the object of a coroutine (`js::Iterator`, the
+     * shared generator frame), which runs the body at its first `next()`.
+     * The coroutine takes its inputs by value: it outlives the call.
+     */
+    private generatorDefinition(fn: IrFunction, scope: Scope): string[] {
+        if (scope.result !== "value")
+            refuse(
+                fn.declaration,
+                `A generator function's result is held as ${scope.result}, not as its generator object.`,
+            );
+        const coroutine = `${this.functionNames.get(fn)!}_generator`;
+        // A parameter the prologue binds is passed bound: a local or its cell.
+        const bound = (parameter: IrParameter) =>
+            parameter.initializer !== undefined || this.celled(parameter.local);
+        const inputs = [
+            ...this.cellCaptures(fn).map((local) => this.localName(local)),
+            ...(this.withSelf.has(fn) ? ["self"] : []),
+            ...fn.parameters.map((parameter) =>
+                bound(parameter)
+                    ? this.localName(parameter.local)
+                    : this.parameterName(parameter),
+            ),
+        ];
+        const parameters = [
+            ...this.cellCaptures(fn).map(
+                (local) => `${this.cellType(local)} ${this.localName(local)}`,
+            ),
+            ...(this.withSelf.has(fn)
+                ? ["[[maybe_unused]] bbl::ir::Value self"]
+                : []),
+            ...fn.parameters.map((parameter) => {
+                const local = parameter.local;
+                if (!bound(parameter))
+                    return `[[maybe_unused]] ${this.parameterType(parameter)} ${this.parameterName(parameter)}`;
+                const type = this.celled(local)
+                    ? this.cellType(local)
+                    : this.heldType(
+                          parameter.rest ? "value" : this.localHeld(local),
+                          local.declaration,
+                      );
+                return `[[maybe_unused]] ${type} ${this.localName(local)}`;
+            }),
+        ];
+        return [
+            `bbl::js::Iterator<bbl::ir::Value> ${coroutine}(${parameters.join(", ")}) {`,
+            ...indent(this.bodyStatements(fn, scope)),
+            "}",
+            "",
+            `${this.functionHead(fn)} {`,
+            ...indent([
+                ...this.parameterPrologue(fn, scope),
+                `return bbl::ir::make_generator(${coroutine}(${inputs.map((input) => `std::move(${input})`).join(", ")}));`,
+            ]),
             "}",
             "",
         ];
@@ -1678,6 +1752,8 @@ class ProgramEmitter {
                 if (component) return [...component];
                 const set = this.engineVectorSet(statement.value, scope);
                 if (set) return [...set];
+                if (statement.value.kind === "yield")
+                    return this.yieldStatement(statement.value, scope);
                 // Its value is discarded: spelled as it is naturally held.
                 return [
                     `static_cast<void>(${this.unconverted(statement.value, scope).cpp});`,
@@ -1752,6 +1828,11 @@ class ProgramEmitter {
         const node = value?.node ?? scope.function.declaration;
         if (scope.function === this.program.entry)
             refuse(node, "A return at a module's top level is not JavaScript.");
+        if (scope.generator && value)
+            refuse(
+                node,
+                "A generator's return value (its done result's value) is not spelled yet.",
+            );
         const frame = scope.finallies.at(-1);
         if (frame) {
             const kind = this.returnedHeld(scope);
@@ -1772,6 +1853,7 @@ class ProgramEmitter {
                 `goto ${frame.label};`,
             ];
         }
+        if (scope.generator) return ["co_return;"];
         if (scope.async) return this.asyncReturn(value, scope);
         if (scope.result === "void")
             return value
@@ -1787,9 +1869,35 @@ class ProgramEmitter {
         ];
     }
 
-    /** What a pending return holds: an async function's settles its promise after the finally blocks. */
+    /**
+     * What a pending return holds: an async function's settles its promise
+     * after the finally blocks; a generator's holds nothing.
+     */
     private returnedHeld(scope: Scope): Held {
-        return scope.async ? "value" : scope.result;
+        return scope.generator ? "void" : scope.async ? "value" : scope.result;
+    }
+
+    /**
+     * `yield value` as a statement: the coroutine suspends with the value;
+     * `yield* iterable` yields each value of the iteration, which closes
+     * the delegate when the generator is closed during it.
+     */
+    private yieldStatement(
+        expression: IrExpression & { kind: "yield" },
+        scope: Scope,
+    ): string[] {
+        if (!expression.delegate)
+            return [
+                `co_yield ${expression.value ? this.expression(expression.value, "value", scope) : "bbl::ir::Value()"};`,
+            ];
+        const iteration = this.temporary();
+        const next = this.temporary();
+        return this.braced([
+            `bbl::ir::Iteration ${iteration}(${this.expression(expression.value!, "value", scope)});`,
+            ...this.leavingIteration(iteration, scope, [
+                `while (auto ${next} = ${iteration}.next()) co_yield std::move(*${next});`,
+            ]),
+        ]);
     }
 
     /** An async function's return settles its promise: a returned promise is adopted. */
@@ -1939,28 +2047,56 @@ class ProgramEmitter {
         const next = this.temporary();
         return this.withTarget(scope, "loop", label, (target) => [
             "{",
-            ...prelude.map((line) => `${indentUnit}${line}`),
-            `${indentUnit}bbl::ir::Iteration ${iteration}(${source});`,
-            `${indentUnit}while (auto ${next} = ${iteration}.next()) {`,
-            ...indent(
-                indent([
-                    ...(skip ? [`if (${skip(`*${next}`)}) continue;`] : []),
-                    this.declaration(
-                        local,
-                        this.convert(
-                            `*${next}`,
-                            "value",
-                            this.localHeld(local),
-                            local.declaration,
+            ...indent([
+                ...prelude,
+                `bbl::ir::Iteration ${iteration}(${source});`,
+                ...this.leavingIteration(iteration, scope, [
+                    `while (auto ${next} = ${iteration}.next()) {`,
+                    ...indent([
+                        ...(skip ? [`if (${skip(`*${next}`)}) continue;`] : []),
+                        this.declaration(
+                            local,
+                            this.convert(
+                                `*${next}`,
+                                "value",
+                                this.localHeld(local),
+                                local.declaration,
+                            ),
                         ),
-                    ),
-                    ...this.loopBody(this.block(body, scope), target),
+                        ...this.loopBody(this.block(body, scope), target),
+                    ]),
+                    "}",
                 ]),
-            ),
-            `${indentUnit}}`,
+            ]),
             "}",
             ...this.breakLabel(target),
         ]);
+    }
+
+    /**
+     * A loop over `iteration` in a generator's coroutine, where a yield
+     * can close it (a return completion, `GeneratorClose`): what leaves
+     * it is caught, so that `Iteration::leave` closes the delegate as the
+     * completion requires, then rethrown. Elsewhere only a throw leaves
+     * by an exception, which the iteration's destructor handles.
+     */
+    private leavingIteration(
+        iteration: string,
+        scope: Scope,
+        loop: readonly string[],
+    ): string[] {
+        if (!scope.generator) return [...loop];
+        const pending = this.temporary();
+        return [
+            `std::exception_ptr ${pending};`,
+            "try {",
+            ...indent(loop),
+            "} catch (...) {",
+            `${indentUnit}${pending} = std::current_exception();`,
+            "}",
+            `${iteration}.leave(${pending});`,
+            `if (${pending}) std::rethrow_exception(${pending});`,
+        ];
     }
 
     /** `for...of` over an iterable: an array (its live length), a string's code points, a Map, a Set, a typed array, an iterator. */
@@ -2156,6 +2292,7 @@ class ProgramEmitter {
                 `goto ${outer.label};`,
             ];
         }
+        if (scope.generator) return ["co_return;"];
         if (scope.async)
             return [
                 `co_return bbl::ir::settlement(std::move(*${frame.returned}));`,
@@ -2302,7 +2439,7 @@ class ProgramEmitter {
                     "A read of a global nothing provides is not spelled yet.",
                 );
             case "global":
-                return this.globalValue(expression.name, node);
+                return this.globalValue(expression.name, node, scope);
             case "class":
                 return {
                     cpp: `bbl::ir::class_value(${this.classNames.get(expression.class)!})`,
@@ -2387,8 +2524,12 @@ class ProgramEmitter {
                 };
             case "tagged-template":
                 return refuse(node, "A tagged template is not spelled yet.");
+            // A yield is a statement (`yieldStatement`): its value is what `next(v)` passes in.
             case "yield":
-                return refuse(node, "yield is not spelled yet.");
+                return refuse(
+                    node,
+                    "The value of a yield (what next(v) passes in) is not spelled yet.",
+                );
             case "optional-chain":
                 return this.optionalChain(expression.value, kind, scope, node);
             case "property": {
@@ -3214,7 +3355,10 @@ class ProgramEmitter {
      * A library global read as a value: a function of the intrinsic of its
      * name (`Number` in `xs.map(Number)`), made once so it keeps one identity.
      */
-    private globalValue(name: string, node: ts.Node): Spelled {
+    private globalValue(name: string, node: ts.Node, scope: Scope): Spelled {
+        // A document root, on the engine where it is read.
+        const value = IR_GLOBAL_VALUES.get(name);
+        if (value) return value(this.intrinsicSpelling(node, scope));
         const known = this.globalValues.get(name);
         if (known) return { cpp: known, held: "value" };
         const arity = IR_GLOBAL_FUNCTIONS.get(name);
@@ -3227,13 +3371,25 @@ class ProgramEmitter {
         const spelled = speller(
             {
                 name,
+                // Read as a value, the global is a function the program calls.
+                construct: false,
                 receiver: undefined,
-                arguments: Array.from({ length: arity }, (_, index) => ({
-                    cpp: `bbl::ir::argument(arguments, ${index})`,
-                    held: "value" as const,
-                    spread: false,
-                    constant: undefined,
-                })),
+                arguments:
+                    arity === "variadic"
+                        ? [
+                              {
+                                  cpp: "bbl::ir::Value(arguments)",
+                                  held: "value",
+                                  spread: true,
+                                  constant: undefined,
+                              },
+                          ]
+                        : Array.from({ length: arity }, (_, index) => ({
+                              cpp: `bbl::ir::argument(arguments, ${index})`,
+                              held: "value" as const,
+                              spread: false,
+                              constant: undefined,
+                          })),
             },
             this.intrinsicSpelling(node, undefined),
         );
@@ -4406,6 +4562,7 @@ class ProgramEmitter {
                 return speller(
                     {
                         name,
+                        construct: ts.isNewExpression(node),
                         receiver: receiver
                             ? intrinsic(receiver, values[0]!, undefined)
                             : undefined,

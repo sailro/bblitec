@@ -419,6 +419,67 @@ export function missingPinnedExport(
  */
 export const physicsEngineModulePackage = "@babylonjs/havok";
 
+/** How a name is imported: its module's specifier, and its import's form. */
+export interface ImportedName {
+    readonly specifier: string;
+    readonly named?: ts.ImportSpecifier;
+    readonly nonNamed?: true;
+    readonly typeOnly?: true;
+}
+
+/**
+ * The module an identifier was imported from, or undefined when it is
+ * not an import. Both spellings resolve here: a NAMED import, whose
+ * specifier nests three levels under the declaration, and a DEFAULT
+ * import, whose clause is the declaration's direct child.
+ */
+export function importedName(
+    checker: ts.TypeChecker,
+    identifier: ts.Identifier,
+): ImportedName | undefined {
+    const declarations = declaredSymbol(checker, identifier)?.declarations;
+    const named = declarations?.find(ts.isImportSpecifier);
+    const namespace = declarations?.find(ts.isNamespaceImport);
+    const clause =
+        declarations?.find(ts.isImportClause) ??
+        named?.parent.parent ??
+        namespace?.parent;
+    const importDeclaration = named
+        ? named.parent.parent.parent
+        : clause?.parent;
+    if (
+        !importDeclaration ||
+        !ts.isImportDeclaration(importDeclaration) ||
+        !ts.isStringLiteral(importDeclaration.moduleSpecifier)
+    ) {
+        return undefined;
+    }
+    return {
+        specifier: importDeclaration.moduleSpecifier.text,
+        ...(named ? { named } : {}),
+        ...(!named ? { nonNamed: true as const } : {}),
+        ...(named?.isTypeOnly || clause?.isTypeOnly
+            ? { typeOnly: true as const }
+            : {}),
+    };
+}
+
+/**
+ * Whether a name is the physics engine module's import (`HavokPhysics`):
+ * the browser's own solver module, fetched while the page loads, which a
+ * native build does not load. Its call reaches nothing: the native solver
+ * is the PAL's (the `physics-engine-module` value).
+ */
+export function isPhysicsEngineModuleImport(
+    checker: ts.TypeChecker,
+    identifier: ts.Identifier,
+): boolean {
+    return (
+        importedName(checker, identifier)?.specifier ===
+        physicsEngineModulePackage
+    );
+}
+
 /**
  * Whether a symbol is declared in one of TypeScript's own library files,
  * the browser document's included.
@@ -1689,48 +1750,10 @@ export class CompilerSymbols implements SymbolNames {
         return undefined;
     }
 
-    /**
-     * The module an identifier was imported from, or undefined when it is
-     * not an import. Both spellings resolve here: a NAMED import, whose
-     * specifier nests three levels under the declaration, and a DEFAULT
-     * import, whose clause is the declaration's direct child.
-     */
-    private importModuleSpecifier(identifier: ts.Identifier):
-        | {
-              specifier: string;
-              named?: ts.ImportSpecifier;
-              nonNamed?: true;
-              typeOnly?: true;
-          }
-        | undefined {
-        const declarations = declaredSymbol(
-            this.checker,
-            identifier,
-        )?.declarations;
-        const named = declarations?.find(ts.isImportSpecifier);
-        const namespace = declarations?.find(ts.isNamespaceImport);
-        const clause =
-            declarations?.find(ts.isImportClause) ??
-            named?.parent.parent ??
-            namespace?.parent;
-        const importDeclaration = named
-            ? named.parent.parent.parent
-            : clause?.parent;
-        if (
-            !importDeclaration ||
-            !ts.isImportDeclaration(importDeclaration) ||
-            !ts.isStringLiteral(importDeclaration.moduleSpecifier)
-        ) {
-            return undefined;
-        }
-        return {
-            specifier: importDeclaration.moduleSpecifier.text,
-            ...(named ? { named } : {}),
-            ...(!named ? { nonNamed: true as const } : {}),
-            ...(named?.isTypeOnly || clause?.isTypeOnly
-                ? { typeOnly: true as const }
-                : {}),
-        };
+    private importModuleSpecifier(
+        identifier: ts.Identifier,
+    ): ImportedName | undefined {
+        return importedName(this.checker, identifier);
     }
 
     /**
@@ -1789,12 +1812,9 @@ export class CompilerSymbols implements SymbolNames {
         return undefined;
     }
 
-    /** See {@link physicsEngineModulePackage}. */
+    /** See {@link isPhysicsEngineModuleImport}. */
     public isPhysicsEngineModule(identifier: ts.Identifier): boolean {
-        return (
-            this.importModuleSpecifier(identifier)?.specifier ===
-            physicsEngineModulePackage
-        );
+        return isPhysicsEngineModuleImport(this.checker, identifier);
     }
 
     public importedName(

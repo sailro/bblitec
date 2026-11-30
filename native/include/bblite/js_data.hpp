@@ -3495,6 +3495,9 @@ private:
 };
 
 template <typename T> struct GeneratorPromise {
+    // Not an aggregate: a coroutine's promise is then default-constructed,
+    // never initialized from the coroutine's parameters.
+    GeneratorPromise() = default;
     Nullable<T> value;
     std::exception_ptr error;
     bool closing = false;

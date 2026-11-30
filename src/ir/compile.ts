@@ -81,7 +81,7 @@ export interface IrCompilation {
  * pipeline does not lower yet reads (`location.search`, `import.meta`),
  * refusing at its site. Any other option refuses.
  */
-const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
+export const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
     "fileName",
     "title",
     "width",
