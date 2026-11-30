@@ -2103,6 +2103,8 @@ export function engineReach(
                   : name === "imageProcessing"
                     ? { kind: "image-processing" }
                     : undefined;
+    /** The reactions the operand of the await being walked registered, run when it has (`then`). */
+    let reactions: (() => void)[] | undefined;
     const expression = (
         value: IrExpression,
         awaited = false,
@@ -2111,9 +2113,19 @@ export function engineReach(
             case "view":
                 return expression(value.value, awaited);
             // An await a realm program keeps: the function goes on, in
-            // order, once what it awaits settles.
-            case "await":
-                return expression(value.value, true);
+            // order, once what it awaits settles; the reactions its
+            // operand registered (`then`) run first, in their order.
+            case "await": {
+                const outer = reactions;
+                reactions = [];
+                try {
+                    const settled = expression(value.value, true);
+                    for (const react of reactions) react();
+                    return settled;
+                } finally {
+                    reactions = outer;
+                }
+            }
             case "local":
                 return values.get(value.local);
             case "property":
@@ -2121,6 +2133,47 @@ export function engineReach(
             case "call": {
                 const name = engineCallName(value);
                 if (name === undefined) {
+                    // \`Promise.all([...])\` a realm program keeps: its
+                    // elements run in order, once each, and it settles
+                    // their tuple.
+                    const listed =
+                        value.callee.kind === "intrinsic" &&
+                        value.callee.name === "Promise.all" &&
+                        value.callee.receiver === undefined &&
+                        value.arguments.length === 1 &&
+                        !value.arguments[0]!.spread
+                            ? unview(value.arguments[0]!.value)
+                            : undefined;
+                    if (listed?.kind === "array") return expression(listed);
+                    // \`promise.then(onFulfilled)\` an await settles: the
+                    // promise runs in order, and the function literal, called
+                    // once with what it settles, once the await's operand
+                    // has run (\`reactions\`).
+                    const queue = reactions;
+                    const reaction =
+                        queue &&
+                        value.callee.kind === "intrinsic" &&
+                        value.callee.name === "Promise.prototype.then" &&
+                        value.arguments.length === 1 &&
+                        !value.arguments[0]!.spread
+                            ? unview(value.arguments[0]!.value)
+                            : undefined;
+                    const promise =
+                        value.callee.kind === "intrinsic"
+                            ? value.callee.receiver
+                            : undefined;
+                    if (queue && reaction?.kind === "closure" && promise) {
+                        const settled = expression(promise, true);
+                        queue.push(() =>
+                            follow(
+                                reaction.function,
+                                [promise],
+                                [settled],
+                                value.node,
+                            ),
+                        );
+                        return undefined;
+                    }
                     // The entry wrapper a realm program keeps asynchronous,
                     // `main().catch(handler)`: `main` runs in order, its
                     // parameters bound to its arguments, the handler out of

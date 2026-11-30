@@ -810,24 +810,50 @@ function generationTruthy(value: GenerationValue): boolean {
 }
 
 /**
- * Keeps only the branch an `if` takes where generation settles its
- * condition and evaluating it runs no code, as the entry compiler lowers a
- * condition it settled: the other branch is unreachable, and its machinery
- * (an import, an engine operation) is not reached.
+ * Keeps only the branch an `if` or a conditional expression takes where
+ * generation settles its condition and evaluating it runs no code, as the
+ * entry compiler lowers a condition it settled: the other branch is
+ * unreachable, and its machinery (an import, an engine operation) is not
+ * reached. A pruned conditional is its branch viewed at its type.
  */
 function pruneSettledBranches(program: IrProgram): void {
     const reads = definesAccessors(program);
-    for (const fn of program.functions)
+    const settled = (test: IrExpression): boolean | undefined => {
+        if (hasEffects(test, reads)) return undefined;
+        const value = generationValue(test);
+        return value === UNKNOWN_AT_GENERATION
+            ? undefined
+            : generationTruthy(value);
+    };
+    for (const fn of program.functions) {
         rewriteBlocks(fn.body, (statement) => {
-            if (statement.kind !== "if" || hasEffects(statement.test, reads))
+            const taken =
+                statement.kind === "if" ? settled(statement.test) : undefined;
+            if (statement.kind !== "if" || taken === undefined)
                 return undefined;
-            const value = generationValue(statement.test);
-            if (value === UNKNOWN_AT_GENERATION) return undefined;
-            const taken = generationTruthy(value)
-                ? statement.then
-                : statement.otherwise;
-            return taken ? { kind: "block", body: taken } : null;
+            const branch = taken ? statement.then : statement.otherwise;
+            return branch ? { kind: "block", body: branch } : null;
         });
+        // A pruned branch may hold another settled conditional: until none.
+        for (let pruned = true; pruned; ) {
+            pruned = false;
+            rewriteFunction(fn, (expression) => {
+                const taken =
+                    expression.kind === "conditional"
+                        ? settled(expression.test)
+                        : undefined;
+                if (expression.kind !== "conditional" || taken === undefined)
+                    return undefined;
+                pruned = true;
+                return {
+                    node: expression.node,
+                    type: expression.type,
+                    kind: "view",
+                    value: taken ? expression.then : expression.otherwise,
+                };
+            });
+        }
+    }
 }
 
 /**

@@ -144,6 +144,47 @@ run({ precise: true }).catch(console.error);
     assert.ok(manifest.features.includes("renderer:high-precision-matrix"));
 });
 
+test("keeps only the branch of a conditional expression generation settles", () => {
+    const { dump } = staged(`import { createEngine, createFreeCamera, createArcRotateCamera, createSceneContext } from "babylon-lite";
+const WIDE = false;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = WIDE ? createFreeCamera({ x: 0, y: 0, z: -5 }, { x: 0, y: 0, z: 0 }) : createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+}
+main().catch(console.error);
+`);
+    assert.doesNotMatch(dump, /createFreeCamera|conditional\(/);
+    assert.match(dump, /createArcRotateCamera/);
+});
+
+test("walks Promise.all's elements in run order and a then callback once its await's operand has run", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createEngine, createHemisphericLight, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await Promise.all([
+        loadGltf(engine, "https://example.com/model.glb").then((asset) => {
+            addToScene(scene, asset);
+            addToScene(scene, createHemisphericLight([0, 1, 0], 1));
+        }),
+        loadGltf(engine, "https://example.com/other.glb"),
+    ]);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "promise-all-then.ts" },
+    );
+    assert.ok(manifest.features.includes("light:hemispheric"));
+    assert.ok(manifest.features.includes("loader:gltf"));
+    assert.match(cpp, /model\.glb/);
+    assert.match(cpp, /other\.glb/);
+});
+
 test("keeps an entry wrapper async where an await does not settle at generation: a realm program", () => {
     const { facts, dump } = staged(`import { createEngine } from "babylon-lite";
 async function main(): Promise<void> {
