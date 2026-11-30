@@ -3243,6 +3243,43 @@ main().catch(console.error);
     );
 });
 
+test("records PBR emissive and gamma albedo stamps as the entry compiler does", () => {
+    const fileName = "pbr-stamps.ts";
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, setPbrEmissive, setPbrGammaAlbedo, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const glowing = createPbrMaterial({ baseColorFactor: [0.2, 0.3, 0.8, 1] });
+    setPbrEmissive(glowing, [0.8, 0.3, 0.1]);
+    setPbrGammaAlbedo(glowing);
+    const sphere = createSphere(engine);
+    sphere.material = glowing;
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const current = compileSource(source, { fileName });
+    const lowered = lowerIrSource(source, { fileName });
+    const result = projectCompileResult({
+        ...lowered.parts,
+        render: () => ({
+            cpp: "",
+            files: new Map(),
+            sourceUnits: [{ source: fileName, path: "main.cpp" }],
+        }),
+    });
+    result.manifest.inputs = lowered.inputs;
+    // The composition records; the adaptations report also names the entry
+    // compiler's plain-data model of the colour literal.
+    const { adaptations: _ir, ...ir } = result.manifest;
+    const { adaptations: _entry, ...entry } = current.manifest;
+    assert.deepEqual(ir, entry);
+});
+
 test("records a linear-depth material as the entry compiler does", () => {
     const fileName = "linear-depth.ts";
     const source = `import { addToScene, createArcRotateCamera, createBox, createEngine, createGround, createLinearDepthMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";

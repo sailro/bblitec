@@ -2781,6 +2781,33 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::set_mesh_opacity(${engine}, ${mesh}, ${opacity})`,
         synchronous: true,
     },
+    /**
+     * src/material/pbr/set-gamma-albedo.ts: `mat._gammaAlbedo = true` and
+     * the gamma extension, its stamp recorded on the scene-code PBR
+     * material (`recordScenePbrGammaAlbedo`).
+     */
+    setPbrGammaAlbedo: {
+        features: ["material:pbr-gamma-albedo"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::set_pbr_gamma_albedo(${engine}, ${material})`,
+        synchronous: true,
+    },
+    /**
+     * src/material/pbr/set-emissive.ts: the linear-RGB emissive colour on
+     * the field the glTF emissiveFactor writes; its channels, where
+     * generation knows them, recorded on the scene-code PBR material
+     * (`recordScenePbrEmissive`), whose emissive extension detects them.
+     */
+    setPbrEmissive: {
+        features: ["material:emissive"],
+        parameters: [handle("material"), { kind: "color3" }],
+        required: 2,
+        spell: (engine, [material, color]) =>
+            `bbl::set_pbr_emissive(${engine}, ${material}, ${color})`,
+        synchronous: true,
+    },
     setPbrClearCoat: pbrLayerOperation(
         "bbl::set_pbr_clearcoat",
         PBR_LAYER_SETTERS.setPbrClearCoat,
@@ -3320,6 +3347,26 @@ export function recordSceneLight(
     if (light.lightKind && light.lightIdentity)
         records.addSceneLight(scene, light, light.lightKind);
     else records.addDynamicSceneLight();
+}
+
+/**
+ * The scene-code PBR material a setter stamps (`setPbrEmissive`): the row
+ * a value `createPbrMaterial` made, or a mesh one was assigned to, names;
+ * any other material refuses.
+ */
+export function scenePbrMaterialIndexOf(
+    material: Pick<Value, "scenePbrMaterialIndex">,
+    setter: string,
+    fail: (message: string) => never,
+): number {
+    return (
+        material.scenePbrMaterialIndex ??
+        fail(
+            `${setter} names no scene-code PBR material; only a value ` +
+                "createPbrMaterial produced, or a mesh one was assigned " +
+                "to, resolves which record to stamp.",
+        )
+    );
 }
 
 /**

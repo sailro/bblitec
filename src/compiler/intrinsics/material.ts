@@ -8,6 +8,7 @@ import {
     uniformLanesCpp,
     alphaToCoverageCpp,
     alphaToCoverageTarget,
+    scenePbrMaterialIndexOf,
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 import { creationSideTables } from "../shader-side-tables.js";
@@ -955,15 +956,11 @@ function scenePbrMaterialAt(
     call: ts.CallExpression,
     material: Value,
 ): number {
-    const index = material.scenePbrMaterialIndex;
-    if (index === undefined)
-        context.fail(
-            call,
-            `${call.expression.getText()} names no scene-code PBR material; only a value ` +
-                "createPbrMaterial produced, or a mesh one was assigned " +
-                "to, resolves which record to stamp.",
-        );
-    return index;
+    return scenePbrMaterialIndexOf(
+        material,
+        call.expression.getText(),
+        (message) => context.fail(call, message),
+    );
 }
 
 function compileSetStandardLightmapTexture(
@@ -1641,13 +1638,15 @@ function compileSetPbrEmissive(
         channels,
         scenePbrMaterialAt(context, call, material),
     );
-    context.reachFeature("material:emissive", call);
+    const operation = ENGINE_OPERATIONS.setPbrEmissive;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::set_pbr_emissive(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${color.cpp})`,
+        cpp: operation.spell(context.requireEngine(material, call), [
+            material.cpp,
+            color.cpp,
+        ]),
     };
 }
 
@@ -1665,10 +1664,14 @@ function compileSetPbrGammaAlbedo(
     context.sceneManifest.recordScenePbrGammaAlbedo(
         scenePbrMaterialAt(context, call, material),
     );
-    context.reachFeature("material:pbr-gamma-albedo", call);
+    const operation = ENGINE_OPERATIONS.setPbrGammaAlbedo;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp: `bbl::set_pbr_gamma_albedo(${context.requireEngine(material, call)}, ${material.cpp})`,
+        cpp: operation.spell(context.requireEngine(material, call), [
+            material.cpp,
+        ]),
     };
 }
 

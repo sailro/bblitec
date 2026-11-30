@@ -63,6 +63,7 @@ import {
     babylonLoadOptionsCpp,
     alphaToCoverageCpp,
     alphaToCoverageTarget,
+    scenePbrMaterialIndexOf,
     physicsContainerShapeCpp,
     physicsMeshShapeCpp,
     physicsPrimitiveShapeCpp,
@@ -1729,6 +1730,19 @@ export function engineReach(
             return field.name;
         });
     };
+    /** The scene-code PBR material a setter's first argument is (`scenePbrMaterialIndexOf`). */
+    const scenePbrMaterialOf = (
+        name: string,
+        call: IrExpression,
+        args: readonly (Reached | undefined)[],
+    ): number => {
+        const [material] = args;
+        return scenePbrMaterialIndexOf(
+            material?.kind === "material" ? material.value : {},
+            name,
+            (message) => refuse(call.node, message),
+        );
+    };
     /** The argument at `index` of an engine call, when it is passed. */
     const argument = (
         call: IrExpression,
@@ -2068,16 +2082,7 @@ export function engineReach(
             case "setPbrClearCoat":
             case "setPbrIridescence": {
                 const setter = PBR_LAYER_SETTERS[name];
-                const [material] = args;
-                const index =
-                    material?.kind === "material"
-                        ? material.value.scenePbrMaterialIndex
-                        : undefined;
-                if (index === undefined)
-                    return refuse(
-                        call.node,
-                        `${name} names no scene-code PBR material the engine reach knows.`,
-                    );
+                const index = scenePbrMaterialOf(name, call, args);
                 const options = argument(call, 1);
                 const object = options && unview(options);
                 if (object?.kind !== "object")
@@ -2150,6 +2155,28 @@ export function engineReach(
                         layer((option) => at(1).field?.(option)).arguments,
                     ]);
                 });
+                return undefined;
+            }
+            // Stamps on the scene-code PBR material the reach knows.
+            case "setPbrGammaAlbedo":
+                sceneManifest.recordScenePbrGammaAlbedo(
+                    scenePbrMaterialOf(name, call, args),
+                );
+                return undefined;
+            case "setPbrEmissive": {
+                const index = scenePbrMaterialOf(name, call, args);
+                const color = argument(call, 1);
+                const known = color && generationValue(color);
+                const [red, green, blue] = isGenerationList(known) ? known : [];
+                const channels =
+                    isGenerationList(known) &&
+                    known.length === 3 &&
+                    typeof red === "number" &&
+                    typeof green === "number" &&
+                    typeof blue === "number"
+                        ? ([red, green, blue] as const)
+                        : undefined;
+                sceneManifest.recordScenePbrEmissive(channels, index);
                 return undefined;
             }
             // Composition decorates the meshes a call can reach; one the
