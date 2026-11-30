@@ -522,6 +522,22 @@ export function fieldValueKind(
 }
 
 /**
+ * The native collection `owner.property` names where a handle collection
+ * rule claims it (`scene.animationGroups`), for an owner held as
+ * `ownerCpp` in the engine `engineCpp`; undefined where none does. IR
+ * engine emission reads engine object collections through it.
+ */
+export function handleCollectionLocation(
+    owner: ValueKind,
+    property: string,
+    ownerCpp: string,
+    engineCpp: string,
+): string | undefined {
+    const rule = ruleFor(handleCollectionsByKey, { kind: owner }, property);
+    return rule && nativeLocation(rule, ownerCpp, engineCpp);
+}
+
+/**
  * The collection an expression names, or undefined when it names none — so
  * the caller can fall through to the plain-data and static-literal paths.
  */
