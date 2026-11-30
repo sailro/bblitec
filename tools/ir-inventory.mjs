@@ -5,10 +5,11 @@
 // Writes <out>/inventory.json (every refusal, the classes ranked, the lines
 // reached, lowered and skipped, time and memory) and <out>/inventory.md.
 // Usage, from the repository root after `npm run build`:
-//   node --max-old-space-size=16384 tools/ir-inventory.mjs [--out <dir>] [--root <dir>] <entry.ts>...
+//   node --max-old-space-size=16384 tools/ir-inventory.mjs [--out <dir>] [--root <dir>] [--previous <inventory.json>] <entry.ts>...
 // `--out` defaults to artifacts/inventory; site files are named relative to
-// `--root` (default: the working directory). An entry the stages crash on
-// (anything but a refusal) is reported and makes the exit code 1.
+// `--root` (default: the working directory); `--previous` adds each class's
+// and the lines' change since an earlier inventory. An entry the stages crash
+// on (anything but a refusal) is reported and makes the exit code 1.
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -20,6 +21,7 @@ const { values, positionals } = parseArgs({
     options: {
         out: { type: "string", default: "artifacts/inventory" },
         root: { type: "string", default: "." },
+        previous: { type: "string" },
     },
     allowPositionals: true,
 });
@@ -28,6 +30,17 @@ if (positionals.length === 0)
         "Usage: node tools/ir-inventory.mjs [--out <dir>] [--root <dir>] <entry.ts>...",
     );
 const out = resolve(values.out);
+/** @typedef {{ construct: string, group: string, occurrences: number, weight: number }} PreviousClass */
+/** @type {{ lines: { skipped: number }, classes: PreviousClass[] } | undefined} */
+const previous = values.previous
+    ? JSON.parse(readFileSync(values.previous, "utf8"))
+    : undefined;
+/** @type {Map<string, PreviousClass & { rank: number }>} */
+const before = new Map(
+    (previous?.classes ?? [])
+        .filter((each) => each.group !== "cascade")
+        .map((each, index) => [each.construct, { ...each, rank: index + 1 }]),
+);
 const inventory = new RefusalInventory(resolve(values.root));
 
 /** @typedef {{ entry: string, seconds: number, outcome: "refused" | "compiled" | "crashed", crash?: string }} EntryRun */
@@ -93,6 +106,18 @@ function count(value) {
     return value === undefined ? "unknown" : value.toLocaleString("en-US");
 }
 
+/**
+ * A count's change since the previous inventory, when there is one.
+ * @param {number} now
+ * @param {number | undefined} then
+ */
+function delta(now, then) {
+    if (!previous) return "";
+    if (then === undefined) return " | new";
+    const change = now - then;
+    return ` | ${change > 0 ? "+" : ""}${change}`;
+}
+
 /** @param {string} text */
 function cell(text) {
     return text.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
@@ -148,12 +173,41 @@ function markdown() {
         "",
         "Weight: lines of the units skipped for the class, cascades included, each line counted once.",
         "",
-        "| # | Construct | Group | Occurrences | Sites | Weight |",
-        "| ---: | --- | --- | ---: | ---: | ---: |",
-        ...ranked.map(
-            (each, index) =>
-                `| ${index + 1} | ${cell(each.construct)} | ${each.group} | ${each.occurrences} | ${each.sites} | ${each.weight} |`,
-        ),
+        ...(previous
+            ? [
+                  `Changes since ${values.previous}: skipped lines ${delta(report.lines.skipped, previous.lines.skipped).slice(3)}.`,
+                  "",
+                  "| # | Was | Construct | Group | Occurrences | Δ | Sites | Weight | Δ |",
+                  "| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+              ]
+            : [
+                  "| # | Construct | Group | Occurrences | Sites | Weight |",
+                  "| ---: | --- | --- | ---: | ---: | ---: |",
+              ]),
+        ...ranked.map((each, index) => {
+            const then = before.get(each.construct);
+            return previous
+                ? `| ${index + 1} | ${then?.rank ?? ""} | ${cell(each.construct)} | ${each.group} | ${each.occurrences}${delta(each.occurrences, then?.occurrences)} | ${each.sites} | ${each.weight}${delta(each.weight, then?.weight)} |`
+                : `| ${index + 1} | ${cell(each.construct)} | ${each.group} | ${each.occurrences} | ${each.sites} | ${each.weight} |`;
+        }),
+        ...(previous
+            ? [
+                  "",
+                  "Gone since the previous inventory:",
+                  "",
+                  ...[...before.values()]
+                      .filter(
+                          (each) =>
+                              !ranked.some(
+                                  (now) => now.construct === each.construct,
+                              ),
+                      )
+                      .map(
+                          (each) =>
+                              `- ${cell(each.construct)} (was #${each.rank}: ${each.occurrences} occurrences, weight ${each.weight})`,
+                      ),
+              ]
+            : []),
         "",
         "## First sites",
         "",
