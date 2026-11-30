@@ -297,6 +297,11 @@ import {
     pixelsTextureOptionsCpp,
 } from "../pinned-address-modes.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
+import {
+    PBR_LAYER_SETTERS,
+    pbrLayerArguments,
+    pbrLayerOptionNames,
+} from "../pbr-layer-setters.js";
 import type {
     IrBlock,
     IrExpression,
@@ -2048,6 +2053,96 @@ export function engineReach(
                                 "the enabled flag is not a boolean here.",
                             ),
                     );
+                });
+                return undefined;
+            }
+            // A PBR layer (`PBR_LAYER_SETTERS`) on the scene-code PBR
+            // material the reach knows: its options an object literal, what
+            // generation knows of them recorded, the rest spelled at run time.
+            case "setPbrClearCoat":
+            case "setPbrIridescence": {
+                const setter = PBR_LAYER_SETTERS[name];
+                const [material] = args;
+                const index =
+                    material?.kind === "material"
+                        ? material.value.scenePbrMaterialIndex
+                        : undefined;
+                if (index === undefined)
+                    return refuse(
+                        call.node,
+                        `${name} names no scene-code PBR material the engine reach knows.`,
+                    );
+                const options = argument(call, 1);
+                const object = options && unview(options);
+                if (object?.kind !== "object")
+                    return refuse(
+                        options?.node ?? call.node,
+                        `${name}'s options are an object literal here.`,
+                    );
+                const names = pbrLayerOptionNames(setter);
+                const fields = new Map(
+                    object.layout.fields.flatMap((field, at) => {
+                        const value = object.fields[at];
+                        if (!names.includes(field.name))
+                            refuse(object.node, setter.refusal);
+                        return value ? [[field.name, value] as const] : [];
+                    }),
+                );
+                const knownNumber = (
+                    value: IrExpression,
+                ): number | undefined => {
+                    const known = generationValue(value);
+                    return typeof known === "number" ? known : undefined;
+                };
+                const flag = fields.get("isEnabled");
+                const flagKnown = flag && generationValue(flag);
+                const enabled = (spelled: () => string | undefined): string =>
+                    flag === undefined
+                        ? "false"
+                        : typeof flagKnown === "boolean"
+                          ? String(flagKnown)
+                          : (spelled() ??
+                            refuse(
+                                flag.node,
+                                `${name}'s isEnabled is not a boolean here.`,
+                            ));
+                const layer = (
+                    field: (name: string) => SpelledField | undefined,
+                ) =>
+                    pbrLayerArguments(
+                        setter,
+                        () => enabled(() => field("isEnabled")?.boolean?.()),
+                        (option) => {
+                            const value = fields.get(option);
+                            if (!value) return undefined;
+                            const known = knownNumber(value);
+                            return {
+                                known,
+                                cpp: () =>
+                                    known === undefined
+                                        ? `static_cast<float>(${
+                                              field(option)?.number?.() ??
+                                              refuse(
+                                                  value.node,
+                                                  `${name}'s ${option} is not a number here.`,
+                                              )
+                                          })`
+                                        : floatLiteral(known),
+                            };
+                        },
+                    );
+                setter.record(
+                    sceneManifest,
+                    index,
+                    flagKnown === true,
+                    layer(() => undefined).known,
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        layer((option) => at(1).field?.(option)).arguments,
+                    ]);
                 });
                 return undefined;
             }

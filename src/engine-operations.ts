@@ -27,6 +27,7 @@ import {
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
 import { recordAt } from "./compiler/record-access.js";
 import { isPbrMaterialValue } from "./compiler/values/model.js";
+import { PBR_LAYER_SETTERS, type PbrLayerSetter } from "./pbr-layer-setters.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
 import {
     DEFAULT_RENDER_TASK_FUNCTION,
@@ -2753,6 +2754,14 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::set_mesh_opacity(${engine}, ${mesh}, ${opacity})`,
         synchronous: true,
     },
+    setPbrClearCoat: pbrLayerOperation(
+        "bbl::set_pbr_clearcoat",
+        PBR_LAYER_SETTERS.setPbrClearCoat,
+    ),
+    setPbrIridescence: pbrLayerOperation(
+        "bbl::set_pbr_iridescence",
+        PBR_LAYER_SETTERS.setPbrIridescence,
+    ),
     /**
      * The target's spelling (`alphaToCoverageCpp`), which the engine reach
      * prepares for the target it knows: a shader material's call here.
@@ -3284,6 +3293,25 @@ export function recordSceneLight(
     if (light.lightKind && light.lightIdentity)
         records.addSceneLight(scene, light, light.lightKind);
     else records.addDynamicSceneLight();
+}
+
+/**
+ * A PBR layer setter (`PBR_LAYER_SETTERS`): the material, then the
+ * arguments its options spell (`pbrLayerArguments`), which the engine
+ * reach prepares where the call records its material's layer.
+ */
+function pbrLayerOperation(
+    native: string,
+    setter: PbrLayerSetter,
+): EngineOperation {
+    return {
+        features: setter.features,
+        parameters: [handle("material"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [material, layer]) =>
+            `${native}(${engine}, ${material}, ${layer})`,
+        synchronous: true,
+    };
 }
 
 /**

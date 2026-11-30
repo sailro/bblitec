@@ -3195,6 +3195,54 @@ main().catch(console.error);
     );
 });
 
+test("records PBR layer setters as the entry compiler does", () => {
+    const fileName = "pbr-layers.ts";
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, setPbrClearCoat, setPbrIridescence, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const coated = createPbrMaterial({ baseColorFactor: [0.2, 0.3, 0.8, 1] });
+    setPbrClearCoat(coated, { isEnabled: true, intensity: 0.7, roughness: 0.2 });
+    const iridescent = createPbrMaterial({ baseColorFactor: [0.1, 0.1, 0.1, 1] });
+    setPbrIridescence(iridescent, { isEnabled: true });
+    const left = createSphere(engine);
+    left.material = coated;
+    addToScene(scene, left);
+    const right = createSphere(engine);
+    right.material = iridescent;
+    addToScene(scene, right);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const current = compileSource(source, { fileName });
+    const lowered = lowerIrSource(source, { fileName });
+    const result = projectCompileResult({
+        ...lowered.parts,
+        render: () => ({
+            cpp: "",
+            files: new Map(),
+            sourceUnits: [{ source: fileName, path: "main.cpp" }],
+        }),
+    });
+    result.manifest.inputs = lowered.inputs;
+    // The composition records; the adaptations report also names the entry
+    // compiler's plain-data model of the options literal, which the IR's
+    // spelling does not use.
+    const { adaptations: _ir, ...ir } = result.manifest;
+    const { adaptations: _entry, ...entry } = current.manifest;
+    assert.deepEqual(ir, entry);
+    const { cpp } = compileIrSource(source, { fileName });
+    assert.ok(
+        cpp.includes("bbl::set_pbr_clearcoat(") &&
+            cpp.includes("bbl::set_pbr_iridescence("),
+        cpp,
+    );
+});
+
 test("records a linear-depth material as the entry compiler does", () => {
     const fileName = "linear-depth.ts";
     const source = `import { addToScene, createArcRotateCamera, createBox, createEngine, createGround, createLinearDepthMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
