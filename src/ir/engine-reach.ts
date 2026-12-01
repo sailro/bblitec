@@ -221,6 +221,7 @@ import {
 } from "../physics-shape-parameters.js";
 import {
     DDS_ENVIRONMENT_BACKGROUND_OPTIONS,
+    DDS_ENVIRONMENT_OPTION_NAMES,
     ENVIRONMENT_OPTION_NAMES,
     HDR_ENVIRONMENT_OPTION_NAMES,
     NO_HDR_ENVIRONMENT_OPTIONS,
@@ -9666,10 +9667,10 @@ function ddsEnvironmentBrdfUrl(
         );
     for (const [name, field] of Object.entries(known))
         if (
-            name === "brdfUrl"
+            !DDS_ENVIRONMENT_OPTION_NAMES.includes(name) ||
+            (name === "brdfUrl"
                 ? typeof field !== "string"
-                : !["skipSkybox", "skipGround"].includes(name) ||
-                  typeof field !== "boolean"
+                : typeof field !== "boolean")
         )
             refuse(
                 site,
