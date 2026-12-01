@@ -1,4 +1,6 @@
 import {
+    LIGHT_VECTOR_COMPONENT,
+    meshBoundOverrideCpp,
     meshMaterialAssignmentCpp,
     recordMeshMaterial,
     sceneCameraAssignmentCpp,
@@ -828,10 +830,10 @@ function emitLightVectorComponentAssignment(
         name: value,
         initializer: context.compileNumber(expression.right, "float"),
     });
-    context.reachFeature("light:parameters", expression);
+    context.reachFeature(LIGHT_VECTOR_COMPONENT.feature, expression);
     context.emit({
         kind: "expression",
-        code: `bbl::set_light_${vector}_component(${engine}, ${light.cpp}, ${axis}u, ${value});`,
+        code: LIGHT_VECTOR_COMPONENT.cpp(engine, light.cpp, vector, axis, value),
     });
 }
 
@@ -4634,17 +4636,13 @@ function emitBoundMinAssignment(
     ) {
         requireSimpleAssignment(context, expression, `mesh ${property}`);
         const engine = context.requireEngine(target, expression);
-        const nativeProperty =
-            property === "boundMin" ? "bounds_min" : "bounds_max";
-        const side = property === "boundMin" ? "min" : "max";
-        context.emit({
-            kind: "expression",
-            code: `${recordAt(`${engine}.meshes`, target.cpp)}.${nativeProperty}_override = ${context.compileVec3(expression.right, "float")};`,
-        });
-        context.emit({
-            kind: "expression",
-            code: `${recordAt(`${engine}.meshes`, target.cpp)}.has_bounds_${side}_override = true;`,
-        });
+        for (const code of meshBoundOverrideCpp(
+            engine,
+            target.cpp,
+            property,
+            context.compileVec3(expression.right, "float"),
+        ))
+            context.emit({ kind: "expression", code });
         return true;
     }
     return false;

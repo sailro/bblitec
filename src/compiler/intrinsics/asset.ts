@@ -242,6 +242,36 @@ export function environmentLoad(
     };
 }
 
+/**
+ * What `loadDdsEnvironment(scene, url, { brdfUrl })` packages, reaches
+ * and calls (src/loader-env/load-dds-env.ts): the prefiltered cubemap is
+ * the IBL source itself, uploaded mip for mip, its irradiance harmonics
+ * projected out of mip 0; both halves are settled by the asset, so both
+ * are compiled into the package the runtime reads. The pin creates no
+ * skybox or ground: `skipSkybox` and `skipGround` change nothing. The one
+ * owner, for the entry compiler and the IR's engine reach.
+ */
+export function ddsEnvironmentLoad(
+    registry: Pick<AssetRegistry, "registerAsset" | "resolveBundledAsset">,
+    environmentUrl: string,
+    brdfUrl: string,
+): { readonly features: readonly Feature[]; readonly cpp: (scene: string) => string } {
+    const environmentAsset = registry.registerAsset(
+        environmentUrl,
+        "dds-environment",
+    );
+    const brdfAsset = brdfUrl
+        ? registry.registerAsset(registry.resolveBundledAsset(brdfUrl), "texture")
+        : undefined;
+    return {
+        features: ["environment:ibl", "environment:dds"],
+        cpp: (scene) =>
+            `bbl::load_dds_environment(${scene}, bbl::DdsEnvironmentOptions{` +
+            `${assetPathCpp(environmentAsset.output)}, ` +
+            `${brdfAsset ? assetPathCpp(brdfAsset.output) : stringLiteral("")}})`,
+    };
+}
+
 export interface AssetIntrinsicContext
     extends
         IntrinsicCallContext,
@@ -1569,13 +1599,7 @@ function compileLoadDdsEnvironment(
     context: AssetIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    // src/loader-env/load-dds-env.ts: a prefiltered DDS cubemap is
-    // the IBL source itself, uploaded mip for mip, with the
-    // irradiance harmonics projected out of mip 0. Both halves are
-    // settled by the asset, so both are compiled into the package
-    // the runtime reads. The pinned loader takes no skybox or
-    // ground of its own — `skipSkybox`/`skipGround` are accepted
-    // but deliberately ignored by both the pin and this adapter.
+    // `ddsEnvironmentLoad` owns what it packages, reaches and calls.
     context.expectArgumentCount(call, 2, 3);
     const scene = context.compileValue(argumentAt(call, 0));
     context.expectKind(scene, "scene", argumentAt(call, 0));
@@ -1585,26 +1609,9 @@ function compileLoadDdsEnvironment(
               call.arguments[2],
           )
         : "";
-    const environmentAsset = context.assetRegistry.registerAsset(
-        source,
-        "dds-environment",
-    );
-    const brdfAsset = brdfUrl
-        ? context.assetRegistry.registerAsset(
-              context.assetRegistry.resolveBundledAsset(brdfUrl),
-              "texture",
-          )
-        : undefined;
-    context.reachFeature("environment:ibl", call);
-    context.reachFeature("environment:dds", call);
-    return {
-        kind: "void",
-        cpp:
-            `bbl::load_dds_environment(${scene.cpp}, ` +
-            `bbl::DdsEnvironmentOptions{` +
-            `${assetPathCpp(environmentAsset.output)}, ` +
-            `${brdfAsset ? `${assetPathCpp(brdfAsset.output)}` : context.cppString("")}})`,
-    };
+    const load = ddsEnvironmentLoad(context.assetRegistry, source, brdfUrl);
+    for (const feature of load.features) context.reachFeature(feature, call);
+    return { kind: "void", cpp: load.cpp(scene.cpp) };
 }
 
 function compileLoadHdrEnvironment(
