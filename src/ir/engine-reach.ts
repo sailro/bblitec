@@ -183,6 +183,7 @@ import {
     type EngineCreationOptions,
     type SpelledField,
     RENDER_TASK_TRANSMISSION,
+    RENDER_TASK_MESH_REFRESH,
     SURFACE_SCENE_REGISTRATION,
     DEFAULT_RENDER_TASK_READ,
 } from "../engine-operations.js";
@@ -5947,6 +5948,14 @@ export function engineReach(
                         target.signature.samples === 1,
                 };
             }
+            // A retained render task's (`RENDER_TASK_MESH_REFRESH`).
+            case "enableRenderTaskMeshRefresh":
+                return args[0]?.kind === "render-task"
+                    ? undefined
+                    : refuse(
+                          call.node,
+                          RENDER_TASK_MESH_REFRESH.renderTaskRefusal,
+                      );
             // A render task's own grab in the pin's raw mode
             // (`RENDER_TASK_TRANSMISSION`): `linear: false` generation knows.
             case "enableRenderTaskTransmission": {

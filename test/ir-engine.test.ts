@@ -6890,6 +6890,84 @@ main().catch(console.error);
         );
 });
 
+test("refreshes a render task's meshes and awaits a CSM static cache whose rejection is the promise's", (t) => {
+    const source = (cache: string, refresh = "enableRenderTaskMeshRefresh(task);") =>
+        `import { addMeshToTask, addTaskAtStart, addToScene, createArcRotateCamera, createBox, createCsmDirectionalShadowGenerator, createDirectionalLight, createEngine, createRenderTargetTexture, createRenderTask, createSceneContext, enableCsmStaticCache, enableRenderTaskMeshRefresh, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const { rt } = createRenderTargetTexture(engine, { lbl: "task", format: engine.format, dFormat: "depth24plus-stencil8", samples: 1, size: { width: 64, height: 64 } });
+    const task = createRenderTask({ name: "task", rt, clrColor: { r: 0, g: 0, b: 0, a: 1 }, cam: scene.camera, cs: true, autoMirror: false }, engine, scene);
+    ${refresh}
+    addTaskAtStart(scene, task);
+    addMeshToTask(task, box);
+    const light = createDirectionalLight([0, -1, -1], 0.8);
+    addToScene(scene, light);
+    light.shadowGenerator = createCsmDirectionalShadowGenerator(engine, light, { mapSize: 512, numCascades: 2 });
+    setShadowTaskCasterMeshes(light.shadowGenerator, [box]);
+    await enableCsmStaticCache(engine, light.shadowGenerator, ${cache});
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("{ refitAngle: 0.01, staticCascadesPerFrame: 1 }"),
+        { fileName: "task-refresh-csm-cache.ts" },
+    );
+    assert.match(cpp, /bbl::enable_render_task_mesh_refresh\([^;]*, l\d+_task\)/);
+    // The options in the native call's order, the unnamed ones absent.
+    assert.match(
+        cpp,
+        /const auto rejection = bbl::enable_csm_static_cache\([^;]*, 0\.01, std::nullopt, std::optional<double>\{1\.0\}, std::nullopt\); return \(rejection \? bbl::js::Promise<bbl::js::PromiseVoid>::rejected\(\*rejection\)/,
+    );
+    for (const feature of [
+        "frame-graph:task-mesh-refresh",
+        "shadow:csm-static-cache",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/task-refresh-csm-cache");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        // Awaiting the cache keeps the program asynchronous: a window realm's.
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/DBBLITE_WORKERS=1",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    for (const [cache, detail] of [
+        [
+            "{ staticCascadesPerFrame: 1 }",
+            "enableCsmStaticCache: enableCsmStaticCache requires refitAngle.",
+        ],
+        [
+            "{ refitAngle: 0.01, budget: 2 }",
+            "enableCsmStaticCache: enableCsmStaticCache options are refitAngle, refitMaxIntervalMs, staticCascadesPerFrame and cascadeCoveragePadding.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(cache), {
+                    fileName: "task-refresh-csm-cache.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+            cache,
+        );
+});
+
 test("spells a polyhedron by its pinned table row, and an extrusion and a ribbon along points the run builds", (t) => {
     const source = (type: string) =>
         `import { addToScene, createArcRotateCamera, createEngine, createExtrudeShape, createPolyhedron, createRibbon, createSceneContext, registerScene, startEngine } from "babylon-lite";

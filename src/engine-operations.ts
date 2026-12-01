@@ -83,6 +83,7 @@ import {
     type PbrLayerSetter,
 } from "./pbr-layer-setters.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
+import { rejectedWhenRefused } from "./compiler/promises.js";
 import {
     DEFAULT_RENDER_TASK_FEATURES,
     DEFAULT_RENDER_TASK_FUNCTION,
@@ -1674,6 +1675,59 @@ function animationManagerFromBag(bag: SpelledField): string {
         ),
     });
 }
+
+/**
+ * `enableRenderTaskMeshRefresh(task)`
+ * (src/frame-graph/render-task-mesh-refresh.ts): a retained render task
+ * follows its meshes' bindings as they change.
+ */
+export const RENDER_TASK_MESH_REFRESH = {
+    features: [
+        "renderer:scene",
+        "renderer:geometry-output",
+        "frame-graph:task-mesh-refresh",
+    ] satisfies Feature[],
+    renderTaskRefusal: "Mesh refresh requires a retained render task.",
+    cpp: (engine: string, task: string): string =>
+        `bbl::enable_render_task_mesh_refresh(${engine}, ${task})`,
+} as const;
+
+/**
+ * `enableCsmStaticCache(engine, generator, options)`
+ * (src/shadow/enable-csm-static-cache.ts): the pin rejects its promise
+ * rather than throwing, so the native call returns the rejection, which
+ * becomes the awaited promise's. `refitAngle` is required; each other
+ * option is the native call's optional, absent where the scene names none.
+ */
+export const CSM_STATIC_CACHE = {
+    feature: "shadow:csm-static-cache",
+    options: [
+        "refitAngle",
+        "refitMaxIntervalMs",
+        "staticCascadesPerFrame",
+        "cascadeCoveragePadding",
+    ],
+    optionsRefusal:
+        "enableCsmStaticCache options are refitAngle, refitMaxIntervalMs, staticCascadesPerFrame and cascadeCoveragePadding.",
+    requiredRefusal: "enableCsmStaticCache requires refitAngle.",
+    /** One option's operand from its spelling (undefined unnamed): `refitAngle` as it is, another the native optional. */
+    optionCpp: (name: string, cpp: string | undefined): string =>
+        name === "refitAngle"
+            ? (cpp ?? "")
+            : cpp === undefined
+              ? "std::nullopt"
+              : `std::optional<double>{${cpp}}`,
+    /** The native call over the options' operands in `options` order, returning its rejection. */
+    cpp: (engine: string, generator: string, options: readonly string[]): string =>
+        `bbl::enable_csm_static_cache(${[engine, generator, ...options].join(", ")})`,
+    /** The promise of a call whose rejection `rejection` names. */
+    promiseCpp: (rejection: string): string =>
+        rejectedWhenRefused(
+            rejection,
+            "bbl::js::PromiseVoid",
+            "bbl::js::Promise<bbl::js::PromiseVoid>::resolved({})",
+        ),
+} as const;
 
 /** An operation lowered for a glTF animation group alone, given a property one. */
 export function gltfAnimationGroupOnly(operation: string): string {
@@ -3884,6 +3938,53 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::ir::render_task_gpu_timings(${gpuTaskTimingStateCpp(engine ?? "")})`,
         value: true,
         synchronous: true,
+    },
+    /** A retained render task's (the engine reach checks the task is one). */
+    enableRenderTaskMeshRefresh: {
+        features: RENDER_TASK_MESH_REFRESH.features,
+        parameters: [handle("task")],
+        required: 1,
+        spell: (engine, [task]) =>
+            RENDER_TASK_MESH_REFRESH.cpp(engine, task ?? ""),
+        synchronous: true,
+    },
+    /** Its promise rejected with what the native call returns (`CSM_STATIC_CACHE`). */
+    enableCsmStaticCache: {
+        ordered: true,
+        features: [CSM_STATIC_CACHE.feature],
+        parameters: [
+            handle("engine"),
+            handle("shadow-generator"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    for (const name of options.names ??
+                        options.fail("its options are an object literal here."))
+                        if (!CSM_STATIC_CACHE.options.some((each) => each === name))
+                            options.fail(CSM_STATIC_CACHE.optionsRefusal);
+                    if (!options.field?.("refitAngle"))
+                        options.fail(CSM_STATIC_CACHE.requiredRefusal);
+                    return CSM_STATIC_CACHE.options
+                        .map((name) => {
+                            const field = options.field?.(name);
+                            return CSM_STATIC_CACHE.optionCpp(
+                                name,
+                                field &&
+                                    (field.number?.() ??
+                                        field.fail(
+                                            `its ${name} is a number here.`,
+                                        )),
+                            );
+                        })
+                        .join(", ");
+                },
+            },
+        ],
+        required: 3,
+        spell: (_engine, [engine, generator, options]) =>
+            `bbl::ir::promise_void([&]() { const auto rejection = ${CSM_STATIC_CACHE.cpp(engine ?? "", generator ?? "", [options ?? ""])}; return ${CSM_STATIC_CACHE.promiseCpp("rejection")}; }())`,
+        value: true,
+        synchronous: false,
     },
     setRenderTaskGpuTimingEnabled: {
         ordered: true,

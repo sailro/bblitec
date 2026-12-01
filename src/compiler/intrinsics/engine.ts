@@ -8,6 +8,7 @@ import {
     overlayTargetsCpp,
     postProcessCompositeCpp,
     postProcessTaskCpp,
+    RENDER_TASK_MESH_REFRESH,
     RENDER_TASK_TRANSMISSION,
     sceneContextCreationCpp,
     ADDITIONAL_SURFACE,
@@ -835,15 +836,15 @@ export function compileEngineIntrinsic(
             const task = context.compileValue(argumentAt(call, 0));
             context.expectKind(task, "task", call);
             if (!task.renderTask)
-                context.fail(
-                    call,
-                    "Mesh refresh requires a retained render task.",
-                );
-            reachRenderer(context, call);
-            context.reachFeature("frame-graph:task-mesh-refresh", call);
+                context.fail(call, RENDER_TASK_MESH_REFRESH.renderTaskRefusal);
+            for (const feature of RENDER_TASK_MESH_REFRESH.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp: `bbl::enable_render_task_mesh_refresh(${context.requireEngine(task, call)}, ${task.cpp})`,
+                cpp: RENDER_TASK_MESH_REFRESH.cpp(
+                    context.requireEngine(task, call),
+                    task.cpp,
+                ),
             };
         }
 
