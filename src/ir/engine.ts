@@ -4218,8 +4218,22 @@ function deferHostLookups(program: IrProgram, engine: IrLocal): void {
                 ])
             )
                 continue;
-            outer.splice(index, 1);
-            deferred.unshift(statement);
+            // The module keeps its binding, declared without its value
+            // (nothing reads it before the creation); the lookup is its
+            // assignment, right after the creation.
+            const { local, initializer } = statement;
+            local.reassigned = true;
+            outer[index] = { kind: "declare", local };
+            deferred.unshift({
+                kind: "expression",
+                value: {
+                    kind: "assign",
+                    target: { kind: "local", local },
+                    value: initializer!,
+                    node: initializer!.node,
+                    type: initializer!.type,
+                },
+            });
         }
         // One that stays would look up a document no engine holds yet.
         for (const statement of outer.slice(0, Math.max(call, 0)))
