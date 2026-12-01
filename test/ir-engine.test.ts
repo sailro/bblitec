@@ -7571,6 +7571,40 @@ main().catch(console.error);
     assert.equal(manifest.customShaderPrograms.length, 2, cpp);
 });
 
+test("formats an approximated Math member into generation-time text, keeping it native at run time", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+const SCALE = Math.cos(0.5).toFixed(4);
+const vertexSource = \`@vertex fn mainVertex(input: VertexInput) -> @builtin(position) vec4<f32> {
+  return shaderSystem.worldViewProjection * vec4<f32>(input.position * \${SCALE}, 1.0);
+}\`;
+const fragmentSource = \`@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\`;
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+box.material = createShaderMaterial({ name: "scaled", vertexSource, fragmentSource, attributes: ["position"], uniforms: ["worldViewProjection"] });
+addToScene(scene, box);
+let time = 0;
+onBeforeRender(scene, (delta) => {
+    time += delta;
+    box.position.y = Math.pow(Math.max(time, 1), 0.5);
+});
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "formatted-math.ts" },
+    );
+    // JavaScript's cos, formatted where JavaScript formats it.
+    assert.ok(
+        manifest.customShaderPrograms.some((program) =>
+            JSON.stringify(program).includes(Math.cos(0.5).toFixed(4)),
+        ),
+    );
+    // A run-time pow stays the native call.
+    assert.match(cpp, /std::pow\(/);
+});
+
 test("runs a shader stage's closed builder at generation, a run-time number it formats read from a lifted uniform", () => {
     const source = (builders: string, body: string) =>
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
