@@ -285,7 +285,7 @@ export function engineStage(
         );
     }
     const erasedSurfaces = eraseSurfaceCanvases(program, surfaces);
-    if (engine_ && !realm) deferHostLookups(engine_);
+    if (engine_ && !realm) deferHostLookups(program, engine_);
     return {
         engine,
         entryWrapper: wrapper?.function,
@@ -4148,7 +4148,7 @@ function pageCanvasRead(test: IrExpression): boolean {
  * document its page is, so the lookup runs right after the creation, where
  * nothing between reads the local it declares (a lookup runs no code).
  */
-function deferHostLookups(engine: IrLocal): void {
+function deferHostLookups(program: IrProgram, engine: IrLocal): void {
     const statements = engine.function.body.statements;
     const isLookup = (value: IrExpression): boolean => {
         const call = unview(value);
@@ -4173,21 +4173,65 @@ function deferHostLookups(engine: IrLocal): void {
             (statement) =>
                 statement.kind === "declare" && statement.local === engine,
         );
+    const deferrable = (
+        statement: IrStatement,
+        between: readonly IrStatement[],
+    ): statement is IrStatement & { kind: "declare" } =>
+        statement.kind === "declare" &&
+        statement.initializer !== undefined &&
+        !statement.local.reassigned &&
+        isLookup(statement.initializer) &&
+        !between.some((later) => reads(later, statement.local));
     const deferred: IrStatement[] = [];
     for (let index = created() - 1; index >= 0; index--) {
         const statement = statements[index]!;
-        if (
-            statement.kind !== "declare" ||
-            !statement.initializer ||
-            statement.local.reassigned ||
-            !isLookup(statement.initializer) ||
-            statements
-                .slice(index + 1, created() + 1)
-                .some((later) => reads(later, statement.local))
-        )
+        if (!deferrable(statement, statements.slice(index + 1, created() + 1)))
             continue;
         statements.splice(index, 1);
         deferred.unshift(statement);
+    }
+    // A module's lookup before its call of the function creating the
+    // engine (\`const input = ...; void run();\`), where nothing before the
+    // creation reads it: the same deferral, into that function.
+    const creator = engine.function;
+    // `run();` or `void run();`: the entry's statement calling it.
+    const callsCreator = (statement: IrStatement): boolean => {
+        if (statement.kind !== "expression") return false;
+        let value = unview(statement.value);
+        if (value.kind === "unary" && value.operator === "void")
+            value = unview(value.operand);
+        return (
+            value.kind === "call" &&
+            value.callee.kind === "function" &&
+            value.callee.function === creator
+        );
+    };
+    if (creator !== program.entry) {
+        const outer = program.entry.body.statements;
+        const call = outer.findIndex(callsCreator);
+        for (let index = call - 1; index >= 0; index--) {
+            const statement = outer[index]!;
+            if (
+                !deferrable(statement, [
+                    ...outer.slice(index + 1, call),
+                    ...statements.slice(0, created() + 1),
+                ])
+            )
+                continue;
+            outer.splice(index, 1);
+            deferred.unshift(statement);
+        }
+        // One that stays would look up a document no engine holds yet.
+        for (const statement of outer.slice(0, Math.max(call, 0)))
+            if (
+                statement.kind === "declare" &&
+                statement.initializer &&
+                isLookup(statement.initializer)
+            )
+                refuse(
+                    statement.initializer.node,
+                    "A page element looked up before the function creating the engine runs, and read before the creation, is not reached yet: no engine holds the document yet.",
+                );
     }
     if (deferred.length > 0) statements.splice(created() + 1, 0, ...deferred);
 }

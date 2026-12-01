@@ -1722,6 +1722,41 @@ main().catch(console.error);
     );
 });
 
+test("looks a module's page element up once the function it calls has created the engine", () => {
+    const source = (
+        between: string,
+    ) => `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const input = document.getElementById("textInput") as HTMLTextAreaElement;
+${between}
+async function run(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    console.log(input.value);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void run();
+`;
+    const { cpp } = compileIrSource(source(""), {
+        fileName: "deferred-lookup.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::create_engine\([\s\S]*bbl::ui_find_element_by_id\(\w+, std::string\("textInput"\)\)/,
+    );
+    assert.doesNotMatch(cpp, /ui_find_element_by_id\(\(\*stored_engine\)/);
+    assert.throws(
+        () =>
+            compileIrSource(source("console.log(input.id);"), {
+                fileName: "deferred-lookup.ts",
+            }),
+        /A page element looked up before the function creating the engine runs, and read before the creation, is not reached yet/,
+    );
+});
+
 test("erases a test hook on the window with the closures only it holds", () => {
     const source = (
         read: string,
