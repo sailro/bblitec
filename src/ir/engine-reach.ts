@@ -180,6 +180,7 @@ import {
 import { engineCanvasIds } from "../compiler/browser-erasure.js";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import { configureDecoderBase } from "../compiler/asset-decoders.js";
+import { GEOMETRY_VELOCITY } from "../compiler/intrinsics/geometry-velocity.js";
 import {
     BABYLON_LOAD_OPTIONS,
     BABYLON_LOAD_OPTIONS_REFUSAL,
@@ -4687,6 +4688,51 @@ export function engineReach(
                         "A light added to a scene the engine reach does not know.",
                     );
                 recordSceneLight(sceneManifest, scene.value, resource.value);
+                return undefined;
+            }
+            // The velocity of a geometry task's views, which composition reads
+            // at registration (`GEOMETRY_VELOCITY`, the entry compiler's rules).
+            case "enableGeometryVelocity": {
+                const [task] = args;
+                if (task?.kind !== "geometry-task")
+                    return refuse(
+                        call.node,
+                        "enableGeometryVelocity requires a createGeometryRendererTask task.",
+                    );
+                const options = argument(call, 1);
+                const known = options ? generationValue(options) : {};
+                if (
+                    !isKnownRecord(known) ||
+                    Object.keys(known).some((name) => name !== "previousDepth") ||
+                    (known.previousDepth !== undefined &&
+                        typeof known.previousDepth !== "boolean")
+                )
+                    return refuse(
+                        options?.node ?? call.node,
+                        "enableGeometryVelocity's options are an object generation knows, of a boolean previousDepth.",
+                    );
+                const previousDepth = known.previousDepth === true;
+                const refusal = GEOMETRY_VELOCITY.refusal(
+                    task.manifest,
+                    previousDepth,
+                );
+                if (refusal) return refuse(call.node, refusal);
+                if (registered || started)
+                    return refuse(call.node, GEOMETRY_VELOCITY.lateRefusal);
+                sceneManifest.recordGeometryVelocity(
+                    task.manifest,
+                    previousDepth,
+                    call.node,
+                );
+                reachFeature(GEOMETRY_VELOCITY.feature, call.node);
+                preparedCalls.set(call, (engine, [operand]) =>
+                    GEOMETRY_VELOCITY.cpp(
+                        engine,
+                        operand?.cpp ??
+                            refuse(call.node, "enableGeometryVelocity takes its task."),
+                        previousDepth,
+                    ),
+                );
                 return undefined;
             }
             // A light leaves the scene's light topology; a node reaches the

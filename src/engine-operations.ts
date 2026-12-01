@@ -3959,6 +3959,15 @@ export const ENGINE_OPERATIONS = operations({
         result: "task",
         synchronous: true,
     },
+    /** Its rules and call are `GEOMETRY_VELOCITY`'s, which the engine reach applies. */
+    enableGeometryVelocity: {
+        ordered: true,
+        features: [],
+        parameters: [handle("task"), { kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        synchronous: true,
+    },
     /** Its descriptor prepared whole by the engine reach (`decideCopyTask`). */
     createCopyToTextureTask: {
         features: ["renderer:scene", "renderer:geometry-output"],

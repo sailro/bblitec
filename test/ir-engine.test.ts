@@ -7270,3 +7270,35 @@ if (Math.random() > 0.5) removeFromScene(scene, box);
         /records per call, where the engine reach does not walk it once in run order/,
     );
 });
+
+test("enables a geometry task's velocity and sizes a box per call at run time", () => {
+    const source = (size: string) => `import { addTask, addToScene, createArcRotateCamera, createBox, createEngine, createGeometryRendererTask, createSceneContext, enableGeometryVelocity, GeometryTextureType, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function box(engine: EngineContext, scene: SceneContext, size: number): void {
+    addToScene(scene, createBox(engine, { size: ${size} }));
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement, { msaaSamples: 1 });
+const scene = createSceneContext(engine, { defaultRenderTask: false });
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+box(engine, scene, 0.9);
+box(engine, scene, 0.7);
+const geometry = createGeometryRendererTask({ name: "velocity", samples: 1, textureDescriptions: [{ type: GeometryTextureType.LINEAR_VELOCITY, format: "rgba16float" }] }, engine, scene);
+enableGeometryVelocity(geometry, { previousDepth: true });
+addTask(scene, geometry);
+await registerScene(scene);
+await startEngine(engine);
+`;
+    const { cpp, manifest } = compileIrSource(source("size"), {
+        fileName: "velocity.ts",
+    });
+    assert.match(cpp, /bbl::upstream::enable_geometry_velocity\(.*, true\)/);
+    assert.match(cpp, /bbl::create_box\(.*, bbl::BoxOptions\{static_cast<float>\(\w+_size\), /);
+    assert.ok(manifest.features.includes("renderer:geometry-velocity"));
+    assert.throws(
+        () =>
+            compileIrSource(source("Math.random()"), {
+                fileName: "velocity-random.ts",
+            }),
+        /createBox's size takes a number generation knows here\./,
+    );
+});
