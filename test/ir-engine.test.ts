@@ -9654,6 +9654,47 @@ console.log(info.hit ? (info.pickedMesh?.name ?? "") : "miss");
     assert.ok(manifest.features.includes("mesh:visible"));
 });
 
+test("reads a pick that may be absent through the engine, never dynamically", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine, type PickingInfo, type SceneContext } from "babylon-lite";
+async function pickHit(scene: SceneContext): Promise<PickingInfo | null> {
+    const info = await pickAsync(createGpuPicker(scene), 640, 360);
+    return info.hit ? info : null;
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+addToScene(scene, createBox(engine, 1));
+await registerScene(scene);
+await startEngine(engine);
+const found = await pickHit(scene);
+console.log(found?.hit ? "hit" : "miss");
+`,
+        { fileName: "pick-absent.ts" },
+    );
+    // The present pick's field, read through the engine.
+    assert.match(
+        cpp,
+        /if \(bbl::ir::is_nullish\((\w+)\)\) return bbl::ir::Value\(\); return bbl::ir::box\(bbl::ir::unbox_engine<bbl::PickingInfo>\(\1, "a picking-info"\)\.hit\);/,
+    );
+    assert.doesNotMatch(cpp, /bbl::ir::get\([^;]*"hit"/);
+    // A dynamic access of one refuses where it is compiled.
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createGpuPicker, createEngine, createSceneContext, pickAsync, type PickingInfo } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const info = await pickAsync(createGpuPicker(createSceneContext(engine)), 0, 0);
+const found: PickingInfo | null = Math.random() > 0.5 ? info : null;
+const key = Math.random() > 0.5 ? "hit" : "bu";
+console.log(found?.[key]);
+`,
+                { fileName: "pick-absent-keyed.ts" },
+            ),
+        /An optional element read on an engine object \(picking-info\) is not spelled/,
+    );
+});
+
 test("removes a mesh from its scene wherever it runs, and a light in run order", () => {
     const source = (
         late: string,
