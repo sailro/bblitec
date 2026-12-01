@@ -3570,6 +3570,28 @@ function inlineEngineAliases(program: IrProgram): void {
                     !statement.initializer
                 )
                     continue;
+                // A view of the engine object a never reassigned local holds
+                // (`scene as unknown as { _rebuildHook?: unknown }`): each
+                // read of the alias is the view, which reads the engine
+                // object's properties through the engine.
+                const viewed = statement.initializer;
+                const held = unview(viewed);
+                if (
+                    viewed.kind === "view" &&
+                    held.kind === "local" &&
+                    !held.local.reassigned &&
+                    engineHandleKind(held.type)
+                ) {
+                    const alias = statement.local;
+                    statements.splice(at--, 1);
+                    fn.locals.splice(fn.locals.indexOf(alias), 1);
+                    rewriteFunction(fn, (expression) =>
+                        expression.kind === "local" && expression.local === alias
+                            ? viewed
+                            : undefined,
+                    );
+                    continue;
+                }
                 const vector = unview(statement.initializer);
                 if (vector.kind !== "property") continue;
                 const alias = statement.local;
