@@ -2558,22 +2558,20 @@ function settledDocument(
  */
 function builtDocument(fn: IrFunction): GenerationValue | undefined {
     const statements = fn.body.statements;
-    const last = statements.at(-1);
-    if (
-        last?.kind !== "return" ||
-        !last.value ||
-        !statements
-            .slice(0, -1)
-            .every(
-                (each) =>
-                    each.kind === "declare" &&
-                    !each.local.reassigned &&
-                    each.initializer &&
-                    generationValue(each.initializer) !== UNKNOWN_AT_GENERATION,
-            )
-    )
-        return undefined;
-    const value = generationValue(last.value);
+    let returned: IrExpression | undefined;
+    for (const [index, each] of statements.entries()) {
+        if (each.kind === "return" && index === statements.length - 1)
+            returned = each.value;
+        else if (
+            each.kind !== "declare" ||
+            each.local.reassigned ||
+            !each.initializer ||
+            generationValue(each.initializer) === UNKNOWN_AT_GENERATION
+        )
+            return undefined;
+    }
+    if (!returned) return undefined;
+    const value = generationValue(returned);
     if (typeof value !== "object" || value === null) return undefined;
     const holdsDocument = (held: GenerationValue): boolean =>
         typeof held === "object" &&

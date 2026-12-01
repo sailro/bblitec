@@ -323,7 +323,7 @@ export function runApplicationFunction(
         value: ExecutedArgument | undefined,
         index: number,
     ): unknown => {
-        const crossed = context.readOnlyArguments
+        const crossed: unknown = context.readOnlyArguments
             ? Reflect.apply(freeze, undefined, [inRealm(value)])
             : inRealm(value);
         const numbers = context.unreadNumbers?.get(index);
