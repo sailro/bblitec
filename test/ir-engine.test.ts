@@ -5514,3 +5514,40 @@ await startEngine(engine);
     assert.ok(selected, cpp);
     assert.equal(selected.split("bbl::create_pbr_material(").length - 1, 2);
 });
+
+test("splits the calls taking a creation split per call, each over its arm", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createRectAreaLight, createSceneContext, createStandardMaterial, enableRectAreaLights, loadTexture2D, processAreaLightTexture, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+async function emitter(scene: SceneContext, engine: EngineContext, asset: string): Promise<void> {
+    const light = createRectAreaLight([0, 0, 0], 2, 2);
+    const source = await loadTexture2D(engine, \`https://example.com/\${asset}\`, { srgb: false });
+    light.emissionTexture = await processAreaLightTexture(engine, source);
+    const material = createStandardMaterial();
+    setStandardEmissiveTexture(material, source);
+    addToScene(scene, light);
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await emitter(scene, engine, "a.png");
+    await emitter(scene, engine, "b.png");
+    enableRectAreaLights(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "emitters.ts" },
+    );
+    const processed = cpp
+        .split("\n")
+        .find((line) => line.includes("bbl::process_area_light_texture("));
+    assert.ok(processed, cpp);
+    assert.match(processed, /_asset == std::string\("a\.png"\)\) \? bbl::process_area_light_texture\(/);
+    assert.equal(
+        processed.split("bbl::process_area_light_texture(").length - 1,
+        2,
+    );
+});

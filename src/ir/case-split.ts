@@ -15,7 +15,10 @@
  *   (`knownLoopElements`), or per primitive the call sites of its function
  *   pass a parameter (`passedArguments`): one creation per element or per
  *   primitive, so each spells the same on every path the reach walks it
- *   (`PathSpellings`).
+ *   (`PathSpellings`). An engine call taking the local such a creation
+ *   is declared into is split over the same outcomes, each the same call:
+ *   its spelling may read what the handle's creation decided (a processed
+ *   image baked from a load's file).
  */
 import type ts from "typescript";
 import { engineOperation } from "../engine-operations.js";
@@ -90,26 +93,78 @@ export function splitCreationCases(
     );
     for (const fn of program.functions) {
         const loops = enclosingLoops(fn.body);
+        const declared = declaredCreations(fn.body);
+        const splitHandles = new Map<IrLocal, readonly Arm[]>();
         rewriteFunction(fn, (expression) => {
             const name = engineCallName(expression);
+            if (!name) return undefined;
             if (name === "createShaderMaterial")
                 return splitCreation(fn, expression, checker, reads);
-            const prepared = name && preparedIndices(name);
-            return prepared && prepared.length > 0
-                ? splitPathCreation(fn, expression, prepared, {
-                      checker,
-                      reads,
-                      selectors: [
-                          ...loopSelectors(
-                              loops.get(expression) ?? [],
-                              storedThrough,
-                          ),
-                          ...callSelectors(fn),
-                      ],
-                  })
-                : undefined;
+            const prepared = preparedIndices(name);
+            const split =
+                (prepared.length > 0
+                    ? splitPathCreation(fn, expression, prepared, {
+                          checker,
+                          reads,
+                          selectors: [
+                              ...loopSelectors(
+                                  loops.get(expression) ?? [],
+                                  storedThrough,
+                              ),
+                              ...callSelectors(fn),
+                          ],
+                      })
+                    : undefined) ?? handleSplit(expression, splitHandles);
+            if (!split) return undefined;
+            const local = declared.get(expression);
+            if (local) splitHandles.set(local, split.arms);
+            return selection(expression, split.arms, split.creations, checker);
         });
     }
+}
+
+/** A creation split over its arms: one creation per arm. */
+interface Split {
+    readonly arms: readonly Arm[];
+    readonly creations: readonly IrExpression[];
+}
+
+/** Each engine call a never-reassigned local of a block is declared with (awaited or not), by the call. */
+function declaredCreations(body: IrBlock): Map<IrExpression, IrLocal> {
+    const declared = new Map<IrExpression, IrLocal>();
+    walker(
+        () => undefined,
+        (statement) => {
+            if (
+                statement.kind !== "declare" ||
+                statement.local.reassigned ||
+                !statement.initializer
+            )
+                return;
+            const value = unview(statement.initializer);
+            const call = value.kind === "await" ? unview(value.value) : value;
+            if (engineCallName(call)) declared.set(call, statement.local);
+        },
+    ).block(body);
+    return declared;
+}
+
+/**
+ * An engine call taking, as an argument, a local a split creation was
+ * declared into (`splitHandles`): the same call per arm of that split.
+ */
+function handleSplit(
+    call: IrExpression,
+    splitHandles: ReadonlyMap<IrLocal, readonly Arm[]>,
+): Split | undefined {
+    if (call.kind !== "call" || call.arguments.some((each) => each.spread))
+        return undefined;
+    for (const argument of call.arguments) {
+        const value = unview(argument.value);
+        const arms = value.kind === "local" && splitHandles.get(value.local);
+        if (arms) return { arms, creations: arms.map(() => ({ ...call })) };
+    }
+    return undefined;
 }
 
 /** `reads`: whether a property read may run a getter's code (`definesAccessors`). */
@@ -304,7 +359,7 @@ function splitPathCreation(
     call: IrExpression,
     prepared: readonly number[],
     split: PathSplit,
-): IrExpression | undefined {
+): Split | undefined {
     if (call.kind !== "call" || call.arguments.some((each) => each.spread))
         return undefined;
     const known = (): number =>
@@ -361,7 +416,7 @@ function splitPathCreation(
             arguments: residual.filter((argument) => argument !== undefined),
         });
     }
-    return selection(call, arms, creations, split.checker);
+    return { arms, creations };
 }
 
 /**

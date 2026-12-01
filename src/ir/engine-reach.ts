@@ -5442,15 +5442,23 @@ export function engineReach(
                     reachFeature(ANIMATION_GROUP_MASK_FEATURE, value.node);
                     storeSpellings.set(value.node, stored);
                 }
-                // A rect area light's emission, a processed image.
-                const image = unview(value.value);
+                // A rect area light's emission, a processed image (or a
+                // case split's selection of them, `splitCreationCases`).
+                const images = (image: IrExpression): IrExpression[] => {
+                    const at = unview(image);
+                    return at.kind === "await"
+                        ? images(at.value)
+                        : at.kind === "conditional"
+                          ? [...images(at.then), ...images(at.otherwise)]
+                          : [at];
+                };
                 if (
                     value.target.kind === "property" &&
                     value.target.name === "emissionTexture" &&
                     stored?.kind === "area-light-image" &&
-                    unstoredAreaLightImages.delete(
-                        image.kind === "await" ? unview(image.value) : image,
-                    )
+                    images(value.value)
+                        .map((image) => unstoredAreaLightImages.delete(image))
+                        .includes(true)
                 )
                     storeSpellings.set(value.node, {
                         kind: "area-light-emission",
