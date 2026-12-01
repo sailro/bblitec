@@ -3702,6 +3702,134 @@ main().catch(console.error);
         /Text pipeline\/order changes require definite initialization before text attachment/,
     );
 });
+test("stores the scene camera where its value is read and sets a text renderable's transform records", () => {
+    const { cpp } = compileIrSource(
+        `import { addTextRenderableToScene, attachControl, createArcRotateCamera, createDefaultTextData, createEngine, createSceneContext, createTextRenderable, loadFont, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = (scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 }));
+    attachControl(camera, canvas, scene);
+    const font = await loadFont("/fonts/Roboto-Regular.ttf");
+    const data = createDefaultTextData(font, 64, "Hi", [1, 1, 1, 1]);
+    const text = createTextRenderable(data, { opacity: 1 });
+    const scale = 0.01;
+    text.position.set(-data.width * scale * 0.5, 0, 0);
+    text.scaling.set(scale, scale, scale);
+    addTextRenderableToScene(scene, text);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "text-transform.ts",
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    assert.match(
+        cpp,
+        /bbl::CameraHandle \w+_camera = \[&\]\(\) \{ auto (\w+) = bbl::create_arc_rotate_camera\([^;]*; \w+_scene\.camera = \1; return \1; \}\(\);/,
+    );
+    assert.match(
+        cpp,
+        /\{ const double text_argument_0 = [^;]*->width[^;]*; const double text_argument_1 = 0\.0; const double text_argument_2 = 0\.0; bbl::observable_vec3_set\(\(\w+_text\)->position, text_argument_0, text_argument_1, text_argument_2\); \}/,
+    );
+    assert.match(
+        cpp,
+        /bbl::observable_vec3_set\(\(\w+_text\)->scaling, text_argument_0, text_argument_1, text_argument_2\);/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const fov = (camera.fov = 0.8);
+    console.log(fov);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+                { fileName: "camera-fov-value.ts" },
+            ),
+        /A store on an engine object read as a value is spelled only for an engine object value/,
+    );
+});
+test("grabs a render task's scene colour in the raw mode and reads the grab's textures live, the linear mode refused", () => {
+    const source = (
+        samples: number,
+        options: string,
+    ) => `import { addTask, createEngine, createRenderTarget, createRenderTask, createSceneContext, enableRenderTaskTransmission, onBeforeRender, registerScene, startEngine, type Texture2D } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    const target = createRenderTarget({ lbl: "grab", format: engine.format, dFormat: "depth24plus-stencil8", samples: ${samples}, size: engine });
+    const task = createRenderTask({ name: "scene", rt: target, clr: true }, engine, scene);
+    addTask(scene, task);
+    const grab = enableRenderTaskTransmission(task, engine, ${options});
+    let bound: Texture2D | null = null;
+    onBeforeRender(scene, () => {
+        if (grab.texture !== bound) bound = grab.texture;
+        console.log(grab.depthTexture === null);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const single = compileIrSource(
+        source(1, "{ linear: false, generateMipmaps: false, grabDepth: true }"),
+        { fileName: "transmission-single.ts" },
+    );
+    assert.match(
+        single.cpp,
+        /bbl::enable_render_task_transmission\(\w+, \w+, bbl::RenderTaskTransmission\{\d+u, std::nullopt, false, std::nullopt, true\}\)/,
+    );
+    assert.match(
+        single.cpp,
+        /bbl::ir::nullable_engine\(bbl::transmission_grab_texture\(/,
+    );
+    assert.match(
+        single.cpp,
+        /bbl::ir::nullable_engine\(bbl::transmission_grab_depth_texture\(/,
+    );
+    assert.ok(
+        single.manifest.features.includes(
+            "frame-graph:render-task-transmission",
+        ),
+    );
+    assert.ok(
+        !single.manifest.features.includes(
+            "frame-graph:multisampled-task-transmission",
+        ),
+    );
+    const multisampled = compileIrSource(source(4, "{ linear: false }"), {
+        fileName: "transmission-multisampled.ts",
+    });
+    assert.ok(
+        multisampled.manifest.features.includes(
+            "frame-graph:multisampled-task-transmission",
+        ),
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source(1, "{ grabDepth: true }"), {
+                fileName: "transmission-linear.ts",
+            }),
+        /Render-task transmission requires linear: false/,
+    );
+});
 test("loads a splat cloud with the shader fragments generation splices, its position a float store", () => {
     const source = (
         fragments: string,

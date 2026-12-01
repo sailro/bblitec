@@ -50,6 +50,35 @@ const axes = (name: TextTransform): readonly string[] =>
         : name === "positionPx"
           ? ["x", "y"]
           : ["x", "y", "z"];
+
+/** A renderable's transform member (`position`, `scaling`, ...); undefined for another name. */
+export const textRenderableTransform = (
+    name: string,
+): Exclude<TextTransform, "positionPx"> | undefined =>
+    transforms.find(
+        (each): each is Exclude<TextTransform, "positionPx"> => each === name,
+    );
+
+/** How many numbers a transform member's `set` takes. */
+export const textTransformArity = (name: TextTransform): number =>
+    axes(name).length;
+
+/**
+ * `renderable.<transform>.set(...)` on a renderable `owner` holds: the pinned
+ * transform record's setter, over arguments already bound.
+ */
+export const textTransformSetCpp = (
+    owner: string,
+    transform: Exclude<TextTransform, "positionPx">,
+    args: readonly string[],
+): string =>
+    sharedTextRecordModel().memberCall(
+        transformObject(owner, transform),
+        transformRecord(transform),
+        "set",
+        args,
+    );
+
 const textKinds = [
     "text-data",
     "text-renderable",
@@ -372,12 +401,7 @@ export function compileTextMutation(
             context.fail(node, "Text layer positionPx.set is not represented.");
         return {
             kind: "void",
-            cpp: sharedTextRecordModel().memberCall(
-                transformObject(owner.cpp, transform),
-                transformRecord(transform),
-                "set",
-                args,
-            ),
+            cpp: textTransformSetCpp(owner.cpp, transform, args),
         };
     }
     const assignment = isAssignmentExpression(node) ? node : undefined;

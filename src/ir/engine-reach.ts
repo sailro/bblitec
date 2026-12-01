@@ -92,6 +92,7 @@ import {
     rectAreaLtcTables,
     type EngineCreationOptions,
     type SpelledField,
+    RENDER_TASK_TRANSMISSION,
 } from "../engine-operations.js";
 import {
     engineCallName,
@@ -632,6 +633,8 @@ type Reached =
           readonly signature: RenderTargetSignature;
       }
     | { readonly kind: "sprite-layer"; readonly depth: string }
+    /** `createRenderTask`'s task: whether its target is proven single-sample. */
+    | { readonly kind: "render-task"; readonly singleSample: boolean }
     /** A scene's `imageProcessing`. */
     | { readonly kind: "image-processing" }
     /** A node-particle graph, a set generation builds, its systems, one of them. */
@@ -3864,6 +3867,53 @@ export function engineReach(
                     });
                 const resolve = options && objectField(options, "rst");
                 if (resolve) renderTargetSlot(resolve, "A render task's rst");
+                const bag = args[0];
+                const target =
+                    bag?.kind === "record" ? bag.fields.get("rt") : undefined;
+                return {
+                    kind: "render-task",
+                    singleSample:
+                        target?.kind === "render-target" &&
+                        target.signature.samples === 1,
+                };
+            }
+            // A render task's own grab in the pin's raw mode
+            // (`RENDER_TASK_TRANSMISSION`): `linear: false` generation knows.
+            case "enableRenderTaskTransmission": {
+                if (args[0]?.kind !== "render-task")
+                    return refuse(
+                        call.node,
+                        RENDER_TASK_TRANSMISSION.renderTaskRefusal,
+                    );
+                const options = argument(call, 2);
+                const object = options && unview(options);
+                if (object && object.kind !== "object")
+                    refuse(
+                        object.node,
+                        "Render-task transmission's options are an object literal here.",
+                    );
+                if (object?.kind === "object")
+                    for (const field of object.layout.fields)
+                        if (
+                            !(
+                                RENDER_TASK_TRANSMISSION.options as readonly string[]
+                            ).includes(field.name)
+                        )
+                            refuse(
+                                object.node,
+                                RENDER_TASK_TRANSMISSION.optionsRefusal,
+                            );
+                const linear = options && objectField(options, "linear");
+                if (!linear || generationValue(linear) !== false)
+                    refuse(
+                        linear?.node ?? call.node,
+                        RENDER_TASK_TRANSMISSION.linearRefusal,
+                    );
+                if (!args[0].singleSample)
+                    reachFeature(
+                        RENDER_TASK_TRANSMISSION.multisampledFeature,
+                        call.node,
+                    );
                 return undefined;
             }
             case "registerScene":
