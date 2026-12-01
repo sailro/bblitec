@@ -298,13 +298,7 @@ export function compileSubsurfaceOptions(
         return literal && context.objectProperty(literal, name);
     };
     const textureExpression = property("thickness", "texture");
-    const thicknessTexture =
-        textureExpression && context.compileValue(textureExpression);
-    if (
-        textureExpression &&
-        (thicknessTexture?.kind !== "texture" || !thicknessTexture.textureFile)
-    )
-        context.fail(textureExpression, PBR_SUBSURFACE.textureRefusal);
+    // The values refuse first, then the thickness map.
     const call = pbrSubsurfaceCall(
         {
             number: (field) => {
@@ -331,8 +325,15 @@ export function compileSubsurfaceOptions(
                 return { value, cpp: context.compileColor3(option) };
             },
         },
-        thicknessTexture !== undefined,
+        textureExpression !== undefined,
     );
+    const thicknessTexture =
+        textureExpression && context.compileValue(textureExpression);
+    if (
+        textureExpression &&
+        (thicknessTexture?.kind !== "texture" || !thicknessTexture.textureFile)
+    )
+        context.fail(textureExpression, PBR_SUBSURFACE.textureRefusal);
     return {
         ...(thicknessTexture ? { thicknessTexture } : {}),
         spell: (engine, material) =>

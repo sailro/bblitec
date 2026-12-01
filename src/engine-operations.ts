@@ -113,6 +113,7 @@ import {
     lightKindFacts,
     type Feature,
     type LightKind,
+    type ScenePbrMaterialManifest,
     type Value,
 } from "./compiler/types.js";
 
@@ -7575,6 +7576,70 @@ export const ENGINE_OPERATIONS = operations({
         ...generationStep(0),
         features: ["material:pbr", "material:lightmap", "renderer:scene"],
     },
+    /** The loader's bone-control chunk, which generation selects: nothing runs (`BONE_CONTROL.order`). */
+    enableBoneControl: {
+        ...generationStep(0),
+        features: ["loader:gltf-bone-control"],
+    },
+    /** The bone, or undefined for a miss (`box_engine` of an invalid handle). */
+    getBoneByName: {
+        features: [],
+        parameters: [
+            handle("skeleton"),
+            {
+                kind: "bag",
+                spell: (name) =>
+                    name.text?.() ??
+                    name.fail("getBoneByName's name is a string here."),
+            },
+        ],
+        required: 2,
+        spell: (engine, [skeleton, name]) =>
+            `bbl::ir::box_engine(${BONE_CONTROL.boneByName(engine, skeleton ?? "", name ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    setBoneVisible: {
+        features: [],
+        parameters: [
+            handle("skeleton"),
+            handle("bone"),
+            {
+                kind: "bag",
+                spell: (visible) =>
+                    visible.boolean?.() ??
+                    visible.fail("setBoneVisible's visibility is a boolean here."),
+            },
+        ],
+        required: 3,
+        spell: (engine, [skeleton, bone, visible]) =>
+            BONE_CONTROL.visible(engine, skeleton ?? "", bone ?? "", visible ?? ""),
+        synchronous: true,
+    },
+    /** `SHADOW_ONLY`: its writes over the material, which the engine reach prepares. */
+    setShadowOnly: {
+        features: [],
+        parameters: [handle("material"), { kind: "prepared" }],
+        required: 1,
+        spell: (_engine, [, writes]) => writes ?? "",
+        synchronous: true,
+    },
+    /**
+     * A PBR material's lightmap: composition input the engine reach records
+     * (`ScenePbrLightmapManifest`), and the run-time level the call writes.
+     */
+    setPbrLightmap: {
+        features: ["material:pbr"],
+        parameters: [
+            handle("material"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: (engine, [material, texture, level]) =>
+            pbrLightmapCpp(engine, material ?? "", texture ?? "", level ?? "1.0f"),
+        synchronous: true,
+    },
     /**
      * The material's mark that `stdUvTransformExt._meshFeatures` reads back;
      * the pin's preload of the extension module has no native counterpart.
@@ -8420,6 +8485,77 @@ export const BENT_NORMALS_ORDER_REFUSAL =
     "enableBentNormals is lowered as an unconditional call before " +
     "scene registration: a material built before it composes " +
     "without the bent-normal arm.";
+
+/**
+ * `setShadowOnly`: composition input the scene PBR material's row records,
+ * before registration, and the material record's writes.
+ */
+export const SHADOW_ONLY = {
+    order: "Shadow-only composition requires unconditional construction before scene registration.",
+    options: ["color", "opacity", "falloff"],
+    /** The record writes, as statements over the material `material` names. */
+    statements: (
+        engine: string,
+        material: string,
+        options: NonNullable<ScenePbrMaterialManifest["shadowOnly"]>,
+    ): string => {
+        const record = recordAt(`${engine}.materials`, material);
+        return `${record}.shadow_only = true; ${record}.shadow_only_color = {${options.color.map(floatLiteral).join(", ")}}; ${record}.shadow_only_opacity = ${floatLiteral(options.opacity)}; ${record}.shadow_only_falloff = ${floatLiteral(options.falloff)}; ${record}.alpha_mode = bbl::MaterialAlphaMode::blend`;
+    },
+} as const;
+
+/**
+ * Bone control (`enableBoneControl`): its order, and the bone reads and
+ * writes over a loaded skeleton.
+ */
+export const BONE_CONTROL = {
+    order:
+        "enableBoneControl installs the pin's builder hook, so " +
+        "only a glTF loaded after it carries skeletons. This " +
+        "port emits one loader for every load and cannot give " +
+        "two assets different builders, so call it before the " +
+        "first load.",
+    /** The skin's first joint of the name; an invalid handle for a miss. */
+    boneByName: (engine: string, skeleton: string, name: string): string =>
+        `bbl::get_bone_by_name(${engine}, ${skeleton}, ${name})`,
+    visible: (
+        engine: string,
+        skeleton: string,
+        bone: string,
+        visible: string,
+    ): string =>
+        `bbl::set_bone_visible(${engine}, ${skeleton}, ${bone}, ${visible})`,
+} as const;
+
+/** `setPbrLightmap`'s refusals, in either pipeline. */
+export const PBR_LIGHTMAP_REFUSALS = {
+    texture:
+        "A reached lightmap is a `loadTexture2D` image: the " +
+        "extension binds the texture's own view and sampler, " +
+        "and its V-flip arm folds the texture-object " +
+        "`invertY` this port only records for a loaded one.",
+    order:
+        "setPbrLightmap is reached before `enablePbrLightmap()`. " +
+        "Upstream that setter stamps a material no registered " +
+        "extension detects, so nothing composes and nothing " +
+        "renders; composition is settled where the call sits " +
+        "here, so the opt-in has to precede it.",
+    options:
+        "Reached lightmap options support level, coordIndex, useAsShadowmap, and gamma.",
+    coordIndex:
+        "A lightmap samples TEXCOORD_0 or TEXCOORD_1; the pinned " +
+        "extension declares no other UV set.",
+} as const;
+
+/** `setPbrLightmap`'s native call: the material, its file texture and its run-time level. */
+export function pbrLightmapCpp(
+    engine: string,
+    material: string,
+    texture: string,
+    level: string,
+): string {
+    return `bbl::set_pbr_lightmap(${engine}, ${material}, ${texture}, ${level})`;
+}
 
 /** `setStandardLightmapTexture`'s refusals: its run order and its texture. */
 export const STANDARD_LIGHTMAP_REFUSALS = {
