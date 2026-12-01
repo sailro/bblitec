@@ -4517,6 +4517,45 @@ export const ENVIRONMENT_ROTATION = {
 } as const;
 
 /** The engine operations by pinned export name (`createSphere`). */
+/**
+ * A shadow generator's deformable-bounds registration, a flag its caster
+ * fit reads where it fills a caster's bounds (the pin's bounds provider):
+ * its feature and its native call, for both pipelines.
+ */
+export const DEFORMABLE_SHADOW_BOUNDS = {
+    enableMorphTargetShadows: {
+        feature: "shadow:morph-bounds",
+        cpp: (engine: string, generator: string): string =>
+            `bbl::enable_morph_target_shadows(${engine}, ${generator})`,
+    },
+    enableSkeletonShadows: {
+        feature: "shadow:skeleton-bounds",
+        cpp: (engine: string, generator: string): string =>
+            `bbl::enable_skeleton_shadows(${engine}, ${generator})`,
+    },
+} as const satisfies Record<
+    string,
+    {
+        readonly feature: Feature;
+        readonly cpp: (engine: string, generator: string) => string;
+    }
+>;
+
+/** The engine operation registering a shadow generator's deformable bounds (`DEFORMABLE_SHADOW_BOUNDS`). */
+function deformableShadowBounds(
+    name: keyof typeof DEFORMABLE_SHADOW_BOUNDS,
+): EngineOperation {
+    const bounds = DEFORMABLE_SHADOW_BOUNDS[name];
+    return {
+        ordered: true,
+        features: [bounds.feature],
+        parameters: [handle("shadow-generator")],
+        required: 1,
+        spell: (engine, [generator]) => bounds.cpp(engine, generator ?? ""),
+        synchronous: true,
+    };
+}
+
 export const ENGINE_OPERATIONS = operations({
     /**
      * The engine the program opens is the window the entry creates
@@ -8241,6 +8280,8 @@ export const ENGINE_OPERATIONS = operations({
      * decides is which materials compose a no-colour view: the caster
      * pass draws each mesh through its material's own one.
      */
+    enableMorphTargetShadows: deformableShadowBounds("enableMorphTargetShadows"),
+    enableSkeletonShadows: deformableShadowBounds("enableSkeletonShadows"),
     setShadowTaskCasterMeshes: {
         features: ["material:no-color-view"],
         parameters: [handle("shadow-generator"), { kind: "prepared" }],

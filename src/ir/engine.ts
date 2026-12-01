@@ -11,7 +11,7 @@ import {
 } from "../compiler/module-relative-assets.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { splitCreationCases } from "./case-split.js";
-import { liftShaderSourceBuilders } from "./shader-builders.js";
+import { closedRunContext, liftShaderSourceBuilders } from "./shader-builders.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import {
     isEffectFunction,
@@ -72,7 +72,10 @@ import {
     gltfProducerStandIn,
     producedGltfDocument,
 } from "../compiler/executed-gltf-function.js";
-import { executeApplicationFunction } from "../compiler/executed-application-function.js";
+import {
+    executeApplicationFunction,
+    type ExecutedArgument,
+} from "../compiler/executed-application-function.js";
 import {
     decodedGzipBase64Json,
     isGzipBase64JsonDecoder,
@@ -1960,7 +1963,7 @@ function documentMember(
 }
 
 /** Whether generation knows a value as part of a decoded document (`documentObjects`). */
-function isDocumentPart(expression: IrExpression): boolean {
+export function isDocumentPart(expression: IrExpression): boolean {
     const value = generationValue(expression);
     return typeof value === "object" && value !== null && documentObjects.has(value);
 }
@@ -1971,30 +1974,53 @@ function isDocumentPart(expression: IrExpression): boolean {
  * gzip/base64 JSON decoder (`isGzipBase64JsonDecoder`) over a string
  * generation knows, its `then` of an input-name alias restorer
  * (`isInputNameAliasRestorer`), or a call without arguments of a function
- * returning one. The await becomes the document (`isDecodedDocument`);
- * a function no other call reaches goes, and so does the declaration of a
+ * returning one, or returning what it builds of documents
+ * (`settledDocument`); and a pass over documents (`documentPass`). Each
+ * becomes the document (`isDecodedDocument`), until none is left; a
+ * function no other call reaches goes, and so does the declaration of a
  * local only what went read (the encoded text, the restorer's binding),
  * its initializer running no code.
  */
 function foldCompressedJson(program: IrProgram, checker: ts.TypeChecker): void {
     const readBefore = localReads(program);
     const folded: IrExpression[] = [];
-    for (const fn of program.functions)
-        rewriteFunction(fn, (expression) => {
-            if (expression.kind !== "await") return undefined;
-            const document = settledDocument(checker, expression.value);
-            if (document === undefined) return undefined;
-            folded.push(expression.value);
-            const value: IrExpression = {
-                node: expression.node,
-                type: expression.type,
-                kind: "constant",
-                value: undefined,
-            };
-            decodedDocuments.set(value, document);
-            recordDocumentObjects(document);
-            return value;
-        });
+    const entryFile = program.entry.declaration.getSourceFile();
+    const documentConstant = (
+        expression: IrExpression,
+        document: GenerationValue,
+    ): IrExpression => {
+        const value: IrExpression = {
+            node: expression.node,
+            type: expression.type,
+            kind: "constant",
+            value: undefined,
+        };
+        decodedDocuments.set(value, document);
+        recordDocumentObjects(document);
+        return value;
+    };
+    for (let changed = true; changed; ) {
+        changed = false;
+        for (const fn of program.functions)
+            rewriteFunction(fn, (expression) => {
+                const settled =
+                    expression.kind === "await"
+                        ? settledDocument(checker, expression.value)
+                        : undefined;
+                if (settled !== undefined && expression.kind === "await") {
+                    folded.push(expression.value);
+                    changed = true;
+                    return documentConstant(expression, settled);
+                }
+                const passed = documentPass(checker, entryFile, expression);
+                if (passed === undefined) return undefined;
+                folded.push(expression);
+                changed = true;
+                return documentConstant(expression, passed);
+            });
+        // What a fold replaced, locals were declared with.
+        if (changed) recordLocalInitializers(program);
+    }
     if (folded.length === 0) return;
     for (const awaited of folded) dropUnreachedFunctions(program, awaited);
     const readAfter = localReads(program);
@@ -2342,6 +2368,110 @@ function unrollDocumentLoops(
     return true;
 }
 
+/** Data generation knows as JSON, crossing into a run (`ExecutedArgument`); undefined for anything else. */
+function jsonArgument(
+    value: GenerationValue,
+): { readonly argument: ExecutedArgument } | undefined {
+    if (
+        value === null ||
+        typeof value === "string" ||
+        typeof value === "boolean" ||
+        (typeof value === "number" && Number.isFinite(value))
+    )
+        return { argument: value };
+    if (isGenerationList(value)) {
+        const elements: ExecutedArgument[] = [];
+        for (const element of value) {
+            const crossed = jsonArgument(element);
+            if (!crossed) return undefined;
+            elements.push(crossed.argument);
+        }
+        return { argument: elements };
+    }
+    if (typeof value !== "object") return undefined;
+    const record: Record<string, ExecutedArgument> = {};
+    for (const [key, member] of Object.entries(value)) {
+        if (member === undefined) continue;
+        const crossed = jsonArgument(member);
+        if (!crossed) return undefined;
+        record[key] = crossed.argument;
+    }
+    return { argument: record };
+}
+
+/**
+ * A pass over decoded documents, as the entry compiler's
+ * `compileCompressedJsonCall` folds one: the input-name alias restorer
+ * over a document (`restoreInputNameAliases`), or a function a module
+ * other than the entry's declares, called with a document and data
+ * generation knows, run at generation (`executeApplicationFunction`, the
+ * entry compiler's `derivedJsonPass`) without writing through its
+ * arguments: what it returns. Undefined for any other call.
+ */
+function documentPass(
+    checker: ts.TypeChecker,
+    entryFile: ts.SourceFile,
+    expression: IrExpression,
+): GenerationValue | undefined {
+    if (
+        expression.kind !== "call" ||
+        expression.callee.kind !== "function" ||
+        expression.arguments.some((each) => each.spread)
+    )
+        return undefined;
+    const declaration = expression.callee.function.declaration;
+    if (
+        !ts.isFunctionDeclaration(declaration) ||
+        declaration.getSourceFile() === entryFile
+    )
+        return undefined;
+    const values = expression.arguments.map((each) =>
+        generationValue(each.value),
+    );
+    if (
+        !values.some(
+            (value) =>
+                typeof value === "object" &&
+                value !== null &&
+                documentObjects.has(value),
+        )
+    )
+        return undefined;
+    if (isInputNameAliasRestorer(checker, declaration)) {
+        const [document] = expression.arguments;
+        // The restorer writes the document it restores: only one no
+        // other read holds.
+        return document &&
+            expression.arguments.length === 1 &&
+            isDecodedDocument(unview(document.value))
+            ? jsonDocument(
+                  restoreInputNameAliases(values[0]),
+                  expression.node,
+              )
+            : undefined;
+    }
+    const args: (ExecutedArgument | undefined)[] = [];
+    for (const value of values) {
+        if (value === UNKNOWN_AT_GENERATION) return undefined;
+        if (value === undefined) {
+            args.push(undefined);
+            continue;
+        }
+        const crossed = jsonArgument(value);
+        if (!crossed) return undefined;
+        args.push(crossed.argument);
+    }
+    return jsonDocument(
+        executeApplicationFunction(
+            { ...closedRunContext(checker), readOnlyArguments: true },
+            declaration,
+            args,
+            declaration.name?.text ?? "A document pass",
+        ),
+        expression.node,
+    );
+}
+
 /** The document a promise of a compressed JSON document settles with (`foldCompressedJson`). */
 function settledDocument(
     checker: ts.TypeChecker,
@@ -2399,21 +2529,55 @@ function settledDocument(
     if (
         call.arguments.length !== 0 ||
         fn.parameters.length !== 0 ||
-        fn.async ||
         fn.generator ||
         fn.owner ||
-        fn.body.statements.length !== 1 ||
-        only?.kind !== "return" ||
-        !only.value ||
         visiting.has(fn)
     )
         return undefined;
-    visiting.add(fn);
-    try {
-        return settledDocument(checker, only.value, visiting);
-    } finally {
-        visiting.delete(fn);
+    if (
+        !fn.async &&
+        fn.body.statements.length === 1 &&
+        only?.kind === "return" &&
+        only.value
+    ) {
+        visiting.add(fn);
+        try {
+            return settledDocument(checker, only.value, visiting);
+        } finally {
+            visiting.delete(fn);
+        }
     }
+    return builtDocument(fn);
+}
+
+/**
+ * What a function returns, where its body declares locals generation knows
+ * and returns data generation knows that holds a decoded document
+ * (`documentObjects`), as `getGraph`'s `{ json, textures }`: its run
+ * reads nothing else and writes nothing. Undefined otherwise.
+ */
+function builtDocument(fn: IrFunction): GenerationValue | undefined {
+    const statements = fn.body.statements;
+    let returned: IrExpression | undefined;
+    for (const [index, each] of statements.entries()) {
+        if (each.kind === "return" && index === statements.length - 1)
+            returned = each.value;
+        else if (
+            each.kind !== "declare" ||
+            each.local.reassigned ||
+            !each.initializer ||
+            generationValue(each.initializer) === UNKNOWN_AT_GENERATION
+        )
+            return undefined;
+    }
+    if (!returned) return undefined;
+    const value = generationValue(returned);
+    if (typeof value !== "object" || value === null) return undefined;
+    const holdsDocument = (held: GenerationValue): boolean =>
+        typeof held === "object" &&
+        held !== null &&
+        (documentObjects.has(held) || Object.values(held).some(holdsDocument));
+    return holdsDocument(value) ? value : undefined;
 }
 
 /** A `JSON.parse` result, as the generation value it is. */
@@ -2753,9 +2917,53 @@ export function settledTest(
 ): boolean | undefined {
     if (hasEffects(test, reads)) return undefined;
     const value = generationValue(test);
-    return value === UNKNOWN_AT_GENERATION
-        ? undefined
-        : generationTruthy(value);
+    return value !== UNKNOWN_AT_GENERATION
+        ? generationTruthy(value)
+        : madeEngineObject(test)
+          ? true
+          : undefined;
+}
+
+/**
+ * Whether a value is null or undefined where generation settles it (a
+ * `??`'s left, `settledTest`'s conditions); undefined where the run does.
+ */
+export function settledNullish(
+    value: IrExpression,
+    reads: boolean,
+): boolean | undefined {
+    if (hasEffects(value, reads)) return undefined;
+    const known = generationValue(value);
+    return known !== UNKNOWN_AT_GENERATION
+        ? known === null || known === undefined
+        : madeEngineObject(value)
+          ? false
+          : undefined;
+}
+
+/**
+ * Whether a value is an engine object an engine operation made: its call,
+ * through views and awaits and the locals never reassigned declared with
+ * it, typed one engine object kind (`engineHandleKind`) that is never null
+ * or undefined. Such a value is truthy wherever it is read.
+ */
+function madeEngineObject(
+    expression: IrExpression,
+    seen = new Set<IrLocal>(),
+): boolean {
+    const read = unview(expression);
+    if (read.kind === "await") return madeEngineObject(read.value, seen);
+    if (read.kind === "local") {
+        if (read.local.reassigned || seen.has(read.local)) return false;
+        seen.add(read.local);
+        const initializer = localInitializers.get(read.local);
+        return initializer !== undefined && madeEngineObject(initializer, seen);
+    }
+    return (
+        engineCallName(read) !== undefined &&
+        !read.type.isUnion() &&
+        engineHandleKind(read.type) !== undefined
+    );
 }
 
 /**
