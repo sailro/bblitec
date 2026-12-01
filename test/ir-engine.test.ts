@@ -3556,6 +3556,60 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
+test("reads a mesh's transform vector held in a local as the mesh's own, where nothing can change which mesh", () => {
+    const source = (
+        body: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+function nudge(boxes: Mesh[]): void {
+    boxes.length = boxes.length;
+}
+function keep(value: unknown): void {
+    console.log(value);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const boxes: Mesh[] = [];
+    for (let i = 0; i < 2; i++) {
+        const box = createBox(engine, 1);
+        addToScene(scene, box);
+        boxes.push(box);
+    }
+    onBeforeRender(scene, () => {
+        for (let i = 0; i < boxes.length; i++) {
+            const p = boxes[i]!.position;${body}
+        }
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (body: string) =>
+        compileIrSource(source(body), { fileName: "transform-alias.ts" });
+    const { cpp } = compile("\n            p.set(p.x + 0.01, 0, p.z);");
+    assert.match(
+        cpp,
+        /bbl::handle_at\([^;]*\.meshes, [^;]*element\([^;]*\)\)\.position = bbl::Vec3d\{[^;]*\.position\.x\)/,
+    );
+    const refusal =
+        /The engine property position of a mesh is not spelled yet\./;
+    for (const body of [
+        "\n            nudge(boxes);\n            p.x = 1;",
+        "\n            boxes[0] = boxes[1]!;\n            p.x = 1;",
+        "\n            keep(p);",
+    ])
+        assert.throws(
+            () => compile(body),
+            (error: unknown) =>
+                error instanceof CompileError && refusal.test(error.detail),
+            body,
+        );
+});
+
 test("spells a light's vector component and a mesh's bound overrides as the entry compiler does", () => {
     const source = (
         extra: string,
