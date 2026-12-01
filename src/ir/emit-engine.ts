@@ -82,7 +82,6 @@ import {
     postProcessParamCpp,
     includedMeshesDefinition,
     meshIdWriteDefinition,
-    meshBoundOverrideCpp,
     meshIdsDefinition,
     publishedTextureValueCpp,
     renderTextureValueCpp,
@@ -91,7 +90,6 @@ import {
     sceneCameraAssignmentCpp,
     SPLAT_DATA_UPDATE,
     LIGHT_PARENT_KINDS,
-    LIGHT_VECTOR_COMPONENT,
     lightParentCpp,
     animationGroupMaskCpp,
     propertyGroupCurrentTimeCpp,
@@ -886,20 +884,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         "mesh.material",
                     ),
                 );
-            if (
-                object.handle === "mesh" &&
-                (name === "boundMin" || name === "boundMax")
-            )
-                return meshBoundOverrideCpp(
-                    options.engine,
-                    object.cpp,
-                    name,
-                    spellArgument(
-                        { kind: "vec3", precision: "float" },
-                        value,
-                        name,
-                    ),
-                ).join(" ");
             if (object.handle === "light" && name === "shadowGenerator")
                 return lightShadowGeneratorStoreCpp(
                     options.engine,
@@ -1130,32 +1114,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     },
                 );
                 if (statements) return statements;
-            }
-            // A light's position or direction lane, through the light
-            // parameters' setter (`LIGHT_VECTOR_COMPONENT`, its feature the
-            // engine reach's), on a kind that has the vector.
-            const light =
-                object.handle === "light"
-                    ? lightKind(object.expression)
-                    : undefined;
-            const axis = ["x", "y", "z"].indexOf(component);
-            if (
-                light &&
-                axis >= 0 &&
-                lightSetter(
-                    { kind: "light", cpp: object.cpp, lightKind: light },
-                    vector,
-                    "vector",
-                )
-            ) {
-                if (operator !== undefined)
-                    return refuse(
-                        node,
-                        `A compound store to a light's ${vector} component is not spelled yet.`,
-                    );
-                return [
-                    `{ const float light_component = ${spellArgument({ kind: "number", precision: "float" }, value, component)}; ${LIGHT_VECTOR_COMPONENT.cpp(options.engine, object.cpp, vector, axis, "light_component")} }`,
-                ];
             }
             // A splat cloud's lane, composed per frame (`build_splat_world`):
             // a float store, nothing to mark, as the entry compiler's.

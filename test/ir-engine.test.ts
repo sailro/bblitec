@@ -6097,53 +6097,6 @@ await startEngine(engine);
     );
 });
 
-test("loads a DDS environment, stores a light's position lane and a mesh's bounds", () => {
-    const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createEngine, createPointLight, createSceneContext, createSphere, loadDdsEnvironment, onBeforeRender, registerScene, startEngine } from "babylon-lite";
-const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
-const scene = createSceneContext(engine);
-scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
-await loadDdsEnvironment(scene, "https://example.com/environment.dds", { brdfUrl: "/brdf-lut.png", skipSkybox: true });
-const light = createPointLight([0, 1, 0]);
-addToScene(scene, light);
-const sphere = createSphere(engine, { diameter: 1 });
-sphere.boundMin = [-1, -1, -1];
-addToScene(scene, sphere);
-let angle = 0;
-onBeforeRender(scene, () => {
-    angle += 0.01;
-    light.position.x = Math.cos(angle);
-});
-await registerScene(scene);
-await startEngine(engine);
-`,
-        { fileName: "dds.ts" },
-    );
-    assert.match(
-        cpp,
-        /bbl::load_dds_environment\(.*bbl::DdsEnvironmentOptions\{bbl::asset_path\(".*environment\.bblhdr"\), bbl::asset_path\(".*brdf-lut\.png"\)\}/,
-    );
-    assert.match(
-        cpp,
-        /const float light_component = .*bbl::set_light_position_component\(.*, 0u, light_component\);/,
-    );
-    assert.match(cpp, /\.bounds_min_override = bbl::Vec3\{-1\.0f, -1\.0f, -1\.0f\}; .*\.has_bounds_min_override = true;/);
-    for (const feature of ["environment:dds", "environment:ibl", "light:parameters"] as const)
-        assert.ok(manifest.features.includes(feature), feature);
-    assert.throws(
-        () =>
-            compileIrSource(
-                `import { createEngine, createSceneContext, loadDdsEnvironment } from "babylon-lite";
-const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
-const scene = createSceneContext(engine);
-await loadDdsEnvironment(scene, "https://example.com/environment.dds", { brdfUrl: "/brdf-lut.png", faceSize: 256 } as never);
-`,
-                { fileName: "dds-option.ts" },
-            ),
-        /loadDdsEnvironment has no option faceSize\./,
-    );
-});
-
 test("boxes an engine object as its handle's held type", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, loadTexture2D, registerScene, startEngine } from "babylon-lite";

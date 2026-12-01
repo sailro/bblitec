@@ -109,7 +109,6 @@ import {
     animationFadeTargetCpp,
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
-    LIGHT_VECTOR_COMPONENT,
     rectAreaLightingCpp,
     rectAreaLtcTables,
     type EngineCreationOptions,
@@ -165,7 +164,6 @@ import {
     compressedTextureLoadCpp,
     defaultTexture2DLoadSettings,
     ddsEnvironmentBackgroundOptionsCpp,
-    ddsEnvironmentLoad,
     environmentLoad,
     KTX_SUFFIXES_LITERAL,
     ktxContainerCandidates,
@@ -212,7 +210,6 @@ import {
 } from "../physics-shape-parameters.js";
 import {
     DDS_ENVIRONMENT_BACKGROUND_OPTIONS,
-    DDS_ENVIRONMENT_OPTION_NAMES,
     ENVIRONMENT_OPTION_NAMES,
 } from "../compiler/intrinsics/asset-options.js";
 import {
@@ -4430,28 +4427,6 @@ export function engineReach(
                 prepared.set(value, load.initializer);
                 return undefined;
             }
-            case "loadDdsEnvironment": {
-                const { url } = knownString(call, 1, name);
-                const options = argument(call, 2);
-                const load = ddsEnvironmentLoad(
-                    assetRegistry,
-                    url,
-                    options
-                        ? knownEnvironmentOptions(
-                              options,
-                              call.node,
-                              name,
-                              DDS_ENVIRONMENT_OPTION_NAMES,
-                          ).text("brdfUrl")
-                        : "",
-                );
-                for (const feature of load.features)
-                    reachFeature(feature, call.node);
-                preparedCalls.set(call, (_engine, [scene]) =>
-                    load.cpp(scene?.cpp ?? ""),
-                );
-                return undefined;
-            }
             case "addToScene": {
                 const [scene, resource] = args;
                 if (resource?.kind !== "light") return undefined;
@@ -5241,12 +5216,8 @@ export function engineReach(
      * The feature an engine object's member reaches where the program reads,
      * calls or stores it, in run order or out of it: a helper read's
      * (`engine.scRT`, `splat.splatsData`), a splat cloud's `updateData`'s,
-     * a light's `parent`'s, a light vector's lane's.
+     * a light's `parent`'s.
      */
-    const isLightVector = (vector: IrExpression): boolean =>
-        vector.kind === "property" &&
-        ["position", "direction"].includes(vector.name) &&
-        engineHandleKind(vector.object.type) === "light";
     const reachMemberFeature = (value: IrExpression): void => {
         if (value.kind === "property") {
             const owner = engineHandleKind(value.object.type);
@@ -5269,13 +5240,6 @@ export function engineReach(
             engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
-        else if (
-            value.kind === "assign" &&
-            value.target.kind === "property" &&
-            ["x", "y", "z"].includes(value.target.name) &&
-            isLightVector(unview(value.target.object))
-        )
-            reachFeature(LIGHT_VECTOR_COMPONENT.feature, value.node);
         else if (value.kind === "assign" && value.target.kind === "property") {
             // A PBR layer's field a tracked material re-uploads at once.
             const layer = unview(value.target.object);
@@ -9442,62 +9406,36 @@ function isKnownRecord(
     );
 }
 
-/**
- * An environment load's options object, as generation knows it, of the
- * option `names` only: its URLs (absent, "") and flags (absent, false);
- * refuses another.
- */
-function knownEnvironmentOptions(
-    value: IrExpression,
-    site: ts.Node,
-    operation: string,
-    names: readonly string[],
-): {
-    readonly fields: { readonly [key: string]: GenerationValue };
-    readonly text: (name: string) => string;
-    readonly flag: (name: string) => boolean;
-} {
-    const known = generationValue(value);
-    if (!isKnownRecord(known))
-        return refuse(
-            value.node,
-            `${operation}'s options are not an object generation knows here.`,
-        );
-    const fields = known;
-    for (const name of Object.keys(fields))
-        if (!names.includes(name))
-            refuse(site, `${operation} has no option ${name}.`);
-    return {
-        fields,
-        text: (name) => {
-            const field = fields[name];
-            if (field === undefined) return "";
-            if (typeof field !== "string")
-                refuse(site, `${operation}'s ${name} takes a URL.`);
-            return field;
-        },
-        flag: (name) => {
-            const field = fields[name];
-            if (field === undefined) return false;
-            if (typeof field !== "boolean")
-                refuse(site, `${operation}'s ${name} takes a boolean.`);
-            return field;
-        },
-    };
-}
-
 /** `loadEnvironment`'s options, as generation knows them; refuses others. */
 function environmentOptions(
     value: IrExpression | undefined,
     site: ts.Node,
 ): EnvironmentLoadOptions {
     if (!value) return NO_ENVIRONMENT_OPTIONS;
-    const { fields, text, flag } = knownEnvironmentOptions(
-        value,
-        site,
-        "loadEnvironment",
-        ENVIRONMENT_OPTION_NAMES,
-    );
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return refuse(
+            value.node,
+            "loadEnvironment's options are not an object generation knows here.",
+        );
+    const fields = known;
+    const text = (name: string): string => {
+        const field = fields[name];
+        if (field === undefined) return "";
+        if (typeof field !== "string")
+            refuse(site, `loadEnvironment's ${name} takes a URL.`);
+        return field;
+    };
+    const flag = (name: string): boolean => {
+        const field = fields[name];
+        if (field === undefined) return false;
+        if (typeof field !== "boolean")
+            refuse(site, `loadEnvironment's ${name} takes a boolean.`);
+        return field;
+    };
+    for (const name of Object.keys(fields))
+        if (!ENVIRONMENT_OPTION_NAMES.includes(name))
+            refuse(site, `loadEnvironment has no option ${name}.`);
     const size = fields.skyboxSize;
     if (size !== undefined && typeof size !== "number")
         refuse(site, "loadEnvironment's skyboxSize takes a number.");

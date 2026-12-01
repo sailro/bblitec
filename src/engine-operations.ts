@@ -278,39 +278,6 @@ export function lightParentCpp(
     return `bbl::set_light_parent(${engine}, ${light}, bbl::SceneNodeHandle{${parent ?? "bbl::AssetHandle{}"}});`;
 }
 
-/**
- * `light.<vector>.<axis> = value` on a light kind that has the vector
- * (`lightSetter`): one lane through the light parameters' setter, the
- * value a float bound before it, untouched lanes read after its effects
- * as an ObservableVec3's component store.
- */
-export const LIGHT_VECTOR_COMPONENT = {
-    feature: "light:parameters",
-    cpp: (
-        engine: string,
-        light: string,
-        vector: string,
-        axis: number,
-        value: string,
-    ): string =>
-        `bbl::set_light_${vector}_component(${engine}, ${light}, ${axis}u, ${value});`,
-} as const;
-
-/** `mesh.boundMin = v` or `mesh.boundMax = v`: the statements overriding the mesh's bounds side with a float vector. */
-export function meshBoundOverrideCpp(
-    engine: string,
-    mesh: string,
-    property: "boundMin" | "boundMax",
-    vector: string,
-): [string, string] {
-    const side = property === "boundMin" ? "min" : "max";
-    const record = recordAt(`${engine}.meshes`, mesh);
-    return [
-        `${record}.bounds_${side}_override = ${vector};`,
-        `${record}.has_bounds_${side}_override = true;`,
-    ];
-}
-
 /** The scene node kinds a light's `parent` takes. */
 export const LIGHT_PARENT_KINDS: readonly string[] = [
     "mesh",
@@ -3632,18 +3599,6 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [scene, options]) =>
             `bbl::load_environment(${scene}, bbl::EnvironmentOptions{${options}})`,
-        synchronous: true,
-    },
-    /** Its features and its call are `ddsEnvironmentLoad`'s, which the engine reach prepares. */
-    loadDdsEnvironment: {
-        features: [],
-        parameters: [
-            handle("scene"),
-            { kind: "absorbed" },
-            { kind: "absorbed" },
-        ],
-        required: 2,
-        spell: () => "",
         synchronous: true,
     },
     /** Its candidate containers are the engine reach's (`compressedTextureLoadCpp`). */
