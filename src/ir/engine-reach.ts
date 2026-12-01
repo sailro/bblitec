@@ -52,6 +52,11 @@ import {
 } from "../compiler/material-plugin.js";
 import { materialPluginFold } from "./material-plugins.js";
 import {
+    enclosingWalk,
+    foldedLightmapMeshWalk,
+    iteratesSceneMeshes,
+} from "../compiler/lightmap-mesh-walk.js";
+import {
     arrayElementType,
     fixedTupleElements,
     holdsOnly,
@@ -105,6 +110,7 @@ import type {
     Feature,
     GeometryOutputTaskManifest,
     NodeShadowLight,
+    ScenePbrLightmapManifest,
     SsaoTaskManifest,
     GeometryTextureTypeName,
     PixelsTextureSource,
@@ -141,6 +147,7 @@ import {
     scenePbrMaterialIndexOf,
     SHADER_UNIFORM_WRITE_LANES,
     STANDARD_LIGHTMAP_REFUSALS,
+    PBR_LIGHTMAP_REFUSALS,
     BENT_NORMALS_ORDER_REFUSAL,
     SPRITE_CUSTOM_SHADER_FAMILIES,
     spriteCustomShaderCpp,
@@ -1572,6 +1579,11 @@ function reachOnce(
         );
     };
     let registered = false;
+    /** Whether run order reached `enablePbrLightmap` (`PBR_LIGHTMAP_REFUSALS.order`). */
+    let pbrLightmapEnabled = false;
+    /** Whether an identifier holds a scene, by its type (a lightmap walk's `scene.meshes`). */
+    const holdsScene = (identifier: ts.Identifier): boolean =>
+        engineHandleKind(checker.getTypeAtLocation(identifier)) === "scene";
     /** The `registerScene` calls, which a page canvas surface registers through the default render task. */
     const sceneRegistrations: ts.Node[] = [];
     let started = false;
@@ -3532,6 +3544,125 @@ function reachOnce(
                     color && knownColor3(color),
                     index,
                 );
+                return undefined;
+            }
+            // The lightmap extension's registration (`setPbrLightmap` reads it).
+            case "enablePbrLightmap":
+                pbrLightmapEnabled = true;
+                return undefined;
+            // A lightmap's composition input on the scene-code PBR material
+            // the reach knows, or on each loaded material a `scene.meshes`
+            // walk's name filter selects (`foldedLightmapMeshWalk`); its
+            // level the run's.
+            case "setPbrLightmap": {
+                if (!pbrLightmapEnabled)
+                    return refuse(call.node, PBR_LIGHTMAP_REFUSALS.order);
+                const [material, texture] = args;
+                const textureArgument = argument(call, 1);
+                if (
+                    !textureArgument ||
+                    texture?.kind !== "texture" ||
+                    texture.storage !== "file"
+                )
+                    return refuse(
+                        textureArgument?.node ?? call.node,
+                        PBR_LIGHTMAP_REFUSALS.texture,
+                    );
+                const facts = textureObjectFacts.get(texture);
+                if (
+                    facts?.invertY === undefined ||
+                    facts.uAng === null
+                )
+                    return refuse(
+                        textureArgument.node,
+                        "A lightmap texture whose invertY or uAng generation does not know is not reached: both pick the extension's V-flip arm.",
+                    );
+                const bag = argument(call, 2);
+                const fields = bag
+                    ? (objectFields(bag) ??
+                      refuse(bag.node, PBR_LIGHTMAP_REFUSALS.options))
+                    : new Map<string, IrExpression>();
+                for (const [key, value] of fields)
+                    if (
+                        !["level", "coordIndex", "useAsShadowmap", "gamma"].includes(
+                            key,
+                        )
+                    )
+                        refuse(value.node, PBR_LIGHTMAP_REFUSALS.options);
+                const known = <T>(
+                    key: string,
+                    fallback: T,
+                    test: (value: unknown) => value is T,
+                ): T => {
+                    const field = fields.get(key);
+                    if (!field) return fallback;
+                    const value = generationValue(field);
+                    return test(value)
+                        ? value
+                        : refuse(
+                              field.node,
+                              `A lightmap's ${key} is a value generation knows.`,
+                          );
+                };
+                const coordIndex = known(
+                    "coordIndex",
+                    1,
+                    (value): value is number => typeof value === "number",
+                );
+                if (coordIndex !== 0 && coordIndex !== 1)
+                    return refuse(
+                        fields.get("coordIndex")?.node ?? call.node,
+                        PBR_LIGHTMAP_REFUSALS.coordIndex,
+                    );
+                const isBoolean = (value: unknown): value is boolean =>
+                    typeof value === "boolean";
+                const lightmap: ScenePbrLightmapManifest = {
+                    coordIndex,
+                    useAsShadowmap: known("useAsShadowmap", false, isBoolean),
+                    gamma: known("gamma", false, isBoolean),
+                    textureInvertY: facts.invertY,
+                    textureUAng: facts.uAng ?? 0,
+                };
+                // The material's record takes a copy of the texture.
+                boundTextures.add(texture);
+                if (
+                    material?.kind === "material" &&
+                    material.value.scenePbrMaterialIndex !== undefined
+                )
+                    sceneManifest.recordScenePbrLightmap(
+                        lightmap,
+                        scenePbrMaterialOf(name, call, args),
+                    );
+                else if (ts.isCallExpression(call.node))
+                    sceneManifest.recordAssetSceneLightmap(
+                        foldedLightmapMeshWalk(
+                            {
+                                checker,
+                                resolveStaticExpression: unwrapExpression,
+                                fail: (node, message) => refuse(node, message),
+                                holdsScene,
+                            },
+                            call.node,
+                        ),
+                        lightmap,
+                        call.node,
+                    );
+                const spellTexture = storedTexture(
+                    textureArgument,
+                    "file",
+                    PBR_LIGHTMAP_REFUSALS.texture,
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const level = at(2).field?.("level");
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        spellTexture(at(1).cpp),
+                        level
+                            ? `static_cast<float>(${spelledNumber(level, "A lightmap's level")})`
+                            : "1.0f",
+                    ]);
+                });
                 return undefined;
             }
             // The unlit stamp, its tint a colour generation knows: on the
@@ -5540,7 +5671,7 @@ function reachOnce(
                     value,
                     texture2DLoadSpelling(assetPathCpp(asset.output), settings),
                 );
-                return {
+                const loaded: Reached = {
                     kind: "texture",
                     storage: "file",
                     ...(loaderOptions
@@ -5554,6 +5685,10 @@ function reachOnce(
                           }
                         : {}),
                 };
+                // The loaded texture object's own `invertY` (asset.ts's
+                // `textureObjectInvertY`): false, whatever the load decoded.
+                textureObjectFacts.set(loaded, { invertY: false });
+                return loaded;
             }
             // The pin's processor run at generation over the same load
             // (`packagedAreaLightImage`), its levels packaged; a light's
@@ -6480,6 +6615,16 @@ function reachOnce(
      * (`TEXTURE_UV_REFUSALS.bound`).
      */
     const boundTextures = new Set<Reached>();
+    /**
+     * The texture-object properties composition reads of a texture (the
+     * lightmap's V-flip arm): its `invertY` as made or written, its `uAng`
+     * as written, null where a write generation does not know replaced it
+     * (`ScenePbrLightmapManifest`).
+     */
+    const textureObjectFacts = new WeakMap<
+        Reached,
+        { invertY?: boolean; uAng?: number | null }
+    >();
     const store = (
         owner: Reached | undefined,
         name: string,
@@ -6660,6 +6805,11 @@ function reachOnce(
             const known = generationValue(stored);
             if (uv.value === "boolean" && typeof known !== "boolean")
                 refuse(node, TEXTURE_UV_REFUSALS.invertY);
+            const facts = textureObjectFacts.get(owner) ?? {};
+            if (typeof known === "boolean") facts.invertY = known;
+            if (name === "uAng")
+                facts.uAng = typeof known === "number" ? known : null;
+            textureObjectFacts.set(owner, facts);
             storeSpellings.set(node, {
                 kind: "texture-uv",
                 record: uv.record,
@@ -9581,8 +9731,13 @@ function reachOnce(
         const added = argument(call, 1);
         const entity = added && boundValue(added);
         const addedKind = added && pinnedHandleKind(added.type);
+        // A lightmap a `scene.meshes` walk's every visit stamps records the
+        // walk's selection, the same at every call (`foldedLightmapMeshWalk`).
+        const walk =
+            name === "setPbrLightmap" ? enclosingWalk(call.node) : undefined;
         if (
             recordsNothingPerCall(operation) ||
+            (walk !== undefined && iteratesSceneMeshes(walk, holdsScene)) ||
             (name === "setShadowTaskCasterMeshes" &&
                 added !== undefined &&
                 unview(added).kind !== "array") ||

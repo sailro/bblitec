@@ -7574,6 +7574,22 @@ export const ENGINE_OPERATIONS = operations({
         features: ["material:pbr", "material:lightmap", "renderer:scene"],
     },
     /**
+     * A PBR material's lightmap: composition input the engine reach records
+     * (`ScenePbrLightmapManifest`), and the run-time level the call writes.
+     */
+    setPbrLightmap: {
+        features: ["material:pbr"],
+        parameters: [
+            handle("material"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: (engine, [material, texture, level]) =>
+            pbrLightmapCpp(engine, material ?? "", texture ?? "", level ?? "1.0f"),
+        synchronous: true,
+    },
+    /**
      * The material's mark that `stdUvTransformExt._meshFeatures` reads back;
      * the pin's preload of the extension module has no native counterpart.
      */
@@ -8418,6 +8434,36 @@ export const BENT_NORMALS_ORDER_REFUSAL =
     "enableBentNormals is lowered as an unconditional call before " +
     "scene registration: a material built before it composes " +
     "without the bent-normal arm.";
+
+/** `setPbrLightmap`'s refusals, in either pipeline. */
+export const PBR_LIGHTMAP_REFUSALS = {
+    texture:
+        "A reached lightmap is a `loadTexture2D` image: the " +
+        "extension binds the texture's own view and sampler, " +
+        "and its V-flip arm folds the texture-object " +
+        "`invertY` this port only records for a loaded one.",
+    order:
+        "setPbrLightmap is reached before `enablePbrLightmap()`. " +
+        "Upstream that setter stamps a material no registered " +
+        "extension detects, so nothing composes and nothing " +
+        "renders; composition is settled where the call sits " +
+        "here, so the opt-in has to precede it.",
+    options:
+        "Reached lightmap options support level, coordIndex, useAsShadowmap, and gamma.",
+    coordIndex:
+        "A lightmap samples TEXCOORD_0 or TEXCOORD_1; the pinned " +
+        "extension declares no other UV set.",
+} as const;
+
+/** `setPbrLightmap`'s native call: the material, its file texture and its run-time level. */
+export function pbrLightmapCpp(
+    engine: string,
+    material: string,
+    texture: string,
+    level: string,
+): string {
+    return `bbl::set_pbr_lightmap(${engine}, ${material}, ${texture}, ${level})`;
+}
 
 /** `setStandardLightmapTexture`'s refusals: its run order and its texture. */
 export const STANDARD_LIGHTMAP_REFUSALS = {

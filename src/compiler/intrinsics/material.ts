@@ -12,6 +12,8 @@ import {
     PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
     PBR_UNLIT_TINT_REFUSAL,
     STANDARD_LIGHTMAP_REFUSALS,
+    PBR_LIGHTMAP_REFUSALS,
+    pbrLightmapCpp,
     BENT_NORMALS_ORDER_REFUSAL,
     recordPbrAlphaCutoff,
     SHADER_UNIFORM_WRITE_LANES,
@@ -46,7 +48,7 @@ import {
 } from "./storage-buffer.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
-import { argumentAt, unwrapExpression } from "../syntax.js";
+import { argumentAt } from "../syntax.js";
 import {
     doubleLiteral,
     float32Literal,
@@ -63,7 +65,7 @@ import {
     type MaterialPluginResourceContext,
 } from "../material-plugin.js";
 import type { IntrinsicCallContext } from "./context.js";
-import { enclosingLoopControl } from "../loop-control.js";
+import { foldedLightmapMeshWalk } from "../lightmap-mesh-walk.js";
 import { requiredStaticColor3, staticColor3Value } from "./material-options.js";
 import { isToneMappingExport } from "../../pinned-tone-mapping.js";
 import {
@@ -86,7 +88,6 @@ import {
 } from "../option-helpers.js";
 import type {
     CompileAsset,
-    SceneMeshNamePredicate,
     ScenePbrLightmapManifest,
 } from "../types.js";
 import { recordAt } from "../record-access.js";
@@ -107,7 +108,6 @@ import {
 import { shaderUniformSlots } from "../../shader-material-programs.js";
 import { shadowCasterMaterialWrite } from "../shadow-caster-material.js";
 import { knownCondition, shaderVariantFacts } from "../values/model.js";
-import { namedMember } from "../symbols.js";
 import type { CompiledShaderMaterialOptions } from "../shader-material.js";
 import {
     compileDerivedShaderMaterial,
@@ -181,232 +181,6 @@ function compileStorageBufferData(
         context.fail(expression, `${intrinsic} requires an ArrayBufferView.`);
     }
     return data;
-}
-
-/**
- * The mesh-name test a scene's own walk wrote, as the closed predicate
- * generation can evaluate against a document.
- *
- * Nothing here interprets a name: the grammar is equality, `startsWith`
- * and the three boolean operators, which is what the reached filter is
- * written in, and every other shape refuses naming itself. That is the
- * point - the selection decides which materials compose the lightmap arm,
- * and a filter this cannot represent has to fail rather than be
- * approximated into stamping the wrong set.
- */
-function compileMeshNamePredicate(
-    context: MaterialIntrinsicContext,
-    binding: string,
-    expression: ts.Expression,
-): SceneMeshNamePredicate {
-    const resolved = context.resolveStaticExpression(expression);
-    const node = unwrapExpression(resolved);
-    if (node !== resolved) {
-        return compileMeshNamePredicate(context, binding, node);
-    }
-    if (
-        ts.isPrefixUnaryExpression(node) &&
-        node.operator === ts.SyntaxKind.ExclamationToken
-    ) {
-        return {
-            kind: "not",
-            operand: compileMeshNamePredicate(context, binding, node.operand),
-        };
-    }
-    // `<binding>.name`, the only value the grammar reads.
-    const readsName = (candidate: ts.Expression): boolean => {
-        const inner = context.resolveStaticExpression(candidate);
-        return (
-            ts.isPropertyAccessExpression(inner) &&
-            inner.name.text === "name" &&
-            ts.isIdentifier(inner.expression) &&
-            inner.expression.text === binding
-        );
-    };
-    const literal = (candidate: ts.Expression): string | undefined => {
-        const inner = context.resolveStaticExpression(candidate);
-        return ts.isStringLiteralLike(inner) ? inner.text : undefined;
-    };
-    if (ts.isBinaryExpression(node)) {
-        const operator = node.operatorToken.kind;
-        if (operator === ts.SyntaxKind.AmpersandAmpersandToken) {
-            return {
-                kind: "and",
-                operands: [
-                    compileMeshNamePredicate(context, binding, node.left),
-                    compileMeshNamePredicate(context, binding, node.right),
-                ],
-            };
-        }
-        if (operator === ts.SyntaxKind.BarBarToken) {
-            return {
-                kind: "or",
-                operands: [
-                    compileMeshNamePredicate(context, binding, node.left),
-                    compileMeshNamePredicate(context, binding, node.right),
-                ],
-            };
-        }
-        if (
-            operator === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-            operator === ts.SyntaxKind.ExclamationEqualsEqualsToken
-        ) {
-            const value = readsName(node.left)
-                ? literal(node.right)
-                : readsName(node.right)
-                  ? literal(node.left)
-                  : undefined;
-            if (value !== undefined) {
-                const equals: SceneMeshNamePredicate = {
-                    kind: "equals",
-                    value,
-                };
-                return operator === ts.SyntaxKind.EqualsEqualsEqualsToken
-                    ? equals
-                    : { kind: "not", operand: equals };
-            }
-        }
-    }
-    const startsWith = ts.isCallExpression(node)
-        ? namedMember(context.checker, node.expression)
-        : undefined;
-    if (
-        ts.isCallExpression(node) &&
-        startsWith?.name === "startsWith" &&
-        node.arguments.length === 1 &&
-        readsName(startsWith.expression)
-    ) {
-        const value = literal(argumentAt(node, 0));
-        if (value !== undefined) return { kind: "startsWith", value };
-    }
-    context.fail(
-        expression,
-        "A lightmap walk's mesh filter is folded into a compile-time " +
-            "material selection, so it is read in a closed grammar: " +
-            '`mesh.name === "..."`, `mesh.name.startsWith("...")`, and ' +
-            "`!`/`&&`/`||` over those. This test is outside it, and " +
-            "approximating it would stamp the wrong materials.",
-    );
-}
-
-/**
- * The statements a folded walk's body may hold after its filter.
- *
- * The filter is the only selector the fold represents, so a second one -
- * a `continue` further down, a `break`, an early `return` - would make the
- * runtime loop visit a set the fold cannot see. Each refuses by name.
- */
-function assertNoSecondSelector(
-    context: MaterialIntrinsicContext,
-    statement: ts.Statement,
-): void {
-    // One traversal with the container walk's own guard: it stops at a
-    // nested loop, at a function-like and - for an unqualified `break` - at
-    // a nested `switch`, so a loop or switch inside the body is not
-    // mistaken for a second exit from this one.
-    const second = enclosingLoopControl(statement, { returns: true });
-    if (second) {
-        context.fail(
-            second,
-            "A lightmap walk's body selects with its leading mesh-name " +
-                "filter alone: generation folds that filter into the " +
-                "materials it composes, and a second exit would leave " +
-                "the run-time loop visiting a different set.",
-        );
-    }
-}
-
-/**
- * The walk a `setPbrLightmap` on a LOADED material sits inside, folded.
- *
- * A loaded material has no scene-side record a setter could name, so the
- * only compile-time identity is the document its container composes - the
- * same position `setPbrUnlit` is in. What differs is the selection: this
- * walk stamps by mesh name, and PBR composition is settled per material at
- * generation, so the filter has to reach generation with it. Hence the
- * licence is minted by the loop itself: `for (const m of scene.meshes)`
- * demonstrably visits every renderable in the scene, and its own leading
- * filter is what narrows that to the materials this returns.
- */
-function foldedLightmapMeshWalk(
-    context: MaterialIntrinsicContext,
-    call: ts.CallExpression,
-): SceneMeshNamePredicate {
-    let node: ts.Node = call;
-    while (node.parent && !ts.isForOfStatement(node.parent)) {
-        node = node.parent;
-        // A function boundary ends the climb: a `setPbrLightmap` factored
-        // into a helper is not lexically inside the walk, so the walk's
-        // own proof does not reach it.
-        if (ts.isFunctionLike(node)) break;
-    }
-    const walk = node.parent;
-    if (!walk || !ts.isForOfStatement(walk)) {
-        context.fail(
-            call,
-            "setPbrLightmap on a loaded material is lowered only inside a " +
-                "`for (const mesh of scene.meshes)` walk: a loaded material " +
-                "has no compile-time identity of its own, and the walk is " +
-                "the proof that the materials generation stamps are the " +
-                "ones the run-time loop reaches.",
-        );
-    }
-    const subject = walk.expression;
-    if (
-        !ts.isPropertyAccessExpression(subject) ||
-        subject.name.text !== "meshes" ||
-        !ts.isIdentifier(subject.expression) ||
-        context.bindings.lookupOptional(subject.expression)?.kind !== "scene"
-    ) {
-        context.fail(
-            walk.expression,
-            "A lightmap walk iterates `scene.meshes`, which is what reaches " +
-                "every renderable the scene holds; another collection " +
-                "carries no such proof.",
-        );
-    }
-    const declarations = ts.isVariableDeclarationList(walk.initializer)
-        ? walk.initializer.declarations
-        : [];
-    const binding =
-        declarations.length === 1 && ts.isIdentifier(declarations[0]!.name)
-            ? declarations[0]!.name.text
-            : undefined;
-    if (binding === undefined) {
-        context.fail(
-            walk.initializer,
-            "A lightmap walk binds each mesh to one identifier.",
-        );
-    }
-    const statements = ts.isBlock(walk.statement)
-        ? [...walk.statement.statements]
-        : [walk.statement];
-    // The filter: a leading `if (<test>) continue;` and nothing else that
-    // decides membership. A walk without one stamps every renderable,
-    // which is the same shape `setPbrUnlit` over a container takes.
-    const head = statements[0];
-    const guard =
-        head !== undefined && ts.isIfStatement(head) && !head.elseStatement
-            ? head
-            : undefined;
-    const thenBody =
-        guard === undefined
-            ? []
-            : ts.isBlock(guard.thenStatement)
-              ? [...guard.thenStatement.statements]
-              : [guard.thenStatement];
-    const filter =
-        thenBody.length === 1 && ts.isContinueStatement(thenBody[0]!)
-            ? guard
-            : undefined;
-    for (const statement of statements.slice(filter ? 1 : 0)) {
-        assertNoSecondSelector(context, statement);
-    }
-    if (!filter) return { kind: "always" };
-    return {
-        kind: "not",
-        operand: compileMeshNamePredicate(context, binding, filter.expression),
-    };
 }
 
 /**
@@ -2034,26 +1808,11 @@ function compileSetPbrLightmap(
     context.expectKind(material, "material", argumentAt(call, 0));
     const texture = context.compileValue(argumentAt(call, 1));
     context.expectKind(texture, "texture", argumentAt(call, 1));
-    if (texture.textureStorage !== "file") {
-        context.fail(
-            argumentAt(call, 1),
-            "A reached lightmap is a `loadTexture2D` image: the " +
-                "extension binds the texture's own view and sampler, " +
-                "and its V-flip arm folds the texture-object " +
-                "`invertY` this port only records for a loaded one.",
-        );
-    }
+    if (texture.textureStorage !== "file")
+        context.fail(argumentAt(call, 1), PBR_LIGHTMAP_REFUSALS.texture);
     context.expectSameEngine(material, texture, call);
-    if (!context.pbrLightmapEnabled()) {
-        context.fail(
-            call,
-            "setPbrLightmap is reached before `enablePbrLightmap()`. " +
-                "Upstream that setter stamps a material no registered " +
-                "extension detects, so nothing composes and nothing " +
-                "renders; composition is settled where the call sits " +
-                "here, so the opt-in has to precede it.",
-        );
-    }
+    if (!context.pbrLightmapEnabled())
+        context.fail(call, PBR_LIGHTMAP_REFUSALS.order);
     const options = call.arguments[2]
         ? context.expectObjectLiteral(call.arguments[2])
         : undefined;
@@ -2062,7 +1821,7 @@ function compileSetPbrLightmap(
             context,
             options,
             ["level", "coordIndex", "useAsShadowmap", "gamma"],
-            "Reached lightmap options support level, coordIndex, useAsShadowmap, and gamma.",
+            PBR_LIGHTMAP_REFUSALS.options,
         );
     }
     const coordIndexExpression =
@@ -2078,8 +1837,7 @@ function compileSetPbrLightmap(
     if (coordIndex !== 0 && coordIndex !== 1) {
         context.fail(
             coordIndexExpression ?? call,
-            "A lightmap samples TEXCOORD_0 or TEXCOORD_1; the pinned " +
-                "extension declares no other UV set.",
+            PBR_LIGHTMAP_REFUSALS.coordIndex,
         );
     }
     const useAsShadowmap = compileOptionalStaticBoolean(
@@ -2107,7 +1865,8 @@ function compileSetPbrLightmap(
         textureInvertY: texture.textureObjectInvertY === true,
         textureUAng: texture.textureUvAng ?? 0,
     };
-    context.reachFeature("material:pbr", call);
+    for (const feature of ENGINE_OPERATIONS.setPbrLightmap.features)
+        context.reachFeature(feature, call);
     // The material record takes a copy of the texture, so a later
     // `uAng`/`invertY` write would move the local where upstream
     // would have moved the bound object - and with it the arm this
@@ -2115,7 +1874,18 @@ function compileSetPbrLightmap(
     context.boundPixelsTextures.add(texture.cpp);
     if (material.assetPbrMaterial) {
         context.sceneManifest.recordAssetSceneLightmap(
-            foldedLightmapMeshWalk(context, call),
+            foldedLightmapMeshWalk(
+                {
+                    checker: context.checker,
+                    resolveStaticExpression: (expression) =>
+                        context.resolveStaticExpression(expression),
+                    fail: (node, message) => context.fail(node, message),
+                    holdsScene: (identifier) =>
+                        context.bindings.lookupOptional(identifier)?.kind ===
+                        "scene",
+                },
+                call,
+            ),
             lightmap,
             call,
         );
@@ -2127,10 +1897,12 @@ function compileSetPbrLightmap(
     }
     return {
         kind: "void",
-        cpp:
-            `bbl::set_pbr_lightmap(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${texture.cpp}, ${level})`,
+        cpp: pbrLightmapCpp(
+            context.requireEngine(material, call),
+            material.cpp,
+            texture.cpp,
+            level,
+        ),
     };
 }
 

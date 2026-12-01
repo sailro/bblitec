@@ -7932,6 +7932,83 @@ main().catch(console.error);
     );
 });
 
+test("stamps a PBR lightmap on a scene material and on each mesh a scene walk's name filter selects", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-lightmap-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "level.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "level" }],
+        }),
+    );
+    const source = (enable: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, enablePbrLightmap, loadGltf, loadTexture2D, registerScene, setPbrLightmap, startEngine } from "babylon-lite";
+import type { PbrMaterialProps } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${enable}
+    const lightmap = await loadTexture2D(engine, "lightmap.png");
+    lightmap.uAng = Math.PI;
+    addToScene(scene, await loadGltf(engine, "level.glb"));
+    for (const mesh of scene.meshes) {
+        if (mesh.name !== "level") continue;
+        const mat = mesh.material as PbrMaterialProps | undefined;
+        if (mat) setPbrLightmap(mat, lightmap, { coordIndex: 1, level: 3.2, useAsShadowmap: true });
+    }
+    const material = createPbrMaterial({});
+    setPbrLightmap(material, lightmap, { coordIndex: 0, gamma: true });
+    const other = createBox(engine, 1);
+    other.material = material;
+    addToScene(scene, other);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (enable: string) =>
+        compileIrSource(source(enable), {
+            fileName: join(directory, "main.ts"),
+            readAssetBytes: readAssetBytesSync,
+        });
+    const { cpp, manifest } = compile("await enablePbrLightmap();");
+    assert.match(
+        cpp,
+        /bbl::ir::texture_uv_record\(\w+\)\.uv_transform\.u_ang = 3\.14159/,
+    );
+    // The walk's call and the scene material's: each the run's level.
+    assert.equal(cpp.match(/bbl::set_pbr_lightmap\(/g)?.length, 2);
+    assert.match(cpp, /static_cast<float>\(3\.2\)\)/);
+    assert.ok(manifest.features.includes("material:lightmap"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/pbr-lightmap");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // Without the opt-in no extension detects the stamp.
+    assert.throws(
+        () => compile(""),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith(
+                "setPbrLightmap is reached before `enablePbrLightmap()`.",
+            ) === true,
+    );
+});
+
 test("clips a scene by a plane and makes a mesh whose optional streams the run settles", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createMeshFromData, createSceneContext, registerScene, setClipPlane, startEngine } from "babylon-lite";
