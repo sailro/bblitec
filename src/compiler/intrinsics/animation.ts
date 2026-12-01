@@ -4,6 +4,7 @@ import ts from "typescript";
 import { argumentAt } from "../syntax.js";
 import {
     animationFadeTargetCpp,
+    animationMaskInclude,
     crossFadeAnimationGroupsCpp,
     ENGINE_OPERATIONS,
     gltfGoToFrameCpp,
@@ -60,19 +61,14 @@ function maskModeInclude(
     context: AnimationIntrinsicContext,
     expression: ts.Expression,
 ): boolean {
-    const member = pinnedEnumMemberName(
-        context,
-        context.resolveStaticExpression(expression),
-        "AnimationGroupMaskMode",
+    return animationMaskInclude(
+        pinnedEnumMemberName(
+            context,
+            context.resolveStaticExpression(expression),
+            "AnimationGroupMaskMode",
+        ),
+        (message) => context.fail(expression, message),
     );
-    if (member !== "Include" && member !== "Exclude") {
-        context.fail(
-            expression,
-            `AnimationGroupMaskMode.${member} is not a pinned mask mode; ` +
-                "the pin declares Include and Exclude alone.",
-        );
-    }
-    return member === "Include";
 }
 
 /**

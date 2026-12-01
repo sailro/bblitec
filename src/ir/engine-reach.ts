@@ -84,6 +84,8 @@ import {
     standardEmissiveTexture,
     processedAreaLightImageCpp,
     PROPERTY_GROUP_OPERATIONS,
+    ANIMATION_GROUP_MASK_FEATURE,
+    animationMaskInclude,
     animationFadeTargetCpp,
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
@@ -612,6 +614,12 @@ type Reached =
     | { readonly kind: "animation-clip"; readonly clip: PropertyAnimationClip }
     /** A property animation group. */
     | { readonly kind: "property-animation-group" }
+    /** An animation group mask generation folded: its target names and mode. */
+    | {
+          readonly kind: "animation-group-mask";
+          readonly names: readonly string[];
+          readonly include: boolean;
+      }
     /** `createRenderTargetTexture`'s result: its descriptor's signature. */
     | {
           readonly kind: "render-target-texture";
@@ -693,6 +701,12 @@ export type StoreSpelling =
     | { readonly kind: "post-process-param"; readonly slot: number }
     /** A style declaration's store of a known value the entry compiler audits, audited. */
     | { readonly kind: "audited-style" }
+    /** A glTF group's `mask` store of a mask generation folded. */
+    | {
+          readonly kind: "animation-group-mask";
+          readonly names: readonly string[];
+          readonly include: boolean;
+      }
     /** A rect area light's `emissionTexture` store of the image `processAreaLightTexture` made. */
     | { readonly kind: "area-light-emission" }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
@@ -2635,6 +2649,37 @@ export function engineReach(
                 );
                 return undefined;
             }
+            // A mask's names and mode, folded at generation; the store that
+            // takes it spells them (`animationGroupMaskCpp`).
+            case "createAnimationGroupMask": {
+                const listed = argument(call, 0);
+                // A list a local holds is known while no read changes it.
+                const read = listed && unview(listed);
+                const names =
+                    read &&
+                    (read.kind !== "local" || unchangedLocal(read.local))
+                        ? generationDocument(read)
+                        : UNKNOWN_AT_GENERATION;
+                if (
+                    !isGenerationList(names) ||
+                    !names.every((each) => typeof each === "string")
+                )
+                    return refuse(
+                        listed?.node ?? call.node,
+                        "An animation group mask lists static target names.",
+                    );
+                const mode = argument(call, 1);
+                return {
+                    kind: "animation-group-mask",
+                    names,
+                    include:
+                        mode === undefined ||
+                        animationMaskInclude(
+                            pinnedEnumArgument(mode, "AnimationGroupMaskMode"),
+                            (message) => refuse(mode.node, message),
+                        ),
+                };
+            }
             // A clip's tracks and keys, as generation knows them; its
             // groups spell it (`propertyAnimationClip`).
             case "createPropertyAnimationClip": {
@@ -4450,6 +4495,15 @@ export function engineReach(
                     return undefined;
                 }
                 const stored = expression(value.value);
+                // A glTF group's mask, folded at generation.
+                if (
+                    value.target.kind === "property" &&
+                    value.target.name === "mask" &&
+                    stored?.kind === "animation-group-mask"
+                ) {
+                    reachFeature(ANIMATION_GROUP_MASK_FEATURE, value.node);
+                    storeSpellings.set(value.node, stored);
+                }
                 // A rect area light's emission, a processed image.
                 const image = unview(value.value);
                 if (

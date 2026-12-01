@@ -24,7 +24,7 @@ import {
     billboardSystemDefaults,
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
-import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
+import { doubleLiteral, floatLiteral, stringLiteral } from "./cpp-literals.js";
 import { SPLAT_CONTAINERS, type SplatContainer } from "./compiler/assets.js";
 import { sharedPinnedContext } from "./lowering/context.js";
 import {
@@ -1543,6 +1543,40 @@ export const PROPERTY_GROUP_OPERATIONS: Readonly<
             `bbl::set_animation_weight(${group}, ${weight})`,
     },
 };
+
+/** The feature a glTF group's `mask` store reaches (`animationGroupMaskCpp`). */
+export const ANIMATION_GROUP_MASK_FEATURE: Feature =
+    "animation:gltf-group-mask";
+
+/**
+ * Whether a mask's mode is the pin's `Include`: the enum's two members are
+ * the whole of the mode, which `animationGroupMaskRetainsTarget` reads as
+ * one comparison; another member refuses through `fail`.
+ */
+export function animationMaskInclude(
+    member: string | undefined,
+    fail: (message: string) => never,
+): boolean {
+    if (member !== "Include" && member !== "Exclude")
+        fail(
+            `AnimationGroupMaskMode.${member} is not a pinned mask mode; the pin declares Include and Exclude alone.`,
+        );
+    return member === "Include";
+}
+
+/**
+ * `group.mask = createAnimationGroupMask(names, mode)` on a glTF group: the
+ * names and mode the loader's own resolver takes (the controller's
+ * `_setMask`), as a statement.
+ */
+export function animationGroupMaskCpp(
+    engine: string,
+    group: string,
+    names: readonly string[],
+    include: boolean,
+): string {
+    return `bbl::set_animation_mask(${engine}, ${group}, std::vector<std::string>{${names.map(stringLiteral).join(", ")}}, ${include ? "true" : "false"});`;
+}
 
 /** `group.currentTime = time` on a property group: the public field its manager's next tick reads. */
 export function propertyGroupCurrentTimeCpp(
@@ -3527,6 +3561,14 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "prepared", anywhere: true },
         ],
         required: 4,
+        spell: () => "",
+        synchronous: true,
+    },
+    /** A mask generation folds into the `mask` store that takes it (`animationGroupMaskCpp`). */
+    createAnimationGroupMask: {
+        features: [],
+        parameters: [{ kind: "absorbed" }, { kind: "absorbed" }],
+        required: 1,
         spell: () => "",
         synchronous: true,
     },

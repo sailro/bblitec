@@ -2344,18 +2344,15 @@ export function emitPropertyAssignment(
         const group = gltfGroupWriteTarget(context, left, expression, "mask");
         const mask = context.compileValue(expression.right);
         context.expectKind(mask, "animation-group-mask", expression.right);
-        const names = mask.animationGroupMask?.names ?? [];
-        context.reachFeature("animation:gltf-group-mask", left);
+        context.reachFeature(ANIMATION_GROUP_MASK_FEATURE, left);
         context.emit({
             kind: "expression",
-            code: `bbl::set_animation_mask(${context.requireEngine(
-                group,
-                expression,
-            )}, ${group.cpp}, std::vector<std::string>{${names
-                .map(stringLiteral)
-                .join(
-                    ", ",
-                )}}, ${mask.animationGroupMask?.include ? "true" : "false"});`,
+            code: animationGroupMaskCpp(
+                context.requireEngine(group, expression),
+                group.cpp,
+                mask.animationGroupMask?.names ?? [],
+                mask.animationGroupMask?.include === true,
+            ),
         });
         return;
     }
@@ -3037,7 +3034,6 @@ const meshPrimitiveOptions: Readonly<Record<string, TableOption>> = {
 };
 import { surfaceResizeFunction } from "./surface-pixel-ratio.js";
 import { ApplicationRealmRequired } from "./worker-modules.js";
-import { stringLiteral } from "../cpp-literals.js";
 import { PINNED_ASSIGNMENT_OPERATORS } from "../lowering/pinned-operators.js";
 import { unwrappedIdentifier } from "./syntax.js";
 import { unionMembers } from "./type-facts.js";
@@ -3068,6 +3064,8 @@ import {
 } from "./intrinsics/ssao-options.js";
 import { postProcessParamSlot } from "../post-process-effects.js";
 import {
+    ANIMATION_GROUP_MASK_FEATURE,
+    animationGroupMaskCpp,
     LIGHT_PARENT_FEATURE,
     LIGHT_PARENT_KINDS,
     lightParentCpp,

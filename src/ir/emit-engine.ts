@@ -80,6 +80,7 @@ import {
     SPLAT_DATA_UPDATE,
     LIGHT_PARENT_KINDS,
     lightParentCpp,
+    animationGroupMaskCpp,
     propertyGroupCurrentTimeCpp,
     rectAreaLightEmissionCpp,
     unprocessedAreaLightImageCpp,
@@ -696,6 +697,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // nowhere, as the entry compiler's.
             if (object.handle === "light" && name === "name")
                 return `static_cast<void>(${value.cpp});`;
+            // A glTF group's mask, which generation folded (`storeSpellings`).
+            if (object.handle === "animation-group" && name === "mask") {
+                const spelling = options.storeSpellings.get(node);
+                return spelling?.kind === "animation-group-mask"
+                    ? animationGroupMaskCpp(
+                          options.engine,
+                          object.cpp,
+                          spelling.names,
+                          spelling.include,
+                      )
+                    : refuse(
+                          node,
+                          "A group mask other than one createAnimationGroupMask makes at the store is not spelled yet.",
+                      );
+            }
             // A property group's time, the field its manager's next tick reads.
             if (
                 object.handle === "property-animation-group" &&
