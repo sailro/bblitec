@@ -162,6 +162,7 @@ import {
     VAT_HANDLE,
     GPU_ERROR_LISTENER,
     spelledNumber,
+    nullablePhysicsFieldCpp,
     retainedMeshFromDataCpp,
     standardEmissiveTexture,
     processedAreaLightImageCpp,
@@ -11857,21 +11858,9 @@ function sceneNodeKind(
  * (`checkVectorLiteral`).
  */
 function physicsGeometryLanes(bag: SpelledField | undefined): string[] {
-    return SHAPE_PARAMETERS.map(([pinned, , shape]) => {
-        const field = bag?.field?.(pinned);
-        if (!field || shape === "number")
-            return nullablePhysicsLaneCpp(
-                shape,
-                field && spelledNumber(field, pinned),
-            );
-        const lanes = ["x", "y", "z"].map((lane) => {
-            const component =
-                field.field?.(lane) ??
-                field.fail(`${pinned} is an { x, y, z } object literal here.`);
-            return spelledNumber(component, `${pinned}.${lane}`);
-        });
-        return nullablePhysicsLaneCpp(shape, `bbl::Vec3d{${lanes.join(", ")}}`);
-    });
+    return SHAPE_PARAMETERS.map(([pinned, , shape]) =>
+        nullablePhysicsFieldCpp(bag?.field?.(pinned), shape, pinned),
+    );
 }
 
 /**

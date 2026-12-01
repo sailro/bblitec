@@ -3848,6 +3848,46 @@ export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * An optional physics option a bag spells at run time, as the generated
+ * setters take it: a nullable number, or a nullable `{ x, y, z }` vector;
+ * empty when absent.
+ */
+export function nullablePhysicsFieldCpp(
+    field: SpelledField | undefined,
+    shape: "number" | "vec3",
+    what: string,
+): string {
+    if (!field || shape === "number")
+        return nullablePhysicsLaneCpp(shape, field && spelledNumber(field, what));
+    // An object literal's lanes, else those of an object the run holds.
+    const components = ["x", "y", "z"].map((lane) => field.field?.(lane));
+    const lanes = components.every((component) => component !== undefined)
+        ? components.map((component, index) =>
+              spelledNumber(component, `${what}.${"xyz"[index]!}`),
+          )
+        : (field.numberFields?.(["x", "y", "z"]) ??
+          field.fail(`${what} is an { x, y, z } object here.`));
+    return nullablePhysicsLaneCpp(shape, `bbl::Vec3d{${lanes.join(", ")}}`);
+}
+
+/**
+ * `setPhysicsBodyMassProperties`'s overrides, as the generated setter
+ * receives them: each optional (an omitted one keeps the shape-derived
+ * value), in the struct's order.
+ */
+export const PHYSICS_MASS_PROPERTIES = {
+    options: [
+        ["centerOfMass", "vec3"],
+        ["mass", "number"],
+        ["inertia", "vec3"],
+    ],
+    refusal:
+        "A physics mass property outside this prototype's reached slice (centerOfMass, mass, inertia). Inertia orientation requires its pinned frame projection.",
+    cpp: (fields: readonly string[]): string =>
+        `bbl::upstream::PhysicsMassPropertyOverrides{${fields.join(", ")}}`,
+} as const;
+
+/**
  * A physics shape's collision filter masks, by the pin's setter: the mask
  * the pin hands the back end as a uint32 (ToUint32), as both pipelines
  * spell it.
@@ -5370,6 +5410,35 @@ export const ENGINE_OPERATIONS = operations({
             [world, shape, friction, restitution, staticFriction],
         ) =>
             `bbl::upstream::set_physics_shape_material(${world}, ${shape}, ${friction}, ${restitution}, ${staticFriction ?? nullablePhysicsLaneCpp("number", undefined)})`,
+        synchronous: true,
+    },
+    setPhysicsBodyMassProperties: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            {
+                kind: "bag",
+                spell: (overrides) => {
+                    const known: readonly string[] =
+                        PHYSICS_MASS_PROPERTIES.options.map(([name]) => name);
+                    if ((overrides.names ?? []).some((name) => !known.includes(name)))
+                        return overrides.fail(PHYSICS_MASS_PROPERTIES.refusal);
+                    return PHYSICS_MASS_PROPERTIES.cpp(
+                        PHYSICS_MASS_PROPERTIES.options.map(([name, shape]) =>
+                            nullablePhysicsFieldCpp(
+                                overrides.field?.(name),
+                                shape,
+                                name,
+                            ),
+                        ),
+                    );
+                },
+            },
+        ],
+        required: 3,
+        spell: (_engine, [world, body, overrides]) =>
+            `bbl::upstream::set_physics_body_mass_properties(${world}, ${body}, ${overrides})`,
         synchronous: true,
     },
     setPhysicsShapeFilterMembershipMask: physicsShapeFilterMaskOperation(

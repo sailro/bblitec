@@ -3653,6 +3653,43 @@ await startEngine(engine);
     assert.ok(manifest.features.includes("mesh:clone"));
 });
 
+test("reads a node vector alias in place through a record field, beside a pure helper", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+function rotate(x: number, y: number, z: number, w: number, v: { x: number; y: number; z: number }) {
+    return { x: v.x * w + x, y: v.y + y, z: v.z + z };
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const entries: { mesh: Mesh; marker: Mesh }[] = [];
+for (let i = 0; i < 2; i++) {
+    const mesh = createBox(engine, 1);
+    const marker = createSphere(engine);
+    addToScene(scene, mesh);
+    addToScene(scene, marker);
+    entries.push({ mesh, marker });
+}
+onBeforeRender(scene, () => {
+    for (const entry of entries) {
+        const p = entry.mesh.position;
+        const q = entry.mesh.rotationQuaternion;
+        const r = rotate(q.x, q.y, q.z, q.w, { x: 1, y: 0, z: 0 });
+        entry.marker.position.set(p.x + r.x, p.y + r.y, p.z + r.z);
+    }
+});
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "vector-alias.ts" },
+    );
+    // `p` and `q` are the live vectors, read where they are (`inlineEngineAliases`).
+    assert.match(cpp, /\.rotation_quaternion\.w\)/);
+    assert.match(cpp, /"mesh", cache_\d+\), "a mesh"\)\)\.position\.x\)/);
+    assert.doesNotMatch(cpp, /\w+_p = /);
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,
@@ -6192,7 +6229,7 @@ main().catch(console.error);
 test("reaches physics shapes, bodies and aggregates wherever they run, their options spelled at run time", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
-import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, physicsRaycast, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeFilterCollideMask, setPhysicsShapeFilterMembershipMask, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, physicsRaycast, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMassProperties, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeFilterCollideMask, setPhysicsShapeFilterMembershipMask, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas, { useHighPrecisionMatrix: true, useFloatingOrigin: true });
@@ -6210,6 +6247,7 @@ async function main(): Promise<void> {
     if (hit.hasHit) ground.position.set(0, hit.hitPoint.y, 0);
     const body = createPhysicsBody(world, ground, PhysicsMotionType.STATIC);
     setPhysicsBodyShape(world, body, shape);
+    setPhysicsBodyMassProperties(world, body, { mass: 2, centerOfMass: { x: 0, y: 0.5, z: 0 } });
     const motions = [PhysicsMotionType.DYNAMIC, PhysicsMotionType.ANIMATED];
     for (let i = 0; i < motions.length; i++) {
         const aggregate = createPhysicsAggregate(world, ground, PhysicsShapeType.BOX, { mass: i, extents: { x: i + 1, y: 1, z: 1 } });
@@ -6228,6 +6266,8 @@ main().catch(console.error);
         // A filter mask, a uint32 the pin hands the back end (`PHYSICS_SHAPE_FILTER_MASKS`).
         /bbl::upstream::set_physics_shape_filter_membership_mask\(\w+, \w+, bbl::js::to_uint32\(2\.0\)\)/,
         /bbl::upstream::set_physics_shape_filter_collide_mask\(\w+, \w+, bbl::js::to_uint32\(/,
+        // Mass overrides, the inertia left the shape's (`PHYSICS_MASS_PROPERTIES`).
+        /bbl::upstream::set_physics_body_mass_properties\(\w+, \w+, bbl::upstream::PhysicsMassPropertyOverrides\{bbl::js::Nullable<bbl::Vec3d>\{bbl::Vec3d\{0\.0, 0\.5, 0\.0\}\}, bbl::js::Nullable<double>\{2\.0\}, bbl::js::Nullable<bbl::Vec3d>\{\}\}\)/,
         // A raycast's filter option, the others at their defaults (`PHYSICS_RAYCAST.filter`).
         /bbl::upstream::physics_raycast\([^;]*bbl::Vec3d\{0\.0, -5\.0, 0\.0\}, 0xffffffffu, bbl::js::to_uint32\(2\.0\), false\)/,
         /bbl::upstream::create_physics_body\(\w+, bbl::upstream::physics_node\(\w+\), static_cast<bbl::upstream::PhysicsMotionType>\(/,
