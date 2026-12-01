@@ -443,6 +443,23 @@ export const TUBE = {
     readonly cpp: (engine: string, args: string) => string;
 };
 
+/**
+ * `physicsRaycast(world, from, to, query?)` as both pipelines spell it: the
+ * generated query over its two points and its filter (every membership and
+ * every collision group, triggers missed, where the query names none).
+ */
+export const PHYSICS_RAYCAST = {
+    cpp: (
+        world: string,
+        from: string,
+        to: string,
+        membership = "0xffffffffu",
+        collideWith = "0xffffffffu",
+        shouldHitTriggers = "false",
+    ): string =>
+        `bbl::upstream::physics_raycast(${world}, ${from}, ${to}, ${membership}, ${collideWith}, ${shouldHitTriggers})`,
+} as const;
+
 /** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
 export type ParentStoreKind = "mesh" | "transform-node" | "light";
 
@@ -3485,6 +3502,21 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [crowd, index]) =>
             `bbl::ir::vec3_value(${NAVIGATION_CPP.agentPosition(crowd ?? "", index ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    /** Its result the pin's record (`bbl::ir::physics_raycast_value`); a query bag is the entry compiler's alone. */
+    physicsRaycast: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+            { kind: "unspelled" },
+        ],
+        required: 3,
+        spell: (_engine, [world, from, to]) =>
+            `bbl::ir::physics_raycast_value(${PHYSICS_RAYCAST.cpp(world ?? "", from ?? "", to ?? "")})`,
         value: true,
         synchronous: true,
     },

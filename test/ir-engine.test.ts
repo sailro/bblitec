@@ -4012,6 +4012,55 @@ main().catch(console.error);
     );
 });
 
+test("settles a helper's const, if and return at generation, its branch's listener gone, and casts a physics ray", () => {
+    const source = `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, createSphere, onPhysicsAfterStep, physicsRaycast, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
+function readCaptureFrame(): number | null {
+    const params = new URLSearchParams(location.search);
+    const frameValue = params.get("captureFrame");
+    if (frameValue !== null) {
+        const frame = Number(frameValue);
+        return Number.isFinite(frame) && frame >= 0 ? Math.round(frame) : 10;
+    }
+    return null;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    createPhysicsAggregate(world, sphere, PhysicsShapeType.SPHERE, { mass: 1 });
+    const captureFrame = readCaptureFrame();
+    if (captureFrame !== null) {
+        onPhysicsAfterStep(world, () => {
+            const hit = physicsRaycast(world, { x: 0, y: 5, z: 0 }, { x: 0, y: -5, z: 0 });
+            if (hit.hasHit) sphere.position.set(hit.hitPoint.x, hit.hitPoint.y + captureFrame, hit.hitPoint.z);
+        });
+    } else {
+        canvas.addEventListener("pointerdown", (evt) => {
+            const rect = canvas.getBoundingClientRect();
+            sphere.position.x = evt.clientX - rect.left;
+        });
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "capture-frame.ts",
+        search: "?captureFrame=5",
+    });
+    assert.match(
+        cpp,
+        /bbl::ir::physics_raycast_value\(bbl::upstream::physics_raycast\([^,]+, bbl::Vec3d\{0\.0, 5\.0, 0\.0\}, bbl::Vec3d\{0\.0, -5\.0, 0\.0\}, 0xffffffffu, 0xffffffffu, false\)\)/,
+    );
+    assert.doesNotMatch(cpp, /client_x|pointerdown/);
+});
+
 test("reaches a Havok world and its primitive aggregates through the entry compiler's owners", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";

@@ -67,6 +67,7 @@ import {
     physicsEnumValueCpp,
     physicsMeshShapeCpp,
     physicsPrimitiveShapeCpp,
+    PHYSICS_RAYCAST,
 } from "../../engine-operations.js";
 import {
     nullablePhysicsLaneCpp,
@@ -2056,7 +2057,14 @@ function compilePhysicsRaycast(
         kind: "declaration",
         type: "const bbl::upstream::PhysicsRaycastResult",
         name: result,
-        initializer: `bbl::upstream::physics_raycast(${worldCpp}, ${from}, ${to}, ${membership}, ${collideWith}, ${shouldHitTriggers})`,
+        initializer: PHYSICS_RAYCAST.cpp(
+            worldCpp,
+            from,
+            to,
+            membership,
+            collideWith,
+            shouldHitTriggers,
+        ),
     });
     return {
         kind: "record",

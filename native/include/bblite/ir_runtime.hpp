@@ -2737,6 +2737,16 @@ template <typename Connection>
     return connections;
 }
 
+/** `physicsRaycast`'s result as the pin returns it: its fields in the pin's order, `body` null on a miss. */
+template <typename Result> [[nodiscard]] Value physics_raycast_value(const Result& result) {
+    static const Shape& shape = Shape::literal({"hasHit", "hitPoint", "hitNormal", "hitDistance",
+                                                "triangleIndex", "body", "bodyIndex"});
+    return make_object(shape, {Value(result.has_hit), vec3_value(result.hit_point),
+                               vec3_value(result.hit_normal), Value(result.hit_distance),
+                               Value(result.triangle_index), nullable_engine(result.body),
+                               Value(result.body_index)});
+}
+
 /** A native list of three-lane vectors as a fresh array of `{ x, y, z }` (`computePath`'s). */
 template <typename Vectors> [[nodiscard]] Value vec3_list_value(const Vectors& vectors) {
     Array<Value> values;
