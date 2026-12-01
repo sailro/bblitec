@@ -3550,6 +3550,32 @@ secondRoot.position.x = 2;`,
         );
 });
 
+test("knows a literal a for...of iterates, its loop local taking each element", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+export const ITEMS: { x: number; size: number }[] = [
+    { x: -2, size: 1 },
+    { x: 0, size: 0.5 },
+    { x: 2, size: 0.75 },
+];
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+addToScene(scene, createBox(engine, ITEMS.length));
+for (const item of ITEMS) {
+    const box = createBox(engine, item.size);
+    box.position.set(item.x, 0, 0);
+    addToScene(scene, box);
+}
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "loop-literal.ts" },
+    );
+    // Iterating the list leaves it as it is: its length is generation's.
+    assert.match(cpp, /bbl::create_box\(\w+, bbl::BoxOptions\{3\.0f, 3\.0f, 3\.0f\}\)/);
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,

@@ -985,10 +985,13 @@ function recordLocalInitializers(program: IrProgram): void {
                         statement.initializer,
                     );
                 else if (statement.kind === "for-of") {
-                    // Iterating a value leaves it as it is.
+                    // Iterating a value leaves it as it is; its local takes
+                    // each element, as a declaration of one does.
                     unchanging(statement.iterable);
-                    if (!statement.local.reassigned)
+                    if (!statement.local.reassigned) {
                         loopIterables.set(statement.local, statement.iterable);
+                        takenBy(statement.iterable, statement.local);
+                    }
                 }
             },
         );
