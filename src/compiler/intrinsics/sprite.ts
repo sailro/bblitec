@@ -1543,10 +1543,11 @@ function compileUpdateSprite2DIndex(
     const options = argumentAt(call, 2);
     const updateCpp = (expression: ts.Expression): string => {
         const props = optionsRecord(context, expression, "updateSprite2DIndex");
-        return (
-            `bbl::update_sprite_2d_index(${engineCpp}, ` +
-            `${layer.cpp}, ${index}, ${sprite2DPropsCpp(context, props, call, "updateSprite2DIndex")})`
-        );
+        return ENGINE_OPERATIONS.updateSprite2DIndex.spell(engineCpp, [
+            layer.cpp,
+            index,
+            sprite2DPropsCpp(context, props, call, "updateSprite2DIndex"),
+        ]);
     };
     const unwrappedOptions = context.unwrap(options);
     if (ts.isConditionalExpression(unwrappedOptions)) {

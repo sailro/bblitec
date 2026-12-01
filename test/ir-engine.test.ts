@@ -1617,8 +1617,8 @@ main().catch(console.error);
     );
 });
 
-test("spells a sprite's uv offset and a scene disposal callback", () => {
-    const source = `import { addSprite2DIndex, createEngine, createSceneContext, createSprite2DLayer, createSpriteRenderer, disposeSpriteRenderer, loadSpriteAtlas, onSceneDispose, registerScene, registerSpriteRenderer, setSprite2DUvOffset, startEngine } from "babylon-lite";
+test("spells a sprite's uv offset, a sprite's patch and a scene disposal callback", () => {
+    const source = `import { addSprite2DIndex, createEngine, createSceneContext, createSprite2DLayer, createSpriteRenderer, disposeSpriteRenderer, loadSpriteAtlas, onSceneDispose, registerScene, registerSpriteRenderer, setSprite2DUvOffset, startEngine, updateSprite2DIndex } from "babylon-lite";
 import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
 const OFFSETS: readonly (readonly [number, number])[] = [[0.25, 0], [0.5, 0.125]];
 async function main(): Promise<void> {
@@ -1635,6 +1635,7 @@ async function main(): Promise<void> {
         const offset = OFFSETS[index]!;
         setSprite2DUvOffset(layer, index, [offset[0], offset[1]]);
     }
+    updateSprite2DIndex(layer, 1, { color: [1, 0.5, 0, 1] });
     const renderer = createSpriteRenderer(engine, { layers: [layer] });
     registerSpriteRenderer(renderer);
     onSceneDispose(scene, () => disposeSpriteRenderer(renderer));
@@ -1655,6 +1656,11 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(/);
     assert.match(cpp, /bbl::dispose_sprite_renderer\(/);
+    // The patch names its color alone: every other field keeps the slot's.
+    assert.match(
+        cpp,
+        /bbl::update_sprite_2d_index\([^;]*, 1\.0, bbl::Sprite2DProps\{bbl::Vec2d\{0\.0, 0\.0\}, false, bbl::Vec2d\{0\.0, 0\.0\}, false, 0\.0, false, 0\.0, false, bbl::Vec4d\{[^}]*\}, true,/,
+    );
     assert.ok(manifest.features.includes("sprite:uv-scroll"));
 });
 
@@ -6930,7 +6936,10 @@ main().catch(console.error);
 });
 
 test("refreshes a render task's meshes and awaits a CSM static cache whose rejection is the promise's", (t) => {
-    const source = (cache: string, refresh = "enableRenderTaskMeshRefresh(task);") =>
+    const source = (
+        cache: string,
+        refresh = "enableRenderTaskMeshRefresh(task);",
+    ) =>
         `import { addMeshToTask, addTaskAtStart, addToScene, createArcRotateCamera, createBox, createCsmDirectionalShadowGenerator, createDirectionalLight, createEngine, createRenderTargetTexture, createRenderTask, createSceneContext, enableCsmStaticCache, enableRenderTaskMeshRefresh, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -6959,7 +6968,10 @@ main().catch(console.error);
         source("{ refitAngle: 0.01, staticCascadesPerFrame: 1 }"),
         { fileName: "task-refresh-csm-cache.ts" },
     );
-    assert.match(cpp, /bbl::enable_render_task_mesh_refresh\([^;]*, l\d+_task\)/);
+    assert.match(
+        cpp,
+        /bbl::enable_render_task_mesh_refresh\([^;]*, l\d+_task\)/,
+    );
     // The options in the native call's order, the unnamed ones absent.
     assert.match(
         cpp,
@@ -6972,7 +6984,9 @@ main().catch(console.error);
         assert.ok(manifest.features.includes(feature), feature);
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
-        const output = resolve("artifacts/ir-engine-native/task-refresh-csm-cache");
+        const output = resolve(
+            "artifacts/ir-engine-native/task-refresh-csm-cache",
+        );
         mkdirSync(output, { recursive: true });
         emitUpstreamGenerated(output, manifest.features);
         const file = resolve(output, "main.cpp");

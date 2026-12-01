@@ -544,7 +544,8 @@ export const RIBBON = {
 } as const;
 
 /** A polyhedron's options a native field takes from a spelling. */
-export type PolyhedronSpelledOption = "size" | "sizeX" | "sizeY" | "sizeZ" | "flat";
+export type PolyhedronSpelledOption =
+    "size" | "sizeX" | "sizeY" | "sizeZ" | "flat";
 
 /**
  * `createPolyhedron(engine, options?)`: its type selects a pinned table row
@@ -1653,16 +1654,12 @@ export const ANIMATION_MANAGER_OPTIONS = {
 function animationManagerFromBag(bag: SpelledField): string {
     const names =
         bag.names ??
-        bag.fail(
-            "its options are spelled from an object literal only.",
-        );
+        bag.fail("its options are spelled from an object literal only.");
     for (const name of names) {
         if (!ANIMATION_MANAGER_OPTIONS.names.some((each) => each === name))
             bag.fail(ANIMATION_MANAGER_OPTIONS.refusal);
         if (name === "onUpdate")
-            bag.fail(
-                "an onUpdate callback is not spelled yet.",
-            );
+            bag.fail("an onUpdate callback is not spelled yet.");
     }
     const engine = bag.field?.("engine");
     if (engine && engine.handle !== "engine")
@@ -1673,9 +1670,7 @@ function animationManagerFromBag(bag: SpelledField): string {
         fields: animationManagerFields(
             fixedDelta &&
                 (fixedDelta.number?.() ??
-                    fixedDelta.fail(
-                        "its fixedDeltaMs is a number.",
-                    )),
+                    fixedDelta.fail("its fixedDeltaMs is a number.")),
             undefined,
             engine !== undefined,
         ),
@@ -1724,7 +1719,11 @@ export const CSM_STATIC_CACHE = {
               ? "std::nullopt"
               : `std::optional<double>{${cpp}}`,
     /** The native call over the options' operands in `options` order, returning its rejection. */
-    cpp: (engine: string, generator: string, options: readonly string[]): string =>
+    cpp: (
+        engine: string,
+        generator: string,
+        options: readonly string[],
+    ): string =>
         `bbl::enable_csm_static_cache(${[engine, generator, ...options].join(", ")})`,
     /** The promise of a call whose rejection `rejection` names. */
     promiseCpp: (rejection: string): string =>
@@ -3968,7 +3967,11 @@ export const ENGINE_OPERATIONS = operations({
                 spell: (options) => {
                     for (const name of options.names ??
                         options.fail("its options are an object literal here."))
-                        if (!CSM_STATIC_CACHE.options.some((each) => each === name))
+                        if (
+                            !CSM_STATIC_CACHE.options.some(
+                                (each) => each === name,
+                            )
+                        )
                             options.fail(CSM_STATIC_CACHE.optionsRefusal);
                     if (!options.field?.("refitAngle"))
                         options.fail(CSM_STATIC_CACHE.requiredRefusal);
@@ -5798,7 +5801,9 @@ export const ENGINE_OPERATIONS = operations({
                 kind: "bag",
                 spell: (options) => {
                     for (const name of options.names ?? [])
-                        if (!EXTRUDE_SHAPE.options.some((each) => each === name))
+                        if (
+                            !EXTRUDE_SHAPE.options.some((each) => each === name)
+                        )
                             options.fail(EXTRUDE_SHAPE.optionsRefusal);
                     const path = (name: "shape" | "path"): string =>
                         vec3PathFromField(
@@ -6450,6 +6455,22 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [layer, props]) =>
             `bbl::add_sprite_2d_index(${engine}, ${layer}, ${props})`,
+        synchronous: true,
+    },
+    /** Its patch: a field it does not name keeps the slot's (`Sprite2DProps`). */
+    updateSprite2DIndex: {
+        features: ["sprite:2d"],
+        parameters: [
+            handle("sprite-layer"),
+            { kind: "number", precision: "double" },
+            {
+                kind: "bag",
+                spell: (props) => sprite2DPropsFromBag(props, undefined),
+            },
+        ],
+        required: 3,
+        spell: (engine, [layer, index, props]) =>
+            `bbl::update_sprite_2d_index(${engine}, ${layer}, ${index}, ${props})`,
         synchronous: true,
     },
     /** Records the pure sprite vertex program (`recordPureSpriteVertex`). */
