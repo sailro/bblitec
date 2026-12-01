@@ -3195,6 +3195,40 @@ main().catch(console.error);
     );
 });
 
+test("stores a material on a mesh made at run time in a loop of a function followed per call", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function tinted(color: [number, number, number]) {
+    const material = createStandardMaterial();
+    material.diffuseColor = color;
+    return material;
+}
+function row(engine: EngineContext, scene: SceneContext, color: [number, number, number]): void {
+    const count = Math.floor(Math.random() * 3) + 1;
+    for (let i = 0; i < count; i++) {
+        const box = createBox(engine);
+        if (i % 2 === 0) box.material = tinted(color);
+        else box.material = createStandardMaterial();
+        addToScene(scene, box);
+    }
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+row(engine, scene, [1, 0, 0]);
+row(engine, scene, [0, 1, 0]);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "runtime-mesh-material-paths.ts" },
+    );
+    // The box each iteration makes draws through its creation's profile,
+    // whatever path it runs on; so does the material stored on it.
+    assert.match(cpp, /begin_scene_mesh_profile/);
+    assert.match(cpp, /bbl::set_mesh_material\(/);
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,
@@ -7674,6 +7708,86 @@ main().catch(console.error);
     );
     // One composed program per outcome of opts.tall.
     assert.equal(manifest.customShaderPrograms.length, 2, cpp);
+});
+
+test("splits a shader material over a mode parameter read whole, its builder run and its flags folded per mode", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+import type { ShaderMaterial } from "babylon-lite";
+import { wgsl } from "babylon-lite/shader/wgsl.js";
+type Mode = "opaque" | "blend";
+function vertexSource(mode: Mode) {
+    return wgsl\`@vertex fn mainVertex(input: VertexInput) -> @builtin(position) vec4<f32> {
+  var p = input.position;
+  \${mode === "blend" ? wgsl\`p.y = p.y - 0.1;\` : wgsl\`\`}
+  return shaderSystem.worldViewProjection * vec4<f32>(p, 1.0);
+}\`;
+}
+const fragmentSource = wgsl\`@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\`;
+function voxel(name: string, mode: Mode): ShaderMaterial {
+    return createShaderMaterial({
+        name,
+        vertexSource: vertexSource(mode),
+        fragmentSource,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        backFaceCulling: mode !== "blend",
+        needAlphaBlending: mode === "blend",
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const solid = createBox(engine, 1);
+    solid.material = voxel("opaque", "opaque");
+    addToScene(scene, solid);
+    const water = createBox(engine, 1);
+    water.material = voxel("blend", "blend");
+    addToScene(scene, water);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "mode-split.ts" },
+    );
+    // One composed program per mode, each from its own builder run.
+    assert.equal(manifest.customShaderPrograms.length, 2, cpp);
+});
+
+test("formats an approximated Math member into generation-time text, keeping it native at run time", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+const SCALE = Math.cos(0.5).toFixed(4);
+const vertexSource = \`@vertex fn mainVertex(input: VertexInput) -> @builtin(position) vec4<f32> {
+  return shaderSystem.worldViewProjection * vec4<f32>(input.position * \${SCALE}, 1.0);
+}\`;
+const fragmentSource = \`@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\`;
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+box.material = createShaderMaterial({ name: "scaled", vertexSource, fragmentSource, attributes: ["position"], uniforms: ["worldViewProjection"] });
+addToScene(scene, box);
+let time = 0;
+onBeforeRender(scene, (delta) => {
+    time += delta;
+    box.position.y = Math.pow(Math.max(time, 1), 0.5);
+});
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "formatted-math.ts" },
+    );
+    // JavaScript's cos, formatted where JavaScript formats it.
+    assert.ok(
+        manifest.customShaderPrograms.some((program) =>
+            JSON.stringify(program).includes(Math.cos(0.5).toFixed(4)),
+        ),
+    );
+    // A run-time pow stays the native call.
+    assert.match(cpp, /std::pow\(/);
 });
 
 test("runs a shader stage's closed builder at generation, a run-time number it formats read from a lifted uniform", () => {

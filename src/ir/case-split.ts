@@ -43,6 +43,7 @@ import {
     type GenerationValue,
 } from "./engine.js";
 import { runtimeProfileConstructionIntrinsics } from "../compiler/runtime-construction.js";
+import { shaderSourceValue } from "./shader-builders.js";
 import type {
     IrBlock,
     IrExpression,
@@ -435,7 +436,7 @@ function splitCreation(
     const [argument] = call.arguments;
     if (!argument || argument.spread) return undefined;
     const options = unview(argument.value);
-    if (options.kind !== "object" || composedKnown(options)) return undefined;
+    if (options.kind !== "object" || composedKnown(options, checker)) return undefined;
     const selectors = parameterSelectors(fn, checker);
     const arms = outcomeCombinations(selectors);
     if (arms.length < 2 || arms.length > MAX_ARMS) return undefined;
@@ -446,7 +447,9 @@ function splitCreation(
             const walked = walkedLocals(fn.body, call, reads);
             return (
                 walked &&
-                withPathValues(walked, () => residualOptions(options, reads))
+                withPathValues(walked, () =>
+                    residualOptions(options, reads, checker),
+                )
             );
         });
         if (!residual) return undefined;
@@ -879,13 +882,16 @@ function residualMembers(
 }
 
 /** Whether generation knows every option a creation's program is composed from. */
-function composedKnown(options: IrExpression & { kind: "object" }): boolean {
+function composedKnown(
+    options: IrExpression & { kind: "object" },
+    checker: ts.TypeChecker,
+): boolean {
     return options.layout.fields.every((field, index) => {
         const part = options.fields[index];
         return (
             !COMPOSED_OPTIONS.includes(field.name) ||
             !part ||
-            generationValue(part) !== UNKNOWN_AT_GENERATION
+            shaderSourceValue(part, checker) !== UNKNOWN_AT_GENERATION
         );
     });
 }
@@ -893,7 +899,8 @@ function composedKnown(options: IrExpression & { kind: "object" }): boolean {
 /**
  * The finite values a function's parameters give: a parameter of a few
  * outcomes itself, or a member read of one, to a depth of two
- * (`opts.tone.warm`).
+ * (`opts.tone.warm`). A parameter of a few primitive values may be read
+ * whole and passed on (a mode a builder takes): no read changes it.
  */
 function parameterSelectors(
     fn: IrFunction,
@@ -922,7 +929,10 @@ function parameterSelectors(
                     !local.reassigned &&
                     !local.captured &&
                     !storedThrough.has(local) &&
-                    reads.get(local) === memberReads.get(local),
+                    (reads.get(local) === memberReads.get(local) ||
+                        finiteScalarValues(
+                            checker.getNonNullableType(local.type),
+                        ) !== undefined),
             )
             .map((parameter) => parameter.local),
     );
@@ -1105,19 +1115,22 @@ function walkedLocals(
 
 /**
  * A creation's options under an arm: the composed options folded to the
- * strings generation knows, a `uniforms` literal's spreads of a settled
- * conditional resolved to the branch's entries, the rest as written;
- * undefined where generation does not know a composed option.
+ * strings generation knows (a closed builder's text, `shaderSourceValue`),
+ * a `uniforms` literal's spreads of a settled conditional resolved to the
+ * branch's entries, a primitive the arm settles folded to it (a flag a
+ * mode decides), the rest as written; undefined where generation does not
+ * know a composed option.
  */
 function residualOptions(
     options: IrExpression & { kind: "object" },
     reads: boolean,
+    checker: ts.TypeChecker,
 ): IrExpression | undefined {
     const fields: IrExpression[] = [];
     for (const [index, field] of options.layout.fields.entries()) {
         const part = options.fields[index]!;
         if (COMPOSED_OPTIONS.includes(field.name)) {
-            const known = generationValue(part);
+            const known = shaderSourceValue(part, checker);
             if (known === UNKNOWN_AT_GENERATION) return undefined;
             if (typeof known === "string")
                 fields.push({
@@ -1135,7 +1148,12 @@ function residualOptions(
             fields.push(entries);
             continue;
         }
-        fields.push(part);
+        const known = generationValue(part);
+        fields.push(
+            isPrimitive(known) && part.kind !== "constant"
+                ? { node: part.node, type: part.type, kind: "constant", value: known }
+                : part,
+        );
     }
     return { ...options, fields };
 }

@@ -6441,11 +6441,15 @@ export function engineReach(
         }
         // Out of run order the store is recorded once, on a mesh each path
         // may give another material.
+        // Out of run order on several paths, a scene mesh run order made is
+        // whichever path's; one constructed at run time is the profile
+        // every path shares (`runtimeMeshes`).
         if (
             !ordered &&
             severalPaths > 0 &&
             name === "material" &&
-            (owner?.kind === "mesh" || owner?.kind === "runtime-mesh")
+            owner?.kind === "mesh" &&
+            ![...runtimeMeshes.values()].includes(owner.sceneMeshIndex)
         )
             refuse(
                 stored.node,
