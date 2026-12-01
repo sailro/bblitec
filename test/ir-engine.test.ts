@@ -2716,7 +2716,7 @@ main().catch(console.error);
         readAssetBytes: document({}),
     });
     assert.ok(lowered.parts.features.has("loader:gltf"));
-    // A punctual light is an entity too, which the scene's lights count.
+    // A punctual light is an entity too: the list is not the root alone.
     assert.throws(
         () =>
             lowerIrSource(source, {
@@ -2725,7 +2725,7 @@ main().catch(console.error);
                     KHR_lights_punctual: { lights: [{ type: "point" }] },
                 }),
             }),
-        /records per call/,
+        /without punctual lights/,
     );
 });
 
@@ -3554,6 +3554,71 @@ main().catch(console.error);
         assert.match(cpp, pattern);
     // The frame callback's canvas write is erased, and so is its capture.
     assert.doesNotMatch(cpp, /canvas/);
+});
+
+test("spells a glTF container's entities as its root alone, whose scene nodes the engine reads, and refuses a document with punctual lights", () => {
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { AssetContainer, SceneNode } from "babylon-lite";
+function countChildren(container: AssetContainer): number {
+    let count = 0;
+    for (const entity of container.entities) {
+        const node = entity as unknown as { children?: unknown[] };
+        count += node.children?.length ?? 0;
+    }
+    return count;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "https://example.com/model.gltf");
+    (container.entities[0] as SceneNode).position.x = 0.5;
+    canvas.dataset.count = String(countChildren(container));
+    addToScene(scene, container);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const document = (lights: boolean) =>
+        new TextEncoder().encode(
+            JSON.stringify({
+                asset: { version: "2.0" },
+                scenes: [{ nodes: [0] }],
+                nodes: [{ name: "node" }],
+                ...(lights
+                    ? {
+                          extensionsUsed: ["KHR_lights_punctual"],
+                          extensions: {
+                              KHR_lights_punctual: {
+                                  lights: [{ type: "point" }],
+                              },
+                          },
+                      }
+                    : {}),
+            }),
+        );
+    const compile = (lights: boolean) =>
+        compileIrSource(source, {
+            fileName: "entities.ts",
+            readAssetBytes: () => document(lights),
+        });
+    const { cpp, manifest } = compile(false);
+    assert.match(cpp, /#include <bblite\/ir_engine\.hpp>/);
+    assert.match(cpp, /bbl::ir::asset_entities\(/);
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_position_component\([^;]*bbl::ir::unbox_engine<bbl::SceneNodeHandle>\([^;]*, 0u, static_cast<double>\(0\.5\)\)|bbl::set_scene_node_position_component\([^;]*, 0u, /,
+    );
+    assert.ok(manifest.features.includes("scene:node-transforms"));
+    assert.throws(
+        () => compile(true),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "Reading container.entities as a list needs a glTF document without punctual lights: a loader that appends them has entities that are not scene nodes.",
+    );
 });
 
 test("registers a GPU uncapturederror listener on the engine's device, its event the record the program reads", () => {

@@ -2409,9 +2409,13 @@ export function emitPropertyAssignment(
                 );
                 context.emit({
                     kind: "expression",
-                    code:
-                        `bbl::${trsVector.sceneNodeComponentSetter}(` +
-                        `${engine}, ${target}, ${axis}u, ${replacement});`,
+                    code: sceneNodeComponentCpp(
+                        trsVector,
+                        engine,
+                        target,
+                        axis,
+                        replacement,
+                    ),
                 });
                 return;
             }
@@ -3043,6 +3047,7 @@ import {
 import {
     isTrsVectorName,
     meshTransformComponentCpp,
+    sceneNodeComponentCpp,
     sceneNodeTransformDescriptor,
     sceneNodeVectorCpp,
     SPLAT_TRANSFORM_LANES,

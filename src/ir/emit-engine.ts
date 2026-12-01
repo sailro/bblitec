@@ -60,6 +60,7 @@ import {
     SPLAT_TRANSFORM_LANES,
     meshTransformSetCpp,
     sceneNodeTransformDescriptor,
+    sceneNodeComponentCpp,
 } from "../scene-node-transform-descriptor.js";
 import {
     SCENE_IMAGE_PROCESSING_PROPERTIES,
@@ -596,6 +597,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
             if (collection)
                 return { cpp: `bbl::ir::engine_array(${collection})` };
+            // A glTF container's entities, its synthetic root alone, which
+            // the reach proved; the engine then answers reads of its nodes.
+            if (
+                object.handle === "asset" &&
+                name === "entities" &&
+                options.storeSpellings.get(node)?.kind === "asset-entities"
+            )
+                return {
+                    cpp: `bbl::ir::asset_entities(${options.engine}, ${object.cpp})`,
+                    value: true,
+                };
             // A helper's engine object (`engine.scRT`); the reach reached
             // its feature.
             const helper =
@@ -1145,6 +1157,34 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 ];
             }
             const transform = sceneNodeTransformDescriptor(vector);
+            // A scene node's lane component, through its generated setter
+            // (the reach reached `scene:node-transforms`); a compound one
+            // reads the lane first.
+            const axis_ =
+                transform?.components.findIndex((each) => each === component) ??
+                -1;
+            if (object.handle === "scene-node" && transform && axis_ >= 0) {
+                const number = spellArgument(
+                    { kind: "number", precision: "double" },
+                    value,
+                    vector,
+                );
+                const result =
+                    operator === undefined
+                        ? number
+                        : `(static_cast<double>(bbl::scene_node_${transform.nativeField}(${options.engine}, ${object.cpp}).${component}) ${arithmetic(operator, node)} ${number})`;
+                return [
+                    sceneNodeComponentCpp(
+                        transform,
+                        options.engine,
+                        object.cpp,
+                        axis_,
+                        transform.precision === "float"
+                            ? `static_cast<float>(${result})`
+                            : result,
+                    ),
+                ];
+            }
             if (object.handle === "mesh" && transform) {
                 // JavaScript computes in double and rounds once at a float store.
                 const number = spellArgument(

@@ -1,3 +1,4 @@
+import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
@@ -155,6 +156,7 @@ import {
     type EngineFacts,
     type GenerationValue,
     type IrEntryOptions,
+    passedArguments,
 } from "./engine.js";
 import { STORED_ENGINE_CPP } from "./emit-cpp.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
@@ -182,6 +184,7 @@ import {
     NO_ENVIRONMENT_OPTIONS,
     registerBabylonLoad,
     gltfEntitiesSoleRoot,
+    ENTITIES_LIST_REFUSALS,
     registerGltfContainer,
     rawGltfDataRefusal,
     rawGltfExternalResource,
@@ -815,6 +818,8 @@ export type StoreSpelling =
       }
     /** A rect area light's `emissionTexture` store of the image `processAreaLightTexture` made. */
     | { readonly kind: "area-light-emission" }
+    /** A glTF container's `entities`, its synthetic root alone (`gltfEntitiesSoleRoot`), read as a list. */
+    | { readonly kind: "asset-entities" }
     /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
     | { readonly kind: "tracked-layer-field"; readonly field: string }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
@@ -5417,6 +5422,14 @@ export function engineReach(
             engineHandleKind(value.target.object.object.type) === "light"
         )
             reachFeature(LIGHT_VECTOR_COMPONENT_FEATURE, value.node);
+        else if (
+            (value.kind === "assign" || value.kind === "update") &&
+            value.target.kind === "property" &&
+            value.target.object.kind === "property" &&
+            sceneNodeTransformDescriptor(value.target.object.name) &&
+            engineHandleKind(value.target.object.object.type) === "scene-node"
+        )
+            reachFeature("scene:node-transforms", value.node);
         else if (value.kind === "assign" && value.target.kind === "property") {
             // A PBR layer's field a tracked material re-uploads at once.
             const layer = unview(value.target.object);
@@ -5756,6 +5769,46 @@ export function engineReach(
         values.push({ key: generationValue(set.key), value });
         mapSetValues.set(call, values);
     };
+    /**
+     * A container's `entities` read as a list: a glTF container's whose
+     * document declares no punctual light, its synthetic root alone; the
+     * program reaches its scene nodes (`scene:node-transforms`).
+     */
+    const entitiesList = (
+        owner: Reached & { kind: "asset" },
+        read: IrExpression,
+    ): void => {
+        if (!owner.asset)
+            refuse(read.node, ENTITIES_LIST_REFUSALS.container);
+        if (gltfEntitiesSoleRoot(gltf, read.node, owner.asset) !== true)
+            refuse(read.node, ENTITIES_LIST_REFUSALS.lights);
+        reachFeature("scene:node-transforms", read.node);
+        storeSpellings.set(read.node, { kind: "asset-entities" });
+    };
+    /**
+     * The containers an `entities` read's object holds out of run order:
+     * the one it reached, else, for a parameter, each container every call
+     * site passes it (`passedArguments`); none where one is not a container.
+     */
+    const entityOwners = (
+        object: IrExpression,
+    ): (Reached & { kind: "asset" })[] => {
+        const owner = runtimeValue(object);
+        if (owner?.kind === "asset") return [owner];
+        const read = unview(object);
+        const passed =
+            !owner && read.kind === "local" && !read.local.reassigned
+                ? passedArguments(read.local)
+                : undefined;
+        const owners = (passed ?? []).map(runtimeValue);
+        return passed?.length &&
+            owners.every((each) => each?.kind === "asset")
+            ? owners.filter(
+                  (each): each is Reached & { kind: "asset" } =>
+                      each?.kind === "asset",
+              )
+            : [];
+    };
     /** What the reach knows of an element of what it reached, at a run-time index. */
     const elementOf = (owner: Reached | undefined): Reached | undefined =>
         owner?.kind === "runtime-meshes"
@@ -5793,6 +5846,8 @@ export function engineReach(
                 const owner = expression(value.object);
                 reachMemberFeature(value);
                 taskTargetRead(owner, value);
+                if (owner?.kind === "asset" && value.name === "entities")
+                    entitiesList(owner, value);
                 return member(owner, value.name);
             }
             case "call": {
@@ -7040,6 +7095,9 @@ export function engineReach(
         const visit = (value: IrExpression): void => {
             if (writesCameraType(value)) unorderedCameraWrite(value.node);
             reachMemberFeature(value);
+            if (value.kind === "property" && value.name === "entities")
+                for (const owner of entityOwners(value.object))
+                    entitiesList(owner, value);
             if (pushCall(value) || mapCall(value, "set")) pushes.push(value);
             const name = engineCallName(value);
             const fn = programCallee(value);

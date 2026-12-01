@@ -1,3 +1,4 @@
+import { ENTITIES_LIST_REFUSALS } from "./intrinsics/asset.js";
 import {
     booleanValue,
     presenceFlagCpp,
@@ -1447,16 +1448,10 @@ export class HandleCollections {
     public assetEntitiesValue(owner: Value, expression: ts.Expression): Value {
         const assetKind = owner.asset?.kind ?? owner.assetKind;
         if (assetKind !== undefined && assetKind !== "gltf")
-            this.context.fail(
-                expression,
-                "Reading entities as a list is lowered for a glTF container, whose entities are its synthetic root.",
-            );
+            this.context.fail(expression, ENTITIES_LIST_REFUSALS.container);
         const engineCpp = this.context.requireEngine(owner, expression);
         if (owner.asset && !this.soleGltfRoot(owner.asset, expression))
-            this.context.fail(
-                expression,
-                "Reading container.entities as a list needs a glTF document without punctual lights: a loader that appends them has entities that are not scene nodes.",
-            );
+            this.context.fail(expression, ENTITIES_LIST_REFUSALS.lights);
         const root = owner.asset
             ? owner.cpp
             : `bbl::asset_container_sole_root(${engineCpp}, ${owner.cpp})`;

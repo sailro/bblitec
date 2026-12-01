@@ -904,6 +904,13 @@ const gltfSoleRoots = new EmissionWeakMap<CompileAsset, boolean>();
  * loader's only appended entities. Undefined where generation reads no
  * asset bytes.
  */
+/** Why a container's `entities` is not read as a list, both pipelines' words. */
+export const ENTITIES_LIST_REFUSALS = {
+    container:
+        "Reading entities as a list is lowered for a glTF container, whose entities are its synthetic root.",
+    lights: "Reading container.entities as a list needs a glTF document without punctual lights: a loader that appends them has entities that are not scene nodes.",
+} as const;
+
 export function gltfEntitiesSoleRoot(
     context: GltfContainerContext,
     call: ts.Node,
