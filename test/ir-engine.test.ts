@@ -6860,3 +6860,36 @@ await startEngine(engine);
     );
     assert.equal(cpp.split("bbl::create_retained_mesh_from_data(").length - 1, 1);
 });
+
+test("picks through a GPU picker and reads the pick's point and normal", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, disposePicker, enableDetailedPicking, getPickedNormal, normalizeVec3TupleOrUp, pickAsync, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+addToScene(scene, createBox(engine, 1));
+await registerScene(scene);
+await startEngine(engine);
+const picker = createGpuPicker(scene);
+enableDetailedPicking(picker);
+const info = await pickAsync(picker, 640, 360);
+const point = info.hit ? info.pickedPoint : null;
+const normal = getPickedNormal(info, true);
+const axis = normal ? normalizeVec3TupleOrUp(normal[0], normal[1], normal[2], 1e-8) : null;
+console.log(point ? point.map((lane) => lane.toPrecision(12)).join(",") : "", axis);
+disposePicker(picker);
+`,
+        { fileName: "pick.ts" },
+    );
+    assert.match(cpp, /bbl::create_gpu_picker\(/);
+    assert.match(cpp, /bbl::enable_detailed_picking\(/);
+    assert.match(cpp, /bbl::gpu_pick\(.*640\.0, 360\.0\)/);
+    assert.match(cpp, /bbl::ir::nullable_tuple\(bbl::picked_point\(/);
+    assert.match(cpp, /bbl::ir::nullable_tuple\(bbl::picked_normal\(.*, true\)\)/);
+    assert.match(cpp, /bbl::ir::tuple_value\(bbl::js::Tuple<3>\(bbl::upstream::normalize_vec3\(/);
+    assert.match(cpp, /bbl::js::number_to_precision\(/);
+    assert.match(cpp, /bbl::dispose_picker\(/);
+    for (const feature of ["picking:gpu", "picking:detailed", "math:normalize-vec3"] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+});

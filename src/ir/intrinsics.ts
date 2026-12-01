@@ -1502,6 +1502,19 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ],
     [
+        "Number.prototype.toPrecision",
+        (call, spelling) => {
+            const [digits] = plainArguments(call, spelling, 0, 1);
+            const value = numberReceiver(call, spelling, "toPrecision");
+            return {
+                cpp: digits
+                    ? `bbl::js::number_to_precision(${value}, ${spelling.number(digits)})`
+                    : `bbl::js::number_to_string(${value})`,
+                held: "string",
+            };
+        },
+    ],
+    [
         "Number.prototype.toString",
         (call, spelling) => {
             const [radix] = plainArguments(call, spelling, 0, 1);

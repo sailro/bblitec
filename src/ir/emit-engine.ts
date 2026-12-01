@@ -643,6 +643,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::array_buffer_value(${data.cpp})`,
                     value: true,
                 };
+            // A tuple a helper builds (a pick's `pickedPoint`), or may not
+            // have: its lanes as a fresh array, or null.
+            if (data?.dataType.kind === "tuple")
+                return { cpp: `bbl::ir::tuple_value(${data.cpp})`, value: true };
+            if (
+                data?.dataType.kind === "optional" &&
+                data.dataType.inner.kind === "tuple"
+            )
+                return {
+                    cpp: `bbl::ir::nullable_tuple(${data.cpp})`,
+                    value: true,
+                };
             // An engine object a helper may not have (a grab's texture
             // before its task's frame graph built it): null, or boxed.
             if (

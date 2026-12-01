@@ -392,6 +392,47 @@ export const MORPH_TARGETS = {
 } as const;
 
 /**
+ * GPU picking (src/picking/gpu-picker.ts, detailed-picking.ts) as both
+ * pipelines spell it: the picker a scene owns, a pick (ready when it
+ * returns: the readback waits on submitted work), the detailed pipeline's
+ * arming and its features, the picker's release.
+ */
+export const GPU_PICKING = {
+    feature: "picking:gpu",
+    detailedFeatures: [
+        "picking:detailed",
+        "math:normalize-vec3",
+        "mesh:geometry-access",
+    ],
+    create: (scene: string): string => `bbl::create_gpu_picker(${scene})`,
+    pick: (
+        engine: string,
+        picker: string,
+        x: string,
+        y: string,
+        options?: string,
+    ): string =>
+        `bbl::gpu_pick(${engine}, ${picker}, ${x}, ${y}${options === undefined ? "" : `, ${options}`})`,
+    enableDetailed: (engine: string, picker: string): string =>
+        `bbl::enable_detailed_picking(${engine}, ${picker})`,
+    dispose: (engine: string, picker: string): string =>
+        `bbl::dispose_picker(${engine}, ${picker})`,
+    /** A pick's surface normal (picking-helpers.ts), world or local, null where none: the detailed pipeline's. */
+    normal: (info: string, world: string): string =>
+        `bbl::picked_normal(${info}, ${world})`,
+} as const;
+
+/**
+ * `normalizeVec3TupleOrUp(x, y, z, epsilon?)` as both pipelines spell it:
+ * the pinned body's triple, as the fresh tuple a scene holds.
+ */
+export const NORMALIZE_VEC3 = {
+    feature: "math:normalize-vec3",
+    tuple: (lanes: readonly string[]): string =>
+        `bbl::js::Tuple<3>(bbl::upstream::normalize_vec3(${lanes.join(", ")}))`,
+} as const;
+
+/**
  * A scene-authored skeleton (src/skeleton/create-skeleton.ts,
  * update-skeleton-bone-matrices.ts) as both pipelines spell it: its joint
  * and weight streams and its bone palette, snapshotted at each call (the
@@ -2712,6 +2753,74 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [camera, , scene]) =>
             GEOSPATIAL_CAMERA.attachControls(engine, camera ?? "", scene ?? ""),
+        synchronous: true,
+    },
+    createGpuPicker: {
+        features: [GPU_PICKING.feature],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) => GPU_PICKING.create(scene ?? ""),
+        result: "gpu-picker",
+        synchronous: true,
+    },
+    /** Its options (`filter`, `ignore`, `discard`) are not spelled. */
+    pickAsync: {
+        features: [],
+        parameters: [
+            handle("gpu-picker"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (engine, [picker, x, y]) =>
+            GPU_PICKING.pick(engine, picker ?? "", x ?? "", y ?? ""),
+        result: "picking-info",
+        synchronous: true,
+    },
+    enableDetailedPicking: {
+        features: GPU_PICKING.detailedFeatures,
+        parameters: [handle("gpu-picker")],
+        required: 1,
+        spell: (engine, [picker]) =>
+            GPU_PICKING.enableDetailed(engine, picker ?? ""),
+        synchronous: true,
+    },
+    /** A plain value: the normal's lanes, or null (`bbl::ir::nullable_tuple`). */
+    getPickedNormal: {
+        features: GPU_PICKING.detailedFeatures,
+        parameters: [
+            handle("picking-info"),
+            {
+                kind: "bag",
+                spell: (world) =>
+                    world.boolean?.() ??
+                    world.fail("getPickedNormal's world flag is a boolean here."),
+            },
+        ],
+        required: 1,
+        spell: (_engine, [info, world]) =>
+            `bbl::ir::nullable_tuple(${GPU_PICKING.normal(info ?? "", world ?? "false")})`,
+        value: true,
+        synchronous: true,
+    },
+    /** A plain value: the normalized triple's lanes (`bbl::ir::tuple_value`). */
+    normalizeVec3TupleOrUp: {
+        features: [NORMALIZE_VEC3.feature],
+        parameters: Array.from(
+            { length: 4 },
+            (): EngineArgument => ({ kind: "number", precision: "double" }),
+        ),
+        required: 3,
+        spell: (_engine, lanes) =>
+            `bbl::ir::tuple_value(${NORMALIZE_VEC3.tuple(lanes.filter((lane) => lane !== undefined))})`,
+        value: true,
+        synchronous: true,
+    },
+    disposePicker: {
+        features: [],
+        parameters: [handle("gpu-picker")],
+        required: 1,
+        spell: (engine, [picker]) => GPU_PICKING.dispose(engine, picker ?? ""),
         synchronous: true,
     },
     createGeospatialCamera: {
