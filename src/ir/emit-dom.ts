@@ -22,6 +22,10 @@ import {
 } from "../compiler/ui-operations.js";
 import { declaredInDomLibrary, libraryName } from "../compiler/symbols.js";
 import {
+    CANVAS_2D_PROPERTIES,
+    canvas2DStoreCpp,
+} from "../compiler/canvas-2d.js";
+import {
     DEGRADED_UI_STYLE_PROPERTIES,
     INERT_UI_STYLE_PROPERTIES,
     PROJECTED_UI_STYLE_PROPERTIES,
@@ -164,6 +168,21 @@ function createdTag(object: EngineOperand): string | null | undefined {
     return typeof tag === "string" ? tag.toLowerCase() : null;
 }
 
+/** Whether an element handle is a canvas's 2D context (`canvas-2d.ts`), which is its canvas's handle. */
+function isCanvas2DContext(object: EngineOperand): boolean {
+    const present = unionMembers(object.expression.type).filter(
+        (member) =>
+            !(member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)),
+    );
+    return (
+        present.length > 0 &&
+        present.every(
+            (member) =>
+                libraryName(member.getSymbol()) === "CanvasRenderingContext2D",
+        )
+    );
+}
+
 /** Whether a dataset view is a canvas's, whose dataset is the capture handshake. */
 function isCanvasDataset(object: EngineOperand): boolean {
     const view = unview(object.expression);
@@ -189,6 +208,9 @@ export function uiElementRead(
         view === "element" &&
         (name === "classList" || name === "style" || name === "dataset")
     )
+        return { cpp: object.cpp, handle: "ui-element" };
+    // A 2D context's canvas is the handle it holds.
+    if (name === "canvas" && isCanvas2DContext(object))
         return { cpp: object.cpp, handle: "ui-element" };
     // A form control's state, as the entry compiler reads it.
     if (view === "element" && (name === "checked" || name === "selected")) {
@@ -330,6 +352,25 @@ export function uiElementWrite(store: UiElementStore): string | false {
                 : refused(
                       `A store of a value not held as a string, which may be null or undefined, to the DOM property ${name} is not spelled yet.`,
                   );
+    const context = isCanvas2DContext(object)
+        ? CANVAS_2D_PROPERTIES.get(name)
+        : undefined;
+    if (context)
+        return `${canvas2DStoreCpp(
+            engine,
+            object.cpp,
+            context,
+            context.kind === "string"
+                ? text()
+                : ((context.kind === "number"
+                      ? value.asNumber?.()
+                      : holdsOnly(unview(value.expression).type, ["boolean"])
+                        ? value.asBoolean?.()
+                        : undefined) ??
+                      refused(
+                          `A store of a value not held as a ${context.kind} to the 2D context property ${name} is not spelled yet.`,
+                      )),
+        )};`;
     const view = viewOf(object);
     const written = unview(value.expression);
     // `cssText` is the element's style attribute (the entry compiler's

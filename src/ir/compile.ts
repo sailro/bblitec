@@ -15,6 +15,7 @@ import type {
     CompileOptions,
     CompileResult,
     Feature,
+    PageLoaderProgram,
 } from "../compiler/types.js";
 import { deploymentLocation } from "../compiler/deployment.js";
 import { entryOptions } from "../compiler/entry-options.js";
@@ -157,9 +158,21 @@ export function lowerIrSource(
             compiler.sourceFile,
             options.hostPage?.hostUi,
             compiler.startupFiles,
+            pageLoaderOf(compiler, options),
         ),
         options,
     );
+}
+
+/** The host page's inline module script, as the program checked it. */
+function pageLoaderOf(
+    compiler: CompilerProgram,
+    options: CompileOptions,
+): PageLoaderProgram | undefined {
+    const specifier = options.hostPage?.loader?.specifier;
+    return compiler.loaderFile && specifier !== undefined
+        ? { sourceFile: compiler.loaderFile, specifier }
+        : undefined;
 }
 
 /** Refuses, at the entry, the options the IR pipeline does not take (`TAKEN_OPTIONS`). */
@@ -218,7 +231,7 @@ function lowerIr(
                 sourceFile,
                 options.hostPage,
             ),
-            deploymentLocation(resolved, "search"),
+            (property) => deploymentLocation(resolved, property),
             irReactionOrderContext(program, checker, sourceFile, resolved),
         ),
     );
@@ -324,6 +337,7 @@ export function compileIrSource(
             compiler.sourceFile,
             options.hostPage?.hostUi,
             compiler.startupFiles,
+            pageLoaderOf(compiler, options),
         );
         return compileLowered(lowerIr(compiler, reached.ir, options));
     });

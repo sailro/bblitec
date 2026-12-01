@@ -10757,6 +10757,49 @@ requestAnimationFrame(() => second.replaceChildren(shape));
     );
 });
 
+test("draws on a created canvas through its 2D context, the canvas's handle", () => {
+    const source = (
+        kind: string,
+    ) => `const canvas = document.createElement("canvas");
+document.body.append(canvas);
+const context = canvas.getContext(${kind});
+function draw(target: CanvasRenderingContext2D, x: number): void {
+    target.fillStyle = "#d7a960";
+    target.fillRect(x, 0, target.canvas.width, 10);
+    target.lineWidth = 2;
+    target.imageSmoothingEnabled = false;
+    target.beginPath();
+    target.arc(x, 5, 3, 0, Math.PI);
+    target.setTransform();
+    target.fillText("label", x, 4);
+}
+requestAnimationFrame((time) => {
+    if (context) draw(context, time);
+});
+`;
+    const { cpp } = compileIrSource(source('"2d"'), {
+        fileName: "canvas-2d.ts",
+    });
+    for (const spelled of [
+        /bbl::ui_canvas_set_fill_style\([^;]*"#d7a960"\)/,
+        /bbl::ui_canvas_fill_rect\([^;]*bbl::ui_canvas_width\(/,
+        /bbl::ui_canvas_set_line_width\([^;]*, 2(?:\.0)?\)/,
+        /bbl::ui_canvas_set_image_smoothing\([^;]*, false\)/,
+        // A missing anticlockwise is false; setTransform() resets.
+        /bbl::ui_canvas_arc\([^;]*, false\)/,
+        /bbl::ui_canvas_reset_transform\(/,
+        /bbl::ui_canvas_fill_text\([^;]*"label"/,
+    ])
+        assert.match(cpp, spelled);
+    assert.throws(
+        () =>
+            compileIrSource(source('"webgl2"'), {
+                fileName: "canvas-webgl.ts",
+            }),
+        /Retained native canvas only supports the '2d' context/,
+    );
+});
+
 test("runs a page script observing its canvas with a named callback and removing an element from its parent", () => {
     const { cpp } = compileIrSource(
         STARTUP_ENTRY,

@@ -62,6 +62,7 @@ import {
     uiRemoveCpp,
     uiSetAttributeCpp,
 } from "./ui-operations.js";
+import { canvas2DCallCpp, canvas2DMethod } from "./canvas-2d.js";
 import {
     computedStyleElement,
     documentEngine,
@@ -1820,71 +1821,33 @@ export class PlatformCalls {
             const engine = this.context.requireEngine(element, call);
             const number = (index: number): string =>
                 this.context.compileNumber(argumentAt(call, index), "double");
-            const invocation = (
-                name: string,
-                minimum: number,
-                maximum = minimum,
-            ): Value => {
-                this.context.expectArgumentCount(call, minimum, maximum);
+            const plain = canvas2DMethod(callee.name, call.arguments.length);
+            if (plain) {
+                this.context.expectArgumentCount(
+                    call,
+                    plain.required,
+                    plain.parameters.length,
+                );
                 return {
                     kind: "void",
-                    cpp:
-                        `bbl::ui_canvas_${name}(${engine}, ${element.cpp}` +
-                        `${call.arguments.length > 0 ? ", " : ""}` +
-                        `${call.arguments.map((_argument, index) => number(index)).join(", ")})`,
+                    cpp: canvas2DCallCpp(
+                        engine,
+                        element.cpp,
+                        plain,
+                        call.arguments.map((argument, index) =>
+                            plain.parameters[index] === "boolean"
+                                ? this.context.compileBoolean(argument)
+                                : plain.parameters[index] === "string"
+                                  ? this.ui.uiStringCpp(
+                                        argument,
+                                        `Canvas2D ${callee.name}`,
+                                    )
+                                  : number(index),
+                        ),
+                    ),
                 };
-            };
+            }
             switch (callee.name) {
-                case "scale":
-                    return invocation("scale", 2);
-                case "save":
-                case "restore":
-                    return invocation(callee.name, 0);
-                case "translate":
-                    return invocation("translate", 2);
-                case "rotate":
-                    return invocation("rotate", 1);
-                case "transform":
-                    return invocation("transform", 6);
-                case "resetTransform":
-                    return invocation("reset_transform", 0);
-                case "setTransform":
-                    // The DOMMatrix2DInit form is not lowered.
-                    return call.arguments.length === 0
-                        ? invocation("reset_transform", 0)
-                        : invocation("set_transform", 6);
-                case "clearRect":
-                    return invocation("clear_rect", 4);
-                case "fillRect":
-                    return invocation("fill_rect", 4);
-                case "strokeRect":
-                    return invocation("stroke_rect", 4);
-                case "beginPath":
-                    return invocation("begin_path", 0);
-                case "moveTo":
-                    return invocation("move_to", 2);
-                case "lineTo":
-                    return invocation("line_to", 2);
-                case "closePath":
-                    return invocation("close_path", 0);
-                case "arcTo":
-                    return invocation("arc_to", 5);
-                case "arc":
-                    this.context.expectArgumentCount(call, 5, 6);
-                    return {
-                        kind: "void",
-                        cpp:
-                            `bbl::ui_canvas_arc(${engine}, ${element.cpp}, ` +
-                            `${call.arguments
-                                .slice(0, 5)
-                                .map((_argument, index) => number(index))
-                                .join(", ")}, ` +
-                            `${call.arguments[5] ? this.context.compileBoolean(call.arguments[5]) : "false"})`,
-                    };
-                case "fill":
-                    return invocation("fill", 0);
-                case "stroke":
-                    return invocation("stroke", 0);
                 case "getImageData": {
                     this.context.expectArgumentCount(call, 4, 4);
                     const producer = canvasReadbackProducer(this.context, call);
@@ -2008,15 +1971,6 @@ export class PlatformCalls {
                                 .join(", ")})`,
                     };
                 }
-                case "fillText":
-                    this.context.expectArgumentCount(call, 3, 3);
-                    return {
-                        kind: "void",
-                        cpp:
-                            `bbl::ui_canvas_fill_text(${engine}, ${element.cpp}, ` +
-                            `${this.ui.uiStringCpp(argumentAt(call, 0), "Canvas2D fillText")}, ` +
-                            `${number(1)}, ${number(2)})`,
-                    };
             }
         }
         const captured =

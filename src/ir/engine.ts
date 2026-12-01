@@ -3,7 +3,15 @@ import {
     engineOperation,
     PINNED_SUBPATH_OPERATIONS,
 } from "../engine-operations.js";
-import { moduleRelativeUrl } from "../compiler/deployment.js";
+import {
+    locationProperty,
+    moduleRelativeUrl,
+    type LocationProperty,
+} from "../compiler/deployment.js";
+import {
+    PAGE_ENTRY_IMPORT_UNDECIDED,
+    PAGE_ENTRY_IMPORT_UNREACHED,
+} from "../compiler/page-loader.js";
 import { CACHE_MODES } from "../compiler/http.js";
 import {
     isImportMetaUrlSyntax,
@@ -179,13 +187,15 @@ export function engineStage(
     program: IrProgram,
     checker: ts.TypeChecker,
     canvas: PrimaryCanvasContext,
-    search?: string,
+    location?: (property: LocationProperty) => string | undefined,
     order?: ReactionOrderContext,
 ): EngineFacts {
     if (order)
         reactionsAtOnce.set(checker, (call) =>
             reactionOrderIsUnobservable(order, call),
         );
+    if (location) foldLocation(program, location);
+    if (program.loader) settleLoader(program, program.loader);
     dropUncalledDeclarations(program);
     // A page running startup scripts is a window application, as the entry
     // compiler compiles it (`ApplicationRealmRequired`): its scripts and
@@ -218,7 +228,6 @@ export function engineStage(
             realmCanvases: new Set(),
         };
     }
-    if (search !== undefined) foldPageSearch(program, search);
     foldPinnedConstants(program, checker);
     hoistEngineArguments(program);
     // Before the awaits settle: a fetch it folds awaits nothing any more,
@@ -2255,23 +2264,78 @@ function foldPinnedConstants(
 }
 
 /**
- * Reads the page's search (`location.search`) as the value generation
- * knows (the deployment's, `deploymentLocation`), as the entry compiler
- * folds it.
+ * Reads the page's `location` as the values generation knows (the
+ * deployment's, `deploymentLocation`), as the entry compiler folds them.
  */
-function foldPageSearch(program: IrProgram, search: string): void {
+function foldLocation(
+    program: IrProgram,
+    location: (property: LocationProperty) => string | undefined,
+): void {
     for (const fn of program.functions)
-        rewriteFunction(fn, (expression) =>
-            expression.kind === "global" &&
-            expression.name === "location.search"
-                ? {
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "global" ||
+                !expression.name.startsWith("location.")
+            )
+                return undefined;
+            const property = locationProperty(
+                expression.name.slice("location.".length),
+            );
+            const value = property && location(property);
+            return value === undefined
+                ? undefined
+                : {
                       node: expression.node,
                       type: expression.type,
                       kind: "constant",
-                      value: search,
-                  }
-                : undefined,
+                      value,
+                  };
+        });
+}
+
+/**
+ * The page's inline module script (`IrProgram.loader`) settled as the
+ * entry compiler lowers it (`PageLoader`): the branches generation
+ * decides pruned, its entry import must then run unconditionally, last;
+ * its marker goes, the entry's own evaluation following the script.
+ */
+function settleLoader(
+    program: IrProgram,
+    loader: NonNullable<IrProgram["loader"]>,
+): void {
+    const reads = definesAccessors(program);
+    const dropped: (IrExpression | IrBlock)[] = [];
+    pruneSettledIfs(loader.body, (test) => settledTest(test, reads), dropped);
+    for (const branch of dropped) dropUnreachedFunctions(program, branch);
+    const marker = (statement: IrStatement): boolean =>
+        statement.kind === "expression" &&
+        statement.value.node === loader.entryImport;
+    // Blocks run their statements in order: the script's top level, flat.
+    const flat = (statements: readonly IrStatement[]): IrStatement[] =>
+        statements.flatMap((statement) =>
+            statement.kind === "block"
+                ? flat(statement.body.statements)
+                : [statement],
         );
+    const script = flat(loader.body.statements);
+    const last = script.at(-1);
+    if (last && marker(last)) {
+        loader.body.statements.splice(
+            0,
+            loader.body.statements.length,
+            ...script.slice(0, -1),
+        );
+        return;
+    }
+    let nested = false;
+    rewriteBlocks(loader.body, (statement) => {
+        if (marker(statement)) nested = true;
+        return undefined;
+    });
+    refuse(
+        loader.entryImport,
+        nested ? PAGE_ENTRY_IMPORT_UNDECIDED : PAGE_ENTRY_IMPORT_UNREACHED,
+    );
 }
 
 /**
@@ -2450,16 +2514,7 @@ function pruneSettledBranches(program: IrProgram): void {
     // The branches not taken, whose functions go once nothing else reaches them.
     const dropped: (IrExpression | IrBlock)[] = [];
     for (const fn of program.functions) {
-        rewriteBlocks(fn.body, (statement) => {
-            const taken =
-                statement.kind === "if" ? settled(statement.test) : undefined;
-            if (statement.kind !== "if" || taken === undefined)
-                return undefined;
-            const branch = taken ? statement.then : statement.otherwise;
-            const other = taken ? statement.otherwise : statement.then;
-            if (other) dropped.push(other);
-            return branch ? { kind: "block", body: branch } : null;
-        });
+        pruneSettledIfs(fn.body, settled, dropped);
         // A pruned branch may hold another settled conditional: until none.
         for (let pruned = true; pruned;) {
             pruned = false;
@@ -2482,6 +2537,26 @@ function pruneSettledBranches(program: IrProgram): void {
         }
     }
     for (const branch of dropped) dropUnreachedFunctions(program, branch);
+}
+
+/**
+ * Keeps only the branch each `if` in `block` takes where `settled`
+ * decides its test; the branches not taken go to `dropped`.
+ */
+function pruneSettledIfs(
+    block: IrBlock,
+    settled: (test: IrExpression) => boolean | undefined,
+    dropped: (IrExpression | IrBlock)[],
+): void {
+    rewriteBlocks(block, (statement) => {
+        const taken =
+            statement.kind === "if" ? settled(statement.test) : undefined;
+        if (statement.kind !== "if" || taken === undefined) return undefined;
+        const branch = taken ? statement.then : statement.otherwise;
+        const other = taken ? statement.otherwise : statement.then;
+        if (other) dropped.push(other);
+        return branch ? { kind: "block", body: branch } : null;
+    });
 }
 
 /**

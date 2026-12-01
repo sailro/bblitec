@@ -73,6 +73,11 @@ import {
     uiReplaceChildrenCpp,
     uiSetAttributeCpp,
 } from "../compiler/ui-operations.js";
+import {
+    CANVAS_2D_METHODS,
+    canvas2DCallCpp,
+    canvas2DMethod,
+} from "../compiler/canvas-2d.js";
 import { uiQuerySelectorList, uiSelectorListCpp } from "../ui-selector.js";
 import {
     uiQueryMarkupAmongCpp,
@@ -788,6 +793,46 @@ function uiRows(): [string, Speller][] {
         ],
         ["ParentNode.prototype.append", appendNodes(false)],
         ["ParentNode.prototype.replaceChildren", appendNodes(true)],
+        // A retained canvas's 2D context is its canvas (`canvas-2d.ts`).
+        [
+            "HTMLCanvasElement.prototype.getContext",
+            (call, spelling) => {
+                const [kind] = plainArguments(call, spelling, 1, 1);
+                if (known(kind, spelling, "A canvas context's kind") !== "2d")
+                    spelling.refuse(
+                        "Retained native canvas only supports the '2d' context.",
+                    );
+                return {
+                    cpp: element(call.receiver, spelling, "A canvas"),
+                    held: "handle:ui-element",
+                };
+            },
+        ],
+        ...[...CANVAS_2D_METHODS].map(
+            ([name, { declaredBy }]): [string, Speller] => [
+                `${declaredBy}.prototype.${name}`,
+                (call, spelling) => {
+                    const method = canvas2DMethod(name, call.arguments.length)!;
+                    const args = plainArguments(
+                        call,
+                        spelling,
+                        method.required,
+                        method.parameters.length,
+                    ).map((argument, index) =>
+                        spelling.convert(argument, method.parameters[index]!),
+                    );
+                    return {
+                        cpp: canvas2DCallCpp(
+                            engine(spelling),
+                            element(call.receiver, spelling, "A 2D context"),
+                            method,
+                            args,
+                        ),
+                        held: "void",
+                    };
+                },
+            ],
+        ),
         [
             "ParentNode.prototype.prepend",
             (call, spelling) => {

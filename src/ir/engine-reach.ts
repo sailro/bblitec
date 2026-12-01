@@ -10252,11 +10252,6 @@ function reachOnce(
      */
     const page = options.hostPage;
     const hostPage = (): { lines: string[]; surface: boolean } => {
-        if (page?.loader)
-            refuse(
-                sourceFile,
-                "A host page's loader module is not lowered by the IR pipeline yet.",
-            );
         if (page?.hostUi && !facts.realm && !facts.engine)
             refuse(
                 sourceFile,
