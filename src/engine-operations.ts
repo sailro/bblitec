@@ -688,7 +688,15 @@ export type EngineArgument =
     /** A two-lane vector (`bbl::Vec2`). */
     | { readonly kind: "vec2" }
     | { readonly kind: "vec3"; readonly precision: "float" | "double" }
-    | { readonly kind: "color3" }
+    | {
+          readonly kind: "color3";
+          /**
+           * Whether the engine reach reads the colour generation knows of
+           * it (`setPbrUnlit`'s tint): a call passing a function's
+           * parameter there is walked per call (`needsRunOrder`).
+           */
+          readonly known?: true;
+      }
     | { readonly kind: "color4" }
     /** A typed array of `element` as the native `js::TypedArray` (`EngineOperand.typedArray`). */
     | { readonly kind: "typed-array"; readonly element: TypedArrayElement }
@@ -4411,7 +4419,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     setPbrUnlit: {
         features: ["material:pbr"],
-        parameters: [handle("material"), { kind: "color3" }],
+        parameters: [handle("material"), { kind: "color3", known: true }],
         required: 1,
         spell: (engine, [material, tint]) =>
             `bbl::set_pbr_unlit(${engine}, ${material}${tint ? `, ${tint}` : ""})`,
@@ -4618,7 +4626,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     setStandardLightmapTexture: {
         features: ["material:standard-lightmap"],
-        parameters: [handle("material"), { kind: "prepared" }],
+        parameters: [handle("material"), { kind: "prepared", anywhere: true }],
         required: 2,
         spell: (engine, [material, texture]) =>
             `bbl::set_standard_lightmap_texture(${engine}, ${material}, ${texture})`,
