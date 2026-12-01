@@ -1224,6 +1224,18 @@ template <typename... Args> struct ProgramCallback {
     return js::Callback<void()>(ProgramCallback<>{std::move(function)});
 }
 
+/** A program's predicate the engine calls back with no argument: its result, ToBoolean. */
+struct ProgramPredicate {
+    Value function;
+    bool operator()() const { return truthy(call(function, Value(), Array<Value>{})); }
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
+};
+
+/** A predicate the engine calls later with no argument (a camera deferral's). */
+[[nodiscard]] inline js::Callback<bool()> predicate_callback(Value function) {
+    return js::Callback<bool()>(ProgramPredicate{std::move(function)});
+}
+
 /**
  * An event callback (`onPhysicsCollision`'s): called with each native event
  * record, which `convert` makes the value the program's function takes.
@@ -2660,6 +2672,57 @@ template <typename Data> [[nodiscard]] Value mesh_data_value(const Data& data) {
                                typed_copy(data.uvs), typed_copy(data.indices),
                                Value(static_cast<double>(data.vertex_count)),
                                Value(static_cast<double>(data.index_count))});
+}
+
+/** A native three-lane vector (a `Vec3d`) as the pin's fresh `{ x, y, z }`. */
+template <typename Vector> [[nodiscard]] Value vec3_value(const Vector& vector) {
+    static const Shape& shape = Shape::literal({"x", "y", "z"});
+    return make_object(shape, {Value(static_cast<double>(vector.x)),
+                               Value(static_cast<double>(vector.y)),
+                               Value(static_cast<double>(vector.z))});
+}
+
+/** A run-time array of `{ x, y, z }` records (a builder's path) as native vectors, each lane ToNumber. */
+template <typename Vector> [[nodiscard]] std::vector<Vector> vec3_list(const Value& list) {
+    const auto* values = list.get_if<Array<Value>>();
+    if (!values)
+        throw js::NamedError("TypeError", type_of(list) + " is not an array of points");
+    static PropertyCache x_cache, y_cache, z_cache;
+    std::vector<Vector> vectors;
+    vectors.reserve(values->size());
+    for (std::size_t index = 0; index < values->size(); ++index) {
+        const Value point = element(list, static_cast<double>(index));
+        vectors.push_back(Vector{to_number(get(point, "x", x_cache)),
+                                 to_number(get(point, "y", y_cache)),
+                                 to_number(get(point, "z", z_cache))});
+    }
+    return vectors;
+}
+
+/** A native list of three-lane vectors as a fresh array of `{ x, y, z }` (`computePath`'s). */
+template <typename Vectors> [[nodiscard]] Value vec3_list_value(const Vectors& vectors) {
+    Array<Value> values;
+    for (const auto& vector : vectors)
+        values.push_back(vec3_value(vector));
+    return Value(std::move(values));
+}
+
+/** `createDebugNavMeshGeometry`'s result: its streams as fresh typed arrays and their hash, in the pin's order. */
+template <typename Geometry> [[nodiscard]] Value nav_debug_geometry_value(const Geometry& geometry) {
+    static const Shape& shape =
+        Shape::literal({"positions", "normals", "indices", "positionsHash"});
+    return make_object(shape, {typed_copy(geometry.positions), typed_copy(geometry.normals),
+                               typed_copy(geometry.indices),
+                               Value(static_cast<double>(geometry.positions_hash))});
+}
+
+/** `raycast`'s result: `{ hit: false }` on a miss, else `{ hit: true, hitPoint }`, as the pin returns them. */
+template <typename Result> [[nodiscard]] Value nav_raycast_value(const Result& result) {
+    static const Shape& miss = Shape::literal({"hit"});
+    static const Shape& hit = Shape::literal({"hit", "hitPoint"});
+    if (!result.hit)
+        return make_object(miss, {Value(false)});
+    return make_object(hit, {Value(true), vec3_value(result.hit_point)});
 }
 
 [[nodiscard]] inline TypedNumbers& typed_numbers(const Value& value, const char* method) {
