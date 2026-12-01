@@ -65,6 +65,7 @@ import type {
 } from "./model.js";
 import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
+    callbackFunction,
     engineCallName,
     generationValue,
     UNKNOWN_AT_GENERATION,
@@ -74,6 +75,7 @@ import {
     unview,
     type EngineFacts,
 } from "./engine.js";
+import { childPush } from "./scene-node-reads.js";
 import {
     CANCELS,
     SCHEDULERS,
@@ -1689,11 +1691,22 @@ class ProgramEmitter {
         ];
     }
 
-    /** `object.<method>(...)` on a handle-held object, as a statement; undefined for another call. */
+    /**
+     * `object.<method>(...)` on a handle-held object, or a scene node's
+     * `children.push(child)` on its own list (`childPush`), as a statement;
+     * undefined for another call.
+     */
     private engineMethodCall(
         value: IrExpression,
         scope: Scope,
     ): string | undefined {
+        const pushed = childPush(value);
+        if (pushed && this.engineTypeOf(pushed.node))
+            return this.engine(value.node, scope).childPush(
+                this.engineOperand(pushed.node, scope),
+                this.engineOperand(pushed.child, scope),
+                value.node,
+            );
         if (
             value.kind !== "call" ||
             value.callee.kind !== "method" ||
@@ -5416,6 +5429,7 @@ class ProgramEmitter {
             argument: IrArgument | undefined,
         ): IntrinsicOperand => {
             const closure = argument && unview(argument.value);
+            const called = argument && callbackFunction(argument.value);
             const known = argument
                 ? generationValue(argument.value)
                 : UNKNOWN_AT_GENERATION;
@@ -5431,6 +5445,9 @@ class ProgramEmitter {
                     : {}),
                 ...(closure?.kind === "closure"
                     ? { closureParameters: closure.function.parameters.length }
+                    : {}),
+                ...(called
+                    ? { functionParameters: called.parameters.length }
                     : {}),
             };
         };

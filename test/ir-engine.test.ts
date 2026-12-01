@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+    copyFileSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+    writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
 import { nativeModuleUrl } from "../src/compiler/deployment.js";
@@ -11,6 +19,13 @@ import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
 import { probeValue, rightHandedProbes } from "./right-handed-process.js";
+import {
+    optionalNativeFixtureTools,
+    runNativeFixtureCompiler,
+} from "./native-fixture.js";
+import { emitUpstreamGenerated } from "../src/upstream-lower.js";
+import { readAssetBytesSync } from "../src/compiler/asset-bytes-sync.js";
+import { buildGlb } from "./glb-fixture.js";
 import {
     engineCallName,
     engineStage,
@@ -1312,7 +1327,7 @@ main().catch(console.error);
     );
 });
 
-test("reads a sprite renderer's clear colour off a record, never the default in its place", () => {
+test("reads a sprite renderer's clear colour off a record, never the default in its place", (t) => {
     const source = (
         clear: string,
     ) => `import { createEngine, createSprite2DLayer, createSpriteRenderer, loadSpriteAtlas, registerSpriteRenderer, startEngine } from "babylon-lite";
@@ -1338,18 +1353,189 @@ main().catch(console.error);
             ),
             publicUrl: pinnedLabPublicUrl(),
         });
-    const { cpp } = compile("{ r: 0.82, g: 0.8, b: 0.86, a: 1 }");
+    const { cpp, manifest } = compile("{ r: 0.82, g: 0.8, b: 0.86, a: 1 }");
+    // Each channel read off the record as a number, which builds natively.
     for (const channel of ["r", "g", "b", "a"])
         assert.match(
             cpp,
-            new RegExp(`bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`),
+            new RegExp(
+                `static_cast<float>\\(bbl::ir::unbox<double>\\(bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`,
+            ),
         );
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const directory = resolve("artifacts/ir-engine-native/sprite-clear");
+        mkdirSync(directory, { recursive: true });
+        emitUpstreamGenerated(directory, manifest.features);
+        const file = resolve(directory, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(directory, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
     assert.throws(
         () => compile("{ r: 0.82, g: 0.8 }"),
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===
                 "A sprite clear colour generation does not know is not reached yet.",
+    );
+});
+
+test("reads a glTF container's entities with the punctual lights its loader appends", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-lights-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "lamp.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            extensionsUsed: ["KHR_lights_punctual"],
+            extensions: { KHR_lights_punctual: { lights: [{ type: "point" }] } },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [
+                { name: "lamp", children: [1], translation: [0, 2, 0] },
+                { name: "bulb", extensions: { KHR_lights_punctual: { light: 0 } } },
+            ],
+        }),
+    );
+    const source = (use: string) =>
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { AssetContainer, Mesh } from "babylon-lite";
+function collectMeshes(container: AssetContainer): Mesh[] {
+    const out: Mesh[] = [];
+    const stack: unknown[] = [...container.entities];
+    while (stack.length > 0) {
+        const node = stack.pop() as { _gpu?: unknown; material?: unknown; children?: unknown[] } | undefined;
+        if (!node) continue;
+        if ("_gpu" in node && "material" in node) out.push(node as unknown as Mesh);
+        if (node.children?.length) stack.push(...node.children);
+    }
+    return out;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const loaded = await loadGltf(engine, "lamp.glb");
+    ${use}
+    addToScene(scene, loaded);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (use: string) =>
+        compileIrSource(source(use), {
+            fileName: join(directory, "main.ts"),
+            readAssetBytes: readAssetBytesSync,
+        });
+    // The root, then the light: each answers what the walk reads of it.
+    const { cpp, manifest } = compile(
+        "console.log(collectMeshes(loaded).length);",
+    );
+    assert.match(cpp, /bbl::ir::asset_entities\(/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/entities-lights");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A light is no scene node handle: no use holds an entity as one.
+    assert.throws(
+        () =>
+            compile(
+                "for (const entity of loaded.entities) addToScene(scene, entity as unknown as Mesh);",
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.",
+    );
+});
+
+test("pushes a child onto a scene node's own children list, and refuses any other change of a children read", (t) => {
+    const source = (body: string) =>
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createTransformNode, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const flip = createTransformNode("flip", 0, 0, 0, 0, 0, 0, 1, -1, 1, 1);
+    const box = createBox(engine, 1);
+    box.parent = flip;
+    ${body}
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("flip.children.push(box);"),
+        { fileName: "children-push.ts" },
+    );
+    assert.match(cpp, /bbl::push_transform_node_child\(/);
+    assert.doesNotMatch(cpp, /scene_node_children_value/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const directory = resolve("artifacts/ir-engine-native/children-push");
+        mkdirSync(directory, { recursive: true });
+        emitUpstreamGenerated(directory, manifest.features);
+        const file = resolve(directory, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(directory, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A copy of the list changed in the node's place refuses.
+    for (const body of [
+        "const list = flip.children; list.push(box);",
+        "flip.children.pop();",
+        "flip.children.splice(0, 1);",
+        "flip.children.sort();",
+        "flip.children.unshift(box);",
+        "flip.children.reverse();",
+        "flip.children[0] = box;",
+        "flip.children.length = 0;",
+        "const count = flip.children.push(box); void count;",
+    ])
+        assert.throws(
+            () => compileIrSource(source(body), { fileName: "children-copy.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail ===
+                    "A scene node's children list changed other than by a push of one child, as a statement, onto a mesh's or a transform node's own list is not reached yet: the program reads the list as a copy.",
+            body,
+        );
+    // A node whose list only the run knows (a SceneNode parameter).
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "const attach = (node: typeof flip, child: typeof box): void => { node.children.push(child); }; attach(flip, box);",
+                ),
+                { fileName: "children-parameter.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A push onto the children of a scene node whose kind, a mesh's or a transform node's list, only the run knows is not reached yet.",
     );
 });
 
@@ -1882,6 +2068,43 @@ main().catch(console.error);
                 `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::get\\(l\\d+_textures, "${name}"`,
             ),
         );
+});
+
+test("stores a node material input's texture before registration, as the entry compiler does", () => {
+    const source = (before: string, after: string) =>
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createSolidTexture2D, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))} });
+    const red = createSolidTexture2D(engine, 1, 0, 0, 1);
+    ${before}
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    ${after}
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const store = "material.inputs.albedo!.texture = red;";
+    const { cpp, manifest } = compileIrSource(source(store, ""), {
+        fileName: "node-input-texture.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::set_node_input_texture\(bbl::ir::unbox_engine<bbl::NodeInputHandle>\(bbl::ir::get\(.*bbl::node_material_inputs\(\w+, \w+material\)\), "albedo", \w+\), "a node-input"\), /,
+    );
+    assert.ok(manifest.features.includes("material:node-inputs"));
+    assert.throws(
+        () =>
+            compileIrSource(source("", store), {
+                fileName: "node-input-texture-late.ts",
+            }),
+        /Node input texture changes require setup before scene registration/,
+    );
 });
 
 test("composes a node material's closed switch block loader, which no run spells", () => {
@@ -2928,10 +3151,10 @@ main().catch(console.error);
         }).manifest.scenePbrMaterials?.map(
             (record) => record.hasEmissiveColor === true,
         );
-    assert.deepEqual(
-        emissive("", "setPbrEmissive(glow, [0.8, 0.28, 0.08]);"),
-        [false, true],
-    );
+    assert.deepEqual(emissive("", "setPbrEmissive(glow, [0.8, 0.28, 0.08]);"), [
+        false,
+        true,
+    ]);
     // Every material of the creation takes it: one record, no split.
     assert.deepEqual(
         emissive("setPbrEmissive(result, [0.8, 0.28, 0.08]);", ""),
@@ -2953,6 +3176,49 @@ main().catch(console.error);
             ),
         /setPbrEmissive on one of the PBR materials a creation at run time makes is not reached yet/,
     );
+});
+
+test("spells a metallic reflectance colour's lanes the run gives as the entry compiler's colour", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, setPbrMetallicReflectance, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const texture = createSolidTexture2D(engine, 1, 1, 1, 1);
+    const red = Math.pow(255 / 255, 2.2);
+    const blue = Math.pow(250 / 255, 2.2) * Math.random();
+    const mat = createPbrMaterial({});
+    setPbrMetallicReflectance(mat, { color: [red, 0.9, blue], texture });
+    const box = createBox(engine, 1);
+    box.material = mat;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "runtime-reflectance-color.ts" },
+    );
+    // Each lane converted from the form it is held in, a float.
+    assert.match(
+        cpp,
+        /bbl::set_pbr_metallic_reflectance\([^;]*bbl::Color3\{static_cast<float>\(l\d+_red\), static_cast<float>\(0\.9\), static_cast<float>\(l\d+_blue\)\}/,
+    );
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/reflectance-color");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 
 test("splits a material helper per call site where a setter in it takes what each call passes", () => {
@@ -3183,7 +3449,7 @@ main().catch(console.error);
         readAssetBytes: document({}),
     });
     assert.ok(lowered.parts.features.has("loader:gltf"));
-    // A punctual light is an entity too: the list is not the root alone.
+    // A punctual light is an entity too, no scene node to add as the root.
     assert.throws(
         () =>
             lowerIrSource(source, {
@@ -3192,7 +3458,7 @@ main().catch(console.error);
                     KHR_lights_punctual: { lights: [{ type: "point" }] },
                 }),
             }),
-        /without punctual lights/,
+        /what the IR runtime does not answer/,
     );
 });
 
@@ -5073,7 +5339,7 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
-test("spells a glTF container's entities as its root alone, whose scene nodes the engine reads, and refuses a document with punctual lights", () => {
+test("spells a glTF container's entities, whose scene nodes the engine reads, and refuses an entity held as an engine object where the loader appends lights", () => {
     const source = (
         helper: string,
         use: string,
@@ -5255,7 +5521,9 @@ main().catch(console.error);
     // Scene nodes followed through the program functions they are passed
     // to, each use one the runtime answers (a map of each named node's
     // meshes); a key it does not answer refuses.
-    const owners = (key: string) => `    function isMeshNode(node: unknown): node is Mesh {
+    const owners = (
+        key: string,
+    ) => `    function isMeshNode(node: unknown): node is Mesh {
         return typeof node === "object" && node !== null && "_gpu" in node;
     }
     function hasChildren(node: unknown): node is SceneNode {
@@ -5282,12 +5550,11 @@ main().catch(console.error);
     console.log(owners.size);`;
     assert.match(compile(owners("children")).cpp, /bbl::ir::asset_entities\(/);
     refuses(unfollowed, owners("position"));
+    // An appended light is no scene node handle: an entity held as one refuses.
     assert.throws(
         () => compile(filled, true),
         (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail ===
-                "Reading container.entities as a list needs a glTF document without punctual lights: a loader that appends them has entities that are not scene nodes.",
+            error instanceof CompileError && error.detail === unfollowed,
     );
 });
 
@@ -5990,7 +6257,10 @@ main().catch(console.error);
         ${list}
         setShadowTaskCasterMeshes(shadows, next);
     });`,
-        ).replace("registerSceneWithShadowSupport,", "onBeforeRender, registerSceneWithShadowSupport,");
+        ).replace(
+            "registerSceneWithShadowSupport,",
+            "onBeforeRender, registerSceneWithShadowSupport,",
+        );
     const dynamic = lowerIrSource(
         perFrame(
             "const next: (typeof box)[] = []; if (Math.random() > 0.5) next.push(box);",
@@ -6000,9 +6270,15 @@ main().catch(console.error);
     assert.match(JSON.stringify(dynamic), /"dynamicCasters":true/);
     assert.throws(
         () =>
-            compileIrSource(perFrame("const next = 0;").replace("shadows, next", "shadows, [box]"), {
-                fileName: "per-frame-literal.ts",
-            }),
+            compileIrSource(
+                perFrame("const next = 0;").replace(
+                    "shadows, next",
+                    "shadows, [box]",
+                ),
+                {
+                    fileName: "per-frame-literal.ts",
+                },
+            ),
         /records per call, where the engine reach does not walk it once in run order/,
     );
 });
@@ -7723,7 +7999,10 @@ function lifted(name: string, bias = 0): ShaderMaterial {
 }`;
     // Arguments known at the call: the builder's text, its function gone.
     const closed = compileIrSource(
-        source(lifts, `const box = createBox(engine, 1); box.material = make("a"); addToScene(scene, box);`),
+        source(
+            lifts,
+            `const box = createBox(engine, 1); box.material = make("a"); addToScene(scene, box);`,
+        ),
         { fileName: "closed-builder.ts" },
     );
     assert.equal(closed.manifest.customShaderPrograms.length, 1, closed.cpp);
@@ -7734,7 +8013,10 @@ function lifted(name: string, bias = 0): ShaderMaterial {
     // A number only the run knows is one program, its formatted text read
     // from a uniform the creation writes.
     const holes = compileIrSource(
-        source(biased, `for (const bias of [0, Math.random()]) { const box = createBox(engine, 1); box.material = lifted("m", bias); addToScene(scene, box); }`),
+        source(
+            biased,
+            `for (const bias of [0, Math.random()]) { const box = createBox(engine, 1); box.material = lifted("m", bias); addToScene(scene, box); }`,
+        ),
         { fileName: "lifted-builder.ts" },
     );
     assert.equal(holes.manifest.customShaderPrograms.length, 1, holes.cpp);

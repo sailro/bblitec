@@ -19,7 +19,11 @@ import {
     pinnedHandleKind,
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
-import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
+import {
+    childPush,
+    childrenMutation,
+    readsOnlyAnsweredSceneNodes,
+} from "./scene-node-reads.js";
 import { selectsPerCallSite } from "./case-split.js";
 import {
     decideSsaoTask,
@@ -110,6 +114,7 @@ import {
     shaderStoredTextureCpp,
     shaderUniformSlotWriteCpp,
     shaderUniformByNameCpp,
+    runtimeColor3Lanes,
     runtimeUniformValueCpp,
     uniformComponentsFromBag,
     shaderMaterialCreationCpp,
@@ -167,6 +172,7 @@ import {
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
     PARENT_STORE,
+    CHILD_PUSH,
     SCENE_REMOVAL,
     SCENE_SKELETON,
     rectAreaLightingCpp,
@@ -177,6 +183,10 @@ import {
     SURFACE_SCENE_REGISTRATION,
     DEFAULT_RENDER_TASK_READ,
 } from "../engine-operations.js";
+import {
+    NODE_INPUT_REFUSALS,
+    NODE_INPUTS_FEATURE,
+} from "../compiler/node-input-surface.js";
 import {
     engineCallName,
     generationValue,
@@ -2484,7 +2494,8 @@ export function engineReach(
             made?.kind === "material"
                 ? made.value.scenePbrMaterialIndex
                 : undefined;
-        const runs = index === undefined ? undefined : profiledPbrMaterials.get(index);
+        const runs =
+            index === undefined ? undefined : profiledPbrMaterials.get(index);
         if (!made || !runs) return made;
         const where = runsWhere(call);
         runs.add(where);
@@ -3564,15 +3575,14 @@ export function engineReach(
                         ? undefined
                         : knownColor
                           ? `bbl::Color3{${knownColor.map(floatLiteral).join(", ")}}`
-                          : `bbl::Color3{${(
-                                field("color").lanes?.(3) ??
-                                refuse(
-                                    colorValue.node,
-                                    PBR_METALLIC_REFLECTANCE.colorRefusal,
-                                )
-                            )
-                                .map((lane) => `static_cast<float>(${lane})`)
-                                .join(", ")}}`;
+                          : `bbl::Color3{${runtimeColor3Lanes(
+                                field("color"),
+                                () =>
+                                    refuse(
+                                        colorValue.node,
+                                        PBR_METALLIC_REFLECTANCE.colorRefusal,
+                                    ),
+                            ).join(", ")}}`;
                     return PBR_METALLIC_REFLECTANCE.spell(
                         engine,
                         at(0).cpp,
@@ -6444,6 +6454,29 @@ export function engineReach(
                 `A store to a node-particle system's ${name} is not reached yet.`,
             );
     };
+    /**
+     * `material.inputs.name.texture = texture` (the entry compiler's
+     * `compileNodeInputMutation`): a plain store, before scene registration
+     * and the engine's start, in run order or where an in-place block
+     * stands (`runsInPlace`), which the material's binding then holds.
+     */
+    const isNodeInputTextureStore = (
+        target: IrPlace & { kind: "property" },
+    ): boolean =>
+        target.name === "texture" &&
+        engineHandleKind(
+            checker.getNonNullableType(unview(target.object).type),
+        ) === "node-input";
+    const nodeInputTextureStore = (
+        store: IrExpression & { kind: "assign" },
+        ordered: boolean,
+    ): void => {
+        if (store.operator !== undefined)
+            refuse(store.node, NODE_INPUT_REFUSALS.computed);
+        if ((!ordered && !runsInPlace(store)) || registered || started)
+            refuse(store.node, NODE_INPUT_REFUSALS.order);
+        reachFeature(NODE_INPUTS_FEATURE, store.node);
+    };
     /** The mesh id stores and light include-set stores reached, each whether in run order. */
     const idStores: boolean[] = [];
     const includeStores: boolean[] = [];
@@ -6728,6 +6761,8 @@ export function engineReach(
             if (helper?.feature) reachFeature(helper.feature, value.node);
             if (owner === "scene-node" && value.name === "name")
                 storeSpellings.set(value.node, { kind: "scene-node-name" });
+            if (owner === "material" && value.name === "inputs")
+                reachFeature(NODE_INPUTS_FEATURE, value.node);
             if (owner === "scene" && value.name === "defaultRenderTask")
                 for (const feature of DEFAULT_RENDER_TASK_READ.features)
                     reachFeature(feature, value.node);
@@ -7303,18 +7338,20 @@ export function engineReach(
         mapSetValues.set(call, values);
     };
     /**
-     * A container's `entities` read as a list: a glTF container's whose
-     * document declares no punctual light, its synthetic root alone; the
-     * program reaches its scene nodes (`scene:node-transforms`).
+     * A container's `entities` read as a list: a glTF container's, its
+     * synthetic root, then each punctual light its loader appended, which
+     * the program reaches only through what the IR runtime answers of a
+     * light (`followedEntitiesRead`); the program reaches its scene nodes
+     * (`scene:node-transforms`).
      */
     const entitiesList = (
         owner: Reached & { kind: "asset" },
         read: IrExpression,
     ): void => {
         if (!owner.asset) refuse(read.node, ENTITIES_LIST_REFUSALS.container);
-        if (gltfEntitiesSoleRoot(gltf, read.node, owner.asset) !== true)
-            refuse(read.node, ENTITIES_LIST_REFUSALS.lights);
-        if (!followedEntitiesRead(read))
+        const lights =
+            gltfEntitiesSoleRoot(gltf, read.node, owner.asset) !== true;
+        if (!followedEntitiesRead(read, lights))
             refuse(
                 read.node,
                 "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.",
@@ -7335,9 +7372,14 @@ export function engineReach(
      * (`recursiveMeshFlattenFill`), where every use the program makes of
      * them is one it answers (`readsOnlyAnsweredSceneNodes`), as an entity
      * held as an engine handle type (emission spells it through the
-     * engine), or as each entity a loop only adds to a scene.
+     * engine), or as each entity a loop only adds to a scene. Where the
+     * loader appended `lights`, which are no scene node handle, only the
+     * proven flattens and the uses the runtime answers of a light.
      */
-    const followedEntitiesRead = (read: IrExpression): boolean => {
+    const followedEntitiesRead = (
+        read: IrExpression,
+        lights: boolean,
+    ): boolean => {
         const enclosing = ts.findAncestor(read.node, ts.isFunctionDeclaration);
         if (enclosing && sourceMeshFlattenWalk(enclosing)) return true;
         const loop = ts.findAncestor(read.node, ts.isForOfStatement);
@@ -7360,9 +7402,10 @@ export function engineReach(
             return true;
         if (
             ts.isExpression(read.node) &&
-            readsOnlyAnsweredSceneNodes(read.node, checker)
+            readsOnlyAnsweredSceneNodes(read.node, checker, lights)
         )
             return true;
+        if (lights) return false;
         if (!heldEntities) {
             const held = new Set<IrExpression>();
             const entitiesOf = (
@@ -7873,6 +7916,11 @@ export function engineReach(
                     RECORDED_STORES.includes(value.target.name)
                 )
                     recordedStore(value, value.target, owner, stored, true);
+                else if (
+                    value.target.kind === "property" &&
+                    isNodeInputTextureStore(value.target)
+                )
+                    nodeInputTextureStore(value, true);
                 else if (value.target.kind === "property")
                     store(
                         owner,
@@ -8355,7 +8403,8 @@ export function engineReach(
                 reached?.kind === "particle-set" ||
                 reached?.kind === "particle-system" ||
                 reached?.kind === "animation-clip" ||
-                reached?.kind === "text-font"
+                reached?.kind === "text-font" ||
+                reached?.kind === "node-block-loader"
             )
                 generationLocals.add(each.local);
         } else if (each.kind === "block")
@@ -8481,11 +8530,8 @@ export function engineReach(
         followed.add(fn);
         try {
             const repeated = (callSites.get(fn)?.length ?? 0) > 1;
-            const walk = () =>
-                withPathValues(onPath, () => body(fn), literals);
-            return onPaths(repeated, () =>
-                repeated ? inWalk(walk) : walk(),
-            );
+            const walk = () => withPathValues(onPath, () => body(fn), literals);
+            return onPaths(repeated, () => (repeated ? inWalk(walk) : walk()));
         } finally {
             following.delete(fn);
         }
@@ -8903,7 +8949,9 @@ export function engineReach(
         withoutPathValues(() =>
             inWalk(
                 () => reachUnorderedOnce(at),
-                "node" in at ? { statements: [{ kind: "expression", value: at }] } : at,
+                "node" in at
+                    ? { statements: [{ kind: "expression", value: at }] }
+                    : at,
             ),
         );
     const reachUnorderedOnce = (at: IrExpression | IrBlock): void => {
@@ -8930,7 +8978,8 @@ export function engineReach(
                 value.kind === "assign" &&
                 value.target.kind === "property" &&
                 (RECORDED_STORES.includes(value.target.name) ||
-                    ssaoMember(value.target))
+                    ssaoMember(value.target) ||
+                    isNodeInputTextureStore(value.target))
             )
                 stores.push(value);
         };
@@ -8997,6 +9046,8 @@ export function engineReach(
                     stored.target.kind !== "property"
                 )
                     return;
+                if (isNodeInputTextureStore(stored.target))
+                    return nodeInputTextureStore(stored, false);
                 const owner = runtimeValue(stored.target.object);
                 if (
                     !RECORDED_STORES.includes(stored.target.name) &&
@@ -9020,6 +9071,9 @@ export function engineReach(
     const discardedCalls = new Set<IrExpression>();
     const referenced = new Set<IrFunction>();
     const speedRatioStores: (IrExpression & { kind: "assign" })[] = [];
+    /** The calls and stores that may change a scene node's `children` list (`childrenMutation`), and the locals holding one. */
+    const childrenWrites: IrExpression[] = [];
+    const childrenAliases = new Map<IrLocal, IrExpression>();
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -9037,6 +9091,12 @@ export function engineReach(
                         "animation-group"
                 )
                     speedRatioStores.push(expression);
+                if (
+                    expression.kind === "call" ||
+                    expression.kind === "assign" ||
+                    expression.kind === "update"
+                )
+                    childrenWrites.push(expression);
                 if (expression.kind === "closure")
                     referenced.add(expression.function);
                 if (
@@ -9078,7 +9138,69 @@ export function engineReach(
                         value.kind === "await" ? unview(value.value) : value,
                     );
                 }
+                const initializer =
+                    statement.kind === "declare" && statement.initializer
+                        ? unview(statement.initializer)
+                        : undefined;
+                if (
+                    statement.kind === "declare" &&
+                    initializer?.kind === "property" &&
+                    initializer.name === "children" &&
+                    engineHandleKind(unview(initializer.object).type)
+                )
+                    childrenAliases.set(
+                        statement.local,
+                        unview(initializer.object),
+                    );
             },
+        );
+    /**
+     * Whose own children list a scene node holds: a mesh's or a transform
+     * node's, by its type or, typed as any scene node, by the engine
+     * operation its local was declared with (`createTransformNode`'s).
+     */
+    const childListKind = (
+        node: IrExpression,
+    ): "mesh" | "transform-node" | undefined => {
+        const typed = engineHandleKind(node.type);
+        if (typed === "mesh" || typed === "transform-node") return typed;
+        const read = unview(node);
+        const made = read.kind === "local" ? localInitializer(read.local) : read;
+        const name = made && engineCallName(unview(made));
+        const result = name === undefined ? undefined : engineOperation(name)?.result;
+        return result === "mesh" || result === "transform-node"
+            ? result
+            : undefined;
+    };
+    // A scene node's `children` read is a copy of its list (the IR
+    // runtime's `scene_node_children_value`): the list changes only by a
+    // push of one child, as a statement, onto a mesh's or a transform
+    // node's own list (`CHILD_PUSH`); any other change of such a list
+    // refuses, never a copy changed in its place.
+    for (const value of childrenWrites)
+        refusalUnit(
+            value.node,
+            () => {
+                const owner = childrenMutation(value, childrenAliases);
+                if (!owner || !engineHandleKind(owner.type)) return;
+                const kind = childListKind(owner);
+                const pushed = childPush(value) && discardedCalls.has(value);
+                if (pushed && !kind)
+                    refuse(
+                        value.node,
+                        "A push onto the children of a scene node whose kind, a mesh's or a transform node's list, only the run knows is not reached yet.",
+                    );
+                if (pushed && kind) {
+                    for (const feature of CHILD_PUSH.features(kind))
+                        reachFeature(feature, value.node);
+                    return;
+                }
+                refuse(
+                    value.node,
+                    "A scene node's children list changed other than by a push of one child, as a statement, onto a mesh's or a transform node's own list is not reached yet: the program reads the list as a copy.",
+                );
+            },
+            () => undefined,
         );
     // A function a local is declared with, called only through it
     // (`localCalledFunctions`): its calls are all direct.

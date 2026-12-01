@@ -26,6 +26,10 @@ import {
 } from "../compiler/properties.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
 import {
+    nodeMaterialInputsCpp,
+    setNodeInputTextureCpp,
+} from "../compiler/node-input-surface.js";
+import {
     CAMERA_VIEWPORT_LANES,
     cameraViewportLaneRefusal,
     cameraViewportStoreCpp,
@@ -108,6 +112,7 @@ import {
     GPU_ERROR_LISTENER,
     LIGHT_PARENT_KINDS,
     PARENT_STORE,
+    CHILD_PUSH,
     lightParentCpp,
     animationGroupMaskCpp,
     propertyGroupCurrentTimeCpp,
@@ -250,6 +255,8 @@ export interface EngineEmission {
         args: readonly EngineOperand[],
         node: ts.Node,
     ): string;
+    /** `node.children.push(child)` on a mesh or a transform node's own list (`CHILD_PUSH`), as a statement. */
+    childPush(node: EngineOperand, child: EngineOperand, site: ts.Node): string;
 }
 
 /** An operand as emission holds it: its C++, its IR expression, its handle kind when it holds one. */
@@ -707,6 +714,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: ssaoTemporalCpp(object.cpp),
                     handle: "ssao-temporal",
                 };
+            // A node material's public inputs, the pin's plain object of
+            // their handles by name, made at each read as the entry
+            // compiler's map is.
+            if (object.handle === "material" && name === "inputs")
+                return {
+                    cpp: `[&](const auto& inputs) { bbl::ir::Value object = bbl::ir::make_literal(); bbl::ir::PropertyCache cache; for (const auto& [key, input] : inputs) bbl::ir::set(object, key, bbl::ir::box_engine(input), cache); return object; }(${nodeMaterialInputsCpp(options.engine, object.cpp)})`,
+                    value: true,
+                };
             // A bake's clip rows, the pin's plain object (`vat_clips`).
             if (object.handle === "vat-bake" && name === "clips")
                 return {
@@ -1134,6 +1149,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         "mesh.material",
                     ),
                 );
+            // A texture2d node input's texture (the reach checked the store).
+            if (object.handle === "node-input" && name === "texture")
+                return `${setNodeInputTextureCpp(
+                    object.cpp,
+                    spellArgument(
+                        { kind: "handle", handle: "texture" },
+                        value,
+                        "a node input's texture",
+                    ),
+                )};`;
             // The pin's `NormalizedViewport`, its lanes fractions generation
             // knows (the entry compiler's `emitCameraViewportAssignment`).
             if (object.handle === "camera" && name === "viewport") {
@@ -1699,6 +1724,25 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             return spelling?.kind === "markup-query"
                 ? spelling.nodes
                 : undefined;
+        },
+        childPush: (parent, child, site) => {
+            const kind =
+                parent.handle === "mesh" || parent.handle === "transform-node"
+                    ? parent.handle
+                    : refuse(
+                          site,
+                          "A children list pushed onto other than a mesh's or a transform node's is not spelled.",
+                      );
+            const childKind = child.handle;
+            if (
+                (childKind !== "mesh" && childKind !== "transform-node") ||
+                !CHILD_PUSH.takes(kind).includes(childKind)
+            )
+                return refuse(
+                    child.expression.node,
+                    CHILD_PUSH.refusal(kind, childKind ?? "a value"),
+                );
+            return CHILD_PUSH.cpp(options.engine, kind, parent.cpp, child.cpp);
         },
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>

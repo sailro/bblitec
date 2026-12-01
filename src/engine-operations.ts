@@ -605,6 +605,34 @@ export const PARENT_STORE = {
 } as const;
 
 /**
+ * `node.children.push(child)` on a mesh or a transform node, as both
+ * pipelines spell it: the traversal half of a reparent, on the node's own
+ * list (the pin's `parent` store leaves `children` alone). A mesh's list
+ * (`MeshRecord::children`, which the visibility cascade walks) takes
+ * meshes; a transform node's, the pin's mixed list, meshes and transform
+ * nodes.
+ */
+export const CHILD_PUSH = {
+    /** The child kinds a node of `node`'s kind takes. */
+    takes: (
+        node: "mesh" | "transform-node",
+    ): readonly ("mesh" | "transform-node")[] =>
+        node === "mesh" ? ["mesh"] : ["mesh", "transform-node"],
+    /** The features a push onto a node of `node`'s kind reaches. */
+    features: (node: "mesh" | "transform-node"): readonly Feature[] =>
+        node === "mesh" ? ["mesh:parenting"] : [],
+    refusal: (node: "mesh" | "transform-node", received: string): string =>
+        `${node === "mesh" ? "Mesh" : "TransformNode"} children.push supports exactly ${CHILD_PUSH.takes(node).join(" and ")} values, received ${received}.`,
+    cpp: (
+        engine: string,
+        node: "mesh" | "transform-node",
+        nodeCpp: string,
+        childCpp: string,
+    ): string =>
+        `bbl::${node === "mesh" ? "push_mesh_child" : "push_transform_node_child"}(${engine}, ${nodeCpp}, ${childCpp});`,
+} as const;
+
+/**
  * `createMorphTargets`' one target and initial weight, and the
  * `mesh.morphTargets` store attaching it, over the native
  * `bbl::MorphTargets`, which holds one target.
@@ -2217,6 +2245,25 @@ export function spelledBoolean(field: SpelledField, what: string): string {
 }
 
 /** A literal list of numeric lanes, as the native uniform writers read one. */
+/**
+ * A colour's three lanes the run gives, each a float, as the entry
+ * compiler's `compileColor3` spells them: an array literal's elements,
+ * each converted from the form it is held in, or a value's own three
+ * number lanes; `fail` for another.
+ */
+export function runtimeColor3Lanes(
+    color: SpelledField,
+    fail: () => never,
+): string[] {
+    const elements = color.elements?.();
+    const lanes = elements
+        ? elements.length === 3
+            ? elements.map((lane) => lane.number?.() ?? fail())
+            : fail()
+        : (color.lanes?.(3) ?? fail());
+    return lanes.map((lane) => `static_cast<float>(${lane})`);
+}
+
 export function uniformLanesCpp(lanes: readonly string[]): string {
     return `std::array<double, ${lanes.length}>{${lanes.join(", ")}}`;
 }
@@ -3285,7 +3332,10 @@ export function geometryRendererTaskCpp(
  */
 export function clearColorCpp(color: SpelledField): string {
     if (color.field)
-        return spriteClearColorCpp((name) => color.field?.(name)?.cpp);
+        return spriteClearColorCpp((name) => {
+            const channel = color.field?.(name);
+            return channel && spelledNumber(channel, `A clear colour's ${name}`);
+        });
     const native = color.color4?.();
     if (native !== undefined) return native;
     const lanes =

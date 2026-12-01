@@ -49,6 +49,7 @@ import {
 } from "./engine-reach.js";
 import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
+    engineCallName,
     engineSamples,
     engineStage,
     irPrimaryCanvasContext,
@@ -57,6 +58,7 @@ import {
     type IrEntryOptions,
 } from "./engine.js";
 import { lowerProgram } from "./frontend.js";
+import { walkFunction } from "./walk.js";
 import type {
     IrExpression,
     IrFunction,
@@ -427,6 +429,8 @@ function engineOriginated(
         markupQuery: (node) => emission.markupQuery(node),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),
+        childPush: (node, child, site) =>
+            engine(() => emission.childPush(node, child, site)),
     };
 }
 
@@ -440,6 +444,17 @@ function styleSheetOf(
 /** The RML of an `innerHTML` store, where the reach lowered its markup. */
 function markupOf(spelling: StoreSpelling | undefined): string | undefined {
     return spelling?.kind === "inner-markup" ? spelling.rml : undefined;
+}
+
+/** Whether a program reads a GPU task timing snapshot (`getRenderTaskGpuTimings`). */
+function readsGpuTaskTimings(program: IrProgram): boolean {
+    let reads = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (engineCallName(expression) === "getRenderTaskGpuTimings")
+                reads = true;
+        });
+    return reads;
 }
 
 /** What emission takes of an engine program: its facts, its window, the frame its features select. */
@@ -521,7 +536,7 @@ function engineProgram(
                     : []),
                 // The timing snapshot as the program's object
                 // (`bbl::ir::render_task_gpu_timings`).
-                ...(features.includes("engine:gpu-task-timing")
+                ...(readsGpuTaskTimings(lowered.ir)
                     ? ["#include <bblite/ir_gpu_task_timing.hpp>"]
                     : []),
                 ...(lowered.facts.engine

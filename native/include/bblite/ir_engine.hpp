@@ -3,7 +3,7 @@
 // The engine's answers to the IR program's dynamic reads of engine objects
 // (`EngineObjectReads`): a scene node's `children`, `_gpu`, `material`,
 // `skeleton` and `name`, and the `in` tests of all but `skeleton`, as the
-// pin's objects carry them. The first read that hands scene nodes to the
+// pin's objects carry them, a loaded punctual light's included. The first read that hands scene nodes to the
 // program (`asset_entities`, `scene_node_children_value`) installs them; any
 // other key, or another engine object, stays `Unsupported`. Engine records
 // the pin holds as plain objects (`vat_clips`) are made here too.
@@ -77,9 +77,26 @@ namespace detail {
     return Value(std::move(children));
 }
 
+/**
+ * A glTF punctual light the loader appended to its container's entities
+ * (gltf-feature-lights-punctual.ts): a scene node of no children, named "",
+ * holding no geometry or material (light-base.ts's `createLightBase`).
+ */
+[[nodiscard]] inline std::optional<Value> loaded_light_get(std::string_view key) {
+    if (key == "children")
+        return Value(Array<Value>{});
+    if (key == "_gpu" || key == "material" || key == "skeleton")
+        return Value();
+    if (key == "name")
+        return Value(std::string());
+    return std::nullopt;
+}
+
 [[nodiscard]] inline std::optional<Value> scene_node_get(const EngineObject& object,
                                                          std::string_view key) {
     Engine* engine = reads_engine();
+    if (engine && object.get_if<LightHandle>())
+        return loaded_light_get(key);
     const auto node = scene_node_of(object);
     if (!engine || !node)
         return std::nullopt;
@@ -102,6 +119,13 @@ namespace detail {
 
 [[nodiscard]] inline std::optional<bool> scene_node_has(const EngineObject& object,
                                                         std::string_view key) {
+    if (reads_engine() && object.get_if<LightHandle>()) {
+        if (key == "children" || key == "name")
+            return true;
+        if (key == "_gpu" || key == "material")
+            return false;
+        return std::nullopt;
+    }
     const auto node = scene_node_of(object);
     if (!reads_engine() || !node)
         return std::nullopt;
@@ -123,14 +147,17 @@ inline void install_scene_node_reads(Engine& engine) {
 } // namespace detail
 
 /**
- * A glTF container's `entities` whose loader appended none (the engine
- * reach proves its document declares no punctual light): its synthetic root
- * alone, as the program's array. It installs the engine's reads of the scene
- * nodes the program reaches from it.
+ * A glTF container's `entities`, as the program's array: its synthetic root,
+ * then each punctual light the loader appended, in node order
+ * (load-gltf.ts, gltf-feature-lights-punctual.ts). It installs the engine's
+ * reads of the scene nodes the program reaches from it.
  */
 [[nodiscard]] inline Value asset_entities(Engine& engine, AssetHandle asset) {
     detail::install_scene_node_reads(engine);
-    return Value(Array<Value>{box_engine(asset)});
+    Array<Value> entities{box_engine(asset)};
+    for (const LightHandle light : engine.assets.at(asset.value).lights)
+        entities.push_back(box_engine(light));
+    return Value(std::move(entities));
 }
 
 /**
