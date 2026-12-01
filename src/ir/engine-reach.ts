@@ -2645,6 +2645,15 @@ export function engineReach(
                 return newScene();
             // Its promise settles on an application realm's loop, as the
             // entry compiler's; the snapshot it holds is not represented.
+            // The snapshot the native timing state holds, which only an
+            // application realm's engine owns (the entry compiler's).
+            case "getRenderTaskGpuTimings":
+                if (!facts.realm)
+                    refuse(
+                        call.node,
+                        "getRenderTaskGpuTimings outside an application realm is not reached.",
+                    );
+                return undefined;
             case "setRenderTaskGpuTimingEnabled":
                 if (!facts.realm)
                     refuse(

@@ -17,6 +17,8 @@ import {
     uiSetStylePropertyCpp,
 } from "./ui-style-properties.js";
 import {
+    UI_DISABLED_TAGS,
+    UI_FORM_VALUE_TAGS,
     UI_IDL_ATTRIBUTES,
     UI_REFLECTED_ATTRIBUTES,
     type UiIdlAttribute,
@@ -25,8 +27,11 @@ import {
     opensCanvasReadyGate,
     uiDocumentRootCpp,
     uiSetAttributeCpp,
+    uiSetBooleanAttributeCpp,
+    uiSetCheckedCpp,
     uiSetDeclaredAttributeCpp,
     uiSetInnerRmlCpp,
+    uiSetSelectedCpp,
     uiSetTextCpp,
     uiCanvasSizeWriteCpp,
     uiPrimaryCanvasCpp,
@@ -460,9 +465,6 @@ interface UiPackagedImageSource {
     readonly absolute: boolean;
 }
 
-/** Elements whose `value` property is their form value. */
-const UI_FORM_VALUE_TAGS = ["textarea", "input", "select", "option", "output"];
-
 /**
  * The `type` keywords of the elements whose `type` is an enumerated
  * attribute limited to known values, the missing and invalid value default
@@ -794,9 +796,7 @@ export class UiProjection {
         if (
             property === "disabled" &&
             element.uiTag &&
-            !["button", "input", "textarea", "select", "option"].includes(
-                element.uiTag,
-            )
+            !UI_DISABLED_TAGS.includes(element.uiTag)
         ) {
             this.context.fail(
                 site,
@@ -3987,7 +3987,7 @@ export class UiProjection {
                 );
             this.context.emit({
                 kind: "expression",
-                code: `bbl::ui_set_checked(${engine}, ${element.cpp}, ${this.uiBooleanCpp(assigned.site, "UI checked", assigned.value)});`,
+                code: `${uiSetCheckedCpp(engine, element.cpp, this.uiBooleanCpp(assigned.site, "UI checked", assigned.value))};`,
             });
             return;
         }
@@ -4031,7 +4031,7 @@ export class UiProjection {
                 );
             this.context.emit({
                 kind: "expression",
-                code: `bbl::ui_set_selected(${engine}, ${element.cpp}, ${this.uiBooleanCpp(assigned.site, "UI selected", assigned.value)});`,
+                code: `${uiSetSelectedCpp(engine, element.cpp, this.uiBooleanCpp(assigned.site, "UI selected", assigned.value))};`,
             });
             return;
         }
@@ -4044,7 +4044,7 @@ export class UiProjection {
         if (booleanAttribute) {
             this.context.emit({
                 kind: "expression",
-                code: `bbl::ui_set_boolean_attribute(${engine}, ${element.cpp}, ${this.context.cppString(booleanAttribute)}, ${this.uiBooleanCpp(assigned.site, `UI ${booleanAttribute}`, assigned.value, booleanAttribute !== "hidden")});`,
+                code: `${uiSetBooleanAttributeCpp(engine, element.cpp, this.context.cppString(booleanAttribute), this.uiBooleanCpp(assigned.site, `UI ${booleanAttribute}`, assigned.value, booleanAttribute !== "hidden"))};`,
             });
             return;
         }

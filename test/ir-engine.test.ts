@@ -3512,6 +3512,37 @@ main().catch(console.error);
     );
 });
 
+test("reads GPU task timing snapshots as the pin's plain objects in an application realm", () => {
+    const source = (
+        timing: string,
+    ) => `import { createEngine, createSceneContext, getRenderTaskGpuTimings, registerScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    ${timing}
+    const timings = getRenderTaskGpuTimings(engine);
+    for (const task of timings.tasks) console.log(timings.status, task.name, task.durationMs.toFixed(3));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source("await setRenderTaskGpuTimingEnabled(engine, true);"),
+        { fileName: "gpu-timings.ts" },
+    );
+    assert.match(cpp, /#include <bblite\/ir_gpu_task_timing\.hpp>/);
+    assert.match(
+        cpp,
+        /bbl::ir::render_task_gpu_timings\(bbl::pal::gpu_task_timing_state\(/,
+    );
+    assert.throws(
+        () => compileIrSource(source(""), { fileName: "gpu-timings-page.ts" }),
+        /getRenderTaskGpuTimings outside an application realm is not reached/,
+    );
+});
+
 test("hosts an editing gizmo on a utility layer over a scene's targets", () => {
     const source = (
         options: string,

@@ -300,6 +300,43 @@ export function uiSelectedCpp(engine: string, element: string): string {
     return `bbl::ui_get_selected(${engine}, ${element})`;
 }
 
+/** `input.checked = on`. */
+export function uiSetCheckedCpp(
+    engine: string,
+    element: string,
+    on: string,
+): string {
+    return `bbl::ui_set_checked(${engine}, ${element}, ${on})`;
+}
+
+/** `option.selected = on`. */
+export function uiSetSelectedCpp(
+    engine: string,
+    element: string,
+    on: string,
+): string {
+    return `bbl::ui_set_selected(${engine}, ${element}, ${on})`;
+}
+
+/** A boolean content attribute's presence (`hidden`, `disabled`), `attribute` its C++ string. */
+export function uiSetBooleanAttributeCpp(
+    engine: string,
+    element: string,
+    attribute: string,
+    on: string,
+): string {
+    return `bbl::ui_set_boolean_attribute(${engine}, ${element}, ${attribute}, ${on})`;
+}
+
+/** The form controls whose `disabled` the native UI honours. */
+export const UI_DISABLED_TAGS: readonly string[] = [
+    "button",
+    "input",
+    "textarea",
+    "select",
+    "option",
+];
+
 /** The elements whose `value` is their form value (`uiFormValueCpp`). */
 export const UI_FORM_VALUE_TAGS: readonly string[] = [
     "textarea",

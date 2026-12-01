@@ -178,6 +178,46 @@ test("reads a form control's checkedness, selectedness and value through the ent
         );
 });
 
+test("stores a form control's state and boolean attributes through the entry compiler's UI operations", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const toggle = document.getElementById("toggle") as HTMLInputElement;
+    const option = document.getElementById("high") as HTMLOptionElement;
+    const panel = document.getElementById("panel")!;
+    const on: boolean = toggle.checked;
+    toggle.disabled = !on;
+    toggle.checked = false;
+    option.selected = on;
+    panel.hidden = on;`),
+        { fileName: "dom-form-stores.ts" },
+    );
+    for (const pattern of [
+        /bbl::ui_set_boolean_attribute\(\w+, \w+toggle, "disabled", /,
+        /bbl::ui_set_checked\(\w+, \w+toggle, false\);/,
+        /bbl::ui_set_selected\(\w+, \w+option, /,
+        /bbl::ui_set_boolean_attribute\(\w+, \w+panel, "hidden", /,
+    ])
+        assert.match(cpp, pattern);
+    for (const [body, message] of [
+        [
+            'const box = document.createElement("div");\n    (box as unknown as HTMLInputElement).disabled = true;',
+            "UI disabled requires a supported form control.",
+        ],
+        [
+            'const toggle = document.getElementById("toggle") as HTMLInputElement;\n    toggle.checked = Math.random() as unknown as boolean;',
+            "A store of a value not held as a boolean to the DOM property checked is not spelled yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(engineProgram(`    ${body}`), {
+                    fileName: "dom-form-store-refusals.ts",
+                }),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.endsWith(message),
+            body,
+        );
+});
+
 test("groups an element property the IR does not spell as browser work", () => {
     let refused: IrRefusals | undefined;
     try {
