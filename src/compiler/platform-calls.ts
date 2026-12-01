@@ -69,6 +69,7 @@ import {
     windowErrorEventValue,
 } from "./window-events.js";
 import {
+    DOM_EVENT_METHODS,
     declaresListenerSignal,
     emitDomEventListener,
     listenerAddition,
@@ -833,15 +834,9 @@ export class PlatformCalls {
                         call,
                         "Application error propagation methods are not represented.",
                     );
-                const method =
-                    callee.name === "preventDefault"
-                        ? "prevent_default"
-                        : callee.name === "stopPropagation"
-                          ? "stop_propagation"
-                          : "stop_immediate_propagation";
                 return {
                     kind: "void",
-                    cpp: `${platformEvent.cpp}.${method}()`,
+                    cpp: `${platformEvent.cpp}.${DOM_EVENT_METHODS.get(callee.name)}()`,
                 };
             }
         }
