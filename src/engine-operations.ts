@@ -66,6 +66,14 @@ import {
  * an array literal's elements and an object literal's fields, each spelled
  * when asked; `fail` refuses at the field's site.
  */
+/** A typed-array element an engine operation takes: its pinned class and its native type. */
+export const TYPED_ARRAY_ELEMENTS = {
+    f32: { pinned: "Float32Array", cpp: "float" },
+    u32: { pinned: "Uint32Array", cpp: "std::uint32_t" },
+    u16: { pinned: "Uint16Array", cpp: "std::uint16_t" },
+} as const;
+export type TypedArrayElement = keyof typeof TYPED_ARRAY_ELEMENTS;
+
 export interface SpelledField {
     readonly cpp: string;
     /** The value as a `double`, converted from the form it is held in. */
@@ -76,7 +84,7 @@ export interface SpelledField {
     readonly text?: () => string;
     /** A typed array as the native `js::TypedArray` of `element` (`EngineOperand.typedArray`). */
     readonly typedArray?: (
-        element: "f32" | "u32",
+        element: TypedArrayElement,
         what: string,
     ) => string | undefined;
     /** A native colour field the value reads (`scene.clearColor`), its location. */
@@ -382,6 +390,28 @@ export const MORPH_TARGETS = {
 } as const;
 
 /**
+ * A scene-authored skeleton (src/skeleton/create-skeleton.ts,
+ * update-skeleton-bone-matrices.ts) as both pipelines spell it: its joint
+ * and weight streams and its bone palette, snapshotted at each call (the
+ * pin uploads at exactly those calls), its attachment to a scene mesh.
+ */
+export const SCENE_SKELETON = {
+    feature: "mesh:skeleton",
+    create: (
+        engine: string,
+        joints: string,
+        weights: string,
+        boneCount: string,
+        boneData: string,
+    ): string =>
+        `bbl::create_scene_skeleton(${engine}, ${joints}, ${weights}, ${boneCount}, ${boneData})`,
+    update: (engine: string, skeleton: string, boneData: string): string =>
+        `bbl::update_scene_skeleton_bone_matrices(${engine}, ${skeleton}, ${boneData})`,
+    attach: (engine: string, mesh: string, skeleton: string): string =>
+        `bbl::attach_scene_skeleton(${engine}, ${mesh}, ${skeleton});`,
+} as const;
+
+/**
  * A splat cloud's `updateData(buffer)`: its rows replaced by the buffer's,
  * over the engine, the cloud and the buffer's `js::ArrayBuffer`; the
  * feature it reaches.
@@ -556,7 +586,7 @@ export type EngineArgument =
     | { readonly kind: "color3" }
     | { readonly kind: "color4" }
     /** A typed array of `element` as the native `js::TypedArray` (`EngineOperand.typedArray`). */
-    | { readonly kind: "typed-array"; readonly element: "f32" | "u32" }
+    | { readonly kind: "typed-array"; readonly element: TypedArrayElement }
     /**
      * A pixel buffer: the packaged asset's path the engine reach prepared
      * (a scene module's producer generation baked), else a run-time
@@ -2460,6 +2490,8 @@ function shadowGeneratorFactory(name: string): EngineOperation {
 export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
     "src/material/pbr/background-dds-environment.ts#addDdsEnvironmentBackground",
     "src/material/tracking/pbr-tracking.ts#installPbrTracking",
+    "src/skeleton/create-skeleton.ts#createSkeleton",
+    "src/skeleton/update-skeleton-bone-matrices.ts#updateSkeletonBoneMatrices",
 ]);
 
 /**
@@ -4510,6 +4542,43 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [, target, vertexCount, weight]) =>
             `bbl::create_morph_targets(${target}, ${vertexCount}, ${weight})`,
         result: "morph-targets",
+        synchronous: true,
+    },
+    /**
+     * The pin's two-stream arm only: its optional JOINTS_1/WEIGHTS_1 pair
+     * composes another skinned variant, which is not spelled.
+     */
+    createSkeleton: {
+        features: [SCENE_SKELETON.feature],
+        parameters: [
+            handle("engine"),
+            { kind: "typed-array", element: "u16" },
+            { kind: "typed-array", element: "f32" },
+            { kind: "number", precision: "double" },
+            { kind: "typed-array", element: "f32" },
+        ],
+        required: 5,
+        spell: (_engine, [engine, joints, weights, boneCount, boneData]) =>
+            SCENE_SKELETON.create(
+                engine ?? "",
+                joints ?? "",
+                weights ?? "",
+                boneCount ?? "",
+                boneData ?? "",
+            ),
+        result: "scene-skeleton",
+        synchronous: true,
+    },
+    updateSkeletonBoneMatrices: {
+        features: [SCENE_SKELETON.feature],
+        parameters: [
+            handle("engine"),
+            handle("scene-skeleton"),
+            { kind: "typed-array", element: "f32" },
+        ],
+        required: 3,
+        spell: (_engine, [engine, skeleton, boneData]) =>
+            SCENE_SKELETON.update(engine ?? "", skeleton ?? "", boneData ?? ""),
         synchronous: true,
     },
     setMorphTargetWeights: {

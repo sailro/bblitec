@@ -117,6 +117,7 @@ import {
     animationFadeTargetCpp,
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
+    SCENE_SKELETON,
     rectAreaLightingCpp,
     rectAreaLtcTables,
     type EngineCreationOptions,
@@ -238,6 +239,7 @@ import {
     recordMeshMaterialStore,
     recordReceiveShadowsStore,
     materialRecordField,
+    meshRecordField,
     materialRecordProperties,
     materialTypeFamily,
     standardDiffuseTexture,
@@ -714,6 +716,8 @@ type Reached =
     | { readonly kind: "property-animation-group" }
     /** `createMorphTargets`' result, which a mesh's `morphTargets` store attaches. */
     | { readonly kind: "morph-targets" }
+    /** `createSkeleton`'s result, which a mesh's `skeleton` store attaches. */
+    | { readonly kind: "scene-skeleton" }
     /** An animation group mask generation folded: its target names and mode. */
     | {
           readonly kind: "animation-group-mask";
@@ -2104,6 +2108,8 @@ export function engineReach(
         switch (name) {
             case "createMorphTargets":
                 return { kind: "morph-targets" };
+            case "createSkeleton":
+                return { kind: "scene-skeleton" };
             case "installPbrTracking":
                 if (args[0]?.kind !== "material")
                     return refuse(
@@ -4843,25 +4849,28 @@ export function engineReach(
             );
             return;
         }
-        // A morph attachment on a scene mesh, which composition reads
-        // (`recordSceneMeshDeformation`), before the engine starts.
-        if (name === "morphTargets") {
-            if (owner?.kind !== "mesh" || value?.kind !== "morph-targets")
+        // A morph or skeleton attachment on a scene mesh, which composition
+        // reads (`recordSceneMeshDeformation`), before the engine starts.
+        const deformation = MESH_DEFORMATIONS.find(
+            (each) => each.property === name,
+        );
+        if (deformation) {
+            if (owner?.kind !== "mesh" || value?.kind !== deformation.value)
                 return refuse(
                     node,
-                    "A morph attachment other than createMorphTargets' result on a scene mesh is not reached yet.",
+                    `A mesh's ${name} other than ${deformation.creation}'s result on a scene mesh is not reached yet.`,
                 );
             if (!plain || started)
                 return refuse(
                     node,
-                    "A mesh's morph targets take a plain store before startEngine.",
+                    `A mesh's ${name} takes a plain store before startEngine.`,
                 );
             sceneManifest.recordSceneMeshDeformation(
                 owner.sceneMeshIndex,
-                "morphTargets",
+                deformation.deformation,
                 node,
             );
-            reachFeature("mesh:morph-targets", node);
+            reachFeature(deformation.feature, node);
             return;
         }
         if (owner?.kind === "mesh" && name === "receiveShadows") {
@@ -5206,10 +5215,13 @@ export function engineReach(
                 stored.node,
                 "A mesh material stored out of run order, on one of several paths the reach walks, is not reached yet.",
             );
-        if (!ordered && name === "morphTargets")
+        if (
+            !ordered &&
+            MESH_DEFORMATIONS.some((each) => each.property === name)
+        )
             refuse(
                 stored.node,
-                "A mesh's morph targets attached out of run order are not reached yet: composition reads the attachment.",
+                `A mesh's ${name} attached out of run order is not reached yet: composition reads the attachment.`,
             );
         if (!ordered && name === "camera")
             refuse(
@@ -5382,6 +5394,13 @@ export function engineReach(
             : undefined;
     };
     const reachMemberFeature = (value: IrExpression): void => {
+        // A mesh's boolean record field (`meshRecordField`).
+        const meshField =
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            engineHandleKind(value.target.object.type) === "mesh"
+                ? meshRecordField(value.target.name)
+                : undefined;
         if (value.kind === "property") {
             const owner = engineHandleKind(value.object.type);
             const helper =
@@ -5410,6 +5429,8 @@ export function engineReach(
             engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
+        else if (meshField?.feature)
+            reachFeature(meshField.feature, value.node);
         else if (
             value.kind === "assign" &&
             value.target.kind === "property" &&
@@ -9807,6 +9828,28 @@ const MATERIAL_COMPOSITION_STORES: readonly string[] = [
     "disableLighting",
 ];
 
+/**
+ * A scene mesh's deformation stores (`recordSceneMeshDeformation`): the
+ * property, the creation whose result it attaches, the deformation
+ * composition reads and the feature.
+ */
+const MESH_DEFORMATIONS = [
+    {
+        property: "morphTargets",
+        value: "morph-targets",
+        creation: "createMorphTargets",
+        deformation: "morphTargets",
+        feature: "mesh:morph-targets",
+    },
+    {
+        property: "skeleton",
+        value: "scene-skeleton",
+        creation: "createSkeleton",
+        deformation: "skinned",
+        feature: SCENE_SKELETON.feature,
+    },
+] as const;
+
 /** The engine object properties whose stores the reach records (`store`). */
 const RECORDED_STORES: readonly string[] = [
     ...materialRecordProperties(),
@@ -9816,7 +9859,7 @@ const RECORDED_STORES: readonly string[] = [
     "toneMappingEnabled",
     "toneMapping",
     "receiveShadows",
-    "morphTargets",
+    ...MESH_DEFORMATIONS.map((each) => each.property),
     "id",
     "includedOnlyMeshIds",
     ...MATERIAL_COMPOSITION_STORES,

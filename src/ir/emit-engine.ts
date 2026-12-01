@@ -52,6 +52,7 @@ import {
     sceneLightListClearCpp,
     standardDiffuseTexture,
     materialRecordField,
+    meshRecordField,
     storedDiffuseOperand,
 } from "../compiler/assignments.js";
 import {
@@ -101,6 +102,9 @@ import {
     rectAreaLightEmissionCpp,
     unprocessedAreaLightImageCpp,
     MORPH_TARGETS,
+    SCENE_SKELETON,
+    TYPED_ARRAY_ELEMENTS,
+    type TypedArrayElement,
     type EngineArgument,
     type EngineOperation,
     type PreparedCall,
@@ -246,12 +250,12 @@ export interface EngineOperand {
     ) => readonly string[] | undefined;
     /**
      * A typed-array operand as the native `js::TypedArray` of `element`
-     * (`f32` a Float32Array, `u32` a Uint32Array), sharing the value's
+     * (`TYPED_ARRAY_ELEMENTS`, or `u8` a Uint8Array), sharing the value's
      * buffer, checked at run time to be one (a TypeError naming `what`, the
      * operation); undefined when it is not held as a value.
      */
     readonly typedArray?: (
-        element: "f32" | "u32" | "u8",
+        element: TypedArrayElement | "u8",
         what: string,
     ) => string | undefined;
     /**
@@ -847,6 +851,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         name,
                     ),
                 );
+            if (object.handle === "mesh" && name === "skeleton")
+                return SCENE_SKELETON.attach(
+                    options.engine,
+                    object.cpp,
+                    spellArgument(
+                        { kind: "handle", handle: "scene-skeleton" },
+                        value,
+                        name,
+                    ),
+                );
             // A light's parent, a scene node or null (the reach reached
             // `LIGHT_PARENT_FEATURE`).
             if (object.handle === "light" && name === "parent")
@@ -972,7 +986,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         )
                         .join(" ");
                 }
-                const known = generationValue(value.expression);
                 if (recordField.value === "number") {
                     const number = spellArgument(
                         { kind: "number", precision: "double" },
@@ -984,15 +997,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 const spelled =
                     recordField.value === "color3"
                         ? spellArgument({ kind: "color3" }, value, name)
-                        : typeof known === "boolean"
-                          ? String(known)
-                          : (value.asBoolean?.() ??
-                            refuse(
-                                node,
-                                `A ${name} value not held as a boolean is not spelled yet.`,
-                            ));
+                        : recordBoolean(value, name, node);
                 return `${record}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
             }
+            // A mesh's boolean record field (`meshRecordField`, the entry
+            // compiler's table; its feature the engine reach's).
+            const meshField =
+                object.handle === "mesh" ? meshRecordField(name) : undefined;
+            if (meshField)
+                return `${recordAt(`${options.engine}.meshes`, object.cpp)}.${meshField.field} = ${recordBoolean(value, name, node)};`;
             // A mesh's bound override: the pin keeps the array it is given,
             // so only a fresh array literal or a value generation knows
             // unchanged reads the same as the record's copy.
@@ -1431,6 +1444,22 @@ function arithmetic(
           );
 }
 
+/** A boolean a record field stores: one generation knows, else the operand held as a boolean. */
+function recordBoolean(
+    value: EngineOperand,
+    name: string,
+    node: ts.Node,
+): string {
+    const known = generationValue(value.expression);
+    return typeof known === "boolean"
+        ? String(known)
+        : (value.asBoolean?.() ??
+              refuse(
+                  node,
+                  `A ${name} value not held as a boolean is not spelled yet.`,
+              ));
+}
+
 /** The light kind a light's static type names (`DirectionalLight`). */
 function lightKind(expression: IrExpression): LightKind | undefined {
     const name = expression.type.getSymbol()?.getName();
@@ -1533,11 +1562,11 @@ function spellArgument(
             // `ArrayLike` parameter of the pin also takes, is not spelled.
             if (
                 operand.expression.type.symbol?.getName() !==
-                (parameter.element === "f32" ? "Float32Array" : "Uint32Array")
+                TYPED_ARRAY_ELEMENTS[parameter.element].pinned
             )
                 return refuse(
                     node,
-                    `${operation}'s argument is a ${parameter.element === "f32" ? "Float32Array" : "Uint32Array"} here.`,
+                    `${operation}'s argument is a ${TYPED_ARRAY_ELEMENTS[parameter.element].pinned} here.`,
                 );
             return (
                 operand.typedArray?.(parameter.element, operation) ??

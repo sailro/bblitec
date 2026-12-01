@@ -2989,7 +2989,7 @@ main().catch(console.error);
                 source("setTimeout(() => { sphere.morphTargets = morph; }, 0);"),
                 { fileName: "late-morph.ts" },
             ),
-        /morph targets attached out of run order/,
+        /A mesh.s morphTargets attached out of run order/,
     );
 });
 
@@ -6669,4 +6669,38 @@ await startEngine(engine);
     );
     assert.match(cpp, /bbl::create_retained_mesh_from_data\(/);
     assert.match(cpp, /bbl::set_mesh_material\(/);
+});
+
+test("reaches a scene-authored skeleton and a mesh's vertex-alpha flag", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createEngine, createSceneContext, createStandardMaterial, enableStandardSkeleton, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import { createMeshFromData } from "babylon-lite/mesh/mesh-factories.js";
+import { createSkeleton } from "babylon-lite/skeleton/create-skeleton.js";
+import { updateSkeletonBoneMatrices } from "babylon-lite/skeleton/update-skeleton-bone-matrices.js";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+enableStandardSkeleton();
+const mesh = createMeshFromData(engine, "tri", new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), new Uint32Array([0, 1, 2]));
+mesh.hasVertexAlpha = true;
+mesh.material = createStandardMaterial();
+const bones = new Float32Array(16);
+bones[0] = bones[5] = bones[10] = bones[15] = 1;
+const skeleton = createSkeleton(engine, new Uint16Array(12), new Float32Array(12).fill(0.25), 1, bones);
+mesh.skeleton = skeleton;
+addToScene(scene, mesh);
+onBeforeRender(scene, () => {
+    bones[12] += 0.01;
+    updateSkeletonBoneMatrices(engine, skeleton, bones);
+});
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "skeleton.ts" },
+    );
+    assert.match(cpp, /bbl::create_scene_skeleton\(.*bbl::ir::typed_array<std::uint16_t>\(/);
+    assert.match(cpp, /bbl::attach_scene_skeleton\(/);
+    assert.match(cpp, /bbl::update_scene_skeleton_bone_matrices\(/);
+    assert.match(cpp, /\.has_vertex_alpha = true;/);
+    for (const feature of ["mesh:skeleton", "mesh:vertex-alpha"] as const)
+        assert.ok(manifest.features.includes(feature), feature);
 });
