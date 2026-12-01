@@ -3415,6 +3415,20 @@ export function physicsCollisionInfoValueCpp(info: string): string {
     );
 }
 
+/**
+ * `setEnvironmentRotation` and a visible textured environment skybox:
+ * native rotates no such skybox, so each refuses where the other came
+ * first in run order. Both pipelines read these.
+ */
+export const ENVIRONMENT_ROTATION = {
+    texturedSkyboxRefusal:
+        "setEnvironmentRotation is currently lowered without a textured environment skybox; rotating one requires native skybox rotation support.",
+    laterSkyboxRefusal:
+        "Loading a visible environment skybox after setEnvironmentRotation requires native skybox rotation support.",
+    laterHdrSkyboxRefusal:
+        "Loading a visible HDR environment skybox after setEnvironmentRotation requires native skybox rotation support.",
+} as const;
+
 /** The engine operations by pinned export name (`createSphere`). */
 export const ENGINE_OPERATIONS = operations({
     /**
@@ -5589,6 +5603,20 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /** Its features and the options struct are `environmentLoad`'s. */
+    /**
+     * src/scene/set-environment-rotation.ts's Y rotation, which native
+     * carries in its scene's EnvironmentState: the shared scene block and
+     * the composed IBL shader consume it (`ENVIRONMENT_ROTATION`).
+     */
+    setEnvironmentRotation: {
+        ordered: true,
+        features: [],
+        parameters: [handle("scene"), { kind: "number", precision: "float" }],
+        required: 2,
+        spell: (_engine, [scene, angle]) =>
+            `${scene}.environment.rotation_y = ${angle}`,
+        synchronous: true,
+    },
     loadEnvironment: {
         features: [],
         parameters: [

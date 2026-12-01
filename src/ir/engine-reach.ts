@@ -97,6 +97,7 @@ import type {
 type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
 import {
     engineOperation,
+    ENVIRONMENT_ROTATION,
     type EngineArgument,
     type EngineOperation,
     nodeMaterialCreation,
@@ -2376,6 +2377,38 @@ export function engineReach(
                 );
             return field.name;
         });
+    };
+    /**
+     * Per scene, in run order: whether a visible textured environment
+     * skybox loaded, and whether its rotation was set
+     * (`ENVIRONMENT_ROTATION`, which each refuses where the other came
+     * first).
+     */
+    const environments = new Map<
+        unknown,
+        { textured: boolean; rotated: boolean }
+    >();
+    const sceneEnvironment = (
+        scene: Reached | undefined,
+        node: ts.Node,
+    ): { textured: boolean; rotated: boolean } => {
+        if (scene?.kind !== "scene")
+            return refuse(node, "A scene the engine reach does not know.");
+        const known = environments.get(scene.value);
+        if (known) return known;
+        const fresh = { textured: false, rotated: false };
+        environments.set(scene.value, fresh);
+        return fresh;
+    };
+    /** A visible textured environment skybox a scene loads: refused after its rotation. */
+    const texturedSkybox = (
+        scene: Reached | undefined,
+        node: ts.Node,
+        refusal: string,
+    ): void => {
+        const environment = sceneEnvironment(scene, node);
+        if (environment.rotated) refuse(node, refusal);
+        environment.textured = true;
     };
     /**
      * The walks the reach is in, innermost last: run order, one of the
@@ -5304,9 +5337,13 @@ export function engineReach(
                 return undefined;
             }
             // Its options, each a value generation knows, as the entry
-            // compiler reads them; the rotation it refuses after is not
-            // reached by the IR (setEnvironmentRotation refuses).
+            // compiler reads them; its skybox refuses after a rotation.
             case "addDdsEnvironmentBackground": {
+                texturedSkybox(
+                    args[0],
+                    call.node,
+                    ENVIRONMENT_ROTATION.laterSkyboxRefusal,
+                );
                 const options = argument(call, 1);
                 const object = options && unview(options);
                 if (!options || object?.kind !== "object")
@@ -5388,6 +5425,12 @@ export function engineReach(
                             call.node,
                         refusal.message,
                     );
+                if (known.useCubemapSkybox)
+                    texturedSkybox(
+                        args[0],
+                        call.node,
+                        ENVIRONMENT_ROTATION.laterHdrSkyboxRefusal,
+                    );
                 const load = hdrEnvironmentLoad(assetRegistry, url, known);
                 for (const feature of load.features)
                     reachFeature(feature, call.node);
@@ -5415,7 +5458,25 @@ export function engineReach(
                 );
                 for (const feature of load.features)
                     reachFeature(feature, call.node);
+                if (load.hasEnvironmentSkybox)
+                    texturedSkybox(
+                        args[0],
+                        call.node,
+                        ENVIRONMENT_ROTATION.laterSkyboxRefusal,
+                    );
                 prepared.set(value, load.initializer);
+                return undefined;
+            }
+            // The scene's Y rotation, in run order: refused where a visible
+            // textured skybox loaded before it (`ENVIRONMENT_ROTATION`).
+            case "setEnvironmentRotation": {
+                const environment = sceneEnvironment(args[0], call.node);
+                if (environment.textured)
+                    refuse(
+                        call.node,
+                        ENVIRONMENT_ROTATION.texturedSkyboxRefusal,
+                    );
+                environment.rotated = true;
                 return undefined;
             }
             case "addToScene": {

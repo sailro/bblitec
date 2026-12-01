@@ -3043,6 +3043,56 @@ await startEngine(engine);
     assert.match(cpp, /bbl::set_mesh_material\(/);
 });
 
+test("rotates a scene's environment, refused with a visible textured skybox either side of it", () => {
+    const source = (
+        load: string,
+        after: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, loadEnvironment, registerScene, setEnvironmentRotation, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${load}
+    setEnvironmentRotation(scene, 1.9);
+    ${after}
+    addToScene(scene, createBox(engine, 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source(
+            'await loadEnvironment(scene, "https://example.com/studio.env", { skipSkybox: true, skipGround: true });',
+            "",
+        ),
+        { fileName: "environment-rotation.ts" },
+    );
+    assert.match(cpp, /\.environment\.rotation_y = 1\.9f?/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    'await loadEnvironment(scene, "https://example.com/studio.env", { skyboxUrl: "https://example.com/studio.env", skipGround: true });',
+                    "",
+                ),
+                { fileName: "rotation-after-skybox.ts" },
+            ),
+        /setEnvironmentRotation is currently lowered without a textured environment skybox/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "",
+                    'await loadEnvironment(scene, "https://example.com/studio.env", { skyboxUrl: "https://example.com/studio.env", skipGround: true });',
+                ),
+                { fileName: "skybox-after-rotation.ts" },
+            ),
+        /Loading a visible environment skybox after setEnvironmentRotation/,
+    );
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,
