@@ -23,8 +23,6 @@ import { recordAt } from "../record-access.js";
 import { setPbrTextureCpp, type PbrTextureSlot } from "../pbr-texture-slots.js";
 import type {
     ScenePbrAnisotropyManifest,
-    ScenePbrClearCoatManifest,
-    ScenePbrIridescenceManifest,
     ScenePbrMetallicReflectanceManifest,
     ScenePbrSheenManifest,
     ScenePbrSubsurfaceManifest,
@@ -56,6 +54,11 @@ import {
     type PinnedMaterialDefaultName,
 } from "../../lowering/pinned-material-defaults.js";
 import { doubleLiteral, floatLiteral } from "../../cpp-literals.js";
+import {
+    pbrLayerArguments,
+    pbrLayerOptionNames,
+    type PbrLayerSetter,
+} from "../../pbr-layer-setters.js";
 import { isGlobalUndefined } from "../symbols.js";
 import { propertyNeverRead } from "../unread-properties.js";
 
@@ -175,22 +178,13 @@ export interface CompiledMetallicReflectanceOptions {
 
 /** A reached layer setter's emitted arguments and its AST-derived composition
  *  input. Keeping both here prevents the manifest from parsing C++ text. */
-export interface CompiledClearCoatOptions {
+export interface CompiledPbrLayerOptions {
+    /** The flag's spelling. */
     enabled: string;
-    intensity: string;
-    roughness: string;
-    indexOfRefraction: string;
-    bumpTextureScale: string;
-    manifest: ScenePbrClearCoatManifest;
-}
-
-export interface CompiledIridescenceOptions {
-    enabled: string;
-    intensity: string;
-    indexOfRefraction: string;
-    minimumThickness: string;
-    maximumThickness: string;
-    manifest: ScenePbrIridescenceManifest;
+    /** The native arguments after the material (`pbrLayerArguments`). */
+    arguments: string;
+    /** What generation knows of each option (`PbrLayerSetter.record`). */
+    known: (name: string) => number | undefined;
 }
 
 export interface CompiledSheenOptions {
@@ -1259,161 +1253,47 @@ export function compileMetallicReflectanceOptions(
 }
 
 /**
- * The reached slice of `ClearCoatProps`. The pinned defaults come from
- * `writeClearcoatUBO`, which is also where the `isEnabled` guard lives:
- * a disabled coat writes no slice at all. The three optional textures
- * are rejected rather than ignored — no reached scene carries one, and
- * they would need their own binding pairs.
+ * A layer setter's options (`PBR_LAYER_SETTERS`): an object literal of
+ * the options the setter reaches, the flag compiled as a boolean, each
+ * float at float precision, and the numbers generation knows for the
+ * composition, which reads them from the AST rather than the C++.
  */
-export function compileClearCoatOptions(
+export function compilePbrLayerOptions(
     context: MaterialOptionContext,
     expression: ts.Expression,
-): CompiledClearCoatOptions {
+    setter: PbrLayerSetter,
+): CompiledPbrLayerOptions {
     const object = context.expectObjectLiteral(expression);
     validateObjectProperties(
         context,
         object,
-        [
-            "isEnabled",
-            "intensity",
-            "roughness",
-            "indexOfRefraction",
-            "bumpTextureScale",
-        ],
-        "Reached clearcoat options support isEnabled, intensity, roughness, indexOfRefraction, and bumpTextureScale.",
+        pbrLayerOptionNames(setter),
+        setter.refusal,
     );
     const isEnabled = context.objectProperty(object, "isEnabled");
-    const intensity = context.objectProperty(object, "intensity");
-    const roughness = context.objectProperty(object, "roughness");
-    const indexOfRefraction = context.objectProperty(
-        object,
-        "indexOfRefraction",
-    );
-    const bumpTextureScale = context.objectProperty(object, "bumpTextureScale");
     const enabled = isEnabled ? context.compileBoolean(isEnabled) : "false";
-    const staticIntensity = intensity
-        ? staticNumberValue(context, intensity)
-        : pinnedDefaultNumber("clearcoatIntensity");
-    const staticRoughness = roughness
-        ? staticNumberValue(context, roughness)
-        : pinnedDefaultNumber("clearcoatRoughness");
-    const staticIndexOfRefraction = indexOfRefraction
-        ? staticNumberValue(context, indexOfRefraction)
-        : pinnedDefaultNumber("clearcoatIndexOfRefraction");
-    return {
-        enabled,
-        intensity: intensity
-            ? context.compileNumber(intensity, "float")
-            : pinnedDefaultFloatCpp("clearcoatIntensity"),
-        roughness: roughness
-            ? context.compileNumber(roughness, "float")
-            : pinnedDefaultFloatCpp("clearcoatRoughness"),
-        indexOfRefraction: indexOfRefraction
-            ? context.compileNumber(indexOfRefraction, "float")
-            : pinnedDefaultFloatCpp("clearcoatIndexOfRefraction"),
-        bumpTextureScale: bumpTextureScale
-            ? context.compileNumber(bumpTextureScale, "float")
-            : pinnedDefaultFloatCpp("clearcoatBumpTextureScale"),
-        manifest: {
-            isEnabled: knownCondition(enabled) === true,
-            ...(staticIntensity !== undefined
-                ? { intensity: staticIntensity }
-                : {}),
-            ...(staticRoughness !== undefined
-                ? { roughness: staticRoughness }
-                : {}),
-            ...(staticIndexOfRefraction !== undefined
-                ? { indexOfRefraction: staticIndexOfRefraction }
-                : {}),
+    const layer = pbrLayerArguments(
+        setter,
+        () => enabled,
+        (name) => {
+            const option = context.objectProperty(object, name);
+            return (
+                option && {
+                    known: staticNumberValue(context, option),
+                    cpp: () => context.compileNumber(option, "float"),
+                }
+            );
         },
-    };
-}
-
-/**
- * The reached slice of `IridescenceProps`. The pinned defaults come from
- * `writeIridescenceUBO`, which is also where the `isEnabled` guard lives:
- * `iri.intensity ?? 1`, `indexOfRefraction ?? 1.3`, and the 100..400 nm
- * thickness pair. A scene-code coat differs from the glTF one here — the
- * loader passes `iridescenceFactor ?? 0` for the intensity, so an omitted
- * intensity means full strength from scene code and none from an asset.
- * The two texture slots are rejected: each needs its own binding pair and
- * UV, and `createPbrMaterial` produces no texture for them.
- */
-export function compileIridescenceOptions(
-    context: MaterialOptionContext,
-    expression: ts.Expression,
-): CompiledIridescenceOptions {
-    const object = context.expectObjectLiteral(expression);
-    validateObjectProperties(
-        context,
-        object,
-        [
-            "isEnabled",
-            "intensity",
-            "indexOfRefraction",
-            "minimumThickness",
-            "maximumThickness",
-        ],
-        "Reached iridescence options support isEnabled, intensity, indexOfRefraction, minimumThickness, and maximumThickness.",
     );
-    const isEnabled = context.objectProperty(object, "isEnabled");
-    const intensity = context.objectProperty(object, "intensity");
-    const indexOfRefraction = context.objectProperty(
-        object,
-        "indexOfRefraction",
-    );
-    const minimumThickness = context.objectProperty(object, "minimumThickness");
-    const maximumThickness = context.objectProperty(object, "maximumThickness");
-    const enabled = isEnabled ? context.compileBoolean(isEnabled) : "false";
-    const staticIntensity = intensity
-        ? staticNumberValue(context, intensity)
-        : pinnedDefaultNumber("iridescenceIntensity");
-    const staticIndexOfRefraction = indexOfRefraction
-        ? staticNumberValue(context, indexOfRefraction)
-        : pinnedDefaultNumber("iridescenceIndexOfRefraction");
-    const staticMinimumThickness = minimumThickness
-        ? staticNumberValue(context, minimumThickness)
-        : pinnedDefaultNumber("iridescenceMinimumThickness");
-    const staticMaximumThickness = maximumThickness
-        ? staticNumberValue(context, maximumThickness)
-        : pinnedDefaultNumber("iridescenceMaximumThickness");
-    return {
-        enabled,
-        intensity: intensity
-            ? context.compileNumber(intensity, "float")
-            : pinnedDefaultFloatCpp("iridescenceIntensity"),
-        indexOfRefraction: indexOfRefraction
-            ? context.compileNumber(indexOfRefraction, "float")
-            : pinnedDefaultFloatCpp("iridescenceIndexOfRefraction"),
-        minimumThickness: minimumThickness
-            ? context.compileNumber(minimumThickness, "float")
-            : pinnedDefaultFloatCpp("iridescenceMinimumThickness"),
-        maximumThickness: maximumThickness
-            ? context.compileNumber(maximumThickness, "float")
-            : pinnedDefaultFloatCpp("iridescenceMaximumThickness"),
-        manifest: {
-            isEnabled: knownCondition(enabled) === true,
-            ...(staticIntensity !== undefined
-                ? { intensity: staticIntensity }
-                : {}),
-            ...(staticIndexOfRefraction !== undefined
-                ? { indexOfRefraction: staticIndexOfRefraction }
-                : {}),
-            ...(staticMinimumThickness !== undefined
-                ? { minimumThickness: staticMinimumThickness }
-                : {}),
-            ...(staticMaximumThickness !== undefined
-                ? { maximumThickness: staticMaximumThickness }
-                : {}),
-        },
-    };
+    // The floats compile here, in their order, as the call's arguments.
+    return { enabled, arguments: layer.arguments, known: layer.known };
 }
 
 /**
  * The reached slice of `AnisotropyProps`.
  *
- * The defaults are `writeUbo`'s own — `intensity ?? 1.0` and
- * `direction ?? [1, 0]` in `fragments/anisotropy-fragment.ts` — and the
+ * The defaults are `writeUbo`'s own - `intensity ?? 1.0` and
+ * `direction ?? [1, 0]` in `fragments/anisotropy-fragment.ts` - and the
  * `isEnabled` guard stays there too, which is why a disabled layer still
  * stamps the material. `texture` is rejected: it carries the extension's
  * second feature bit (`PBR2_HAS_ANISO_TEX`), its own binding pair and its

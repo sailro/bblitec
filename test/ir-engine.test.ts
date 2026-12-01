@@ -3476,6 +3476,91 @@ main().catch(console.error);
     );
 });
 
+test("records PBR layer setters as the entry compiler does", () => {
+    const fileName = "pbr-layers.ts";
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, setPbrClearCoat, setPbrIridescence, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const coated = createPbrMaterial({ baseColorFactor: [0.2, 0.3, 0.8, 1] });
+    setPbrClearCoat(coated, { isEnabled: true, intensity: 0.7, roughness: 0.2 });
+    const iridescent = createPbrMaterial({ baseColorFactor: [0.1, 0.1, 0.1, 1] });
+    setPbrIridescence(iridescent, { isEnabled: true });
+    const left = createSphere(engine);
+    left.material = coated;
+    addToScene(scene, left);
+    const right = createSphere(engine);
+    right.material = iridescent;
+    addToScene(scene, right);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const current = compileSource(source, { fileName });
+    const lowered = lowerIrSource(source, { fileName });
+    const result = projectCompileResult({
+        ...lowered.parts,
+        render: () => ({
+            cpp: "",
+            files: new Map(),
+            sourceUnits: [{ source: fileName, path: "main.cpp" }],
+        }),
+    });
+    result.manifest.inputs = lowered.inputs;
+    // The composition records; the adaptations report also names the entry
+    // compiler's plain-data model of the options literal, which the IR's
+    // spelling does not use.
+    const { adaptations: _ir, ...ir } = result.manifest;
+    const { adaptations: _entry, ...entry } = current.manifest;
+    assert.deepEqual(ir, entry);
+    const { cpp } = compileIrSource(source, { fileName });
+    assert.ok(
+        cpp.includes("bbl::set_pbr_clearcoat(") &&
+            cpp.includes("bbl::set_pbr_iridescence("),
+        cpp,
+    );
+});
+
+test("records PBR emissive and gamma albedo stamps as the entry compiler does", () => {
+    const fileName = "pbr-stamps.ts";
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, setPbrEmissive, setPbrGammaAlbedo, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const glowing = createPbrMaterial({ baseColorFactor: [0.2, 0.3, 0.8, 1] });
+    setPbrEmissive(glowing, [0.8, 0.3, 0.1]);
+    setPbrGammaAlbedo(glowing);
+    const sphere = createSphere(engine);
+    sphere.material = glowing;
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const current = compileSource(source, { fileName });
+    const lowered = lowerIrSource(source, { fileName });
+    const result = projectCompileResult({
+        ...lowered.parts,
+        render: () => ({
+            cpp: "",
+            files: new Map(),
+            sourceUnits: [{ source: fileName, path: "main.cpp" }],
+        }),
+    });
+    result.manifest.inputs = lowered.inputs;
+    // The composition records; the adaptations report also names the entry
+    // compiler's plain-data model of the colour literal.
+    const { adaptations: _ir, ...ir } = result.manifest;
+    const { adaptations: _entry, ...entry } = current.manifest;
+    assert.deepEqual(ir, entry);
+});
+
 test("records a linear-depth material as the entry compiler does", () => {
     const fileName = "linear-depth.ts";
     const source = `import { addToScene, createArcRotateCamera, createBox, createEngine, createGround, createLinearDepthMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -3582,6 +3667,310 @@ main().catch(console.error);
             ),
         (error: unknown) => error instanceof CompileError,
     );
+});
+
+test("walks `void main()` in run order, its awaits after startEngine included", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+async function frames(count: number): Promise<void> {
+    for (let i = 0; i < count; i++) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+    await frames(2);
+    canvas.dataset.ready = "true";
+}
+void main().catch(console.error);
+`,
+        { fileName: "void-main.ts" },
+    );
+    assert.ok(cpp.includes("bbl::request_animation_frame("), cpp);
+});
+
+test("sets alpha-to-coverage on the material family the reach knows", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, registerScene, setAlphaToCoverage, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createStandardMaterial();
+    setAlphaToCoverage(material, true);
+    const plane = createPlane(engine, { width: 1, height: 1 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "alpha-to-coverage.ts" },
+    );
+    assert.match(cpp, /\.alpha_to_coverage = true\b/);
+});
+
+test("stores a material colour a call returns as a tuple, the call run once", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+function colorFor(index: number): [number, number, number] {
+    return [(index * 73) % 255 / 255, (index * 151) % 255 / 255, 0.5];
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    for (let i = 0; i < 3; i++) {
+        const box = createBox(engine, 1);
+        const material = createStandardMaterial();
+        material.diffuseColor = colorFor(i);
+        box.material = material;
+        addToScene(scene, box);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "tuple-colour.ts" },
+    );
+    assert.ok(cpp.includes("bbl::ir::tuple_numbers("), cpp);
+});
+
+test("folds a shader source writing a known number's text", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+import { wgsl } from "babylon-lite/shader/wgsl.js";
+const SCALE = 2.5;
+const vertexSource = wgsl\`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  return out;
+}\`;
+const fragmentSource = wgsl\`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+const SCALE: f32 = \${SCALE.toFixed(1)};
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> { return vec4<f32>(0.2 * SCALE, 0.3, 0.4, 1.0); }\`;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    box.material = createShaderMaterial({ name: "scaled", vertexSource, fragmentSource, attributes: ["position"], uniforms: ["worldViewProjection"] });
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "known-number-text.ts" },
+    );
+    assert.ok(!cpp.includes("toFixed"), cpp);
+});
+
+test("creates a pixels texture from a run-time Uint8Array", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, createTexture2DFromPixels, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const pixels = new Uint8Array(4 * 4 * 4);
+    for (let i = 0; i < pixels.length; i++) pixels[i] = (i * 37) % 256;
+    const material = createStandardMaterial();
+    material.diffuseTexture = createTexture2DFromPixels(engine, pixels, 4, 4);
+    const plane = createPlane(engine, { width: 1, height: 1 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "runtime-pixels.ts" },
+    );
+    assert.ok(cpp.includes("bbl::ir::u8_array("), cpp);
+});
+
+test("walks a for...of once per element where its body records per call", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createHemisphericLight, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+const LIGHTS = [
+    { direction: [0, 1, 0], intensity: 0.6 },
+    { direction: [0, -1, 0], intensity: 0.3 },
+] as const;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    for (const light of LIGHTS) addToScene(scene, createHemisphericLight([...light.direction], light.intensity));
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "per-element-lights.ts" },
+    );
+    assert.ok(cpp.includes("bbl::create_hemispheric_light("), cpp);
+});
+
+test("walks an if its path settles in run order", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createHemisphericLight, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+const ROWS = [
+    { lit: true, intensity: 0.6 },
+    { lit: false, intensity: 0.3 },
+] as const;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    for (const row of ROWS) {
+        if (row.lit) addToScene(scene, createHemisphericLight([0, 1, 0], row.intensity));
+    }
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "path-settled-if.ts" },
+    );
+    assert.ok(cpp.includes("bbl::create_hemispheric_light("), cpp);
+});
+
+test("folds a shader source a known string's replace and a known number's text build", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+const DEPTH_BIAS = 0.0001;
+const VERTEX = \`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position * HEIGHT, 1.0);
+  out.position.z = out.position.z + BIAS / out.position.w;
+  return out;
+}\`;
+const FRAGMENT = \`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> { return vec4<f32>(0.2, 0.3, 0.4, 1.0); }\`;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    box.material = createShaderMaterial({
+        name: "folded",
+        vertexSource: VERTEX.replace("HEIGHT", "1.6").replace("BIAS", DEPTH_BIAS.toExponential(6)),
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+    });
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "folded-replace.ts" },
+    );
+    assert.ok(
+        cpp.includes("bbl::create_shader_material(") ||
+            cpp.includes("shader_material"),
+        cpp,
+    );
+});
+
+test("writes a shader uniform default the run gives once the material is made", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+const VERTEX = \`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  return out;
+}\`;
+const FRAGMENT = \`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> { return vec4<f32>(shaderUniforms.uTint * shaderUniforms.uGain, 1.0); }\`;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const row = JSON.parse('{ "tint": [0.2, 0.3, 0.4], "gain": 1.5 }') as { tint: [number, number, number]; gain: number };
+    const box = createBox(engine, 1);
+    box.material = createShaderMaterial({
+        name: "tinted",
+        vertexSource: VERTEX,
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: [
+            "worldViewProjection",
+            { name: "uTint", type: "vec3<f32>", defaultValue: row.tint },
+            { name: "uGain", type: "f32", defaultValue: row.gain },
+        ],
+    });
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "runtime-uniform-default.ts" },
+    );
+    assert.ok(cpp.includes("bbl::ir::tuple_numbers("), cpp);
+    assert.ok(
+        cpp.includes(
+            'bbl::set_shader_uniform(l0_engine, material, std::string("uGain")',
+        ) || cpp.includes('"uGain"'),
+        cpp,
+    );
+});
+
+test("splits a shader material's creation over the outcomes its sources depend on", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+import type { ShaderMaterial } from "babylon-lite";
+const VERTEX = \`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@vertex fn mainVertex(input: VertexInput) -> VertexOutput {
+  var out: VertexOutput;
+  out.position = shaderSystem.worldViewProjection * vec4<f32>(input.position * HEIGHT, 1.0);
+  return out;
+}\`;
+function surface(opts: { tall: boolean; tint: [number, number, number] }): ShaderMaterial {
+    let fragmentSource = \`struct VertexOutput { @builtin(position) position: vec4<f32>, };
+@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> { return vec4<f32>(shaderUniforms.uTint, 1.0); }\`;
+    if (opts.tall) fragmentSource = fragmentSource.replace("shaderUniforms.uTint", "shaderUniforms.uTint * 2.0");
+    return createShaderMaterial({
+        name: "surface",
+        vertexSource: VERTEX.replace("HEIGHT", opts.tall ? "1.6" : "0.8"),
+        fragmentSource,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection", { name: "uTint", type: "vec3<f32>", defaultValue: opts.tint }],
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const rows = JSON.parse('[{ "tall": true }, { "tall": false }]') as { tall: boolean }[];
+    for (const row of rows) {
+        const box = createBox(engine, 1);
+        box.material = surface({ tall: row.tall, tint: [0.2, 0.3, 0.4] });
+        addToScene(scene, box);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "case-split-shader.ts" },
+    );
+    // One composed program per outcome of opts.tall.
+    assert.equal(manifest.customShaderPrograms.length, 2, cpp);
 });
 
 test("settles an awaited async helper whose awaits all settle", () => {

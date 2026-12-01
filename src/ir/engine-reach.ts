@@ -53,12 +53,17 @@ import {
     effectRendererOptionsCpp,
     shaderStoredTextureCpp,
     shaderUniformSlotWriteCpp,
+    shaderUniformByNameCpp,
+    runtimeUniformValueCpp,
     uniformComponentsFromBag,
     shaderMaterialCreationCpp,
     sprite2DLayerOptionsCpp,
     billboardSystemOptionsCpp,
     recordSceneLight,
     babylonLoadOptionsCpp,
+    alphaToCoverageCpp,
+    alphaToCoverageTarget,
+    scenePbrMaterialIndexOf,
     physicsContainerShapeCpp,
     physicsMeshShapeCpp,
     physicsPrimitiveShapeCpp,
@@ -101,6 +106,7 @@ import {
     withoutPathValues,
     holdsPathValue,
     isGenerationList,
+    localsStoredThrough,
     reachedFunctions,
     unsettledAwait,
     unview,
@@ -227,7 +233,10 @@ import {
     validateShaderAttributes,
 } from "../compiler/shader-material.js";
 import { keepsShaderCreations } from "../compiler/shader-derivations.js";
-import { shaderVariantFacts } from "../compiler/values/model.js";
+import {
+    shaderVariantFacts,
+    shaderVariantsOf,
+} from "../compiler/values/model.js";
 import {
     booleanOptions,
     GRID_MATERIAL_OPTIONS_REFUSAL,
@@ -325,6 +334,11 @@ import {
     type AreaLightImageRequest,
 } from "../pinned-rect-area-lights.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
+import {
+    PBR_LAYER_SETTERS,
+    pbrLayerArguments,
+    pbrLayerOptionNames,
+} from "../pbr-layer-setters.js";
 import type {
     IrBlock,
     IrExpression,
@@ -1031,31 +1045,47 @@ export function engineReach(
     };
     /**
      * `createTexture2DFromPixels`'s pixels, a scene module's zero-argument
-     * producer generation runs and bakes (`pixelsAssetSource`), and its
-     * sampler and sRGB options generation knows, prepared as the entry
-     * compiler spells them; a run-time Uint8Array is not reached yet.
+     * producer generation runs and bakes (`pixelsAssetSource`), prepared
+     * as its packaged path, or a run-time Uint8Array, which engine emission
+     * spells (`pixels`); and its sampler and sRGB options generation
+     * knows, prepared as the entry compiler spells them.
      */
     const pixelsTexture = (call: IrExpression): void => {
         const pixels = argument(call, 1);
-        const produced = pixels && unview(pixels);
-        const reference =
-            produced?.kind === "call" ? executedModule(produced) : undefined;
-        if (!pixels || produced?.kind !== "call" || !reference)
+        if (!pixels)
             return refuse(
-                pixels?.node ?? call.node,
-                "createTexture2DFromPixels takes a scene module's pixel producer generation runs; a run-time Uint8Array is not reached yet.",
+                call.node,
+                "createTexture2DFromPixels takes its pixels.",
             );
-        if (produced.arguments.length !== 0)
-            refuse(produced.node, "A pixel buffer factory takes no arguments.");
-        prepared.set(
-            pixels,
-            assetPathCpp(
-                assetRegistry.registerAsset(
-                    pixelsAssetSource(reference.module, reference.exportName),
-                    "pixels",
-                ).output,
-            ),
-        );
+        const produced = unview(pixels);
+        const reference =
+            produced.kind === "call" ? executedModule(produced) : undefined;
+        if (produced.kind === "call" && reference) {
+            if (produced.arguments.length !== 0)
+                refuse(
+                    produced.node,
+                    "A pixel buffer factory takes no arguments.",
+                );
+            prepared.set(
+                pixels,
+                assetPathCpp(
+                    assetRegistry.registerAsset(
+                        pixelsAssetSource(
+                            reference.module,
+                            reference.exportName,
+                        ),
+                        "pixels",
+                    ).output,
+                ),
+            );
+        } else if (
+            libraryName(checker.getNonNullableType(pixels.type)) !==
+            "Uint8Array"
+        )
+            refuse(
+                pixels.node,
+                "createTexture2DFromPixels takes a scene module's pixel producer generation runs or a Uint8Array.",
+            );
         const options = argument(call, 4);
         if (!options) return;
         const known = generationValue(options);
@@ -1707,6 +1737,19 @@ export function engineReach(
             return field.name;
         });
     };
+    /** The scene-code PBR material a setter's first argument is (`scenePbrMaterialIndexOf`). */
+    const scenePbrMaterialOf = (
+        name: string,
+        call: IrExpression,
+        args: readonly (Reached | undefined)[],
+    ): number => {
+        const [material] = args;
+        return scenePbrMaterialIndexOf(
+            material?.kind === "material" ? material.value : {},
+            name,
+            (message) => refuse(call.node, message),
+        );
+    };
     /** The argument at `index` of an engine call, when it is passed. */
     const argument = (
         call: IrExpression,
@@ -1948,20 +1991,11 @@ export function engineReach(
                 reachFeature("frame-graph:task-material-override", call.node);
                 return undefined;
             }
-            // The pin's skybox setter stamps the material's composition row.
-            // A stamp on a created PBR material's composition row.
+            // A stamp on a created PBR material's composition row (the pin's
+            // skybox and gamma albedo setters).
             case "setPbrSkybox":
             case "setPbrGammaAlbedo": {
-                const [material] = args;
-                const index =
-                    material?.kind === "material"
-                        ? material.value.scenePbrMaterialIndex
-                        : undefined;
-                if (index === undefined)
-                    return refuse(
-                        call.node,
-                        `${name} takes a PBR material the engine reach knows.`,
-                    );
+                const index = scenePbrMaterialOf(name, call, args);
                 if (name === "setPbrSkybox")
                     sceneManifest.recordScenePbrSkybox(index);
                 else sceneManifest.recordScenePbrGammaAlbedo(index);
@@ -2017,6 +2051,147 @@ export function engineReach(
             case "setShaderTexture":
                 textureSlotWrite(call, args[0]);
                 return undefined;
+            // Its target by the object's pinned type: a billboard system, a
+            // Sprite2D layer, or a material of the family the reach knows
+            // (`alphaToCoverageTarget`); the call spelled for it.
+            case "setAlphaToCoverage": {
+                const object = argument(call, 0);
+                const held = object && pinnedHandleKind(object.type);
+                const [material] = args;
+                let target: Parameters<typeof alphaToCoverageCpp>[0];
+                if (held === "billboard-system") {
+                    target = "billboard";
+                    reachFeature("sprite:billboard", call.node);
+                } else if (held === "sprite-layer") {
+                    target = "sprite-layer";
+                    reachFeature("sprite:2d", call.node);
+                } else if (material?.kind === "material") {
+                    target = alphaToCoverageTarget(material.value, (message) =>
+                        refuse(call.node, message),
+                    );
+                    if (material.value.shaderVariant)
+                        sceneManifest.reachedShaderProgram(
+                            material.value.shaderVariant,
+                            call.node,
+                        );
+                } else
+                    return refuse(
+                        call.node,
+                        "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer or a material the engine reach knows.",
+                    );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return alphaToCoverageCpp(
+                        target,
+                        engine,
+                        at(0).cpp,
+                        at(1).boolean?.() ??
+                            at(1).fail(
+                                "the enabled flag is not a boolean here.",
+                            ),
+                    );
+                });
+                return undefined;
+            }
+            // A PBR layer (`PBR_LAYER_SETTERS`) on the scene-code PBR
+            // material the reach knows: its options an object literal, what
+            // generation knows of them recorded, the rest spelled at run time.
+            case "setPbrClearCoat":
+            case "setPbrIridescence": {
+                const setter = PBR_LAYER_SETTERS[name];
+                const index = scenePbrMaterialOf(name, call, args);
+                const options = argument(call, 1);
+                const object = options && unview(options);
+                if (object?.kind !== "object")
+                    return refuse(
+                        options?.node ?? call.node,
+                        `${name}'s options are an object literal here.`,
+                    );
+                const names = pbrLayerOptionNames(setter);
+                const fields = new Map(
+                    object.layout.fields.flatMap((field, at) => {
+                        const value = object.fields[at];
+                        if (!names.includes(field.name))
+                            refuse(object.node, setter.refusal);
+                        return value ? [[field.name, value] as const] : [];
+                    }),
+                );
+                const knownNumber = (
+                    value: IrExpression,
+                ): number | undefined => {
+                    const known = generationValue(value);
+                    return typeof known === "number" ? known : undefined;
+                };
+                const flag = fields.get("isEnabled");
+                const flagKnown = flag && generationValue(flag);
+                const enabled = (spelled: () => string | undefined): string =>
+                    flag === undefined
+                        ? "false"
+                        : typeof flagKnown === "boolean"
+                          ? String(flagKnown)
+                          : (spelled() ??
+                            refuse(
+                                flag.node,
+                                `${name}'s isEnabled is not a boolean here.`,
+                            ));
+                const layer = (
+                    field: (name: string) => SpelledField | undefined,
+                ) =>
+                    pbrLayerArguments(
+                        setter,
+                        () => enabled(() => field("isEnabled")?.boolean?.()),
+                        (option) => {
+                            const value = fields.get(option);
+                            if (!value) return undefined;
+                            const known = knownNumber(value);
+                            return {
+                                known,
+                                cpp: () =>
+                                    known === undefined
+                                        ? `static_cast<float>(${
+                                              field(option)?.number?.() ??
+                                              refuse(
+                                                  value.node,
+                                                  `${name}'s ${option} is not a number here.`,
+                                              )
+                                          })`
+                                        : floatLiteral(known),
+                            };
+                        },
+                    );
+                setter.record(
+                    sceneManifest,
+                    index,
+                    flagKnown === true,
+                    layer(() => undefined).known,
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        layer((option) => at(1).field?.(option)).arguments,
+                    ]);
+                });
+                return undefined;
+            }
+            // The emissive channels generation knows, on the scene-code PBR
+            // material the reach knows.
+            case "setPbrEmissive": {
+                const index = scenePbrMaterialOf(name, call, args);
+                const color = argument(call, 1);
+                const known = color && generationValue(color);
+                const [red, green, blue] = isGenerationList(known) ? known : [];
+                const channels =
+                    isGenerationList(known) &&
+                    known.length === 3 &&
+                    typeof red === "number" &&
+                    typeof green === "number" &&
+                    typeof blue === "number"
+                        ? ([red, green, blue] as const)
+                        : undefined;
+                sceneManifest.recordScenePbrEmissive(channels, index);
+                return undefined;
+            }
             // Composition decorates the meshes a call can reach; one the
             // reach does not name can be any.
             case "setMeshOpacity": {
@@ -2599,12 +2774,13 @@ export function engineReach(
                         "A shader material whose creation options the program reads back or derives from is not reached yet.",
                     );
                 const slot = sceneManifest.recordSceneMaterialSlot();
-                const { name, id, transmissive } = sceneShaderMaterial(
-                    sceneManifest,
-                    options,
-                    accessorReads,
-                );
-                prepared.set(options, (engine) =>
+                const {
+                    name: variant,
+                    id,
+                    transmissive,
+                    runtimeDefaults,
+                } = sceneShaderMaterial(sceneManifest, options, accessorReads);
+                const creation = (engine: string): string =>
                     sceneMaterialCreationCpp(
                         engine,
                         slot,
@@ -2614,14 +2790,46 @@ export function engineReach(
                             transmissive,
                         ),
                         atRunTime,
-                    ),
-                );
+                    );
+                if (runtimeDefaults.length === 0)
+                    prepared.set(options, creation);
+                // A default only the run knows is written once the material
+                // is made, as the pin's creation stores it.
+                else
+                    preparedCalls.set(call, (engine, operands) => {
+                        const uniforms = spelledOperand(
+                            call,
+                            name,
+                            operands,
+                        )(0).field?.("uniforms");
+                        const entries = uniforms?.elements?.();
+                        const writes = runtimeDefaults.map((uniform) => {
+                            const value =
+                                entries?.[uniform.index]?.field?.(
+                                    "defaultValue",
+                                ) ??
+                                refuse(
+                                    options.node,
+                                    `Shader uniform default '${uniform.name}' is not spelled here.`,
+                                );
+                            return `${shaderUniformByNameCpp(
+                                engine,
+                                "material",
+                                stringLiteral(uniform.name),
+                                runtimeUniformValueCpp(
+                                    value,
+                                    uniform.components,
+                                ),
+                            )};`;
+                        });
+                        return `[&]() { const auto material = ${creation(engine)}; ${writes.join(" ")} return material; }()`;
+                    });
                 return {
                     kind: "material",
                     value: {
                         kind: "material",
                         cpp: "",
-                        ...shaderVariantFacts([name]),
+                        ...shaderVariantFacts([variant]),
                         ...(atRunTime ? {} : { sceneMaterialSlot: slot }),
                     },
                 };
@@ -4002,6 +4210,14 @@ export function engineReach(
                 );
                 return reached;
             }
+            // `void operand` runs its operand in order (`void main()`).
+            case "unary":
+                if (value.operator !== "void") {
+                    reachUnordered(value);
+                    return undefined;
+                }
+                expression(value.operand);
+                return undefined;
             // The branch a test generation settles on this path takes (a
             // followed call's argument, `withPathValues`): the other does
             // not run here. A test the run settles walks out of run order.
@@ -4009,7 +4225,7 @@ export function engineReach(
                 const taken = settledTest(value.test, accessorReads);
                 if (taken === undefined) {
                     reachUnordered(value);
-                    return undefined;
+                    return runtimeValue(value);
                 }
                 return expression(
                     taken ? value.then : value.otherwise,
@@ -4332,39 +4548,55 @@ export function engineReach(
      * (`needsRunOrder`), its iterable run once, in order, over a tuple the
      * reach knows unchanged (an array literal a local or a field holds,
      * `unchangedLocal`, `unchangedField`; what `Promise.all` settles), the
-     * local bound to each element, its body out of run order over anything
-     * else. Whether it was; any other is walked out of run order.
+     * local bound to each element, or over values generation knows, the
+     * local at each (at both where it knows both), its body out of run
+     * order over anything else. Whether it was; any other is walked out of
+     * run order.
      */
     const iterateEach = (loop: IrStatement & { kind: "for-of" }): boolean => {
         if (loop.await || loop.local.reassigned || leavesEarly(loop.body))
             return false;
-        const elements = choosesMaterialBy(loop)
-            ? knownElements(loop)
-            : undefined;
-        if (elements) {
+        const elements = knownElements(loop);
+        // What generation knows of each element, the loop's local at it.
+        const known = (index: number) =>
+            new Map(
+                elements && elements.length > index
+                    ? [[loop.local, elements[index]!] as const]
+                    : [],
+            );
+        if (elements && choosesMaterialBy(loop)) {
             walkPaths(
                 loop.iterable.node,
                 loop.body,
-                elements.map((element) => ({
-                    known: new Map([[loop.local, element]]),
-                })),
+                elements.map((_, index) => ({ known: known(index) })),
             );
             return true;
         }
         if (!needsRunOrder(loop.body)) return false;
         const list = expression(loop.iterable);
-        if (list?.kind !== "tuple") {
-            reachUnordered(loop.body);
+        if (list?.kind === "tuple") {
+            walkPaths(
+                loop.iterable.node,
+                loop.body,
+                list.values.map((element, index) => ({
+                    known:
+                        elements?.length === list.values.length
+                            ? known(index)
+                            : new Map(),
+                    bound: [loop.local, element] as const,
+                })),
+            );
             return true;
         }
-        walkPaths(
-            loop.iterable.node,
-            loop.body,
-            list.values.map((element) => ({
-                known: new Map(),
-                bound: [loop.local, element] as const,
-            })),
-        );
+        if (elements) {
+            walkPaths(
+                loop.iterable.node,
+                loop.body,
+                elements.map((_, index) => ({ known: known(index) })),
+            );
+            return true;
+        }
+        reachUnordered(loop.body);
         return true;
     };
     /**
@@ -4425,30 +4657,11 @@ export function engineReach(
         return isGenerationList(value) ? value : undefined;
     };
     let stored: Set<IrLocal> | undefined;
-    /** The locals a store's place reaches through (`a.b[i].c = v`: `a`). */
-    const storedThrough = (): ReadonlySet<IrLocal> => {
-        if (stored) return stored;
-        const found = new Set<IrLocal>();
-        const root = (value: IrExpression): void => {
-            const read = unview(value);
-            if (read.kind === "local") found.add(read.local);
-            else if (read.kind === "property" || read.kind === "element")
-                root(read.object);
-        };
-        for (const fn of program.functions)
-            walkFunction(fn, (value) => {
-                const place =
-                    value.kind === "assign" ||
-                    value.kind === "update" ||
-                    value.kind === "delete"
-                        ? value.target
-                        : undefined;
-                if (place?.kind === "property" || place?.kind === "element")
-                    root(place.object);
-            });
-        stored = found;
-        return found;
-    };
+    /** The locals a store of the program reaches through (`localsStoredThrough`). */
+    const storedThrough = (): ReadonlySet<IrLocal> =>
+        (stored ??= localsStoredThrough(
+            program.functions.map((fn) => fn.body),
+        ));
     /** What `recordDeterministicRandomArrow` reads of the program. */
     const randomContext = {
         libraryGlobal: (expression: ts.Expression) =>
@@ -4563,6 +4776,10 @@ export function engineReach(
     const statement = (
         each: IrStatement,
     ): { returned: Reached | undefined } | undefined => {
+        const taken =
+            each.kind === "if"
+                ? settledTest(each.test, accessorReads)
+                : undefined;
         if (each.kind === "expression") expression(each.value);
         else if (each.kind === "declare") {
             const reached = each.initializer && expression(each.initializer);
@@ -4597,6 +4814,15 @@ export function engineReach(
                 if (finished) return finished;
             }
             return result;
+        } else if (each.kind === "if" && taken !== undefined) {
+            // A test the current path settles (a followed call's argument,
+            // a loop's element, `withPathValues`): its branch runs in order,
+            // as a block; the other does not run on this path.
+            const branch = taken ? each.then : each.otherwise;
+            for (const inner of branch?.statements ?? []) {
+                const result = statement(inner);
+                if (result) return result;
+            }
         } else if (
             !(each.kind === "loop" && iterate(each)) &&
             !(each.kind === "for-of" && iterateEach(each))
@@ -4954,6 +5180,11 @@ export function engineReach(
             return member(runtimeValue(read.object), read.name);
         if (read.kind === "element")
             return elementOf(runtimeValue(read.object));
+        if (read.kind === "conditional")
+            return selectedMaterial(
+                runtimeValue(read.then),
+                runtimeValue(read.otherwise),
+            );
         const called = programCallee(read);
         if (called && engineFunctions.running.has(called))
             return runtimeReturn(called);
@@ -5565,6 +5796,12 @@ function sceneShaderMaterial(
     readonly name: string;
     readonly id: number;
     readonly transmissive: boolean;
+    /** The typed uniforms whose default only the run knows: their place in the uniforms literal, their name and lane count. */
+    readonly runtimeDefaults: readonly {
+        readonly index: number;
+        readonly name: string;
+        readonly components: number;
+    }[];
 } {
     const site = value.node;
     const object = unview(value);
@@ -5575,11 +5812,21 @@ function sceneShaderMaterial(
         );
     const fail = (message: string): never => refuse(site, message);
     const known: Record<string, GenerationValue> = {};
+    /** The uniforms literal's entries whose `defaultValue` only the run knows. */
+    const runtimeDefaultEntries = new Set<number>();
     for (const [index, field] of object.layout.fields.entries()) {
         const part = object.fields[index];
         if (!part) continue;
         if (!SHADER_MATERIAL_OPTIONS_REACHED.includes(field.name))
             fail(`createShaderMaterial's '${field.name}' is not reached yet.`);
+        const uniforms =
+            field.name === "uniforms"
+                ? runtimeDefaultUniforms(part, runtimeDefaultEntries)
+                : undefined;
+        if (uniforms) {
+            known[field.name] = uniforms;
+            continue;
+        }
         const knownPart = generationValue(part);
         // The pin carries a name onto the material without reading it
         // back: one generation does not know names the program by its
@@ -5630,10 +5877,15 @@ function sceneShaderMaterial(
         return fail("createShaderMaterial's attributes are a list of strings.");
     validateShaderAttributes(attributes, fail);
     const uniformDefaults: CompiledShaderUniformDefault[] = [];
+    const runtimeDefaults: {
+        index: number;
+        name: string;
+        components: number;
+    }[] = [];
     const uniformList = knownList(known.uniforms ?? []);
     if (!uniformList)
         return fail("createShaderMaterial's uniforms are a list.");
-    const uniforms = uniformList.map((entry): string => {
+    const uniforms = uniformList.map((entry, index): string => {
         if (typeof entry === "string") return entry;
         if (!isKnownRecord(entry))
             return fail(
@@ -5647,13 +5899,15 @@ function sceneShaderMaterial(
         const { name, type, defaultValue } = entry;
         if (typeof name !== "string" || typeof type !== "string")
             return fail("Typed shader uniforms require name and type.");
+        const runtimeDefault = runtimeDefaultEntries.has(index);
         const { signature, components } = typedShaderUniform(
             name,
             type,
-            defaultValue !== undefined,
+            defaultValue !== undefined || runtimeDefault,
             fail,
         );
-        if (defaultValue !== undefined) {
+        if (runtimeDefault) runtimeDefaults.push({ index, name, components });
+        else if (defaultValue !== undefined) {
             const lanes = Array.isArray(defaultValue)
                 ? defaultValue
                 : [defaultValue];
@@ -5803,7 +6057,85 @@ function sceneShaderMaterial(
         site,
         { name: fail, uniforms: fail },
     );
-    return { ...reached, transmissive: flag("transmissive", false) };
+    return {
+        ...reached,
+        transmissive: flag("transmissive", false),
+        runtimeDefaults,
+    };
+}
+
+/**
+ * A `uniforms` array literal generation knows but for typed entries'
+ * `defaultValue`, which the run gives (each index added to `runtime`):
+ * its entries, those typed ones without their default; undefined when
+ * generation knows it whole or it is another value.
+ */
+function runtimeDefaultUniforms(
+    value: IrExpression,
+    runtime: Set<number>,
+): GenerationValue | undefined {
+    const list = unview(value);
+    if (
+        list.kind !== "array" ||
+        list.elements.some((element) => element.spread) ||
+        generationValue(list) !== UNKNOWN_AT_GENERATION
+    )
+        return undefined;
+    const entries: GenerationValue[] = [];
+    for (const [index, element] of list.elements.entries()) {
+        const known = generationValue(element.value);
+        if (known !== UNKNOWN_AT_GENERATION) {
+            entries.push(known);
+            continue;
+        }
+        const entry = unview(element.value);
+        if (entry.kind !== "object") return undefined;
+        const fields: Record<string, GenerationValue> = {};
+        for (const [at, field] of entry.layout.fields.entries()) {
+            const part = entry.fields[at];
+            if (!part) continue;
+            if (field.name === "defaultValue") continue;
+            const value = generationValue(part);
+            if (value === UNKNOWN_AT_GENERATION) return undefined;
+            fields[field.name] = value;
+        }
+        if (!entry.layout.fields.some((field) => field.name === "defaultValue"))
+            return undefined;
+        runtime.add(index);
+        entries.push(fields);
+    }
+    return entries;
+}
+
+/**
+ * What a run-time selection between two materials gives (a case split's
+ * creations, `splitShaderMaterialCases`): for two shader materials of
+ * variants generation knows, the material drawing any of them; undefined
+ * for any other pair.
+ */
+function selectedMaterial(
+    left: Reached | undefined,
+    right: Reached | undefined,
+): Reached | undefined {
+    if (left?.kind !== "material" || right?.kind !== "material")
+        return undefined;
+    const variants = [left.value, right.value].map((value) =>
+        value.sceneMaterialSlot === undefined &&
+        value.scenePbrMaterialIndex === undefined &&
+        value.nodeMaterialIndex === undefined &&
+        !value.standardMaterial
+            ? shaderVariantsOf(value)
+            : undefined,
+    );
+    if (!variants[0] || !variants[1]) return undefined;
+    return {
+        kind: "material",
+        value: {
+            kind: "material",
+            cpp: "",
+            ...shaderVariantFacts([...variants[0], ...variants[1]]),
+        },
+    };
 }
 
 /** The `createShaderMaterial` options the IR's engine reach follows. */

@@ -31,6 +31,8 @@ import {
     rectAreaLightDefaultIntensity,
 } from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
+import { isPbrMaterialValue } from "./compiler/values/model.js";
+import { PBR_LAYER_SETTERS, type PbrLayerSetter } from "./pbr-layer-setters.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
 import {
     DEFAULT_RENDER_TASK_FUNCTION,
@@ -85,6 +87,8 @@ export interface SpelledField {
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
     readonly field?: (name: string) => SpelledField | undefined;
+    /** The value's first `count` number lanes, read once (`EngineOperand.numberList`). */
+    readonly numberList?: (count: number) => string | undefined;
     /** An object literal's field names, in source order. */
     readonly names?: readonly string[];
     readonly fail: (message: string) => never;
@@ -217,6 +221,12 @@ export type EngineArgument =
     | { readonly kind: "color4" }
     /** A typed array of `element` as the native `js::TypedArray` (`EngineOperand.typedArray`). */
     | { readonly kind: "typed-array"; readonly element: "f32" | "u32" }
+    /**
+     * A pixel buffer: the packaged asset's path the engine reach prepared
+     * (a scene module's producer generation baked), else a run-time
+     * Uint8Array as the native `js::U8Array`.
+     */
+    | { readonly kind: "pixels" }
     | {
           readonly kind: "options";
           readonly options: SpelledOptions;
@@ -1318,6 +1328,31 @@ export function uniformComponentsFromBag(
             `A ${count}-lane shader uniform value is spelled from an array literal of its lanes only.`,
         );
     return lanes.map((lane) => `static_cast<float>(${lane.cpp})`);
+}
+
+/**
+ * A uniform value of `components` lanes the run gives, as the native
+ * writer by name reads it (`shaderUniformByNameCpp`): a number, an array
+ * literal of its lanes, or a value read once as its number lanes.
+ */
+export function runtimeUniformValueCpp(
+    value: SpelledField,
+    components: number,
+): string {
+    if (components === 1)
+        return (
+            value.number?.() ??
+            value.fail("A one-lane shader uniform value is a number.")
+        );
+    const lanes = value.elements?.();
+    if (lanes)
+        return uniformLanesCpp(uniformComponentsFromBag(value, components));
+    return (
+        value.numberList?.(components) ??
+        value.fail(
+            `A ${components}-lane shader uniform value is a list of its lanes.`,
+        )
+    );
 }
 
 /** A literal list of numeric lanes, as the native uniform writers read one. */
@@ -2721,7 +2756,7 @@ export const ENGINE_OPERATIONS = operations({
         features: ["texture:pixels"],
         parameters: [
             handle("engine"),
-            { kind: "prepared" },
+            { kind: "pixels" },
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
             { kind: "prepared" },
@@ -2987,6 +3022,43 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [mesh, opacity]) =>
             `bbl::set_mesh_opacity(${engine}, ${mesh}, ${opacity})`,
+        synchronous: true,
+    },
+    /**
+     * src/material/pbr/set-emissive.ts: the linear-RGB emissive colour on
+     * the field the glTF emissiveFactor writes; its channels, where
+     * generation knows them, recorded on the scene-code PBR material
+     * (`recordScenePbrEmissive`), whose emissive extension detects them.
+     */
+    setPbrEmissive: {
+        features: ["material:emissive"],
+        parameters: [handle("material"), { kind: "color3" }],
+        required: 2,
+        spell: (engine, [material, color]) =>
+            `bbl::set_pbr_emissive(${engine}, ${material}, ${color})`,
+        synchronous: true,
+    },
+    setPbrClearCoat: pbrLayerOperation(
+        "bbl::set_pbr_clearcoat",
+        PBR_LAYER_SETTERS.setPbrClearCoat,
+    ),
+    setPbrIridescence: pbrLayerOperation(
+        "bbl::set_pbr_iridescence",
+        PBR_LAYER_SETTERS.setPbrIridescence,
+    ),
+    /**
+     * The target's spelling (`alphaToCoverageCpp`), which the engine reach
+     * prepares for the target it knows: a shader material's call here.
+     */
+    setAlphaToCoverage: {
+        features: [],
+        parameters: [
+            { kind: "prepared", anywhere: true },
+            { kind: "prepared", anywhere: true },
+        ],
+        required: 2,
+        spell: (engine, [material, enabled]) =>
+            alphaToCoverageCpp("shader", engine, material ?? "", enabled ?? ""),
         synchronous: true,
     },
     /** Its selection the node material's emitters (`selectedBlockEmitters`). */
@@ -3548,6 +3620,93 @@ export function recordSceneLight(
     if (light.lightKind && light.lightIdentity)
         records.addSceneLight(scene, light, light.lightKind);
     else records.addDynamicSceneLight();
+}
+
+/**
+ * The scene-code PBR material a setter stamps (`setPbrEmissive`): the row
+ * a value `createPbrMaterial` made, or a mesh one was assigned to, names;
+ * any other material refuses.
+ */
+export function scenePbrMaterialIndexOf(
+    material: Pick<Value, "scenePbrMaterialIndex">,
+    setter: string,
+    fail: (message: string) => never,
+): number {
+    return (
+        material.scenePbrMaterialIndex ??
+        fail(
+            `${setter} names no scene-code PBR material; only a value ` +
+                "createPbrMaterial produced, or a mesh one was assigned " +
+                "to, resolves which record to stamp.",
+        )
+    );
+}
+
+/**
+ * A PBR layer setter (`PBR_LAYER_SETTERS`): the material, then the
+ * arguments its options spell (`pbrLayerArguments`), which the engine
+ * reach prepares where the call records its material's layer.
+ */
+function pbrLayerOperation(
+    native: string,
+    setter: PbrLayerSetter,
+): EngineOperation {
+    return {
+        features: setter.features,
+        parameters: [handle("material"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [material, layer]) =>
+            `${native}(${engine}, ${material}, ${layer})`,
+        synchronous: true,
+    };
+}
+
+/**
+ * `setAlphaToCoverage`'s target (src/render/alpha-to-coverage.ts): the pin's
+ * target set is a WeakSet the pipeline owners consult when they build. A
+ * Standard or PBR material's membership is its record's flag, which the
+ * render plan copies onto each draw; a shader material's is its program's
+ * (`set_alpha_to_coverage`). A node material and any other refuse.
+ */
+export function alphaToCoverageTarget(
+    material: Pick<
+        Value,
+        | "shaderVariant"
+        | "nodeMaterialIndex"
+        | "standardMaterial"
+        | "scenePbrMaterialIndex"
+        | "assetPbrMaterial"
+    >,
+    fail: (message: string) => never,
+): "shader" | "record" {
+    if (material.shaderVariant) return "shader";
+    if (material.nodeMaterialIndex !== undefined)
+        fail("Alpha-to-coverage is not supported for NodeMaterial.");
+    if (!material.standardMaterial && !isPbrMaterialValue(material))
+        fail("setAlphaToCoverage reaches Standard, PBR and shader materials.");
+    return "record";
+}
+
+/**
+ * `setAlphaToCoverage` on a target: a material of the family
+ * `alphaToCoverageTarget` answers, a billboard system or a Sprite2D layer.
+ */
+export function alphaToCoverageCpp(
+    target: "shader" | "record" | "billboard" | "sprite-layer",
+    engine: string,
+    object: string,
+    enabled: string,
+): string {
+    switch (target) {
+        case "shader":
+            return `bbl::set_alpha_to_coverage(${engine}, ${object}, ${enabled})`;
+        case "record":
+            return `${recordAt(`${engine}.materials`, object)}.alpha_to_coverage = ${enabled}`;
+        case "billboard":
+            return `bbl::set_billboard_alpha_to_coverage(${engine}, ${object}, ${enabled})`;
+        case "sprite-layer":
+            return `bbl::set_sprite_2d_alpha_to_coverage(${engine}, ${object}, ${enabled})`;
+    }
 }
 
 /**

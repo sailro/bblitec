@@ -1,4 +1,5 @@
 import ts from "typescript";
+import type { PbrLayerSetter } from "../pbr-layer-setters.js";
 import { reachPhysicsViewerMaterialProgram } from "./physics-viewer-material.js";
 import {
     compileDdsEnvironmentBackgroundOptions,
@@ -20,16 +21,14 @@ import { compileGeometryTaskOptions } from "./intrinsics/geometry-task-options.j
 import { compileCopyTaskOptions } from "./intrinsics/copy-task-options.js";
 import {
     compileAnisotropyOptions,
-    compileClearCoatOptions,
-    compileIridescenceOptions,
     compileMetallicReflectanceOptions,
+    compilePbrLayerOptions,
     compilePbrMaterialOptions,
     compileSheenOptions,
     compileSubsurfaceOptions,
     type CompiledAnisotropyOptions,
-    type CompiledClearCoatOptions,
-    type CompiledIridescenceOptions,
     type CompiledMetallicReflectanceOptions,
+    type CompiledPbrLayerOptions,
     type CompiledPbrMaterialOptions,
     type CompiledSheenOptions,
     type CompiledSubsurfaceOptions,
@@ -185,16 +184,11 @@ export class IntrinsicOptions {
         return reachGridMaterial(this.context, call, options);
     }
 
-    public compileClearCoatOptions(
+    public compilePbrLayerOptions(
         expression: ts.Expression,
-    ): CompiledClearCoatOptions {
-        return compileClearCoatOptions(this.context, expression);
-    }
-
-    public compileIridescenceOptions(
-        expression: ts.Expression,
-    ): CompiledIridescenceOptions {
-        return compileIridescenceOptions(this.context, expression);
+        setter: PbrLayerSetter,
+    ): CompiledPbrLayerOptions {
+        return compilePbrLayerOptions(this.context, expression, setter);
     }
 
     public compileAnisotropyOptions(
