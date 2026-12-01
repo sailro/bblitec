@@ -1910,11 +1910,12 @@ function compileInvalidateRenderBundles(
     context.expectArgumentCount(call, 1, 1);
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));
-    context.reachFeature("mesh:render-bundle-invalidation", call);
-    context.reachFeature("renderer:scene", call);
+    const operation = ENGINE_OPERATIONS.invalidateRenderBundles;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp: `bbl::invalidate_render_bundles(${engine.cpp})`,
+        cpp: operation.spell(engine.cpp, [engine.cpp]),
     };
 }
 

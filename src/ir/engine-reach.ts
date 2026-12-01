@@ -2528,6 +2528,13 @@ export function engineReach(
                 });
                 return undefined;
             }
+            case "markMaterialUboDirty":
+                if (materialArraysMayChange())
+                    return refuse(
+                        call.node,
+                        "markMaterialUboDirty where a material field holds an array the program may change, which the pin re-reads there, is not reached yet.",
+                    );
+                return undefined;
             // Composition decorates the meshes a call can reach; one the
             // reach does not name can be any.
             case "setMeshOpacity": {
@@ -5226,6 +5233,31 @@ export function engineReach(
         const value = initializer && generationValue(initializer);
         return isGenerationList(value) ? value : undefined;
     };
+    let materialArrays: boolean | undefined;
+    /**
+     * Whether a material field takes an array the program may still hold:
+     * a store of an array-like value, or `setPbrEmissive`'s colour, that
+     * is not a fresh array literal. The pin keeps the array, so a write to
+     * it shows at `markMaterialUboDirty`.
+     */
+    const materialArraysMayChange = (): boolean =>
+        (materialArrays ??= program.functions.some((fn) => {
+            let held = false;
+            walkFunction(fn, (expression) => {
+                const value =
+                    expression.kind === "assign" &&
+                    expression.target.kind === "property" &&
+                    pinnedHandleKind(expression.target.object.type) ===
+                        "material" &&
+                    checker.isArrayLikeType(expression.value.type)
+                        ? expression.value
+                        : engineCallName(expression) === "setPbrEmissive"
+                          ? argument(expression, 1)
+                          : undefined;
+                if (value && unview(value).kind !== "array") held = true;
+            });
+            return held;
+        }));
     let stored: Set<IrLocal> | undefined;
     /** The locals a store of the program reaches through (`localsStoredThrough`). */
     const storedThrough = (): ReadonlySet<IrLocal> =>

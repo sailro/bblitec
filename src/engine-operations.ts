@@ -3356,6 +3356,28 @@ export const ENGINE_OPERATIONS = operations({
         result: "material",
         synchronous: true,
     },
+    /**
+     * Re-uploads the material's UBO; the engine reach refuses it where a
+     * material field holds an array the program may change, which the pin
+     * re-reads there (the entry compiler re-writes those fields first).
+     */
+    markMaterialUboDirty: {
+        features: ["material:ubo-dirty"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::mark_material_ubo_dirty(${engine}, ${material})`,
+        synchronous: true,
+    },
+    /** Moves the visibility epoch and every registered scene's renderable version. */
+    invalidateRenderBundles: {
+        features: ["mesh:render-bundle-invalidation", "renderer:scene"],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: (_engine, [engine]) =>
+            `bbl::invalidate_render_bundles(${engine})`,
+        synchronous: true,
+    },
     setShaderUniform: shaderUniformWrite(),
     setShaderFloat: shaderUniformWrite(),
     setShaderVector3: shaderUniformWrite(),

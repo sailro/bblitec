@@ -1075,7 +1075,9 @@ function compileMarkMaterialUboDirty(
     context.expectKind(material, "material", argumentAt(call, 0));
     const engine = context.requireEngine(material, call);
     // Defined beside the material views (`material_views.cpp`).
-    context.reachFeature("material:ubo-dirty", call);
+    const operation = ENGINE_OPERATIONS.markMaterialUboDirty;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     for (const [field, value] of material.materialUboArrayFields ?? []) {
         context.emit({
             kind: "expression",
@@ -1084,7 +1086,7 @@ function compileMarkMaterialUboDirty(
     }
     return {
         kind: "void",
-        cpp: `bbl::mark_material_ubo_dirty(` + `${engine}, ${material.cpp})`,
+        cpp: operation.spell(engine, [material.cpp]),
     };
 }
 

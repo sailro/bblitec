@@ -1027,6 +1027,49 @@ main().catch(console.error);
     );
 });
 
+test("marks a material's UBO dirty unless a field holds an array the program may change", () => {
+    const source = (
+        color: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, createStandardMaterial, invalidateRenderBundles, markMaterialUboDirty, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createStandardMaterial();
+    const tint: [number, number, number] = [0.2, 0.4, 0.6];
+    material.emissiveColor = ${color};
+    const sphere = createSphere(engine);
+    sphere.material = material;
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+    tint[0] = 1;
+    markMaterialUboDirty(material);
+    invalidateRenderBundles(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("[0, 0, 0]"), {
+        fileName: "ubo-dirty.ts",
+    });
+    assert.ok(
+        cpp.includes("bbl::mark_material_ubo_dirty(") &&
+            cpp.includes("bbl::invalidate_render_bundles("),
+        cpp,
+    );
+    // The pin re-reads the held array there: refused, never stale.
+    assert.throws(
+        () =>
+            compileIrSource(source("tint"), { fileName: "ubo-dirty-held.ts" }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail.startsWith(
+                "markMaterialUboDirty where a material field",
+            ),
+    );
+});
+
 test("names a shader material whose name generation does not know by its position", () => {
     const source = `import {
     addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
