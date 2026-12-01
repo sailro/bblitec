@@ -19,7 +19,10 @@ import {
 import { isStringValue, type Value } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
 import { pinnedHandleKind } from "../data-types.js";
-import { alphaToCoverageCpp } from "../../engine-operations.js";
+import {
+    alphaToCoverageCpp,
+    ENGINE_OPERATIONS,
+} from "../../engine-operations.js";
 import {
     snakeCase,
     stringLiteral as cppStringLiteral,
@@ -338,7 +341,10 @@ export function compileTextIntrinsic(
             kind: "void",
             cpp: color
                 ? `bbl::update_default_text_data(${retained.cpp}, ${color.content}, ${color.color})`
-                : `bbl::update_default_text_data(${retained.cpp}, ${text.cpp})`,
+                : ENGINE_OPERATIONS.updateDefaultTextData.spell("", [
+                      retained.cpp,
+                      text.cpp,
+                  ]),
         };
     }
     if (

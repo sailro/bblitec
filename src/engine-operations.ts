@@ -7112,6 +7112,27 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::enable_flow_graph_pointer_picking(${scene})`,
         synchronous: true,
     },
+    /**
+     * A text data's new text, laid out at run time: the engine reach makes
+     * every text data live (`promoteLiveTextData`). Its colour form is
+     * not spelled yet.
+     */
+    updateDefaultTextData: {
+        features: ["text:layout"],
+        parameters: [
+            handle("text-data"),
+            {
+                kind: "bag",
+                spell: (text) =>
+                    text.text?.() ??
+                    text.fail("updateDefaultTextData's text is a string here."),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [data, text]) =>
+            `bbl::update_default_text_data(${data}, ${text})`,
+        synchronous: true,
+    },
     /** A plain value: null, or the hit's record (`BILLBOARD_SPRITE_HIT`). */
     pickBillboardSprite: {
         features: ["picking:gpu", "picking:billboard"],

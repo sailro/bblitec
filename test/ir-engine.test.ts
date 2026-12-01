@@ -8208,7 +8208,7 @@ main().catch(console.error);
 test("shapes default text data at generation and attaches its renderable, a pipeline change after the attachment refused", () => {
     const source = (
         after: string,
-    ) => `import { addTextRenderableToScene, createArcRotateCamera, createDefaultTextData, createEngine, createSceneContext, createTextRenderable, loadFont, registerScene, setAlphaToCoverage, startEngine } from "babylon-lite";
+    ) => `import { addTextRenderableToScene, createArcRotateCamera, createDefaultTextData, createEngine, createSceneContext, createTextRenderable, loadFont, registerScene, setAlphaToCoverage, startEngine, updateDefaultTextData } from "babylon-lite";
 const COLOR: readonly [number, number, number, number] = [1, 0.5, 0.25, 1];
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -8250,6 +8250,16 @@ main().catch(console.error);
         () => compile("setAlphaToCoverage(text, false);", "text-late.ts"),
         /Text pipeline\/order changes require definite initialization before text attachment/,
     );
+    // A text update lays the text out at run time: the data is live.
+    const updated = compile(
+        "updateDefaultTextData(data, String(Math.random()));",
+        "text-update.ts",
+    );
+    assert.match(
+        updated.cpp,
+        /bbl::update_default_text_data\(\w+(?:->ref\("data"\))?, /,
+    );
+    assert.ok(updated.manifest.features.includes("text:layout"));
 });
 test("stores the scene camera where its value is read and sets a text renderable's transform records", () => {
     const { cpp } = compileIrSource(

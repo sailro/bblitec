@@ -613,7 +613,14 @@ export function resolveBundledAsset(
     // absolute path. On POSIX its leading slash also resembles a public URL.
     if (isAbsolute(source) && sourceExists(source)) return source;
     const deployed = deploymentAssetSource(source, deployment);
-    if (deployed !== undefined) return deployed;
+    // The pinned lab's public directory is committed in part: a file it
+    // lacks resolves as the pinned public files do without a directory.
+    if (
+        deployed !== undefined &&
+        (sourceExists(deployed) ||
+            deployment.publicUrl !== pinnedLabPublicUrl())
+    )
+        return deployed;
     if (source === "/brdf-lut.png") {
         const pin = readUpstreamPin();
         return `https://raw.githubusercontent.com/BabylonJS/Babylon-Lite/${pin.sourceVersion}/packages/babylon-lite/assets/brdf-lut.png`;
