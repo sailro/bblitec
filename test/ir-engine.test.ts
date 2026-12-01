@@ -3141,6 +3141,49 @@ main().catch(console.error);
     );
 });
 
+test("spells a metallic reflectance colour's lanes the run gives as the entry compiler's colour", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, setPbrMetallicReflectance, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const texture = createSolidTexture2D(engine, 1, 1, 1, 1);
+    const red = Math.pow(255 / 255, 2.2);
+    const blue = Math.pow(250 / 255, 2.2) * Math.random();
+    const mat = createPbrMaterial({});
+    setPbrMetallicReflectance(mat, { color: [red, 0.9, blue], texture });
+    const box = createBox(engine, 1);
+    box.material = mat;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "runtime-reflectance-color.ts" },
+    );
+    // Each lane converted from the form it is held in, a float.
+    assert.match(
+        cpp,
+        /bbl::set_pbr_metallic_reflectance\([^;]*bbl::Color3\{static_cast<float>\(l\d+_red\), static_cast<float>\(0\.9\), static_cast<float>\(l\d+_blue\)\}/,
+    );
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/reflectance-color");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
 test("splits a material helper per call site where a setter in it takes what each call passes", () => {
     const { manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, loadTexture2D, registerScene, setPbrMetallicReflectance, startEngine } from "babylon-lite";

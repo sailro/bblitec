@@ -2245,6 +2245,25 @@ export function spelledBoolean(field: SpelledField, what: string): string {
 }
 
 /** A literal list of numeric lanes, as the native uniform writers read one. */
+/**
+ * A colour's three lanes the run gives, each a float, as the entry
+ * compiler's `compileColor3` spells them: an array literal's elements,
+ * each converted from the form it is held in, or a value's own three
+ * number lanes; `fail` for another.
+ */
+export function runtimeColor3Lanes(
+    color: SpelledField,
+    fail: () => never,
+): string[] {
+    const elements = color.elements?.();
+    const lanes = elements
+        ? elements.length === 3
+            ? elements.map((lane) => lane.number?.() ?? fail())
+            : fail()
+        : (color.lanes?.(3) ?? fail());
+    return lanes.map((lane) => `static_cast<float>(${lane})`);
+}
+
 export function uniformLanesCpp(lanes: readonly string[]): string {
     return `std::array<double, ${lanes.length}>{${lanes.join(", ")}}`;
 }

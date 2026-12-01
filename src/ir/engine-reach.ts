@@ -113,6 +113,7 @@ import {
     shaderStoredTextureCpp,
     shaderUniformSlotWriteCpp,
     shaderUniformByNameCpp,
+    runtimeColor3Lanes,
     runtimeUniformValueCpp,
     uniformComponentsFromBag,
     shaderMaterialCreationCpp,
@@ -3536,15 +3537,14 @@ export function engineReach(
                         ? undefined
                         : knownColor
                           ? `bbl::Color3{${knownColor.map(floatLiteral).join(", ")}}`
-                          : `bbl::Color3{${(
-                                field("color").lanes?.(3) ??
-                                refuse(
-                                    colorValue.node,
-                                    PBR_METALLIC_REFLECTANCE.colorRefusal,
-                                )
-                            )
-                                .map((lane) => `static_cast<float>(${lane})`)
-                                .join(", ")}}`;
+                          : `bbl::Color3{${runtimeColor3Lanes(
+                                field("color"),
+                                () =>
+                                    refuse(
+                                        colorValue.node,
+                                        PBR_METALLIC_REFLECTANCE.colorRefusal,
+                                    ),
+                            ).join(", ")}}`;
                     return PBR_METALLIC_REFLECTANCE.spell(
                         engine,
                         at(0).cpp,
