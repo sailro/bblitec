@@ -3360,6 +3360,114 @@ main().catch(console.error);
             ),
         /without a canvas ready gate, is not reached yet/,
     );
+    // Writing the gate through a canvas parameter defers the capture to it.
+    const gated = compileIrSource(
+        source(
+            "await new Promise<void>((resolve) => setTimeout(resolve, 1)); ready(canvas);",
+        ).replace(
+            "async function main",
+            'function ready(target: HTMLCanvasElement): void {\n    target.dataset.ready = "true";\n}\nasync function main',
+        ),
+        { fileName: "gated.ts" },
+    ).cpp;
+    assert.match(gated, /bbl::pal::window_defer_capture_until_canvas_ready\(\);/);
+});
+
+test("settles an entry wrapper the page canvas's presence guards", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+export async function scene(canvas: HTMLCanvasElement): Promise<void> {
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+if (canvas) {
+    void scene(canvas);
+}
+`,
+        { fileName: "guarded.ts" },
+    );
+    // A plain engine program: no window realm keeps the wrapper asynchronous.
+    assert.doesNotMatch(cpp, /run_window_application|start_realm_engine/);
+    assert.match(cpp, /bbl::create_engine\(/);
+});
+
+test("settles async helpers an awaited Promise.all runs in order, as the entry compiler's ordered setup input", () => {
+    const source = (extra: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { AssetContainer, EngineContext } from "babylon-lite";
+async function load(engine: EngineContext, url: string): Promise<AssetContainer> {
+    return await loadGltf(engine, url);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const [a, b] = await Promise.all([load(engine, "https://example.com/a.gltf"), load(engine, "https://example.com/b.gltf")]);
+${extra}
+    addToScene(scene, a);
+    addToScene(scene, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const document = new TextEncoder().encode(
+        JSON.stringify({ asset: { version: "2.0" }, scenes: [{ nodes: [] }] }),
+    );
+    const compile = (extra: string) =>
+        compileIrSource(source(extra), {
+            fileName: "all.ts",
+            readAssetBytes: () => document,
+        }).cpp;
+    const cpp = compile("");
+    // The helpers run in order to completion: no realm, no promise.
+    assert.doesNotMatch(cpp, /run_window_application|promise/i);
+    assert.equal([...cpp.matchAll(/\bf\d+_load\(\w+, /g)].length, 2, cpp);
+    // A helper also called without awaiting it stays asynchronous, keeping
+    // a window realm without a ready gate: refused.
+    assert.throws(
+        () => compile('    void load(engine, "https://example.com/c.gltf");'),
+        /without a canvas ready gate, is not reached yet/,
+    );
+});
+
+test("reads a loaded container's meshes through getContainerMeshes as its asset's mesh collection", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, getContainerMeshes, loadGltf, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const kitchen = await loadGltf(engine, "https://example.com/kitchen.gltf");
+    const material = createPbrMaterial({ metallicFactor: 0 });
+    for (const mesh of getContainerMeshes(kitchen)) {
+        mesh.material = material;
+    }
+    addToScene(scene, kitchen);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: "container-meshes.ts",
+            readAssetBytes: () =>
+                new TextEncoder().encode(
+                    JSON.stringify({
+                        asset: { version: "2.0" },
+                        scenes: [{ nodes: [] }],
+                    }),
+                ),
+        },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::engine_array\(bbl::handle_at\(\w+\.assets, \w+\)\.meshes\)/,
+    );
+    assert.match(cpp, /bbl::set_mesh_material\(\w+, \w+, \w+\);/);
 });
 
 test("stores a processed area-light image as a rect area light's emission", () => {

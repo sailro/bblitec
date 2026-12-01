@@ -2275,6 +2275,19 @@ export function engineReach(
                         : {}),
                 };
             }
+            // A loaded container's meshes, a run-time list: each a mesh of
+            // its asset, which no walk of the program proves whole.
+            case "getContainerMeshes": {
+                const [container] = args;
+                const walk =
+                    container?.kind === "asset"
+                        ? containerWalk(container)
+                        : undefined;
+                return {
+                    kind: "runtime-meshes",
+                    ...(walk ? { walk } : {}),
+                };
+            }
             case "loadBabylon": {
                 const { value, url } = knownString(call, 1, name);
                 const options = argument(call, 2);

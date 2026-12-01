@@ -43,6 +43,7 @@ import {
     rectAreaLightDefaultIntensity,
 } from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
+import { handleCollectionLocation } from "./compiler/properties.js";
 import { splatContainerByLoader } from "./compiler/assets.js";
 import { PARTICLE_REGISTRATION_FEATURES } from "./compiler/intrinsics/particle.js";
 import { isPbrMaterialValue } from "./compiler/values/model.js";
@@ -4232,6 +4233,20 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, path]) =>
             gltfLoadCpp(engine ?? "", path ?? "", false),
         result: "asset",
+        synchronous: true,
+    },
+    /**
+     * `getContainerMeshes(container)` of a loaded container: its asset's
+     * mesh collection, which the loader filled in the walk's order (the
+     * entry compiler's `assetMeshCollection`), as the program's array.
+     */
+    getContainerMeshes: {
+        features: [],
+        parameters: [handle("asset")],
+        required: 1,
+        spell: (engine, [asset]) =>
+            `bbl::ir::engine_array(${handleCollectionLocation("asset", "meshes", asset ?? "", engine)!})`,
+        value: true,
         synchronous: true,
     },
     /**
