@@ -166,6 +166,9 @@ import {
     standardEmissiveTexture,
     processedAreaLightImageCpp,
     PROPERTY_GROUP_OPERATIONS,
+    ANIMATION_ADDITIVE,
+    gltfAnimationGroupOnly,
+    POLYHEDRON,
     ANIMATION_GROUP_MASK_FEATURE,
     animationMaskInclude,
     animationFadeTargetCpp,
@@ -306,7 +309,7 @@ import {
 import {
     FRAME_GRAPH_TRANSMISSION,
     frameGraphTransmissionStore,
-    GLTF_GROUP_SPEED_RATIO_FEATURES,
+    gltfGroupFieldStore,
     materialFieldHolds,
     materialValueFamily,
     recordMaterialDraw,
@@ -4225,6 +4228,111 @@ function reachOnce(
                         `${name} in a program with property animation groups is not reached yet.`,
                     );
                 return undefined;
+            // A polyhedron's table row by the type generation knows, its
+            // sizes and flatness spelled at run time (`POLYHEDRON`).
+            case "createPolyhedron": {
+                const options = argument(call, 1);
+                const fields = options && unview(options);
+                if (
+                    options &&
+                    (fields?.kind !== "object" ||
+                        fields.layout.fields.some(
+                            (field) =>
+                                !POLYHEDRON.options.some(
+                                    (option) => option === field.name,
+                                ),
+                        ))
+                )
+                    return refuse(options.node, POLYHEDRON.optionsRefusal);
+                const typeField =
+                    fields?.kind === "object"
+                        ? objectField(fields, "type")
+                        : undefined;
+                const type = typeField && generationValue(typeField);
+                if (typeField && typeof type !== "number")
+                    return refuse(typeField.node, POLYHEDRON.typeRefusal);
+                preparedCalls.set(call, (engine, [, spelled]) =>
+                    POLYHEDRON.cpp(
+                        engine,
+                        typeof type === "number" ? type : undefined,
+                        (name) => {
+                            const field = spelled?.field?.(name);
+                            if (!field) return undefined;
+                            return (
+                                (name === "flat"
+                                    ? field.boolean?.()
+                                    : field.number?.()) ??
+                                field.fail(
+                                    `createPolyhedron's ${name} is not held as a ${name === "flat" ? "boolean" : "number"} here.`,
+                                )
+                            );
+                        },
+                    ),
+                );
+                return {
+                    kind: "mesh",
+                    sceneMeshIndex: sceneManifest.recordSceneMesh("from-data", {
+                        hasUv2: false,
+                        hasTangents: false,
+                        hasColors: false,
+                    }),
+                };
+            }
+            // A glTF group's additive reference, resolved here as the
+            // entry compiler resolves it (`ANIMATION_ADDITIVE`).
+            case "setAnimationAdditive": {
+                if (args[0]?.kind === "property-animation-group")
+                    return refuse(call.node, gltfAnimationGroupOnly(name));
+                if (propertyGroups)
+                    refuse(
+                        call.node,
+                        `${name} in a program with property animation groups is not reached yet.`,
+                    );
+                const options = argument(call, 1);
+                const fields = options && unview(options);
+                if (
+                    options &&
+                    (fields?.kind !== "object" ||
+                        fields.layout.fields.some(
+                            (field) =>
+                                !ANIMATION_ADDITIVE.options.some(
+                                    (option) => option === field.name,
+                                ),
+                        ))
+                )
+                    return refuse(options.node, ANIMATION_ADDITIVE.optionsRefusal);
+                const time =
+                    fields?.kind === "object"
+                        ? objectField(fields, "referenceTime")
+                        : undefined;
+                const frame =
+                    fields?.kind === "object"
+                        ? objectField(fields, "referenceFrame")
+                        : undefined;
+                if (time && frame)
+                    refuse((fields ?? call).node, ANIMATION_ADDITIVE.bothRefusal);
+                const selected = time ?? frame;
+                const reference = selected ? generationValue(selected) : 0;
+                if (typeof reference !== "number")
+                    return refuse(
+                        (selected ?? call).node,
+                        ANIMATION_ADDITIVE.unknownRefusal,
+                    );
+                const invalid = ANIMATION_ADDITIVE.invalid(reference);
+                if (invalid) refuse((selected ?? call).node, invalid);
+                preparedCalls.set(call, (engine, [group]) =>
+                    ANIMATION_ADDITIVE.cpp(
+                        engine,
+                        group?.cpp ??
+                            refuse(call.node, `${name} takes its group.`),
+                        {
+                            time: time !== undefined,
+                            cpp: doubleLiteral(reference),
+                        },
+                    ),
+                );
+                return undefined;
+            }
             // A mesh from its streams: the optional ones present decide its
             // scene mesh profile, as the entry compiler records it.
             case "createMeshFromData": {
@@ -9313,7 +9421,8 @@ function reachOnce(
     /** The calls whose results nothing reads: a statement's, or its await's. */
     const discardedCalls = new Set<IrExpression>();
     const referenced = new Set<IrFunction>();
-    const speedRatioStores: (IrExpression & { kind: "assign" })[] = [];
+    /** The stores to a glTF group's field (`gltfGroupFieldStore`). */
+    const groupFieldStores: (IrExpression & { kind: "assign" })[] = [];
     /** The calls and stores that may change a scene node's `children` list (`childrenMutation`), and the locals holding one. */
     const childrenWrites: IrExpression[] = [];
     const childrenAliases = new Map<IrLocal, IrExpression>();
@@ -9329,11 +9438,11 @@ function reachOnce(
                 if (
                     expression.kind === "assign" &&
                     expression.target.kind === "property" &&
-                    expression.target.name === "speedRatio" &&
+                    gltfGroupFieldStore(expression.target.name) &&
                     pinnedHandleKind(expression.target.object.type) ===
                         "animation-group"
                 )
-                    speedRatioStores.push(expression);
+                    groupFieldStores.push(expression);
                 if (
                     expression.kind === "call" ||
                     expression.kind === "assign" ||
@@ -9436,28 +9545,6 @@ function reachOnce(
         calledDirectly.add(fn);
         callSites.set(fn, sites);
     }
-    // A glTF group's speed ratio, wherever it is stored (the writer runs
-    // at run time): a property group's is its manager's, which the reach
-    // does not tell apart by its pinned type.
-    for (const stored of speedRatioStores)
-        refusalUnit(
-            undefined,
-            () => {
-                if (stored.operator !== undefined)
-                    refuse(
-                        stored.node,
-                        "Compound assignment is not supported for speedRatio.",
-                    );
-                if (propertyGroups)
-                    refuse(
-                        stored.node,
-                        "speedRatio in a program with property animation groups is not reached yet.",
-                    );
-                for (const feature of GLTF_GROUP_SPEED_RATIO_FEATURES)
-                    reachFeature(feature, stored.node);
-            },
-            () => undefined,
-        );
     /** Whether the program calls `fn` at one site, and takes it as a value nowhere. */
     const calledOnce = (fn: IrFunction): boolean =>
         callers.get(fn)?.length === 1 && !referenced.has(fn);
@@ -9506,6 +9593,33 @@ function reachOnce(
         deferred.delete(next);
         reachUnorderedFunction(next);
     }
+    // A glTF group's field, wherever it is stored (the writer runs at run
+    // time). A group run order bound to a property one is its manager's,
+    // which emission spells; another the reach does not tell apart from a
+    // property group by its pinned type, where the program has those.
+    for (const stored of groupFieldStores)
+        refusalUnit(
+            undefined,
+            () => {
+                if (stored.target.kind !== "property") return;
+                const { name, object } = stored.target;
+                if (boundValue(object)?.kind === "property-animation-group")
+                    return;
+                if (stored.operator !== undefined)
+                    refuse(
+                        stored.node,
+                        `Compound assignment is not supported for ${name}.`,
+                    );
+                if (propertyGroups)
+                    refuse(
+                        stored.node,
+                        `${name} in a program with property animation groups is not reached yet.`,
+                    );
+                for (const feature of gltfGroupFieldStore(name)?.features ?? [])
+                    reachFeature(feature, stored.node);
+            },
+            () => undefined,
+        );
 
     // A created <style> element's text is its sheet, lowered at generation
     // as the entry compiler lowers it (`UiStyleLowering`): the element held

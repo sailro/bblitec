@@ -36,6 +36,8 @@ import {
     IR_GLOBAL_FUNCTIONS,
     IR_GLOBAL_VALUES,
     IR_INTRINSICS,
+    eventParameterUse,
+    servedEventMethodCalls,
     regexpLiteralCpp,
     type Held,
     type IntrinsicConstant,
@@ -201,6 +203,31 @@ function strictCode(declaration: ts.Node): boolean {
             return true;
     }
     return false;
+}
+
+/** Whether a link of an optional chain, or one before it, is `?.`: where the chain may stop. */
+function chainStops(link: IrExpression): boolean {
+    switch (link.kind) {
+        case "view":
+            return chainStops(link.value);
+        case "property":
+        case "element":
+        case "private":
+            return link.optional || chainStops(link.object);
+        case "call":
+            return (
+                link.optional ||
+                ((link.callee.kind === "method" ||
+                    link.callee.kind === "private" ||
+                    link.callee.kind === "keyed-method" ||
+                    link.callee.kind === "intrinsic") &&
+                    (link.callee.optional ||
+                        (link.callee.receiver !== undefined &&
+                            chainStops(link.callee.receiver))))
+            );
+        default:
+            return false;
+    }
 }
 
 /** The engine object a value held as `kind` is the handle of, if it is one. */
@@ -1661,28 +1688,26 @@ class ProgramEmitter {
         )
             return undefined;
         const vector = value.callee.receiver;
-        const object = this.engineOperand(vector.object, scope);
-        const [only] = value.arguments;
-        if (!only?.spread || value.arguments.length !== 1)
-            return this.engine(value.node, scope).vectorSet(
-                object,
-                vector.name,
-                value.arguments.map((argument) => {
-                    if (argument.spread)
-                        refuseEngine(
-                            argument.value.node,
-                            "A spread argument of an engine vector's set beside others is not spelled.",
-                        );
-                    return this.engineOperand(argument.value, scope);
-                }),
-                value.node,
-            );
-        // One array value spread: bound once, then read lane by lane.
+        // A receiver that runs code bound once before the writes (a mesh's
+        // lane writes it, then marks it dirty); the operands follow it, in
+        // order, in the vector's braced initializer.
         const bindings: EngineBinding[] = [];
+        const object = this.engineOperand(vector.object, scope, bindings, true);
+        const [only] = value.arguments;
         const statements = this.engine(value.node, scope).vectorSet(
             object,
             vector.name,
-            { spread: this.engineOperand(only.value, scope, bindings) },
+            only?.spread && value.arguments.length === 1
+                ? // One array value spread: bound once, then read lane by lane.
+                  { spread: this.engineOperand(only.value, scope, bindings) }
+                : value.arguments.map((argument) => {
+                      if (argument.spread)
+                          refuseEngine(
+                              argument.value.node,
+                              "A spread argument of an engine vector's set beside others is not spelled.",
+                          );
+                      return this.engineOperand(argument.value, scope);
+                  }),
             value.node,
         );
         return [
@@ -5051,6 +5076,14 @@ class ProgramEmitter {
                     );
                     return as({ cpp: retagged.cpp, held: retagged.held });
                 }
+                // An engine object's property no `?.` stops before
+                // (`container.animationGroups?.find(...)`): the engine's read.
+                if (
+                    !link.optional &&
+                    !chainStops(link.object) &&
+                    this.engineTypeOf(link.object)
+                )
+                    return as(this.spell(link, scope));
                 this.dynamicReceiver(link.object, "An optional read", node);
                 return as(
                     this.propertyRead(
@@ -5262,8 +5295,15 @@ class ProgramEmitter {
             styleAttribute: () =>
                 this.engineProgram &&
                 this.engine(node, scope).styleAttribute(node),
+            servedEventMethod: () =>
+                (this.servedEventCalls ??= servedEventMethodCalls(
+                    this.program.functions,
+                    callbackFunction,
+                )).has(node),
         };
     }
+    /** The event method calls a reading listener's record serves (`servedEventMethodCalls`), made once. */
+    private servedEventCalls: Set<ts.Node> | undefined;
 
     /**
      * A timer of an engine program: on the engine's queues, as the entry
@@ -5430,6 +5470,10 @@ class ProgramEmitter {
         ): IntrinsicOperand => {
             const closure = argument && unview(argument.value);
             const called = argument && callbackFunction(argument.value);
+            const eventUse =
+                called?.parameters.length === 1
+                    ? eventParameterUse(called, this.program.functions)
+                    : undefined;
             const known = argument
                 ? generationValue(argument.value)
                 : UNKNOWN_AT_GENERATION;
@@ -5449,6 +5493,7 @@ class ProgramEmitter {
                 ...(called
                     ? { functionParameters: called.parameters.length }
                     : {}),
+                ...(eventUse ? { eventUse } : {}),
             };
         };
         return this.sequenced(

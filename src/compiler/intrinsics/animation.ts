@@ -3,8 +3,13 @@ import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { argumentAt } from "../syntax.js";
 import {
+    ANIMATION_ADDITIVE,
+    ANIMATION_MANAGER_OPTIONS,
     animationFadeTargetCpp,
+    animationManagerCpp,
+    animationManagerFields,
     animationMaskInclude,
+    gltfAnimationGroupOnly,
     crossFadeAnimationGroupsCpp,
     ENGINE_OPERATIONS,
     gltfGoToFrameCpp,
@@ -85,10 +90,7 @@ export function requireGltfGroupSource(
     operation: string,
 ): void {
     if (group.animationGroupSource !== "property") return;
-    context.fail(
-        node,
-        `${operation} is lowered for a glTF animation group; a property animation group is driven by its manager.`,
-    );
+    context.fail(node, gltfAnimationGroupOnly(operation));
 }
 
 /** Bind a manager to its first reached engine and reject later crossings. */
@@ -125,15 +127,15 @@ export function compileAnimationIntrinsic(
             if (!optionsExpression) {
                 return {
                     kind: "animation-manager",
-                    cpp: ENGINE_OPERATIONS.createAnimationManager.spell("", []),
+                    cpp: animationManagerCpp(),
                 };
             }
             const options = context.expectObjectLiteral(optionsExpression);
             validateObjectProperties(
                 context,
                 options,
-                ["engine", "fixedDeltaMs", "onUpdate"],
-                "Animation manager options support engine, fixedDeltaMs and onUpdate.",
+                ANIMATION_MANAGER_OPTIONS.names,
+                ANIMATION_MANAGER_OPTIONS.refusal,
             );
             const engineExpression = context.objectProperty(options, "engine");
             let engineCpp: string | undefined;
@@ -153,22 +155,22 @@ export function compileAnimationIntrinsic(
             // Capturing a Canvas2D callback establishes its platform owner
             // before the callback's retained captures are compiled.
             if (onUpdate) engineCpp ??= context.requirePresentationHost(call);
-            // A designated list names every member without a default
-            // initializer once it names any.
-            const fields: string[] = [];
-            if (fixedDelta)
-                fields.push(
-                    `.fixed_delta_ms = ${context.compileNumber(fixedDelta, "double")}`,
-                );
-            if (fixedDelta || onUpdate)
-                fields.push(
-                    `.on_update = ${onUpdate ? context.callbacks.compileFrameCallback(onUpdate, "timestamp", true) : "{}"}`,
-                    `.source_engine_present = ${onUpdate && !engineExpression ? "false" : "std::nullopt"}`,
-                );
-            const nativeOptions = `bbl::PropertyAnimationManagerOptions{${fields.join(", ")}}`;
+            const fields = animationManagerFields(
+                fixedDelta && context.compileNumber(fixedDelta, "double"),
+                onUpdate &&
+                    context.callbacks.compileFrameCallback(
+                        onUpdate,
+                        "timestamp",
+                        true,
+                    ),
+                engineExpression !== undefined,
+            );
             return {
                 kind: "animation-manager",
-                cpp: `bbl::create_animation_manager(${engineCpp ? `${engineCpp}, ` : ""}${nativeOptions})`,
+                cpp: animationManagerCpp({
+                    ...(engineCpp ? { engine: engineCpp } : {}),
+                    fields,
+                }),
                 ...(engineCpp ? { engineCpp } : {}),
             };
         }
@@ -188,13 +190,15 @@ export function compileAnimationIntrinsic(
                 argumentAt(call, 1),
             );
             associateManagerEngine(context, manager, groups.engineCpp, call);
-            context.reachFeature("animation:managed-groups", call);
-            context.reachFeature("animation:gltf-groups", call);
+            const operation = ENGINE_OPERATIONS.addAnimationGroups;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::add_animation_groups(${manager.cpp}, ` +
-                    `${groups.engineCpp}, ${groups.cpp})`,
+                cpp: operation.spell(groups.engineCpp, [
+                    manager.cpp,
+                    groups.cpp,
+                ]),
             };
         }
 
@@ -415,16 +419,7 @@ export function compileAnimationIntrinsic(
         }
 
         case "setAnimationAdditive": {
-            // src/animation/weighted-gltf-mixer.ts: the group gains its
-            // additive reference (`group._additive = { referenceTime }`)
-            // and, when a manager already owns it, blending is enabled on
-            // that owner - both emitted at the call site. The options
-            // resolve at generation exactly where the pin resolves them:
-            // the mutual exclusion and the finite/non-negative reference
-            // refuse here as the pin throws, and the frame-to-time
-            // conversion stays in the generated body beside the pinned
-            // frame rate it divides by, the way `go_to_frame` already
-            // carries it.
+            // `ANIMATION_ADDITIVE`: the reference resolves at generation.
             context.expectArgumentCount(call, 1, 2);
             const group = context.compileValue(argumentAt(call, 0));
             context.expectKind(group, "animation-group", argumentAt(call, 0));
@@ -434,31 +429,24 @@ export function compileAnimationIntrinsic(
                 argumentAt(call, 0),
                 "setAnimationAdditive",
             );
-            context.reachFeature("animation:gltf-groups", call);
-            context.reachFeature("animation:gltf-additive", call);
-            // The pin's setter reaches the mixer module and, through the
-            // owner, the manager machinery - reaching the intrinsic
-            // composes both, the way `enableAnimationBlending` does.
-            context.reachFeature("animation:gltf-blending", call);
-            context.reachFeature("animation:managed-groups", call);
+            for (const feature of ANIMATION_ADDITIVE.features)
+                context.reachFeature(feature, call);
             const engine = context.requireEngine(group, argumentAt(call, 0));
             const optionsExpression = call.arguments[1];
-            if (!optionsExpression) {
-                // `(options?.referenceFrame ?? 0)`: no options means
-                // frame zero.
+            if (!optionsExpression)
                 return {
                     kind: "void",
-                    cpp:
-                        `bbl::set_animation_additive_from_frame(` +
-                        `${engine}, ${group.cpp}, 0.0)`,
+                    cpp: ANIMATION_ADDITIVE.cpp(engine, group.cpp, {
+                        time: false,
+                        cpp: "0.0",
+                    }),
                 };
-            }
             const options = context.expectObjectLiteral(optionsExpression);
             validateObjectProperties(
                 context,
                 options,
-                ["referenceFrame", "referenceTime"],
-                "Additive animation options support referenceFrame and referenceTime.",
+                ANIMATION_ADDITIVE.options,
+                ANIMATION_ADDITIVE.optionsRefusal,
             );
             const frameExpression = context.objectProperty(
                 options,
@@ -468,50 +456,27 @@ export function compileAnimationIntrinsic(
                 options,
                 "referenceTime",
             );
-            if (frameExpression && timeExpression) {
-                context.fail(
-                    options,
-                    "Additive animation reference must use either referenceFrame or referenceTime, not both - the pinned setter throws on the pair.",
-                );
-            }
+            if (frameExpression && timeExpression)
+                context.fail(options, ANIMATION_ADDITIVE.bothRefusal);
             const selected = timeExpression ?? frameExpression;
             const reference = selected
                 ? staticNumberValue(context, selected)
                 : 0;
-            if (reference === undefined) {
+            if (reference === undefined)
                 context.fail(
                     selected ?? options,
-                    "An additive animation reference resolves at generation: the pinned setter validates it before any frame runs.",
+                    ANIMATION_ADDITIVE.unknownRefusal,
                 );
-            }
-            // The pinned guard is on the reference TIME; a frame divides
-            // by the positive pinned frame rate, so its sign and
-            // finiteness are the time's.
-            if (!Number.isFinite(reference) || reference < 0) {
-                context.fail(
-                    selected ?? options,
-                    `Additive animation reference time must be a finite non-negative number, got ${reference}.`,
-                );
-            }
-            if (timeExpression) {
-                return {
-                    kind: "void",
-                    cpp:
-                        `bbl::set_animation_additive(` +
-                        `${engine}, ${group.cpp}, ` +
-                        `${context.compileNumber(timeExpression, "double")})`,
-                };
-            }
+            const invalid = ANIMATION_ADDITIVE.invalid(reference);
+            if (invalid) context.fail(selected ?? options, invalid);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::set_animation_additive_from_frame(` +
-                    `${engine}, ${group.cpp}, ` +
-                    `${
-                        frameExpression
-                            ? context.compileNumber(frameExpression, "double")
-                            : "0.0"
-                    })`,
+                cpp: ANIMATION_ADDITIVE.cpp(engine, group.cpp, {
+                    time: timeExpression !== undefined,
+                    cpp: selected
+                        ? context.compileNumber(selected, "double")
+                        : "0.0",
+                }),
             };
         }
 
@@ -526,11 +491,12 @@ export function compileAnimationIntrinsic(
                 "animation-manager",
                 argumentAt(call, 0),
             );
-            context.reachFeature("animation:gltf-blending", call);
-            context.reachFeature("animation:managed-groups", call);
+            const operation = ENGINE_OPERATIONS.enableAnimationBlending;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp: `bbl::enable_animation_blending(` + `${blended.cpp})`,
+                cpp: operation.spell("", [blended.cpp]),
             };
         }
 

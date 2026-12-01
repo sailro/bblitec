@@ -1304,6 +1304,28 @@ template <typename Event, typename Convert> struct EventReadingListener {
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
 };
 
+/** `listener` as a DOM family's callback reading its event, called with it as `convert` makes it. */
+template <typename Event, typename Convert>
+[[nodiscard]] js::Callback<void(const Event&)> event_reading_listener(Value listener,
+                                                                      Convert convert) {
+    return js::Callback<void(const Event&)>(
+        EventReadingListener<const Event, Convert>{std::move(listener), std::move(convert)});
+}
+
+/**
+ * An event's method (`preventDefault`) as the function value its listener
+ * calls during the dispatch (emission admits only a direct call there).
+ */
+template <typename Event>
+[[nodiscard]] Value event_method(const Event& event, void (*method)(const Event&)) {
+    return Value(Function(js::make_closure(
+        std::tuple<const Event*, void (*)(const Event&)>{&event, method},
+        [](auto& environment, Value, Array<Value>) -> Value {
+            std::get<1>(environment)(*std::get<0>(environment));
+            return Value();
+        })));
+}
+
 namespace detail {
 [[nodiscard]] inline Value from_json(const js::JsonValue& json);
 } // namespace detail
@@ -2788,6 +2810,18 @@ template <typename Vector> [[nodiscard]] std::vector<Vector> vec3_list(const Val
                                  to_number(get(point, "z", z_cache))});
     }
     return vectors;
+}
+
+/** A run-time array of point arrays (a ribbon's paths), each as `vec3_list` reads it. */
+template <typename Vector> [[nodiscard]] std::vector<std::vector<Vector>> vec3_lists(const Value& lists) {
+    const auto* values = lists.get_if<Array<Value>>();
+    if (!values)
+        throw js::NamedError("TypeError", type_of(lists) + " is not an array of paths");
+    std::vector<std::vector<Vector>> paths;
+    paths.reserve(values->size());
+    for (std::size_t index = 0; index < values->size(); ++index)
+        paths.push_back(vec3_list<Vector>(element(lists, static_cast<double>(index))));
+    return paths;
 }
 
 /**
@@ -5458,6 +5492,21 @@ template <typename Entry> [[nodiscard]] int run(Entry entry) {
     }
     std::fflush(stdout);
     return 0;
+}
+
+/**
+ * `event.preventDefault()` (or a propagation method) on the event record a
+ * listener reading it received (`event_method`), during its dispatch.
+ * Emission admits only the calls such a record serves
+ * (`servedEventMethodCalls`): the check below is an unreachable assertion.
+ */
+inline void call_event_method(const Value& event, std::string_view name) {
+    PropertyCache cache;
+    const Value method = get(event, name, cache);
+    if (!method.is<Function>())
+        throw Unsupported(std::string("An event's ") + std::string(name) +
+                          " outside the dispatch of a listener reading it is not represented.");
+    static_cast<void>(call(method, event, Array<Value>{}));
 }
 
 } // namespace bbl::ir

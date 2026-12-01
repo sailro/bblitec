@@ -2840,7 +2840,8 @@ const DOM_EVENT_FLAGS = new EmissionMap<string, string>([
     ["composed", "composed"],
     ["isTrusted", "trusted"],
 ]);
-const MOUSE_EVENT_NUMBERS: ReadonlyMap<string, string> = new Map([
+/** A mouse event's number members and their `bbl::PlatformMouseEvent` fields. */
+export const MOUSE_EVENT_NUMBERS: ReadonlyMap<string, string> = new Map([
     ["button", "button"],
     ["buttons", "buttons"],
     ["clientX", "client_x"],

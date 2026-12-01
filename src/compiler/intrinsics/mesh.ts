@@ -12,6 +12,11 @@ import {
     TORUS_OPTIONS,
     CAPSULE_OPTIONS,
     CYLINDER_OPTIONS,
+    DISC_OPTIONS,
+    EXTRUDE_SHAPE,
+    POLYHEDRON,
+    RIBBON,
+    type PolyhedronSpelledOption,
     type EngineOptions,
     PLANE_OPTIONS,
     thinInstanceGpuCullingDefault,
@@ -42,15 +47,6 @@ import {
     type ObjectValidationContext,
     type PositiveIntegerContext,
 } from "../option-helpers.js";
-import { doubleLiteral } from "../../cpp-literals.js";
-import {
-    pinnedMeshOptionDefault,
-    pinnedMeshOptionFlag,
-} from "../../pinned-mesh-defaults.js";
-import {
-    pinnedPolyhedron,
-    pinnedPolyhedronCount,
-} from "../../pinned-polyhedra.js";
 import {
     bakeCsgMesh,
     csgBooleanNames,
@@ -2950,9 +2946,7 @@ function compileCreateExtrudeShape(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    // A 2D shape swept along a 3D path. `cap` is unreached and
-    // refuses by name; `scale` and `rotation` take the factory's
-    // own `??` defaults.
+    // `EXTRUDE_SHAPE`.
     const sceneMeshIndex = context.sceneManifest.recordSceneMesh("from-data", {
         hasUv2: false,
         hasTangents: false,
@@ -2965,47 +2959,31 @@ function compileCreateExtrudeShape(
     validateObjectProperties(
         context,
         options,
-        ["shape", "path", "scale", "rotation"],
-        "Reached extrusions name their shape, path, scale and " +
-            "rotation; cap is not lowered.",
+        EXTRUDE_SHAPE.options,
+        EXTRUDE_SHAPE.optionsRefusal,
     );
     const shape = context.objectProperty(options, "shape");
     const curve = context.objectProperty(options, "path");
     if (!shape || !curve) {
-        context.fail(
-            argumentAt(call, 1),
-            "An extrusion needs its shape and its path.",
-        );
+        context.fail(argumentAt(call, 1), EXTRUDE_SHAPE.requiredRefusal);
     }
-    const extrudeDefault = (local: string): string =>
-        doubleLiteral(
-            pinnedMeshOptionDefault(
-                "src/mesh/create-extrude.ts",
-                "createExtrudeShapeData",
-                local,
-            ),
-        );
-    const scale = context.objectProperty(options, "scale");
-    const rotation = context.objectProperty(options, "rotation");
-    context.reachFeature("mesh:extrude", call);
-    context.reachFeature("mesh:from-data", call);
+    const number = (name: "scale" | "rotation"): string => {
+        const expression = context.objectProperty(options, name);
+        return expression
+            ? context.compileNumber(expression, "double")
+            : EXTRUDE_SHAPE.defaultOf(name);
+    };
+    for (const feature of EXTRUDE_SHAPE.features)
+        context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp:
-            `bbl::create_extrude_shape(${engine.cpp}, ` +
-            `${compileVec3Path(context, shape)}, ` +
-            `${compileVec3Path(context, curve)}, ` +
-            `${
-                scale
-                    ? context.compileNumber(scale, "double")
-                    : extrudeDefault("scale")
-            }, ` +
-            `${
-                rotation
-                    ? context.compileNumber(rotation, "double")
-                    : extrudeDefault("rotation")
-            })`,
+        cpp: EXTRUDE_SHAPE.cpp(engine.cpp, [
+            compileVec3Path(context, shape),
+            compileVec3Path(context, curve),
+            number("scale"),
+            number("rotation"),
+        ]),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
 }
@@ -3014,9 +2992,7 @@ function compileCreateRibbon(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    // The reached subset is the path array alone. `closeArray`,
-    // `closePath` and `offset` are the pin's own defaults, folded
-    // here so the record carries what the builder reads.
+    // `RIBBON`.
     const sceneMeshIndex = context.sceneManifest.recordSceneMesh("from-data", {
         hasUv2: false,
         hasTangents: false,
@@ -3029,23 +3005,19 @@ function compileCreateRibbon(
     validateObjectProperties(
         context,
         options,
-        ["pathArray"],
-        "Reached ribbons name their pathArray; closeArray, " +
-            "closePath and offset are the pin's own defaults.",
+        RIBBON.options,
+        RIBBON.optionsRefusal,
     );
     const pathArray = context.objectProperty(options, "pathArray");
     if (!pathArray) {
-        context.fail(argumentAt(call, 1), "A ribbon needs its pathArray.");
+        context.fail(argumentAt(call, 1), RIBBON.requiredRefusal);
     }
     const paths = compileVec3PathArray(context, pathArray);
-    context.reachFeature("mesh:ribbon", call);
+    for (const feature of RIBBON.features) context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp:
-            `bbl::create_ribbon(${engine.cpp}, ` +
-            `bbl::RibbonOptions{` +
-            `${paths}, false, false})`,
+        cpp: RIBBON.cpp(engine.cpp, paths),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
 }
@@ -3054,10 +3026,7 @@ function compileCreatePolyhedron(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    // The pin clamps an out-of-range `type` to 0 and resolves the
-    // three sizes through `sizeX ?? size ?? 1`. Both happen here,
-    // because the type selects a TABLE ROW and the row is what the
-    // record carries.
+    // `POLYHEDRON`: the type known at generation, the rest compiled.
     const sceneMeshIndex = context.sceneManifest.recordSceneMesh("from-data", {
         hasUv2: false,
         hasTangents: false,
@@ -3066,66 +3035,30 @@ function compileCreatePolyhedron(
     context.expectArgumentCount(call, 1, 2);
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));
-    const polyhedronDefault = (local: string): number =>
-        pinnedMeshOptionDefault(
-            "src/mesh/create-polyhedron.ts",
-            "createPolyhedronData",
-            local,
-        );
-    const sizes: Record<string, string> = {
-        sizeX: doubleLiteral(polyhedronDefault("sizeX")),
-        sizeY: doubleLiteral(polyhedronDefault("sizeY")),
-        sizeZ: doubleLiteral(polyhedronDefault("sizeZ")),
-    };
-    let type = polyhedronDefault("type");
-    let flat = pinnedMeshOptionFlag(
-        "src/mesh/create-polyhedron.ts",
-        "createPolyhedronData",
-        "flat",
-    )
-        ? "true"
-        : "false";
+    let type: number | undefined;
+    const spelled = new EmissionMap<PolyhedronSpelledOption, string>();
     if (call.arguments[1]) {
         const options = context.expectObjectLiteral(call.arguments[1]);
         validateObjectProperties(
             context,
             options,
-            ["type", "size", "sizeX", "sizeY", "sizeZ", "flat"],
-            "Reached polyhedra name their type, size and flatness.",
+            POLYHEDRON.options,
+            POLYHEDRON.optionsRefusal,
         );
         const typeExpression = context.objectProperty(options, "type");
         if (typeExpression) {
             const value = context.compileValue(typeExpression);
-            if (value.kind !== "number" || value.staticNumber === undefined) {
-                context.fail(
-                    typeExpression,
-                    "A polyhedron's type selects a pinned table row " +
-                        "at generation, so it must be a " +
-                        "compile-time number.",
-                );
-            }
-            const named = value.staticNumber;
-            // The pin's own guard: a type outside the table is 0.
-            type = named < 0 || named >= pinnedPolyhedronCount() ? 0 : named;
+            if (value.kind !== "number" || value.staticNumber === undefined)
+                context.fail(typeExpression, POLYHEDRON.typeRefusal);
+            type = value.staticNumber;
         }
-        const size = context.objectProperty(options, "size");
-        if (size) {
-            const value = context.compileNumber(size, "double");
-            sizes["sizeX"] = value;
-            sizes["sizeY"] = value;
-            sizes["sizeZ"] = value;
-        }
-        for (const axis of ["sizeX", "sizeY", "sizeZ"] as const) {
-            const expression = context.objectProperty(options, axis);
-            if (!expression) continue;
-            sizes[axis] = context.compileNumber(expression, "double");
+        for (const name of ["size", "sizeX", "sizeY", "sizeZ"] as const) {
+            const expression = context.objectProperty(options, name);
+            if (expression)
+                spelled.set(name, context.compileNumber(expression, "double"));
         }
         const flatExpression = context.objectProperty(options, "flat");
         if (flatExpression) {
-            // The emitted body branches on this per build -- both
-            // the flat and the smooth arm are lowered -- so it
-            // travels as the record field it is rather than being
-            // resolved here.
             const value = context.compileValue(flatExpression);
             if (value.kind !== "boolean") {
                 context.fail(
@@ -3134,27 +3067,15 @@ function compileCreatePolyhedron(
                         `${value.kind}.`,
                 );
             }
-            flat = value.cpp;
+            spelled.set("flat", value.cpp);
         }
     }
-    const preset = pinnedPolyhedron(type);
-    const rows = (table: readonly (readonly number[])[]): string =>
-        `{${table
-            .map(
-                (row) =>
-                    `{${row.map((value) => doubleLiteral(value)).join(", ")}}`,
-            )
-            .join(", ")}}`;
-    context.reachFeature("mesh:polyhedron", call);
+    for (const feature of POLYHEDRON.features)
+        context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp:
-            `bbl::create_polyhedron(${engine.cpp}, ` +
-            `bbl::PolyhedronOptions{` +
-            `${sizes["sizeX"]}, ${sizes["sizeY"]}, ` +
-            `${sizes["sizeZ"]}, ${flat}, ` +
-            `${rows(preset.vertex)}, ${rows(preset.face)}})`,
+        cpp: POLYHEDRON.cpp(engine.cpp, type, (name) => spelled.get(name)),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
 }
@@ -3257,54 +3178,27 @@ function compileCreateDisc(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    // The reached subset is the whole pinned option set: radius,
-    // tessellation and arc. Each default is the factory's own `??`
-    // value, folded into a named constant at generation, so an
-    // omitted option is the pin's answer rather than one restated
-    // here.
-    const sceneMeshIndex = context.sceneManifest.recordSceneMesh("from-data", {
-        hasUv2: false,
-        hasTangents: false,
-        hasColors: false,
-    });
+    // The shared createDisc operation and its DISC_OPTIONS.
+    const operation = ENGINE_OPERATIONS.createDisc;
+    const sceneMeshIndex = context.sceneManifest.recordSceneMesh(
+        operation.sceneMesh,
+        operation.sceneMeshStreams,
+    );
     context.expectArgumentCount(call, 1, 2);
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));
-    const fields = ["radius", "tessellation", "arc"] as const;
-    const resolved: Record<string, string> = Object.fromEntries(
-        fields.map((name) => [
-            name,
-            doubleLiteral(
-                pinnedMeshOptionDefault(
-                    "src/mesh/create-disc.ts",
-                    "createDiscData",
-                    name,
-                ),
-            ),
-        ]),
+    const options = dataMeshOptionsCpp(
+        context,
+        call.arguments[1],
+        DISC_OPTIONS,
+        "Reached discs name their radius, tessellation and arc.",
     );
-    if (call.arguments[1]) {
-        const options = context.expectObjectLiteral(call.arguments[1]);
-        validateObjectProperties(
-            context,
-            options,
-            fields,
-            "Reached discs name their radius, tessellation and arc.",
-        );
-        for (const name of fields) {
-            const expression = context.objectProperty(options, name);
-            if (!expression) continue;
-            resolved[name] = context.compileNumber(expression, "double");
-        }
-    }
-    context.reachFeature("mesh:disc", call);
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp:
-            `bbl::create_disc(${engine.cpp}, ` +
-            `bbl::DiscOptions{` +
-            `${fields.map((name) => resolved[name]).join(", ")}})`,
+        cpp: operation.spell(engine.cpp, [engine.cpp, options]),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
 }
