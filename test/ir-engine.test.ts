@@ -7362,3 +7362,22 @@ await startEngine(engine);
         /Standard lightmap texture binding requires setup before scene registration\./,
     );
 });
+
+test("reaches the arguments of a program function running no engine operation in run order", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, loadTexture2D, registerScene, startEngine } from "babylon-lite";
+import type { Texture2D } from "babylon-lite";
+function describe(texture: Texture2D | undefined): string {
+    return texture === undefined ? "none" : "texture";
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+console.log(describe(await loadTexture2D(engine, "https://example.com/a.png")));
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "operand-load.ts" },
+    );
+    assert.match(cpp, /bbl::load_file_texture\(/);
+});

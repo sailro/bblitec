@@ -6487,7 +6487,17 @@ export function engineReach(
                             value.node,
                         );
                     }
-                    reachUnordered(value);
+                    // What the call evaluates runs here, in run order: its
+                    // receiver and its arguments (a load it is handed); a
+                    // function it is handed is walked out of order
+                    // (`expression`'s default), and its callee runs no
+                    // engine operation the reach follows.
+                    if (value.callee.kind === "method")
+                        expression(value.callee.receiver);
+                    else if (value.callee.kind === "value")
+                        expression(value.callee.value);
+                    for (const argument of value.arguments)
+                        expression(argument.value);
                     return undefined;
                 }
                 const args = value.arguments.map((argument) =>
