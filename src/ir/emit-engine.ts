@@ -1,5 +1,6 @@
 import type ts from "typescript";
 import type { StoreSpelling, TaskTarget } from "./engine-reach.js";
+import { textDataExtentCpp } from "../compiler/text-surface.js";
 import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineObjectCppType,
@@ -74,6 +75,11 @@ import {
     engineOperation,
     meshMaterialAssignmentCpp,
     postProcessParamCpp,
+    includedMeshesDefinition,
+    meshIdWriteDefinition,
+    meshIdsDefinition,
+    publishedTextureValueCpp,
+    renderTextureValueCpp,
     postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
@@ -185,6 +191,12 @@ export interface EngineEmission {
      * undefined for another read.
      */
     taskTexture(object: EngineOperand, node: ts.Node): string | undefined;
+    /**
+     * A render texture slot's value held in a dynamic place (`value`, a
+     * record's field): its reference, a render target's own or a texture
+     * a task publishes (`renderTextureValueCpp`).
+     */
+    heldTexture(value: string): string;
     /** The declarations the reach lowered for `setAttribute("style", known)` at `node`; undefined for another call. */
     styleAttribute(node: ts.Node): string | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
@@ -243,7 +255,7 @@ export interface EngineOperand {
     readonly asBoolean?: () => string;
     /** A native colour field the operand reads (`scene.clearColor`), its location; undefined for another operand. */
     readonly color4?: () => string | undefined;
-    /** A render texture a task publishes that the operand reads (`EngineEmission.taskTexture`), its reference; undefined for another operand. */
+    /** A render texture the operand reads, its reference: one a task publishes (`EngineEmission.taskTexture`), or one a dynamic place holds (`EngineEmission.heldTexture`); undefined for another operand. */
     readonly renderTexture?: () => string | undefined;
     /** The operand as a `double`, converted from the form it is held in (a number a value holds, checked). */
     readonly asNumber?: () => string;
@@ -504,12 +516,29 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         primitive: "number",
                     };
             }
+            if (
+                object.handle === "text-data" &&
+                (name === "width" || name === "height")
+            )
+                return {
+                    cpp: textDataExtentCpp(object.cpp, name),
+                    primitive: "number",
+                };
             // A render target a task publishes (a pass's `outputTexture`).
             const target = options.taskTargets.get(node);
             if (target)
                 return {
                     cpp: target(options.engine, object.cpp),
                     handle: "render-target",
+                };
+            // A texture a task publishes, held in a literal's field or
+            // element: the engine value its reference is (a slot takes it
+            // through `taskTexture`, and reaches no read).
+            const published = options.taskTextures.get(node);
+            if (published)
+                return {
+                    cpp: publishedTextureValueCpp(published.cpp(object.cpp)),
+                    value: true,
                 };
             // A barrier (`splat.firstSortReady`) is already passed: an
             // await of it waits on undefined.
@@ -607,6 +636,31 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     node,
                     "A compound store to an engine property is not spelled yet.",
                 );
+            // `Mesh.id` and a light's `includedOnlyMeshIds`, joined at the
+            // store (`meshIdsDefinition`; the engine reach refuses an id
+            // written after a set resolved).
+            if (object.handle === "mesh" && name === "id") {
+                const table = options.native.define(
+                    "bbl_mesh_ids",
+                    meshIdsDefinition,
+                );
+                const write = options.native.define(
+                    "bbl_write_mesh_id",
+                    (each) => meshIdWriteDefinition(each, table),
+                );
+                return `${write}(${object.cpp}, ${value.text?.() ?? refuse(node, "A mesh's id is a string here.")});`;
+            }
+            if (object.handle === "light" && name === "includedOnlyMeshIds") {
+                const table = options.native.define(
+                    "bbl_mesh_ids",
+                    meshIdsDefinition,
+                );
+                const resolve = options.native.define(
+                    "bbl_included_meshes",
+                    (each) => includedMeshesDefinition(each, table),
+                );
+                return `${recordAt(`${options.engine}.lights`, object.cpp)}.included_meshes = ${resolve}(${value.cpp});`;
+            }
             if (object.handle === "camera" && name === "target")
                 return cameraTargetWrite(
                     recordAt(`${options.engine}.cameras`, object.cpp),
@@ -1052,6 +1106,29 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     spellArgument({ kind: "number", precision }, arg, vector),
                 );
             };
+            // A camera's vector, a component at a time through its
+            // generated setter, as the entry compiler's `writeVec3Lanes`;
+            // the arguments run before any write.
+            const cameraVector =
+                object.handle === "camera"
+                    ? cameraVectorField(vector)
+                    : undefined;
+            if (cameraVector) {
+                const record = recordAt(
+                    `${options.engine}.cameras`,
+                    object.cpp,
+                );
+                const lanes = components(3, "double");
+                const axes = ["x", "y", "z"] as const;
+                return [
+                    `{ ${axes.map((axis, index) => `const double set_${axis} = ${lanes[index]!};`).join(" ")} ${axes
+                        .map(
+                            (axis) =>
+                                `${cameraVectorComponentWrite(record, cameraVector, axis, `set_${axis}`, true)};`,
+                        )
+                        .join(" ")} }`,
+                ];
+            }
             if (object.handle === "mesh" && transform)
                 return meshTransformSetCpp(
                     transform,
@@ -1093,6 +1170,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 : undefined,
         taskTexture: (object, node) =>
             options.taskTextures.get(node)?.cpp(object.cpp),
+        heldTexture: renderTextureValueCpp,
         styleAttribute: (node) => {
             const spelling = options.storeSpellings.get(node);
             return spelling?.kind === "style-attribute"
@@ -1268,6 +1346,7 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         },
         ...(operand.asNumber ? { number: operand.asNumber } : {}),
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
+        ...(operand.text ? { text: operand.text } : {}),
         ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
         ...(operand.color4 ? { color4: operand.color4 } : {}),
         ...(operand.renderTexture

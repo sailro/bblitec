@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <concepts>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <initializer_list>
@@ -111,9 +112,14 @@ private:
         [[nodiscard]] virtual std::size_t hash() const = 0;
         virtual void trace(const js::TraceVisitor& visitor) const = 0;
     };
+    // A handle's identity: its own equality, else its bytes where they are its whole value
+    // (a plain id struct).
+    template <typename T>
+    static constexpr bool identified =
+        std::equality_comparable<T> || std::has_unique_object_representations_v<T>;
     template <typename T> struct Held final : Base {
         explicit Held(T value) : handle(std::move(value)) {
-            if constexpr (!std::equality_comparable<T>)
+            if constexpr (!identified<T>)
                 throw Unsupported("An engine object whose handle has no identity is held in a "
                                   "dynamic place.");
         }
@@ -122,6 +128,9 @@ private:
             const auto* same = dynamic_cast<const Held*>(&other);
             if constexpr (std::equality_comparable<T>)
                 return same && same->handle == handle;
+            else if constexpr (std::has_unique_object_representations_v<T>)
+                return same && std::memcmp(std::addressof(same->handle), std::addressof(handle),
+                                           sizeof(T)) == 0;
             else
                 return false;
         }
@@ -862,6 +871,21 @@ template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const cha
     if (const auto* object = value.get_if<EngineObject>())
         if (const auto* handle = object->get_if<T>())
             return *handle;
+    throw js::NamedError("TypeError", type_of(value) + " is not " + kind);
+}
+
+/**
+ * The engine object a dynamic place holds, as a `T`: one held as a `T`, or one held as a `From`
+ * that `widen` makes a `T` of (a render target as its own texture); a TypeError for another value.
+ */
+template <typename T, typename From, typename Widen>
+[[nodiscard]] T unbox_engine_widened(const Value& value, const char* kind, Widen widen) {
+    if (const auto* object = value.get_if<EngineObject>()) {
+        if (const auto* handle = object->get_if<T>())
+            return *handle;
+        if (const auto* handle = object->get_if<From>())
+            return widen(*handle);
+    }
     throw js::NamedError("TypeError", type_of(value) + " is not " + kind);
 }
 

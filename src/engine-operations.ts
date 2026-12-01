@@ -31,6 +31,8 @@ import {
     rectAreaLightDefaultIntensity,
 } from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
+import { splatContainerByLoader } from "./compiler/assets.js";
+import { PARTICLE_REGISTRATION_FEATURES } from "./compiler/intrinsics/particle.js";
 import { isPbrMaterialValue } from "./compiler/values/model.js";
 import { PBR_LAYER_SETTERS, type PbrLayerSetter } from "./pbr-layer-setters.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
@@ -68,6 +70,8 @@ export interface SpelledField {
     readonly number?: () => string;
     /** The value as a `bool`, converted from the form it is held in. */
     readonly boolean?: () => string;
+    /** The value as a `std::string`, converted from the form it is held in. */
+    readonly text?: () => string;
     /** A native colour field the value reads (`scene.clearColor`), its location. */
     readonly color4?: () => string | undefined;
     /** A render texture a task publishes that the value reads (`geomTask.geometryDepthTexture`), its reference. */
@@ -1491,6 +1495,20 @@ const handle = (kind: EngineObjectKind): EngineArgument => ({
     handle: kind,
 });
 
+/** A container loader's call over its scene and the asset path the reach prepared, by its row (`splatContainerByLoader`). */
+function splatContainerLoad(loader: string): EngineOperation {
+    const row = splatContainerByLoader(loader)!;
+    return {
+        features: ["loader:splat", row.feature, "renderer:scene"],
+        parameters: [handle("scene"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [scene, path]) =>
+            `bbl::${row.entryPoint}(${scene}, ${path})`,
+        result: "splat-mesh",
+        synchronous: true,
+    };
+}
+
 /**
  * `createTransformNode`'s numbers after its name, in order, each at its
  * native width: the position keeps the pin's double width, as a mesh's
@@ -1669,6 +1687,99 @@ export function renderTextureFieldCpp(texture: SpelledField): string {
         texture.renderTexture?.() ??
         `bbl::render_target_texture(${texture.cpp})`
     );
+}
+
+/**
+ * A render texture a task publishes, held in a dynamic place (a record's
+ * field): the engine object its reference is, one task's attachment.
+ */
+export function publishedTextureValueCpp(texture: string): string {
+    return `bbl::ir::box_engine(${texture})`;
+}
+
+/**
+ * A render texture slot's value a dynamic place holds: a texture a task
+ * publishes (`publishedTextureValueCpp`), or a render target, its own
+ * facade (`renderTextureFieldCpp`); a TypeError for another value.
+ */
+export function renderTextureValueCpp(value: string): string {
+    return `bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>(${value}, "a render texture", [](bbl::RenderTargetHandle target) { return bbl::render_target_texture(target); })`;
+}
+
+/**
+ * `Mesh.id`, the join key `lightAffectsMesh` reads against a light's
+ * `includedOnlyMeshIds` (src/render/mesh-light-selection.ts): each mesh's
+ * latest id, in the order of its latest write. A program that restricts a
+ * light at run time keeps them here (`meshIdWriteDefinition`,
+ * `includedMeshesDefinition`); the engine reach refuses an id written
+ * after a light's set resolved against it, which the pin's per-frame join
+ * would see.
+ */
+export function meshIdsDefinition(name: string): NativeLines {
+    const table = "std::vector<std::pair<bbl::MeshHandle, std::string>>";
+    return {
+        prototype: `${table}& ${name}();`,
+        lines: [
+            `${table}& ${name}() {`,
+            `    static ${table} ids;`,
+            "    return ids;",
+            "}",
+        ],
+    };
+}
+
+/** `mesh.id = id`: the mesh's entry moves to the end of the ids (`meshIdsDefinition`, `table`). */
+export function meshIdWriteDefinition(
+    name: string,
+    table: string,
+): NativeLines {
+    return {
+        prototype: `void ${name}(bbl::MeshHandle mesh, std::string id);`,
+        lines: [
+            `void ${name}(bbl::MeshHandle mesh, std::string id) {`,
+            `    auto& ids = ${table}();`,
+            "    std::erase_if(ids, [&](const auto& entry) { return entry.first == mesh; });",
+            "    ids.emplace_back(mesh, std::move(id));",
+            "}",
+        ],
+    };
+}
+
+/**
+ * The meshes a light's `includedOnlyMeshIds` set names when it is stored,
+ * in the set's order, each once (`table`). The pin gates on the set being
+ * non-empty, so one naming no mesh lights nothing: the invalid handle,
+ * which no mesh matches, keeps the list non-empty.
+ */
+export function includedMeshesDefinition(
+    name: string,
+    table: string,
+): NativeLines {
+    return {
+        prototype: `std::vector<bbl::MeshHandle> ${name}(const bbl::ir::Value& set);`,
+        lines: [
+            `std::vector<bbl::MeshHandle> ${name}(const bbl::ir::Value& set) {`,
+            "    std::vector<bbl::MeshHandle> meshes;",
+            "    bool named = false;",
+            "    for (const auto& id : bbl::ir::collect(set)) {",
+            "        named = true;",
+            "        const auto* text = id.get_if<std::string>();",
+            "        if (!text) continue;",
+            `        for (const auto& [mesh, carried] : ${table}())`,
+            "            if (carried == *text && std::find(meshes.begin(), meshes.end(), mesh) == meshes.end())",
+            "                meshes.push_back(mesh);",
+            "    }",
+            "    if (named && meshes.empty()) meshes.push_back(bbl::MeshHandle{});",
+            "    return meshes;",
+            "}",
+        ],
+    };
+}
+
+/** A generated native function: its prototype, then its lines. */
+interface NativeLines {
+    readonly prototype: string;
+    readonly lines: readonly string[];
 }
 
 /** A copy task's creation from its options (`decideCopyTask`). */
@@ -1957,10 +2068,65 @@ export const ENGINE_OPERATIONS = operations({
     parseNodeParticleSource: generationStep(1),
     buildNodeParticleSet: generationStep(4, 3),
     buildNodeParticleSetWithBlendModes: generationStep(4, 3),
+    buildNodeParticleSetWithFlowMaps: generationStep(4, 3),
     buildNodeParticleSetWithNoiseTextures: generationStep(4, 3),
+    enableNodeParticleBlendModes: generationStep(1),
     startParticleSystem: generationStep(1),
     stopParticleSystem: generationStep(1),
     animateParticleSystem: generationStep(2),
+    /**
+     * The splat containers' loaders, as `loadSplat`: the cloud's asset the
+     * reach registers and prepares, the native entry point and feature
+     * the container's row names (`SPLAT_CONTAINERS`).
+     */
+    loadSPZ: splatContainerLoad("loadSPZ"),
+    loadSOG: splatContainerLoad("loadSOG"),
+    /**
+     * The text family's static path: generation loads the font and shapes
+     * each default text data (`recordTextData`), which native creates by
+     * its row (`textDataCreationCpp`); a renderable and its attachment the
+     * reach spells whole.
+     */
+    loadFont: generationStep(1),
+    createDefaultTextData: {
+        features: ["text:data"],
+        parameters: Array.from({ length: 5 }, (): EngineArgument => ({
+            kind: "absorbed",
+        })),
+        required: 3,
+        spell: () => "",
+        result: "text-data",
+        synchronous: true,
+    },
+    createTextRenderable: {
+        features: ["text:data", "text:renderable", "renderer:scene"],
+        parameters: [handle("text-data"), { kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        result: "text-renderable",
+        synchronous: true,
+    },
+    addTextRenderableToScene: {
+        features: ["text:data", "text:renderable", "renderer:scene"],
+        parameters: [handle("scene"), handle("text-renderable")],
+        required: 2,
+        spell: (_engine, [scene, renderable]) =>
+            `bbl::add_text_renderable_to_scene(${scene}, ${renderable})`,
+        synchronous: true,
+    },
+
+    /** A set's registration, its request the reach's (`particleRegistrationCpp`). */
+    registerNodeParticleSet: {
+        features: [...PARTICLE_REGISTRATION_FEATURES],
+        parameters: [
+            handle("scene"),
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
     /** A frozen system's billboard, its set and system the reach's (`particleBillboardCpp`). */
     createParticleBillboard: {
         features: ["sprite:billboard", "particle:node"],
@@ -3662,7 +3828,7 @@ export function alphaToCoverageTarget(
  * `alphaToCoverageTarget` answers, a billboard system or a Sprite2D layer.
  */
 export function alphaToCoverageCpp(
-    target: "shader" | "record" | "billboard" | "sprite-layer",
+    target: "shader" | "record" | "billboard" | "sprite-layer" | "text",
     engine: string,
     object: string,
     enabled: string,
@@ -3676,6 +3842,9 @@ export function alphaToCoverageCpp(
             return `bbl::set_billboard_alpha_to_coverage(${engine}, ${object}, ${enabled})`;
         case "sprite-layer":
             return `bbl::set_sprite_2d_alpha_to_coverage(${engine}, ${object}, ${enabled})`;
+        // A text renderable carries its own pipeline state.
+        case "text":
+            return `bbl::set_alpha_to_coverage(${object}, ${enabled})`;
     }
 }
 

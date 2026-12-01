@@ -322,7 +322,7 @@ function compileSplatFragments(
     });
 }
 
-/** One `{ id, helperFunctions?, fragmentSlots }` a scene declared. */
+/** One `{ id, helperFunctions?, fragmentSlots }` a scene declared, its fields as generation knows them. */
 function sceneSplatFragment(
     context: AssetIntrinsicContext,
     value: Value,

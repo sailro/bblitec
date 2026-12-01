@@ -3,7 +3,9 @@ import { CompilerSymbols } from "../compiler/symbols.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import { holdsOnly } from "../compiler/type-facts.js";
 import {
+    assetPathCpp,
     executedModuleReference,
+    splatContainerByLoader,
     type ExecutedModuleReferenceContext,
 } from "../compiler/assets.js";
 import { isSupportedFunction, unwrapExpression } from "../compiler/syntax.js";
@@ -36,6 +38,7 @@ import type {
     Feature,
     GeometryOutputTaskManifest,
     NodeShadowLight,
+    PixelsTextureSource,
     Value,
 } from "../compiler/types.js";
 
@@ -102,6 +105,7 @@ import {
     unwrittenField,
     unchangedLocal,
     rewriteBlocks,
+    programCallee,
     settledTest,
     withPathValues,
     withoutPathValues,
@@ -116,7 +120,6 @@ import {
     type GenerationValue,
 } from "./engine.js";
 import { AssetRegistry } from "../compiler/asset-registry.js";
-import { assetPathCpp } from "../compiler/assets.js";
 import { configureDecoderBase } from "../compiler/asset-decoders.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
 import {
@@ -335,6 +338,7 @@ import type {
     IrExpression,
     IrFunction,
     IrLocal,
+    IrPlace,
     IrProgram,
     IrStatement,
 } from "./model.js";
@@ -344,17 +348,36 @@ import { engineHandleKind } from "./storage.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { INTRINSIC_FEATURES } from "./intrinsics.js";
-import type { NodeParticleGraphSource } from "../pinned-node-particle.js";
+import type {
+    NodeParticleCamera,
+    NodeParticleGraphSource,
+} from "../pinned-node-particle.js";
 import {
     PARTICLE_BUILD_OPTIONS,
     PARTICLE_BUILD_OPTIONS_REFUSAL,
+    PARTICLE_SCALARS,
     particleBillboardCpp,
     particleBillboardSyncCpp,
+    particleRegistrationCpp,
     recordParticleBillboard,
     recordParticleBillboardSync,
+    recordParticleBlendModes,
+    recordParticleRegistration,
+    recordParticleScalar,
     recordParticleStep,
+    recordParticleTexture,
     requireOneParticleKind,
+    type ParticleScalar,
 } from "../compiler/intrinsics/particle.js";
+import { pinnedDefaultFlag } from "../lowering/pinned-material-defaults.js";
+import {
+    isTextLayoutNumber,
+    loadTextFont,
+    recordTextData,
+    staticTextLayoutOptions,
+    textDataCreationCpp,
+} from "../compiler/intrinsics/text.js";
+import type { StaticTextLayout } from "../pinned-text-data.js";
 import {
     isDeterministicRandomRead,
     recordDeterministicRandomArrow,
@@ -497,6 +520,9 @@ function probedOperand(value: IrExpression, cpp: string): SpelledField {
     const read = unview(value);
     return {
         cpp,
+        number: () => `${cpp}:number`,
+        boolean: () => `${cpp}:boolean`,
+        text: () => `${cpp}:text`,
         lanes: (count) =>
             Array.from({ length: count }, (_, index) => `${cpp}[${index}]`),
         fail: (message) => refuse(value.node, message),
@@ -591,6 +617,8 @@ type Reached =
     | {
           readonly kind: "texture";
           readonly storage: "file" | "pixels" | "render";
+          /** A pixels texture's baked producer and static size (`pixelsTexture`), which a particle system's atlas takes. */
+          readonly pixels?: PixelsTextureSource;
       }
     /** `createRenderTargetTexture`'s result: its descriptor's signature. */
     | {
@@ -621,6 +649,11 @@ type Reached =
     | {
           readonly kind: "asset-entities" | "asset-entity";
           readonly asset?: CompileAsset;
+      }
+    /** A font `loadFont` loaded at generation (`loadTextFont`). */
+    | {
+          readonly kind: "text-font";
+          readonly font: Exclude<ReturnType<typeof loadTextFont>, string>;
       }
     /** An array literal's elements (what `await Promise.all([...])` settles into). */
     | {
@@ -854,9 +887,19 @@ export function engineReach(
             return { kind: "literal", graph };
         }
         const read = unview(source);
+        // A factory's arguments, the static JSON generation knows of each
+        // (the entry compiler's `staticArgumentJson`).
+        const args =
+            read.kind === "call"
+                ? read.arguments.map((argument) =>
+                      argument.spread
+                          ? UNKNOWN_AT_GENERATION
+                          : generationValue(argument.value),
+                  )
+                : undefined;
         const reference =
             read.kind === "call"
-                ? read.arguments.length === 0
+                ? args?.every((each) => each !== UNKNOWN_AT_GENERATION)
                     ? executedModule(read)
                     : undefined
                 : ts.isExpression(read.node)
@@ -871,7 +914,7 @@ export function engineReach(
             kind: "module",
             module: reference.module,
             exportName: reference.exportName,
-            ...(read.kind === "call" ? { args: [] } : {}),
+            ...(args ? { args } : {}),
         };
     };
     /** A build's emitter and texture base URL, values generation knows. */
@@ -930,6 +973,9 @@ export function engineReach(
         assets,
         engineLifecycle: { engineHasStarted: () => started },
     });
+
+    /** Whether a text renderable was attached: its pipeline is settled from then on. */
+    let textAttached = false;
     const reachFeature = (feature: Feature, site: ts.Node): void =>
         reachFeatureIn(
             { features, featureSites },
@@ -962,6 +1008,13 @@ export function engineReach(
         frameCallbackDepth: 0,
         runtimeControlFlowDepth: 0,
     });
+    /** What the text records read of the compilation (`TextRecordContext`). */
+    const textRecords = {
+        assetRegistry,
+        assetPayloads,
+        sceneManifest,
+        options: { fileName },
+    };
     const gltf: GltfContainerContext = {
         assetRegistry,
         assetPayloads,
@@ -1031,7 +1084,9 @@ export function engineReach(
      * spells (`pixels`); and its sampler and sRGB options generation
      * knows, prepared as the entry compiler spells them.
      */
-    const pixelsTexture = (call: IrExpression): void => {
+    const pixelsTexture = (
+        call: IrExpression,
+    ): PixelsTextureSource | undefined => {
         const pixels = argument(call, 1);
         if (!pixels)
             return refuse(
@@ -1041,24 +1096,22 @@ export function engineReach(
         const produced = unview(pixels);
         const reference =
             produced.kind === "call" ? executedModule(produced) : undefined;
+        // A baked producer's source and the size generation knows, which a
+        // particle system's atlas partitions by (the entry compiler's
+        // `pixelsTexture` record); run-time pixels carry none.
+        let baked: { source: string; output: string } | undefined;
         if (produced.kind === "call" && reference) {
             if (produced.arguments.length !== 0)
                 refuse(
                     produced.node,
                     "A pixel buffer factory takes no arguments.",
                 );
-            prepared.set(
-                pixels,
-                assetPathCpp(
-                    assetRegistry.registerAsset(
-                        pixelsAssetSource(
-                            reference.module,
-                            reference.exportName,
-                        ),
-                        "pixels",
-                    ).output,
-                ),
+            const asset = assetRegistry.registerAsset(
+                pixelsAssetSource(reference.module, reference.exportName),
+                "pixels",
             );
+            prepared.set(pixels, assetPathCpp(asset.output));
+            baked = asset;
         } else if (
             libraryName(checker.getNonNullableType(pixels.type)) !==
             "Uint8Array"
@@ -1067,8 +1120,24 @@ export function engineReach(
                 pixels.node,
                 "createTexture2DFromPixels takes a scene module's pixel producer generation runs or a Uint8Array.",
             );
+        const [width, height] = [2, 3].map((index) => {
+            const size = argument(call, index);
+            return size && generationValue(size);
+        });
+        const source = (
+            named: Record<string, string>,
+        ): PixelsTextureSource | undefined =>
+            baked && typeof width === "number" && typeof height === "number"
+                ? {
+                      source: baked.source,
+                      asset: stringLiteral(baked.output),
+                      width,
+                      height,
+                      options: named,
+                  }
+                : undefined;
         const options = argument(call, 4);
-        if (!options) return;
+        if (!options) return source({});
         const known = generationValue(options);
         if (known === null || typeof known !== "object" || Array.isArray(known))
             return refuse(
@@ -1076,26 +1145,21 @@ export function engineReach(
                 "createTexture2DFromPixels's options are not an object generation knows here.",
             );
         const fail = (message: string): never => refuse(options.node, message);
-        prepared.set(
-            options,
-            pixelsTextureOptionsCpp(
-                pixelsTextureNamedOptions(
-                    Object.entries(known).map(
-                        ([field, value]) =>
-                            [
-                                field,
-                                typeof value === "string" ||
-                                typeof value === "boolean"
-                                    ? value
-                                    : undefined,
-                            ] as const,
-                    ),
-                    fail,
-                    "createTexture2DFromPixels",
-                ),
-                fail,
+        const named = pixelsTextureNamedOptions(
+            Object.entries(known).map(
+                ([field, value]) =>
+                    [
+                        field,
+                        typeof value === "string" || typeof value === "boolean"
+                            ? value
+                            : undefined,
+                    ] as const,
             ),
+            fail,
+            "createTexture2DFromPixels",
         );
+        prepared.set(options, pixelsTextureOptionsCpp(named, fail));
+        return source(named);
     };
     /**
      * A render attachment's `samples`, 1 where it names none: the engine's
@@ -1907,8 +1971,12 @@ export function engineReach(
             }
             case "createArcRotateCamera":
             case "createFreeCamera":
-            case "createDefaultCamera":
-                return { kind: "camera", factory: name };
+            case "createDefaultCamera": {
+                const camera: Reached = { kind: "camera", factory: name };
+                if (name === "createArcRotateCamera")
+                    cameraPrograms.set(camera, arcRotateProgram(call) ?? null);
+                return camera;
+            }
             case "loadGltf": {
                 if (features.has("loader:gltf-cameras"))
                     refuse(
@@ -1921,6 +1989,18 @@ export function engineReach(
                 );
                 prepared.set(value, assetPathCpp(asset.output));
                 return { kind: "asset", asset };
+            }
+            // A splat cloud's asset: a plain `.splat`, or a container its
+            // row names (`SPLAT_CONTAINERS`).
+            case "loadSPZ":
+            case "loadSOG": {
+                const { value, url } = knownString(call, 1, name);
+                const asset = assetRegistry.registerAsset(
+                    url,
+                    splatContainerByLoader(name)!.kind,
+                );
+                prepared.set(value, assetPathCpp(asset.output));
+                return undefined;
             }
             case "loadBabylon": {
                 const { value, url } = knownString(call, 1, name);
@@ -1969,9 +2049,14 @@ export function engineReach(
             }
             case "createSolidTexture2D":
                 return { kind: "texture", storage: "file" };
-            case "createTexture2DFromPixels":
-                pixelsTexture(call);
-                return { kind: "texture", storage: "pixels" };
+            case "createTexture2DFromPixels": {
+                const pixels = pixelsTexture(call);
+                return {
+                    kind: "texture",
+                    storage: "pixels",
+                    ...(pixels ? { pixels } : {}),
+                };
+            }
             // The material the task draws the mesh with, recorded on the
             // mesh's profile as the entry compiler records a draw.
             case "addMeshToTask": {
@@ -2075,6 +2160,17 @@ export function engineReach(
                 if (held === "billboard-system") {
                     target = "billboard";
                     reachFeature("sprite:billboard", call.node);
+                } else if (held === "text-renderable") {
+                    // A text renderable's pipeline is settled before the
+                    // first attachment and the engine's start (the entry
+                    // compiler's text admissions).
+                    if (textAttached || started)
+                        refuse(
+                            call.node,
+                            "Text pipeline/order changes require definite initialization before text attachment; live pipeline rebinding and list rebuilding are not represented.",
+                        );
+                    target = "text";
+                    reachFeature("text:data", call.node);
                 } else if (held === "sprite-layer") {
                     target = "sprite-layer";
                     reachFeature("sprite:2d", call.node);
@@ -2090,7 +2186,7 @@ export function engineReach(
                 } else
                     return refuse(
                         call.node,
-                        "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer or a material the engine reach knows.",
+                        "setAlphaToCoverage's target is not a billboard system, a Sprite2D layer, a text renderable or a material the engine reach knows.",
                     );
                 preparedCalls.set(call, (engine, operands) => {
                     const at = spelledOperand(call, name, operands);
@@ -2434,6 +2530,7 @@ export function engineReach(
             }
             case "buildNodeParticleSet":
             case "buildNodeParticleSetWithBlendModes":
+            case "buildNodeParticleSetWithFlowMaps":
             case "buildNodeParticleSetWithNoiseTextures": {
                 const graph = args[2];
                 if (graph?.kind !== "particle-graph")
@@ -2444,7 +2541,14 @@ export function engineReach(
                 requireOneParticleKind(particleBake, false, call.node);
                 const options = particleBuildOptions(argument(call, 3));
                 const sets = sceneManifest.reachedNodeParticles.sets;
-                sets.push({ graph: graph.graph, builder: name, ...options });
+                sets.push({
+                    graph: graph.graph,
+                    builder: name,
+                    ...options,
+                    ...(name === "buildNodeParticleSetWithFlowMaps"
+                        ? { camera: flowMapCamera(args[1], call.node) }
+                        : {}),
+                });
                 generated.add(call);
                 return { kind: "particle-set", set: sets.length - 1 };
             }
@@ -2485,6 +2589,169 @@ export function engineReach(
                     call.node,
                 );
                 generated.add(call);
+                return undefined;
+            }
+            // The text family's static path: the font loaded and each
+            // default text data shaped at generation (the entry compiler's
+            // `loadTextFont`, `recordTextData`).
+            case "loadFont": {
+                const source = argument(call, 0);
+                const url = source && generationValue(source);
+                if (typeof url !== "string")
+                    return refuse(
+                        call.node,
+                        "loadFont takes a font URL generation knows.",
+                    );
+                const loaded = readingAsset(call.node, () =>
+                    loadTextFont(textRecords, url),
+                );
+                if (typeof loaded === "string")
+                    return refuse(call.node, loaded);
+                generated.add(call);
+                return { kind: "text-font", font: loaded };
+            }
+            case "createDefaultTextData": {
+                const [font] = args;
+                if (font?.kind !== "text-font")
+                    return refuse(
+                        call.node,
+                        "createDefaultTextData takes a font loadFont loaded.",
+                    );
+                const size = generationValue(argument(call, 1) ?? call);
+                if (!isTextLayoutNumber(size))
+                    return refuse(
+                        call.node,
+                        "Text font size must be finite and not negative zero for static materialization.",
+                    );
+                const content = argument(call, 2);
+                const text = content && generationValue(content);
+                if (text !== UNKNOWN_AT_GENERATION && typeof text !== "string")
+                    return refuse(
+                        content?.node ?? call.node,
+                        "Text content requires a string.",
+                    );
+                const layout: StaticTextLayout = {
+                    fontSizePx: size,
+                    text: typeof text === "string" ? text : "",
+                    ...(typeof text === "string" ? {} : { live: true }),
+                };
+                const color = argument(call, 3);
+                const known = color && generationValue(color);
+                if (color && known !== undefined) {
+                    if (
+                        !Array.isArray(known) ||
+                        known.length !== 4 ||
+                        !known.every(isTextLayoutNumber)
+                    )
+                        return refuse(
+                            color.node,
+                            "Static text color requires four known numeric components; a colour the run computes is not spelled yet.",
+                        );
+                    layout.color = known;
+                }
+                const options = argument(call, 4);
+                const bag = options && unview(options);
+                if (options && generationValue(options) !== undefined) {
+                    if (bag?.kind !== "object")
+                        return refuse(
+                            options.node,
+                            "Text layout options must be a direct static object literal; retained or dynamic option records are not materialized.",
+                        );
+                    layout.options = staticTextLayoutOptions(
+                        bag.layout.fields.map(({ name }, index) => [
+                            name,
+                            generationValue(bag.fields[index]!),
+                        ]),
+                        (_option, message) => refuse(options.node, message),
+                    );
+                }
+                const row = recordTextData(textRecords, font.font, layout);
+                if (typeof row === "string") return refuse(call.node, row);
+                if (row.layout.live) reachFeature("text:layout", call.node);
+                preparedCalls.set(call, (_engine, operands) =>
+                    textDataCreationCpp(
+                        row,
+                        row.layout.live
+                            ? (spelledOperand(
+                                  call,
+                                  name,
+                                  operands,
+                              )(2).text?.() ??
+                                  refuse(
+                                      call.node,
+                                      "A live text data's text is a string here.",
+                                  ))
+                            : "",
+                    ),
+                );
+                return undefined;
+            }
+            case "createTextRenderable":
+                preparedCalls.set(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return `bbl::create_text_renderable(${at(0).cpp}, ${textRenderableOptionsCpp(argument(call, 1), operands[1])})`;
+                });
+                return undefined;
+            // The scene's text list is settled before the engine's start
+            // (the entry compiler's text admissions).
+            case "addTextRenderableToScene":
+                if (started)
+                    refuse(
+                        call.node,
+                        "Text attachment requires definite initialization; live text list rebuilding is not represented.",
+                    );
+                textAttached = true;
+                return undefined;
+            // The pin's enabler returns the set it installed on.
+            case "enableNodeParticleBlendModes": {
+                const [set] = args;
+                if (set?.kind !== "particle-set")
+                    return refuse(
+                        call.node,
+                        "enableNodeParticleBlendModes takes a set a node-particle build made.",
+                    );
+                recordParticleBlendModes(particleBake, set.set, call.node);
+                generated.add(call);
+                return set;
+            }
+            case "registerNodeParticleSet": {
+                const set = args[1];
+                if (set?.kind !== "particle-set")
+                    return refuse(
+                        call.node,
+                        "registerNodeParticleSet takes a set a node-particle build made.",
+                    );
+                const options = argument(call, 2);
+                const known = options && generationValue(options);
+                if (
+                    options &&
+                    (!isPlainRecord(known) ||
+                        Object.keys(known).some((key) => key !== "autoStart") ||
+                        (known["autoStart"] !== undefined &&
+                            typeof known["autoStart"] !== "boolean"))
+                )
+                    return refuse(
+                        options.node,
+                        "registerNodeParticleSet takes 'autoStart', a boolean generation knows.",
+                    );
+                const autoStart =
+                    isPlainRecord(known) &&
+                    typeof known["autoStart"] === "boolean"
+                        ? known["autoStart"]
+                        : pinnedDefaultFlag("nodeParticleAutoStart");
+                const registration = recordParticleRegistration(
+                    particleBake,
+                    set.set,
+                    autoStart,
+                    call.node,
+                );
+                preparedCalls.set(call, (engine, operands) =>
+                    particleRegistrationCpp(
+                        engine,
+                        spelledOperand(call, name, operands)(0).cpp,
+                        registration,
+                    ),
+                );
                 return undefined;
             }
             case "createParticleBillboard": {
@@ -3787,6 +4054,192 @@ export function engineReach(
      * run time that records nothing; another refuses, as does a scene's
      * camera out of run order, which run order settles.
      */
+    /**
+     * Each arc-rotate camera's construction and the scalar stores run
+     * order made on it, while generation knows them all (the entry
+     * compiler's `arcRotateProgram` and `noteCameraRecordWrite`): what a
+     * flow-map node-particle build replays. Null once a write it cannot
+     * replay reached the camera.
+     */
+    const cameraPrograms = new WeakMap<Reached, NodeParticleCamera | null>();
+    /** The cameras a flow-map build replayed, which a later write would make stale. */
+    const replayedCameras = new WeakSet<Reached>();
+    const flowMapBuilds: ts.Node[] = [];
+    const unorderedCameraWrites: ts.Node[] = [];
+    /** `createArcRotateCamera`'s construction where generation knows every argument (a target's missing axis is 0). */
+    const arcRotateProgram = (
+        call: IrExpression,
+    ): NodeParticleCamera | undefined => {
+        const scalar = (index: number): number | undefined => {
+            const value = argument(call, index);
+            const known = value && generationValue(value);
+            return typeof known === "number" ? known : undefined;
+        };
+        const [alpha, beta, radius] = [scalar(0), scalar(1), scalar(2)];
+        const target = argument(call, 3);
+        const known = target && generationValue(target);
+        const axis = (name: "x" | "y" | "z"): number | undefined => {
+            if (!isPlainRecord(known)) return undefined;
+            const lane = known[name];
+            return lane === undefined
+                ? 0
+                : typeof lane === "number"
+                  ? lane
+                  : undefined;
+        };
+        const [x, y, z] = [axis("x"), axis("y"), axis("z")];
+        return alpha === undefined ||
+            beta === undefined ||
+            radius === undefined ||
+            x === undefined ||
+            y === undefined ||
+            z === undefined
+            ? undefined
+            : {
+                  kind: "arc-rotate",
+                  alpha,
+                  beta,
+                  radius,
+                  target: [x, y, z],
+                  properties: [],
+              };
+    };
+    /** The camera an object chain reaches (`camera`, `camera.target`); undefined for another. */
+    const chainCamera = (
+        start: IrExpression | undefined,
+    ): Reached | undefined => {
+        let object = start;
+        while (object) {
+            const reached = boundValue(object);
+            if (reached?.kind === "camera") return reached;
+            const read = unview(object);
+            object =
+                read.kind === "property" || read.kind === "element"
+                    ? read.object
+                    : undefined;
+        }
+        return undefined;
+    };
+    /**
+     * A write in run order through a camera: a plain store of a number
+     * generation knows to the camera's own property joins its program; any
+     * other drops it. One after a flow-map build replayed the camera
+     * refuses: the bake saw the camera before it.
+     */
+    const cameraWrite = (
+        target: IrPlace,
+        plain: IrExpression | undefined,
+        node: ts.Node,
+    ): void => {
+        const camera = chainCamera(
+            target.kind === "property" || target.kind === "element"
+                ? target.object
+                : undefined,
+        );
+        if (!camera) return;
+        const program = cameraPrograms.get(camera);
+        if (replayedCameras.has(camera) || !program)
+            return cameraTouched(camera, node);
+        const own =
+            target.kind === "property" && boundValue(target.object) === camera;
+        const known = own && plain ? generationValue(plain) : undefined;
+        if (target.kind === "property" && typeof known === "number")
+            program.properties.push([target.name, known]);
+        else cameraPrograms.set(camera, null);
+    };
+    /**
+     * The scene's camera a flow-map build replays (its view-projection
+     * derives from it during the build), as it stands at the build; one
+     * the reach cannot replay refuses rather than baking another.
+     */
+    const flowMapCamera = (
+        scene: Reached | undefined,
+        node: ts.Node,
+    ): NodeParticleCamera => {
+        const camera = scene?.kind === "scene" ? scene.camera : undefined;
+        const program = camera && cameraPrograms.get(camera);
+        if (!camera || !program)
+            return refuse(
+                node,
+                "A flow-map node-particle build reads the scene's camera; this scene's camera is not a static arc-rotate construction.",
+            );
+        if (unorderedCameraWrites.length > 0)
+            refuse(
+                unorderedCameraWrites[0]!,
+                "A camera written out of run order, in a program whose flow-map node-particle build replays the scene's camera, is not reached yet.",
+            );
+        replayedCameras.add(camera);
+        flowMapBuilds.push(node);
+        return { ...program, properties: [...program.properties] };
+    };
+    /** A write in run order through `camera` it cannot replay: its program goes; after a flow-map build replayed it, it refuses. */
+    const cameraTouched = (
+        camera: Reached | undefined,
+        node: ts.Node,
+    ): void => {
+        if (!camera) return;
+        if (replayedCameras.has(camera))
+            refuse(
+                node,
+                "A camera a flow-map node-particle build replayed, written after the build, is not reached yet.",
+            );
+        cameraPrograms.set(camera, null);
+    };
+    /**
+     * A write the reach walks out of run order through a value typed as a
+     * camera, or a method call on one or on a member of one: a flow-map
+     * build cannot tell whether it ran before it.
+     */
+    const unorderedCameraWrite = (node: ts.Node): void => {
+        unorderedCameraWrites.push(node);
+        if (flowMapBuilds.length > 0)
+            refuse(
+                node,
+                "A camera written out of run order, in a program whose flow-map node-particle build replays the scene's camera, is not reached yet.",
+            );
+    };
+    /**
+     * A store to a node-particle system in run order: a scalar the bake
+     * replays as a step (`recordParticleScalar`), or its texture
+     * (`recordParticleTexture`), each the entry compiler's record.
+     */
+    const particleSystemStore = (
+        owner: Reached & { kind: "particle-system" },
+        name: string,
+        stored: Reached | undefined,
+        assign: IrExpression & { kind: "assign" },
+    ): void => {
+        if (assign.operator !== undefined)
+            refuse(
+                assign.node,
+                `A node-particle system's ${name} takes a plain store.`,
+            );
+        const target = { set: owner.set, system: owner.system };
+        if ((PARTICLE_SCALARS as readonly string[]).includes(name)) {
+            const known = generationValue(assign.value);
+            recordParticleScalar(
+                particleBake,
+                target,
+                name as ParticleScalar,
+                typeof known === "number" ? known : undefined,
+                assign.node,
+            );
+        } else if (name === "texture")
+            recordParticleTexture(
+                particleBake,
+                target,
+                stored?.kind === "texture" ? stored.pixels : undefined,
+                assign.node,
+            );
+        else
+            refuse(
+                assign.node,
+                `A store to a node-particle system's ${name} is not reached yet.`,
+            );
+    };
+    /** The mesh id stores and light include-set stores reached, each whether in run order. */
+    const idStores: boolean[] = [];
+    const includeStores: boolean[] = [];
     const recordedStore = (
         stored: IrExpression & { kind: "assign" },
         target: Extract<
@@ -3843,6 +4296,44 @@ export function engineReach(
                 stored.node,
                 "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
             );
+        // A mesh's id and a light's include set join when the set is
+        // stored (`includedMeshesDefinition`); the pin joins them at each
+        // frame, so an id written after a set, or either out of run order
+        // while the other is written, is not reached.
+        if (
+            (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
+            name === "id"
+        ) {
+            if (includeStores.length > 0)
+                refuse(
+                    stored.node,
+                    "A mesh id written after a light's includedOnlyMeshIds resolved, which the pin joins at each frame, is not reached yet.",
+                );
+            idStores.push(ordered);
+        }
+        if (owner?.kind === "light" && name === "includedOnlyMeshIds") {
+            const set = unview(stored.value);
+            if (
+                stored.operator !== undefined ||
+                set.kind !== "new-intrinsic" ||
+                set.name !== "Set" ||
+                set.arguments.some((argument) => argument.spread)
+            )
+                refuse(
+                    stored.node,
+                    "A light's includedOnlyMeshIds is a `new Set(...)` made where it is stored.",
+                );
+            if (
+                idStores.some((each) => !each) ||
+                (!ordered && idStores.length > 0)
+            )
+                refuse(
+                    stored.node,
+                    "A light's includedOnlyMeshIds stored out of run order with mesh ids, which the pin joins at each frame, is not reached yet.",
+                );
+            includeStores.push(ordered);
+            reachFeature("light:included-meshes", stored.node);
+        }
         // A mesh's material stored in run order is the one a read sees
         // (`meshMaterial`); stored out of it, none run order knows, and
         // one run order read already refuses.
@@ -3873,14 +4364,6 @@ export function engineReach(
      * The program function a call calls: by name, or through a local
      * declared once with one (`callbackFunction`).
      */
-    const programCallee = (call: IrExpression): IrFunction | undefined =>
-        call.kind !== "call"
-            ? undefined
-            : call.callee.kind === "function"
-              ? call.callee.function
-              : call.callee.kind === "value"
-                ? callbackFunction(call.callee.value)
-                : undefined;
     /**
      * What run order bound to a field of an object literal, where nothing
      * writes the field (`unwrittenField`); an array literal there only while
@@ -4097,6 +4580,12 @@ export function engineReach(
                 return member(owner, value.name);
             }
             case "call": {
+                // A method of a camera or of a member of one may write it.
+                if (value.callee.kind === "method")
+                    cameraTouched(
+                        chainCamera(value.callee.receiver),
+                        value.node,
+                    );
                 const name = engineCallName(value);
                 reachMemberFeature(value);
                 if (name === undefined) {
@@ -4286,19 +4775,24 @@ export function engineReach(
                 }
                 return {
                     kind: "tuple",
-                    values: value.elements.map((element) =>
-                        expression(element.value),
-                    ),
+                    values: value.elements.map((element) => {
+                        const reached = expression(element.value);
+                        taskTexture(element.value);
+                        return reached;
+                    }),
                 };
-            // So do an object literal's fields, in creation order.
+            // So do an object literal's fields, in creation order; a
+            // texture a task publishes is held there as an engine value
+            // (`taskTextures`).
             case "object":
                 return {
                     kind: "record",
                     fields: new Map(
-                        value.fields.map((field, index) => [
-                            value.layout.fields[index]!.name,
-                            expression(field),
-                        ]),
+                        value.fields.map((field, index) => {
+                            const reached = expression(field);
+                            taskTexture(field);
+                            return [value.layout.fields[index]!.name, reached];
+                        }),
                     ),
                 };
             case "element": {
@@ -4355,20 +4849,36 @@ export function engineReach(
                     return undefined;
                 }
                 const stored = expression(value.value);
+                const owner =
+                    value.target.kind === "property"
+                        ? expression(value.target.object)
+                        : undefined;
+                if (value.target.kind !== "local")
+                    cameraWrite(
+                        value.target,
+                        value.operator === undefined ? value.value : undefined,
+                        value.node,
+                    );
                 if (
+                    owner?.kind === "particle-system" &&
+                    value.target.kind === "property"
+                ) {
+                    // Generation folds it into the bake; the statement goes.
+                    particleSystemStore(
+                        owner,
+                        value.target.name,
+                        stored,
+                        value,
+                    );
+                    generated.add(value);
+                } else if (
                     value.target.kind === "property" &&
                     RECORDED_STORES.includes(value.target.name)
                 )
-                    recordedStore(
-                        value,
-                        value.target,
-                        expression(value.target.object),
-                        stored,
-                        true,
-                    );
+                    recordedStore(value, value.target, owner, stored, true);
                 else if (value.target.kind === "property")
                     store(
-                        expression(value.target.object),
+                        owner,
                         value.target.name,
                         stored,
                         value.node,
@@ -4822,7 +5332,8 @@ export function engineReach(
             if (
                 reached?.kind === "particle-graph" ||
                 reached?.kind === "particle-set" ||
-                reached?.kind === "particle-system"
+                reached?.kind === "particle-system" ||
+                reached?.kind === "text-font"
             )
                 generationLocals.add(each.local);
         } else if (each.kind === "block")
@@ -4908,6 +5419,7 @@ export function engineReach(
                 "A recursive function running engine operations is not reached yet.",
             );
         const onPath = new Map<IrLocal, GenerationValue>();
+        const literals = new Map<IrLocal, IrExpression>();
         for (const [index, parameter] of fn.parameters.entries()) {
             const argument = passed[index];
             let reached = parameter.rest ? undefined : args[index];
@@ -4929,12 +5441,16 @@ export function engineReach(
                 (known === null || typeof known !== "object")
             )
                 onPath.set(parameter.local, known);
+            // Any other argument is the literal generation reads the
+            // parameter at where no read changes it (`literalOf`).
+            else if (argument && !parameter.rest)
+                literals.set(parameter.local, argument);
         }
         following.add(fn);
         followed.add(fn);
         try {
             return onPaths((callSites.get(fn)?.length ?? 0) > 1, () =>
-                withPathValues(onPath, () => body(fn)),
+                withPathValues(onPath, () => body(fn), literals),
             );
         } finally {
             following.delete(fn);
@@ -5132,6 +5648,7 @@ export function engineReach(
             const name = engineCallName(value);
             const reached = name !== undefined && engineOperation(name);
             if (reached && !outOfOrderReach(name, value, reached)) needs = true;
+            if (joinedStore(value)) needs = true;
             const fn = name === undefined ? programCallee(value) : undefined;
             if (fn && engineFunctions.running.has(fn) && !seen.has(fn)) {
                 seen.add(fn);
@@ -5233,6 +5750,7 @@ export function engineReach(
             [];
         const stores: IrExpression[] = [];
         const visit = (value: IrExpression): void => {
+            if (writesCameraType(value)) unorderedCameraWrite(value.node);
             reachMemberFeature(value);
             const name = engineCallName(value);
             const fn = programCallee(value);
@@ -6676,6 +7194,7 @@ function spelledTaskDescriptor(
         camera: (name) => field(name).cpp,
         task: (name) => field(name).cpp,
         condition: (name) => spelled(field(name).boolean?.(), name),
+        string: (name) => spelled(field(name).text?.(), name),
         number: (name, lane) =>
             spelled(field(name).field?.(lane)?.number?.(), `${name}.${lane}`),
         sampleCount:
@@ -6684,6 +7203,93 @@ function spelledTaskDescriptor(
                 bag.fail(`The task's ${name} is a count generation knows.`)),
         color4: (name) => taskClearColorCpp(field(name)),
     };
+}
+
+/**
+ * `createTextRenderable`'s options, spelled at run time as the entry
+ * compiler's `compileRenderableOptions` snapshots them: each field in
+ * source order, a transform's components each read once in source order
+ * then stored whole; `{}` where none are passed.
+ */
+function textRenderableOptionsCpp(
+    options: IrExpression | undefined,
+    bag: SpelledField | undefined,
+): string {
+    if (!options || generationValue(options) === undefined) return "{}";
+    const object = unview(options);
+    if (object.kind !== "object" || !bag?.field)
+        return refuse(
+            options.node,
+            "Text renderable options require a direct object literal.",
+        );
+    const fail = (node: ts.Node, message: string): never =>
+        refuse(node, message);
+    const statements: string[] = [];
+    let lanes = 0;
+    for (const [index, { name }] of object.layout.fields.entries()) {
+        const value = object.fields[index]!;
+        const field =
+            bag.field(name) ??
+            fail(
+                value.node,
+                `Text renderable option '${name}' is not spelled here.`,
+            );
+        if (
+            name === "position" ||
+            name === "scaling" ||
+            name === "rotationQuaternion"
+        ) {
+            const vector = unview(value);
+            const axes =
+                name === "rotationQuaternion"
+                    ? ["x", "y", "z", "w"]
+                    : ["x", "y", "z"];
+            if (vector.kind !== "object")
+                return fail(
+                    value.node,
+                    "Text transform options require direct component literals; retained vector options are not represented.",
+                );
+            const names = vector.layout.fields.map((each) => each.name);
+            if (
+                names.length !== axes.length ||
+                !axes.every((axis) => names.includes(axis))
+            )
+                fail(
+                    vector.node,
+                    "Text transform options require every component, each once.",
+                );
+            const read = new Map<string, string>();
+            for (const axis of names) {
+                const lane = `text_lane_${lanes++}`;
+                statements.push(
+                    `const double ${lane} = ${
+                        field.field?.(axis)?.number?.() ??
+                        fail(
+                            vector.node,
+                            "Text transform options require named numeric components.",
+                        )
+                    };`,
+                );
+                read.set(axis, lane);
+            }
+            statements.push(
+                `options.${name === "rotationQuaternion" ? "rotation_quaternion" : name} = bbl::${name === "rotationQuaternion" ? "TextQuaternion" : "Vec3d"}{${axes.map((axis) => read.get(axis)!).join(", ")}};`,
+            );
+        } else if (name === "opacity" || name === "order")
+            statements.push(
+                `options.${name} = ${field.number?.() ?? fail(value.node, `Text renderable ${name} is a number.`)};`,
+            );
+        else if (name === "ignoreDepth")
+            statements.push(
+                `options.ignore_depth = ${field.boolean?.() ?? fail(value.node, "Text renderable ignoreDepth is a boolean.")};`,
+            );
+        else
+            fail(
+                value.node,
+                `Text renderable option '${name}' is not represented.`,
+            );
+    }
+    return `[&]() { bbl::TextRenderableOptions options; ${statements.join(" ")} return options; }()`;
 }
 
 /** The light's shadow generator, where a store gave it one. */
@@ -7609,6 +8215,8 @@ const RECORDED_STORES: readonly string[] = [
     "toneMappingEnabled",
     "toneMapping",
     "receiveShadows",
+    "id",
+    "includedOnlyMeshIds",
     ...MATERIAL_COMPOSITION_STORES,
 ];
 
@@ -7619,13 +8227,60 @@ interface EngineFunctions {
 }
 
 /** The functions that run engine operations, themselves or through the program functions they call. */
+/**
+ * Whether an expression writes through a value typed as a camera: a store,
+ * update or delete whose place's object chain holds one, or a method call
+ * on one or on a member of one (`camera.target.set(...)`).
+ */
+function writesCameraType(expression: IrExpression): boolean {
+    let object =
+        expression.kind === "assign" ||
+        expression.kind === "update" ||
+        expression.kind === "delete"
+            ? expression.target.kind === "property" ||
+              expression.target.kind === "element"
+                ? expression.target.object
+                : undefined
+            : expression.kind === "call" && expression.callee.kind === "method"
+              ? expression.callee.receiver
+              : undefined;
+    while (object) {
+        if (engineHandleKind(object.type) === "camera") return true;
+        const read = unview(object);
+        object =
+            read.kind === "property" || read.kind === "element"
+                ? read.object
+                : undefined;
+    }
+    return false;
+}
+
+/**
+ * A store whose place in run order the engine's state reads: a mesh's id
+ * or a light's include set, which join when the set is stored
+ * (`includedMeshesDefinition`).
+ */
+function joinedStore(expression: IrExpression): boolean {
+    return (
+        expression.kind === "assign" &&
+        expression.target.kind === "property" &&
+        (expression.target.name === "id" ||
+            expression.target.name === "includedOnlyMeshIds") &&
+        engineHandleKind(unview(expression.target.object).type) !== undefined
+    );
+}
+
 function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
     const callees = new Map<IrFunction, Set<IrFunction>>();
     const running = new Set<IrFunction>();
     for (const fn of program.functions) {
         const called = new Set<IrFunction>();
         walkFunction(fn, (expression) => {
-            if (engineCallName(expression) !== undefined) running.add(fn);
+            if (
+                engineCallName(expression) !== undefined ||
+                joinedStore(expression)
+            )
+                running.add(fn);
             else if (
                 expression.kind === "call" &&
                 expression.callee.kind === "function"

@@ -19,6 +19,7 @@ import {
 import { isStringValue, type Value } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
 import { pinnedHandleKind } from "../data-types.js";
+import { alphaToCoverageCpp } from "../../engine-operations.js";
 import {
     snakeCase,
     stringLiteral as cppStringLiteral,
@@ -375,7 +376,12 @@ export function compileTextIntrinsic(
         context.admissions.assertTextPipelineMutable(call);
         return {
             kind: "void",
-            cpp: `bbl::set_alpha_to_coverage(${owner.cpp}, ${context.compileBoolean(argumentAt(call, 1))})`,
+            cpp: alphaToCoverageCpp(
+                "text",
+                "",
+                owner.cpp,
+                context.compileBoolean(argumentAt(call, 1)),
+            ),
         };
     }
     if (name === "createTextRenderable") {
@@ -446,29 +452,15 @@ export function compileTextIntrinsic(
     }
     if (name === "loadFont") {
         context.expectArgumentCount(call, 1, 1);
-        const source = context.compileStaticString(argumentAt(call, 0));
-        const asset = context.assetRegistry.registerAsset(source, "binary");
-        const payload = context.assetPayloads.get(asset.source) ?? asset.source;
-        const bytes = readAssetBytesSync(payload, context.options.fileName);
-        try {
-            materializePinnedText(bytes);
-        } catch (error) {
-            context.fail(
-                call,
-                `Pinned font materialization failed: ${String(error)}`,
-            );
-        }
+        const loaded = loadTextFont(
+            context,
+            context.compileStaticString(argumentAt(call, 0)),
+        );
+        if (typeof loaded === "string") context.fail(call, loaded);
         return {
             kind: "text-font",
             cpp: "",
-            textFont: {
-                source: {
-                    source: asset.source,
-                    assetOutput: asset.output,
-                    sha256: textSha256(bytes),
-                },
-                bytes,
-            },
+            textFont: { source: loaded.font, bytes: loaded.bytes },
         };
     }
     context.expectArgumentCount(call, 3, 5);
@@ -489,15 +481,10 @@ export function compileTextIntrinsic(
               )
             : textInput;
     expectTextString(context, textValue, argumentAt(call, 2));
-    // A retained helper can accept any TextData owner, including one created
-    // after that helper was lowered. Keep later owners eligible for live input.
-    const live =
-        textValue.staticString === undefined ||
-        context.sceneManifest.reachedTextData.some((row) => row.layout.live);
     const layout: StaticTextLayout = {
         fontSizePx,
         text: textValue.staticString ?? "",
-        ...(live ? { live: true } : {}),
+        ...(textValue.staticString === undefined ? { live: true } : {}),
     };
     const color = call.arguments[3];
     let liveColor: string | undefined;
@@ -552,63 +539,48 @@ export function compileTextIntrinsic(
                 options,
                 "Text layout options must be a direct static object literal; retained or dynamic option records are not materialized.",
             );
-        layout.options = {};
-        for (const property of context.objectProperties(object)) {
-            const key = ts.isPropertyAssignment(property)
-                ? context.propertyName(property.name)
-                : undefined;
-            if (key === undefined || !ts.isPropertyAssignment(property)) {
-                context.fail(
-                    property,
-                    "Text layout options require static named properties.",
-                );
-            }
-            if (key === "align") {
-                const value = context.compileStaticString(property.initializer);
-                if (value !== "left" && value !== "center" && value !== "right")
-                    context.fail(property, "Unsupported text alignment.");
-                layout.options.align = value;
-            } else if (
-                key === "maxWidth" ||
-                key === "lineHeight" ||
-                key === "letterSpacing" ||
-                key === "tabSize"
-            ) {
-                layout.options[key] = finiteNumber(
-                    context,
-                    property.initializer,
-                    `Text layout ${key}`,
-                );
-            } else
-                context.fail(
-                    property,
-                    `Text layout option '${key}' is not materialized.`,
-                );
-        }
-    }
-    let row: CompiledTextData;
-    try {
-        row = textRow(
-            context,
-            font.textFont!.bytes,
-            layout,
-            font.textFont!.source,
-            context.sceneManifest.reachedTextData.length,
-        );
-    } catch (error) {
-        context.fail(
-            call,
-            `Pinned text materialization failed: ${String(error)}`,
+        layout.options = staticTextLayoutOptions(
+            context.objectProperties(object).map((property) => {
+                const key = ts.isPropertyAssignment(property)
+                    ? context.propertyName(property.name)
+                    : undefined;
+                if (key === undefined || !ts.isPropertyAssignment(property))
+                    context.fail(
+                        property,
+                        "Text layout options require static named properties.",
+                    );
+                return [
+                    key,
+                    key === "align"
+                        ? context.compileStaticString(property.initializer)
+                        : [
+                                "maxWidth",
+                                "lineHeight",
+                                "letterSpacing",
+                                "tabSize",
+                            ].includes(key)
+                          ? compileStaticNumber(
+                                context,
+                                property.initializer,
+                                `Text layout ${key}`,
+                            )
+                          : undefined,
+                ] as const;
+            }),
+            (_option, message) => context.fail(object, message),
         );
     }
-    context.sceneManifest.reachedTextData.push(row);
+    const row = recordTextData(
+        context,
+        { font: font.textFont!.source, bytes: font.textFont!.bytes },
+        layout,
+    );
+    if (typeof row === "string") context.fail(call, row);
     context.reachFeature("text:data", call);
-    if (layout.live) context.reachFeature("text:layout", call);
+    if (row.layout.live) context.reachFeature("text:layout", call);
     return {
         kind: "text-data",
-        cpp: layout.live
-            ? `bbl::create_live_text_data(${row.id}, ${textValue.cpp}${liveColor ? `, ${liveColor}` : ""})`
-            : `bbl::create_compiled_text_data(${row.id})`,
+        cpp: textDataCreationCpp(row, textValue.cpp, liveColor),
         dataType: { kind: "handle", handle: "text-data" },
     };
 }
@@ -686,7 +658,17 @@ function expectTextString(
     }
 }
 
-export function promoteLiveTextData(context: TextIntrinsicContext): void {
+/** What the text records read of a compilation: its assets and the manifest's rows. */
+export type TextRecordContext = Pick<
+    LoweringServices,
+    "assetRegistry" | "assetPayloads" | "sceneManifest"
+> & { readonly options: Pick<LoweringServices["options"], "fileName"> };
+
+/**
+ * Makes every row a live one, its pinned repertoire packaged for native
+ * layout updates: what a text update or weight write needs of each owner.
+ */
+export function promoteLiveTextData(context: TextRecordContext): void {
     for (const row of context.sceneManifest.reachedTextData) {
         if (row.layout.live) continue;
         const payload =
@@ -737,7 +719,7 @@ function textTransportSchema(): TransportSchema {
 }
 
 function textRow(
-    context: TextIntrinsicContext,
+    context: Pick<TextRecordContext, "assetRegistry">,
     fontBytes: Uint8Array,
     layout: StaticTextLayout,
     font: CompiledTextData["font"],
@@ -874,6 +856,109 @@ function compileRenderableOptions(
             );
     }
     return options;
+}
+
+/**
+ * `loadFont`: the font asset at `source`, read and checked by the pin's
+ * materialization at generation; a message saying why it fails otherwise.
+ */
+export function loadTextFont(
+    context: TextRecordContext,
+    source: string,
+): { font: CompiledTextData["font"]; bytes: Uint8Array } | string {
+    const asset = context.assetRegistry.registerAsset(source, "binary");
+    const payload = context.assetPayloads.get(asset.source) ?? asset.source;
+    const bytes = readAssetBytesSync(payload, context.options.fileName);
+    try {
+        materializePinnedText(bytes);
+    } catch (error) {
+        return `Pinned font materialization failed: ${String(error)}`;
+    }
+    return {
+        font: {
+            source: asset.source,
+            assetOutput: asset.output,
+            sha256: textSha256(bytes),
+        },
+        bytes,
+    };
+}
+
+/**
+ * `createDefaultTextData`'s row: its layout shaped by the pin at
+ * generation, live where its text or colour is the run's or an earlier row
+ * already is (a retained helper may take any owner); a message saying why
+ * the pin refused it otherwise.
+ */
+export function recordTextData(
+    context: TextRecordContext,
+    font: { font: CompiledTextData["font"]; bytes: Uint8Array },
+    layout: StaticTextLayout,
+): CompiledTextData | string {
+    const rows = context.sceneManifest.reachedTextData;
+    const live = layout.live || rows.some((row) => row.layout.live);
+    let row: CompiledTextData;
+    try {
+        row = textRow(
+            context,
+            font.bytes,
+            { ...layout, ...(live ? { live: true } : {}) },
+            font.font,
+            rows.length,
+        );
+    } catch (error) {
+        return `Pinned text materialization failed: ${String(error)}`;
+    }
+    rows.push(row);
+    return row;
+}
+
+/** A text layout number: finite, and not negative zero, for static materialization. */
+export function isTextLayoutNumber(value: unknown): value is number {
+    return (
+        typeof value === "number" &&
+        Number.isFinite(value) &&
+        !Object.is(value, -0)
+    );
+}
+
+/** A layout's options generation knows (`align`, `maxWidth`, `lineHeight`, `letterSpacing`, `tabSize`); `fail` names the option. */
+export function staticTextLayoutOptions(
+    entries: readonly (readonly [string, unknown])[],
+    fail: (option: string, message: string) => never,
+): NonNullable<StaticTextLayout["options"]> {
+    const options: NonNullable<StaticTextLayout["options"]> = {};
+    for (const [key, value] of entries) {
+        if (key === "align") {
+            if (value !== "left" && value !== "center" && value !== "right")
+                fail(key, "Unsupported text alignment.");
+            options.align = value;
+        } else if (
+            key === "maxWidth" ||
+            key === "lineHeight" ||
+            key === "letterSpacing" ||
+            key === "tabSize"
+        ) {
+            if (!isTextLayoutNumber(value))
+                fail(
+                    key,
+                    `Text layout ${key} must be finite and not negative zero for static materialization.`,
+                );
+            options[key] = value;
+        } else fail(key, `Text layout option '${key}' is not materialized.`);
+    }
+    return options;
+}
+
+/** The text data rows' native creation: a compiled row, or a live one over its run-time text and colour. */
+export function textDataCreationCpp(
+    row: CompiledTextData,
+    text: string,
+    color?: string,
+): string {
+    return row.layout.live
+        ? `bbl::create_live_text_data(${row.id}, ${text}${color ? `, ${color}` : ""})`
+        : `bbl::create_compiled_text_data(${row.id})`;
 }
 
 function finiteNumber(

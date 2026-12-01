@@ -373,6 +373,7 @@ function engineOriginated(
             engine(() => emission.colorField(object, name, kind)),
         taskTexture: (object, node) =>
             engine(() => emission.taskTexture(object, node)),
+        heldTexture: (value) => engine(() => emission.heldTexture(value)),
         styleAttribute: (node) => emission.styleAttribute(node),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),
@@ -420,6 +421,7 @@ function engineProgram(
                     engineSamples: engineSamples(
                         lowered.parts.engineMsaaSamples,
                     ),
+
                     realm: lowered.facts.realm,
                     native,
                 },
