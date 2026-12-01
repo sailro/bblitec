@@ -444,6 +444,51 @@ export const TUBE = {
 };
 
 /**
+ * The pinned Vec3 math (src/math: add-vec3.ts, vec3-ref.ts and the rest)
+ * as both pipelines spell it over `bbl::Vec3d` operands `a`, `b`, `v`: each
+ * result's lanes, or its number, in the pin's own arithmetic.
+ */
+export const VEC3_MATH = {
+    add: (a: string, b: string): [string, string, string] => [
+        `${a}.x + ${b}.x`,
+        `${a}.y + ${b}.y`,
+        `${a}.z + ${b}.z`,
+    ],
+    subtract: (a: string, b: string): [string, string, string] => [
+        `${a}.x - ${b}.x`,
+        `${a}.y - ${b}.y`,
+        `${a}.z - ${b}.z`,
+    ],
+    cross: (a: string, b: string): [string, string, string] => [
+        `${a}.y * ${b}.z - ${a}.z * ${b}.y`,
+        `${a}.z * ${b}.x - ${a}.x * ${b}.z`,
+        `${a}.x * ${b}.y - ${a}.y * ${b}.x`,
+    ],
+    scale: (v: string, s: string): [string, string, string] => [
+        `${v}.x * ${s}`,
+        `${v}.y * ${s}`,
+        `${v}.z * ${s}`,
+    ],
+    lerp: (a: string, b: string, t: string): [string, string, string] => [
+        `${a}.x + (${b}.x - ${a}.x) * ${t}`,
+        `${a}.y + (${b}.y - ${a}.y) * ${t}`,
+        `${a}.z + (${b}.z - ${a}.z) * ${t}`,
+    ],
+    dot: (a: string, b: string): string =>
+        `${a}.x * ${b}.x + ${a}.y * ${b}.y + ${a}.z * ${b}.z`,
+    /** `Math.sqrt` of the squares' sum, as the pin's `lengthVec3`. */
+    length: (v: string): string =>
+        `std::sqrt(${v}.x * ${v}.x + ${v}.y * ${v}.y + ${v}.z * ${v}.z)`,
+    /** `normalizeVec3ToRef`'s length (`Math.hypot`) and its default epsilon. */
+    hypot: (v: string): string => `std::hypot(${v}.x, ${v}.y, ${v}.z)`,
+    normalizeEpsilon: "1e-10",
+    /** `normalizeVec3`: the generated pinned body (its own length and zero vector). */
+    normalizeFeature: "math:normalize-vec3",
+    normalize: (v: string): string =>
+        `bbl::upstream::normalize_vec3_object(${v})`,
+} as const;
+
+/**
  * `physicsRaycast(world, from, to, query?)` as both pipelines spell it: the
  * generated query over its two points and its filter (every membership and
  * every collision group, triggers missed, where the query names none).
@@ -2737,6 +2782,58 @@ function gizmoOptionsFromBag(
     });
 }
 
+/** A Vec3 math operand as a row takes it, and as its lambda binds it. */
+const VEC3_OPERAND = {
+    vec3: {
+        parameter: { kind: "vec3", precision: "double" },
+        type: "const bbl::Vec3d&",
+    },
+    number: {
+        parameter: { kind: "number", precision: "double" },
+        type: "double",
+    },
+    /** The `out` record a `...ToRef` writes, the program's value. */
+    out: {
+        parameter: {
+            kind: "bag",
+            spell: (out) =>
+                out.boxed?.() ??
+                out.fail("A Vec3 operation's out is not held as a value here."),
+        },
+        type: "const bbl::ir::Value&",
+    },
+} as const satisfies Record<
+    string,
+    { readonly parameter: EngineArgument; readonly type: string }
+>;
+
+/**
+ * A pinned Vec3 math function (\`VEC3_MATH\`) as a row: each operand named
+ * and bound once, as the pin evaluates its arguments before its body, and
+ * \`result\` over the names: a fresh \`{ x, y, z }\` (\`bbl::ir::vec3_value\`),
+ * a number, or the \`out\` a \`...ToRef\` wrote (\`bbl::ir::set_vec3\`).
+ */
+function vec3Operation(
+    operands: readonly (readonly [string, keyof typeof VEC3_OPERAND])[],
+    result: string,
+    options: {
+        readonly required?: number;
+        readonly features?: readonly Feature[];
+        /** An omitted operand's spelling (the pin's parameter default). */
+        readonly defaults?: readonly (string | undefined)[];
+    } = {},
+): EngineOperation {
+    return {
+        features: options.features ?? [],
+        parameters: operands.map(([, kind]) => VEC3_OPERAND[kind].parameter),
+        required: options.required ?? operands.length,
+        spell: (_engine, args) =>
+            `[](${operands.map(([name, kind]) => `${VEC3_OPERAND[kind].type} ${name}`).join(", ")}) { return ${result}; }(${operands.map((_, index) => args[index] ?? options.defaults?.[index] ?? "").join(", ")})`,
+        value: true,
+        synchronous: true,
+    };
+}
+
 /** Each composite gizmo's factory, attach, coordinate mode and disposal, as rows (`COMPOSITE_GIZMOS`). */
 function compositeGizmoOperations(): Record<string, EngineOperation> {
     return Object.fromEntries(
@@ -3513,6 +3610,104 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
+    addVec3: vec3Operation(
+        [
+            ["a", "vec3"],
+            ["b", "vec3"],
+        ],
+        `bbl::ir::vec3_value(bbl::Vec3d{${VEC3_MATH.add("a", "b").join(", ")}})`,
+    ),
+    subtractVec3: vec3Operation(
+        [
+            ["a", "vec3"],
+            ["b", "vec3"],
+        ],
+        `bbl::ir::vec3_value(bbl::Vec3d{${VEC3_MATH.subtract("a", "b").join(", ")}})`,
+    ),
+    crossVec3: vec3Operation(
+        [
+            ["a", "vec3"],
+            ["b", "vec3"],
+        ],
+        `bbl::ir::vec3_value(bbl::Vec3d{${VEC3_MATH.cross("a", "b").join(", ")}})`,
+    ),
+    scaleVec3: vec3Operation(
+        [
+            ["v", "vec3"],
+            ["s", "number"],
+        ],
+        `bbl::ir::vec3_value(bbl::Vec3d{${VEC3_MATH.scale("v", "s").join(", ")}})`,
+    ),
+    dotVec3: vec3Operation(
+        [
+            ["a", "vec3"],
+            ["b", "vec3"],
+        ],
+        `bbl::ir::Value(${VEC3_MATH.dot("a", "b")})`,
+    ),
+    lengthVec3: vec3Operation(
+        [["v", "vec3"]],
+        `bbl::ir::Value(${VEC3_MATH.length("v")})`,
+    ),
+    normalizeVec3: vec3Operation(
+        [["v", "vec3"]],
+        `bbl::ir::vec3_value(${VEC3_MATH.normalize("v")})`,
+        { features: [VEC3_MATH.normalizeFeature] },
+    ),
+    addVec3ToRef: vec3Operation(
+        [
+            ["a", "vec3"],
+            ["b", "vec3"],
+            ["out", "out"],
+        ],
+        `bbl::ir::set_vec3(out, ${VEC3_MATH.add("a", "b").join(", ")})`,
+    ),
+    subtractVec3ToRef: vec3Operation(
+        [
+            ["a", "vec3"],
+            ["b", "vec3"],
+            ["out", "out"],
+        ],
+        `bbl::ir::set_vec3(out, ${VEC3_MATH.subtract("a", "b").join(", ")})`,
+    ),
+    crossVec3ToRef: vec3Operation(
+        [
+            ["a", "vec3"],
+            ["b", "vec3"],
+            ["out", "out"],
+        ],
+        `bbl::ir::set_vec3(out, ${VEC3_MATH.cross("a", "b").join(", ")})`,
+    ),
+    scaleVec3ToRef: vec3Operation(
+        [
+            ["v", "vec3"],
+            ["s", "number"],
+            ["out", "out"],
+        ],
+        `bbl::ir::set_vec3(out, ${VEC3_MATH.scale("v", "s").join(", ")})`,
+    ),
+    lerpVec3ToRef: vec3Operation(
+        [
+            ["a", "vec3"],
+            ["b", "vec3"],
+            ["t", "number"],
+            ["out", "out"],
+        ],
+        `bbl::ir::set_vec3(out, ${VEC3_MATH.lerp("a", "b", "t").join(", ")})`,
+    ),
+    /** Zero within `epsilon` (the pin's default), else each lane times the inverse length. */
+    normalizeVec3ToRef: vec3Operation(
+        [
+            ["v", "vec3"],
+            ["out", "out"],
+            ["epsilon", "number"],
+        ],
+        `[&] { const double length = ${VEC3_MATH.hypot("v")}; if (length <= epsilon) return bbl::ir::set_vec3(out, 0.0, 0.0, 0.0); const double inverse = 1.0 / length; return bbl::ir::set_vec3(out, ${VEC3_MATH.scale("v", "inverse").join(", ")}); }()`,
+        {
+            required: 2,
+            defaults: [undefined, undefined, VEC3_MATH.normalizeEpsilon],
+        },
+    ),
     /** Its result the pin's record (`bbl::ir::physics_raycast_value`); a query bag is the entry compiler's alone. */
     physicsRaycast: {
         features: [],

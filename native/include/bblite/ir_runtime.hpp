@@ -2674,6 +2674,15 @@ template <typename Data> [[nodiscard]] Value mesh_data_value(const Data& data) {
                                Value(static_cast<double>(data.index_count))});
 }
 
+/** A pinned `...ToRef`'s writes: `out.x`, `out.y`, `out.z` in that order; `out`, which it returns. */
+inline Value set_vec3(const Value& out, double x, double y, double z) {
+    static PropertyCache x_cache, y_cache, z_cache;
+    set(out, "x", Value(x), x_cache);
+    set(out, "y", Value(y), y_cache);
+    set(out, "z", Value(z), z_cache);
+    return out;
+}
+
 /** A native three-lane vector (a `Vec3d`) as the pin's fresh `{ x, y, z }`. */
 template <typename Vector> [[nodiscard]] Value vec3_value(const Vector& vector) {
     static const Shape& shape = Shape::literal({"x", "y", "z"});
