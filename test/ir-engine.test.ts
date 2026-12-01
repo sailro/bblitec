@@ -2707,7 +2707,7 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("light:hemispheric"));
 });
 
-test("refuses a setter on one of the PBR materials a creation at run time makes, whose record they all share", () => {
+test("splits a material helper per call site where a setter takes one call's result, and refuses one its record shares", () => {
     const source = (
         inHelper: string,
         outside: string,
@@ -2737,20 +2737,39 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `;
+    // One creation per call site, as the entry compiler inlines each call:
+    // the setter stamps the third material alone.
+    const emissive = (inHelper: string, outside: string) =>
+        compileIrSource(source(inHelper, outside), {
+            fileName: "per-call-site.ts",
+        }).manifest.scenePbrMaterials?.map(
+            (record) => record.hasEmissiveColor === true,
+        );
+    assert.deepEqual(
+        emissive("", "setPbrEmissive(glow, [0.8, 0.28, 0.08]);"),
+        [false, true],
+    );
+    // Every material of the creation takes it: one record, no split.
+    assert.deepEqual(
+        emissive("setPbrEmissive(result, [0.8, 0.28, 0.08]);", ""),
+        [true],
+    );
+    // One call site run several times shares one record, which a setter
+    // on one of its materials would stamp for all.
     assert.throws(
         () =>
             compileIrSource(
-                source("", "setPbrEmissive(glow, [0.8, 0.28, 0.08]);"),
+                source(
+                    "",
+                    `for (const red of [0, 1, 2]) {
+        const made = material([red, 0, 0]);
+        if (red === 2) setPbrEmissive(made, [0.8, 0.28, 0.08]);
+    }`,
+                ),
                 { fileName: "shared-profile.ts" },
             ),
         /setPbrEmissive on one of the PBR materials a creation at run time makes is not reached yet/,
     );
-    // Every material of the creation takes it: the record they share.
-    const { manifest } = compileIrSource(
-        source("setPbrEmissive(result, [0.8, 0.28, 0.08]);", ""),
-        { fileName: "every-profile.ts" },
-    );
-    assert.equal(manifest.scenePbrMaterials?.[0]?.hasEmissiveColor, true);
 });
 
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {

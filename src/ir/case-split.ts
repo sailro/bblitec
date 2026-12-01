@@ -28,10 +28,12 @@ import {
     recordObjectType,
 } from "../compiler/type-facts.js";
 import {
+    directCalls,
     engineCallName,
     generationValue,
     isGenerationList,
     knownLoopElements,
+    localCalledFunctions,
     localsStoredThrough,
     passedArguments,
     settledTest,
@@ -40,6 +42,7 @@ import {
     withPathValues,
     type GenerationValue,
 } from "./engine.js";
+import { runtimeProfileConstructionIntrinsics } from "../compiler/runtime-construction.js";
 import type {
     IrBlock,
     IrExpression,
@@ -87,6 +90,7 @@ export function splitCreationCases(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): void {
+    splitCallSites(program, checker);
     const reads = definesAccessors(program);
     const storedThrough = localsStoredThrough(
         program.functions.map((fn) => fn.body),
@@ -121,6 +125,195 @@ export function splitCreationCases(
             return selection(expression, split.arms, split.creations, checker);
         });
     }
+}
+
+/** The selections `splitCallSites` made: one creation per call site of their function. */
+const callSiteSelections = new WeakSet<IrExpression>();
+
+/** Whether an expression is a selection of one creation per call site of its function (`splitCallSites`). */
+export function selectsPerCallSite(expression: IrExpression): boolean {
+    return callSiteSelections.has(expression);
+}
+
+/**
+ * A function making a material at run time that it returns, called at
+ * several sites, where an engine call outside it takes one call's result
+ * as its material (a setter): the entry compiler inlines each call, so
+ * each result is a material of its own, which the setter stamps alone. The
+ * function takes its call site's index as a parameter of its own, and each
+ * creation it returns becomes one per site, selected by that index.
+ */
+function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
+    const sites = new Map([
+        ...directCalls(program),
+        ...localCalledFunctions(program),
+    ]);
+    const taken = takenAsMaterial(program);
+    let next =
+        Math.max(
+            0,
+            ...program.functions.flatMap((fn) => [
+                ...fn.locals.map((local) => local.id),
+                ...fn.parameters.map((parameter) => parameter.local.id),
+            ]),
+        ) + 1;
+    for (const [fn, calls] of sites) {
+        if (
+            fn.async ||
+            fn.generator ||
+            calls.length < 2 ||
+            calls.length > MAX_ARMS ||
+            !calls.some((call) => taken.has(call)) ||
+            fn.parameters.some((each) => each.rest || each.initializer) ||
+            calls.some(
+                (call) =>
+                    call.kind !== "call" ||
+                    call.arguments.some((each) => each.spread) ||
+                    call.arguments.length > fn.parameters.length,
+            )
+        )
+            continue;
+        const creations = returnedCreations(fn);
+        if (creations.length === 0) continue;
+        const number = checker.getNumberType();
+        const site: IrLocal = {
+            id: next++,
+            name: "callSite",
+            type: number,
+            declaration: fn.declaration,
+            function: fn,
+            captured: false,
+            reassigned: false,
+        };
+        const arms = outcomeCombinations([
+            {
+                parameter: site,
+                path: [],
+                read: {
+                    kind: "local",
+                    local: site,
+                    node: fn.declaration,
+                    type: number,
+                },
+                outcomes: calls.map((_, index) => index),
+            },
+        ]);
+        // Each call passes its index, after an undefined for each
+        // parameter it leaves out.
+        const index = new Map(calls.map((call, at) => [call, at]));
+        for (const caller of program.functions)
+            rewriteFunction(caller, (expression) => {
+                const at = index.get(expression);
+                if (at === undefined || expression.kind !== "call")
+                    return undefined;
+                const omitted = fn.parameters.length - expression.arguments.length;
+                return {
+                    ...expression,
+                    arguments: [
+                        ...expression.arguments,
+                        ...Array.from({ length: omitted }, () => ({
+                            spread: false,
+                            value: {
+                                kind: "constant" as const,
+                                value: undefined,
+                                node: expression.node,
+                                type: checker.getUndefinedType(),
+                            },
+                        })),
+                        {
+                            spread: false,
+                            value: {
+                                kind: "constant",
+                                value: at,
+                                node: expression.node,
+                                type: number,
+                            },
+                        },
+                    ],
+                };
+            });
+        fn.parameters.push({ local: site, rest: false });
+        rewriteFunction(fn, (expression) => {
+            if (!creations.includes(expression)) return undefined;
+            const selected = selection(
+                expression,
+                arms,
+                arms.map(() => ({ ...expression })),
+                checker,
+            );
+            callSiteSelections.add(selected);
+            return selected;
+        });
+    }
+}
+
+/** The calls of program functions whose result an engine call takes as its material (a setter's first argument), directly or through a local never reassigned. */
+function takenAsMaterial(program: IrProgram): Set<IrExpression> {
+    const declaredWith = new Map<IrLocal, IrExpression>();
+    const materials: IrExpression[] = [];
+    for (const fn of program.functions)
+        walker(
+            (expression) => {
+                const name = engineCallName(expression);
+                const first = engineOperation(name ?? "")?.parameters[0];
+                const argument =
+                    expression.kind === "call" ? expression.arguments[0] : undefined;
+                if (
+                    first?.kind === "handle" &&
+                    first.handle === "material" &&
+                    argument &&
+                    !argument.spread
+                )
+                    materials.push(unview(argument.value));
+            },
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    !statement.local.reassigned
+                )
+                    declaredWith.set(statement.local, unview(statement.initializer));
+            },
+        ).block(fn.body);
+    return new Set(
+        materials.flatMap((material) => {
+            const call =
+                material.kind === "local"
+                    ? declaredWith.get(material.local)
+                    : material;
+            return call?.kind === "call" ? [call] : [];
+        }),
+    );
+}
+
+/** The creations of a material at run time a function returns, directly or through a local of its own never reassigned. */
+function returnedCreations(fn: IrFunction): IrExpression[] {
+    const declaredWith = new Map<IrLocal, IrExpression>();
+    const returned: IrExpression[] = [];
+    walker(
+        () => undefined,
+        (statement) => {
+            if (
+                statement.kind === "declare" &&
+                statement.initializer &&
+                !statement.local.reassigned
+            )
+                declaredWith.set(statement.local, unview(statement.initializer));
+            if (statement.kind === "return" && statement.value)
+                returned.push(unview(statement.value));
+        },
+    ).block(fn.body);
+    return returned.flatMap((value) => {
+        const creation =
+            value.kind === "local" ? declaredWith.get(value.local) : value;
+        const name = creation && engineCallName(creation);
+        return creation &&
+            name !== undefined &&
+            runtimeProfileConstructionIntrinsics.has(name) &&
+            engineOperation(name)?.result === "material"
+            ? [creation]
+            : [];
+    });
 }
 
 /** A creation split over its arms: one creation per arm. */

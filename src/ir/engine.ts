@@ -593,8 +593,60 @@ function literalProperty(
         : value;
 }
 
+/**
+ * The functions a local never reassigned is declared with, every read of
+ * the local a call of it (`const plane = (...) => ...; plane(a);`): their
+ * calls are all direct, as a declared function's. Each with its calls.
+ */
+export function localCalledFunctions(
+    program: IrProgram,
+): Map<IrFunction, IrExpression[]> {
+    const reads = new Map<IrLocal, number>();
+    const calls = new Map<IrLocal, IrExpression[]>();
+    const declared = new Map<IrLocal, IrFunction>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "local")
+                    reads.set(
+                        expression.local,
+                        (reads.get(expression.local) ?? 0) + 1,
+                    );
+                const callee =
+                    expression.kind === "call" &&
+                    expression.callee.kind === "value"
+                        ? unview(expression.callee.value)
+                        : undefined;
+                if (callee?.kind === "local")
+                    calls.set(callee.local, [
+                        ...(calls.get(callee.local) ?? []),
+                        expression,
+                    ]);
+            },
+            (statement) => {
+                const initializer =
+                    statement.kind === "declare" && statement.initializer
+                        ? unview(statement.initializer)
+                        : undefined;
+                if (
+                    statement.kind === "declare" &&
+                    !statement.local.reassigned &&
+                    initializer?.kind === "closure"
+                )
+                    declared.set(statement.local, initializer.function);
+            },
+        );
+    const called = new Map<IrFunction, IrExpression[]>();
+    for (const [local, fn] of declared) {
+        const sites = calls.get(local) ?? [];
+        if (reads.get(local) === sites.length) called.set(fn, sites);
+    }
+    return called;
+}
+
 /** The call sites of each function the program only calls directly, never taking it as a value. */
-function directCalls(program: IrProgram): Map<IrFunction, IrExpression[]> {
+export function directCalls(program: IrProgram): Map<IrFunction, IrExpression[]> {
     const calls = new Map<IrFunction, IrExpression[]>();
     const values = new Set<IrFunction>();
     for (const fn of program.functions)

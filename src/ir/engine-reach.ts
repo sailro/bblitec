@@ -20,6 +20,7 @@ import {
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
 import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
+import { selectsPerCallSite } from "./case-split.js";
 import {
     decideSsaoTask,
     decideSsaoTemporal,
@@ -193,6 +194,7 @@ import {
     isGeneratedGltfData,
     settledTest,
     assignedValueRead,
+    localCalledFunctions,
     nestedBlocks,
     withPathValues,
     withoutPathValues,
@@ -2420,17 +2422,27 @@ export function engineReach(
      * where their creation runs (`runsWhere`).
      */
     const profiledPbrMaterials = new Map<number, Set<string | undefined>>();
-    /** Where a creation of a profiled PBR material runs. */
+    /** The profiled PBR materials a creation on one path made, each with where it ran. */
+    const madeWhere = new WeakMap<Reached, string | undefined>();
+    /**
+     * Where a creation of a profiled PBR material runs; on a path, the
+     * material it made there, which carries where (`madeWhere`).
+     */
     const profiledCreationRuns = (
         made: Reached | undefined,
         call: IrExpression,
-    ): void => {
+    ): Reached | undefined => {
         const index =
             made?.kind === "material"
                 ? made.value.scenePbrMaterialIndex
                 : undefined;
-        if (index !== undefined)
-            profiledPbrMaterials.get(index)?.add(runsWhere(call));
+        const runs = index === undefined ? undefined : profiledPbrMaterials.get(index);
+        if (!made || !runs) return made;
+        const where = runsWhere(call);
+        runs.add(where);
+        const instance = { ...made };
+        madeWhere.set(instance, where);
+        return instance;
     };
     /** The setters on profiled PBR materials, by setter and record: where each runs. */
     const profiledStamps = new Map<
@@ -2462,7 +2474,13 @@ export function engineReach(
                 node: call.node,
                 runs: new Set(),
             };
-            stamp.runs.add(runsWhere(call));
+            // A material one path made is that path's; any other, the
+            // setter's own walk.
+            stamp.runs.add(
+                material && madeWhere.has(material)
+                    ? madeWhere.get(material)
+                    : runsWhere(call),
+            );
             profiledStamps.set(key, stamp);
         }
         return index;
@@ -7560,11 +7578,11 @@ export function engineReach(
                 // A material made on several paths is one creation site the
                 // run constructs at each: through its runtime profile, as out
                 // of run order, rather than a scene slot per walk.
-                if (severalPaths > 0 && madeAtRunTimeOnPaths(name)) {
-                    const made = constructAt(name, value);
-                    profiledCreationRuns(made, value);
-                    return made;
-                }
+                if (severalPaths > 0 && madeAtRunTimeOnPaths(name))
+                    return profiledCreationRuns(
+                        constructAt(name, value),
+                        value,
+                    );
                 const reached = operation(name, value, args);
                 // Walked on several paths (`walkIterations`, a function
                 // followed per call), what it made is each path's: a read
@@ -8597,6 +8615,14 @@ export function engineReach(
                         needs = true;
                 });
             if (joinedStore(value)) needs = true;
+            // One creation per call site, selected by the site's index
+            // (`splitCallSites`): which one each call makes.
+            if (
+                value.kind === "conditional" &&
+                selectsPerCallSite(value) &&
+                readsAny(value.test, parameters)
+            )
+                needs = true;
             const fn = name === undefined ? programCallee(value) : undefined;
             if (fn && engineFunctions.running.has(fn) && !seen.has(fn)) {
                 seen.add(fn);
@@ -8858,29 +8884,11 @@ export function engineReach(
     /** The calls whose results nothing reads: a statement's, or its await's. */
     const discardedCalls = new Set<IrExpression>();
     const referenced = new Set<IrFunction>();
-    const localReads = new Map<IrLocal, number>();
-    const calleeReads = new Map<IrLocal, IrExpression[]>();
-    const declaredWith = new Map<IrLocal, IrFunction>();
     const speedRatioStores: (IrExpression & { kind: "assign" })[] = [];
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expression) => {
-                if (expression.kind === "local")
-                    localReads.set(
-                        expression.local,
-                        (localReads.get(expression.local) ?? 0) + 1,
-                    );
-                const callee =
-                    expression.kind === "call" &&
-                    expression.callee.kind === "value"
-                        ? unview(expression.callee.value)
-                        : undefined;
-                if (callee?.kind === "local")
-                    calleeReads.set(callee.local, [
-                        ...(calleeReads.get(callee.local) ?? []),
-                        expression,
-                    ]);
                 if (
                     engineCallName(expression) ===
                     "createPropertyAnimationGroup"
@@ -8935,25 +8943,12 @@ export function engineReach(
                         value.kind === "await" ? unview(value.value) : value,
                     );
                 }
-                const initializer =
-                    statement.kind === "declare" && statement.initializer
-                        ? unview(statement.initializer)
-                        : undefined;
-                if (
-                    statement.kind === "declare" &&
-                    !statement.local.reassigned &&
-                    initializer?.kind === "closure"
-                )
-                    declaredWith.set(statement.local, initializer.function);
             },
         );
-    // A function a local never reassigned is declared with, every read of
-    // the local a call of it (`const plane = (...) => ...; plane(a);`):
-    // its calls are all direct, as a declared function's.
+    // A function a local is declared with, called only through it
+    // (`localCalledFunctions`): its calls are all direct.
     const calledDirectly = new Set<IrFunction>();
-    for (const [local, fn] of declaredWith) {
-        const sites = calleeReads.get(local) ?? [];
-        if (localReads.get(local) !== sites.length) continue;
+    for (const [fn, sites] of localCalledFunctions(program)) {
         calledDirectly.add(fn);
         callSites.set(fn, sites);
     }
