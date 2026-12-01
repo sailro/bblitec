@@ -1233,10 +1233,7 @@ function emitSsaoSettingAssignment(
     const engine = context.requireEngine(owner, expression);
     requireSimpleAssignment(context, expression, "SSAO setting");
     const refuse = (why: string): never =>
-        context.fail(
-            left,
-            `SSAO ${record} '${setting}' write is not lowered: ${why}.`,
-        );
+        context.fail(left, ssaoWriteRefusal(record, setting, why));
     const native = ssaoRecordCpp(record, engine, owner.cpp);
     if (record === "task" && setting === "normalTexture") {
         const normal = context.symbols.isNullishLiteral(
@@ -1250,11 +1247,8 @@ function emitSsaoSettingAssignment(
               );
         if (normal) {
             const known = context.sceneManifest.ssaoNormalAttachment(manifest);
-            if (known !== undefined && known !== normal.attachment) {
-                return refuse(
-                    `the task's normal input is its ${known} attachment, and one plan composes one normal format`,
-                );
-            }
+            if (known !== undefined && known !== normal.attachment)
+                return refuse(ssaoNormalAttachmentConflict(known));
             context.sceneManifest.recordSsaoNormalAttachment(
                 normal.attachment,
                 manifest,
@@ -1267,13 +1261,9 @@ function emitSsaoSettingAssignment(
         });
         return true;
     }
-    const field = SSAO_RECORD_FIELDS[record][setting];
-    if (!field) {
-        return refuse(
-            `the ${record === "task" ? "task" : "record"} publishes no such setting`,
-        );
-    }
-    if (field.derived) return refuse("the pin derives it");
+    const field = writtenSsaoSetting(record, setting, (message) =>
+        context.fail(left, message),
+    );
     if (field.live)
         context.sceneManifest.recordSsaoLiveSetting(field.live, manifest);
     const value =
@@ -3047,9 +3037,11 @@ import {
 import { compileRenderTextureValue } from "./intrinsics/engine-options.js";
 import {
     compileNormalInput,
-    SSAO_RECORD_FIELDS,
     ssaoRecordCpp,
+    ssaoNormalAttachmentConflict,
     ssaoRecordOf,
+    ssaoWriteRefusal,
+    writtenSsaoSetting,
 } from "./intrinsics/ssao-options.js";
 import { postProcessParamSlot } from "../post-process-effects.js";
 import {

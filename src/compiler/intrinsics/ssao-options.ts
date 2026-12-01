@@ -15,10 +15,6 @@ import type {
     SsaoTaskManifest,
     Value,
 } from "../types.js";
-import {
-    compileOptionalStaticBoolean,
-    staticNumberValue,
-} from "../option-helpers.js";
 import { recordAt } from "../record-access.js";
 import {
     SSAO_INTRINSICS,
@@ -59,7 +55,7 @@ export function isSsaoIntrinsic(name: string): boolean {
 export type SsaoRecord = "task" | NonNullable<Value["taskRecord"]>;
 
 /** One setting a record publishes, as the native record holds it. */
-interface SsaoRecordField {
+export interface SsaoRecordField {
     native: string;
     kind: "boolean" | "number" | "string";
     /** The pin derives it (`active`, `resetVersion`): a read, never a write. */
@@ -95,6 +91,41 @@ export const SSAO_RECORD_FIELDS: Readonly<
         enabled: { native: "enabled", kind: "boolean", live: "pruning" },
     },
 };
+
+/** Why a write of an SSAO record's setting is not lowered, as both pipelines refuse it. */
+export function ssaoWriteRefusal(
+    record: SsaoRecord,
+    setting: string,
+    why: string,
+): string {
+    return `SSAO ${record} '${setting}' write is not lowered: ${why}.`;
+}
+
+/** Why a normal input of another attachment than the task's is not lowered. */
+export function ssaoNormalAttachmentConflict(
+    held: GeometryTextureTypeName,
+): string {
+    return `the task's normal input is its ${held} attachment, and one plan composes one normal format`;
+}
+
+/**
+ * The setting a write names on an SSAO record (`SSAO_RECORD_FIELDS`),
+ * refusing (`fail`) one the record does not publish or the pin derives.
+ */
+export function writtenSsaoSetting(
+    record: SsaoRecord,
+    setting: string,
+    fail: (message: string) => never,
+): SsaoRecordField {
+    const refuse = (why: string): never =>
+        fail(ssaoWriteRefusal(record, setting, why));
+    const field = SSAO_RECORD_FIELDS[record][setting];
+    if (!field)
+        return refuse(
+            `the ${record === "task" ? "task" : "record"} publishes no such setting`,
+        );
+    return field.derived ? refuse("the pin derives it") : field;
+}
 
 /** The record an SSAO value names, if it names one. */
 export function ssaoRecordOf(value: Value): SsaoRecord | undefined {
@@ -200,11 +231,78 @@ export interface SsaoInputs {
         readonly attachment: GeometryTextureTypeName;
         readonly known: boolean;
     };
-    /** `temporal`'s options composition forwards. */
-    readonly temporalOptions: Readonly<Record<string, PostProcessOptionValue>>;
-    readonly velocity?: {
-        readonly attachment: GeometryTextureTypeName;
-        readonly previousDepth: boolean;
+    readonly temporal: SsaoTemporalDecision;
+    /** The attachment `temporal.velocityTexture` names, where it names one. */
+    readonly velocity?: GeometryTextureTypeName;
+}
+
+/** `config.temporal` as composition records it (`decideSsaoTemporal`). */
+export interface SsaoTemporalDecision {
+    /** The options composition forwards to the pin's factory. */
+    readonly options: Readonly<Record<string, PostProcessOptionValue>>;
+    /** Present where `velocityTexture` is named, with `velocityHasPreviousDepth`. */
+    readonly velocity?: { readonly previousDepth: boolean };
+    /** `historySamples` only run time knows, which is the factory's argument. */
+    readonly runTimeHistorySamples: boolean;
+}
+
+/**
+ * `config.temporal`: a boolean, or the reconstruction options this port
+ * carries, as both pipelines decide them; each pipeline compiles the
+ * velocity input and a run-time `historySamples` the decision names.
+ */
+export function decideSsaoTemporal(
+    descriptor: TaskDescriptor,
+): SsaoTemporalDecision {
+    if (!descriptor.property("temporal"))
+        return { options: {}, runTimeHistorySamples: false };
+    if (!descriptor.isObject("temporal"))
+        return {
+            options: {
+                temporal: descriptor.optionValue(
+                    "temporal",
+                    "createSsaoTask temporal",
+                    { kind: "boolean" },
+                ),
+            },
+            runTimeHistorySamples: false,
+        };
+    const temporal = descriptor.object("temporal");
+    const options: Record<string, PostProcessOptionValue> = {};
+    let velocity = false;
+    let previousDepth = false;
+    let runTimeHistorySamples = false;
+    for (const key of temporal.names) {
+        const label = `createSsaoTask temporal.${key}`;
+        if (key === "enabled") {
+            options["temporal.enabled"] = temporal.optionValue(key, label, {
+                kind: "boolean",
+            });
+        } else if (key === "historySamples") {
+            // The limit selects no pass: one only run time knows is the
+            // factory's argument, validated there as the pin validates it.
+            const known = temporal.generationNumber(key);
+            if (known !== undefined) options["temporal.historySamples"] = known;
+            else runTimeHistorySamples = true;
+        } else if (key === "velocityTexture") {
+            velocity = true;
+        } else if (key === "velocityHasPreviousDepth") {
+            previousDepth =
+                temporal.optionValue(key, label, { kind: "boolean" }) === true;
+        } else {
+            return temporal.fail(
+                temporal.property(key) ?? temporal.site,
+                `createSsaoTask temporal.${key} is not a reconstruction option the pin declares.`,
+            );
+        }
+    }
+    // The pin's own refusal: previous depth names the velocity's Z.
+    if (!velocity && previousDepth)
+        options["temporal.velocityHasPreviousDepth"] = true;
+    return {
+        options,
+        ...(velocity ? { velocity: { previousDepth } } : {}),
+        runTimeHistorySamples,
     };
 }
 
@@ -227,7 +325,7 @@ export function decideSsaoTask(
             { module: SSAO_MODULE, factory: "createSsaoTask" },
             HANDLE_OPTIONS,
         ),
-        ...inputs.temporalOptions,
+        ...inputs.temporal.options,
     };
     if (options.normalSpace !== undefined && options.normalSpace !== "view")
         descriptor.fail(
@@ -240,104 +338,34 @@ export function decideSsaoTask(
         options,
         ...(inputs.normal ? { normalAttachment: inputs.normal.attachment } : {}),
         initialNormal: inputs.normal !== undefined,
-        ...(inputs.velocity ? { velocity: inputs.velocity } : {}),
+        ...(inputs.temporal.velocity && inputs.velocity
+            ? {
+                  velocity: {
+                      attachment: inputs.velocity,
+                      previousDepth: inputs.temporal.velocity.previousDepth,
+                  },
+              }
+            : {}),
         halfResolution: false,
         motionPruning: false,
         live: [],
     };
 }
 
-/** What `config.temporal` compiles to beyond the options composition forwards. */
-interface CompiledTemporal {
-    options: Record<string, PostProcessOptionValue>;
-    /** `velocityTexture` as the factory's argument, with what composition reads of it. */
-    velocity?: {
-        cpp: string;
-        attachment: GeometryTextureTypeName;
-        previousDepth: boolean;
-    };
-    /** A `historySamples` only run time knows, as the factory's argument. */
-    historySamples?: string;
-}
-
-/** `config.temporal`: a boolean, or the reconstruction options this port carries. */
-function compileTemporal(
+/** The `config.temporal` member `name` its decision names (`decideSsaoTemporal`). */
+function temporalMember(
     context: EngineIntrinsicContext,
     object: ts.ObjectLiteralExpression,
-): CompiledTemporal {
-    const expression = context.objectProperty(object, "temporal");
-    if (!expression) return { options: {} };
-    const unwrapped = context.unwrap(expression);
-    if (!ts.isObjectLiteralExpression(unwrapped)) {
-        return {
-            options: {
-                temporal: compileOptionalStaticBoolean(
-                    context,
-                    expression,
-                    true,
-                    "createSsaoTask temporal",
-                ),
-            },
-        };
-    }
-    const compiled: CompiledTemporal = { options: {} };
-    const options = compiled.options;
-    let velocity:
-        { cpp: string; attachment: GeometryTextureTypeName } | undefined;
-    let previousDepth = false;
-    for (const property of unwrapped.properties) {
-        const key = ts.isPropertyAssignment(property)
-            ? context.propertyName(property.name)
-            : undefined;
-        if (!key || !ts.isPropertyAssignment(property)) {
-            return context.fail(
-                property,
-                "createSsaoTask temporal options must be named properties.",
-            );
-        }
-        if (key === "enabled") {
-            options["temporal.enabled"] = compileOptionalStaticBoolean(
-                context,
-                property.initializer,
-                true,
-                "createSsaoTask temporal.enabled",
-            );
-        } else if (key === "historySamples") {
-            // The limit selects no pass: one only run time knows is the
-            // factory's argument, validated there as the pin validates it.
-            const known = staticNumberValue(context, property.initializer);
-            if (known !== undefined) options["temporal.historySamples"] = known;
-            else
-                compiled.historySamples = context.compileNumber(
-                    property.initializer,
-                    "double",
-                );
-        } else if (key === "velocityTexture") {
-            velocity = geometryAttachmentInput(
-                context,
-                property.initializer,
-                "createSsaoTask temporal.velocityTexture",
-            );
-        } else if (key === "velocityHasPreviousDepth") {
-            previousDepth = compileOptionalStaticBoolean(
-                context,
-                property.initializer,
-                false,
-                "createSsaoTask temporal.velocityHasPreviousDepth",
-            );
-        } else {
-            return context.fail(
-                property,
-                `createSsaoTask temporal.${key} is not a reconstruction option the pin declares.`,
-            );
-        }
-    }
-    if (velocity) compiled.velocity = { ...velocity, previousDepth };
-    else if (previousDepth) {
-        // The pin's own refusal: previous depth names the velocity's Z.
-        options["temporal.velocityHasPreviousDepth"] = true;
-    }
-    return compiled;
+    name: string,
+): ts.Expression {
+    const temporal = context.expectObjectLiteral(
+        context.objectProperty(object, "temporal") ??
+            context.fail(object, "createSsaoTask names no temporal options."),
+    );
+    return (
+        context.objectProperty(temporal, name) ??
+        context.fail(temporal, `createSsaoTask temporal names no ${name}.`)
+    );
 }
 
 /** What compiling an SSAO normal input reads: values, the condition, refusals. */
@@ -610,9 +638,23 @@ function compileCreateSsaoTask(
         return context.fail(object, "createSsaoTask requires a camera.");
     const camera = context.compileValue(cameraExpression);
     context.expectKind(camera, "camera", cameraExpression);
-    const temporal = compileTemporal(context, object);
+    const descriptor = compilerTaskDescriptor(context, object);
+    const temporal = decideSsaoTemporal(descriptor);
+    const velocity =
+        temporal.velocity &&
+        geometryAttachmentInput(
+            context,
+            temporalMember(context, object, "velocityTexture"),
+            "createSsaoTask temporal.velocityTexture",
+        );
+    const historyCpp = temporal.runTimeHistorySamples
+        ? context.compileNumber(
+              temporalMember(context, object, "historySamples"),
+              "double",
+          )
+        : "std::nullopt";
     const manifest = decideSsaoTask(
-        compilerTaskDescriptor(context, object),
+        descriptor,
         {
             ...(normalAttachment !== undefined
                 ? {
@@ -622,23 +664,15 @@ function compileCreateSsaoTask(
                       },
                   }
                 : {}),
-            temporalOptions: temporal.options,
-            ...(temporal.velocity
-                ? {
-                      velocity: {
-                          attachment: temporal.velocity.attachment,
-                          previousDepth: temporal.velocity.previousDepth,
-                      },
-                  }
-                : {}),
+            temporal,
+            ...(velocity ? { velocity: velocity.attachment } : {}),
         },
         context.sceneManifest.ssaoTasks.length,
     );
     context.sceneManifest.recordSsaoTask(manifest);
     if (!normalKnown)
         context.sceneManifest.recordSsaoLiveSetting("normal", manifest);
-    const velocityCpp = temporal.velocity?.cpp ?? "std::nullopt";
-    const historyCpp = temporal.historySamples ?? "std::nullopt";
+    const velocityCpp = velocity ? velocity.cpp : "std::nullopt";
     return {
         kind: "task",
         cpp: SSAO_CALLS.task(

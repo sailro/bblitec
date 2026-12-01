@@ -3170,6 +3170,20 @@ export function renderTextureValueCpp(value: string): string {
 }
 
 /**
+ * A render texture slot that may hold none (an SSAO normal input), from a
+ * value a dynamic place holds: undefined or null names none, another value
+ * is read as `renderTextureValueCpp` reads it.
+ */
+export function optionalRenderTextureValueCpp(value: string): string {
+    return `[](const bbl::ir::Value& texture) { return bbl::ir::is_nullish(texture) ? std::optional<bbl::RenderTextureRef>{} : std::optional<bbl::RenderTextureRef>{${renderTextureValueCpp("texture")}}; }(${value})`;
+}
+
+/** A render texture slot that may hold none, read as a value: null, or the texture boxed. */
+export function optionalRenderTextureBoxedCpp(slot: string): string {
+    return `[](const std::optional<bbl::RenderTextureRef>& texture) { return texture ? bbl::ir::box_engine(*texture) : bbl::ir::Value(bbl::js::Null{}); }(${slot})`;
+}
+
+/**
  * `Mesh.id`, the join key `lightAffectsMesh` reads against a light's
  * `includedOnlyMeshIds` (src/render/mesh-light-selection.ts): each mesh's
  * latest id, in the order of its latest write. A program that restricts a
@@ -5419,6 +5433,16 @@ export const ENGINE_OPERATIONS = operations({
         result: "ssao-half-resolution",
         synchronous: true,
     },
+    /** The task's motion-pruning settings, installed once (`SSAO_CALLS.enabler`). */
+    enableSsaoMotionPruning: {
+        features: [],
+        parameters: [handle("task")],
+        required: 1,
+        spell: (engine, [task]) =>
+            SSAO_CALLS.enabler("motion-pruning", engine, task ?? ""),
+        result: "ssao-motion-pruning",
+        synchronous: true,
+    },
     resetSsaoTemporal: {
         features: [],
         parameters: [handle("ssao-temporal")],
@@ -6311,12 +6335,12 @@ export const ENGINE_OPERATIONS = operations({
      * The props are the options struct `pbrMaterialOptionsCpp` spells from
      * `decidePbrMaterialOptions`, in the IR's engine reach's prepared call
      * (`createdPbrMaterialCpp`); their textures attach after creation
-     * (`pbrMaterialSettings`).
+     * (`pbrMaterialSettings`). No props are the empty props.
      */
     createPbrMaterial: {
         features: ["material:pbr", "renderer:scene"],
         parameters: [{ kind: "prepared" }],
-        required: 1,
+        required: 0,
         spell: (engine, [options]) =>
             `bbl::create_pbr_material(${engine}, ${options})`,
         result: "material",

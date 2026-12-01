@@ -3804,9 +3804,93 @@ main().catch(console.error);
     assert.equal(task?.halfResolution, true);
     assert.equal(task?.options.radius, 0.3);
     assert.ok(manifest.features.includes("renderer:ssao"));
+    assert.equal(
+        compile(", temporal: false").manifest.ssaoTasks[0]?.options.temporal,
+        false,
+    );
     assert.throws(
-        () => compile(", temporal: false"),
-        /createSsaoTask's temporal options are not reached by the IR pipeline yet/,
+        () => compile(", temporal: { blend: 1 }"),
+        /createSsaoTask temporal\.blend is not a reconstruction option the pin declares/,
+    );
+});
+
+test("reaches an SSAO task's temporal inputs, its records' settings and a run-time normal choice", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addTask, addToScene, createArcRotateCamera, createBox, createEngine, createGeometryRendererTask, createPbrMaterial, createSceneContext, createSsaoTask, enableGeometryVelocity, enableSsaoHalfResolution, enableSsaoMotionPruning, GeometryTextureType, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const status = document.getElementById("status")!;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const white = createPbrMaterial();
+    white.baseColorFactor = [0.65, 0.65, 0.65, 1];
+    white.metallicFactor = 0;
+    white.roughnessFactor = 0.85;
+    const box = createBox(engine);
+    box.material = white;
+    addToScene(scene, box);
+    const geometry = createGeometryRendererTask({ name: "g", samples: 1, textureDescriptions: [{ type: GeometryTextureType.VIEW_NORMAL }, { type: GeometryTextureType.LINEAR_VELOCITY, format: "rgba16float" }] }, engine, scene);
+    enableGeometryVelocity(geometry, { previousDepth: true });
+    const useNormals = Math.random() < 0.5;
+    const history = Math.ceil(Math.random() * 8) + 1;
+    const ao = createSsaoTask({
+        depthTexture: geometry.geometryDepthTexture,
+        normalTexture: useNormals ? geometry.geometryViewNormalTexture! : undefined,
+        camera,
+        temporal: { velocityTexture: geometry.geometryLinearVelocityTexture!, velocityHasPreviousDepth: true, historySamples: history },
+    }, engine, scene);
+    const temporal = ao.temporal;
+    const resolution = enableSsaoHalfResolution(ao);
+    const pruning = enableSsaoMotionPruning(ao);
+    pruning.enabled = useNormals;
+    ao.quality = useNormals ? "high" : "low";
+    temporal.enabled = !useNormals;
+    temporal.historySamples = history;
+    resolution.enabled = true;
+    let frames = 0;
+    onBeforeRender(scene, () => {
+        const flip = ++frames % 2 === 0;
+        ao.normalTexture = flip ? geometry.geometryViewNormalTexture! : null;
+        ao.enabled = flip;
+        status.textContent = \`\${resolution.active ? "half" : "full"} \${ao.normalTexture ? "texture" : "depth"} \${temporal.historySamples}\`;
+    });
+    addTask(scene, geometry);
+    addTask(scene, ao);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "ssao-records.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::create_ssao_task_0\(\w+, bbl::geometry_task_depth_texture\([^;]*\), \[\]\(const bbl::ir::Value& texture\) \{ return bbl::ir::is_nullish\(texture\)/,
+    );
+    assert.match(
+        cpp,
+        /GeometryTextureType::linear_velocity\), \w+_history\)\);/,
+    );
+    assert.match(cpp, /bbl::enable_ssao_motion_pruning\(/);
+    assert.match(cpp, /bbl::ssao_record\([^;]*\)\.enabled = /);
+    assert.match(cpp, /\.ssao\.quality = /);
+    assert.match(cpp, /bbl::ssao_record\([^;]*\)\.history_samples = /);
+    assert.match(cpp, /bbl::ssao_record\([^;]*\)\.active/);
+    assert.match(cpp, /\.ssao\.normal = \[\]\(const bbl::ir::Value& texture\)/);
+    assert.match(cpp, /\[\]\(const std::optional<bbl::RenderTextureRef>& texture\)/);
+    const [task] = manifest.ssaoTasks;
+    assert.equal(task?.normalAttachment, "VIEW_NORMAL");
+    assert.equal(task?.initialNormal, true);
+    assert.deepEqual(task?.velocity, {
+        attachment: "LINEAR_VELOCITY",
+        previousDepth: true,
+    });
+    assert.equal(task?.motionPruning, true);
+    assert.deepEqual(
+        [...(task?.live ?? [])].sort(),
+        ["normal", "pruning", "quality", "temporal"],
     );
 });
 

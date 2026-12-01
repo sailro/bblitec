@@ -1899,11 +1899,12 @@ export type ValueKind =
     | "vat-clip-map"
     /**
      * An SSAO task's settings record as the IR holds it (`task.temporal`,
-     * `enableSsaoHalfResolution`'s): a reference naming its task. The entry
+     * the enablers'): a reference naming its task. The entry
      * compiler holds these as `task-record` values.
      */
     | "ssao-temporal"
     | "ssao-half-resolution"
+    | "ssao-motion-pruning"
     | "node-particle-graph"
     | "node-particle-set"
     | "node-particle-system"

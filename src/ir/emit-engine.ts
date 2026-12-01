@@ -92,6 +92,8 @@ import {
     meshIdsDefinition,
     publishedTextureValueCpp,
     renderTextureValueCpp,
+    optionalRenderTextureBoxedCpp,
+    optionalRenderTextureValueCpp,
     postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
@@ -133,7 +135,10 @@ import type {
     IrLogicalOperator,
 } from "./model.js";
 import { refuse } from "./refusal.js";
-import { ssaoTemporalCpp } from "../compiler/intrinsics/ssao-options.js";
+import {
+    ssaoRecordCpp,
+    ssaoTemporalCpp,
+} from "../compiler/intrinsics/ssao-options.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
 import { holdsOnly, isNullable } from "../compiler/type-facts.js";
 import { hasEffects } from "./effects.js";
@@ -569,6 +574,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             };
         },
         read: (object, name, node) => {
+            // An SSAO record's setting, or a task's normal input, off the
+            // record the reach found (`ssaoRecordCpp`).
+            const ssao = options.storeSpellings.get(node);
+            if (ssao?.kind === "ssao-setting")
+                return {
+                    cpp: `${ssaoRecordCpp(ssao.record, options.engine, object.cpp)}.${ssao.field.native}`,
+                    primitive: ssao.field.kind,
+                };
+            if (ssao?.kind === "ssao-normal")
+                return {
+                    cpp: optionalRenderTextureBoxedCpp(
+                        `${ssaoRecordCpp("task", options.engine, object.cpp)}.normal`,
+                    ),
+                    value: true,
+                };
             // An additional surface's engine: the program's one, as an
             // engine handle is held (its stored engine).
             if (object.handle === "surface" && name === "engine")
@@ -828,6 +848,44 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         name,
                     ),
                 );
+            // An SSAO record's setting, or a task's normal input: none, an
+            // attachment, or a choice only run time makes.
+            const ssao = options.storeSpellings.get(node);
+            if (ssao?.kind === "ssao-setting") {
+                const { field } = ssao;
+                const spelled =
+                    field.kind === "boolean"
+                        ? (value.asBoolean?.() ??
+                          refuse(node, `SSAO ${name} is a boolean here.`))
+                        : field.kind === "number"
+                          ? spellArgument(
+                                { kind: "number", precision: "double" },
+                                value,
+                                name,
+                            )
+                          : (value.text?.() ??
+                            refuse(node, `SSAO ${name} is a string here.`));
+                return `${ssaoRecordCpp(ssao.record, options.engine, object.cpp)}.${field.native} = ${spelled};`;
+            }
+            if (ssao?.kind === "ssao-normal") {
+                const input =
+                    ssao.input === "none"
+                        ? "std::nullopt"
+                        : ssao.input === "attachment"
+                          ? (value.renderTexture?.() ??
+                            refuse(
+                                node,
+                                "An SSAO normal input the engine reach did not find a task's attachment.",
+                            ))
+                          : optionalRenderTextureValueCpp(
+                                value.boxed?.() ??
+                                    refuse(
+                                        node,
+                                        "An SSAO normal input not held as a value.",
+                                    ),
+                            );
+                return `${ssaoRecordCpp("task", options.engine, object.cpp)}.normal = ${input};`;
+            }
             // A plain post-process effect's settable option, into the
             // parameter slot the engine reach resolved.
             const param = options.storeSpellings.get(node);
