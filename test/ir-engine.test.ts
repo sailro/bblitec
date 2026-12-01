@@ -7272,6 +7272,52 @@ main().catch(console.error);
     assert.equal(manifest.customShaderPrograms.length, 2, cpp);
 });
 
+test("splits a shader material over a mode parameter read whole, its builder run and its flags folded per mode", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+import type { ShaderMaterial } from "babylon-lite";
+import { wgsl } from "babylon-lite/shader/wgsl.js";
+type Mode = "opaque" | "blend";
+function vertexSource(mode: Mode) {
+    return wgsl\`@vertex fn mainVertex(input: VertexInput) -> @builtin(position) vec4<f32> {
+  var p = input.position;
+  \${mode === "blend" ? wgsl\`p.y = p.y - 0.1;\` : wgsl\`\`}
+  return shaderSystem.worldViewProjection * vec4<f32>(p, 1.0);
+}\`;
+}
+const fragmentSource = wgsl\`@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\`;
+function voxel(name: string, mode: Mode): ShaderMaterial {
+    return createShaderMaterial({
+        name,
+        vertexSource: vertexSource(mode),
+        fragmentSource,
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        backFaceCulling: mode !== "blend",
+        needAlphaBlending: mode === "blend",
+    });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const solid = createBox(engine, 1);
+    solid.material = voxel("opaque", "opaque");
+    addToScene(scene, solid);
+    const water = createBox(engine, 1);
+    water.material = voxel("blend", "blend");
+    addToScene(scene, water);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "mode-split.ts" },
+    );
+    // One composed program per mode, each from its own builder run.
+    assert.equal(manifest.customShaderPrograms.length, 2, cpp);
+});
+
 test("runs a shader stage's closed builder at generation, a run-time number it formats read from a lifted uniform", () => {
     const source = (builders: string, body: string) =>
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";

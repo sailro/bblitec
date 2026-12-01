@@ -234,6 +234,8 @@ export function engineStage(
     pruneSettledBranches(program);
     flattenLiteralSpreads(program);
     splitCreationCases(program, checker);
+    // The split replaced creations locals are declared with.
+    recordLocalInitializers(program);
     const generationOnly = nodeBlockLoaderFunctions(program);
     const realm =
         pageRealm ||
