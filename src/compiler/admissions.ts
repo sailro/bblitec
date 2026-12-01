@@ -413,18 +413,30 @@ export class AdmissionRecorder {
         }
         if (mode === "registration") {
             this.temporalSceneRegistration ??= node;
-            const identity = scene?.sceneTopologyState;
+            const before = this.temporalRegisteredScenes.length;
             if (
-                !identity ||
-                !this.temporalRegisteredScenes.includes(identity)
-            ) {
-                if (!identity || this.temporalRegisteredScenes.length > 0)
-                    this.noteTemporalAdmissionFailure(
-                        node,
-                        "TAA task record epochs are not represented for TAA supports one proven registered scene until per-scene update/record ordering is represented.",
-                    );
-                this.temporalRegisteredScenes.push(identity);
-            }
+                registerSceneTopology(this.temporalRegisteredScenes, scene) &&
+                (!scene?.sceneTopologyState || before > 0)
+            )
+                this.noteTemporalAdmissionFailure(
+                    node,
+                    "TAA task record epochs are not represented for TAA supports one proven registered scene until per-scene update/record ordering is represented.",
+                );
         }
     }
+}
+
+/**
+ * A scene's registration in the registered scenes' light topologies, in
+ * registration order (`registeredSceneLightKinds`): its topology once, or
+ * none where generation knows none of its lights. Whether it was added.
+ */
+export function registerSceneTopology(
+    registered: Array<Value["sceneTopologyState"]>,
+    scene: Value | undefined,
+): boolean {
+    const identity = scene?.sceneTopologyState;
+    if (identity && registered.includes(identity)) return false;
+    registered.push(identity);
+    return true;
 }

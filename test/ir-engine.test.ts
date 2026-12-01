@@ -2476,6 +2476,122 @@ main().catch(console.error);
             }),
         /A camera viewport 'width' must be a generation-known fraction inside \[0, 1\]/,
     );
+    // A lane a parameter holds is read at run time where every call site
+    // passes a fraction inside, and refuses where one passes another.
+    const halves = (second: string) =>
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine, type SceneContext } from "babylon-lite";
+function half(scene: SceneContext, x: number): void {
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    scene.camera.viewport = { x, y: 0, width: 0.5, height: 1 };
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const left = createSceneContext(engine);
+    const right = createSceneContext(engine);
+    half(left, 0);
+    half(right, ${second});
+    await registerScene(left);
+    await registerScene(right);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    assert.match(
+        compileIrSource(halves("0.5"), {
+            fileName: "camera-viewport-halves.ts",
+        }).cpp,
+        /\.viewport = bbl::NormalizedViewport\{\w+_x, 0(?:\.0)?, 0\.5, 1(?:\.0)?\};/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(halves("1.5"), {
+                fileName: "camera-viewport-halves-out.ts",
+            }),
+        /A camera viewport 'x' must be a generation-known fraction inside \[0, 1\]/,
+    );
+});
+
+test("records each registered scene's lights, a helper called per scene adding one", () => {
+    const { manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createHemisphericLight, createOverlayScene, createSceneContext, registerScene, startEngine, type SceneContext } from "babylon-lite";
+function half(scene: SceneContext): void {
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createHemisphericLight([0, 1, 0], 1.0));
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const left = createSceneContext(engine);
+    const { rt, rst } = left.defaultRenderTask!.config;
+    const right = createOverlayScene(left, { rt, rst });
+    half(left);
+    half(right);
+    await registerScene(left);
+    await registerScene(right);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "scene-lights-per-call.ts" },
+    );
+    assert.deepEqual(manifest.registeredSceneLightKinds, [
+        ["hemispheric"],
+        ["hemispheric"],
+    ]);
+});
+
+test("registers a device recovery's option callbacks, each called with what the runtime passes it", () => {
+    const source = (options: string) =>
+        `import { createEngine, createSceneContext, enableDeviceLostSceneRecovery, forceWebGpuDeviceLossForTesting, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    enableDeviceLostSceneRecovery(engine, ${options});
+    const scene = createSceneContext(engine);
+    await registerScene(scene);
+    await startEngine(engine);
+    forceWebGpuDeviceLossForTesting(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source(
+            "{ onLost(info) { canvas.dataset.lost = info.reason; }, onRecovered() { canvas.dataset.recovered = 'true'; }, onRecoveryFailed(error) { canvas.dataset.error = error instanceof Error ? error.message : String(error); } }",
+        ),
+        { fileName: "device-recovery.ts" },
+    );
+    assert.match(
+        cpp,
+        /auto registration = bbl::enable_device_lost_scene_recovery\(.+registration->on_lost = \[program = bbl::ir::ProgramCallback<bbl::ir::Value>\{.+\}\]\(\) \{ program\(bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"reason", "message"\}\), \{bbl::ir::Value\(std::string\("destroyed"\)\), bbl::ir::Value\(std::string\(""\)\)\}\)\); \}; registration->on_recovered = \[program = bbl::ir::ProgramCallback<>\{.+\}\]\(\) \{ program\(\); \}; registration->on_failed = \[program = bbl::ir::ProgramCallback<bbl::ir::Value>\{.+\}\]\(const std::string& argument0\) \{ program\(bbl::ir::make_error\("Error", argument0\)\); \}; return registration; \}\(\)/,
+    );
+    assert.match(cpp, /bbl::force_device_loss\(/);
+    assert(manifest.features.includes("engine:device-recovery"));
+    // A callback declaring no parameter ignores what the runtime passes it.
+    assert.match(
+        compileIrSource(
+            source(
+                "{ onRecoveryFailed() { canvas.dataset.failed = 'true'; } }",
+            ),
+            { fileName: "device-recovery-ignored.ts" },
+        ).cpp,
+        /registration->on_failed = \[program = bbl::ir::ProgramCallback<>\{.+\}\]\(const std::string&\) \{ program\(\); \};/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("{ onLost() {}, onReady() {} }"), {
+                fileName: "device-recovery-option.ts",
+            }),
+        /A device recovery's options are onLost, onRecovered and onRecoveryFailed only\./,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("{ onRecovered(extra: unknown) { void extra; } }"),
+                {
+                    fileName: "device-recovery-parameters.ts",
+                },
+            ),
+        /enableDeviceLostSceneRecovery's onRecovered declares more parameters than the runtime passes it/,
+    );
 });
 
 test("pairs a node material's shadow generators with their lights' slots", () => {
@@ -7504,13 +7620,18 @@ main().catch(console.error);
 `,
         { fileName: "clip-runtime-streams.ts" },
     );
-    assert.match(cpp, /bbl::set_scene_clip_plane\(\w+, bbl::Vec4\{static_cast<float>\(/);
+    assert.match(
+        cpp,
+        /bbl::set_scene_clip_plane\(\w+, bbl::Vec4\{static_cast<float>\(/,
+    );
     assert.match(cpp, /bbl::ir::optional_typed_array<float>\([^;]*"colors"/);
     assert.match(cpp, /\.runtime_attribute_features = true;/);
     assert.ok(manifest.features.includes("renderer:clip-plane"));
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
-        const output = resolve("artifacts/ir-engine-native/clip-runtime-streams");
+        const output = resolve(
+            "artifacts/ir-engine-native/clip-runtime-streams",
+        );
         mkdirSync(output, { recursive: true });
         emitUpstreamGenerated(output, manifest.features);
         const file = resolve(output, "main.cpp");

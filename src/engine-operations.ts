@@ -187,6 +187,68 @@ export const GPU_ERROR_LISTENER = {
 } as const;
 
 /**
+ * A callback an options bag names (`callback-bag`): the native callback's
+ * parameter types, and the value the program's function takes for the one
+ * parameter it may declare, from the native arguments' names.
+ */
+export interface BagCallback {
+    readonly name: string;
+    readonly natives: readonly string[];
+    readonly argument?: (natives: readonly string[]) => string;
+}
+
+/**
+ * The `GPUDeviceLostInfo` a recovery's `onLost` receives: a loss the PAL
+ * delivers is always the `destroy()` a forced loss asked for
+ * (`device-recovery-lowerer`), which gives no message.
+ */
+export const DEVICE_LOST_INFO = { reason: "destroyed", message: "" } as const;
+
+/**
+ * `enableDeviceLostSceneRecovery`'s option callbacks, in order: each one's
+ * `bbl::DeviceRecoveryRegistration` field, and what its function takes.
+ */
+export const DEVICE_RECOVERY_CALLBACKS = [
+    {
+        name: "onLost",
+        field: "on_lost",
+        natives: [],
+        argument: () =>
+            `bbl::ir::make_object(bbl::ir::Shape::literal({${Object.keys(
+                DEVICE_LOST_INFO,
+            )
+                .map((key) => `"${key}"`)
+                .join(", ")}}), {${Object.values(DEVICE_LOST_INFO)
+                .map(
+                    (text) =>
+                        `bbl::ir::Value(std::string(${stringLiteral(text)}))`,
+                )
+                .join(", ")}})`,
+    },
+    { name: "onRecovered", field: "on_recovered", natives: [] },
+    {
+        name: "onRecoveryFailed",
+        field: "on_failed",
+        natives: ["const std::string&"],
+        argument: ([message]) => `bbl::ir::make_error("Error", ${message})`,
+    },
+] as const satisfies readonly (BagCallback & { readonly field: string })[];
+
+/** A recovery's options bag naming another member refuses with this. */
+export const DEVICE_RECOVERY_OPTION_REFUSAL =
+    "A device recovery's options are onLost, onRecovered and onRecoveryFailed only.";
+
+/** `enableDeviceLostSceneRecovery(engine)`: the engine's registration. */
+export function deviceRecoveryRegistrationCpp(engine: string): string {
+    return `bbl::enable_device_lost_scene_recovery(${engine})`;
+}
+
+/** `forceWebGpuDeviceLossForTesting(engine)`. */
+export function forcedDeviceLossCpp(engine: string): string {
+    return `bbl::force_device_loss(${engine})`;
+}
+
+/**
  * The pinned matrix factories (src/math), each a fresh `js::F32Array` the
  * `math:mat4-create` header lowers from its pinned body: their native
  * functions and arities.
@@ -1175,6 +1237,20 @@ export type EngineArgument =
               predicates: readonly (
                   { readonly cpp: string; readonly event: boolean } | undefined
               )[],
+          ) => string;
+      }
+    /**
+     * An options bag of callbacks the runtime calls later: each of
+     * `members` a function or absent, which `spell` takes in `members`
+     * order as the native callback, an absent one undefined.
+     */
+    | {
+          readonly kind: "callback-bag";
+          readonly members: readonly BagCallback[];
+          /** An options bag naming another member refuses with this. */
+          readonly refusal: string;
+          readonly spell: (
+              callbacks: readonly (string | undefined)[],
           ) => string;
       }
     /**
@@ -5593,11 +5669,15 @@ export const ENGINE_OPERATIONS = operations({
                 kind: "bag",
                 spell: (plane) => {
                     const lanes =
-                        plane.elements?.().map(
-                            (lane) =>
-                                lane.number?.() ??
-                                lane.fail("its plane's lanes are numbers here."),
-                        ) ??
+                        plane
+                            .elements?.()
+                            .map(
+                                (lane) =>
+                                    lane.number?.() ??
+                                    lane.fail(
+                                        "its plane's lanes are numbers here.",
+                                    ),
+                            ) ??
                         plane.lanes?.(4) ??
                         plane.fail("its plane is four numbers here.");
                     if (lanes.length !== 4)
@@ -7899,6 +7979,38 @@ export const ENGINE_OPERATIONS = operations({
             name: DEFAULT_RENDER_TASK_FUNCTION,
             lower: defaultRenderTaskFunction,
         },
+        synchronous: true,
+    },
+    enableDeviceLostSceneRecovery: {
+        features: ["engine:device-recovery"],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "callback-bag",
+                members: DEVICE_RECOVERY_CALLBACKS,
+                refusal: DEVICE_RECOVERY_OPTION_REFUSAL,
+                spell: (callbacks) =>
+                    DEVICE_RECOVERY_CALLBACKS.flatMap(({ field }, index) => {
+                        const callback = callbacks[index];
+                        return callback
+                            ? [`registration->${field} = ${callback};`]
+                            : [];
+                    }).join(" "),
+            },
+        ],
+        required: 1,
+        spell: (_engine, [engine, callbacks]) =>
+            callbacks
+                ? `[&] { auto registration = ${deviceRecoveryRegistrationCpp(engine ?? "")}; ${callbacks} return registration; }()`
+                : deviceRecoveryRegistrationCpp(engine ?? ""),
+        result: "device-recovery",
+        synchronous: true,
+    },
+    forceWebGpuDeviceLossForTesting: {
+        features: ["engine:device-recovery"],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: (_engine, [engine]) => forcedDeviceLossCpp(engine ?? ""),
         synchronous: true,
     },
     startEngine: {

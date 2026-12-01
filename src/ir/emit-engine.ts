@@ -128,6 +128,7 @@ import {
     type PreparedCall,
     type PreparedSpelling,
     type SpelledField,
+    type BagCallback,
     SURFACE_SCENE_REGISTRATION,
     DEFAULT_RENDER_TASK_READ,
     VAT_HANDLE,
@@ -143,6 +144,7 @@ import {
     engineConstantName,
     generationValue,
     objectFields,
+    possibleValues,
     recordMember,
     UNKNOWN_AT_GENERATION,
     unview,
@@ -531,22 +533,46 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                     ...engineCallResult(operation),
                 };
+            // A bag member's function, which the reach walked (`reachBag`).
+            const walkedMember = (
+                value: EngineOperand,
+                member: string,
+            ): IrFunction => {
+                const callback = callbackFunction(value.expression);
+                return callback && options.callbacks.has(callback)
+                    ? callback
+                    : refuse(
+                          value.expression.node,
+                          `${name}'s ${member} is not a callback the engine reach walked.`,
+                      );
+            };
             const spelled = operation.parameters.map((parameter, index) => {
                 const operand = args[index];
                 if (!operand || parameter.kind === "absorbed") return undefined;
+                // Each member's function value, a callback the runtime
+                // calls later.
+                if (parameter.kind === "callback-bag")
+                    return parameter.spell(
+                        parameter.members.map((member) => {
+                            const value = operand.field?.(member.name);
+                            return value
+                                ? bagCallbackCpp(
+                                      member,
+                                      value.cpp,
+                                      walkedMember(value, member.name)
+                                          .parameters.length > 0,
+                                  )
+                                : undefined;
+                        }),
+                    );
                 // Each member's function value, a predicate the runtime
-                // calls later (the reach walked each, `reachPredicates`).
+                // calls later.
                 if (parameter.kind === "predicate-bag")
                     return parameter.spell(
                         parameter.members.map((member) => {
                             const value = operand.field?.(member);
                             if (!value) return undefined;
-                            const callback = callbackFunction(value.expression);
-                            if (!callback || !options.callbacks.has(callback))
-                                return refuse(
-                                    value.expression.node,
-                                    `${name}'s ${member} is not a callback the engine reach walked.`,
-                                );
+                            const callback = walkedMember(value, member);
                             if (callback.parameters.length === 0)
                                 return {
                                     cpp: `bbl::ir::predicate_callback(${value.cpp})`,
@@ -1221,21 +1247,42 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                 )};`;
             // The pin's `NormalizedViewport`, its lanes fractions generation
-            // knows (the entry compiler's `emitCameraViewportAssignment`).
+            // knows (the entry compiler's `emitCameraViewportAssignment`):
+            // a lane a parameter holds, read at run time, every fraction its
+            // call sites pass inside.
             if (object.handle === "camera" && name === "viewport") {
                 const known = generationValue(value.expression);
                 const lanes = CAMERA_VIEWPORT_LANES.map((lane) => {
                     const fraction = recordMember(known, lane);
-                    const number =
-                        typeof fraction === "number" ? fraction : undefined;
-                    const refusal = cameraViewportLaneRefusal(lane, number);
-                    return number !== undefined && !refusal
-                        ? doubleLiteral(number)
-                        : refuse(
-                              node,
-                              refusal ??
-                                  `A camera viewport requires a numeric '${lane}'.`,
-                          );
+                    const field =
+                        typeof fraction === "number"
+                            ? undefined
+                            : value.field?.(lane);
+                    const fractions =
+                        typeof fraction === "number"
+                            ? [fraction]
+                            : field && possibleValues(field.expression);
+                    if (!fractions?.length)
+                        return refuse(
+                            node,
+                            cameraViewportLaneRefusal(lane, undefined) ??
+                                `A camera viewport requires a numeric '${lane}'.`,
+                        );
+                    for (const each of fractions) {
+                        const refusal = cameraViewportLaneRefusal(
+                            lane,
+                            typeof each === "number" ? each : undefined,
+                        );
+                        if (refusal) refuse(node, refusal);
+                    }
+                    const [first] = fractions;
+                    return fractions.length === 1 && typeof first === "number"
+                        ? doubleLiteral(first)
+                        : (field?.asNumber?.() ??
+                              refuse(
+                                  node,
+                                  `A camera viewport '${lane}' is not held as a number here.`,
+                              ));
                 });
                 return cameraViewportStoreCpp(
                     recordAt(`${options.engine}.cameras`, object.cpp),
@@ -2121,6 +2168,7 @@ function spellArgument(
         case "callback":
         case "event-callback":
         case "predicate-bag":
+        case "callback-bag":
             return refuse(
                 node,
                 `${operation}'s argument is spelled by its call alone.`,
@@ -2132,6 +2180,25 @@ function spellArgument(
  * An operand as an options bag spelled at run time sees it; a field the
  * program writes as `undefined` is unnamed.
  */
+/**
+ * A program function as the native callback an options bag's member is:
+ * called with the value its member's `argument` spells where it declares
+ * a parameter, else with none.
+ */
+function bagCallbackCpp(
+    member: BagCallback,
+    fn: string,
+    declared: boolean,
+): string {
+    const names = member.natives.map((_, index) => `argument${index}`);
+    const argument =
+        declared && member.argument ? member.argument(names) : undefined;
+    const parameters = member.natives.map((type, index) =>
+        argument === undefined ? type : `${type} ${names[index]}`,
+    );
+    return `[program = bbl::ir::ProgramCallback<${argument === undefined ? "" : "bbl::ir::Value"}>{${fn}}](${parameters.join(", ")}) { program(${argument ?? ""}); }`;
+}
+
 /** What an engine operation's call yields: its engine object's handle, or a plain value it builds. */
 function engineCallResult(
     operation: EngineOperation,

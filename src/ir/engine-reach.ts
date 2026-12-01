@@ -290,6 +290,7 @@ import {
     type PropertyAnimationClip,
 } from "../compiler/property-animation.js";
 import type { SplatFragmentManifest } from "../compiler/types.js";
+import { registerSceneTopology } from "../compiler/admissions.js";
 import {
     AGGREGATE_OPTIONS,
     expectPinnedBodyEnumArgument,
@@ -1581,6 +1582,11 @@ function reachOnce(
     };
     /** Whether the program creates a property animation group. */
     let propertyGroups = false;
+    /** The scene value a reached operand is; undefined for another. */
+    const sceneValue = (scene: Reached | undefined): Value | undefined =>
+        scene?.kind === "scene" ? scene.value : undefined;
+    /** Each registered scene's light topology, in registration order (`registerSceneTopology`). */
+    const registeredTopologies: Array<Value["sceneTopologyState"]> = [];
     const sceneManifest = new SceneManifestRecorder({
         fail: (node, message) => refuse(node, message),
         failAtFile: (message) => refuse(sourceFile, message),
@@ -1591,7 +1597,7 @@ function reachOnce(
         isRuntimeCallback: () => false,
         isInRuntimeControlFlow: () => false,
         sourceFile,
-        admissions: { temporalRegisteredScenes: [] },
+        admissions: { temporalRegisteredScenes: registeredTopologies },
         assets,
         engineLifecycle: { engineHasStarted: () => started },
     });
@@ -4487,14 +4493,12 @@ function reachOnce(
             // run may leave undefined is the run's, its mesh selecting its
             // attribute features at run time (`runtimeStreamsMeshCpp`).
             case "createMeshFromData": {
-                const present = [5, 6, 7, 8].map(
-                    (index): boolean | "run" => {
-                        const stream = argument(call, index);
-                        if (!stream || generationValue(stream) === undefined)
-                            return false;
-                        return isNullable(stream.type) ? "run" : true;
-                    },
-                );
+                const present = [5, 6, 7, 8].map((index): boolean | "run" => {
+                    const stream = argument(call, index);
+                    if (!stream || generationValue(stream) === undefined)
+                        return false;
+                    return isNullable(stream.type) ? "run" : true;
+                });
                 const runtimeStreams = present.includes("run");
                 const sceneMeshIndex = sceneManifest.recordSceneMesh(
                     "from-data",
@@ -6250,9 +6254,17 @@ function reachOnce(
                     });
                 } else sceneRegistrations.push(call.node);
                 registered = true;
+                registerSceneTopology(
+                    registeredTopologies,
+                    sceneValue(args[0]),
+                );
                 return undefined;
             case "registerSceneWithShadowSupport":
                 registered = true;
+                registerSceneTopology(
+                    registeredTopologies,
+                    sceneValue(args[0]),
+                );
                 return undefined;
             case "startEngine":
                 started = true;
@@ -9079,9 +9091,12 @@ function reachOnce(
         operation: EngineOperation,
     ): void => {
         for (const [index, parameter] of operation.parameters.entries()) {
-            if (parameter.kind === "predicate-bag") {
+            if (
+                parameter.kind === "predicate-bag" ||
+                parameter.kind === "callback-bag"
+            ) {
                 const bag = argument(call, index);
-                if (bag) reachPredicates(name, bag, parameter);
+                if (bag) reachBag(name, bag, parameter);
                 continue;
             }
             if (
@@ -9102,15 +9117,16 @@ function reachOnce(
         }
     };
     /**
-     * An options bag of predicates (`predicate-bag`): an object literal of
-     * its members, each a callback of no parameter, or of the pointer event
-     * one of its `eventMembers` is called with, which it only reads
-     * (`eventParameterUse`), walked as `reachCallbacks` walks one.
+     * An options bag of callbacks: an object literal of its members, each
+     * walked as `reachCallbacks` walks one. A predicate's (`predicate-bag`)
+     * declares no parameter, or the pointer event one of its `eventMembers`
+     * is called with, which it only reads (`eventParameterUse`); another's
+     * (`callback-bag`) at most the one its member's `argument` spells.
      */
-    const reachPredicates = (
+    const reachBag = (
         name: string,
         bag: IrExpression,
-        parameter: EngineArgument & { kind: "predicate-bag" },
+        parameter: EngineArgument & { kind: "predicate-bag" | "callback-bag" },
     ): void => {
         const fields =
             objectFields(bag) ??
@@ -9119,7 +9135,15 @@ function reachOnce(
                 `${name}'s options are reached as an object literal only.`,
             );
         for (const [member, value] of fields) {
-            if (!parameter.members.includes(member))
+            const callback =
+                parameter.kind === "callback-bag"
+                    ? parameter.members.find((each) => each.name === member)
+                    : undefined;
+            if (
+                parameter.kind === "callback-bag"
+                    ? !callback
+                    : !parameter.members.includes(member)
+            )
                 refuse(value.node, parameter.refusal);
             const fn =
                 callbackFunction(value) ??
@@ -9127,6 +9151,16 @@ function reachOnce(
                     value.node,
                     `${name}'s ${member} is reached as a function literal or a local declared with one only.`,
                 );
+            if (parameter.kind === "callback-bag") {
+                if (fn.parameters.length > (callback?.argument ? 1 : 0))
+                    refuse(
+                        value.node,
+                        `${name}'s ${member} declares more parameters than the runtime passes it.`,
+                    );
+                callbacks.add(fn);
+                reachUnorderedFunction(fn);
+                continue;
+            }
             const reads =
                 fn.parameters.length === 1 &&
                 parameter.eventMembers.includes(member)

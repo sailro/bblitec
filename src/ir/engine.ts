@@ -2505,6 +2505,32 @@ export function knownArgument(parameter: IrLocal): IrExpression | undefined {
     }
 }
 
+/**
+ * Every value generation knows an expression holds wherever it runs: its
+ * value, or each value a parameter's call sites pass it
+ * (`parameterArguments`); undefined where one is unknown.
+ */
+export function possibleValues(
+    expression: IrExpression,
+): readonly GenerationValue[] | undefined {
+    const known = generationValue(expression);
+    if (known !== UNKNOWN_AT_GENERATION) return [known];
+    const read = unview(expression);
+    if (read.kind !== "local" || readingLocals.has(read.local))
+        return undefined;
+    const passed = passedArguments(read.local);
+    if (!passed || passed.length === 0) return undefined;
+    readingLocals.add(read.local);
+    try {
+        const values = passed.map(possibleValues);
+        return values.every((each) => each !== undefined)
+            ? values.flat()
+            : undefined;
+    } finally {
+        readingLocals.delete(read.local);
+    }
+}
+
 /** An object literal's field `name`, through views; undefined when it has none. */
 export function objectField(
     expression: IrExpression,

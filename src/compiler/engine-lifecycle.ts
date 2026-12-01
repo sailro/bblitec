@@ -19,6 +19,12 @@ import { argumentAt, isDeclaredInside } from "./syntax.js";
 import { soleReturnedExpression } from "./syntax.js";
 import { staticStringValue, type Value } from "./types.js";
 import { stringLiteral } from "../cpp-literals.js";
+import {
+    DEVICE_LOST_INFO,
+    DEVICE_RECOVERY_CALLBACKS,
+    deviceRecoveryRegistrationCpp,
+    forcedDeviceLossCpp,
+} from "../engine-operations.js";
 import type { NativeCaptureBinding } from "./closure-captures.js";
 import type { NativeDeclaration } from "./native-declarations.js";
 import type { UiProjection } from "./ui-projection.js";
@@ -29,19 +35,17 @@ import {
     type NativeEmission,
 } from "./native-statements.js";
 
-/**
- * The `GPUDeviceLostInfo` a recovery's `onLost` receives: a loss the PAL
- * delivers is always the `destroy()` a forced loss asked for
- * (`device-recovery-lowerer`), which gives no message.
- */
+/** The `GPUDeviceLostInfo` a recovery's `onLost` receives (`DEVICE_LOST_INFO`). */
 const LOST_BY_DESTROY: Value = {
     kind: "record",
     cpp: "",
     truthinessCpp: "true",
-    recordProperties: {
-        reason: staticStringValue("destroyed", stringLiteral),
-        message: staticStringValue("", stringLiteral),
-    },
+    recordProperties: Object.fromEntries(
+        Object.entries(DEVICE_LOST_INFO).map(([key, text]) => [
+            key,
+            staticStringValue(text, stringLiteral),
+        ]),
+    ),
 };
 
 /** What the engine lifecycle reads of the compiler. */
@@ -555,11 +559,9 @@ export class EngineLifecycle {
                 const node = call.arguments[1];
                 const options = this.context.compileValue(node);
                 this.context.expectKind(options, "record", node);
-                const allowed = new EmissionSet([
-                    "onLost",
-                    "onRecovered",
-                    "onRecoveryFailed",
-                ]);
+                const allowed = new EmissionSet<string>(
+                    DEVICE_RECOVERY_CALLBACKS.map(({ name }) => name),
+                );
                 for (const key of [
                     ...Object.keys(options.recordProperties ?? {}),
                     ...Object.keys(options.recordMethods ?? {}),
@@ -576,7 +578,7 @@ export class EngineLifecycle {
                 kind: "declaration",
                 type: "auto",
                 name: cpp,
-                initializer: `bbl::enable_device_lost_scene_recovery(${engine.cpp})`,
+                initializer: deviceRecoveryRegistrationCpp(engine.cpp),
             });
             if (registration && realm)
                 this.emitDeviceRecoveryCallbacks([registration], true);
@@ -594,7 +596,7 @@ export class EngineLifecycle {
             cpp:
                 name === "disposeEngine"
                     ? `bbl::dispose_engine(${engine.cpp})`
-                    : `bbl::force_device_loss(${engine.cpp})`,
+                    : forcedDeviceLossCpp(engine.cpp),
         };
     }
 
@@ -609,11 +611,10 @@ export class EngineLifecycle {
     ): void {
         for (const registration of registrations) {
             const options = registration.options;
-            for (const [source, target] of [
-                ["onLost", "on_lost"],
-                ["onRecovered", "on_recovered"],
-                ["onRecoveryFailed", "on_failed"],
-            ] as const) {
+            for (const {
+                name: source,
+                field: target,
+            } of DEVICE_RECOVERY_CALLBACKS) {
                 const callback =
                     options.recordMethods?.[source] ??
                     options.recordProperties?.[source]?.callbackDeclaration;
