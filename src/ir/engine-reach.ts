@@ -482,6 +482,7 @@ import type {
 } from "./model.js";
 import { IrRefusal, refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
+import { liftedUniformName } from "./shader-builders.js";
 import { engineHandleKind } from "./storage.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
@@ -4426,10 +4427,11 @@ export function engineReach(
                         )(0).field?.("uniforms");
                         const entries = uniforms?.elements?.();
                         const writes = runtimeDefaults.map((uniform) => {
+                            const entry = entries?.[uniform.index];
                             const value =
-                                entries?.[uniform.index]?.field?.(
-                                    "defaultValue",
-                                ) ??
+                                (uniform.lifted
+                                    ? entry
+                                    : entry?.field?.("defaultValue")) ??
                                 refuse(
                                     options.node,
                                     `Shader uniform default '${uniform.name}' is not spelled here.`,
@@ -9412,12 +9414,21 @@ function billboardSystemOptions(
     };
 }
 
+/** A typed uniform of a shader material whose default only the run knows (`sceneShaderMaterial`). */
+interface RuntimeShaderDefault {
+    readonly index: number;
+    readonly name: string;
+    readonly components: number;
+    readonly lifted: boolean;
+}
+
 /**
  * A scene-local shader material's program from options generation knows
  * (`reachSceneShaderProgram`, the entry compiler's owner); the options
  * the reach does not follow yet (samplers, external textures, storage
  * buffers, an explicit blend) refuse.
  */
+
 function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
@@ -9426,12 +9437,12 @@ function sceneShaderMaterial(
     readonly name: string;
     readonly id: number;
     readonly transmissive: boolean;
-    /** The typed uniforms whose default only the run knows: their place in the uniforms literal, their name and lane count. */
-    readonly runtimeDefaults: readonly {
-        readonly index: number;
-        readonly name: string;
-        readonly components: number;
-    }[];
+    /**
+     * The typed uniforms whose default only the run knows: their place in
+     * the uniforms literal, their name and lane count, and whether the
+     * entry is a lifted uniform's value itself (`liftedUniformName`).
+     */
+    readonly runtimeDefaults: readonly RuntimeShaderDefault[];
 } {
     const site = value.node;
     const object = unview(value);
@@ -9444,6 +9455,8 @@ function sceneShaderMaterial(
     const known: Record<string, GenerationValue> = {};
     /** The uniforms literal's entries whose `defaultValue` only the run knows. */
     const runtimeDefaultEntries = new Set<number>();
+    /** Those of them that are a lifted uniform's value (`liftedUniformName`). */
+    const liftedEntries = new Set<number>();
     for (const [index, field] of object.layout.fields.entries()) {
         const part = object.fields[index];
         if (!part) continue;
@@ -9451,7 +9464,11 @@ function sceneShaderMaterial(
             fail(`createShaderMaterial's '${field.name}' is not reached yet.`);
         const uniforms =
             field.name === "uniforms"
-                ? runtimeDefaultUniforms(part, runtimeDefaultEntries)
+                ? runtimeDefaultUniforms(
+                      part,
+                      runtimeDefaultEntries,
+                      liftedEntries,
+                  )
                 : undefined;
         if (uniforms) {
             known[field.name] = uniforms;
@@ -9507,11 +9524,7 @@ function sceneShaderMaterial(
         return fail("createShaderMaterial's attributes are a list of strings.");
     validateShaderAttributes(attributes, fail);
     const uniformDefaults: CompiledShaderUniformDefault[] = [];
-    const runtimeDefaults: {
-        index: number;
-        name: string;
-        components: number;
-    }[] = [];
+    const runtimeDefaults: RuntimeShaderDefault[] = [];
     const uniformList = knownList(known.uniforms ?? []);
     if (!uniformList)
         return fail("createShaderMaterial's uniforms are a list.");
@@ -9536,7 +9549,13 @@ function sceneShaderMaterial(
             defaultValue !== undefined || runtimeDefault,
             fail,
         );
-        if (runtimeDefault) runtimeDefaults.push({ index, name, components });
+        if (runtimeDefault)
+            runtimeDefaults.push({
+                index,
+                name,
+                components,
+                lifted: liftedEntries.has(index),
+            });
         else if (defaultValue !== undefined) {
             const lanes = Array.isArray(defaultValue)
                 ? defaultValue
@@ -9660,6 +9679,9 @@ function sceneShaderMaterial(
             fragmentSource,
             attributes,
             uniforms,
+            ...(liftedEntries.size > 0
+                ? { liftedUniforms: liftedEntries.size }
+                : {}),
             uniformDefaults,
             samplers: samplerDeclarations.map(({ name }) => name),
             samplerDeclarations,
@@ -9703,6 +9725,7 @@ function sceneShaderMaterial(
 function runtimeDefaultUniforms(
     value: IrExpression,
     runtime: Set<number>,
+    lifted: Set<number>,
 ): GenerationValue | undefined {
     const list = unview(value);
     if (
@@ -9716,6 +9739,13 @@ function runtimeDefaultUniforms(
         const known = generationValue(element.value);
         if (known !== UNKNOWN_AT_GENERATION) {
             entries.push(known);
+            continue;
+        }
+        const liftedName = liftedUniformName(element.value);
+        if (liftedName !== undefined) {
+            runtime.add(index);
+            lifted.add(index);
+            entries.push({ name: liftedName, type: "f32" });
             continue;
         }
         const entry = unview(element.value);
