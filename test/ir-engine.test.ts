@@ -1189,6 +1189,59 @@ main().catch(console.error);
     );
 });
 
+test("binds a Standard lightmap and enables bent normals ahead of registration only", () => {
+    const source = (
+        after: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, createStandardMaterial, enableBentNormals, loadTexture2D, registerScene, setStandardLightmapTexture, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    enableBentNormals();
+    const material = createStandardMaterial();
+    const lightmap = await loadTexture2D(engine, "https://example.com/lightmap.png");
+    setStandardLightmapTexture(material, lightmap);
+    const sphere = createSphere(engine);
+    sphere.material = material;
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    ${after}
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(""), {
+        fileName: "lightmap.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::set_standard_lightmap_texture\(\w+, \w+, std::get<bbl::FileTexture>\(bbl::StoredTexture\{\w+\}\)\)/,
+    );
+    assert.doesNotMatch(cpp, /enable_bent_normals|enableBentNormals/);
+    for (const feature of [
+        "material:standard-lightmap",
+        "material:bent-normal",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    for (const [after, detail] of [
+        [
+            "setStandardLightmapTexture(material, null);",
+            "Standard lightmap texture binding requires setup before scene registration.",
+        ],
+        [
+            "enableBentNormals();",
+            "enableBentNormals is lowered as an unconditional call before scene registration: a material built before it composes without the bent-normal arm.",
+        ],
+    ] as const)
+        assert.throws(
+            () => compileIrSource(source(after), { fileName: "lightmap.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+            after,
+        );
+});
+
 test("knows a set-only map's value at a key generation knows", () => {
     const source = (
         extra: string,

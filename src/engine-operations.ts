@@ -3403,6 +3403,32 @@ export const ENGINE_OPERATIONS = operations({
         result: "billboard-custom-shader",
         synchronous: true,
     },
+    /**
+     * src/material/pbr/fragments/bent-normal-fragment.ts: the global opt-in
+     * installing the bent-normal hooks on the IBL extension, which
+     * generation installs before it composes; a material composes the arm
+     * from its `bentNormalTexture`. Nothing runs (`BENT_NORMALS_ORDER_REFUSAL`).
+     */
+    enableBentNormals: {
+        features: ["material:pbr", "material:bent-normal"],
+        parameters: [],
+        required: 0,
+        spell: () => "",
+        synchronous: true,
+    },
+    /**
+     * A Standard material's lightmap: a loaded file texture, or null to clear
+     * it (`bbl::FileTexture{}`), bound ahead of registration
+     * (`STANDARD_LIGHTMAP_REFUSALS`).
+     */
+    setStandardLightmapTexture: {
+        features: ["material:standard-lightmap"],
+        parameters: [handle("material"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [material, texture]) =>
+            `bbl::set_standard_lightmap_texture(${engine}, ${material}, ${texture})`,
+        synchronous: true,
+    },
     /** The `params` vec4 a custom shader reads, as a `bbl::Vec4` (prepared by the engine reach). */
     setSprite2DShaderParams: {
         features: [],
@@ -3878,6 +3904,18 @@ export function scenePbrMaterialIndexOf(
 /** `setPbrUnlit`'s tint is written into the material UBO its fragment reads. */
 export const PBR_UNLIT_TINT_REFUSAL =
     "setPbrUnlit's tint must be a static linear RGB colour: it is written into the material UBO the fragment reads.";
+
+/** The pin reads the bent-normal hooks when a material is first built. */
+export const BENT_NORMALS_ORDER_REFUSAL =
+    "enableBentNormals is lowered as an unconditional call before " +
+    "scene registration: a material built before it composes " +
+    "without the bent-normal arm.";
+
+/** `setStandardLightmapTexture`'s refusals: its run order and its texture. */
+export const STANDARD_LIGHTMAP_REFUSALS = {
+    order: "Standard lightmap texture binding requires setup before scene registration.",
+    texture: "Standard lightmaps require a loaded file texture or null.",
+} as const;
 
 /**
  * A custom-shader descriptor factory's family: a Sprite2D layer's or a

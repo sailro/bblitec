@@ -68,6 +68,8 @@ import {
     alphaToCoverageTarget,
     scenePbrMaterialIndexOf,
     SHADER_UNIFORM_WRITE_LANES,
+    STANDARD_LIGHTMAP_REFUSALS,
+    BENT_NORMALS_ORDER_REFUSAL,
     SPRITE_CUSTOM_SHADER_FAMILIES,
     spriteCustomShaderCpp,
     spriteCustomShaderFields,
@@ -3438,6 +3440,42 @@ export function engineReach(
                     kind: "sprite-custom-shader",
                     family: SPRITE_CUSTOM_SHADER_FAMILIES[name],
                 };
+            }
+            // Generation installs the hooks before it composes; the call,
+            // unconditional ahead of registration, is erased.
+            case "enableBentNormals":
+                if (atRunTime || registered || started)
+                    return refuse(call.node, BENT_NORMALS_ORDER_REFUSAL);
+                generated.add(call);
+                return undefined;
+            // A Standard lightmap, bound ahead of registration: a texture the
+            // reach knows loaded from a file, or null.
+            case "setStandardLightmapTexture": {
+                if (atRunTime || registered || started)
+                    return refuse(call.node, STANDARD_LIGHTMAP_REFUSALS.order);
+                const texture = argument(call, 1);
+                const cleared = texture && generationValue(texture) === null;
+                const spell =
+                    texture && !cleared
+                        ? storedTexture(
+                              texture,
+                              "file",
+                              STANDARD_LIGHTMAP_REFUSALS.texture,
+                          )
+                        : undefined;
+                if (!texture)
+                    return refuse(
+                        call.node,
+                        STANDARD_LIGHTMAP_REFUSALS.texture,
+                    );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        spell ? spell(at(1).cpp) : "bbl::FileTexture{}",
+                    ]);
+                });
+                return undefined;
             }
             // The params vec4: the lanes generation knows, else the run's.
             case "setSprite2DShaderParams":
