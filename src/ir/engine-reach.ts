@@ -119,7 +119,7 @@ import {
     type GenerationValue,
 } from "./engine.js";
 import { AssetRegistry } from "../compiler/asset-registry.js";
-import { assetPathCpp } from "../compiler/assets.js";
+import { assetPathCpp, splatContainerByLoader } from "../compiler/assets.js";
 import { configureDecoderBase } from "../compiler/asset-decoders.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
 import {
@@ -3152,12 +3152,18 @@ export function engineReach(
                 );
                 return undefined;
             }
-            case "loadSplat": {
+            // A splat cloud, packaged under its container's kind.
+            case "loadSplat":
+            case "loadSPZ":
+            case "loadSOG": {
                 const { value, url } = knownString(call, 1, name);
                 prepared.set(
                     value,
                     assetPathCpp(
-                        assetRegistry.registerAsset(url, "splat").output,
+                        assetRegistry.registerAsset(
+                            url,
+                            splatContainerByLoader(name)?.kind ?? "splat",
+                        ).output,
                     ),
                 );
                 const fragments = argument(call, 2);

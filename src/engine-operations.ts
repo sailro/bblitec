@@ -25,6 +25,7 @@ import {
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
+import { SPLAT_CONTAINERS, type SplatContainer } from "./compiler/assets.js";
 import { sharedPinnedContext } from "./lowering/context.js";
 import {
     areaLightLtcSources,
@@ -1589,6 +1590,25 @@ export function retainedMeshFromDataCpp(
     return `bbl::create_retained_mesh_from_data(${engine}, ${name}, ${positions}, ${normals}, ${indices}, ${optional.join(", ")})`;
 }
 
+/**
+ * `loadSPZ(scene, url)` and `loadSOG(scene, url)`: generation runs the
+ * container's loader over the fetched bytes (`src/splat-packager.ts`), so
+ * the call is the registration `loadSplat` performs, through the
+ * container's own entry point, at the packaged path the reach prepared.
+ */
+function splatContainerLoad(kind: SplatContainer["kind"]): EngineOperation {
+    const container = SPLAT_CONTAINERS.get(kind)!;
+    return {
+        features: ["loader:splat", container.feature, "renderer:scene"],
+        parameters: [handle("scene"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [scene, path]) =>
+            `bbl::${container.entryPoint}(${scene}, ${path})`,
+        result: "splat-mesh",
+        synchronous: true,
+    };
+}
+
 /** A Standard material opt-in generation consumes, reaching `feature`. */
 function standardOptIn(feature: Feature): EngineOperation {
     return {
@@ -3013,6 +3033,9 @@ export const ENGINE_OPERATIONS = operations({
         result: "splat-mesh",
         synchronous: true,
     },
+    // The pin's other two splat entry points, one row per container.
+    loadSPZ: splatContainerLoad("spz"),
+    loadSOG: splatContainerLoad("sog"),
     /**
      * `bakeCurrentTransformIntoVertices(splat)`: the cloud's rows through
      * its world matrix, its TRS reset; reaching it keeps the row buffer.
