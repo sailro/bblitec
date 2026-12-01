@@ -21,7 +21,14 @@ import {
 } from "../compiler/data-types/pinned-handles.js";
 import {
     decideSsaoTask,
+    decideSsaoTemporal,
     recordScenePbrSsaoPlugin,
+    SSAO_RECORD_FIELDS,
+    ssaoNormalAttachmentConflict,
+    ssaoWriteRefusal,
+    writtenSsaoSetting,
+    type SsaoRecord,
+    type SsaoRecordField,
     SSAO_CALLS,
     ssaoPbrPlugin,
 } from "../compiler/intrinsics/ssao-options.js";
@@ -78,6 +85,7 @@ import type {
     GeometryOutputTaskManifest,
     NodeShadowLight,
     SsaoTaskManifest,
+    GeometryTextureTypeName,
     PixelsTextureSource,
     Value,
 } from "../compiler/types.js";
@@ -130,6 +138,7 @@ import {
     frameGraphTaskFeatures,
     geometryRendererTaskCpp,
     renderTextureFieldCpp,
+    optionalRenderTextureValueCpp,
     clearColorCpp,
     ORTHOGRAPHIC_PLANES,
     PHYSICS_CONSTRAINT_LIMIT,
@@ -179,6 +188,7 @@ import {
     rewriteBlocks,
     programCallee,
     isFetchedGltfData,
+    isGeneratedGltfData,
     settledTest,
     withPathValues,
     withoutPathValues,
@@ -229,6 +239,7 @@ import {
     ENTITIES_LIST_REFUSALS,
     registerGltfContainer,
     rawGltfDataRefusal,
+    generatedGltfExternalRefusal,
     rawGltfExternalResource,
     sceneSplatFragmentManifest,
     SPLAT_FRAGMENT_STRINGS,
@@ -740,9 +751,9 @@ type Reached =
           readonly kind: "geometry-task";
           readonly manifest: GeometryOutputTaskManifest;
       }
-    /** A `createSsaoTask` task, and its temporal settings (`task.temporal`). */
+    /** A `createSsaoTask` task, and the settings records it publishes (`SSAO_REACHED_RECORDS`). */
     | {
-          readonly kind: "ssao-task" | "ssao-temporal";
+          readonly kind: keyof typeof SSAO_REACHED_RECORDS;
           readonly manifest: SsaoTaskManifest;
       }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
@@ -887,6 +898,20 @@ export type StoreSpelling =
     | { readonly kind: "pbr-texture"; readonly slot: PbrTextureSlot }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
+    /** An SSAO record's setting (`SSAO_RECORD_FIELDS`), read or stored. */
+    | {
+          readonly kind: "ssao-setting";
+          readonly record: SsaoRecord;
+          readonly field: SsaoRecordField;
+      }
+    /**
+     * An SSAO task's normal input: read, or stored as none, an attachment,
+     * or a choice only run time makes between one and none.
+     */
+    | {
+          readonly kind: "ssao-normal";
+          readonly input: "read" | "none" | "attachment" | "choice";
+      }
     /** A style declaration's store of a known value the entry compiler audits, audited. */
     | { readonly kind: "audited-style" }
     /** A glTF group's `mask` store of a mask generation folded. */
@@ -1713,6 +1738,43 @@ export function engineReach(
         return texture;
     };
     /**
+     * An SSAO input a geometry renderer task's attachment fills (a normal or
+     * velocity input), checked as a colour slot; with `choice`, a choice
+     * only run time makes between one and none (`checked ? normals :
+     * undefined`), as the entry compiler's `compileNormalInput` takes it.
+     */
+    const ssaoGeometryInput = (
+        value: IrExpression,
+        what: string,
+        choice: boolean,
+    ): { attachment: GeometryTextureTypeName; known: boolean } => {
+        const read = unview(value);
+        const absent = (arm: IrExpression) => {
+            const known = generationValue(arm);
+            return known === undefined || known === null;
+        };
+        const arm =
+            choice &&
+            read.kind === "conditional" &&
+            absent(read.then) !== absent(read.otherwise)
+                ? absent(read.then)
+                    ? read.otherwise
+                    : read.then
+                : undefined;
+        const input = arm ?? value;
+        const attachment =
+            taskTexture(input)?.facts.geometryAttachment ??
+            refuse(
+                input.node,
+                `${what} must be a geometry renderer task's attachment.`,
+            );
+        renderTextureSlot(input, what, {
+            sampling: "color",
+            sources: ["geometry"],
+        });
+        return { attachment, known: arm === undefined };
+    };
+    /**
      * A render-texture slot's value (`describe`), checked as the entry
      * compiler's `compileRenderTextureValue` checks it: a render target, or
      * a texture a task publishes (`taskTextures`).
@@ -1961,28 +2023,31 @@ export function engineReach(
      * refuse.
      */
     const pbrMaterialValues = (
-        props: IrExpression,
+        props: IrExpression | undefined,
     ): { options: PbrMaterialOptionValues; runTime: PbrRunTimeProps } => {
-        const fields = objectFields(props);
-        if (!fields)
-            return refuse(
-                props.node,
-                "createPbrMaterial's props are not an object literal here.",
-            );
+        // No props are the empty props, as the entry compiler reads them.
+        const fields =
+            props === undefined
+                ? new Map<string, IrExpression>()
+                : (objectFields(props) ??
+                  refuse(
+                      props.node,
+                      "createPbrMaterial's props are not an object literal here.",
+                  ));
         const field = (name: string) => fields.get(name);
-        for (const option of fields.keys()) {
+        for (const [option, value] of fields) {
             if (
                 !(PBR_MATERIAL_OPTION_NAMES as readonly string[]).includes(
                     option,
                 )
             )
                 refuse(
-                    props.node,
+                    value.node,
                     `createPbrMaterial has no reached option '${option}'.`,
                 );
             if (PBR_OPTIONS_NOT_REACHED.includes(option))
                 refuse(
-                    props.node,
+                    value.node,
                     `createPbrMaterial's '${option}' is not reached by the IR pipeline yet.`,
                 );
         }
@@ -2597,6 +2662,21 @@ export function engineReach(
                 const { asset, assetContainer } = readingAsset(
                     call.node,
                     () => {
+                        // A document a producer built at generation, self-
+                        // contained as the entry compiler's
+                        // `compileGeneratedGltfLoad` requires.
+                        if (isGeneratedGltfData(value)) {
+                            const external = rawGltfExternalResource(
+                                url,
+                                fileName,
+                            );
+                            if (external !== undefined)
+                                refuse(
+                                    call.node,
+                                    generatedGltfExternalRefusal(external),
+                                );
+                            return registerGltfContainer(gltf, call.node, url);
+                        }
                         if (!isFetchedGltfData(value))
                             return registerGltfContainer(gltf, call.node, url);
                         // A packaged fetch's bytes: the file, parsed as raw
@@ -4106,13 +4186,9 @@ export function engineReach(
                 return { kind: "property-animation-group" };
             }
             case "createPbrMaterial": {
-                const props = argument(call, 0);
-                if (!props)
-                    return refuse(
-                        call.node,
-                        "createPbrMaterial takes its props.",
-                    );
-                const { options, runTime } = pbrMaterialValues(props);
+                const { options, runTime } = pbrMaterialValues(
+                    argument(call, 0),
+                );
                 const decided = decidePbrMaterialOptions(
                     sceneManifest,
                     options,
@@ -4122,7 +4198,7 @@ export function engineReach(
                         engine,
                         decided,
                         runTime,
-                        spelledOperand(call, name, operands)(0),
+                        operands[0],
                         (struct) => reached.spell(engine, [struct]),
                     ),
                 );
@@ -5338,12 +5414,20 @@ export function engineReach(
                     options,
                     pinnedEnumArgument,
                 );
-                const temporal = objectField(options, "temporal");
-                if (temporal)
-                    refuse(
-                        temporal.node,
-                        "createSsaoTask's temporal options are not reached by the IR pipeline yet.",
-                    );
+                const temporal = decideSsaoTemporal(descriptor);
+                // `velocityTexture`, a geometry attachment the factory samples.
+                const temporalOptions = objectField(options, "temporal");
+                const velocity =
+                    temporal.velocity && temporalOptions
+                        ? objectField(temporalOptions, "velocityTexture")
+                        : undefined;
+                const velocityInput =
+                    velocity &&
+                    ssaoGeometryInput(
+                        velocity,
+                        "createSsaoTask temporal.velocityTexture",
+                        false,
+                    ).attachment;
                 const depth =
                     objectField(options, "depthTexture") ??
                     refuse(
@@ -5362,60 +5446,81 @@ export function engineReach(
                     sources: ["geometry-depth"],
                 });
                 const normal = objectField(options, "normalTexture");
-                const attachment =
+                const normalInput =
                     normal &&
-                    (taskTexture(normal)?.facts.geometryAttachment ??
-                        refuse(
-                            normal.node,
-                            "createSsaoTask normalTexture must be a geometry renderer task's attachment.",
-                        ));
-                if (normal)
-                    renderTextureSlot(normal, "createSsaoTask normalTexture", {
-                        sampling: "color",
-                        sources: ["geometry"],
-                    });
+                    ssaoGeometryInput(
+                        normal,
+                        "createSsaoTask normalTexture",
+                        true,
+                    );
                 if (!objectField(options, "camera"))
                     refuse(options.node, "createSsaoTask requires a camera.");
                 const manifest = decideSsaoTask(
                     descriptor,
                     {
-                        ...(attachment
-                            ? { normal: { attachment, known: true } }
-                            : {}),
-                        temporalOptions: {},
+                        ...(normalInput ? { normal: normalInput } : {}),
+                        temporal,
+                        ...(velocityInput ? { velocity: velocityInput } : {}),
                     },
                     sceneManifest.ssaoTasks.length,
                 );
                 sceneManifest.recordSsaoTask(manifest);
+                if (normalInput && !normalInput.known)
+                    sceneManifest.recordSsaoLiveSetting("normal", manifest);
                 preparedCalls.set(call, (engine, operands) => {
                     const at = spelledOperand(call, name, operands);
                     const spelled = spelledTaskDescriptor(at(0), new Set());
+                    const normalField = () =>
+                        at(0).field?.("normalTexture") ??
+                        at(0).fail("The task's normalTexture is not spelled.");
+                    const temporalBag = () =>
+                        at(0).field?.("temporal") ??
+                        at(0).fail("The task's temporal is not spelled.");
                     return SSAO_CALLS.task(
                         manifest.taskIndex,
                         engine,
                         spelled.texture("depthTexture", "sampled"),
-                        normal
-                            ? spelled.texture("normalTexture", "sampled")
-                            : "std::nullopt",
+                        !normalInput
+                            ? "std::nullopt"
+                            : normalInput.known
+                              ? spelled.texture("normalTexture", "sampled")
+                              : optionalRenderTextureValueCpp(
+                                    normalField().boxed?.() ??
+                                        normalField().fail(
+                                            "The task's normalTexture is not held as a value.",
+                                        ),
+                                ),
                         spelled.camera("camera"),
-                        "std::nullopt",
-                        "std::nullopt",
+                        velocityInput
+                            ? spelledTaskDescriptor(temporalBag(), new Set()).texture(
+                                  "velocityTexture",
+                                  "sampled",
+                              )
+                            : "std::nullopt",
+                        temporal.runTimeHistorySamples
+                            ? spelled.number("temporal", "historySamples")
+                            : "std::nullopt",
                     );
                 });
                 return { kind: "ssao-task", manifest };
             }
-            case "enableSsaoHalfResolution": {
+            case "enableSsaoHalfResolution":
+            case "enableSsaoMotionPruning": {
                 const [task] = args;
                 if (task?.kind !== "ssao-task")
                     return refuse(
                         call.node,
                         `${name} requires a createSsaoTask task.`,
                     );
-                sceneManifest.recordSsaoEnabler(
-                    "half-resolution",
-                    task.manifest,
-                );
-                return undefined;
+                const record =
+                    name === "enableSsaoHalfResolution"
+                        ? "half-resolution"
+                        : "motion-pruning";
+                sceneManifest.recordSsaoEnabler(record, task.manifest);
+                return {
+                    kind: `ssao-${record}`,
+                    manifest: task.manifest,
+                };
             }
             case "resetSsaoTemporal":
                 if (args[0]?.kind !== "ssao-temporal")
@@ -5614,6 +5719,26 @@ export function engineReach(
         );
         transmissionStores.set(store, call);
     };
+    /**
+     * A read of an SSAO record's setting, or of a task's normal input,
+     * which emission reads off the record (`storeSpellings`).
+     */
+    const ssaoRead = (
+        owner: Reached | undefined,
+        node: ts.Node,
+        name: string,
+    ): void => {
+        const ssao = ssaoReachedRecord(owner);
+        const field = ssao && SSAO_RECORD_FIELDS[ssao.record][name];
+        if (ssao && field)
+            storeSpellings.set(node, {
+                kind: "ssao-setting",
+                record: ssao.record,
+                field,
+            });
+        else if (ssao?.record === "task" && name === "normalTexture")
+            storeSpellings.set(node, { kind: "ssao-normal", input: "read" });
+    };
     /** A store to an engine object's property; `plain` for `=`, not a compound one. */
     const store = (
         owner: Reached | undefined,
@@ -5623,6 +5748,64 @@ export function engineReach(
         stored: IrExpression,
         plain: boolean,
     ): void => {
+        // An SSAO record's setting (`writtenSsaoSetting`), or a task's
+        // normal input, as the entry compiler's `emitSsaoSettingAssignment`
+        // records it: a setting that selects programs makes composition
+        // build each of its modes.
+        const ssao = ssaoReachedRecord(owner);
+        if (ssao) {
+            if (!plain)
+                refuse(
+                    node,
+                    ssaoWriteRefusal(ssao.record, name, "it takes a plain store"),
+                );
+            if (ssao.record === "task" && name === "normalTexture") {
+                const known = generationValue(stored);
+                const input =
+                    known === undefined || known === null
+                        ? undefined
+                        : ssaoGeometryInput(
+                              stored,
+                              "SSAO task normalTexture",
+                              true,
+                          );
+                if (input) {
+                    const held = sceneManifest.ssaoNormalAttachment(
+                        ssao.manifest,
+                    );
+                    if (held !== undefined && held !== input.attachment)
+                        refuse(
+                            node,
+                            ssaoWriteRefusal(
+                                "task",
+                                name,
+                                ssaoNormalAttachmentConflict(held),
+                            ),
+                        );
+                    sceneManifest.recordSsaoNormalAttachment(
+                        input.attachment,
+                        ssao.manifest,
+                    );
+                }
+                sceneManifest.recordSsaoLiveSetting("normal", ssao.manifest);
+                storeSpellings.set(node, {
+                    kind: "ssao-normal",
+                    input: !input ? "none" : input.known ? "attachment" : "choice",
+                });
+                return;
+            }
+            const field = writtenSsaoSetting(ssao.record, name, (message) =>
+                refuse(node, message),
+            );
+            if (field.live)
+                sceneManifest.recordSsaoLiveSetting(field.live, ssao.manifest);
+            storeSpellings.set(node, {
+                kind: "ssao-setting",
+                record: ssao.record,
+                field,
+            });
+            return;
+        }
         // A plain effect's settable option, into its parameter slot
         // (`postProcessParamSlot`), which emission spells.
         if (owner?.kind === "post-process-task") {
@@ -7049,6 +7232,7 @@ export function engineReach(
                 return bound(value.local);
             case "property": {
                 const owner = expression(value.object);
+                ssaoRead(owner, value.node, value.name);
                 // Only an SSAO task publishes temporal settings, which
                 // emission spells off any task (`ssaoTemporalCpp`).
                 if (
@@ -8423,6 +8607,9 @@ export function engineReach(
                 for (const owner of entityOwners(value.object))
                     entitiesList(owner, value);
             if (pushCall(value) || mapCall(value, "set")) pushes.push(value);
+            // An SSAO record's setting read wherever it runs.
+            if (value.kind === "property" && ssaoMember(value))
+                ssaoRead(runtimeValue(value.object), value.node, value.name);
             const name = engineCallName(value);
             const fn = programCallee(value);
             if (name !== undefined) calls.push({ name, call: value });
@@ -8431,7 +8618,8 @@ export function engineReach(
             else if (
                 value.kind === "assign" &&
                 value.target.kind === "property" &&
-                RECORDED_STORES.includes(value.target.name)
+                (RECORDED_STORES.includes(value.target.name) ||
+                    ssaoMember(value.target))
             )
                 stores.push(value);
         };
@@ -9899,6 +10087,50 @@ function postProcessTextures(name: string): readonly string[] {
  * it (`TaskDescriptor`): a value it does not know refuses where the pass
  * composition takes it.
  */
+/**
+ * Whether a member may be an SSAO record's setting or a task's normal
+ * input, by its object's type: one the reach records and spells wherever
+ * it runs (`ssaoReachedRecord`), as no other rule claims these members.
+ */
+function ssaoMember(member: { object: IrExpression; name: string }): boolean {
+    if (engineHandleKind(member.object.type) === "task")
+        return (
+            Object.hasOwn(SSAO_RECORD_FIELDS.task, member.name) ||
+            member.name === "normalTexture"
+        );
+    const settings = pinnedResourceValueKind(member.object.type);
+    return (
+        settings === "ssao-temporal" ||
+        settings === "ssao-half-resolution" ||
+        settings === "ssao-motion-pruning"
+    );
+}
+
+/** The SSAO records the reach knows, by the record each is (`SSAO_RECORD_FIELDS`). */
+const SSAO_REACHED_RECORDS = {
+    "ssao-task": "task",
+    "ssao-temporal": "temporal",
+    "ssao-half-resolution": "half-resolution",
+    "ssao-motion-pruning": "motion-pruning",
+} as const satisfies Readonly<Record<string, SsaoRecord>>;
+
+/** The SSAO record a reached value is, with its task; undefined for another. */
+function ssaoReachedRecord(
+    owner: Reached | undefined,
+): { record: SsaoRecord; manifest: SsaoTaskManifest } | undefined {
+    switch (owner?.kind) {
+        case "ssao-task":
+        case "ssao-temporal":
+        case "ssao-half-resolution":
+        case "ssao-motion-pruning":
+            return {
+                record: SSAO_REACHED_RECORDS[owner.kind],
+                manifest: owner.manifest,
+            };
+    }
+    return undefined;
+}
+
 function reachedTaskDescriptor(
     options: IrExpression,
     enumMember: PinnedEnumMember,
@@ -9943,6 +10175,11 @@ function reachedTaskDescriptor(
                       `${label} is a number generation knows here.`,
                   );
         },
+        generationNumber: (name) => {
+            const number = known(name).known;
+            return typeof number === "number" ? number : undefined;
+        },
+        isObject: (name) => unview(known(name).value).kind === "object",
         optionValue: (name, label, kind) => {
             const { value, known: option } = known(name);
             return knownOptionValue(value, option, label, kind, enumMember);
@@ -10394,7 +10631,8 @@ function createdPbrMaterialCpp(
     engine: string,
     decided: DecidedPbrMaterialOptions,
     runTime: PbrRunTimeProps,
-    props: SpelledField,
+    /** The props, absent where the call takes none (and binds nothing). */
+    props: SpelledField | undefined,
     create: (options: string) => string,
 ): string {
     const { textures } = runTime;
@@ -10407,25 +10645,27 @@ function createdPbrMaterialCpp(
             textures.orm === undefined ? PBR_WHITE_FALLBACK_CPP : undefined,
         ),
     );
-    const names =
-        runTime.bindings.length === 0
+    // A run-time binding is a field of the props, so props are present.
+    const bindings =
+        runTime.bindings.length === 0 || props === undefined
             ? []
-            : (props.names ??
-              props.fail(
-                  "createPbrMaterial's props are not an object literal here.",
-              ));
-    const bindings = names.flatMap((name) =>
-        runTime.bindings
-            .filter((binding) => binding.field === name)
-            .map((binding) =>
-                binding.statement(
-                    props.field?.(name) ??
-                        props.fail(
-                            `createPbrMaterial's ${name} is not spelled.`,
-                        ),
-                ),
-            ),
-    );
+            : (
+                  props.names ??
+                  props.fail(
+                      "createPbrMaterial's props are not an object literal here.",
+                  )
+              ).flatMap((name) =>
+                  runTime.bindings
+                      .filter((binding) => binding.field === name)
+                      .map((binding) =>
+                          binding.statement(
+                              props.field?.(name) ??
+                                  props.fail(
+                                      `createPbrMaterial's ${name} is not spelled.`,
+                                  ),
+                          ),
+                      ),
+              );
     const settings = pbrMaterialSettings(decided, textures);
     if (bindings.length === 0 && settings.length === 0) return creation;
     const material = "created_pbr_material";

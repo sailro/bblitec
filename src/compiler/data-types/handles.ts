@@ -309,6 +309,10 @@ const resourceValues = {
         cppType: "bbl::SsaoHalfResolutionRef",
         pinnedType: "SsaoHalfResolutionSettings",
     },
+    "ssao-motion-pruning": {
+        cppType: "bbl::SsaoMotionPruningRef",
+        pinnedType: "SsaoMotionPruningSettings",
+    },
     "sprite-renderer": {
         cppType: "bbl::SpriteRendererHandle",
         pinnedType: "SpriteRenderer",

@@ -33,6 +33,7 @@ import {
     compileRenderTargetSampleCount,
     compileStaticNumber,
     pinnedEnumMemberName,
+    staticNumberValue,
 } from "../option-helpers.js";
 import { tableEntry, type TableOption } from "../table-options.js";
 import type {
@@ -77,6 +78,10 @@ export interface TaskDescriptor extends Pick<LoweringServices, "fail"> {
     knownString(name: string): string;
     /** The number generation knows of the property `name`. */
     knownNumber(name: string, label: string): number;
+    /** The number generation knows of the property `name`, or undefined where run time alone knows it. */
+    generationNumber(name: string): number | undefined;
+    /** Whether the property `name` is an object literal (`object`'s descriptor). */
+    isObject(name: string): boolean;
     /** The property `name` as the pinned option of `kind` a factory receives, as generation knows it. */
     optionValue(
         name: string,
@@ -476,6 +481,9 @@ export function compilerTaskDescriptor(
         knownString: (name) => context.compileStringLiteral(value(name)),
         knownNumber: (name, label) =>
             compileStaticNumber(context, value(name), label),
+        generationNumber: (name) => staticNumberValue(context, value(name)),
+        isObject: (name) =>
+            ts.isObjectLiteralExpression(context.unwrap(value(name))),
         optionValue: (name, label, kind) =>
             compileOptionValue(context, value(name), label, kind),
         namesTarget: (name) => {
