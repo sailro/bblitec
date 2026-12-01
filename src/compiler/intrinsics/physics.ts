@@ -59,6 +59,7 @@ import {
     physicsContainerShapeCpp,
     PHYSICS_EVENT_INFO,
     PHYSICS_MASS_PROPERTIES,
+    physicsBodyInstanceCountCpp,
     PHYSICS_SHAPE_FILTER_MASKS,
     physicsShapeFilterMaskCpp,
     type PhysicsInfoField,
@@ -2171,7 +2172,7 @@ const physicsIntrinsicHandlers = new EmissionMap<
             context.expectKind(body, "physics-body", argumentAt(call, 0));
             return {
                 kind: "number",
-                cpp: `bbl::upstream::get_physics_body_instance_count(${body.cpp})`,
+                cpp: physicsBodyInstanceCountCpp(body.cpp),
             };
         },
     ],
