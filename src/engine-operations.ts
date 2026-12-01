@@ -161,6 +161,8 @@ export interface SpelledField {
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
     readonly field?: (name: string) => SpelledField | undefined;
+    /** A dictionary's value at a key, read at run time (`EngineOperand.entry`). */
+    readonly entry?: (name: string) => SpelledField | undefined;
     /** The value's first `count` number lanes, read once (`EngineOperand.numberList`). */
     readonly numberList?: (count: number) => string | undefined;
     /** The value as a `bbl::ir::Value` (`EngineOperand.boxed`). */

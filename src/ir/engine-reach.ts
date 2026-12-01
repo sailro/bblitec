@@ -2499,14 +2499,24 @@ function reachOnce(
         const object = unview(textures);
         const record =
             object.kind === "object" ? undefined : runtimeValue(textures);
+        if (record?.kind === "record" && recordEntries.get(record.fields)?.open)
+            return refuse(
+                textures.node,
+                "A node material's textures record a store at a key generation does not know fills.",
+            );
         if (record?.kind === "record")
             return [...record.fields].map(([name, texture]) =>
-                texture?.kind === "texture" && texture.storage === "file"
-                    ? name
-                    : refuse(
+                recordEntries.get(record.fields)?.unset.has(name)
+                    ? refuse(
                           textures.node,
-                          "Reached node-material textures come from loadTexture2D or createSolidTexture2D.",
-                      ),
+                          `A node material's texture '${name}' a run may leave unset.`,
+                      )
+                    : texture?.kind === "texture" && texture.storage === "file"
+                      ? name
+                      : refuse(
+                            textures.node,
+                            "Reached node-material textures come from loadTexture2D or createSolidTexture2D.",
+                        ),
             );
         if (object.kind !== "object")
             return refuse(
@@ -5079,9 +5089,14 @@ function reachOnce(
                                 .map(
                                     (texture) =>
                                         `bbl::node_material_texture(${stringLiteral(texture)}, ${
-                                            options
-                                                ?.field?.("textures")
-                                                ?.field?.(texture)?.cpp ??
+                                            (() => {
+                                                const textures =
+                                                    options?.field?.("textures");
+                                                return (
+                                                    textures?.field?.(texture) ??
+                                                    textures?.entry?.(texture)
+                                                );
+                                            })()?.cpp ??
                                             refuse(
                                                 call.node,
                                                 `${name}'s texture '${texture}' is not spelled.`,
@@ -8313,16 +8328,63 @@ function reachOnce(
             // texture a task publishes is held there as an engine value
             // (`taskTextures`).
             case "object":
-                return {
-                    kind: "record",
-                    fields: new Map(
-                        value.fields.map((field, index) => {
-                            const reached = expression(field);
-                            taskTexture(field);
-                            return [value.layout.fields[index]!.name, reached];
-                        }),
-                    ),
-                };
+                return filledRecord(
+                    value.fields.map((field, index) => {
+                        const reached = expression(field);
+                        taskTexture(field);
+                        return [value.layout.fields[index]!.name, reached];
+                    }),
+                );
+            // An object literal of data members and spreads of records the
+            // reach knows: their fields in order, a later one setting a
+            // name again; a name a spread may leave unset keeps what came
+            // before it where it is the same, and a spread's open names
+            // leave its own open (`recordEntries`).
+            case "object-members": {
+                if (
+                    value.members.some(
+                        (member) =>
+                            member.kind !== "field" && member.kind !== "spread",
+                    )
+                ) {
+                    reachUnordered(value);
+                    return undefined;
+                }
+                const members = value.members.flatMap((member) =>
+                    member.kind === "field" || member.kind === "spread"
+                        ? [{ member, reached: expression(member.value) }]
+                        : [],
+                );
+                const fields = new Map<string, Reached | undefined>();
+                const unset = new Set<string>();
+                let open = false;
+                for (const { member, reached: spread } of members) {
+                    if (member.kind === "field") {
+                        const name = value.layout.fields[member.field]?.name;
+                        if (name === undefined) return undefined;
+                        fields.set(name, spread);
+                        unset.delete(name);
+                        continue;
+                    }
+                    if (spread?.kind !== "record") return undefined;
+                    const spreadEntries = recordEntries.get(spread.fields);
+                    if (spreadEntries?.open) open = true;
+                    const spreadUnset = spreadEntries?.unset;
+                    for (const [name, reached] of spread.fields) {
+                        const maybe = spreadUnset?.has(name) ?? false;
+                        if (!maybe || !fields.has(name)) {
+                            fields.set(name, reached);
+                            if (maybe) unset.add(name);
+                            else unset.delete(name);
+                        } else if (!sameReached(fields.get(name), reached))
+                            fields.set(name, undefined);
+                    }
+                }
+                const record = filledRecord([...fields], open);
+                for (const name of unset)
+                    recordEntries.get(record.fields)?.unset.add(name);
+                return record;
+            }
             case "element": {
                 const owner = expression(value.object);
                 const index = generationValue(value.index);
@@ -8466,6 +8528,11 @@ function reachOnce(
                     );
                 else if (value.target.kind === "local" && stored)
                     values.set(value.target.local, stored);
+                else if (
+                    value.target.kind === "element" &&
+                    value.operator === undefined
+                )
+                    recordEntry(value.target, stored);
                 return stored;
             }
             // A program class's constructor running engine operations,
@@ -8956,6 +9023,73 @@ function reachOnce(
                         );
                 });
     };
+    /**
+     * The fields of each record the reach made (`filledRecord`), which a
+     * store at a key generation knows sets in run order (`recordEntry`),
+     * the names a store in a `try` may have left unset, and whether a
+     * store at a key generation does not know left its names open.
+     */
+    const recordEntries = new WeakMap<
+        ReadonlyMap<string, Reached | undefined>,
+        {
+            readonly fields: Map<string, Reached | undefined>;
+            readonly unset: Set<string>;
+            open: boolean;
+        }
+    >();
+    const filledRecord = (
+        entries: readonly (readonly [string, Reached | undefined])[],
+        open = false,
+    ): Reached & { kind: "record" } => {
+        const fields = new Map(entries);
+        recordEntries.set(fields, { fields, unset: new Set(), open });
+        return { kind: "record", fields };
+    };
+    /** Whether two reached values are the same engine value (a texture of one storage). */
+    const sameReached = (
+        left: Reached | undefined,
+        right: Reached | undefined,
+    ): boolean =>
+        left === right ||
+        (left?.kind === "texture" &&
+            right?.kind === "texture" &&
+            left.storage === right.storage);
+    /** How many `try` blocks with a handler run order is in. */
+    let handledTries = 0;
+    /**
+     * `record[key] = value` in run order, on a record a local never
+     * reassigned holds, at a key generation knows: the record has the key
+     * from there, unless the store is in a `try` with a handler, where a
+     * throw may leave it unset. At any other key, its names are open.
+     */
+    const recordEntry = (
+        target: IrPlace & { kind: "element" },
+        stored: Reached | undefined,
+    ): void => {
+        const object = unview(target.object);
+        const owner =
+            object.kind === "local" && !object.local.reassigned
+                ? values.get(object.local)
+                : undefined;
+        const entries =
+            owner?.kind === "record" ? recordEntries.get(owner.fields) : undefined;
+        if (!entries) return;
+        const key = generationValue(target.index);
+        if (typeof key !== "string") {
+            entries.open = true;
+            return;
+        }
+        if (handledTries > 0 && !entries.fields.has(key)) entries.unset.add(key);
+        else if (handledTries === 0) entries.unset.delete(key);
+        entries.fields.set(
+            key,
+            handledTries > 0 &&
+                entries.fields.has(key) &&
+                !sameReached(entries.fields.get(key), stored)
+                ? undefined
+                : stored,
+        );
+    };
     /** A statement in run order; a `return`'s value is what it returns. */
     const statement = (
         each: IrStatement,
@@ -8993,9 +9127,14 @@ function reachOnce(
         // it stands.
         else if (each.kind === "try") {
             let result: { returned: Reached | undefined } | undefined;
-            for (const inner of each.body.statements) {
-                result = statement(inner);
-                if (result) break;
+            if (each.handler) handledTries++;
+            try {
+                for (const inner of each.body.statements) {
+                    result = statement(inner);
+                    if (result) break;
+                }
+            } finally {
+                if (each.handler) handledTries--;
             }
             const handler = each.handler;
             if (handler) inPlace(handler, () => reachUnordered(handler));
