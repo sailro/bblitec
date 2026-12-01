@@ -20,12 +20,10 @@ import {
 import { compileGeometryTaskOptions } from "./intrinsics/geometry-task-options.js";
 import { compileCopyTaskOptions } from "./intrinsics/copy-task-options.js";
 import {
-    compileAnisotropyOptions,
     compileMetallicReflectanceOptions,
     compilePbrLayerOptions,
     compilePbrMaterialOptions,
     compileSubsurfaceOptions,
-    type CompiledAnisotropyOptions,
     type CompiledMetallicReflectanceOptions,
     type CompiledPbrLayerOptions,
     type CompiledPbrMaterialOptions,
@@ -187,12 +185,6 @@ export class IntrinsicOptions {
         setter: PbrLayerSetter,
     ): CompiledPbrLayerOptions {
         return compilePbrLayerOptions(this.context, expression, setter);
-    }
-
-    public compileAnisotropyOptions(
-        expression: ts.Expression,
-    ): CompiledAnisotropyOptions {
-        return compileAnisotropyOptions(this.context, expression);
     }
 
     public compileSubsurfaceOptions(

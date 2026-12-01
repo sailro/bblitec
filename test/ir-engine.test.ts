@@ -1966,7 +1966,9 @@ main().catch(console.error);
 });
 
 test("walks a for-of over an array literal an unchanged field holds once per element", () => {
-    const source = (extra: string) => `import { addToScene, createDirectionalLight, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+    const source = (
+        extra: string,
+    ) => `import { addToScene, createDirectionalLight, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
 function buildLighting() {
     const ambient = createHemisphericLight([0, 1, 0], 0.5);
     const sun = createDirectionalLight([0, -1, 0], 1);
@@ -2005,7 +2007,9 @@ main().catch(console.error);
 });
 
 test("walks a counted loop over an array literal's length once per element", () => {
-    const source = (extra: string) => `import { addToScene, createDirectionalLight, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+    const source = (
+        extra: string,
+    ) => `import { addToScene, createDirectionalLight, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -2072,7 +2076,9 @@ main().catch(console.error);
 });
 
 test("settles a branch on the engine's sample count", () => {
-    const source = (options: string) => `import { addToScene, createDirectionalLight, createEngine, createPointLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+    const source = (
+        options: string,
+    ) => `import { addToScene, createDirectionalLight, createEngine, createPointLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas${options});
@@ -3397,9 +3403,9 @@ main().catch(console.error);
     );
 });
 
-test("records PBR layer setters as the entry compiler does", () => {
+test("records PBR layer, anisotropy, subsurface, unlit and alpha-cutoff setters as the entry compiler does", () => {
     const fileName = "pbr-layers.ts";
-    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, loadTexture2D, registerScene, setPbrClearCoat, setPbrIridescence, setPbrSheen, setPbrSubsurface, startEngine } from "babylon-lite";
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, loadTexture2D, registerScene, setPbrAlphaCutoff, setPbrAnisotropy, setPbrClearCoat, setPbrIridescence, setPbrSheen, setPbrSubsurface, setPbrUnlit, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -3426,6 +3432,21 @@ async function main(): Promise<void> {
     const back = createSphere(engine);
     back.material = skin;
     addToScene(scene, back);
+    const flat = createPbrMaterial({ baseColorFactor: [0.5, 0.5, 0.5, 1] });
+    setPbrUnlit(flat, [1, 0.8, 0.6]);
+    const cut = createPbrMaterial({ baseColorFactor: [0.3, 0.9, 0.3, 1] });
+    setPbrAlphaCutoff(cut, 0.4);
+    const brushed = createPbrMaterial({ baseColorFactor: [0.8, 0.8, 0.8, 1] });
+    setPbrAnisotropy(brushed, { isEnabled: true, intensity: 0.6, direction: [0, 1] });
+    const side = createSphere(engine);
+    side.material = brushed;
+    addToScene(scene, side);
+    const top = createSphere(engine);
+    top.material = flat;
+    addToScene(scene, top);
+    const bottom = createSphere(engine);
+    bottom.material = cut;
+    addToScene(scene, bottom);
     await registerScene(scene);
     await startEngine(engine);
 }
@@ -3454,8 +3475,50 @@ main().catch(console.error);
             cpp.includes("bbl::set_pbr_iridescence(") &&
             cpp.includes("bbl::set_pbr_sheen_texture(") &&
             cpp.includes("bbl::set_pbr_sheen(") &&
-            cpp.includes("bbl::set_pbr_subsurface("),
+            cpp.includes("bbl::set_pbr_subsurface(") &&
+            cpp.includes("bbl::set_pbr_unlit(") &&
+            cpp.includes("bbl::set_pbr_alpha_cutoff(") &&
+            cpp.includes("bbl::set_pbr_anisotropy("),
         cpp,
+    );
+});
+
+test("walks a for...of over materials once per element, each mesh its element's material", () => {
+    const fileName = "material-elements.ts";
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, setPbrUnlit, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const flat = createPbrMaterial({ baseColorFactor: [0.5, 0.5, 0.5, 1] });
+    setPbrUnlit(flat);
+    const lit = createPbrMaterial({ baseColorFactor: [0.3, 0.9, 0.3, 1] });
+    for (const material of [flat, lit]) {
+        const sphere = createSphere(engine);
+        sphere.material = material;
+        addToScene(scene, sphere);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source, { fileName });
+    // The loop is kept: one material store, run per element.
+    assert.equal(cpp.split("bbl::set_mesh_material(").length, 2, cpp);
+    // Each material row names the mesh its element's iteration made (the
+    // entry compiler records the loop's meshes as unknown).
+    assert.deepEqual(
+        manifest.scenePbrMaterials.map((row) => [
+            row.unlit === true,
+            row.sceneMeshIndices,
+            row.unknownSceneMesh,
+        ]),
+        [
+            [true, [0], undefined],
+            [false, [1], undefined],
+        ],
     );
 });
 

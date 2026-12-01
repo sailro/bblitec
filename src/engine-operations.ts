@@ -2980,6 +2980,36 @@ export const ENGINE_OPERATIONS = operations({
         "bbl::set_pbr_iridescence",
         PBR_LAYER_SETTERS.setPbrIridescence,
     ),
+    /**
+     * src/material/pbr/set-unlit.ts: the flag, the fragment extension and,
+     * where the call passes one, the linear-RGB tint the fragment
+     * multiplies the base colour by (the pin guards that store). The
+     * setters are emitted into the PBR material factory's own unit, so a
+     * scene that only stamps a loaded material still reaches it.
+     */
+    setPbrUnlit: {
+        features: ["material:pbr"],
+        parameters: [handle("material"), { kind: "color3" }],
+        required: 1,
+        spell: (engine, [material, tint]) =>
+            `bbl::set_pbr_unlit(${engine}, ${material}${tint ? `, ${tint}` : ""})`,
+        synchronous: true,
+    },
+    /**
+     * src/material/pbr/set-alpha-cutoff.ts: stamps `mat._alphaCutOff` and
+     * registers the alpha-test extension (`recordPbrAlphaCutoff`).
+     */
+    setPbrAlphaCutoff: {
+        features: ["material:pbr-alpha-cutoff"],
+        parameters: [
+            handle("material"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [material, cutoff]) =>
+            `bbl::set_pbr_alpha_cutoff(${engine}, ${material}, ${cutoff})`,
+        synchronous: true,
+    },
     /** Its call is `pbrSubsurfaceCall`'s, which the engine reach prepares. */
     setPbrSubsurface: {
         features: [],
@@ -2991,6 +3021,10 @@ export const ENGINE_OPERATIONS = operations({
     setPbrSheen: pbrLayerOperation(
         "bbl::set_pbr_sheen",
         PBR_LAYER_SETTERS.setPbrSheen,
+    ),
+    setPbrAnisotropy: pbrLayerOperation(
+        "bbl::set_pbr_anisotropy",
+        PBR_LAYER_SETTERS.setPbrAnisotropy,
     ),
     /**
      * The target's spelling (`alphaToCoverageCpp`), which the engine reach
@@ -3543,6 +3577,39 @@ export function scenePbrMaterialIndexOf(
                 "to, resolves which record to stamp.",
         )
     );
+}
+
+/** `setPbrUnlit`'s tint is written into the material UBO its fragment reads. */
+export const PBR_UNLIT_TINT_REFUSAL =
+    "setPbrUnlit's tint must be a static linear RGB colour: it is written into the material UBO the fragment reads.";
+
+/**
+ * `setPbrAlphaCutoff`'s stamp is read when the scene first builds the
+ * material, so the call composes only ahead of registration, run once in
+ * run order.
+ */
+export const PBR_ALPHA_CUTOFF_ORDER_REFUSAL =
+    "setPbrAlphaCutoff composes the alpha-test arm, so it requires unconditional construction before scene registration.";
+
+/**
+ * Records `setPbrAlphaCutoff` on scene-code PBR material `index`: the
+ * alpha-test extension's `detect` turns a positive cutoff into
+ * PBR_HAS_ALPHA_TEST. The record keeps one authored alpha mode, blend or
+ * mask, so a blended material that also tests its alpha refuses.
+ */
+export function recordPbrAlphaCutoff(
+    manifest: Pick<SceneManifestRecorder, "recordScenePbrAlphaCutoff">,
+    index: number,
+    cutoff: number,
+    fail: (message: string, at: "cutoff" | "call") => never,
+): void {
+    if (!Number.isFinite(cutoff))
+        fail("setPbrAlphaCutoff's cutoff must be a finite number.", "cutoff");
+    if (manifest.recordScenePbrAlphaCutoff(index, cutoff).alphaBlend)
+        fail(
+            "setPbrAlphaCutoff on an alphaBlend material is not supported: the material record holds one authored alpha mode.",
+            "call",
+        );
 }
 
 /**

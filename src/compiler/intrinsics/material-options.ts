@@ -22,7 +22,6 @@ import { knownCondition, staticBooleanOf } from "../values/model.js";
 import { recordAt } from "../record-access.js";
 import { setPbrTextureCpp, type PbrTextureSlot } from "../pbr-texture-slots.js";
 import type {
-    ScenePbrAnisotropyManifest,
     ScenePbrMetallicReflectanceManifest,
     ScenePbrSubsurfaceManifest,
     Value,
@@ -47,8 +46,6 @@ import {
     pinnedDefaultColor3Cpp,
     pinnedDefaultFloatCpp,
     pinnedDefaultNumber,
-    pinnedDefaultVec2,
-    pinnedDefaultVec2Cpp,
 } from "../../lowering/pinned-material-defaults.js";
 import { doubleLiteral, floatLiteral } from "../../cpp-literals.js";
 import {
@@ -145,18 +142,6 @@ export interface CompiledPbrMaterialOptions {
     usePhysicalLightFalloff: string;
     /** The row `composeScenePbrVariants` composes this material from. */
     scenePbrMaterialIndex: number;
-}
-
-/** What a reached `setPbrAnisotropy` settled: the emitted arguments, and the
- *  manifest the composition input reads. Its numbers come from the pinned AST
- *  through `staticNumberValue`, not from the C++ just emitted -- a scene that
- *  computes its intensity has no number to state, and the manifest says so
- *  rather than carrying the `NaN` a re-parse would produce. */
-export interface CompiledAnisotropyOptions {
-    enabled: string;
-    intensity: string;
-    direction: string;
-    manifest: ScenePbrAnisotropyManifest;
 }
 
 export interface CompiledMetallicReflectanceOptions {
@@ -1200,30 +1185,38 @@ export function compilePbrLayerOptions(
             const value = knownCondition(
                 option ? context.compileBoolean(option) : "false",
             );
-            if (value === undefined) context.fail(option ?? object, each.refusal);
+            if (value === undefined)
+                context.fail(option ?? object, each.refusal);
             return value ? [each.name] : [];
         }),
     );
     const isEnabled = context.objectProperty(object, "isEnabled");
     const enabled = isEnabled ? context.compileBoolean(isEnabled) : "false";
-    const colors = new Set(
-        setter.options.flatMap((each) => (each.color ? [each.name] : [])),
-    );
     const layer = pbrLayerArguments(
         setter,
         () => enabled,
         (name) => {
             const option = context.objectProperty(object, name);
-            if (!option) return undefined;
-            return colors.has(name)
-                ? {
-                      known: staticColor3Value(context, option),
-                      cpp: () => context.compileColor3(option),
-                  }
-                : {
-                      known: staticNumberValue(context, option),
-                      cpp: () => context.compileNumber(option, "float"),
-                  };
+            const spec = setter.options.find((each) => each.name === name);
+            if (!option || !spec) return undefined;
+            const read =
+                spec.lanes === 3
+                    ? {
+                          known: staticColor3Value(context, option),
+                          cpp: () => context.compileColor3(option),
+                      }
+                    : spec.lanes === 2
+                      ? {
+                            known: staticNumberPair(context, option),
+                            cpp: () => context.evaluator.compileVec2(option),
+                        }
+                      : {
+                            known: staticNumberValue(context, option),
+                            cpp: () => context.compileNumber(option, "float"),
+                        };
+            if (read.known === undefined && spec.staticRefusal)
+                context.fail(option, spec.staticRefusal);
+            return read;
         },
     );
     const texture =
@@ -1235,65 +1228,10 @@ export function compilePbrLayerOptions(
             isEnabled: knownCondition(enabled) === true,
             number: layer.number,
             color: layer.color,
+            vec2: layer.vec2,
             hasTexture: texture !== undefined,
             switched: (name) => switched.has(name),
         },
         texture,
-    };
-}
-
-/**
- * The reached slice of `AnisotropyProps`.
- *
- * The defaults are `writeUbo`'s own - `intensity ?? 1.0` and
- * `direction ?? [1, 0]` in `fragments/anisotropy-fragment.ts` - and the
- * `isEnabled` guard stays there too, which is why a disabled layer still
- * stamps the material. `texture` is rejected: it carries the extension's
- * second feature bit (`PBR2_HAS_ANISO_TEX`), its own binding pair and its
- * own UV transform, and no reached call passes one.
- */
-export function compileAnisotropyOptions(
-    context: MaterialOptionContext,
-    expression: ts.Expression,
-): CompiledAnisotropyOptions {
-    const object = context.expectObjectLiteral(expression);
-    validateObjectProperties(
-        context,
-        object,
-        ["isEnabled", "intensity", "direction"],
-        "Reached anisotropy options support isEnabled, intensity, and direction.",
-    );
-    const isEnabled = context.objectProperty(object, "isEnabled");
-    const intensity = context.objectProperty(object, "intensity");
-    const direction = context.objectProperty(object, "direction");
-    const enabled = isEnabled ? context.compileBoolean(isEnabled) : "false";
-    const staticDirection = direction
-        ? (staticNumberPair(context, direction) ??
-          context.fail(
-              direction,
-              "An anisotropy direction must be a static [x, y].",
-          ))
-        : pinnedDefaultVec2("anisotropyDirection");
-    const staticIntensity = intensity
-        ? staticNumberValue(context, intensity)
-        : pinnedDefaultNumber("anisotropyIntensity");
-    return {
-        enabled,
-        intensity: intensity
-            ? context.compileNumber(intensity, "float")
-            : pinnedDefaultFloatCpp("anisotropyIntensity"),
-        direction: direction
-            ? context.evaluator.compileVec2(direction)
-            : pinnedDefaultVec2Cpp("anisotropyDirection"),
-        manifest: {
-            isEnabled: knownCondition(enabled) === true,
-            // Omitted where the scene computes the value: the composition
-            // then replays the pin's own `?? 1.0` default, which is what the
-            // variant reads. Nothing in the pinned `detect` selects on it.
-            ...(staticIntensity !== undefined
-                ? { intensity: staticIntensity }
-                : {}),
-            direction: staticDirection,
-        },
     };
 }
