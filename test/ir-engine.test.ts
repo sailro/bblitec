@@ -2826,6 +2826,40 @@ main().catch(console.error);
     );
 });
 
+test("stores a material on a mesh made at run time in a loop of a function followed per call", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function tinted(color: [number, number, number]) {
+    const material = createStandardMaterial();
+    material.diffuseColor = color;
+    return material;
+}
+function row(engine: EngineContext, scene: SceneContext, color: [number, number, number]): void {
+    const count = Math.floor(Math.random() * 3) + 1;
+    for (let i = 0; i < count; i++) {
+        const box = createBox(engine);
+        if (i % 2 === 0) box.material = tinted(color);
+        else box.material = createStandardMaterial();
+        addToScene(scene, box);
+    }
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+row(engine, scene, [1, 0, 0]);
+row(engine, scene, [0, 1, 0]);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "runtime-mesh-material-paths.ts" },
+    );
+    // The box each iteration makes draws through its creation's profile,
+    // whatever path it runs on; so does the material stored on it.
+    assert.match(cpp, /begin_scene_mesh_profile/);
+    assert.match(cpp, /bbl::set_mesh_material\(/);
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,
