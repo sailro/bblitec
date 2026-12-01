@@ -59,6 +59,8 @@ import {
     havokWorldCpp,
     physicsContainerShapeCpp,
     PHYSICS_EVENT_INFO,
+    PHYSICS_SHAPE_FILTER_MASKS,
+    physicsShapeFilterMaskCpp,
     type PhysicsInfoField,
     PHYSICS_CONSTRAINT_LIMIT,
     PHYSICS_CONSTRAINT_OPTIONS,
@@ -1623,23 +1625,27 @@ function compileSetPhysicsBodyMassProperties(
     };
 }
 
-function compileSetPhysicsShapeFilterMembershipMask(
-    context: PhysicsIntrinsicContext,
-    call: ts.CallExpression,
-): Value | undefined {
-    context.expectArgumentCount(call, 3, 3);
-    const world = context.compileValue(argumentAt(call, 0));
-    const shape = context.compileValue(argumentAt(call, 1));
-    context.expectKind(world, "physics-world", argumentAt(call, 0));
-    context.expectKind(shape, "physics-shape", argumentAt(call, 1));
-    context.expectSameEngine(world, shape, call);
-    context.reachJsData();
-    return {
-        kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_shape_filter_membership_mask(` +
-            `${world.cpp}, ${shape.cpp}, ` +
-            `${jsToUint32Call(context.compileNumber(argumentAt(call, 2), "double"))})`,
+/** A physics shape's filter mask setter (`PHYSICS_SHAPE_FILTER_MASKS`). */
+function compileSetPhysicsShapeFilterMask(
+    name: keyof typeof PHYSICS_SHAPE_FILTER_MASKS,
+): (context: PhysicsIntrinsicContext, call: ts.CallExpression) => Value {
+    return (context, call) => {
+        context.expectArgumentCount(call, 3, 3);
+        const world = context.compileValue(argumentAt(call, 0));
+        const shape = context.compileValue(argumentAt(call, 1));
+        context.expectKind(world, "physics-world", argumentAt(call, 0));
+        context.expectKind(shape, "physics-shape", argumentAt(call, 1));
+        context.expectSameEngine(world, shape, call);
+        context.reachJsData();
+        return {
+            kind: "void",
+            cpp: physicsShapeFilterMaskCpp(
+                name,
+                world.cpp,
+                shape.cpp,
+                context.compileNumber(argumentAt(call, 2), "double"),
+            ),
+        };
     };
 }
 
@@ -1679,26 +1685,6 @@ function compileSetPhysicsBodyPrestepType(
             body.cpp,
             compileBodyEnum(context, call, 1, "PhysicsPrestepType"),
         ]),
-    };
-}
-
-function compileSetPhysicsShapeFilterCollideMask(
-    context: PhysicsIntrinsicContext,
-    call: ts.CallExpression,
-): Value | undefined {
-    context.expectArgumentCount(call, 3, 3);
-    const world = context.compileValue(argumentAt(call, 0));
-    const shape = context.compileValue(argumentAt(call, 1));
-    context.expectKind(world, "physics-world", argumentAt(call, 0));
-    context.expectKind(shape, "physics-shape", argumentAt(call, 1));
-    context.expectSameEngine(world, shape, call);
-    context.reachJsData();
-    return {
-        kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_shape_filter_collide_mask(` +
-            `${world.cpp}, ${shape.cpp}, ` +
-            `${jsToUint32Call(context.compileNumber(argumentAt(call, 2), "double"))})`,
     };
 }
 
@@ -2285,13 +2271,13 @@ const physicsIntrinsicHandlers = new EmissionMap<
     ["setPhysicsBodyMassProperties", compileSetPhysicsBodyMassProperties],
     [
         "setPhysicsShapeFilterMembershipMask",
-        compileSetPhysicsShapeFilterMembershipMask,
+        compileSetPhysicsShapeFilterMask("setPhysicsShapeFilterMembershipMask"),
     ],
     ["setPhysicsBodyPreStep", compileSetPhysicsBodyPreStep],
     ["setPhysicsBodyPrestepType", compileSetPhysicsBodyPrestepType],
     [
         "setPhysicsShapeFilterCollideMask",
-        compileSetPhysicsShapeFilterCollideMask,
+        compileSetPhysicsShapeFilterMask("setPhysicsShapeFilterCollideMask"),
     ],
     ["getPhysicsBodyLinearVelocity", compileGetPhysicsBodyVelocity],
     [

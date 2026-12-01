@@ -6155,7 +6155,7 @@ main().catch(console.error);
 test("reaches physics shapes, bodies and aggregates wherever they run, their options spelled at run time", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
-import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeFilterCollideMask, setPhysicsShapeFilterMembershipMask, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas, { useHighPrecisionMatrix: true, useFloatingOrigin: true });
@@ -6167,6 +6167,8 @@ async function main(): Promise<void> {
     const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
     const shape = createPhysicsShape(world, { type: PhysicsShapeType.BOX, parameters: { extents: { x: 4, y: 0.1, z: 4 } } });
     setPhysicsShapeMaterial(world, shape, 0.5, 0.2);
+    setPhysicsShapeFilterMembershipMask(world, shape, 2);
+    setPhysicsShapeFilterCollideMask(world, shape, 1 | 4);
     const body = createPhysicsBody(world, ground, PhysicsMotionType.STATIC);
     setPhysicsBodyShape(world, body, shape);
     const motions = [PhysicsMotionType.DYNAMIC, PhysicsMotionType.ANIMATED];
@@ -6184,6 +6186,9 @@ main().catch(console.error);
     for (const pattern of [
         /bbl::upstream::create_physics_primitive_shape\(\w+, bbl::upstream::PhysicsShapeType::BOX, bbl::upstream::PhysicsShapeParameters\{\.center = bbl::js::Nullable<bbl::Vec3d>\{\}, .*\.extents = bbl::js::Nullable<bbl::Vec3d>\{bbl::Vec3d\{4\.0, 0\.1, 4\.0\}\}\}\)/,
         /bbl::upstream::set_physics_shape_material\(\w+, \w+, 0\.5, 0\.2, bbl::js::Nullable<double>\{\}\)/,
+        // A filter mask, a uint32 the pin hands the back end (`PHYSICS_SHAPE_FILTER_MASKS`).
+        /bbl::upstream::set_physics_shape_filter_membership_mask\(\w+, \w+, bbl::js::to_uint32\(2\.0\)\)/,
+        /bbl::upstream::set_physics_shape_filter_collide_mask\(\w+, \w+, bbl::js::to_uint32\(/,
         /bbl::upstream::create_physics_body\(\w+, bbl::upstream::physics_node\(\w+\), static_cast<bbl::upstream::PhysicsMotionType>\(/,
         // In the loop, the aggregate's mass and extents are the run's own.
         /bbl::upstream::create_physics_aggregate\(\w+, \w+, bbl::upstream::PhysicsShapeType::BOX, bbl::upstream::PhysicsAggregateOptions\{\w+, /,

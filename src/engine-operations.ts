@@ -65,6 +65,7 @@ import {
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "./cpp-literals.js";
+import { jsToUint32Call } from "./lowering/pinned-operators.js";
 import { sharedPinnedContext } from "./lowering/context.js";
 import { pinnedTransmissionGrabSize } from "./lowering/pinned-texture.js";
 import {
@@ -3769,6 +3770,44 @@ export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
     "src/skeleton/update-skeleton-bone-matrices.ts#updateSkeletonBoneMatrices",
 ]);
 
+/**
+ * A physics shape's collision filter masks, by the pin's setter: the mask
+ * the pin hands the back end as a uint32 (ToUint32), as both pipelines
+ * spell it.
+ */
+export const PHYSICS_SHAPE_FILTER_MASKS = {
+    setPhysicsShapeFilterMembershipMask:
+        "bbl::upstream::set_physics_shape_filter_membership_mask",
+    setPhysicsShapeFilterCollideMask:
+        "bbl::upstream::set_physics_shape_filter_collide_mask",
+} as const;
+
+export function physicsShapeFilterMaskCpp(
+    name: keyof typeof PHYSICS_SHAPE_FILTER_MASKS,
+    world: string,
+    shape: string,
+    mask: string,
+): string {
+    return `${PHYSICS_SHAPE_FILTER_MASKS[name]}(${world}, ${shape}, ${jsToUint32Call(mask)})`;
+}
+
+function physicsShapeFilterMaskOperation(
+    name: keyof typeof PHYSICS_SHAPE_FILTER_MASKS,
+): EngineOperation {
+    return {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-shape"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [world, shape, mask]) =>
+            physicsShapeFilterMaskCpp(name, world ?? "", shape ?? "", mask ?? ""),
+        synchronous: true,
+    };
+}
+
 /** A field of a pinned physics event record: its name, what it holds, its C++ on the generated record. */
 export type PhysicsInfoField = readonly [
     string,
@@ -5186,6 +5225,12 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::upstream::set_physics_shape_material(${world}, ${shape}, ${friction}, ${restitution}, ${staticFriction ?? nullablePhysicsLaneCpp("number", undefined)})`,
         synchronous: true,
     },
+    setPhysicsShapeFilterMembershipMask: physicsShapeFilterMaskOperation(
+        "setPhysicsShapeFilterMembershipMask",
+    ),
+    setPhysicsShapeFilterCollideMask: physicsShapeFilterMaskOperation(
+        "setPhysicsShapeFilterCollideMask",
+    ),
     setPhysicsShapeIsTrigger: {
         features: ["physics:trigger"],
         parameters: [
