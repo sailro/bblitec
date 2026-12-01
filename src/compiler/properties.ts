@@ -2841,7 +2841,7 @@ const DOM_EVENT_FLAGS = new EmissionMap<string, string>([
     ["isTrusted", "trusted"],
 ]);
 /** A mouse event's number members and their `bbl::PlatformMouseEvent` fields. */
-export const MOUSE_EVENT_NUMBERS: ReadonlyMap<string, string> = new Map([
+const MOUSE_EVENT_NUMBERS: ReadonlyMap<string, string> = new Map([
     ["button", "button"],
     ["buttons", "buttons"],
     ["clientX", "client_x"],
@@ -2856,6 +2856,66 @@ export const MOUSE_EVENT_NUMBERS: ReadonlyMap<string, string> = new Map([
     ["screenX", "screen_x"],
     ["screenY", "screen_y"],
 ]);
+/**
+ * A platform event member its native event holds: its field, its kind (an
+ * `integer`, unsigned, read as a number), and the payload accessor it is
+ * read through (`mouse_payload()`, `pointer_payload()`), which throws on an
+ * event of another payload.
+ */
+export interface PlatformEventMember {
+    readonly field: string;
+    readonly kind: "number" | "integer" | "boolean" | "string";
+    readonly payload?: "mouse" | "pointer";
+}
+/** A mouse or pointer event's members (`bbl::PlatformMouseEvent`) beyond its input payload's. */
+export const MOUSE_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
+    new Map<string, PlatformEventMember>([
+        [
+            "pointerType",
+            { field: "pointer_type", kind: "string", payload: "pointer" },
+        ],
+        [
+            "isPrimary",
+            { field: "is_primary", kind: "boolean", payload: "pointer" },
+        ],
+        [
+            "pointerId",
+            { field: "pointer_id", kind: "number", payload: "pointer" },
+        ],
+        ["pressure", { field: "pressure", kind: "number", payload: "pointer" }],
+        ...[...MODIFIER_FIELDS].map(
+            ([member, field]): [string, PlatformEventMember] => [
+                member,
+                { field, kind: "boolean", payload: "mouse" },
+            ],
+        ),
+        ...[...MOUSE_EVENT_NUMBERS].map(
+            ([member, field]): [string, PlatformEventMember] => [
+                member,
+                { field, kind: "number", payload: "mouse" },
+            ],
+        ),
+    ]);
+/** A keyboard event's members (`bbl::PlatformKeyboardEvent`). */
+export const KEYBOARD_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
+    new Map<string, PlatformEventMember>([
+        ...[...KEY_EVENT_FIELDS].map(
+            ([member, field]): [string, PlatformEventMember] => [
+                member,
+                { field, kind: "boolean" },
+            ],
+        ),
+        ["code", { field: "code", kind: "string" }],
+        ["key", { field: "key", kind: "string" }],
+        ["location", { field: "location", kind: "integer" }],
+    ]);
+/** A platform event member's read off `event` (`PlatformEventMember`). */
+export function platformEventMemberRead(
+    event: string,
+    member: PlatformEventMember,
+): string {
+    return `${event}${member.payload ? `.${member.payload}_payload()` : ""}.${member.field}`;
+}
 /** Element layout extents and their `bbl::UiClientRect` fields. */
 const UI_LAYOUT_EXTENTS: ReadonlyMap<string, string> = new Map([
     ["offsetWidth", "offset_width"],
@@ -3544,36 +3604,46 @@ export class PropertyAccessLowerer {
         site: ts.Node,
         nameSite: ts.Node,
     ): Value {
+        // A member of the native event (`PlatformEventMember`): a keyboard
+        // event's string is read-only data, a mouse event's a string.
+        const memberValue = (
+            member: PlatformEventMember | undefined,
+            keyboard: boolean,
+        ): Value | undefined => {
+            if (!member) return undefined;
+            const read = platformEventMemberRead(owner.cpp, member);
+            switch (member.kind) {
+                case "boolean":
+                    return { kind: "boolean", cpp: read };
+                case "number":
+                    return {
+                        kind: "number",
+                        cpp: read,
+                        dataType: { kind: "number" },
+                    };
+                case "integer":
+                    return {
+                        kind: "number",
+                        cpp: `static_cast<double>(${read})`,
+                        dataType: { kind: "number" },
+                    };
+                case "string":
+                    return keyboard
+                        ? {
+                              kind: "data",
+                              cpp: read,
+                              dataType: { kind: "string" },
+                              readOnly: true,
+                          }
+                        : { kind: "string", cpp: read };
+            }
+        };
         if (owner.kind === "platform-keyboard-event") {
-            const field = KEY_EVENT_FIELDS.get(property);
-            if (field) {
-                return {
-                    kind: "boolean",
-                    cpp: `${owner.cpp}.${field}`,
-                };
-            }
-            if (property === "code") {
-                return {
-                    kind: "data",
-                    cpp: `${owner.cpp}.code`,
-                    dataType: { kind: "string" },
-                    readOnly: true,
-                };
-            }
-            if (property === "key") {
-                return {
-                    kind: "data",
-                    cpp: `${owner.cpp}.key`,
-                    dataType: { kind: "string" },
-                    readOnly: true,
-                };
-            }
-            if (property === "location")
-                return {
-                    kind: "number",
-                    cpp: `static_cast<double>(${owner.cpp}.location)`,
-                    dataType: { kind: "number" },
-                };
+            const value = memberValue(
+                KEYBOARD_EVENT_MEMBERS.get(property),
+                true,
+            );
+            if (value) return value;
             this.context.fail(
                 nameSite,
                 `Platform keyboard events do not expose '${property}'.`,
@@ -3600,36 +3670,8 @@ export class PropertyAccessLowerer {
                           },
                 );
             }
-            if (property === "pointerType")
-                return {
-                    kind: "string",
-                    cpp: `${owner.cpp}.pointer_payload().pointer_type`,
-                };
-            if (property === "isPrimary")
-                return {
-                    kind: "boolean",
-                    cpp: `${owner.cpp}.pointer_payload().is_primary`,
-                };
-            if (property === "pointerId" || property === "pressure")
-                return {
-                    kind: "number",
-                    cpp: `${owner.cpp}.pointer_payload().${property === "pointerId" ? "pointer_id" : "pressure"}`,
-                    dataType: { kind: "number" },
-                };
-            const modifier = MODIFIER_FIELDS.get(property);
-            if (modifier)
-                return {
-                    kind: "boolean",
-                    cpp: `${owner.cpp}.mouse_payload().${modifier}`,
-                };
-            const field = MOUSE_EVENT_NUMBERS.get(property);
-            if (field) {
-                return {
-                    kind: "number",
-                    cpp: `${owner.cpp}.mouse_payload().${field}`,
-                    dataType: { kind: "number" },
-                };
-            }
+            const value = memberValue(MOUSE_EVENT_MEMBERS.get(property), false);
+            if (value) return value;
             // A wheel delta is in CSS pixels (`dom_wheel_delta`):
             // `WheelEvent.DOM_DELTA_PIXEL`, read off a checked payload.
             if (property === "deltaMode")

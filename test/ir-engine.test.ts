@@ -329,6 +329,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         engine: "v_engine",
         prepared: new Map(),
         callbacks: new Set(),
+        functions: [],
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
@@ -720,13 +721,17 @@ test("reads and writes a realm canvas's backing size as a retained UI canvas, it
     const { cpp } = compileIrSource(
         `import { createEngine, startEngine } from "babylon-lite";
 
+function boxHeight(surface: HTMLCanvasElement): number {
+    return surface.clientHeight;
+}
+
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
     await startEngine(engine);
     await new Promise<void>((resolve) => requestAnimationFrame((_time) => resolve()));
     canvas.height = canvas.width / 2;
-    canvas.dataset.box = String(canvas.clientWidth);
+    canvas.dataset.box = String(canvas.clientWidth + boxHeight(canvas));
     canvas.dataset.ready = "true";
 }
 
@@ -738,8 +743,10 @@ main().catch(console.error);
         cpp,
         /bbl::ui_canvas_set_height\(\S+, l\d+_canvas, [^;]*bbl::ui_canvas_width\(\S+, l\d+_canvas\)/,
     );
-    // Its client box is the engine surface's.
+    // Its client box is the engine surface's, also read through a
+    // parameter every call passes it.
     assert.match(cpp, /\(\*\w+\)\.canvas_client_width/);
+    assert.match(cpp, /\w+\.canvas_client_height/);
 });
 test("boxes an engine object into dynamic places by its handle, and refuses a dynamic access of one known statically", () => {
     const source = (use: string) => `import {
@@ -1393,12 +1400,17 @@ test("reads a glTF container's entities with the punctual lights its loader appe
         buildGlb({
             asset: { version: "2.0" },
             extensionsUsed: ["KHR_lights_punctual"],
-            extensions: { KHR_lights_punctual: { lights: [{ type: "point" }] } },
+            extensions: {
+                KHR_lights_punctual: { lights: [{ type: "point" }] },
+            },
             scene: 0,
             scenes: [{ nodes: [0] }],
             nodes: [
                 { name: "lamp", children: [1], translation: [0, 2, 0] },
-                { name: "bulb", extensions: { KHR_lights_punctual: { light: 0 } } },
+                {
+                    name: "bulb",
+                    extensions: { KHR_lights_punctual: { light: 0 } },
+                },
             ],
         }),
     );
@@ -1516,7 +1528,8 @@ main().catch(console.error);
         "const count = flip.children.push(box); void count;",
     ])
         assert.throws(
-            () => compileIrSource(source(body), { fileName: "children-copy.ts" }),
+            () =>
+                compileIrSource(source(body), { fileName: "children-copy.ts" }),
             (error: unknown) =>
                 error instanceof CompileError &&
                 error.detail ===
@@ -1604,8 +1617,8 @@ main().catch(console.error);
     );
 });
 
-test("spells a sprite's uv offset and a scene disposal callback", () => {
-    const source = `import { addSprite2DIndex, createEngine, createSceneContext, createSprite2DLayer, createSpriteRenderer, disposeSpriteRenderer, loadSpriteAtlas, onSceneDispose, registerScene, registerSpriteRenderer, setSprite2DUvOffset, startEngine } from "babylon-lite";
+test("spells a sprite's uv offset, a sprite's patch and a scene disposal callback", () => {
+    const source = `import { addSprite2DIndex, createEngine, createSceneContext, createSprite2DLayer, createSpriteRenderer, disposeSpriteRenderer, loadSpriteAtlas, onSceneDispose, registerScene, registerSpriteRenderer, setSprite2DUvOffset, startEngine, updateSprite2DIndex } from "babylon-lite";
 import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
 const OFFSETS: readonly (readonly [number, number])[] = [[0.25, 0], [0.5, 0.125]];
 async function main(): Promise<void> {
@@ -1622,6 +1635,7 @@ async function main(): Promise<void> {
         const offset = OFFSETS[index]!;
         setSprite2DUvOffset(layer, index, [offset[0], offset[1]]);
     }
+    updateSprite2DIndex(layer, 1, { color: [1, 0.5, 0, 1] });
     const renderer = createSpriteRenderer(engine, { layers: [layer] });
     registerSpriteRenderer(renderer);
     onSceneDispose(scene, () => disposeSpriteRenderer(renderer));
@@ -1642,6 +1656,11 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(/);
     assert.match(cpp, /bbl::dispose_sprite_renderer\(/);
+    // The patch names its color alone: every other field keeps the slot's.
+    assert.match(
+        cpp,
+        /bbl::update_sprite_2d_index\([^;]*, 1\.0, bbl::Sprite2DProps\{bbl::Vec2d\{0\.0, 0\.0\}, false, bbl::Vec2d\{0\.0, 0\.0\}, false, 0\.0, false, 0\.0, false, bbl::Vec4d\{[^}]*\}, true,/,
+    );
     assert.ok(manifest.features.includes("sprite:uv-scroll"));
 });
 
@@ -2635,6 +2654,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         engine: "v_engine",
         prepared: new Map(),
         callbacks: new Set(),
+        functions: [],
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
@@ -3428,7 +3448,10 @@ await startEngine(engine);
     // The clone, a scene node only the run knows the kind of, hangs under
     // the holder and joins its children as the node it is.
     assert.match(cpp, /bbl::set_scene_node_parent\(/);
-    assert.match(cpp, /std::visit\(\[&\]\(const auto& pushed\) \{[^\n]*bbl::push_transform_node_child\(/);
+    assert.match(
+        cpp,
+        /std::visit\(\[&\]\(const auto& pushed\) \{[^\n]*bbl::push_transform_node_child\(/,
+    );
     assert.ok(manifest.features.includes("mesh:clone"));
     assert.ok(manifest.features.includes("scene:node-transforms"));
 });
@@ -4230,21 +4253,40 @@ main().catch(console.error);
         "mesh:transform-node",
     ])
         assert.ok(features.has(feature), feature);
-    // A null parent unlinks; a predicate reading its event refuses by name.
+    // A null parent unlinks.
     assert.match(
         compileIrSource(source("{}", "null"), { fileName: "unparent.ts" }).cpp,
         /bbl::set_mesh_transform_parent\(\w+, \w+, bbl::TransformNodeHandle\{\}\);/,
     );
-    assert.throws(
-        () =>
-            compileIrSource(
-                source(
-                    "{ shouldHandlePointerDown: (event) => event.button === 0 }",
-                ),
-                { fileName: "deferral-event.ts" },
+    // A pointer predicate reading its event takes the record of what it
+    // reads; another use of the event, or a member no record carries, refuses.
+    assert.match(
+        compileIrSource(
+            source(
+                "{ shouldHandlePointerDown: (event) => event.button === 0 }",
             ),
-        /attachControl's shouldHandlePointerDown declares a parameter/,
+            { fileName: "deferral-event.ts" },
+        ).cpp,
+        /bbl::CameraControlOptions\{bbl::ir::event_predicate<bbl::PlatformMouseEvent>\(.+, \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"button"\}\); return bbl::ir::make_object\(shape, \{\(event\.has_mouse_payload\(\) \? bbl::ir::Value\(event\.button\) : bbl::ir::Value\(\)\)\}\); \}\), \{\}, \{\}\}/,
     );
+    for (const [deferrals, message] of [
+        [
+            "{ shouldHandlePointerDown: (event) => event.target === null }",
+            /attachControl's shouldHandlePointerDown's read of its event's target is not spelled yet/,
+        ],
+        [
+            "{ shouldHandlePointerDown: (event) => { event.preventDefault(); return true; } }",
+            /attachControl's shouldHandlePointerDown does other than read the members of the event it is called with/,
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(deferrals), {
+                    fileName: "deferral-event-refused.ts",
+                }),
+            message,
+            deferrals,
+        );
 });
 
 test("builds a navmesh, queries it and drives a crowd agent, its answers the program's values", () => {
@@ -6883,7 +6925,10 @@ main().catch(console.error);
         ],
     ] as const)
         assert.throws(
-            () => compileIrSource(source(setup), { fileName: "managed-groups.ts" }),
+            () =>
+                compileIrSource(source(setup), {
+                    fileName: "managed-groups.ts",
+                }),
             (error: unknown) =>
                 error instanceof CompileError && error.detail === detail,
             setup,
@@ -7060,7 +7105,10 @@ main().catch(console.error);
 });
 
 test("refreshes a render task's meshes and awaits a CSM static cache whose rejection is the promise's", (t) => {
-    const source = (cache: string, refresh = "enableRenderTaskMeshRefresh(task);") =>
+    const source = (
+        cache: string,
+        refresh = "enableRenderTaskMeshRefresh(task);",
+    ) =>
         `import { addMeshToTask, addTaskAtStart, addToScene, createArcRotateCamera, createBox, createCsmDirectionalShadowGenerator, createDirectionalLight, createEngine, createRenderTargetTexture, createRenderTask, createSceneContext, enableCsmStaticCache, enableRenderTaskMeshRefresh, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -7089,7 +7137,10 @@ main().catch(console.error);
         source("{ refitAngle: 0.01, staticCascadesPerFrame: 1 }"),
         { fileName: "task-refresh-csm-cache.ts" },
     );
-    assert.match(cpp, /bbl::enable_render_task_mesh_refresh\([^;]*, l\d+_task\)/);
+    assert.match(
+        cpp,
+        /bbl::enable_render_task_mesh_refresh\([^;]*, l\d+_task\)/,
+    );
     // The options in the native call's order, the unnamed ones absent.
     assert.match(
         cpp,
@@ -7102,7 +7153,9 @@ main().catch(console.error);
         assert.ok(manifest.features.includes(feature), feature);
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
-        const output = resolve("artifacts/ir-engine-native/task-refresh-csm-cache");
+        const output = resolve(
+            "artifacts/ir-engine-native/task-refresh-csm-cache",
+        );
         mkdirSync(output, { recursive: true });
         emitUpstreamGenerated(output, manifest.features);
         const file = resolve(output, "main.cpp");
@@ -7168,7 +7221,11 @@ main().catch(console.error);
         /bbl::create_ribbon\(\w+, bbl::RibbonOptions\{bbl::ir::vec3_lists<bbl::Vec3d>\([^;]*\), false, false\}\)/,
     ])
         assert.match(cpp, pattern);
-    for (const feature of ["mesh:polyhedron", "mesh:extrude", "mesh:ribbon"] as const)
+    for (const feature of [
+        "mesh:polyhedron",
+        "mesh:extrude",
+        "mesh:ribbon",
+    ] as const)
         assert.ok(manifest.features.includes(feature), feature);
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
@@ -9856,6 +9913,47 @@ console.log(info.hit ? (info.pickedMesh?.name ?? "") : "miss");
         /if \(!\(\(\w+\.picked_kind != bbl::PickedNodeKind::none\)\)\) .*bbl::picked_node_name\(\w+\)/s,
     );
     assert.ok(manifest.features.includes("mesh:visible"));
+});
+
+test("reads a pick that may be absent through the engine, never dynamically", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine, type PickingInfo, type SceneContext } from "babylon-lite";
+async function pickHit(scene: SceneContext): Promise<PickingInfo | null> {
+    const info = await pickAsync(createGpuPicker(scene), 640, 360);
+    return info.hit ? info : null;
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+addToScene(scene, createBox(engine, 1));
+await registerScene(scene);
+await startEngine(engine);
+const found = await pickHit(scene);
+console.log(found?.hit ? "hit" : "miss");
+`,
+        { fileName: "pick-absent.ts" },
+    );
+    // The present pick's field, read through the engine.
+    assert.match(
+        cpp,
+        /if \(bbl::ir::is_nullish\((\w+)\)\) return bbl::ir::Value\(\); return bbl::ir::box\(bbl::ir::unbox_engine<bbl::PickingInfo>\(\1, "a picking-info"\)\.hit\);/,
+    );
+    assert.doesNotMatch(cpp, /bbl::ir::get\([^;]*"hit"/);
+    // A dynamic access of one refuses where it is compiled.
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createGpuPicker, createEngine, createSceneContext, pickAsync, type PickingInfo } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const info = await pickAsync(createGpuPicker(createSceneContext(engine)), 0, 0);
+const found: PickingInfo | null = Math.random() > 0.5 ? info : null;
+const key = Math.random() > 0.5 ? "hit" : "bu";
+console.log(found?.[key]);
+`,
+                { fileName: "pick-absent-keyed.ts" },
+            ),
+        /An optional element read on an engine object \(picking-info\) is not spelled/,
+    );
 });
 
 test("removes a mesh from its scene wherever it runs, and a light in run order", () => {

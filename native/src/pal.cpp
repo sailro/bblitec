@@ -2,6 +2,7 @@
 #include <bblite/features/physics_viewer.hpp>
 #include <bblite/features/workers.hpp>
 
+#include <bblite/capture_run.hpp>
 #include <bblite/pal.hpp>
 #include "pal_file_io.hpp"
 #include "pal_input_capabilities.hpp"
@@ -366,21 +367,7 @@ std::string executable_directory() {
 #endif
 }
 
-std::string environment_variable(const char* name) {
-#if defined(_MSC_VER)
-    char* value = nullptr;
-    std::size_t length = 0;
-    if (_dupenv_s(&value, &length, name) != 0 || !value) {
-        return {};
-    }
-    std::string result(value);
-    std::free(value);
-    return result;
-#else
-    const char* value = std::getenv(name);
-    return value ? value : "";
-#endif
-}
+std::string environment_variable(const char* name) { return read_environment_variable(name); }
 
 double monotonic_milliseconds() {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();

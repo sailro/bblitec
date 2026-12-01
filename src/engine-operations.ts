@@ -544,7 +544,8 @@ export const RIBBON = {
 } as const;
 
 /** A polyhedron's options a native field takes from a spelling. */
-export type PolyhedronSpelledOption = "size" | "sizeX" | "sizeY" | "sizeZ" | "flat";
+export type PolyhedronSpelledOption =
+    "size" | "sizeX" | "sizeY" | "sizeZ" | "flat";
 
 /**
  * `createPolyhedron(engine, options?)`: its type selects a pinned table row
@@ -764,7 +765,8 @@ export const CHILD_PUSH = {
         childCpp: string,
         child: "mesh" | "transform-node" | "scene-node",
     ): string => {
-        const push = node === "mesh" ? "push_mesh_child" : "push_transform_node_child";
+        const push =
+            node === "mesh" ? "push_mesh_child" : "push_transform_node_child";
         if (child !== "scene-node")
             return `bbl::${push}(${engine}, ${nodeCpp}, ${childCpp});`;
         // A mesh's list takes a mesh; a transform node's, a mesh or a
@@ -1124,18 +1126,23 @@ export type EngineArgument =
     /** A function the runtime calls once, later, with no arguments (`() => void`): a scene's disposal. */
     | { readonly kind: "callback" }
     /**
-     * An options bag of predicates the runtime calls later with no
-     * argument: each of `members` a function or absent, which `spell` takes
-     * in `members` order as the native predicate
-     * (`bbl::ir::predicate_callback`), an absent one undefined.
+     * An options bag of predicates the runtime calls later: each of
+     * `members` a function or absent, which `spell` takes in `members`
+     * order as the native predicate, an absent one undefined. One of
+     * `eventMembers` the runtime calls with the press's pointer event,
+     * which its predicate may read (`event`: `bbl::ir::event_predicate`);
+     * another takes no argument (`bbl::ir::predicate_callback`).
      */
     | {
           readonly kind: "predicate-bag";
           readonly members: readonly string[];
+          readonly eventMembers: readonly string[];
           /** An options bag naming another member refuses with this. */
           readonly refusal: string;
           readonly spell: (
-              predicates: readonly (string | undefined)[],
+              predicates: readonly (
+                  { readonly cpp: string; readonly event: boolean } | undefined
+              )[],
           ) => string;
       }
     /**
@@ -1647,16 +1654,12 @@ export const ANIMATION_MANAGER_OPTIONS = {
 function animationManagerFromBag(bag: SpelledField): string {
     const names =
         bag.names ??
-        bag.fail(
-            "its options are spelled from an object literal only.",
-        );
+        bag.fail("its options are spelled from an object literal only.");
     for (const name of names) {
         if (!ANIMATION_MANAGER_OPTIONS.names.some((each) => each === name))
             bag.fail(ANIMATION_MANAGER_OPTIONS.refusal);
         if (name === "onUpdate")
-            bag.fail(
-                "an onUpdate callback is not spelled yet.",
-            );
+            bag.fail("an onUpdate callback is not spelled yet.");
     }
     const engine = bag.field?.("engine");
     if (engine && engine.handle !== "engine")
@@ -1667,9 +1670,7 @@ function animationManagerFromBag(bag: SpelledField): string {
         fields: animationManagerFields(
             fixedDelta &&
                 (fixedDelta.number?.() ??
-                    fixedDelta.fail(
-                        "its fixedDeltaMs is a number.",
-                    )),
+                    fixedDelta.fail("its fixedDeltaMs is a number.")),
             undefined,
             engine !== undefined,
         ),
@@ -1740,7 +1741,11 @@ export const CSM_STATIC_CACHE = {
               ? "std::nullopt"
               : `std::optional<double>{${cpp}}`,
     /** The native call over the options' operands in `options` order, returning its rejection. */
-    cpp: (engine: string, generator: string, options: readonly string[]): string =>
+    cpp: (
+        engine: string,
+        generator: string,
+        options: readonly string[],
+    ): string =>
         `bbl::enable_csm_static_cache(${[engine, generator, ...options].join(", ")})`,
     /** The promise of a call whose rejection `rejection` names. */
     promiseCpp: (rejection: string): string =>
@@ -3754,7 +3759,9 @@ export function clearColorCpp(color: SpelledField): string {
     if (color.field)
         return spriteClearColorCpp((name) => {
             const channel = color.field?.(name);
-            return channel && spelledNumber(channel, `A clear colour's ${name}`);
+            return (
+                channel && spelledNumber(channel, `A clear colour's ${name}`)
+            );
         });
     const native = color.color4?.();
     if (native !== undefined) return native;
@@ -3982,7 +3989,11 @@ export const ENGINE_OPERATIONS = operations({
                 spell: (options) => {
                     for (const name of options.names ??
                         options.fail("its options are an object literal here."))
-                        if (!CSM_STATIC_CACHE.options.some((each) => each === name))
+                        if (
+                            !CSM_STATIC_CACHE.options.some(
+                                (each) => each === name,
+                            )
+                        )
                             options.fail(CSM_STATIC_CACHE.optionsRefusal);
                     if (!options.field?.("refitAngle"))
                         options.fail(CSM_STATIC_CACHE.requiredRefusal);
@@ -4138,14 +4149,17 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "predicate-bag",
                 members: CAMERA_DEFERRALS.map(({ name }) => name),
+                eventMembers: CAMERA_DEFERRALS.filter(
+                    ({ takesEvent }) => takesEvent,
+                ).map(({ name }) => name),
                 refusal: CAMERA_DEFERRAL_REFUSAL,
                 spell: (predicates) =>
                     cameraControlOptionsCpp(
                         CAMERA_DEFERRALS.map(({ takesEvent }, index) => {
                             const predicate = predicates[index];
-                            return predicate && takesEvent
-                                ? pointerPredicateCpp(predicate)
-                                : predicate;
+                            return predicate && takesEvent && !predicate.event
+                                ? pointerPredicateCpp(predicate.cpp)
+                                : predicate?.cpp;
                         }),
                     ),
             },
@@ -5827,7 +5841,9 @@ export const ENGINE_OPERATIONS = operations({
                 kind: "bag",
                 spell: (options) => {
                     for (const name of options.names ?? [])
-                        if (!EXTRUDE_SHAPE.options.some((each) => each === name))
+                        if (
+                            !EXTRUDE_SHAPE.options.some((each) => each === name)
+                        )
                             options.fail(EXTRUDE_SHAPE.optionsRefusal);
                     const path = (name: "shape" | "path"): string =>
                         vec3PathFromField(
@@ -6492,6 +6508,22 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [layer, props]) =>
             `bbl::add_sprite_2d_index(${engine}, ${layer}, ${props})`,
+        synchronous: true,
+    },
+    /** Its patch: a field it does not name keeps the slot's (`Sprite2DProps`). */
+    updateSprite2DIndex: {
+        features: ["sprite:2d"],
+        parameters: [
+            handle("sprite-layer"),
+            { kind: "number", precision: "double" },
+            {
+                kind: "bag",
+                spell: (props) => sprite2DPropsFromBag(props, undefined),
+            },
+        ],
+        required: 3,
+        spell: (engine, [layer, index, props]) =>
+            `bbl::update_sprite_2d_index(${engine}, ${layer}, ${index}, ${props})`,
         synchronous: true,
     },
     /** Records the pure sprite vertex program (`recordPureSpriteVertex`). */

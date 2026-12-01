@@ -5,9 +5,20 @@
  * refused at its call.
  */
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
-import type { GenerationValue } from "./engine.js";
+import {
+    type GenerationValue,
+    recordMember,
+    UNKNOWN_AT_GENERATION,
+} from "./engine.js";
 import type { IrExpression, IrFunction } from "./model.js";
 import { walkFunction } from "./walk.js";
+import {
+    eventParameterUse,
+    eventRecordCpp,
+    isRecordEventFamily,
+    recordEventCpp,
+    type EventParameterUse,
+} from "./event-records.js";
 import {
     createMutationObserverCpp,
     MUTATION_OBSERVER_REFUSALS,
@@ -62,7 +73,6 @@ import {
     type UiMarkupElement,
 } from "../compiler/ui-static-markup.js";
 import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
-import { MOUSE_EVENT_NUMBERS } from "../compiler/properties.js";
 import { regexpConstruction } from "../compiler/regexp-unicode.js";
 import {
     cssPropertyName,
@@ -96,89 +106,6 @@ export type Held =
 /** A constant operand's value. */
 export type IntrinsicConstant =
     number | string | boolean | bigint | null | undefined;
-
-/** What a one-parameter function does with its parameter (`eventParameterUse`). */
-export interface EventParameterUse {
-    readonly members: readonly string[];
-    readonly methods: readonly string[];
-    readonly async: boolean;
-}
-
-/**
- * What `fn` does with its one parameter, among `functions` (the program's,
- * which a closure reading it may be): the members it reads, in any of
- * them, and the methods it calls directly on it in its own body, each a
- * name; undefined where it does anything else with it (passes it, stores
- * through it, reassigns it, calls a method of it from a nested function,
- * which may run after the dispatch).
- */
-export function eventParameterUse(
-    fn: IrFunction,
-    functions: readonly IrFunction[],
-): EventParameterUse | undefined {
-    const [parameter] = fn.parameters;
-    if (
-        fn.parameters.length !== 1 ||
-        !parameter ||
-        parameter.rest ||
-        parameter.initializer ||
-        parameter.local.reassigned
-    )
-        return undefined;
-    const local = parameter.local;
-    const isParameter = (expression: IrExpression): boolean => {
-        let read = expression;
-        while (read.kind === "view") read = read.value;
-        return read.kind === "local" && read.local === local;
-    };
-    const members = new Set<string>();
-    const methods = new Set<string>();
-    const accounted = new Set<IrExpression>();
-    let other = false;
-    for (const each of functions)
-        walkFunction(each, (expression) => {
-            if (
-                expression.kind === "property" &&
-                isParameter(expression.object)
-            ) {
-                members.add(expression.name);
-                accounted.add(expression.object);
-                return;
-            }
-            if (expression.kind !== "call") return;
-            const callee = expression.callee;
-            const receiver =
-                callee.kind === "method" || callee.kind === "intrinsic"
-                    ? callee.receiver
-                    : undefined;
-            if (!receiver || !isParameter(receiver)) return;
-            const name =
-                callee.kind === "method"
-                    ? callee.name
-                    : callee.kind === "intrinsic"
-                      ? /\.prototype\.(\w+)$/.exec(callee.name)?.[1]
-                      : undefined;
-            if (name === undefined || each !== fn) other = true;
-            else methods.add(name);
-            accounted.add(receiver);
-        });
-    for (const each of functions)
-        walkFunction(each, (expression) => {
-            if (isParameter(expression) && expression.kind !== "view") {
-                // A read some member or method use holds, through its views.
-                let held = false;
-                for (const use of accounted) {
-                    let read = use;
-                    while (read.kind === "view") read = read.value;
-                    if (read === expression) held = true;
-                }
-                if (!held) other = true;
-            }
-        });
-    return other
-        ? undefined
-        : { members: [...members], methods: [...methods], async: fn.async };
-}
 
 /** An intrinsic call's receiver or argument, spelled as it is held. */
 export interface IntrinsicOperand {
@@ -234,7 +161,7 @@ export interface IntrinsicSpelling {
     /** The elements of known markup the call finds, where it is a query the reach resolved. */
     markupQuery(): readonly UiMarkupElement[] | undefined;
     /**
-     * Whether the call is an event method call a pointer listener reading
+     * Whether the call is an event method call a record listener reading
      * its event makes on it during its dispatch, which its record serves
      * (`servedEventMethodCalls`).
      */
@@ -1012,7 +939,8 @@ export function elementListenerFamily(
 /**
  * The listeners whose event a record serves (`eventReadingListener`): a
  * program function of one parameter, used only as the listener of an
- * element's pointer-family `addEventListener` or `removeEventListener`
+ * element's record-family (`isRecordEventFamily`) `addEventListener` or
+ * `removeEventListener`
  * (the literal the call creates, or a local whose every read is one), its
  * use reading members and calling methods directly, not async where it
  * calls one. The calls of its methods on its parameter in its own body.
@@ -1027,7 +955,7 @@ export function servedEventMethodCalls(
         return read;
     };
     const listenerArguments = new Set<IrExpression>();
-    const pointerListeners = new Set<IrFunction>();
+    const recordListeners = new Set<IrFunction>();
     for (const fn of functions)
         walkFunction(fn, (expression) => {
             if (
@@ -1044,16 +972,15 @@ export function servedEventMethodCalls(
             listenerArguments.add(unviewed(listener.value));
             const read = type && unviewed(type.value);
             const called = listenerFunction(listener.value);
-            if (
-                called &&
-                read?.kind === "constant" &&
-                typeof read.value === "string" &&
-                elementListenerFamily(read.value) === "pointer"
-            )
-                pointerListeners.add(called);
+            const family =
+                read?.kind === "constant" && typeof read.value === "string"
+                    ? elementListenerFamily(read.value)
+                    : undefined;
+            if (called && family && isRecordEventFamily(family))
+                recordListeners.add(called);
         });
     const served = new Set<ts.Node>();
-    for (const listener of pointerListeners) {
+    for (const listener of recordListeners) {
         const use = eventParameterUse(listener, functions);
         if (!use || (use.async && use.methods.length > 0)) continue;
         // Used nowhere but as a listener: no call by name, every read of a
@@ -1096,7 +1023,8 @@ export function servedEventMethodCalls(
  * `element.addEventListener(type, listener)` and `removeEventListener` on a
  * retained element, through the entry compiler's DOM listener families
  * (`dom-listeners.ts`): a type an element's family dispatches, generation
- * knowing it, no options, and a program function, its identity the
+ * knowing it, options it knows (`knownListenerOptions`), and a program
+ * function, its identity the
  * function's (one the call creates, or one a local holds). An added one
  * declares no parameter: the event it is called with is not passed to it.
  */
@@ -1104,7 +1032,12 @@ function domListenerRows(): [string, Speller][] {
     const listen =
         (removing: boolean): Speller =>
         (call, spelling) => {
-            const [type, listener] = plainArguments(call, spelling, 2, 2);
+            const [type, listener, options] = plainArguments(
+                call,
+                spelling,
+                2,
+                3,
+            );
             const known = type?.constant?.value;
             const name =
                 typeof known === "string"
@@ -1153,13 +1086,14 @@ function domListenerRows(): [string, Speller][] {
                 );
             const prefix = `${engine}, bbl::DomEventTarget::node(element.value), ${cppStringLiteral(name)}`;
             const identity = "bbl::ir::listener_identity(listener)";
+            const flags = knownListenerOptions(
+                options,
+                `bbl::dom_listener_passive_default(${prefix})`,
+                (message) => spelling.refuse(message),
+            );
             const change = removing
-                ? domListenerOffCpp(family, prefix, identity, "false")
-                : domListenerOnCpp(family, prefix, identity, callback, {
-                      capture: "false",
-                      once: "false",
-                      passive: `bbl::dom_listener_passive_default(${prefix})`,
-                  });
+                ? domListenerOffCpp(family, prefix, identity, flags.capture)
+                : domListenerOnCpp(family, prefix, identity, callback, flags);
             // The element and the listener evaluate once, in order.
             return {
                 cpp: `[&](const bbl::UiElementHandle element, const bbl::ir::Value listener) { static_cast<void>(${change}); }(${element}, ${spelling.convert(listener!, "value")})`,
@@ -1174,7 +1108,7 @@ function domListenerRows(): [string, Speller][] {
             plainArguments(call, spelling, 0, 0);
             if (!spelling.servedEventMethod())
                 spelling.refuse(
-                    `An event's ${name} other than one a pointer listener reading it calls on it during its dispatch is not spelled yet.`,
+                    `An event's ${name} other than one a pointer or keyboard listener reading it calls on it during its dispatch is not spelled yet.`,
                 );
             const event =
                 call.receiver ??
@@ -1197,47 +1131,61 @@ function domListenerRows(): [string, Speller][] {
 }
 
 /**
- * A pointer listener reading its event: called with a record of the
- * members it reads (`MOUSE_EVENT_NUMBERS`, the native event's fields) and
- * of the methods it calls during the dispatch (`DOM_EVENT_METHODS`; an
- * async listener calls none, as it may call after the dispatch).
+ * A listener's options as the DOM flattens them (`listenerOptions`), known
+ * at generation: absent; a boolean, its capture; or an options literal, its
+ * capture, once and passive (each a boolean or undefined), passive
+ * undefined taking `passiveDefault`. A removal reads its capture alone. A
+ * signal is never known at generation: options carrying one refuse.
+ */
+function knownListenerOptions(
+    options: IntrinsicOperand | undefined,
+    passiveDefault: string,
+    refuse: (message: string) => never,
+): { capture: string; once: string; passive: string } {
+    const flags = { capture: "false", once: "false", passive: passiveDefault };
+    if (!options) return flags;
+    const constant = options.constant?.value;
+    if (typeof constant === "boolean")
+        return { ...flags, capture: String(constant) };
+    const known = options.known;
+    if (known === undefined || Array.isArray(known))
+        refuse(
+            "A DOM listener's options other than a boolean or an options literal generation knows are not spelled yet.",
+        );
+    // A member the literal lacks reads undefined.
+    const member = (name: string): GenerationValue => {
+        const value = recordMember(known, name);
+        return value === UNKNOWN_AT_GENERATION ? undefined : value;
+    };
+    for (const flag of ["capture", "once", "passive"] as const) {
+        const value = member(flag);
+        if (typeof value === "boolean") flags[flag] = String(value);
+        else if (value !== undefined)
+            refuse(`A DOM listener's ${flag} option is a boolean.`);
+    }
+    return flags;
+}
+
+/**
+ * A pointer or keyboard listener reading its event: called with its record
+ * (`eventRecordCpp`); an async listener calls no method of it, as it may
+ * call after the dispatch.
  */
 function eventReadingListener(
     family: string,
     use: EventParameterUse,
     refuse: (message: string) => never,
 ): string {
-    if (family !== "pointer")
-        refuse(`A ${family} listener reading its event is not spelled yet.`);
+    if (!isRecordEventFamily(family))
+        return refuse(
+            `A ${family} listener reading its event is not spelled yet.`,
+        );
     if (use.async && use.methods.length > 0)
         refuse(
             "An async DOM listener calling its event's methods, which may run after the dispatch, is not spelled yet.",
         );
-    const event = "const bbl::PlatformMouseEvent";
-    const fields = [
-        ...use.members.map((member) => {
-            const field = MOUSE_EVENT_NUMBERS.get(member);
-            return field
-                ? `bbl::ir::Value(static_cast<double>(event.${field}))`
-                : refuse(
-                      `A pointer listener's read of its event's ${member} is not spelled yet.`,
-                  );
-        }),
-        ...use.methods.map((method) => {
-            const native = DOM_EVENT_METHODS.get(method);
-            return native
-                ? `bbl::ir::event_method(event, +[](${event}& dispatched) { dispatched.${native}(); })`
-                : refuse(
-                      `A pointer listener's call of its event's ${method} is not spelled yet.`,
-                  );
-        }),
-    ];
-    const names = [...use.members, ...use.methods].map((name) =>
-        cppStringLiteral(name),
-    );
-    return `bbl::ir::event_reading_listener<bbl::PlatformMouseEvent>(listener, [](${event}& event) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${fields.join(", ")}}); })`;
+    return `bbl::ir::event_reading_listener<${recordEventCpp(family)}>(listener, ${eventRecordCpp(family, use, `A ${family} listener`, refuse)})`;
 }
-
 /**
  * `window.addEventListener(type, listener)` in an application realm: the
  * window's error and rejection reports (`window_on_application_error`) and

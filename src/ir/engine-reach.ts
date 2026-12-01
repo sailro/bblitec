@@ -192,6 +192,7 @@ import {
     NODE_INPUT_REFUSALS,
     NODE_INPUTS_FEATURE,
 } from "../compiler/node-input-surface.js";
+import { eventParameterUse, eventReaderRefusal } from "./event-records.js";
 import {
     engineCallName,
     generationValue,
@@ -4126,7 +4127,10 @@ export function engineReach(
                     refuse,
                 );
                 const node = argument(call, 1);
-                if (name === "createPhysicsBody" && !(node && sceneNodeKind(node)))
+                if (
+                    name === "createPhysicsBody" &&
+                    !(node && sceneNodeKind(node))
+                )
                     return refuse(
                         node?.node ?? call.node,
                         "createPhysicsBody binds a body to a scene node: a mesh or a transform node.",
@@ -8740,8 +8744,9 @@ export function engineReach(
     };
     /**
      * An options bag of predicates (`predicate-bag`): an object literal of
-     * its members, each a callback of no parameter, walked as
-     * `reachCallbacks` walks one.
+     * its members, each a callback of no parameter, or of the pointer event
+     * one of its `eventMembers` is called with, which it only reads
+     * (`eventParameterUse`), walked as `reachCallbacks` walks one.
      */
     const reachPredicates = (
         name: string,
@@ -8763,11 +8768,16 @@ export function engineReach(
                     value.node,
                     `${name}'s ${member} is reached as a function literal or a local declared with one only.`,
                 );
-            if (fn.parameters.length > 0)
-                refuse(
-                    value.node,
-                    `${name}'s ${member} declares a parameter: a predicate reading the event it is called with is not spelled yet.`,
-                );
+            const reads =
+                fn.parameters.length === 1 &&
+                parameter.eventMembers.includes(member)
+                    ? eventParameterUse(fn, program.functions)
+                    : undefined;
+            if (
+                fn.parameters.length > 0 &&
+                (!reads || reads.methods.length > 0)
+            )
+                refuse(value.node, eventReaderRefusal(`${name}'s ${member}`));
             callbacks.add(fn);
             reachUnorderedFunction(fn);
         }
