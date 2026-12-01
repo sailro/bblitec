@@ -136,6 +136,15 @@ import {
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
 import { isSplatFragmentExport } from "../pinned-splat-fragments.js";
+import {
+    propertyAnimationClip,
+    propertyAnimationGroupCpp,
+    propertyAnimationGroupOptions,
+    propertyAnimationHandleTargetsCpp,
+    propertyGoToFrameCpp,
+    type AnimationDocument,
+    type PropertyAnimationClip,
+} from "../compiler/property-animation.js";
 import type { SplatFragmentManifest } from "../compiler/types.js";
 import {
     AGGREGATE_OPTIONS,
@@ -582,6 +591,10 @@ type Reached =
       }
     /** `processAreaLightTexture`'s image. */
     | { readonly kind: "area-light-image" }
+    /** A property animation clip generation consumed (`propertyAnimationClip`). */
+    | { readonly kind: "animation-clip"; readonly clip: PropertyAnimationClip }
+    /** A property animation group. */
+    | { readonly kind: "property-animation-group" }
     /** `createRenderTargetTexture`'s result: its descriptor's signature. */
     | {
           readonly kind: "render-target-texture";
@@ -1739,7 +1752,12 @@ export function engineReach(
     ): Reached | undefined => {
         const reached = engineOperation(name);
         if (!reached) return refuseUnknownOperation(name, call);
-        for (const feature of reached.features)
+        // A property group's seek is its manager's runtime, not the glTF
+        // groups' the operation's row names.
+        const propertySeek =
+            name === "goToFrame" &&
+            args[0]?.kind === "property-animation-group";
+        for (const feature of propertySeek ? [] : reached.features)
             reachFeature(feature, call.node);
         reachCallbacks(name, call, reached);
         // A height map's packaged texture, which the ground displaces by.
@@ -2284,12 +2302,104 @@ export function engineReach(
             case "playAnimation":
             case "pauseAnimation":
             case "stopAnimation":
+                // A property group's seek, as the entry compiler spells it.
+                if (
+                    name === "goToFrame" &&
+                    args[0]?.kind === "property-animation-group" &&
+                    argument(call, 2) === undefined
+                ) {
+                    preparedCalls.set(call, (engine, [group, frame]) =>
+                        propertyGoToFrameCpp(
+                            group?.cpp ??
+                                refuse(call.node, "goToFrame takes its group."),
+                            engine,
+                            frame?.number?.() ??
+                                refuse(call.node, "goToFrame takes its frame."),
+                        ),
+                    );
+                    return undefined;
+                }
                 if (propertyGroups)
                     refuse(
                         call.node,
                         `${name} in a program with property animation groups is not reached yet.`,
                     );
                 return undefined;
+            // A clip's tracks and keys, as generation knows them; its
+            // groups spell it (`propertyAnimationClip`).
+            case "createPropertyAnimationClip": {
+                const known = (index: number) => {
+                    const value = argument(call, index);
+                    return (
+                        value &&
+                        animationDocument(generationValue(value), value.node)
+                    );
+                };
+                return {
+                    kind: "animation-clip",
+                    clip: propertyAnimationClip(
+                        known(0) ??
+                            refuse(
+                                call.node,
+                                "createPropertyAnimationClip takes its name.",
+                            ),
+                        known(1) ??
+                            refuse(
+                                call.node,
+                                "createPropertyAnimationClip takes its tracks.",
+                            ),
+                        known(2),
+                        stringLiteral,
+                    ),
+                };
+            }
+            // A mesh's group over a clip generation knows, spelled whole.
+            case "createPropertyAnimationGroup": {
+                const [, target, made] = args;
+                if (made?.kind !== "animation-clip")
+                    return refuse(
+                        call.node,
+                        "createPropertyAnimationGroup takes a clip generation knows here.",
+                    );
+                const { clip } = made;
+                if (target?.kind !== "mesh" || clip.target !== "mesh")
+                    return refuse(
+                        call.node,
+                        "A property animation group of a target other than a mesh is not reached yet.",
+                    );
+                const options = argument(call, 3);
+                const spelledOptions = propertyAnimationGroupOptions(
+                    options &&
+                        animationDocument(
+                            generationValue(options),
+                            options.node,
+                        ),
+                    clip,
+                    (message) => refuse(call.node, message),
+                );
+                preparedCalls.set(call, (engine, [manager, mesh]) =>
+                    propertyAnimationGroupCpp(
+                        manager?.cpp ??
+                            refuse(
+                                call.node,
+                                "createPropertyAnimationGroup takes its manager.",
+                            ),
+                        engine,
+                        propertyAnimationHandleTargetsCpp(
+                            "mesh",
+                            mesh?.cpp ??
+                                refuse(
+                                    call.node,
+                                    "createPropertyAnimationGroup takes its target.",
+                                ),
+                            clip.paths,
+                        ),
+                        clip.cpp,
+                        spelledOptions,
+                    ),
+                );
+                return { kind: "property-animation-group" };
+            }
             case "createPbrMaterial": {
                 const props = argument(call, 0);
                 if (!props)
@@ -4460,7 +4570,8 @@ export function engineReach(
             if (
                 reached?.kind === "particle-graph" ||
                 reached?.kind === "particle-set" ||
-                reached?.kind === "particle-system"
+                reached?.kind === "particle-system" ||
+                reached?.kind === "animation-clip"
             )
                 generationLocals.add(each.local);
         } else if (each.kind === "block")
@@ -7007,6 +7118,56 @@ function numberLanes(
 /** A parsed JSON object. */
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * A property animation's document as generation knows it
+ * (`AnimationDocument`): numbers and booleans spelled as the literals
+ * they are, refusals at `site`.
+ */
+function animationDocument(
+    known: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    site: ts.Node,
+): AnimationDocument {
+    const fail = (message: string): never => refuse(site, message);
+    const document: AnimationDocument = {
+        fail,
+        field: (name) => {
+            if (!isKnownRecord(known))
+                return fail(
+                    "A property animation's record is an object generation knows here.",
+                );
+            const value = Object.hasOwn(known, name) ? known[name] : undefined;
+            return value === undefined
+                ? undefined
+                : animationDocument(value, site);
+        },
+        elements: () =>
+            isGenerationList(known)
+                ? known.map((element) => animationDocument(element, site))
+                : fail(
+                      "A property animation's list is an array generation knows here.",
+                  ),
+        resolved: () => document,
+        number: (precision) =>
+            typeof known === "number"
+                ? precision === "float"
+                    ? floatLiteral(known)
+                    : doubleLiteral(known)
+                : fail(
+                      "A property animation's number is one generation knows here.",
+                  ),
+        boolean: () =>
+            typeof known === "boolean"
+                ? String(known)
+                : fail(
+                      "A property animation's flag is a boolean generation knows here.",
+                  ),
+        knownBoolean: () => (typeof known === "boolean" ? known : undefined),
+        knownString: (refusal) =>
+            typeof known === "string" ? known : fail(refusal),
+    };
+    return document;
 }
 
 /** An object literal's value generation knows. */

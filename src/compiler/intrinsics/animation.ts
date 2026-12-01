@@ -4,9 +4,15 @@ import ts from "typescript";
 import { argumentAt } from "../syntax.js";
 import {
     ANIMATION_GROUP_NATIVES,
+    ENGINE_OPERATIONS,
     gltfGoToFrameCpp,
     gltfGroupOperationCpp,
 } from "../../engine-operations.js";
+import {
+    propertyAnimationGroupCpp,
+    propertyAnimationHandleTargetsCpp,
+    propertyGoToFrameCpp,
+} from "../property-animation.js";
 import {
     pinnedEnumMemberName,
     staticNumberValue,
@@ -115,12 +121,14 @@ export function compileAnimationIntrinsic(
     switch (importedName) {
         case "createAnimationManager": {
             context.expectArgumentCount(call, 0, 1);
-            context.reachFeature("animation:property", call);
+            for (const feature of ENGINE_OPERATIONS.createAnimationManager
+                .features)
+                context.reachFeature(feature, call);
             const optionsExpression = call.arguments[0];
             if (!optionsExpression) {
                 return {
                     kind: "animation-manager",
-                    cpp: "bbl::create_animation_manager()",
+                    cpp: ENGINE_OPERATIONS.createAnimationManager.spell("", []),
                 };
             }
             const options = context.expectObjectLiteral(optionsExpression);
@@ -271,16 +279,11 @@ export function compileAnimationIntrinsic(
             } else {
                 context.expectKind(target, targetKind, argumentAt(call, 1));
                 engine = context.requireEngine(target, call);
-                targetsCpp = `{${paths
-                    .map(
-                        () =>
-                            `bbl::PropertyAnimationTarget{` +
-                            `bbl::PropertyAnimationTargetKind::${targetKind}, ` +
-                            (targetKind === "mesh"
-                                ? `${target.cpp}, 0u, {}}`
-                                : `{}, ${target.cpp}.value, {}}`),
-                    )
-                    .join(", ")}}`;
+                targetsCpp = propertyAnimationHandleTargetsCpp(
+                    targetKind,
+                    target.cpp,
+                    paths,
+                );
                 context.expectSameEngine(manager, target, call);
             }
             const options =
@@ -301,11 +304,13 @@ export function compileAnimationIntrinsic(
                     kind: "handle",
                     handle: "property-animation-group",
                 },
-                cpp:
-                    `bbl::create_property_animation_group(` +
-                    `${manager.cpp}, ${engine}, ` +
-                    `${targetsCpp}, ` +
-                    `${clip.cpp}, ${options})`,
+                cpp: propertyAnimationGroupCpp(
+                    manager.cpp,
+                    engine,
+                    targetsCpp,
+                    clip.cpp,
+                    options,
+                ),
                 engineCpp: engine,
             };
         }
@@ -614,12 +619,14 @@ export function compileAnimationIntrinsic(
                 ? context.requireEngine(manager, call)
                 : context.requirePresentationHost(call);
             associateManagerEngine(context, manager, engine, call);
-            context.reachFeature("animation:property", call);
+            for (const feature of ENGINE_OPERATIONS.startAnimationManager
+                .features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::start_animation_manager(` +
-                    `${manager.cpp}, ${engine})`,
+                cpp: ENGINE_OPERATIONS.startAnimationManager.spell(engine, [
+                    manager.cpp,
+                ]),
             };
         }
 
@@ -713,10 +720,11 @@ export function compileAnimationIntrinsic(
             }
             return {
                 kind: "void",
-                cpp:
-                    `bbl::go_to_frame(${group.cpp}, ` +
-                    `${context.requireEngine(group, call)}, ` +
-                    `${frame})`,
+                cpp: propertyGoToFrameCpp(
+                    group.cpp,
+                    context.requireEngine(group, call),
+                    frame,
+                ),
             };
         }
 

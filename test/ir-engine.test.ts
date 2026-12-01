@@ -2213,6 +2213,39 @@ main().catch(console.error);
     );
 });
 
+test("animates a mesh's property through a group its manager drives, seeking it", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createAnimationManager, createArcRotateCamera, createBox, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, goToFrame, registerScene, startAnimationManager, startEngine } from "babylon-lite";
+const FRAME_RATE = 30;
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    addToScene(scene, box);
+    const manager = createAnimationManager();
+    const slide = createPropertyAnimationClip("slide", [
+        { path: "position.x", frameRate: FRAME_RATE, keys: [{ frame: 0, value: 2 }, { frame: FRAME_RATE, value: -2 }] },
+    ]);
+    const group = createPropertyAnimationGroup(manager, box, slide, { fromFrame: 0, toFrame: FRAME_RATE, loop: true });
+    goToFrame(group, 15);
+    startAnimationManager(manager);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "property-animation.ts" },
+    );
+    assert.match(cpp, /bbl::create_property_animation_group\(.*bbl::create_property_animation_clip\("slide"/);
+    assert.match(cpp, /bbl::PropertyAnimationGroupOptions\{\(0(?:\.0)? \/ 30(?:\.0)?\)/);
+    assert.match(cpp, /bbl::go_to_frame\(/);
+    assert.match(cpp, /bbl::start_animation_manager\(/);
+    assert.ok(manifest.features.includes("animation:property"));
+    assert.ok(!manifest.features.includes("animation:gltf-groups"));
+});
+
 test("reads a camera's world matrix and its target's lanes", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

@@ -685,6 +685,47 @@ export function propertyAnimationClip(
     };
 }
 
+/**
+ * A group's targets where the target is an engine object of `kind` (a
+ * mesh or a camera) held as `target`: one per animated path.
+ */
+export function propertyAnimationHandleTargetsCpp(
+    kind: PropertyAnimationTargetKind,
+    target: string,
+    paths: readonly string[],
+): string {
+    return `{${paths
+        .map(
+            () =>
+                `bbl::PropertyAnimationTarget{` +
+                `bbl::PropertyAnimationTargetKind::${kind}, ` +
+                (kind === "mesh"
+                    ? `${target}, 0u, {}}`
+                    : `{}, ${target}.value, {}}`),
+        )
+        .join(", ")}}`;
+}
+
+/** `createPropertyAnimationGroup(manager, target, clip, options)` over its spelled parts. */
+export function propertyAnimationGroupCpp(
+    manager: string,
+    engine: string,
+    targets: string,
+    clip: string,
+    options: string,
+): string {
+    return `bbl::create_property_animation_group(${manager}, ${engine}, ${targets}, ${clip}, ${options})`;
+}
+
+/** `goToFrame(group, frame)` on a property group: the frame a double, divided by the clip's rate as JavaScript does. */
+export function propertyGoToFrameCpp(
+    group: string,
+    engine: string,
+    frame: string,
+): string {
+    return `bbl::go_to_frame(${group}, ${engine}, ${frame})`;
+}
+
 /** A key's value: a number, or an array of the lane's components, padded to the native key's four. */
 function propertyAnimationKeyValue(
     value: AnimationDocument,

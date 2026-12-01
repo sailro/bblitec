@@ -3254,6 +3254,49 @@ export const ENGINE_OPERATIONS = operations({
             ),
         synchronous: true,
     },
+    /** A manager without options; its engine is its first group's (the options' are the entry compiler's alone). */
+    createAnimationManager: {
+        features: ["animation:property"],
+        parameters: [{ kind: "unspelled" }],
+        required: 0,
+        spell: () => "bbl::create_animation_manager()",
+        result: "animation-manager",
+        synchronous: true,
+    },
+    /** A clip generation consumes (`propertyAnimationClip`): its groups spell it. */
+    createPropertyAnimationClip: {
+        features: ["animation:property"],
+        parameters: [
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    /** A group the engine reach spells whole (`propertyAnimationGroupCpp`) from its clip and options. */
+    createPropertyAnimationGroup: {
+        features: ["animation:property"],
+        parameters: [
+            handle("animation-manager"),
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+        ],
+        required: 3,
+        spell: () => "",
+        result: "property-animation-group",
+        synchronous: true,
+    },
+    startAnimationManager: {
+        features: ["animation:property"],
+        parameters: [handle("animation-manager")],
+        required: 1,
+        spell: (engine, [manager]) =>
+            `bbl::start_animation_manager(${manager}, ${engine})`,
+        synchronous: true,
+    },
     playAnimation: gltfGroupOperation("playAnimation"),
     pauseAnimation: gltfGroupOperation("pauseAnimation"),
     stopAnimation: gltfGroupOperation("stopAnimation"),
