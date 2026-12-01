@@ -1,6 +1,7 @@
 import { assetPathCpp } from "../assets.js";
 import {
     ENGINE_OPERATIONS,
+    processedAreaLightImageCpp,
     rectAreaLightingCpp,
     rectAreaLtcTables,
 } from "../../engine-operations.js";
@@ -218,10 +219,7 @@ export function compileLightIntrinsic(
             context.reachFeature("light:rect-area-emission", call);
             return {
                 kind: "area-light-image",
-                cpp:
-                    `(static_cast<void>(${source.cpp}), ` +
-                    `bbl::process_area_light_texture(${engine.engineCpp ?? engine.cpp}, ` +
-                    `${assetPathCpp(asset.output)}))`,
+                cpp: `(static_cast<void>(${source.cpp}), ${processedAreaLightImageCpp(engine.engineCpp ?? engine.cpp, assetPathCpp(asset.output))})`,
                 engineCpp: engine.engineCpp ?? engine.cpp,
             };
         }

@@ -1,7 +1,7 @@
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
-import { holdsOnly } from "../compiler/type-facts.js";
+import { holdsOnly, isNullable } from "../compiler/type-facts.js";
 import {
     assetPathCpp,
     executedModuleReference,
@@ -95,6 +95,14 @@ import {
     sceneContextCreationCpp,
     thinInstanceGpuCullingDefault,
     SPLAT_DATA_UPDATE,
+    retainedMeshFromDataCpp,
+    standardEmissiveTexture,
+    processedAreaLightImageCpp,
+    PROPERTY_GROUP_OPERATIONS,
+    ANIMATION_GROUP_MASK_FEATURE,
+    animationMaskInclude,
+    animationFadeTargetCpp,
+    crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
     rectAreaLightingCpp,
     rectAreaLtcTables,
@@ -156,6 +164,14 @@ import {
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
 import { isSplatFragmentExport } from "../pinned-splat-fragments.js";
+import {
+    propertyAnimationClip,
+    propertyAnimationGroupCpp,
+    propertyAnimationGroupOptions,
+    propertyAnimationTargetsCpp,
+    type AnimationDocument,
+    type PropertyAnimationClip,
+} from "../compiler/property-animation.js";
 import type { SplatFragmentManifest } from "../compiler/types.js";
 import {
     AGGREGATE_OPTIONS,
@@ -328,9 +344,16 @@ import { pinnedDepthClearValue } from "../lowering/pinned-depth-state.js";
 import { sharedPinnedContext } from "../lowering/context.js";
 import {
     loadTexture2DOptionFields,
+    pinnedAddressMode,
+    pinnedTextureFilter,
     pixelsTextureNamedOptions,
     pixelsTextureOptionsCpp,
 } from "../pinned-address-modes.js";
+import type { Texture2DOptions } from "@babylonjs/lite";
+import {
+    areaLightImageSource,
+    type AreaLightImageRequest,
+} from "../pinned-rect-area-lights.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     PBR_LAYER_SETTERS,
@@ -634,6 +657,20 @@ type Reached =
           readonly storage: "file" | "pixels" | "render";
           /** A pixels texture's baked producer and static size (`pixelsTexture`), which a particle system's atlas takes. */
           readonly pixels?: PixelsTextureSource;
+          /** A file load whose source and options generation knows, which `processAreaLightTexture` replays. */
+          readonly load?: AreaLightImageRequest;
+      }
+    /** `processAreaLightTexture`'s image. */
+    | { readonly kind: "area-light-image" }
+    /** A property animation clip generation consumed (`propertyAnimationClip`). */
+    | { readonly kind: "animation-clip"; readonly clip: PropertyAnimationClip }
+    /** A property animation group. */
+    | { readonly kind: "property-animation-group" }
+    /** An animation group mask generation folded: its target names and mode. */
+    | {
+          readonly kind: "animation-group-mask";
+          readonly names: readonly string[];
+          readonly include: boolean;
       }
     /** `createRenderTargetTexture`'s result: its descriptor's signature. */
     | {
@@ -723,6 +760,14 @@ export type StoreSpelling =
     | { readonly kind: "post-process-param"; readonly slot: number }
     /** A style declaration's store of a known value the entry compiler audits, audited. */
     | { readonly kind: "audited-style" }
+    /** A glTF group's `mask` store of a mask generation folded. */
+    | {
+          readonly kind: "animation-group-mask";
+          readonly names: readonly string[];
+          readonly include: boolean;
+      }
+    /** A rect area light's `emissionTexture` store of the image `processAreaLightTexture` made. */
+    | { readonly kind: "area-light-emission" }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
     | { readonly kind: "style-attribute"; readonly declarations: string }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
@@ -1918,9 +1963,31 @@ export function engineReach(
     ): Reached | undefined => {
         const reached = engineOperation(name);
         if (!reached) return refuseUnknownOperation(name, call);
-        for (const feature of reached.features)
+        // A group operation on a property group runs the property one in
+        // place of the glTF one its row spells (`PROPERTY_GROUP_OPERATIONS`).
+        const propertyVariant =
+            args[0]?.kind === "property-animation-group"
+                ? PROPERTY_GROUP_OPERATIONS[name]
+                : undefined;
+        for (const feature of propertyVariant?.features ?? reached.features)
             reachFeature(feature, call.node);
+        if (propertyVariant)
+            preparedCalls.set(call, (engine, [group, ...operands]) =>
+                propertyVariant.spell(engine, [
+                    group?.cpp ?? refuse(call.node, `${name} takes its group.`),
+                    ...operands.map(
+                        (operand) =>
+                            operand.number?.() ??
+                            refuse(
+                                call.node,
+                                `${name}'s operand is a number here.`,
+                            ),
+                    ),
+                ]),
+            );
         reachCallbacks(name, call, reached);
+        // A step generation consumes whole spells nothing at run time.
+        if (reached.generation) generated.add(call);
         // A height map's packaged texture, which the ground displaces by.
         if (name === "createGroundFromHeightMap") {
             const { value, url } = knownString(call, 1, name);
@@ -2030,18 +2097,6 @@ export function engineReach(
                 );
                 prepared.set(value, assetPathCpp(asset.output));
                 return { kind: "asset", asset };
-            }
-            // A splat cloud's asset: a plain `.splat`, or a container its
-            // row names (`SPLAT_CONTAINERS`).
-            case "loadSPZ":
-            case "loadSOG": {
-                const { value, url } = knownString(call, 1, name);
-                const asset = assetRegistry.registerAsset(
-                    url,
-                    splatContainerByLoader(name)!.kind,
-                );
-                prepared.set(value, assetPathCpp(asset.output));
-                return undefined;
             }
             case "loadBabylon": {
                 const { value, url } = knownString(call, 1, name);
@@ -3014,12 +3069,250 @@ export function engineReach(
             case "playAnimation":
             case "pauseAnimation":
             case "stopAnimation":
+                // A property group's (`PROPERTY_GROUP_OPERATIONS`), its seek
+                // taking no engine argument.
+                if (args[0]?.kind === "property-animation-group")
+                    return argument(call, 2) === undefined
+                        ? undefined
+                        : refuse(
+                              call.node,
+                              "goToFrame on a property-animation group takes no engine argument.",
+                          );
                 if (propertyGroups)
                     refuse(
                         call.node,
                         `${name} in a program with property animation groups is not reached yet.`,
                     );
                 return undefined;
+            // A mesh from its streams: the optional ones present decide its
+            // scene mesh profile, as the entry compiler records it.
+            case "createMeshFromData": {
+                const present = [5, 6, 7, 8].map((index) => {
+                    const stream = argument(call, index);
+                    if (!stream || generationValue(stream) === undefined)
+                        return false;
+                    if (isNullable(stream.type))
+                        refuse(
+                            stream.node,
+                            "An optional mesh stream the run may leave undefined is not reached yet.",
+                        );
+                    return true;
+                });
+                const sceneMeshIndex = sceneManifest.recordSceneMesh(
+                    "from-data",
+                    {
+                        hasUv2: present[1]!,
+                        hasTangents: present[2]!,
+                        hasColors: present[3]!,
+                    },
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const [
+                        ,
+                        meshName,
+                        positions,
+                        normals,
+                        indices,
+                        ...streams
+                    ] = operands;
+                    const typed = (
+                        stream: SpelledField | undefined,
+                        element: "f32" | "u32",
+                    ): string =>
+                        stream?.typedArray?.(element, name) ??
+                        refuse(
+                            call.node,
+                            "createMeshFromData's streams are typed arrays held as values here.",
+                        );
+                    return retainedMeshFromDataCpp(
+                        engine,
+                        meshName?.text?.() ??
+                            refuse(
+                                call.node,
+                                "createMeshFromData's name is a string here.",
+                            ),
+                        typed(positions, "f32"),
+                        typed(normals, "f32"),
+                        typed(indices, "u32"),
+                        present.map((held, index) =>
+                            held
+                                ? `std::optional<bbl::js::F32Array>(${typed(streams[index], "f32")})`
+                                : "std::nullopt",
+                        ),
+                    );
+                });
+                return { kind: "mesh", sceneMeshIndex };
+            }
+            // Each group's fade target by its kind; the fade's duration and
+            // weight spelled from its options.
+            case "crossFadeAnimationGroups": {
+                const [, from, to] = args;
+                const options = argument(call, 3);
+                const fields = options && unview(options);
+                if (
+                    fields?.kind !== "object" ||
+                    fields.layout.fields.some(
+                        (field) =>
+                            field.name !== "durationMs" &&
+                            field.name !== "toWeight",
+                    )
+                )
+                    return refuse(
+                        options?.node ?? call.node,
+                        "Cross-fade options support durationMs and toWeight.",
+                    );
+                if (!objectField(fields, "durationMs"))
+                    return refuse(
+                        fields.node,
+                        "crossFadeAnimationGroups requires durationMs.",
+                    );
+                const property = (group: Reached | undefined) =>
+                    group?.kind === "property-animation-group";
+                if (!property(from) || !property(to))
+                    reachFeature("animation:gltf-groups", call.node);
+                preparedCalls.set(
+                    call,
+                    (engine, [manager, fromGroup, toGroup, spelled]) => {
+                        const number = (field: string) =>
+                            spelled?.field?.(field)?.number?.();
+                        const group = (each: SpelledField | undefined) =>
+                            each?.cpp ??
+                            refuse(
+                                call.node,
+                                "crossFadeAnimationGroups takes its groups.",
+                            );
+                        return crossFadeAnimationGroupsCpp(
+                            manager?.cpp ??
+                                refuse(
+                                    call.node,
+                                    "crossFadeAnimationGroups takes its manager.",
+                                ),
+                            engine,
+                            animationFadeTargetCpp(
+                                group(fromGroup),
+                                property(from),
+                            ),
+                            animationFadeTargetCpp(
+                                group(toGroup),
+                                property(to),
+                            ),
+                            number("durationMs") ??
+                                refuse(
+                                    call.node,
+                                    "A cross-fade's durationMs is a number here.",
+                                ),
+                            number("toWeight"),
+                        );
+                    },
+                );
+                return undefined;
+            }
+            // A mask's names and mode, folded at generation; the store that
+            // takes it spells them (`animationGroupMaskCpp`).
+            case "createAnimationGroupMask": {
+                const listed = argument(call, 0);
+                // A list a local holds is known while no read changes it.
+                const read = listed && unview(listed);
+                const names =
+                    read &&
+                    (read.kind !== "local" || unchangedLocal(read.local))
+                        ? generationDocument(read)
+                        : UNKNOWN_AT_GENERATION;
+                if (
+                    !isGenerationList(names) ||
+                    !names.every((each) => typeof each === "string")
+                )
+                    return refuse(
+                        listed?.node ?? call.node,
+                        "An animation group mask lists static target names.",
+                    );
+                const mode = argument(call, 1);
+                return {
+                    kind: "animation-group-mask",
+                    names,
+                    include:
+                        mode === undefined ||
+                        animationMaskInclude(
+                            pinnedEnumArgument(mode, "AnimationGroupMaskMode"),
+                            (message) => refuse(mode.node, message),
+                        ),
+                };
+            }
+            // A clip's tracks and keys, as generation knows them; its
+            // groups spell it (`propertyAnimationClip`).
+            case "createPropertyAnimationClip": {
+                const known = (index: number) => {
+                    const value = argument(call, index);
+                    return (
+                        value &&
+                        animationDocument(generationValue(value), value.node)
+                    );
+                };
+                return {
+                    kind: "animation-clip",
+                    clip: propertyAnimationClip(
+                        known(0) ??
+                            refuse(
+                                call.node,
+                                "createPropertyAnimationClip takes its name.",
+                            ),
+                        known(1) ??
+                            refuse(
+                                call.node,
+                                "createPropertyAnimationClip takes its tracks.",
+                            ),
+                        known(2),
+                        stringLiteral,
+                    ),
+                };
+            }
+            // A mesh's group over a clip generation knows, spelled whole.
+            case "createPropertyAnimationGroup": {
+                const [, target, made] = args;
+                if (made?.kind !== "animation-clip")
+                    return refuse(
+                        call.node,
+                        "createPropertyAnimationGroup takes a clip generation knows here.",
+                    );
+                const { clip } = made;
+                if (target?.kind !== "mesh" || clip.target !== "mesh")
+                    return refuse(
+                        call.node,
+                        "A property animation group of a target other than a mesh is not reached yet.",
+                    );
+                const options = argument(call, 3);
+                const spelledOptions = propertyAnimationGroupOptions(
+                    options &&
+                        animationDocument(
+                            generationValue(options),
+                            options.node,
+                        ),
+                    clip,
+                    (message) => refuse(call.node, message),
+                );
+                preparedCalls.set(call, (engine, [manager, mesh]) =>
+                    propertyAnimationGroupCpp(
+                        manager?.cpp ??
+                            refuse(
+                                call.node,
+                                "createPropertyAnimationGroup takes its manager.",
+                            ),
+                        engine,
+                        propertyAnimationTargetsCpp(
+                            "mesh",
+                            mesh?.cpp ??
+                                refuse(
+                                    call.node,
+                                    "createPropertyAnimationGroup takes its target.",
+                                ),
+                            clip.paths.length,
+                        ),
+                        clip.cpp,
+                        spelledOptions,
+                    ),
+                );
+                return { kind: "property-animation-group" };
+            }
             case "createPbrMaterial": {
                 const props = argument(call, 0);
                 if (!props)
@@ -3620,12 +3913,18 @@ export function engineReach(
                 );
                 return undefined;
             }
-            case "loadSplat": {
+            // A splat cloud, packaged under its container's kind.
+            case "loadSplat":
+            case "loadSPZ":
+            case "loadSOG": {
                 const { value, url } = knownString(call, 1, name);
                 prepared.set(
                     value,
                     assetPathCpp(
-                        assetRegistry.registerAsset(url, "splat").output,
+                        assetRegistry.registerAsset(
+                            url,
+                            splatContainerByLoader(name)?.kind ?? "splat",
+                        ).output,
                     ),
                 );
                 const fragments = argument(call, 2);
@@ -3639,14 +3938,89 @@ export function engineReach(
             case "loadTexture2D": {
                 const { value, url } = knownString(call, 1, name);
                 const asset = assetRegistry.registerAsset(url, "texture");
+                const { settings, loaderOptions } = texture2DSettings(
+                    argument(call, 2),
+                    call.node,
+                );
                 prepared.set(
                     value,
-                    texture2DLoadSpelling(
-                        assetPathCpp(asset.output),
-                        texture2DSettings(argument(call, 2), call.node),
-                    ),
+                    texture2DLoadSpelling(assetPathCpp(asset.output), settings),
                 );
-                return { kind: "texture", storage: "file" };
+                return {
+                    kind: "texture",
+                    storage: "file",
+                    ...(loaderOptions
+                        ? {
+                              load: {
+                                  source: url.startsWith("data:")
+                                      ? url
+                                      : asset.source,
+                                  loaderOptions,
+                              },
+                          }
+                        : {}),
+                };
+            }
+            // The pin's processor run at generation over the same load
+            // (`packagedAreaLightImage`), its levels packaged; a light's
+            // `emissionTexture` store takes the image (`storeSpellings`).
+            // A file texture's arm or a render texture's.
+            case "setStandardEmissiveTexture": {
+                const texture = args[1];
+                if (texture?.kind !== "texture" || texture.storage !== "file")
+                    return refuse(
+                        call.node,
+                        "setStandardEmissiveTexture of a texture other than a loaded file's is not reached yet.",
+                    );
+                reachFeature(
+                    standardEmissiveTexture("", "", "", true).feature,
+                    call.node,
+                );
+                preparedCalls.set(
+                    call,
+                    (engine, [material, file]) =>
+                        standardEmissiveTexture(
+                            engine,
+                            material?.cpp ??
+                                refuse(
+                                    call.node,
+                                    "setStandardEmissiveTexture takes its material.",
+                                ),
+                            // The IR holds a texture as a
+                            // `bbl::StoredTexture`, whose file one this is.
+                            storedDiffuseOperand(
+                                "file",
+                                `bbl::StoredTexture{${
+                                    file?.cpp ??
+                                    refuse(
+                                        call.node,
+                                        "setStandardEmissiveTexture takes its texture.",
+                                    )
+                                }}`,
+                            ),
+                            true,
+                        ).cpp,
+                );
+                return undefined;
+            }
+            case "processAreaLightTexture": {
+                const source = args[1];
+                if (source?.kind !== "texture" || !source.load)
+                    return refuse(
+                        call.node,
+                        "processAreaLightTexture is reached for a loadTexture2D texture whose source and options generation knows: the processed image is baked from that load.",
+                    );
+                const asset = assetRegistry.registerAsset(
+                    areaLightImageSource(source.load),
+                    "texture",
+                );
+                asset.areaLightImage = source.load;
+                const path = assetPathCpp(asset.output);
+                preparedCalls.set(call, (engine) =>
+                    processedAreaLightImageCpp(engine, path),
+                );
+                unstoredAreaLightImages.add(call);
+                return { kind: "area-light-image" };
             }
             // The candidate containers, each packaged, as the entry
             // compiler reads its suffixes (`ktxContainerCandidates`).
@@ -4681,6 +5055,8 @@ export function engineReach(
                               : name === "meshes"
                                 ? { kind: "runtime-meshes" }
                                 : undefined;
+    /** The `processAreaLightTexture` calls no light's `emissionTexture` store takes whole. */
+    const unstoredAreaLightImages = new Set<IrExpression>();
     /** The material run order last stored on each scene mesh. */
     const meshMaterials = new Map<number, Reached>();
     /** The scene meshes a store out of run order gives a material, which run order then does not know. */
@@ -4711,7 +5087,7 @@ export function engineReach(
      */
     const reachMemberFeature = (value: IrExpression): void => {
         if (value.kind === "property") {
-            const owner = pinnedHandleKind(value.object.type);
+            const owner = engineHandleKind(value.object.type);
             const helper =
                 owner &&
                 (helperHandleRead(owner, value.name, "", "") ??
@@ -4721,14 +5097,14 @@ export function engineReach(
             value.kind === "call" &&
             value.callee.kind === "method" &&
             value.callee.name === "updateData" &&
-            pinnedHandleKind(value.callee.receiver.type) === "splat-mesh"
+            engineHandleKind(value.callee.receiver.type) === "splat-mesh"
         )
             reachFeature(SPLAT_DATA_UPDATE.feature, value.node);
         else if (
             value.kind === "assign" &&
             value.target.kind === "property" &&
             value.target.name === "parent" &&
-            pinnedHandleKind(value.target.object.type) === "light"
+            engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
     };
@@ -5387,6 +5763,28 @@ export function engineReach(
                         value.operator === undefined ? value.value : undefined,
                         value.node,
                     );
+                // A glTF group's mask, folded at generation.
+                if (
+                    value.target.kind === "property" &&
+                    value.target.name === "mask" &&
+                    stored?.kind === "animation-group-mask"
+                ) {
+                    reachFeature(ANIMATION_GROUP_MASK_FEATURE, value.node);
+                    storeSpellings.set(value.node, stored);
+                }
+                // A rect area light's emission, a processed image.
+                const image = unview(value.value);
+                if (
+                    value.target.kind === "property" &&
+                    value.target.name === "emissionTexture" &&
+                    stored?.kind === "area-light-image" &&
+                    unstoredAreaLightImages.delete(
+                        image.kind === "await" ? unview(image.value) : image,
+                    )
+                )
+                    storeSpellings.set(value.node, {
+                        kind: "area-light-emission",
+                    });
                 if (
                     owner?.kind === "particle-system" &&
                     value.target.kind === "property"
@@ -5894,6 +6292,7 @@ export function engineReach(
                 reached?.kind === "particle-graph" ||
                 reached?.kind === "particle-set" ||
                 reached?.kind === "particle-system" ||
+                reached?.kind === "animation-clip" ||
                 reached?.kind === "text-font"
             )
                 generationLocals.add(each.local);
@@ -6693,6 +7092,11 @@ export function engineReach(
             });
         });
 
+    for (const call of unstoredAreaLightImages)
+        refuse(
+            call.node,
+            "A processed area-light image other than stored to a light's emissionTexture is not spelled yet.",
+        );
     eraseGenerated();
     sceneManifest.settle();
 
@@ -7529,13 +7933,31 @@ function spriteAtlasOptions(
     };
 }
 
-/** `loadTexture2D`'s settings from its options, as generation knows them; refuses others. */
+/**
+ * `loadTexture2D`'s settings from its options, as generation knows them,
+ * and the options as the pin's `Texture2DOptions` (`loaderOptions`), for a
+ * generation-time replay of the load (`processAreaLightTexture`); refuses
+ * others.
+ */
 function texture2DSettings(
     value: IrExpression | undefined,
     site: ts.Node,
-): Texture2DLoadSettings {
+): {
+    settings: Texture2DLoadSettings;
+    loaderOptions: Texture2DOptions | undefined;
+} {
     const settings = defaultTexture2DLoadSettings();
-    if (!value) return settings;
+    // Without a pinned spelling for one of them, none (as the entry
+    // compiler records them).
+    let loaderOptions: Texture2DOptions | undefined = {};
+    const record = <Name extends keyof Texture2DOptions>(
+        name: Name,
+        option: Texture2DOptions[Name] | undefined,
+    ): void => {
+        if (option === undefined) loaderOptions = undefined;
+        else if (loaderOptions) loaderOptions[name] = option;
+    };
+    if (!value) return { settings, loaderOptions };
     const known = generationValue(value);
     if (!isKnownRecord(known))
         return refuse(
@@ -7558,13 +7980,16 @@ function texture2DSettings(
             if (name === "minFilter" || name === "magFilter") {
                 tableEntry({ fail }, textureFilter, field, site);
                 settings[name] = field;
-            } else
+                record(name, pinnedTextureFilter(field));
+            } else {
                 settings[name] = tableEntry(
                     { fail },
                     textureAddressMode,
                     field,
                     site,
                 );
+                record(name, pinnedAddressMode(field));
+            }
             continue;
         }
         if (
@@ -7577,8 +8002,9 @@ function texture2DSettings(
         if (typeof field !== "boolean")
             refuse(site, `loadTexture2D's ${name} takes a boolean.`);
         settings[name] = field;
+        record(name, field);
     }
-    return settings;
+    return { settings, loaderOptions };
 }
 
 /**
@@ -8671,6 +9097,56 @@ function numberLanes(
 /** A parsed JSON object. */
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * A property animation's document as generation knows it
+ * (`AnimationDocument`): numbers and booleans spelled as the literals
+ * they are, refusals at `site`.
+ */
+function animationDocument(
+    known: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    site: ts.Node,
+): AnimationDocument {
+    const fail = (message: string): never => refuse(site, message);
+    const document: AnimationDocument = {
+        fail,
+        field: (name) => {
+            if (!isKnownRecord(known))
+                return fail(
+                    "A property animation's record is an object generation knows here.",
+                );
+            const value = Object.hasOwn(known, name) ? known[name] : undefined;
+            return value === undefined
+                ? undefined
+                : animationDocument(value, site);
+        },
+        elements: () =>
+            isGenerationList(known)
+                ? known.map((element) => animationDocument(element, site))
+                : fail(
+                      "A property animation's list is an array generation knows here.",
+                  ),
+        resolved: () => document,
+        number: (precision) =>
+            typeof known === "number"
+                ? precision === "float"
+                    ? floatLiteral(known)
+                    : doubleLiteral(known)
+                : fail(
+                      "A property animation's number is one generation knows here.",
+                  ),
+        boolean: () =>
+            typeof known === "boolean"
+                ? String(known)
+                : fail(
+                      "A property animation's flag is a boolean generation knows here.",
+                  ),
+        knownBoolean: () => (typeof known === "boolean" ? known : undefined),
+        knownString: (refusal) =>
+            typeof known === "string" ? known : fail(refusal),
+    };
+    return document;
 }
 
 /** An object literal's value generation knows. */
