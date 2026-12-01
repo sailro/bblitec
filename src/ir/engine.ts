@@ -4034,7 +4034,6 @@ function eraseBrowserHost(
                     (statement.otherwise?.statements.length ?? 0) === 0 &&
                     isInstrumentation(statement.test)
                 ) {
-                    erased.push(statement.test.node);
                     erasing = true;
                     return null;
                 }
