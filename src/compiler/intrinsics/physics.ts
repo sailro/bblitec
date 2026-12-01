@@ -59,6 +59,11 @@ import {
     havokWorldCpp,
     physicsContainerShapeCpp,
     PHYSICS_COLLISION_INFO_FIELDS,
+    PHYSICS_CONSTRAINT_LIMIT,
+    PHYSICS_CONSTRAINT_OPTIONS,
+    PHYSICS_CONSTRAINT_REFUSALS,
+    PHYSICS_CONSTRAINT_VECTORS,
+    physicsConstraintCpp,
     physicsEnumValueCpp,
     physicsMeshShapeCpp,
     physicsPrimitiveShapeCpp,
@@ -844,24 +849,16 @@ function compileCreatePhysicsConstraint(
         return context.compileNumber(node, "double");
     };
     const type = compileType(argumentAt(call, 3));
-    const vectors = [
-        ["pivotA", "pivot_a"],
-        ["pivotB", "pivot_b"],
-        ["axisA", "axis_a"],
-        ["axisB", "axis_b"],
-        ["perpAxisA", "perp_axis_a"],
-        ["perpAxisB", "perp_axis_b"],
-    ] as const;
     const fields: string[] = [];
     if (call.arguments[4]) {
         const options = context.expectObjectLiteral(call.arguments[4]);
         validateObjectProperties(
             context,
             options,
-            [...vectors.map(([name]) => name), "maxDistance", "collision"],
-            "Constraint options support anchor vectors, maximum distance and collision.",
+            PHYSICS_CONSTRAINT_OPTIONS,
+            PHYSICS_CONSTRAINT_REFUSALS.options,
         );
-        for (const [name, field] of vectors) {
+        for (const [name, field] of PHYSICS_CONSTRAINT_VECTORS) {
             const value = context.objectProperty(options, name);
             if (value)
                 fields.push(
@@ -881,23 +878,20 @@ function compileCreatePhysicsConstraint(
     if (call.arguments[5]) {
         const array = context.unwrap(call.arguments[5]);
         if (!ts.isArrayLiteralExpression(array))
-            context.fail(array, "Constraint limits require an inline array.");
+            context.fail(array, PHYSICS_CONSTRAINT_REFUSALS.limits);
         for (const element of array.elements) {
             const limit = context.expectObjectLiteral(element);
             validateObjectProperties(
                 context,
                 limit,
-                ["axis", "minLimit", "maxLimit"],
-                "Constraint limits require both bounds; stiffness and damping are not represented.",
+                PHYSICS_CONSTRAINT_LIMIT,
+                PHYSICS_CONSTRAINT_REFUSALS.limitFields,
             );
             const axis = context.objectProperty(limit, "axis"),
                 minimum = context.objectProperty(limit, "minLimit"),
                 maximum = context.objectProperty(limit, "maxLimit");
             if (!axis || !minimum || !maximum)
-                context.fail(
-                    limit,
-                    "Constraint limits require an axis, minLimit and maxLimit.",
-                );
+                context.fail(limit, PHYSICS_CONSTRAINT_REFUSALS.limitBounds);
             pinnedEnumMemberName(
                 context,
                 context.resolveStaticExpression(axis),
@@ -908,11 +902,19 @@ function compileCreatePhysicsConstraint(
             );
         }
     }
-    context.reachFeature("physics:constraints", call);
+    for (const feature of ENGINE_OPERATIONS.createPhysicsConstraint.features)
+        context.reachFeature(feature, call);
     return {
         kind: "physics-constraint",
         ...(world.engineCpp ? { engineCpp: world.engineCpp } : {}),
-        cpp: `bbl::upstream::create_physics_constraint(${world.cpp}, ${parent.cpp}, ${child.cpp}, ${type}, bbl::upstream::PhysicsConstraintOptions{${fields.join(", ")}}, {${limits.join(", ")}})`,
+        cpp: physicsConstraintCpp(
+            world.cpp,
+            parent.cpp,
+            child.cpp,
+            type,
+            fields.join(", "),
+            limits.join(", "),
+        ),
         dataType: { kind: "handle", handle: "physics-constraint" },
     };
 }

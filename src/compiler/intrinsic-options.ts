@@ -380,13 +380,9 @@ export class IntrinsicOptions {
         return compileSceneDefaultRenderTask(this.context, expression);
     }
 
-    public compileHdrEnvironmentOptions(expression: ts.Expression): {
-        faceSize: number;
-        useCubemapSkybox: boolean;
-        skipGround: boolean;
-        skyboxSize: string;
-        skyboxPosition: string;
-    } {
+    public compileHdrEnvironmentOptions(
+        expression: ts.Expression,
+    ): ReturnType<typeof compileHdrEnvironmentOptions> {
         return compileHdrEnvironmentOptions(this.context, expression);
     }
 }

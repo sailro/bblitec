@@ -1348,6 +1348,260 @@ main().catch(console.error);
     );
 });
 
+test("reads an effect task's and a scene's clear colour off a record, never a default in its place", () => {
+    const source = (
+        clear: string,
+        extra = "",
+    ) => `import { addTaskAtStart, addToScene, createArcRotateCamera, createEffectRenderTask, createEffectWrapper, createEngine, createRenderTargetTexture, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+export const CLEAR = ${clear};
+const SCENE_CLEAR = { r: 0.2, g: 0.3, b: 0.4, a: 1 };
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.clearColor = SCENE_CLEAR;${extra}
+    const { rt } = createRenderTargetTexture(engine, { lbl: "rtt", format: "rgba8unorm", samples: 1, size: { width: 64, height: 64 } });
+    const effect = createEffectWrapper(engine, {
+        name: "fill",
+        fragmentWGSL: "@fragment fn effectFragment(input:EffectVertexOutput)->@location(0) vec4<f32>{return vec4<f32>(0.0,1.0,0.0,1.0);}",
+    });
+    addTaskAtStart(scene, createEffectRenderTask({ name: "fill", effect, target: rt, clear: true, clearColor: CLEAR }, engine, scene));
+    addToScene(scene, createSphere(engine));
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (clear: string, extra?: string) =>
+        compileIrSource(source(clear, extra), {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "effect-clear.ts",
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const { cpp } = compile("{ r: 0.82, g: 0.8, b: 0.86, a: 1 }");
+    for (const channel of ["r", "g", "b", "a"])
+        assert.match(
+            cpp,
+            new RegExp(`bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`),
+        );
+    // A literal local stored whole to an engine property never read back.
+    assert.match(cpp, /\.clear_color = bbl::Color4\{0\.2f, 0\.3f, 0\.4f, 1\.0f\};/);
+    assert.throws(
+        () => compile("{ r: 0.82, g: 0.8 }"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "An effect render task's clear colour generation does not know is not reached yet.",
+    );
+    // A program reading the property back may write through it.
+    assert.throws(
+        () =>
+            compile(
+                "{ r: 0.82, g: 0.8, b: 0.86, a: 1 }",
+                "\n    scene.clearColor.r = 0.5;",
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "clearColor takes an { r, g, b, a } colour generation knows here.",
+    );
+});
+
+test("spells a sprite's uv offset and a scene disposal callback", () => {
+    const source = `import { addSprite2DIndex, createEngine, createSceneContext, createSprite2DLayer, createSpriteRenderer, disposeSpriteRenderer, loadSpriteAtlas, onSceneDispose, registerScene, registerSpriteRenderer, setSprite2DUvOffset, startEngine } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+const OFFSETS: readonly (readonly [number, number])[] = [[0.25, 0], [0.5, 0.125]];
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await registerScene(scene);
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+    });
+    const layer = createSprite2DLayer(atlas, { capacity: 4, depth: "none" });
+    for (let index = 0; index < 2; index++) {
+        addSprite2DIndex(layer, { positionPx: [10 + index * 20, 10], sizePx: [16, 16], frame: 0 });
+        const offset = OFFSETS[index]!;
+        setSprite2DUvOffset(layer, index, [offset[0], offset[1]]);
+    }
+    const renderer = createSpriteRenderer(engine, { layers: [layer] });
+    registerSpriteRenderer(renderer);
+    onSceneDispose(scene, () => disposeSpriteRenderer(renderer));
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: resolve(
+            "corpus/babylon-lite/lab/lite/src/lite",
+            "sprite-uv.ts",
+        ),
+        publicUrl: pinnedLabPublicUrl(),
+    });
+    assert.match(
+        cpp,
+        /bbl::set_sprite_2d_uv_offset\(\w+, \w+, [^;]*bbl::Vec2\{static_cast<float>\([^;]*\), static_cast<float>\(/,
+    );
+    assert.match(cpp, /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(/);
+    assert.match(cpp, /bbl::dispose_sprite_renderer\(/);
+    assert.ok(manifest.features.includes("sprite:uv-scroll"));
+});
+
+test("spells an orthographic camera's bounds and its live half height", () => {
+    const source = (
+        bounds: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableOrthographicCamera, registerScene, startEngine } from "babylon-lite";
+const HALF = 6;
+function plane(width: number): number | null {
+    return width > 2 ? 1 : null;
+}
+function half(width: number): number | undefined {
+    return width > 2 ? 1 : undefined;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 30, { x: 0, y: 0, z: 0 });
+    const ortho = enableOrthographicCamera(camera, ${bounds});
+    scene.camera = camera;
+    ortho.halfHeight = canvas.width / 100;
+    addToScene(scene, createBox(engine, 2));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (bounds: string) =>
+        compileIrSource(source(bounds), {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "ortho.ts",
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const { cpp, manifest } = compile("{ halfHeight: HALF, left: -4, top: null }");
+    assert.match(
+        cpp,
+        /bbl::enable_orthographic_camera\(\w+, \w+, [^,]*HALF[^,]*, std::optional<double>\(+-4\.0\)+, std::nullopt, std::nullopt, std::nullopt\)/,
+    );
+    assert.match(cpp, /\.ortho_half_height = /);
+    assert.ok(manifest.features.includes("camera:orthographic"));
+    assert.throws(
+        () => compile("{ left: plane(canvas.width) }"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "An orthographic plane generation does not know as a number or null is not reached yet.",
+    );
+    assert.throws(
+        () => compile("{ halfHeight: half(canvas.width) }"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "An orthographic half height that may be undefined is not reached yet.",
+    );
+});
+
+test("packages a DDS environment and its BRDF table as the entry compiler does", () => {
+    const source = (
+        options: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, loadDdsEnvironment, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await loadDdsEnvironment(scene, "https://playground.babylonjs.com/textures/environment.dds", ${options});
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (options: string) =>
+        compileIrSource(source(options), {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "dds.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const { cpp, manifest } = compile(
+        '{ brdfUrl: "/brdf-lut.png", skipSkybox: true, skipGround: true }',
+    );
+    assert.match(
+        cpp,
+        /bbl::load_dds_environment\(\w+, bbl::DdsEnvironmentOptions\{bbl::asset_path\("[^"]+"\), bbl::asset_path\("[^"]+"\)\}\)/,
+    );
+    for (const feature of ["environment:ibl", "environment:dds"])
+        assert.ok(manifest.features.includes(feature), feature);
+    assert.throws(
+        () => compile('{ brdfUrl: "/brdf-lut.png", skyboxSize: 100 }'),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "loadDdsEnvironment's skyboxSize is not an option it takes so.",
+    );
+});
+
+test("packages an HDR environment as the entry compiler does, and refuses what it refuses", () => {
+    const source = (
+        options: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, loadHdrEnvironment, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await loadHdrEnvironment(scene, "https://playground.babylonjs.com/textures/room.hdr", ${options});
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (options: string) =>
+        compileIrSource(source(options), {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "hdr.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const { cpp, manifest } = compile(
+        "{ faceSize: 512, useCubemapSkybox: true, skipGround: true, skyboxSize: 400, skyboxPosition: [0, -40, 0] }",
+    );
+    assert.match(
+        cpp,
+        /bbl::load_hdr_environment\(\w+, bbl::HdrEnvironmentOptions\{bbl::asset_path\("[^"]+"\), bbl::asset_path\("[^"]+"\), true, 400\.0, bbl::Vec3d\{0\.0, -40\.0, 0\.0\}\}\)/,
+    );
+    for (const feature of [
+        "environment:ibl",
+        "environment:hdr",
+        "background:skybox",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+    for (const [options, refusal] of [
+        [
+            "{ faceSize: 300, skipGround: true }",
+            "HDR faceSize must be a power of two no larger than 2048.",
+        ],
+        [
+            "{ useCubemapSkybox: true, skipGround: true, skyboxSize: 400 }",
+            "Reached HDR cubemap skyboxes require explicit skyboxSize and skyboxPosition.",
+        ],
+        [
+            "{ faceSize: 512 }",
+            "Reached HDR environment lowering currently requires skipGround: true.",
+        ],
+    ] as const)
+        assert.throws(
+            () => compile(options),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === refusal,
+            options,
+        );
+});
+
 test("knows a set-only map's value at a key generation knows", () => {
     const source = (
         extra: string,
@@ -3302,6 +3556,295 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
+test("registers a GPU uncapturederror listener on the engine's device, its event the record the program reads", () => {
+    const source = (
+        event: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    engine._device.addEventListener("${event}", (event) => {
+        canvas.dataset.gpuError = (event as GPUUncapturedErrorEvent).error.message;
+    });
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine, 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (event: string) =>
+        compileIrSource(source(event), { fileName: "gpu-error.ts" });
+    const { cpp, manifest } = compile("uncapturederror");
+    assert.match(
+        cpp,
+        /bbl::add_gpu_error_listener\([^;]*bbl::gpu_device_identity\(\w+\)[^;]*, bbl::ir::event_callback<std::string>\(/,
+    );
+    assert.match(
+        cpp,
+        /\[\]\(const std::string& message\) \{ return bbl::ir::gpu_error_event\(message\); \}/,
+    );
+    assert.doesNotMatch(cpp, /call_method\([^;]*"addEventListener"/);
+    assert.ok(manifest.features.includes("engine:device-recovery"));
+    assert.throws(
+        () => compile("lost"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail === "Only GPU uncapturederror listeners are represented.",
+    );
+});
+
+test("reads a mesh's transform vector held in a local as the mesh's own, where nothing can change which mesh", () => {
+    const source = (
+        body: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+function nudge(boxes: Mesh[]): void {
+    boxes.length = boxes.length;
+}
+function keep(value: unknown): void {
+    console.log(value);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const boxes: Mesh[] = [];
+    for (let i = 0; i < 2; i++) {
+        const box = createBox(engine, 1);
+        addToScene(scene, box);
+        boxes.push(box);
+    }
+    onBeforeRender(scene, () => {
+        for (let i = 0; i < boxes.length; i++) {
+            const p = boxes[i]!.position;${body}
+        }
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (body: string) =>
+        compileIrSource(source(body), { fileName: "transform-alias.ts" });
+    const { cpp } = compile("\n            p.set(p.x + 0.01, 0, p.z);");
+    assert.match(
+        cpp,
+        /bbl::handle_at\([^;]*\.meshes, [^;]*element\([^;]*\)\)\.position = bbl::Vec3d\{[^;]*\.position\.x\)/,
+    );
+    const refusal =
+        /The engine property position of a mesh is not spelled yet\./;
+    for (const body of [
+        "\n            nudge(boxes);\n            p.x = 1;",
+        "\n            boxes[0] = boxes[1]!;\n            p.x = 1;",
+        "\n            keep(p);",
+    ])
+        assert.throws(
+            () => compile(body),
+            (error: unknown) =>
+                error instanceof CompileError && refusal.test(error.detail),
+            body,
+        );
+});
+
+test("spells a light's vector component and a mesh's bound overrides as the entry compiler does", () => {
+    const source = (
+        extra: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createPointLight, createSceneContext, createSphere, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine, { diameter: 0.1 });
+    sphere.boundMin = [0, 0.02 - 0.0025, -0.2];
+    sphere.boundMax = [0, 0.0225, -0.1975];
+    addToScene(scene, sphere);
+    const light = createPointLight([0, 0.02, -0.2], 0.5);
+    addToScene(scene, light);
+    let angle = 0;
+    onBeforeRender(scene, () => {
+        angle += 0.01;
+        light.position.x = Math.sin(angle);${extra}
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (extra = "") =>
+        compileIrSource(source(extra), { fileName: "light-bounds.ts" });
+    const { cpp, manifest } = compile();
+    assert.match(
+        cpp,
+        /bbl::set_light_position_component\([^;]*, 0u, static_cast<float>\([^;]*\)\);/,
+    );
+    assert.match(
+        cpp,
+        /\.bounds_min_override = bbl::Vec3\{0\.0f, 0\.0175f, -0\.2f\}; [^;]*\.has_bounds_min_override = true;/,
+    );
+    assert.match(cpp, /\.has_bounds_max_override = true;/);
+    assert.ok(manifest.features.includes("light:parameters"));
+    assert.throws(
+        () => compile("\n        light.position.z += 0.1;"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A compound store to a light vector component is not spelled yet.",
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("").replace(
+                    "sphere.boundMax = [0, 0.0225, -0.1975];",
+                    "const top: [number, number, number] = [0, canvas.width, 0];\n    sphere.boundMax = top;\n    top[1] = 2;",
+                ),
+                { fileName: "light-bounds.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A mesh's boundMax other than an array literal or a value generation knows is not spelled yet.",
+    );
+});
+
+test("builds the pinned matrix factories' fresh Float32Arrays as program values", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, composeMat4, createArcRotateCamera, createBox, createEngine, createIdentityMat4, createSceneContext, createTranslationMat4, registerScene, setThinInstances, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    const matrices = new Float32Array(16 * 3);
+    matrices.set(createTranslationMat4(-2, 2, 0), 0);
+    matrices.set(createIdentityMat4(), 16);
+    matrices.set(composeMat4(2, 1, 0, 0, 0, 0, 1, -1, 1, 1), 32);
+    setThinInstances(box, matrices, 3);
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "mat4-factories.ts" },
+    );
+    for (const pattern of [
+        /bbl::ir::typed_value\(bbl::upstream::create_translation_mat4\(-2\.0, 2\.0, 0\.0\)\)/,
+        /bbl::ir::typed_value\(bbl::upstream::create_identity_mat4\(\)\)/,
+        /bbl::ir::typed_value\(bbl::upstream::compose_mat4\(2\.0, 1\.0, 0\.0, 0\.0, 0\.0, 0\.0, 1\.0, -1\.0, 1\.0, 1\.0\)\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("math:mat4-create"));
+});
+
+test("spells a physics constraint's options and limits as the entry compiler does", () => {
+    const source = (
+        options: string,
+        limits = "",
+    ) => `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsConstraint, createSceneContext, PhysicsConstraintAxis, PhysicsConstraintType, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
+function join(slider: boolean, world: ReturnType<typeof createHavokWorld>, a: ReturnType<typeof createPhysicsAggregate>, b: ReturnType<typeof createPhysicsAggregate>): void {
+    createPhysicsConstraint(world, a.body, b.body, slider ? PhysicsConstraintType.SLIDER : PhysicsConstraintType.PRISMATIC, ${options}${limits});
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const first = createBox(engine, 1);
+    const second = createBox(engine, 1);
+    addToScene(scene, first);
+    addToScene(scene, second);
+    const a = createPhysicsAggregate(world, first, PhysicsShapeType.BOX, { mass: 0, extents: { x: 1, y: 1, z: 1 } });
+    const b = createPhysicsAggregate(world, second, PhysicsShapeType.BOX, { mass: 1, extents: { x: 1, y: 1, z: 1 } });
+    join(true, world, a, b);
+    join(false, world, a, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (options: string, limits?: string) =>
+        compileIrSource(source(options, limits), {
+            fileName: "physics-constraint.ts",
+        });
+    const { cpp, manifest } = compile(
+        "{ pivotA: { x: 0, y: 0, z: -0.2 }, axisA: { x: 0, y: 1, z: 0 }, maxDistance: 2 }",
+        ", [{ axis: PhysicsConstraintAxis.LINEAR_DISTANCE, minLimit: 1, maxLimit: 2 }]",
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::create_physics_constraint\([^;]*bbl::upstream::PhysicsConstraintOptions\{\.pivot_a = bbl::js::Nullable<bbl::Vec3d>\{bbl::Vec3d\{[^}]*\}\}, \.axis_a = [^;]*\.max_distance = bbl::js::Nullable<double>\{[^}]*\}\}, \{\{[^}]*\}\}\)/,
+    );
+    assert.ok(manifest.features.includes("physics:constraints"));
+    for (const [options, limits, refusal] of [
+        ["{ pivotA: { x: 0, y: 0, z: 0 }, stiffness: 1 }", "", "Constraint options support anchor vectors, maximum distance and collision."],
+        [
+            "{}",
+            ", [{ axis: PhysicsConstraintAxis.LINEAR_DISTANCE, minLimit: 1, maxLimit: 2, stiffness: 3 }]",
+            "Constraint limits require both bounds; stiffness and damping are not represented.",
+        ],
+        [
+            "{}",
+            ", [{ axis: PhysicsConstraintAxis.LINEAR_DISTANCE, minLimit: 1 }]",
+            "Constraint limits require an axis, minLimit and maxLimit.",
+        ],
+    ] as const)
+        assert.throws(
+            () => compile(options, limits),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === refusal,
+            options + limits,
+        );
+});
+
+test("spells a physics aggregate's run-time option lanes and body setters as numbers, never boxed values", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, PhysicsMotionType, PhysicsPrestepType, PhysicsShapeType, registerScene, setPhysicsBodyMotionType, setPhysicsBodyPrestepType, setPhysicsBodyPreStep, startEngine } from "babylon-lite";
+import type { Mesh, PhysicsWorld } from "babylon-lite";
+const MOTIONS = [PhysicsMotionType.STATIC, PhysicsMotionType.DYNAMIC];
+const PRESTEPS = [PhysicsPrestepType.TELEPORT, PhysicsPrestepType.ACTION];
+function aggregate(world: PhysicsWorld, mesh: Mesh, mass: number): void {
+    const created = createPhysicsAggregate(world, mesh, PhysicsShapeType.BOX, { mass, restitution: mass / 2, extents: { x: mesh.scaling.x, y: mesh.scaling.y, z: mesh.scaling.z } });
+    setPhysicsBodyMotionType(world, created.body, MOTIONS[mass]!);
+    setPhysicsBodyPrestepType(created.body, PRESTEPS[mass]!);
+    setPhysicsBodyPreStep(created.body, mass > 0);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const box = createBox(engine, 1);
+    box.scaling.set(2, 0.5, 2);
+    addToScene(scene, box);
+    aggregate(world, box, 1);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "aggregate-lanes.ts" },
+    );
+    assert.match(cpp, /bbl::upstream::create_physics_aggregate\(/);
+    assert.doesNotMatch(cpp, /bbl::Vec3d\{bbl::ir::box\(/);
+    assert.doesNotMatch(cpp, /Nullable<double>\{bbl::ir::box\(/);
+    for (const enumName of ["PhysicsMotionType", "PhysicsPrestepType"])
+        assert.match(
+            cpp,
+            new RegExp(`static_cast<bbl::upstream::${enumName}>\\(bbl::ir::unbox<double>\\(`),
+        );
+});
+
 test("reaches a physics collision handler through the runtime's event callback", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
@@ -4548,7 +5091,7 @@ main().catch(console.error);
     assert.equal(callbacks.length, 2, cpp);
 });
 
-test("spells a mesh's visibility, and walks a scene disposal callback for emission to spell", () => {
+test("spells a mesh's visibility, and a scene disposal callback", () => {
     const program = (
         dispose: string,
     ) => `import { createEngine, createSceneContext, createSphere, addToScene, setSubtreeVisible, onSceneDispose, registerScene, startEngine } from "babylon-lite";
@@ -4569,19 +5112,17 @@ main().catch(console.error);
         fileName: "subtree-visible.ts",
     });
     assert.ok(cpp.includes("bbl::set_mesh_visible("), cpp);
-    assert.throws(
-        () =>
-            compileIrSource(
-                program(
-                    "onSceneDispose(scene, () => setSubtreeVisible(sphere, false));",
-                ),
-                {
-                    fileName: "scene-dispose.ts",
-                },
-            ),
-        (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail === "A callback is not spelled yet.",
+    const disposed = compileIrSource(
+        program(
+            "onSceneDispose(scene, () => setSubtreeVisible(sphere, false));",
+        ),
+        {
+            fileName: "scene-dispose.ts",
+        },
+    ).cpp;
+    assert.match(
+        disposed,
+        /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(/,
     );
 });
 
