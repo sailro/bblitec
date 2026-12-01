@@ -1252,10 +1252,11 @@ function compileSetParent(
         );
         return {
             kind: "void",
-            cpp:
-                `bbl::set_asset_root_parent(` +
-                `${context.requireEngine(child, call)}, ${child.cpp}, ` +
-                `${parent.cpp})`,
+            cpp: SET_PARENT.assetRoot(
+                context.requireEngine(child, call),
+                child.cpp,
+                parent.cpp,
+            ),
         };
     }
     return {

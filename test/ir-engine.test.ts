@@ -3494,6 +3494,62 @@ await startEngine(engine);
     assert.match(cpp, /\.position = bbl::Vec3d\{0\.0, /);
 });
 
+test("reparents a container's root or a scene node the run finds under a transform node, a moved root's later write refused", () => {
+    const source = (after: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createTransformNode, loadGltf, registerScene, setParent, startEngine } from "babylon-lite";
+import type { SceneNode } from "babylon-lite";
+function findNode(root: SceneNode, name: string): SceneNode | undefined {
+    if (root.name === name) return root;
+    for (const child of root.children) {
+        const hit = findNode(child, name);
+        if (hit) return hit;
+    }
+    return undefined;
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const first = await loadGltf(engine, "https://example.com/model.gltf");
+const second = await loadGltf(engine, "https://example.com/model.gltf");
+const firstRoot = first.entities[0] as SceneNode;
+const secondRoot = second.entities[0] as SceneNode;
+setParent(firstRoot, createTransformNode("parent"));
+secondRoot.position.set(1, 2, 3);
+${after}
+addToScene(scene, first);
+addToScene(scene, second);
+await registerScene(scene);
+await startEngine(engine);
+`;
+    const options = {
+        fileName: "reparent.ts",
+        readAssetBytes: () =>
+            new TextEncoder().encode(
+                JSON.stringify({
+                    asset: { version: "2.0" },
+                    scenes: [{ nodes: [0] }],
+                    nodes: [{ name: "root", children: [1] }, { name: "inner" }],
+                }),
+            ),
+    };
+    // The second load's root is its own: its write stays.
+    const { cpp } = compileIrSource(
+        source(`setParent(findNode(secondRoot, "inner")!, createTransformNode("puller"));`),
+        options,
+    );
+    assert.match(cpp, /std::visit\(\[&\]\(const auto& node\) \{ using Node = std::decay_t<decltype\(node\)>; if constexpr \(std::is_same_v<Node, bbl::AssetHandle>\) bbl::set_asset_root_parent\(/);
+    // A write through the moved root, or through any root once a node the
+    // run picks moved, follows a stale hierarchy (the entry compiler's rule).
+    for (const after of [
+        "firstRoot.position.set(0, 1, 0);",
+        `setParent(findNode(secondRoot, "inner")!, createTransformNode("puller"));
+secondRoot.position.x = 2;`,
+    ])
+        assert.throws(
+            () => compileIrSource(source(after), options),
+            /Writing an imported root after setParent is not lowered/,
+        );
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,

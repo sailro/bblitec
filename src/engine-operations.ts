@@ -421,15 +421,23 @@ function orthographicBoundsFromBag(bounds: SpelledField): string {
 /**
  * `setParent(child, parent)` as both pipelines spell it: a transform node
  * under another or none, a mesh under a mesh, a transform node or none (no
- * parent the handle's null state). An imported root's arm is the entry
- * compiler's own (`set_asset_root_parent`).
+ * parent the handle's null state), an imported root under a transform
+ * node; a scene node only the run knows the kind of, under a transform
+ * node, by the arm of what it is.
  */
 export const SET_PARENT = {
     feature: "mesh:parenting",
+    /** A write through an imported root after `setParent` moved its hierarchy. */
+    staleRootRefusal:
+        "Writing an imported root after setParent is not lowered; the hierarchy now follows its new TransformNode parent.",
     transformNode: (engine: string, child: string, parent?: string): string =>
         `bbl::reparent_transform_node(${engine}, ${child}, ${parent ?? `${engineObjectCppType("transform-node")}{}`})`,
     mesh: (engine: string, child: string, parent?: string): string =>
         `bbl::set_mesh_parent(${engine}, ${child}, ${parent ?? `${engineObjectCppType("mesh")}{}`})`,
+    assetRoot: (engine: string, child: string, parent: string): string =>
+        `bbl::set_asset_root_parent(${engine}, ${child}, ${parent})`,
+    sceneNode: (engine: string, child: string, parent: string): string =>
+        `std::visit([&](const auto& node) { using Node = std::decay_t<decltype(node)>; if constexpr (std::is_same_v<Node, bbl::AssetHandle>) ${SET_PARENT.assetRoot(engine, "node", parent)}; else if constexpr (std::is_same_v<Node, bbl::MeshHandle>) ${SET_PARENT.mesh(engine, "node", parent)}; else ${SET_PARENT.transformNode(engine, "node", parent)}; }, ${child})`,
     /** The IR's call, by the operands' engine objects. */
     operands: (
         engine: string,
@@ -447,6 +455,13 @@ export const SET_PARENT = {
                     "a transform node's parent is a transform node or null.",
                 );
             return SET_PARENT.transformNode(engine, child.cpp, parentCpp);
+        }
+        if (child.handle === "scene-node") {
+            if (parent.handle !== "transform-node" || parentCpp === undefined)
+                return parent.fail(
+                    "a scene node's parent the run picks the arm of is a transform node.",
+                );
+            return SET_PARENT.sceneNode(engine, child.cpp, parentCpp);
         }
         if (child.handle !== "mesh")
             return child.fail(

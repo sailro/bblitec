@@ -172,6 +172,7 @@ import {
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
     PARENT_STORE,
+    SET_PARENT,
     CHILD_PUSH,
     SCENE_REMOVAL,
     SCENE_SKELETON,
@@ -865,10 +866,11 @@ type Reached =
           readonly set: number;
           readonly system: number;
       }
-    /** A glTF container's `entities`, and one of them, by its container's asset. */
+    /** A glTF container's `entities`, and one of them, by its container's asset and load (`container`). */
     | {
           readonly kind: "asset-entities" | "asset-entity";
           readonly asset?: CompileAsset;
+          readonly container?: number;
       }
     /** A font `loadFont` loaded at generation (`loadTextFont`). */
     | {
@@ -4137,6 +4139,20 @@ function reachOnce(
             }
             // A body enum argument, a value of its pinned enum, narrows at
             // the generated enum boundary; a body binds to a scene node.
+            // A scene node `setParent` moves that may be an imported root:
+            // later writes through that root are stale (`assetRootWrite`).
+            case "setParent": {
+                const node = argument(call, 0);
+                if (node && !sceneNodeKind(node)) {
+                    if (atRunTime)
+                        return refuse(
+                            call.node,
+                            "A setParent of a scene node that may be an imported root, out of run order, is not reached yet: the writes through the root it makes stale are run order's.",
+                        );
+                    reparentRoot(args[0]);
+                }
+                return undefined;
+            }
             case "createPhysicsBody":
             case "setPhysicsBodyMotionType":
             case "setPhysicsBodyPrestepType": {
@@ -6724,6 +6740,9 @@ function reachOnce(
                   ? {
                         kind: "asset-entities",
                         ...(owner.asset ? { asset: owner.asset } : {}),
+                        ...(owner.container === undefined
+                            ? {}
+                            : { container: owner.container }),
                     }
                   : owner?.kind === "particle-set" && name === "systems"
                     ? { kind: "particle-systems", set: owner.set }
@@ -6796,6 +6815,77 @@ function reachOnce(
         return owner && read.kind === "property"
             ? helperHandleRead(owner, read.name, "", "")?.handle
             : undefined;
+    };
+    /**
+     * The imported roots `setParent` moved in run order, by asset and
+     * container, or every one (`undefined` in the set) where it moved a
+     * scene node only the run knows: a later write through one is stale
+     * (`SET_PARENT.staleRootRefusal`, the entry compiler's rule).
+     */
+    const reparentedRoots = new Map<
+        CompileAsset | undefined,
+        Set<number | undefined>
+    >();
+    let everyRootReparented = false;
+    /** Whether the program calls `setParent` on a scene node that may be an imported root. */
+    let rootReparenting: boolean | undefined;
+    const reparentsRoots = (): boolean =>
+        (rootReparenting ??= program.functions.some((fn) => {
+            let moves = false;
+            walkFunction(fn, (each) => {
+                const child =
+                    engineCallName(each) === "setParent"
+                        ? argument(each, 0)
+                        : undefined;
+                if (child && !sceneNodeKind(child)) moves = true;
+            });
+            return moves;
+        }));
+    /** Records an imported root's move by `setParent` (`reparentedRoots`). */
+    const reparentRoot = (child: Reached | undefined): void => {
+        if (child?.kind !== "asset-entity") {
+            everyRootReparented = true;
+            return;
+        }
+        reparentedRoots.set(
+            child.asset,
+            (reparentedRoots.get(child.asset) ?? new Set()).add(
+                child.container,
+            ),
+        );
+    };
+    /**
+     * A write of a scene node's transform lane through an imported root:
+     * refused after `setParent` moved it in run order, and, out of run
+     * order, in a program that moves one.
+     */
+    const assetRootWrite = (value: IrExpression, ordered: boolean): void => {
+        const lane = (place: IrExpression): IrExpression | undefined => {
+            const read = unview(place);
+            return read.kind === "property" &&
+                sceneNodeTransformDescriptor(read.name)
+                ? read.object
+                : undefined;
+        };
+        const node =
+            value.kind === "call" && value.callee.kind === "method"
+                ? lane(value.callee.receiver)
+                : (value.kind === "assign" || value.kind === "update") &&
+                    value.target.kind === "property"
+                  ? (lane(value.target.object) ??
+                    (sceneNodeTransformDescriptor(value.target.name)
+                        ? value.target.object
+                        : undefined))
+                  : undefined;
+        const root = node && boundValue(node);
+        if (root?.kind !== "asset-entity") return;
+        if (
+            ordered
+                ? everyRootReparented ||
+                  reparentedRoots.get(root.asset)?.has(root.container) === true
+                : reparentsRoots()
+        )
+            refuse(value.node, SET_PARENT.staleRootRefusal);
     };
     const reachMemberFeature = (value: IrExpression): void => {
         // A mesh's boolean record field (`meshRecordField`).
@@ -7627,6 +7717,7 @@ function reachOnce(
                     );
                 const name = engineCallName(value);
                 reachMemberFeature(value);
+                assetRootWrite(value, true);
                 // A push onto a local array: what it pushes, as this walk
                 // reaches it (`pushedElementOf`).
                 const pushed = name === undefined ? pushCall(value) : undefined;
@@ -7892,6 +7983,7 @@ function reachOnce(
             }
             case "assign": {
                 reachMemberFeature(value);
+                assetRootWrite(value, true);
                 if (
                     ts.isBinaryExpression(value.node) &&
                     frameGraphTransmissionStore(
@@ -9112,6 +9204,7 @@ function reachOnce(
         const visit = (value: IrExpression): void => {
             if (writesCameraType(value)) unorderedCameraWrite(value.node);
             reachMemberFeature(value);
+            assetRootWrite(value, false);
             if (value.kind === "property" && value.name === "entities")
                 for (const owner of entityOwners(value.object))
                     entitiesList(owner, value);
