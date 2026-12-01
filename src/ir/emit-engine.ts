@@ -850,12 +850,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         },
         write: (object, name, value, node, operator) => {
             // A render target's texture's sampler (`renderTextureSamplerCpp`),
-            // the texture's target checked at run time.
+            // the texture's target found, and checked, at run time.
             if (object.handle === "texture" && name === "sampler")
                 return operator === undefined
                     ? renderTextureSamplerCpp(
                           options.engine,
-                          `bbl::ir::render_texture_of(${object.cpp})`,
+                          object.cpp,
                           spellArgument(
                               { kind: "handle", handle: "gpu-sampler" },
                               value,

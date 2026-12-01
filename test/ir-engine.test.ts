@@ -3811,7 +3811,7 @@ await startEngine(engine);
     // set on the render target the texture keeps (`renderTextureSamplerCpp`).
     assert.match(
         cpp,
-        /bbl::set_render_texture_sampler\(\w+, bbl::ir::render_texture_of\([^\n]*\.mag_filter = std::string\("nearest"\), \.min_filter = std::string\("nearest"\)/,
+        /bbl::set_render_texture_sampler\(\w+, bbl::StoredTexture\{[^\n]*\.mag_filter = std::string\("nearest"\), \.min_filter = std::string\("nearest"\)/,
     );
 });
 
