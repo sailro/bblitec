@@ -124,6 +124,7 @@ import {
     type SpelledField,
     RENDER_TASK_TRANSMISSION,
     SURFACE_SCENE_REGISTRATION,
+    DEFAULT_RENDER_TASK_READ,
 } from "../engine-operations.js";
 import {
     engineCallName,
@@ -224,6 +225,7 @@ import {
 } from "../physics-shape-parameters.js";
 import {
     DDS_ENVIRONMENT_BACKGROUND_OPTIONS,
+    DDS_ENVIRONMENT_OPTION_NAMES,
     ENVIRONMENT_OPTION_NAMES,
     HDR_ENVIRONMENT_OPTION_NAMES,
     NO_HDR_ENVIRONMENT_OPTIONS,
@@ -1199,6 +1201,15 @@ export function engineReach(
     /** Whether a property read may run a getter's code (`definesAccessors`). */
     const accessorReads = definesAccessors(program);
     let scenes = 0;
+    /** A scene the program creates (`createSceneContext`, `createOverlayScene`). */
+    const newScene = (): Reached => ({
+        kind: "scene",
+        value: {
+            kind: "scene",
+            cpp: `scene${scenes++}`,
+            sceneTopologyState: { lights: [] },
+        },
+    });
     /** What `executedModuleReference` reads: the program's symbols and its file. */
     const moduleReferences: ExecutedModuleReferenceContext = {
         symbols: new CompilerSymbols(checker),
@@ -2157,15 +2168,25 @@ export function engineReach(
                         samples,
                     );
                 });
-                return {
-                    kind: "scene",
-                    value: {
-                        kind: "scene",
-                        cpp: `scene${scenes++}`,
-                        sceneTopologyState: { lights: [] },
-                    },
-                };
+                return newScene();
             }
+            // An overlay is a scene of its own, drawing over its base.
+            case "createOverlayScene":
+                return newScene();
+            // Its promise settles on an application realm's loop, as the
+            // entry compiler's; the snapshot it holds is not represented.
+            case "setRenderTaskGpuTimingEnabled":
+                if (!facts.realm)
+                    refuse(
+                        call.node,
+                        "setRenderTaskGpuTimingEnabled outside an application realm is not reached.",
+                    );
+                if (!discardedCalls.has(call))
+                    refuse(
+                        call.node,
+                        "The GPU timing snapshot setRenderTaskGpuTimingEnabled resolves to, read, is not reached yet.",
+                    );
+                return undefined;
             case "createArcRotateCamera":
             case "createFreeCamera":
             case "createDefaultCamera":
@@ -5393,6 +5414,9 @@ export function engineReach(
                 (helperHandleRead(owner, value.name, "", "") ??
                     helperDataRead(owner, value.name, "", ""));
             if (helper?.feature) reachFeature(helper.feature, value.node);
+            if (owner === "scene" && value.name === "defaultRenderTask")
+                for (const feature of DEFAULT_RENDER_TASK_READ.features)
+                    reachFeature(feature, value.node);
         } else if (
             value.kind === "call" &&
             value.callee.kind === "method" &&
@@ -7184,6 +7208,8 @@ export function engineReach(
     // each program function's callers.
     const callers = new Map<IrFunction, IrFunction[]>();
     const callSites = new Map<IrFunction, IrExpression[]>();
+    /** The calls whose results nothing reads: a statement's, or its await's. */
+    const discardedCalls = new Set<IrExpression>();
     const referenced = new Set<IrFunction>();
     const localReads = new Map<IrLocal, number>();
     const calleeReads = new Map<IrLocal, IrExpression[]>();
@@ -7249,6 +7275,12 @@ export function engineReach(
                     reachFeature(feature, expression.node);
             },
             (statement) => {
+                if (statement.kind === "expression") {
+                    const value = unview(statement.value);
+                    discardedCalls.add(
+                        value.kind === "await" ? unview(value.value) : value,
+                    );
+                }
                 const initializer =
                     statement.kind === "declare" && statement.initializer
                         ? unview(statement.initializer)
@@ -9724,10 +9756,10 @@ function ddsEnvironmentBrdfUrl(
         );
     for (const [name, field] of Object.entries(known))
         if (
-            name === "brdfUrl"
+            !DDS_ENVIRONMENT_OPTION_NAMES.includes(name) ||
+            (name === "brdfUrl"
                 ? typeof field !== "string"
-                : !["skipSkybox", "skipGround"].includes(name) ||
-                  typeof field !== "boolean"
+                : typeof field !== "boolean")
         )
             refuse(
                 site,

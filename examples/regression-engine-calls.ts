@@ -9,6 +9,8 @@
 //   * A shader stage composed from a module constant generation runs: a
 //     lane-table sum and a builder taking a callback.
 //   * A glTF loaded from a packaged fetch carrying a cache mode.
+//   * A frame yield after startEngine with no canvas ready gate: the rest of
+//     the entry runs a frame later on the plain engine loop.
 
 import {
     addToScene,
@@ -101,6 +103,7 @@ async function main(): Promise<void> {
         if (frames === 2) invalidateRenderBundles(engine);
     });
     await startEngine(engine);
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
 }
 
 main().catch(console.error);

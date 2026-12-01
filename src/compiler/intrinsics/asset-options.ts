@@ -66,6 +66,13 @@ export const ENVIRONMENT_OPTION_NAMES: readonly string[] = [
     "skipGround",
 ];
 
+/** The options `loadDdsEnvironment` takes. */
+export const DDS_ENVIRONMENT_OPTION_NAMES: readonly string[] = [
+    "brdfUrl",
+    "skipSkybox",
+    "skipGround",
+];
+
 export function compileEnvironmentOptions(
     context: AssetOptionContext,
     expression: ts.Expression,
@@ -202,7 +209,7 @@ export function compileDdsEnvironmentOptions(
     validateObjectProperties(
         context,
         object,
-        ["brdfUrl", "skipSkybox", "skipGround"],
+        DDS_ENVIRONMENT_OPTION_NAMES,
         "DDS environment options support brdfUrl, skipSkybox, and skipGround.",
     );
     const brdfUrl = context.objectProperty(object, "brdfUrl");
