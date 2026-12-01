@@ -44,12 +44,16 @@ struct NavCrowdState;
 struct NavigationHandle {
     std::uint32_t value = 0;
     std::shared_ptr<NavigationPluginState> ownership;
+    /** One plugin is one handle: a program's dynamic value compares it by identity. */
+    friend bool operator==(const NavigationHandle&, const NavigationHandle&) = default;
 };
 
 /** One crowd, built over a plugin's navmesh. */
 struct NavCrowdHandle {
     std::uint32_t value = 0;
     std::shared_ptr<NavCrowdState> ownership;
+    /** One crowd is one handle: a program's dynamic value compares it by identity. */
+    friend bool operator==(const NavCrowdHandle&, const NavCrowdHandle&) = default;
 };
 
 /** A world position as the wrapper's `Vec3` carries one: three floats. */
@@ -348,6 +352,11 @@ void navigation_create_tile_cache_nav_mesh(NavigationHandle plugin, const NavMes
 struct NavObstacleHandle {
     std::uint32_t value = 0;
     std::weak_ptr<NavigationMeshState> owner;
+    /** The same obstacle: its id in the same navmesh (a program's dynamic value compares it by identity). */
+    friend bool operator==(const NavObstacleHandle& left, const NavObstacleHandle& right) {
+        return left.value == right.value && !left.owner.owner_before(right.owner) &&
+               !right.owner.owner_before(left.owner);
+    }
 };
 
 /**

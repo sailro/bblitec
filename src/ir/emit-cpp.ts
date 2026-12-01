@@ -1098,6 +1098,7 @@ class ProgramEmitter {
                         : undefined;
                 },
                 renderTexture,
+                boxed: () => this.boxed(spelledValue(), expression.node),
                 numberList: (count) =>
                     `bbl::ir::tuple_numbers(${this.boxed(spelledValue(), expression.node)}, ${count})`,
                 // Read once per field; an operand whose read runs code is
@@ -1750,9 +1751,11 @@ class ProgramEmitter {
     }
 
     private truthy(operand: Spelled): string {
-        return operand.held === "boolean"
-            ? operand.cpp
-            : `bbl::ir::truthy(${operand.cpp})`;
+        if (operand.held === "boolean") return operand.cpp;
+        // An engine object is truthy, unless its handle names none (`box_engine`).
+        if (handleOf(operand.held))
+            return `bbl::ir::truthy(bbl::ir::box_engine<${this.heldType(operand.held)}>(${operand.cpp}))`;
+        return `bbl::ir::truthy(${operand.cpp})`;
     }
 
     /** Whether the value is null, undefined or either; an unboxed value is neither, still evaluated. */

@@ -10,7 +10,7 @@ import {
     validateObjectProperties,
     type ObjectValidationContext,
 } from "../option-helpers.js";
-import type { Feature, Value, ValueKind } from "../types.js";
+import type { Value } from "../types.js";
 import { handleCppType } from "../data-types.js";
 import type { IntrinsicCallContext } from "./context.js";
 import type { RetainedOptionsContext } from "./retained-options.js";
@@ -20,6 +20,17 @@ import {
     pointerDispatcherCpp,
 } from "../pointer-drag.js";
 import {
+    CAMERA_DEFERRAL_REFUSAL,
+    CAMERA_DEFERRALS,
+    pointerPredicateCpp,
+} from "../../engine-operations.js";
+import {
+    BOUNDING_BOX_GIZMO,
+    COMPOSITE_GIZMO_CPP,
+    COMPOSITE_GIZMOS,
+    compositeGizmoFeatures,
+    compositeGizmoOptionsRefusal,
+    type CompositeGizmoShape,
     EDIT_GIZMOS,
     editGizmoAttachCpp,
     editGizmoCpp,
@@ -27,6 +38,7 @@ import {
     type EditGizmoShape,
     type GizmoOption,
     gizmoOptionCpp,
+    gizmoPointerStateCpp,
     UTILITY_LAYER_FEATURES,
     utilityLayerCpp,
     utilityLayerRegistrationCpp,
@@ -192,28 +204,21 @@ function compileEditGizmo(
     });
 }
 
+/** `attachControl`'s deferral callbacks in `CAMERA_DEFERRALS` order, an absent one undefined. */
 export function compileCameraDeferralOptions(
     context: CameraDeferralContext,
     expression: ts.Expression,
-): Array<{ member: string; cpp: string }> {
+): (string | undefined)[] {
     const options = context.expectObjectLiteral(expression);
-    const fields = [
-        ["shouldHandlePointerDown", "should_handle_pointer_down"],
-        ["isExternalDragActive", "external_drag_active"],
-        ["isExternalPickPending", "external_pick_pending"],
-    ] as const;
     validateObjectProperties(
         context,
         options,
-        fields.map(([name]) => name),
-        "Unsupported camera-deferral option.",
+        CAMERA_DEFERRALS.map(({ name }) => name),
+        CAMERA_DEFERRAL_REFUSAL,
     );
-    return fields.flatMap(([source, member]) => {
-        const callback = context.objectProperty(options, source);
-        if (!callback) return [];
-        // The pin calls shouldHandlePointerDown with the press's PointerEvent
-        // (`onPointerDown`), the other two with nothing.
-        const takesEvent = source === "shouldHandlePointerDown";
+    return CAMERA_DEFERRALS.map(({ name, takesEvent }) => {
+        const callback = context.objectProperty(options, name);
+        if (!callback) return undefined;
         if (
             !ts.isArrowFunction(callback) ||
             callback.parameters.length > (takesEvent ? 1 : 0)
@@ -234,104 +239,13 @@ export function compileCameraDeferralOptions(
             parameters: takesEvent && callback.parameters.length ? [event] : [],
             result: { kind: "boolean" },
         });
-        return [
-            {
-                member,
-                cpp: !takesEvent
-                    ? predicate
-                    : callback.parameters.length
-                      ? `[predicate = ${predicate}](const bbl::PlatformMouseEvent& event) { return static_cast<bool>(predicate(bbl::js::EventRef<const bbl::PlatformMouseEvent>(event))); }`
-                      : `[predicate = ${predicate}](const bbl::PlatformMouseEvent&) { return static_cast<bool>(predicate()); }`,
-            },
-        ];
+        return !takesEvent
+            ? predicate
+            : callback.parameters.length
+              ? `[predicate = ${predicate}](const bbl::PlatformMouseEvent& event) { return static_cast<bool>(predicate(bbl::js::EventRef<const bbl::PlatformMouseEvent>(event))); }`
+              : pointerPredicateCpp(predicate);
     });
 }
-
-/**
- * One composite gizmo, as its three entry points need to see it.
- *
- * The pin declares all three in one module and builds each from the four
- * widgets above, so what differs between them is the option bag the
- * factory takes, which widgets its body reaches, and the value kind that
- * keeps one composite's setter from accepting another's handle.
- */
-interface CompositeGizmoShape {
-    factory: string;
-    attach: string;
-    dispose: string;
-    /** The pinned coordinate-mode fan-out, where the pin declares one. */
-    setLocal: string;
-    kind: ValueKind;
-    cppFactory: string;
-    feature: Feature;
-    /**
-     * The options the pinned factory defaults through a `??`, in the
-     * order the generated factory takes them. Each travels as the pin's
-     * own optional so the default stays in the generated body.
-     */
-    options: readonly { name: string; kind: "number" | "boolean" }[];
-    /** Every feature the pinned body's own factory calls reach. */
-    reached: readonly Feature[];
-}
-
-const compositeGizmos: readonly CompositeGizmoShape[] = [
-    {
-        factory: "createPositionGizmo",
-        attach: "attachPositionGizmoToNode",
-        dispose: "disposePositionGizmo",
-        setLocal: "setPositionGizmoLocalCoordinates",
-        kind: "position-gizmo",
-        cppFactory: "bbl::create_position_gizmo",
-        feature: "gizmo:position",
-        options: [
-            { name: "planarEnabled", kind: "boolean" },
-            { name: "thickness", kind: "number" },
-        ],
-        // The pinned body imports and calls both widget factories
-        // unconditionally -- `planarEnabled` is a run-time ternary inside
-        // it, not an import guard -- so both are reached where the pin
-        // reaches them.
-        reached: [
-            "gizmo:axis-drag",
-            "gizmo:plane-drag",
-            "mesh:cylinder",
-            "mesh:plane",
-        ],
-    },
-    {
-        factory: "createRotationGizmo",
-        attach: "attachRotationGizmoToNode",
-        dispose: "disposeRotationGizmo",
-        setLocal: "setRotationGizmoLocalCoordinates",
-        kind: "rotation-gizmo",
-        cppFactory: "bbl::create_rotation_gizmo",
-        feature: "gizmo:rotation",
-        options: [
-            { name: "tessellation", kind: "number" },
-            { name: "thickness", kind: "number" },
-        ],
-        reached: ["gizmo:plane-rotation", "mesh:torus"],
-    },
-    {
-        factory: "createScaleGizmo",
-        attach: "attachScaleGizmoToNode",
-        dispose: "disposeScaleGizmo",
-        setLocal: "setScaleGizmoLocalCoordinates",
-        kind: "scale-gizmo",
-        cppFactory: "bbl::create_scale_gizmo",
-        feature: "gizmo:scale",
-        options: [{ name: "thickness", kind: "number" }],
-        // The central uniform handle is `buildScaleArrow`'s `centered`
-        // arm, whose octahedron is a `createPolyhedron` -- so a scale
-        // composite reaches one mesh family the single widget does not.
-        reached: [
-            "gizmo:axis-scale",
-            "mesh:box",
-            "mesh:cylinder",
-            "mesh:polyhedron",
-        ],
-    },
-];
 
 /** `create<Composite>Gizmo(engine, layer, options?)`. */
 function compileCompositeGizmo(
@@ -353,9 +267,7 @@ function compileCompositeGizmo(
             context,
             options,
             shape.options.map(({ name }) => name),
-            `${shape.factory} options support ` +
-                `${shape.options.map(({ name }) => name).join(" and ")}: ` +
-                "those are the members the pinned factory declares.",
+            compositeGizmoOptionsRefusal(shape),
         );
     }
     const supplied = shape.options.map((option) =>
@@ -366,22 +278,15 @@ function compileCompositeGizmo(
             options ? context.objectProperty(options, option.name) : undefined,
         ),
     );
-    context.reachFeature(shape.feature, call);
-    for (const feature of shape.reached) {
+    for (const feature of compositeGizmoFeatures(shape))
         context.reachFeature(feature, call);
-    }
-    if (shape.feature === "gizmo:rotation") {
-        context.reachFeature("gizmo:pointer-drag", call);
-        context.reachFeature("picking:gpu", call);
-    }
-    // Every sub-widget hangs off its own transform node, as the single
-    // widgets do.
-    context.reachFeature("mesh:transform-node", call);
-    context.reachFeature("mesh:parenting", call);
     return valueForKind(shape.kind, {
-        cpp:
-            `${shape.cppFactory}(${engine.cpp}, ${layer.cpp}` +
-            `${supplied.map((argument) => `, ${argument}`).join("")})`,
+        cpp: COMPOSITE_GIZMO_CPP.factory(
+            shape,
+            engine.cpp,
+            layer.cpp,
+            supplied,
+        ),
         engineCpp: engine.cpp,
     });
 }
@@ -400,10 +305,11 @@ function compileCompositeAttach(
     context.expectSameEngine(gizmo, node, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::attach_composite_gizmo_to_node(` +
-            `${context.requireEngine(gizmo, call)}, ` +
-            `${gizmo.cpp}, ${attachedNodeCpp(node)})`,
+        cpp: COMPOSITE_GIZMO_CPP.attach(
+            context.requireEngine(gizmo, call),
+            gizmo.cpp,
+            attachedNodeCpp(node),
+        ),
     };
 }
 
@@ -426,10 +332,11 @@ function compileCompositeLocalCoordinates(
     }
     return {
         kind: "void",
-        cpp:
-            `bbl::set_composite_gizmo_local_coordinates(` +
-            `${context.requireEngine(gizmo, call)}, ` +
-            `${gizmo.cpp}, ${useLocal.cpp})`,
+        cpp: COMPOSITE_GIZMO_CPP.setLocal(
+            context.requireEngine(gizmo, call),
+            gizmo.cpp,
+            useLocal.cpp,
+        ),
     };
 }
 
@@ -447,10 +354,11 @@ function compileCompositeDispose(
     context.expectSameEngine(gizmo, layer, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::dispose_composite_gizmo(` +
-            `${context.requireEngine(gizmo, call)}, ` +
-            `${gizmo.cpp}, ${layer.cpp})`,
+        cpp: COMPOSITE_GIZMO_CPP.dispose(
+            context.requireEngine(gizmo, call),
+            gizmo.cpp,
+            layer.cpp,
+        ),
     };
 }
 
@@ -496,27 +404,6 @@ function compileEditGizmoAttach(
     };
 }
 
-/**
- * The bounding-box gizmo's options, in the order the generated factory
- * takes them.
- *
- * All four are members the pinned factory defaults through a `??` and all
- * four change what the cage DRAWS -- the material colour, the wireframe
- * tube diameter, the corner arm size (which the pin also multiplies into
- * the arm length) and the rotation bar length (which sets its thickness).
- * Each travels as the pin's own optional so the default stays in the
- * generated body, where the lowerer reads it out of the coalesce.
- */
-const boundingBoxOptions: readonly {
-    name: string;
-    kind: "number" | "boolean";
-}[] = [
-    { name: "color", kind: "number" },
-    { name: "edgeThickness", kind: "number" },
-    { name: "scaleBoxSize", kind: "number" },
-    { name: "rotationAnchorSize", kind: "number" },
-];
-
 /** `createBoundingBoxGizmo(engine, layer, options?)`. */
 function compileBoundingBoxGizmo(
     context: GizmoIntrinsicContext,
@@ -535,38 +422,23 @@ function compileBoundingBoxGizmo(
         validateObjectProperties(
             context,
             options,
-            boundingBoxOptions.map(({ name }) => name),
-            "createBoundingBoxGizmo options support " +
-                `${boundingBoxOptions
-                    .map(({ name }) => name)
-                    .join(", ")}: those are the members the pinned ` +
-                "BoundingBoxGizmoOptions declares.",
+            BOUNDING_BOX_GIZMO.options.map(({ name }) => name),
+            BOUNDING_BOX_GIZMO.optionsRefusal,
         );
     }
-    const supplied = boundingBoxOptions.map((option) =>
+    const supplied = BOUNDING_BOX_GIZMO.options.map((option) =>
         compileGizmoOption(
             context,
-            "createBoundingBoxGizmo",
+            BOUNDING_BOX_GIZMO.factory,
             option,
             options ? context.objectProperty(options, option.name) : undefined,
         ),
     );
-    context.reachFeature("gizmo:bounding-box", call);
-    // What the pinned body's own factory calls build: the wireframe
-    // edges are cylinders, and every handle -- corner arms, rotation
-    // bars, face cubes and the invisible body -- is a box. Reached here
-    // because that is where the pin reaches them.
-    context.reachFeature("mesh:box", call);
-    context.reachFeature("mesh:cylinder", call);
-    // The cage's own root, which stands in for the pin's invisible
-    // zero-extent cylinder the way every other widget's root does.
-    context.reachFeature("mesh:transform-node", call);
+    for (const feature of BOUNDING_BOX_GIZMO.features)
+        context.reachFeature(feature, call);
     return {
         kind: "bounding-box-gizmo",
-        cpp:
-            `bbl::create_bounding_box_gizmo(` +
-            `${engine.cpp}, ${layer.cpp}` +
-            `${supplied.map((argument) => `, ${argument}`).join("")})`,
+        cpp: BOUNDING_BOX_GIZMO.cpp(engine.cpp, layer.cpp, supplied),
         engineCpp: engine.cpp,
     };
 }
@@ -605,10 +477,11 @@ function compileBoundingBoxAttach(
     context.expectSameEngine(gizmo, node, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::attach_bounding_box_gizmo_to_node(` +
-            `${context.requireEngine(gizmo, call)}, ` +
-            `${gizmo.cpp}, ${node.cpp})`,
+        cpp: BOUNDING_BOX_GIZMO.attachCpp(
+            context.requireEngine(gizmo, call),
+            gizmo.cpp,
+            node.cpp,
+        ),
     };
 }
 
@@ -625,7 +498,7 @@ export function compileGizmoIntrinsic(
             return compileEditGizmoAttach(context, shape, call);
         }
     }
-    for (const shape of compositeGizmos) {
+    for (const shape of COMPOSITE_GIZMOS) {
         if (importedName === shape.factory) {
             return compileCompositeGizmo(context, shape, call);
         }
@@ -650,7 +523,14 @@ export function compileGizmoIntrinsic(
             context.expectArgumentCount(call, 1, 1);
             return {
                 kind: "boolean",
-                cpp: `bbl::pointer_drag_state(${pointerDispatcherCpp(context, context.compileValue(argumentAt(call, 0)), call)}, ${importedName === "isGizmoDragging" ? 0 : importedName === "isGizmoPickPending" ? 1 : 2}u)`,
+                cpp: gizmoPointerStateCpp(
+                    pointerDispatcherCpp(
+                        context,
+                        context.compileValue(argumentAt(call, 0)),
+                        call,
+                    ),
+                    importedName,
+                ),
             };
 
         case "createBoundingBoxGizmo":

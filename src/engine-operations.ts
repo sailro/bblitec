@@ -15,11 +15,37 @@ import {
 } from "./compiler/data-types/handles.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
 import {
+    AGENT_FLOAT_PARAMS,
+    AGENT_PARAM_REFUSAL,
+    AGENT_REACH_RADIUS_REFUSAL,
+    agentByteParamCpp,
+    agentFloatParamCpp,
+    agentParamNames,
+    agentParamRequiredRefusal,
+    NAV_MESH_PARAM_NAMES,
+    NAV_MESH_PARAM_REFUSAL,
+    NAV_MESH_WINDING_REFUSAL,
+    NAVIGATION_CPP,
+    NAVIGATION_CROWD_FEATURE,
+    NAVIGATION_FEATURE,
+} from "./navigation-shapes.js";
+import { NAV_MESH_BUILD_PARAM_FIELDS } from "./lowering/navigation-build-plan.js";
+import { pinnedAgentParamDefaults } from "./lowering/navigation-lowerer.js";
+import {
+    BOUNDING_BOX_GIZMO,
+    canvasPointerDispatcherCpp,
+    COMPOSITE_GIZMO_CPP,
+    COMPOSITE_GIZMOS,
+    compositeGizmoFeatures,
+    compositeGizmoOptionsRefusal,
+    GIZMO_POINTER_QUERIES,
+    gizmoPointerStateCpp,
     EDIT_GIZMOS,
     editGizmoAttachCpp,
     editGizmoCpp,
     editGizmoFeatures,
     type EditGizmoShape,
+    type GizmoOption,
     gizmoOptionCpp,
     UTILITY_LAYER_FEATURES,
     utilityLayerCpp,
@@ -120,6 +146,8 @@ export interface SpelledField {
     readonly field?: (name: string) => SpelledField | undefined;
     /** The value's first `count` number lanes, read once (`EngineOperand.numberList`). */
     readonly numberList?: (count: number) => string | undefined;
+    /** The value as a `bbl::ir::Value` (`EngineOperand.boxed`). */
+    readonly boxed?: () => string;
     /** An object literal's field names, in source order. */
     readonly names?: readonly string[];
     /** Whether generation knows the value is null. */
@@ -390,6 +418,69 @@ export const SET_PARENT = {
             );
         return SET_PARENT.mesh(engine, child.cpp, parentCpp);
     },
+} as const;
+
+/**
+ * `createTube(engine, { path, radius, tessellation })`: the reached subset
+ * names all three (the pinned cap, arc and radiusFunction arms are outside
+ * it, and requiring radius and tessellation keeps their defaults
+ * unduplicated). It records a mesh made from data.
+ */
+export const TUBE = {
+    features: ["mesh:tube", "mesh:from-data"],
+    options: ["path", "radius", "tessellation"],
+    optionsRefusal:
+        "Reached tubes name their path, radius and tessellation; cap, arc and radiusFunction are not lowered.",
+    requiredRefusal:
+        "Reached tubes name their path, radius and tessellation explicitly.",
+    /** Its arguments past the engine: the points, the radius, the tessellation. */
+    cpp: (engine: string, args: string): string =>
+        `bbl::create_tube(${engine}, ${args})`,
+} as const satisfies {
+    readonly features: readonly Feature[];
+    readonly options: readonly string[];
+    readonly optionsRefusal: string;
+    readonly requiredRefusal: string;
+    readonly cpp: (engine: string, args: string) => string;
+};
+
+/** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
+export type ParentStoreKind = "mesh" | "transform-node" | "light";
+
+/**
+ * `child.parent = node` on a mesh or a transform node, as both pipelines
+ * spell it: `IParentable.parent`, the link alone. Upstream the write
+ * leaves `children` alone (the traversal list is pushed separately) and
+ * the world composes through the link lazily. A mesh takes a mesh, a
+ * transform node, a light (whose world its record composes live) or null;
+ * a transform node a transform node or null (`parent` undefined for null).
+ */
+export const PARENT_STORE = {
+    /** The features a store of a parent of `kind` (undefined for null) reaches, in order. */
+    features: (kind: ParentStoreKind | undefined): readonly Feature[] =>
+        kind === undefined
+            ? ["mesh:transform-node"]
+            : kind === "mesh"
+              ? ["mesh:parenting"]
+              : kind === "light"
+                ? ["light:hierarchy", "mesh:parenting"]
+                : [],
+    /** The parent kinds a child of `child`'s kind takes. */
+    takes: (child: "mesh" | "transform-node"): readonly ParentStoreKind[] =>
+        child === "mesh"
+            ? ["mesh", "transform-node", "light"]
+            : ["transform-node"],
+    cpp: (
+        engine: string,
+        child: "mesh" | "transform-node",
+        childCpp: string,
+        parent:
+            | { readonly kind: ParentStoreKind; readonly cpp: string }
+            | undefined,
+    ): string =>
+        parent?.kind === "light"
+            ? `bbl::set_mesh_light_parent(${engine}, ${childCpp}, ${parent.cpp});`
+            : `bbl::${child === "mesh" ? "set_mesh_transform_parent" : "set_transform_node_parent"}(${engine}, ${childCpp}, ${parent?.cpp ?? `${engineObjectCppType("transform-node")}{}`});`,
 } as const;
 
 /**
@@ -741,6 +832,21 @@ export type EngineArgument =
     /** A function the runtime calls once, later, with no arguments (`() => void`): a scene's disposal. */
     | { readonly kind: "callback" }
     /**
+     * An options bag of predicates the runtime calls later with no
+     * argument: each of `members` a function or absent, which `spell` takes
+     * in `members` order as the native predicate
+     * (`bbl::ir::predicate_callback`), an absent one undefined.
+     */
+    | {
+          readonly kind: "predicate-bag";
+          readonly members: readonly string[];
+          /** An options bag naming another member refuses with this. */
+          readonly refusal: string;
+          readonly spell: (
+              predicates: readonly (string | undefined)[],
+          ) => string;
+      }
+    /**
      * A function the runtime calls with each native event record of type
      * `event`, which `value` spells as the program's value
      * (`bbl::ir::event_callback`).
@@ -915,6 +1021,13 @@ export const BOX_OPTIONS: EngineOptions<[string, string, string]> = {
     },
     initializer: joinedFields,
 };
+
+/** The pinned mesh-data factories' native calls, over their options' fields (`BOX_OPTIONS`, `SPHERE_OPTIONS`). */
+export const MESH_DATA_CPP = {
+    box: (fields: string): string => `bbl::create_box_data(${fields})`,
+    sphere: (fields: string): string =>
+        `bbl::create_sphere_data(bbl::SphereOptions{${fields}})`,
+} as const;
 
 /**
  * `SphereOptions`: 32 segments, each axis's diameter defaulting to
@@ -1138,11 +1251,44 @@ export function defaultOptionFields<Fields extends readonly string[]>(
 /** `createDirectionalLight`'s and the other positional lights' default intensity. */
 export const LIGHT_INTENSITY_DEFAULT = "1.0f";
 
-/** The camera control options `attachControl` passes: none of the deferrals set. */
+/**
+ * `attachControl`'s camera-deferral callbacks (the pinned
+ * `AttachControlOptions`) in the native `bbl::CameraControlOptions` member
+ * order: each one's name and native member. The pin calls
+ * `shouldHandlePointerDown` with the press's PointerEvent
+ * (`onPointerDown`), the other two with nothing.
+ */
+export const CAMERA_DEFERRALS = [
+    {
+        name: "shouldHandlePointerDown",
+        member: "should_handle_pointer_down",
+        takesEvent: true,
+    },
+    {
+        name: "isExternalDragActive",
+        member: "external_drag_active",
+        takesEvent: false,
+    },
+    {
+        name: "isExternalPickPending",
+        member: "external_pick_pending",
+        takesEvent: false,
+    },
+] as const;
+
+/** A predicate of no argument as a deferral the runtime calls with the press's event (`CAMERA_DEFERRALS`' `takesEvent`), which it ignores. */
+export function pointerPredicateCpp(predicate: string): string {
+    return `[predicate = ${predicate}](const bbl::PlatformMouseEvent&) { return static_cast<bool>(predicate()); }`;
+}
+
+/** An options bag naming a member `CAMERA_DEFERRALS` lacks refuses with this. */
+export const CAMERA_DEFERRAL_REFUSAL = "Unsupported camera-deferral option.";
+
+/** The camera control options `attachControl` passes: each deferral in `CAMERA_DEFERRALS` order, an absent one unset. */
 export function cameraControlOptionsCpp(
-    deferrals: readonly [string, string, string] = ["{}", "{}", "{}"],
+    deferrals: readonly (string | undefined)[] = [],
 ): string {
-    return `bbl::CameraControlOptions{${deferrals.join(", ")}}`;
+    return `bbl::CameraControlOptions{${CAMERA_DEFERRALS.map((_, index) => deferrals[index] ?? "{}").join(", ")}}`;
 }
 
 /** `attachControl(camera, canvas, scene)`: the camera's pointer and keyboard controls. */
@@ -2476,22 +2622,218 @@ function editGizmoArgumentsFromBag(
         );
     return [
         vec3dFromField(axis, `${shape.factory}'s ${shape.axis}`),
-        ...shape.options.map((option) => {
-            const value = options.field?.(option.name);
-            const what = `${shape.factory}'s ${option.name}`;
-            return gizmoOptionCpp(
-                option,
-                value &&
-                    (option.name === "color"
-                        ? vec3dFromField(value, what)
-                        : option.kind === "number"
-                          ? (value.number?.() ??
-                            value.fail(`${what} is a number here.`))
-                          : (value.boolean?.() ??
-                            value.fail(`${what} is a boolean here.`))),
-            );
-        }),
+        ...gizmoOptionsFromBag(shape.factory, shape.options, options),
     ];
+}
+
+/**
+ * `createNavMesh`'s build parameters as a fresh `bbl::pal::NavMeshBuildParams`:
+ * each field the program names set (`NAV_MESH_BUILD_PARAM_FIELDS`), the
+ * rest left absent for the generated plan's own defaults.
+ */
+function navMeshBuildParamsFromBag(options: SpelledField): string {
+    const names = options.names ?? [];
+    for (const name of names) {
+        if (!NAV_MESH_PARAM_NAMES.includes(name))
+            options.fail(NAV_MESH_PARAM_REFUSAL);
+        if (name === "doNotReverseIndices")
+            options.fail(NAV_MESH_WINDING_REFUSAL);
+        if (name === "offMeshConnections")
+            options.fail(
+                "createNavMesh's offMeshConnections are not spelled by the IR pipeline yet.",
+            );
+    }
+    const stores = [...NAV_MESH_BUILD_PARAM_FIELDS].flatMap(([name, field]) => {
+        if (!names.includes(name)) return [];
+        const value =
+            options.field?.(name) ??
+            options.fail(
+                `createNavMesh's ${name} is a value generation knows here.`,
+            );
+        return [
+            `parameters.${field} = ${value.number?.() ?? value.fail(`createNavMesh's ${name} is a number here.`)};`,
+        ];
+    });
+    return `[&] { bbl::pal::NavMeshBuildParams parameters{}; ${stores.join(" ")} return parameters; }()`;
+}
+
+/**
+ * `addAgent`'s parameters as a fresh `bbl::pal::NavAgentParams`: the float
+ * fields the caller must supply, then the bytes the pin defaults with
+ * `?? N` (`pinnedAgentParamDefaults`).
+ */
+function agentParamsFromBag(options: SpelledField): string {
+    const names = agentParamNames();
+    for (const name of options.names ?? []) {
+        if (!names.includes(name)) options.fail(AGENT_PARAM_REFUSAL);
+        if (name === "reachRadius") options.fail(AGENT_REACH_RADIUS_REFUSAL);
+    }
+    const number = (name: string): string | undefined => {
+        const value = options.field?.(name);
+        return (
+            value &&
+            (value.number?.() ??
+                value.fail(`addAgent's ${name} is a number here.`))
+        );
+    };
+    const stores = [
+        ...AGENT_FLOAT_PARAMS.map(([name, field]) =>
+            agentFloatParamCpp(
+                "parameters",
+                field,
+                number(name) ?? options.fail(agentParamRequiredRefusal(name)),
+            ),
+        ),
+        ...pinnedAgentParamDefaults().map(([name, field, fallback]) =>
+            agentByteParamCpp(
+                "parameters",
+                field,
+                number(name) ?? String(fallback),
+            ),
+        ),
+    ];
+    return `[&] { bbl::pal::NavAgentParams parameters{}; ${stores.join(" ")} return parameters; }()`;
+}
+
+/** A gizmo's optional members as its native factory takes them (`gizmoOptionCpp`), from its options bag, if passed. */
+function gizmoOptionsFromBag(
+    factory: string,
+    members: readonly GizmoOption[],
+    options: SpelledField | undefined,
+): string[] {
+    return members.map((option) => {
+        const value = options?.field?.(option.name);
+        const what = `${factory}'s ${option.name}`;
+        return gizmoOptionCpp(
+            option,
+            value &&
+                (option.name === "color"
+                    ? vec3dFromField(value, what)
+                    : option.kind === "number"
+                      ? (value.number?.() ??
+                        value.fail(`${what} is a number here.`))
+                      : (value.boolean?.() ??
+                        value.fail(`${what} is a boolean here.`))),
+        );
+    });
+}
+
+/** Each composite gizmo's factory, attach, coordinate mode and disposal, as rows (`COMPOSITE_GIZMOS`). */
+function compositeGizmoOperations(): Record<string, EngineOperation> {
+    return Object.fromEntries(
+        COMPOSITE_GIZMOS.flatMap((shape): [string, EngineOperation][] => {
+            const defaults = (): string =>
+                gizmoOptionsFromBag(
+                    shape.factory,
+                    shape.options,
+                    undefined,
+                ).join(", ");
+            return [
+                [
+                    shape.factory,
+                    {
+                        ordered: true,
+                        features: compositeGizmoFeatures(shape),
+                        parameters: [
+                            handle("engine"),
+                            handle("utility-layer"),
+                            {
+                                kind: "bag",
+                                spell: (options) => {
+                                    for (const name of options.names ?? [])
+                                        if (
+                                            !shape.options.some(
+                                                (option) =>
+                                                    option.name === name,
+                                            )
+                                        )
+                                            options.fail(
+                                                compositeGizmoOptionsRefusal(
+                                                    shape,
+                                                ),
+                                            );
+                                    return gizmoOptionsFromBag(
+                                        shape.factory,
+                                        shape.options,
+                                        options,
+                                    ).join(", ");
+                                },
+                            },
+                        ],
+                        required: 2,
+                        spell: (_engine, [engine, layer, options]) =>
+                            COMPOSITE_GIZMO_CPP.factory(
+                                shape,
+                                engine ?? "",
+                                layer ?? "",
+                                [options ?? defaults()],
+                            ),
+                        result: shape.kind,
+                        synchronous: true,
+                    },
+                ],
+                [
+                    shape.attach,
+                    {
+                        ordered: true,
+                        features: [],
+                        parameters: [handle(shape.kind), handle("mesh")],
+                        required: 2,
+                        spell: (engine, [gizmo, node]) =>
+                            COMPOSITE_GIZMO_CPP.attach(
+                                engine,
+                                gizmo ?? "",
+                                node ?? "",
+                            ),
+                        synchronous: true,
+                    },
+                ],
+                [
+                    shape.setLocal,
+                    {
+                        features: [],
+                        parameters: [
+                            handle(shape.kind),
+                            {
+                                kind: "bag",
+                                spell: (flag) =>
+                                    spelledBoolean(
+                                        flag,
+                                        `${shape.setLocal}'s flag`,
+                                    ),
+                            },
+                        ],
+                        required: 2,
+                        spell: (engine, [gizmo, useLocal]) =>
+                            COMPOSITE_GIZMO_CPP.setLocal(
+                                engine,
+                                gizmo ?? "",
+                                useLocal ?? "",
+                            ),
+                        synchronous: true,
+                    },
+                ],
+                [
+                    shape.dispose,
+                    {
+                        features: [],
+                        parameters: [
+                            handle(shape.kind),
+                            handle("utility-layer"),
+                        ],
+                        required: 2,
+                        spell: (engine, [gizmo, layer]) =>
+                            COMPOSITE_GIZMO_CPP.dispose(
+                                engine,
+                                gizmo ?? "",
+                                layer ?? "",
+                            ),
+                        synchronous: true,
+                    },
+                ],
+            ];
+        }),
+    );
 }
 
 /** Each editing widget's factory and attach call, as rows (`EDIT_GIZMOS`). */
@@ -2891,6 +3233,53 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: false,
     },
     ...editGizmoOperations(),
+    ...compositeGizmoOperations(),
+    createBoundingBoxGizmo: {
+        ordered: true,
+        features: BOUNDING_BOX_GIZMO.features,
+        parameters: [
+            handle("engine"),
+            handle("utility-layer"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    const names = BOUNDING_BOX_GIZMO.options.map(
+                        ({ name }) => name,
+                    );
+                    for (const name of options.names ?? [])
+                        if (!names.some((member) => member === name))
+                            options.fail(BOUNDING_BOX_GIZMO.optionsRefusal);
+                    return gizmoOptionsFromBag(
+                        BOUNDING_BOX_GIZMO.factory,
+                        BOUNDING_BOX_GIZMO.options,
+                        options,
+                    ).join(", ");
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [engine, layer, options]) =>
+            BOUNDING_BOX_GIZMO.cpp(engine ?? "", layer ?? "", [
+                options ??
+                    gizmoOptionsFromBag(
+                        BOUNDING_BOX_GIZMO.factory,
+                        BOUNDING_BOX_GIZMO.options,
+                        undefined,
+                    ).join(", "),
+            ]),
+        result: "bounding-box-gizmo",
+        synchronous: true,
+    },
+    /** Its node a transform node, as the entry compiler's `compileBoundingBoxAttach` requires. */
+    attachBoundingBoxGizmoToNode: {
+        ordered: true,
+        features: [],
+        parameters: [handle("bounding-box-gizmo"), handle("transform-node")],
+        required: 2,
+        spell: (engine, [gizmo, node]) =>
+            BOUNDING_BOX_GIZMO.attachCpp(engine, gizmo ?? "", node ?? ""),
+        synchronous: true,
+    },
     /** A layer of gizmos over a scene, drawing into its targets as an overlay does. */
     createUtilityLayer: {
         ordered: true,
@@ -2947,12 +3336,320 @@ export const ENGINE_OPERATIONS = operations({
     },
     attachControl: {
         features: [],
-        parameters: [handle("camera"), { kind: "surface" }, handle("scene")],
+        parameters: [
+            handle("camera"),
+            { kind: "surface" },
+            handle("scene"),
+            {
+                kind: "predicate-bag",
+                members: CAMERA_DEFERRALS.map(({ name }) => name),
+                refusal: CAMERA_DEFERRAL_REFUSAL,
+                spell: (predicates) =>
+                    cameraControlOptionsCpp(
+                        CAMERA_DEFERRALS.map(({ takesEvent }, index) => {
+                            const predicate = predicates[index];
+                            return predicate && takesEvent
+                                ? pointerPredicateCpp(predicate)
+                                : predicate;
+                        }),
+                    ),
+            },
+        ],
         required: 3,
-        spell: (engine, [camera, , scene]) =>
-            attachControlCpp(engine, camera ?? "", scene ?? ""),
+        spell: (engine, [camera, , scene, options]) =>
+            attachControlCpp(engine, camera ?? "", scene ?? "", options),
         synchronous: true,
     },
+    /** Its options (`locateFile`) name a browser concern and carry nothing (`NAVIGATION_CPP.plugin`). */
+    createNavigationPluginAsync: {
+        features: [NAVIGATION_FEATURE],
+        parameters: [
+            {
+                kind: "bag",
+                spell: (options) => {
+                    for (const name of options.names ?? [])
+                        if (name !== "locateFile")
+                            options.fail(
+                                "createNavigationPluginAsync's options name locateFile only.",
+                            );
+                    return "";
+                },
+            },
+        ],
+        required: 0,
+        spell: () => NAVIGATION_CPP.plugin(),
+        result: "navigation",
+        synchronous: true,
+    },
+    /** Its build arm the engine reach decides (`navMeshBuildArm`), in run order. */
+    createNavMesh: {
+        ordered: true,
+        features: [],
+        parameters: [
+            handle("navigation"),
+            {
+                kind: "bag",
+                spell: (meshes) =>
+                    (
+                        meshes.elements?.() ??
+                        meshes.fail(
+                            "createNavMesh's meshes are an array literal here.",
+                        )
+                    )
+                        .map((mesh) =>
+                            mesh.handle === "mesh"
+                                ? mesh.cpp
+                                : mesh.fail(
+                                      "createNavMesh builds over meshes.",
+                                  ),
+                        )
+                        .join(", "),
+            },
+            { kind: "bag", spell: navMeshBuildParamsFromBag },
+        ],
+        required: 3,
+        spell: (engine, [plugin, meshes, parameters]) =>
+            NAVIGATION_CPP.navMesh(
+                engine,
+                plugin ?? "",
+                meshes ? [meshes] : [],
+                parameters ?? "",
+            ),
+        synchronous: true,
+    },
+    createDebugNavMeshGeometry: {
+        features: [],
+        parameters: [handle("navigation")],
+        required: 1,
+        spell: (_engine, [plugin]) =>
+            `bbl::ir::nav_debug_geometry_value(${NAVIGATION_CPP.debugGeometry(plugin ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    raycast: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [plugin, start, end]) =>
+            `bbl::ir::nav_raycast_value(${NAVIGATION_CPP.raycast(plugin ?? "", start ?? "", end ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    getClosestPoint: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [plugin, position]) =>
+            `bbl::ir::vec3_value(${NAVIGATION_CPP.closestPoint(plugin ?? "", position ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    createNavCrowd: {
+        features: [NAVIGATION_CROWD_FEATURE],
+        parameters: [
+            handle("navigation"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [plugin, maxAgents, maxAgentRadius]) =>
+            NAVIGATION_CPP.crowd(
+                plugin ?? "",
+                maxAgents ?? "",
+                maxAgentRadius ?? "",
+            ),
+        result: "navigation-crowd",
+        synchronous: true,
+    },
+    /** Its index, a number. */
+    addAgent: {
+        features: [],
+        parameters: [
+            handle("navigation-crowd"),
+            { kind: "vec3", precision: "double" },
+            { kind: "bag", spell: agentParamsFromBag },
+        ],
+        required: 3,
+        spell: (_engine, [crowd, position, parameters]) =>
+            `bbl::ir::Value(static_cast<double>(${NAVIGATION_CPP.addAgent(crowd ?? "", position ?? "", parameters ?? "")}))`,
+        value: true,
+        synchronous: true,
+    },
+    getAgentPosition: {
+        features: [],
+        parameters: [
+            handle("navigation-crowd"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [crowd, index]) =>
+            `bbl::ir::vec3_value(${NAVIGATION_CPP.agentPosition(crowd ?? "", index ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    agentGoto: {
+        features: [],
+        parameters: [
+            handle("navigation-crowd"),
+            { kind: "number", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [crowd, index, destination]) =>
+            NAVIGATION_CPP.agentGoto(
+                crowd ?? "",
+                index ?? "",
+                destination ?? "",
+            ),
+        synchronous: true,
+    },
+    updateNavCrowd: {
+        features: [],
+        parameters: [
+            handle("navigation-crowd"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [crowd, delta]) =>
+            NAVIGATION_CPP.updateCrowd(crowd ?? "", delta ?? ""),
+        synchronous: true,
+    },
+    /** The path's corners, a fresh array of `{ x, y, z }`. */
+    computePath: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [plugin, start, end]) =>
+            `bbl::ir::vec3_list_value(${NAVIGATION_CPP.computePath(plugin ?? "", start ?? "", end ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    addBoxObstacle: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 4,
+        spell: (_engine, [plugin, position, halfExtents, angle]) =>
+            NAVIGATION_CPP.addObstacle(
+                "box",
+                plugin ?? "",
+                position ?? "",
+                halfExtents ?? "",
+                angle ?? "",
+            ),
+        result: "navigation-obstacle",
+        synchronous: true,
+    },
+    addCylinderObstacle: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 4,
+        spell: (_engine, [plugin, position, radius, height]) =>
+            NAVIGATION_CPP.addObstacle(
+                "cylinder",
+                plugin ?? "",
+                position ?? "",
+                radius ?? "",
+                height ?? "",
+            ),
+        result: "navigation-obstacle",
+        synchronous: true,
+    },
+    removeObstacle: {
+        features: [],
+        parameters: [handle("navigation"), handle("navigation-obstacle")],
+        required: 2,
+        spell: (_engine, [plugin, obstacle]) =>
+            NAVIGATION_CPP.removeObstacle(plugin ?? "", obstacle ?? ""),
+        synchronous: true,
+    },
+    updateNavMeshObstacles: {
+        features: [],
+        parameters: [handle("navigation")],
+        required: 1,
+        spell: (_engine, [plugin]) =>
+            NAVIGATION_CPP.updateObstacles(plugin ?? ""),
+        synchronous: true,
+    },
+    /** Its path's points read at run time, each a three-lane record (`TUBE`). */
+    createTube: {
+        features: TUBE.features,
+        parameters: [
+            handle("engine"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    for (const name of options.names ?? [])
+                        if (!TUBE.options.some((option) => option === name))
+                            options.fail(TUBE.optionsRefusal);
+                    const [path, radius, tessellation] = TUBE.options.map(
+                        (name) =>
+                            options.field?.(name) ??
+                            options.fail(TUBE.requiredRefusal),
+                    );
+                    // An array literal's points each, else the run's array
+                    // of records.
+                    const literal = path?.elements?.();
+                    const points = literal
+                        ? `std::vector<bbl::Vec3d>{${literal.map((point) => vec3dFromField(point, "createTube's path point")).join(", ")}}`
+                        : `bbl::ir::vec3_list<bbl::Vec3d>(${path?.boxed?.() ?? options.fail("createTube's path is not held as a value here.")})`;
+                    const number = (value: SpelledField | undefined): string =>
+                        value?.number?.() ??
+                        options.fail(
+                            "createTube's radius and tessellation are numbers here.",
+                        );
+                    return [points, number(radius), number(tessellation)].join(
+                        ", ",
+                    );
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [engine, options]) =>
+            TUBE.cpp(engine ?? "", options ?? ""),
+        result: "mesh",
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
+        synchronous: true,
+    },
+    ...Object.fromEntries(
+        GIZMO_POINTER_QUERIES.map((query): [string, EngineOperation] => [
+            query,
+            {
+                features: [],
+                parameters: [{ kind: "surface" }],
+                required: 1,
+                spell: (engine) =>
+                    `bbl::ir::Value(${gizmoPointerStateCpp(canvasPointerDispatcherCpp(engine), query)})`,
+                value: true,
+                synchronous: true,
+            },
+        ]),
+    ),
     /** Its camera a geospatial one, which the engine reach checks. */
     attachGeospatialControls: {
         features: [GEOSPATIAL_CAMERA.feature],
@@ -4982,7 +5679,19 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 0,
         spell: (_engine, [options]) =>
-            `bbl::ir::mesh_data_value(bbl::create_sphere_data(bbl::SphereOptions{${options ?? defaultOptionFields(SPHERE_OPTIONS, "double")}}))`,
+            `bbl::ir::mesh_data_value(${MESH_DATA_CPP.sphere(options ?? defaultOptionFields(SPHERE_OPTIONS, "double"))})`,
+        value: true,
+        synchronous: true,
+    },
+    /** A box's streams and counts, a fresh object of typed arrays (`bbl::ir::mesh_data_value`). */
+    createBoxData: {
+        features: ["mesh:box"],
+        parameters: [
+            { kind: "options", options: boxOptions, precision: "double" },
+        ],
+        required: 0,
+        spell: (_engine, [options]) =>
+            `bbl::ir::mesh_data_value(${MESH_DATA_CPP.box(options ?? defaultOptionFields(BOX_OPTIONS, "double"))})`,
         value: true,
         synchronous: true,
     },
