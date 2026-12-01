@@ -3482,6 +3482,16 @@ main().catch(console.error);
     ])
         assert.ok(features.has(feature), feature);
     assert.ok(!features.has("navigation:tile-cache"));
+    // Off-mesh connections, packed at run time as the wrapper reads them.
+    assert.match(
+        compileIrSource(
+            source(
+                "{ cs: 0.2, offMeshConnections: [{ startPosition: { x: -1, y: 0, z: -1 }, endPosition: { x: 1, y: 0, z: 1 }, radius: 0.1, bidirectional: true, area: null }] }",
+            ),
+            { fileName: "navigation-connections.ts" },
+        ).cpp,
+        /parameters\.cs = 0\.2; parameters\.off_mesh_connections = bbl::ir::off_mesh_connections<bbl::pal::NavOffMeshConnection>\(/,
+    );
     // The tile-cache arm by its gates; a tiled build without obstacles refuses as the pin's.
     const cache = compileIrSource(
         source("{ cs: 0.2, ch: 0.2, tileSize: 32, maxObstacles: 8 }"),
@@ -4194,6 +4204,55 @@ main().catch(console.error);
     );
 });
 
+test("settles a helper's const, if and return at generation, its branch's listener gone, and casts a physics ray", () => {
+    const source = `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, createSphere, onPhysicsAfterStep, physicsRaycast, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
+function readCaptureFrame(): number | null {
+    const params = new URLSearchParams(location.search);
+    const frameValue = params.get("captureFrame");
+    if (frameValue !== null) {
+        const frame = Number(frameValue);
+        return Number.isFinite(frame) && frame >= 0 ? Math.round(frame) : 10;
+    }
+    return null;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    createPhysicsAggregate(world, sphere, PhysicsShapeType.SPHERE, { mass: 1 });
+    const captureFrame = readCaptureFrame();
+    if (captureFrame !== null) {
+        onPhysicsAfterStep(world, () => {
+            const hit = physicsRaycast(world, { x: 0, y: 5, z: 0 }, { x: 0, y: -5, z: 0 });
+            if (hit.hasHit) sphere.position.set(hit.hitPoint.x, hit.hitPoint.y + captureFrame, hit.hitPoint.z);
+        });
+    } else {
+        canvas.addEventListener("pointerdown", (evt) => {
+            const rect = canvas.getBoundingClientRect();
+            sphere.position.x = evt.clientX - rect.left;
+        });
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "capture-frame.ts",
+        search: "?captureFrame=5",
+    });
+    assert.match(
+        cpp,
+        /bbl::ir::physics_raycast_value\(bbl::upstream::physics_raycast\([^,]+, bbl::Vec3d\{0\.0, 5\.0, 0\.0\}, bbl::Vec3d\{0\.0, -5\.0, 0\.0\}, 0xffffffffu, 0xffffffffu, false\)\)/,
+    );
+    assert.doesNotMatch(cpp, /client_x|pointerdown/);
+});
+
 test("reaches a Havok world and its primitive aggregates through the entry compiler's owners", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
@@ -4322,6 +4381,40 @@ main().catch(console.error);
         /bbl::set_mesh_material\(\w+, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\(\w+, 0\.0\), "a mesh"\), /,
     );
     assert.ok(manifest.features.includes("scene:node-transforms"));
+    // A loop over the fill binds one of its meshes; a loaded material's
+    // base colour texture is its source's, or undefined where it has none.
+    const looped = (store: string) => `    const meshes: Mesh[] = [];
+    for (const entity of container.entities) {
+        visit(entity, meshes);
+    }
+    for (const mesh of meshes) {
+        const pbr = mesh.material as PbrMaterialProps;
+        const standard = createStandardMaterial();
+        ${store}
+        mesh.material = standard;
+    }`;
+    const sourced = compile(
+        looped(
+            "if (pbr.baseColorTexture) { standard.diffuseTexture = pbr.baseColorTexture; }",
+        ),
+    );
+    assert.match(
+        sourced.cpp,
+        /bbl::ir::truthy\(\[&\]\(const auto& owner\) \{ return bbl::material_texture_present\(\w+, owner, bbl::MaterialTextureSlot::base_color\) \? bbl::ir::box_engine\(bbl::material_source_texture\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\) : bbl::ir::Value\(\); \}\(\w+\)\)/,
+    );
+    assert.match(
+        sourced.cpp,
+        /bbl::set_standard_diffuse_texture\(\w+, \w+, bbl::StoredTexture\{bbl::ir::unbox_engine<bbl::StoredTexture>\(/,
+    );
+    assert.match(sourced.cpp, /bbl::set_mesh_material\(\w+, \w+, \w+\);/);
+    assert.ok(
+        sourced.manifest.features.includes("material:source-texture-read"),
+    );
+    // The pin clears the slot for undefined, which the setter does not take.
+    refuses(
+        "A diffuse texture that may be absent is not reached yet.",
+        looped("standard.diffuseTexture = pbr.baseColorTexture;"),
+    );
     // A loop over a proven worklist's call: every mesh of the container, so
     // a stamp in its body is the container's, and packaging proves the walk.
     const walked = compile(`    for (const mesh of collectMeshes(container)) {
@@ -5532,6 +5625,34 @@ main().catch(console.error);
     );
 });
 
+test("spells a capsule's options in the pin's order, an unnamed one zero", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createCapsule, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createCapsule(engine, { height: 2, radius: 0.5, tessellation: 12 }));
+    addToScene(scene, createCapsule(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "capsule.ts" },
+    );
+    assert.ok(manifest.features.includes("mesh:capsule"));
+    assert.match(
+        cpp,
+        /bbl::create_capsule\(\w+, bbl::CapsuleOptions\{2\.0, 0\.5, 0\.0, 0\.0, 12\.0, 0\.0, 0\.0, 0\.0, 0\.0\}\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_capsule\(\w+, bbl::CapsuleOptions\{0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0\}\)/,
+    );
+});
+
 test("follows a helper with a defaulted and a rest parameter, its default reached at the call", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
@@ -6414,6 +6535,47 @@ main().catch(console.error);
         { fileName: "runtime-pixels.ts" },
     );
     assert.ok(cpp.includes("bbl::ir::u8_array("), cpp);
+});
+
+test("creates pixels textures out of run order, from a producer taking arguments, their options the same each run", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createTexture2DFromPixels, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Texture2D } from "babylon-lite";
+export function gray(size: number, level: number): Uint8Array {
+    return new Uint8Array(size * size * 4).fill(level);
+}
+class Cache {
+    private readonly textures = new Map<number, Texture2D>();
+    constructor(private readonly engine: EngineContext) {}
+    get(level: number): Texture2D {
+        const cached = this.textures.get(level);
+        if (cached) return cached;
+        const texture = createTexture2DFromPixels(this.engine, gray(2, level), 2, 2, { addressModeU: "repeat", addressModeV: "repeat" });
+        this.textures.set(level, texture);
+        return texture;
+    }
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const cache = new Cache(engine);
+    cache.get(128);
+    cache.get(64);
+    addToScene(scene, createPlane(engine, { width: 1, height: 1 }));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "pixels-cache.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_texture_2d_from_pixels\([^;]*\w+_gray\(/,
+    );
+    assert.ok(manifest.features.includes("texture:pixels"));
+    assert.equal(manifest.assets?.some((asset) => asset.kind === "pixels") ?? false, false);
 });
 
 test("walks a for...of once per element where its body records per call", () => {
@@ -7729,6 +7891,25 @@ if (Math.random() > 0.5) removeFromScene(scene, box);
                 { fileName: "remove-late-light.ts" },
             ),
         /records per call, where the engine reach does not walk it once in run order/,
+    );
+    // In run order, a mesh whichever builder made it, which the reach
+    // need not know: its type says it is one.
+    const unknown = compileIrSource(
+        source("").replace(
+            "addToScene(scene, light);",
+            `addToScene(scene, light);
+const meshes: Mesh[] = [];
+meshes.push(Math.random() > 0.5 ? createBox(engine) : box);
+removeFromScene(scene, meshes[0]!);`,
+        ).replace(
+            'from "babylon-lite";',
+            'from "babylon-lite";\nimport type { Mesh } from "babylon-lite";',
+        ),
+        { fileName: "remove-unknown-mesh.ts" },
+    );
+    assert.match(
+        unknown.cpp,
+        /bbl::remove_from_scene\([^;]*, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\([^;]*, 0\.0\), "a mesh"\)\)/,
     );
 });
 

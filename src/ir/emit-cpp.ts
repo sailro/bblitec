@@ -956,12 +956,15 @@ class ProgramEmitter {
     ): EngineOperand {
         const object = unview(expression);
         const spell = () => this.spell(expression, scope).cpp;
+        const boxed = () =>
+            this.boxed(this.spell(expression, scope), expression.node);
         if (object.kind === "array" && !object.elements.some((e) => e.spread))
             return {
                 get cpp() {
                     return spell();
                 },
                 expression,
+                boxed,
                 elements: () =>
                     object.elements.map((element) =>
                         this.engineOperand(
@@ -979,6 +982,7 @@ class ProgramEmitter {
                     return spell();
                 },
                 expression,
+                boxed,
                 field: (name: string) => {
                     const value = fields.get(name);
                     return (

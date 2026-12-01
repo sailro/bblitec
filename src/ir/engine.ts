@@ -1008,8 +1008,7 @@ export function generationValue(
                     : read?.kind === "global"
                       ? read.name
                       : undefined;
-            if (tag !== PINNED_WGSL_TAG)
-                return UNKNOWN_AT_GENERATION;
+            if (tag !== PINNED_WGSL_TAG) return UNKNOWN_AT_GENERATION;
             return generationTemplate(expression.strings, expression.values);
         }
         // A template literal joins its strings with `String` of each value.
@@ -1172,24 +1171,21 @@ const evaluatingFunctions = new Set<IrFunction>();
 
 /**
  * What a call of a program function returns where generation knows it: a
- * synchronous function whose body is one `return`, each parameter at the
- * value generation knows its argument at (its initializer's, or undefined,
- * where the call passes none), or at the function an argument is
- * (`callbackFunction`), which a call of the parameter then runs.
+ * synchronous function whose body generation runs (`bodyValue`), each
+ * parameter at the value generation knows its argument at (its
+ * initializer's, or undefined, where the call passes none), or at the
+ * function an argument is (`callbackFunction`), which a call of the
+ * parameter then runs.
  */
 function returnedValue(
     fn: IrFunction,
     args: readonly IrArgument[],
     values: readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[],
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
-    const [only] = fn.body.statements;
     if (
         fn.async ||
         fn.generator ||
         fn.owner ||
-        fn.body.statements.length !== 1 ||
-        only?.kind !== "return" ||
-        !only.value ||
         values.length > fn.parameters.length ||
         evaluatingFunctions.has(fn)
     )
@@ -1218,17 +1214,69 @@ function returnedValue(
         if (value === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
         bound.set(parameter.local, value);
     }
-    const returned = only.value;
     evaluatingFunctions.add(fn);
     try {
-        return withPathValues(
-            bound,
-            () => generationValue(returned),
-            callbacks,
-        );
+        const value = bodyValue(fn.body.statements, bound, callbacks);
+        return value === FELL_THROUGH ? undefined : value;
     } finally {
         evaluatingFunctions.delete(fn);
     }
+}
+
+/** A body that ran to its end without a `return` (`bodyValue`). */
+const FELL_THROUGH = Symbol("fell through");
+
+/**
+ * The value a body returns where generation knows it, run statement by
+ * statement: a `const` declaration binds its local (one generation does not
+ * know is read through its initializer), an `if` whose test generation
+ * settles runs the branch it takes, a block runs its statements, a
+ * `return` returns. Any other statement, a reassigned local or a test
+ * generation does not settle makes it unknown.
+ */
+function bodyValue(
+    statements: readonly IrStatement[],
+    bound: Map<IrLocal, GenerationValue>,
+    callbacks: ReadonlyMap<IrLocal, IrExpression>,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION | typeof FELL_THROUGH {
+    const known = (expression: IrExpression) =>
+        withPathValues(bound, () => generationValue(expression), callbacks);
+    for (const statement of statements) {
+        switch (statement.kind) {
+            case "declare": {
+                if (!statement.initializer || statement.local.reassigned)
+                    return UNKNOWN_AT_GENERATION;
+                const value = known(statement.initializer);
+                if (value !== UNKNOWN_AT_GENERATION)
+                    bound.set(statement.local, value);
+                break;
+            }
+            case "if": {
+                const test = known(statement.test);
+                if (test === UNKNOWN_AT_GENERATION) return test;
+                const branch = test ? statement.then : statement.otherwise;
+                const value = branch
+                    ? bodyValue(branch.statements, bound, callbacks)
+                    : FELL_THROUGH;
+                if (value !== FELL_THROUGH) return value;
+                break;
+            }
+            case "block": {
+                const value = bodyValue(
+                    statement.body.statements,
+                    bound,
+                    callbacks,
+                );
+                if (value !== FELL_THROUGH) return value;
+                break;
+            }
+            case "return":
+                return statement.value ? known(statement.value) : undefined;
+            default:
+                return UNKNOWN_AT_GENERATION;
+        }
+    }
+    return FELL_THROUGH;
 }
 
 /**
@@ -1237,6 +1285,19 @@ function returnedValue(
  * `parseFloat` of a known string, and a read of a query a
  * `URLSearchParams` built from a known text holds (search-params.ts).
  */
+/** The pure numeric `Math` members generation answers for numbers it knows. */
+const GENERATION_MATH: ReadonlyMap<string, (...values: number[]) => number> =
+    new Map([
+        ["Math.round", Math.round],
+        ["Math.floor", Math.floor],
+        ["Math.ceil", Math.ceil],
+        ["Math.trunc", Math.trunc],
+        ["Math.abs", Math.abs],
+        ["Math.sign", Math.sign],
+        ["Math.min", Math.min],
+        ["Math.max", Math.max],
+    ]);
+
 function generationCall(
     call: IrExpression & { kind: "call" },
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
@@ -1264,10 +1325,34 @@ function generationCall(
             method[1]!,
             values,
         );
+    // A pure numeric `Math` member of numbers generation knows: JavaScript's own answer.
+    const math = GENERATION_MATH.get(call.callee.name);
+    if (math) {
+        const numbers = values.filter(
+            (value): value is number => typeof value === "number",
+        );
+        return numbers.length === values.length
+            ? math(...numbers)
+            : UNKNOWN_AT_GENERATION;
+    }
     switch (call.callee.name) {
         case "parseFloat":
             return values.length === 1 && typeof first === "string"
                 ? parseFloat(first)
+                : UNKNOWN_AT_GENERATION;
+        // ToNumber of a primitive generation knows.
+        case "Number":
+            return values.length === 0
+                ? 0
+                : values.length === 1 &&
+                    (first === null ||
+                        first === undefined ||
+                        ["number", "string", "boolean"].includes(typeof first))
+                  ? Number(first)
+                  : UNKNOWN_AT_GENERATION;
+        case "Number.isFinite":
+            return values.length === 1 && first !== UNKNOWN_AT_GENERATION
+                ? Number.isFinite(first)
                 : UNKNOWN_AT_GENERATION;
         case "URLSearchParams.prototype.get":
         case "URLSearchParams.prototype.has": {
@@ -1873,6 +1958,8 @@ function pruneSettledBranches(program: IrProgram): void {
     const reads = definesAccessors(program);
     const settled = (test: IrExpression): boolean | undefined =>
         settledTest(test, reads);
+    // The branches not taken, whose functions go once nothing else reaches them.
+    const dropped: (IrExpression | IrBlock)[] = [];
     for (const fn of program.functions) {
         rewriteBlocks(fn.body, (statement) => {
             const taken =
@@ -1880,6 +1967,8 @@ function pruneSettledBranches(program: IrProgram): void {
             if (statement.kind !== "if" || taken === undefined)
                 return undefined;
             const branch = taken ? statement.then : statement.otherwise;
+            const other = taken ? statement.otherwise : statement.then;
+            if (other) dropped.push(other);
             return branch ? { kind: "block", body: branch } : null;
         });
         // A pruned branch may hold another settled conditional: until none.
@@ -1893,6 +1982,7 @@ function pruneSettledBranches(program: IrProgram): void {
                 if (expression.kind !== "conditional" || taken === undefined)
                     return undefined;
                 pruned = true;
+                dropped.push(taken ? expression.otherwise : expression.then);
                 return {
                     node: expression.node,
                     type: expression.type,
@@ -1902,6 +1992,7 @@ function pruneSettledBranches(program: IrProgram): void {
             });
         }
     }
+    for (const branch of dropped) dropUnreachedFunctions(program, branch);
 }
 
 /**
@@ -2570,19 +2661,21 @@ function dropUncalledDeclarations(program: IrProgram): void {
 }
 
 /**
- * Removes the functions `dropped` (an expression the stage took out of
- * the program) referenced that the entry no longer reaches.
+ * Removes the functions `dropped` (an expression or a block the stage took
+ * out of the program) referenced that the entry no longer reaches.
  */
 function dropUnreachedFunctions(
     program: IrProgram,
-    dropped: IrExpression,
+    dropped: IrExpression | IrBlock,
 ): void {
     const kept = reachedFunctions([program.entry]);
     const handlers: IrFunction[] = [];
-    walker((expression) => {
+    const walk = walker((expression) => {
         const target = referencedFunction(expression);
         if (target) handlers.push(target);
-    }).expression(dropped);
+    });
+    if ("statements" in dropped) walk.block(dropped);
+    else walk.expression(dropped);
     const gone = reachedFunctions(handlers);
     program.functions = program.functions.filter(
         (fn) => kept.has(fn) || !gone.has(fn),

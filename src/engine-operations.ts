@@ -482,6 +482,23 @@ export const TUBE = {
     readonly cpp: (engine: string, args: string) => string;
 };
 
+/**
+ * `physicsRaycast(world, from, to, query?)` as both pipelines spell it: the
+ * generated query over its two points and its filter (every membership and
+ * every collision group, triggers missed, where the query names none).
+ */
+export const PHYSICS_RAYCAST = {
+    cpp: (
+        world: string,
+        from: string,
+        to: string,
+        membership = "0xffffffffu",
+        collideWith = "0xffffffffu",
+        shouldHitTriggers = "false",
+    ): string =>
+        `bbl::upstream::physics_raycast(${world}, ${from}, ${to}, ${membership}, ${collideWith}, ${shouldHitTriggers})`,
+} as const;
+
 /** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
 export type ParentStoreKind = "mesh" | "transform-node" | "light";
 
@@ -1191,6 +1208,53 @@ export const CYLINDER_OPTIONS: EngineOptions<
             top === undefined ? "false" : `(${top} == 0.0)`,
         ];
     },
+    initializer: joinedFields,
+};
+
+/**
+ * `CapsuleOptions`, in the pin's option order, which is the record's. The
+ * one builder that resolves its options by truthiness
+ * (`options.height ? options.height : 1`), so an omitted option and a zero
+ * are one answer: the record carries zero for an option the scene did not
+ * name, and the native body supplies every default itself (`radiusTop` to
+ * `radius`, each cap to `capSubdivisions`).
+ */
+export const CAPSULE_OPTIONS: EngineOptions<
+    [string, string, string, string, string, string, string, string, string]
+> = {
+    names: [
+        "height",
+        "radius",
+        "radiusTop",
+        "radiusBottom",
+        "tessellation",
+        "subdivisions",
+        "capSubdivisions",
+        "topCapSubdivisions",
+        "bottomCapSubdivisions",
+    ],
+    forms: {
+        height: "double",
+        radius: "double",
+        radiusTop: "double",
+        radiusBottom: "double",
+        tessellation: "double",
+        subdivisions: "double",
+        capSubdivisions: "double",
+        topCapSubdivisions: "double",
+        bottomCapSubdivisions: "double",
+    },
+    fields: (option) => [
+        option("height") ?? doubleLiteral(0),
+        option("radius") ?? doubleLiteral(0),
+        option("radiusTop") ?? doubleLiteral(0),
+        option("radiusBottom") ?? doubleLiteral(0),
+        option("tessellation") ?? doubleLiteral(0),
+        option("subdivisions") ?? doubleLiteral(0),
+        option("capSubdivisions") ?? doubleLiteral(0),
+        option("topCapSubdivisions") ?? doubleLiteral(0),
+        option("bottomCapSubdivisions") ?? doubleLiteral(0),
+    ],
     initializer: joinedFields,
 };
 
@@ -2214,6 +2278,7 @@ const torusOptions = spelledOptions(TORUS_OPTIONS);
 const torusKnotOptions = spelledOptions(TORUS_KNOT_OPTIONS);
 const planeOptions = spelledOptions(PLANE_OPTIONS);
 const cylinderOptions = spelledOptions(CYLINDER_OPTIONS);
+const capsuleOptions = spelledOptions(CAPSULE_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
 
 /**
@@ -2667,7 +2732,8 @@ function editGizmoArgumentsFromBag(
 /**
  * `createNavMesh`'s build parameters as a fresh `bbl::pal::NavMeshBuildParams`:
  * each field the program names set (`NAV_MESH_BUILD_PARAM_FIELDS`), the
- * rest left absent for the generated plan's own defaults.
+ * rest left absent for the generated plan's own defaults, and the
+ * off-mesh connections packed at run time (`bbl::ir::off_mesh_connections`).
  */
 function navMeshBuildParamsFromBag(options: SpelledField): string {
     const names = options.names ?? [];
@@ -2676,22 +2742,24 @@ function navMeshBuildParamsFromBag(options: SpelledField): string {
             options.fail(NAV_MESH_PARAM_REFUSAL);
         if (name === "doNotReverseIndices")
             options.fail(NAV_MESH_WINDING_REFUSAL);
-        if (name === "offMeshConnections")
-            options.fail(
-                "createNavMesh's offMeshConnections are not spelled by the IR pipeline yet.",
-            );
     }
+    const valueOf = (name: string): SpelledField =>
+        options.field?.(name) ??
+        options.fail(`createNavMesh's ${name} has no value here.`);
     const stores = [...NAV_MESH_BUILD_PARAM_FIELDS].flatMap(([name, field]) => {
         if (!names.includes(name)) return [];
-        const value =
-            options.field?.(name) ??
-            options.fail(
-                `createNavMesh's ${name} is a value generation knows here.`,
-            );
+        const value = valueOf(name);
         return [
             `parameters.${field} = ${value.number?.() ?? value.fail(`createNavMesh's ${name} is a number here.`)};`,
         ];
     });
+    const connections = names.includes("offMeshConnections")
+        ? valueOf("offMeshConnections")
+        : undefined;
+    if (connections && !connections.isNull)
+        stores.push(
+            `parameters.off_mesh_connections = bbl::ir::off_mesh_connections<bbl::pal::NavOffMeshConnection>(${connections.boxed?.() ?? connections.fail("createNavMesh's offMeshConnections are not held as a value here.")});`,
+        );
     return `[&] { bbl::pal::NavMeshBuildParams parameters{}; ${stores.join(" ")} return parameters; }()`;
 }
 
@@ -3532,6 +3600,21 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
+    /** Its result the pin's record (`bbl::ir::physics_raycast_value`); a query bag is the entry compiler's alone. */
+    physicsRaycast: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+            { kind: "unspelled" },
+        ],
+        required: 3,
+        spell: (_engine, [world, from, to]) =>
+            `bbl::ir::physics_raycast_value(${PHYSICS_RAYCAST.cpp(world ?? "", from ?? "", to ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
     agentGoto: {
         features: [],
         parameters: [
@@ -3736,7 +3819,9 @@ export const ENGINE_OPERATIONS = operations({
                 kind: "bag",
                 spell: (world) =>
                     world.boolean?.() ??
-                    world.fail("getPickedNormal's world flag is a boolean here."),
+                    world.fail(
+                        "getPickedNormal's world flag is a boolean here.",
+                    ),
             },
         ],
         required: 1,
@@ -3748,10 +3833,10 @@ export const ENGINE_OPERATIONS = operations({
     /** A plain value: the normalized triple's lanes (`bbl::ir::tuple_value`). */
     normalizeVec3TupleOrUp: {
         features: [NORMALIZE_VEC3.feature],
-        parameters: Array.from(
-            { length: 4 },
-            (): EngineArgument => ({ kind: "number", precision: "double" }),
-        ),
+        parameters: Array.from({ length: 4 }, (): EngineArgument => ({
+            kind: "number",
+            precision: "double",
+        })),
         required: 3,
         spell: (_engine, lanes) =>
             `bbl::ir::tuple_value(${NORMALIZE_VEC3.tuple(lanes.filter((lane) => lane !== undefined))})`,
@@ -4787,7 +4872,8 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "pixels" },
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
-            { kind: "prepared" },
+            // Options generation knows, the same at every run of the call.
+            { kind: "prepared", anywhere: true },
         ],
         required: 4,
         spell: (_engine, [engine, pixels, width, height, options]) =>
@@ -4854,6 +4940,25 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (_engine, [engine, options]) =>
             `bbl::create_cylinder(${engine}, bbl::CylinderOptions{${options ?? defaultOptionFields(CYLINDER_OPTIONS, "double")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    /** A data mesh, as `createCylinder`: its options by truthiness (`CAPSULE_OPTIONS`). */
+    createCapsule: {
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
+        features: ["mesh:capsule"],
+        parameters: [
+            handle("engine"),
+            { kind: "options", options: capsuleOptions, precision: "double" },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_capsule(${engine}, bbl::CapsuleOptions{${options ?? defaultOptionFields(CAPSULE_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
     },
