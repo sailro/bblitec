@@ -9314,17 +9314,32 @@ function checkVectorLiteral(options: IrExpression, name: string): void {
 
 /** `createPhysicsAggregate`'s options at run time (`physicsAggregateOptionsCpp`). */
 function physicsAggregateOptionsFromBag(bag: SpelledField): string {
-    const number = (name: string) =>
-        nullablePhysicsLaneCpp("number", bag.field?.(name)?.cpp);
+    const number = (name: string) => {
+        const field = bag.field?.(name);
+        return nullablePhysicsLaneCpp(
+            "number",
+            field && physicsNumberCpp(field, name),
+        );
+    };
+    const mass = bag.field?.("mass");
+    const asleep = bag.field?.("startAsleep");
     return physicsAggregateOptionsCpp({
-        mass:
-            bag.field?.("mass")?.cpp ??
-            bag.fail("createPhysicsAggregate's options name its mass."),
+        mass: mass
+            ? physicsNumberCpp(mass, "mass")
+            : bag.fail("createPhysicsAggregate's options name its mass."),
         friction: number("friction"),
         restitution: number("restitution"),
         geometry: physicsGeometryLanes(bag),
-        startAsleep: bag.field?.("startAsleep")?.cpp ?? "false",
+        startAsleep: asleep
+            ? (asleep.boolean?.() ??
+              asleep.fail("startAsleep is a boolean here."))
+            : "false",
     });
+}
+
+/** A physics option's number as a double, however the operand holds it. */
+function physicsNumberCpp(field: SpelledField, name: string): string {
+    return field.number?.() ?? field.fail(`${name} is a number here.`);
 }
 
 /**
@@ -9336,12 +9351,16 @@ function physicsGeometryLanes(bag: SpelledField | undefined): string[] {
     return SHAPE_PARAMETERS.map(([pinned, , shape]) => {
         const field = bag?.field?.(pinned);
         if (!field || shape === "number")
-            return nullablePhysicsLaneCpp(shape, field?.cpp);
-        const lanes = ["x", "y", "z"].map(
-            (lane) =>
-                field.field?.(lane)?.cpp ??
-                field.fail(`${pinned} is an { x, y, z } object literal here.`),
-        );
+            return nullablePhysicsLaneCpp(
+                shape,
+                field && physicsNumberCpp(field, pinned),
+            );
+        const lanes = ["x", "y", "z"].map((lane) => {
+            const component =
+                field.field?.(lane) ??
+                field.fail(`${pinned} is an { x, y, z } object literal here.`);
+            return physicsNumberCpp(component, `${pinned}.${lane}`);
+        });
         return nullablePhysicsLaneCpp(shape, `bbl::Vec3d{${lanes.join(", ")}}`);
     });
 }

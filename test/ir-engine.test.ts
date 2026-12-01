@@ -3711,6 +3711,37 @@ main().catch(console.error);
         );
 });
 
+test("spells a physics aggregate's run-time option lanes as numbers, never boxed values", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
+import type { Mesh, PhysicsWorld } from "babylon-lite";
+function aggregate(world: PhysicsWorld, mesh: Mesh, mass: number): void {
+    createPhysicsAggregate(world, mesh, PhysicsShapeType.BOX, { mass, restitution: mass / 2, extents: { x: mesh.scaling.x, y: mesh.scaling.y, z: mesh.scaling.z } });
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const box = createBox(engine, 1);
+    box.scaling.set(2, 0.5, 2);
+    addToScene(scene, box);
+    aggregate(world, box, 1);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "aggregate-lanes.ts" },
+    );
+    assert.match(cpp, /bbl::upstream::create_physics_aggregate\(/);
+    assert.doesNotMatch(cpp, /bbl::Vec3d\{bbl::ir::box\(/);
+    assert.doesNotMatch(cpp, /Nullable<double>\{bbl::ir::box\(/);
+});
+
 test("reaches a physics collision handler through the runtime's event callback", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
