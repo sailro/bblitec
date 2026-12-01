@@ -1127,7 +1127,7 @@ export function resolveShaderUniform(
     context: ShaderMaterialContext,
     material: Value,
     nameExpression: ts.Expression,
-    expectedCounts: number[],
+    expectedCounts: readonly number[],
     compiledName?: string,
 ): ShaderUniformSlot {
     if (!material.shaderVariant) {

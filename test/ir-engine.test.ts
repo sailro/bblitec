@@ -920,6 +920,113 @@ main().catch(console.error);
         );
 });
 
+test("knows a module constant of uniform records an engine operation's options read, and writes typed uniform setters to their slots", () => {
+    const source = (write: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createBox, createShaderMaterial, registerScene, setShaderFloat, setShaderVector3,
+} from "babylon-lite";
+import type { ShaderUniformOption } from "babylon-lite";
+
+const VERTEX = \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);return out;}\`;
+const FRAGMENT = \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+@fragment fn mainFragment(input:VertexOutput)->@location(0) vec4<f32>{return vec4<f32>(uniforms.color * uniforms.depth, 1.0);}\`;
+const UNIFORMS: readonly ShaderUniformOption[] = [
+    { name: "depth", type: "f32" },
+    { name: "color", type: "vec3<f32>" },
+];
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createShaderMaterial({
+        name: "card",
+        vertexSource: VERTEX,
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: UNIFORMS,
+    });
+    ${write}
+    const box = createBox(engine);
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source(
+            'setShaderFloat(material, "depth", 0.6);\n    setShaderVector3(material, "color", [1, 0.25, 0.1]);',
+        ),
+        { fileName: "shader-uniform-constant.ts" },
+    );
+    // Both writes reach their slots, none the run-time lookup by name.
+    assert.doesNotMatch(cpp, /bbl::set_shader_uniform\(/);
+    // A setter's width is its own: a scalar setter on a three-lane uniform refuses.
+    assert.throws(
+        () =>
+            compileIrSource(source('setShaderFloat(material, "color", 1);'), {
+                fileName: "shader-uniform-width.ts",
+            }),
+        (error: unknown) => error instanceof CompileError,
+    );
+});
+
+test("knows shader options built by program functions, a callback and a settled conditional spread", () => {
+    const source = `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createBox, createShaderMaterial, registerScene,
+} from "babylon-lite";
+
+const CULL_BACK = true;
+const LANES = { tint: 2 } as const;
+const VERTEX = \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);return out;}\`;
+
+function stage(name: string, read: (lane: string) => string, base: number): string {
+    return \`fn \${name}() -> f32 { return \${read("lane")} * \${base}.0; }\`;
+}
+const FRAGMENT = \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+\${stage("tintScale", (lane) => \`f32(\${lane.length}) * 0.05\`, LANES.tint)}
+@fragment fn mainFragment(input:VertexOutput)->@location(0) vec4<f32>{return vec4<f32>(tintScale());}\`;
+
+function uniformsOf() {
+    return ["worldViewProjection"] as const;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    box.material = createShaderMaterial({
+        name: "built",
+        vertexSource: VERTEX,
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: uniformsOf(),
+        ...(CULL_BACK ? { backFaceCulling: true } : {}),
+    });
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { manifest } = compileIrSource(source, {
+        fileName: "built-shader-options.ts",
+    });
+    // The builder ran at generation, its callback with it.
+    assert.match(
+        JSON.stringify(manifest),
+        /fn tintScale\(\) -> f32 \{ return f32\(4\) \* 0\.05 \* 2\.0; \}/,
+    );
+});
+
 test("names a shader material whose name generation does not know by its position", () => {
     const source = `import {
     addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,

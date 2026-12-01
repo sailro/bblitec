@@ -3356,35 +3356,9 @@ export const ENGINE_OPERATIONS = operations({
         result: "material",
         synchronous: true,
     },
-    /**
-     * By the uniform's name, which the native runtime resolves (the entry
-     * compiler writes a known program's slot directly).
-     */
-    setShaderUniform: {
-        features: ["material:shader"],
-        parameters: [
-            handle("material"),
-            { kind: "bag", spell: (name) => name.cpp },
-            {
-                kind: "bag",
-                spell: (value) => {
-                    const lanes = value.elements?.();
-                    return lanes
-                        ? uniformLanesCpp(lanes.map((lane) => lane.cpp))
-                        : value.cpp;
-                },
-            },
-        ],
-        required: 3,
-        spell: (engine, [material, name, value]) =>
-            shaderUniformByNameCpp(
-                engine,
-                material ?? "",
-                name ?? "",
-                value ?? "",
-            ),
-        synchronous: true,
-    },
+    setShaderUniform: shaderUniformWrite(),
+    setShaderFloat: shaderUniformWrite(),
+    setShaderVector3: shaderUniformWrite(),
     /**
      * Its sampler by name: the slot the material's program declares it at
      * where the engine reach knows the program and the name (prepared,
@@ -3748,6 +3722,50 @@ export function scenePbrMaterialIndexOf(
 /** `setPbrUnlit`'s tint is written into the material UBO its fragment reads. */
 export const PBR_UNLIT_TINT_REFUSAL =
     "setPbrUnlit's tint must be a static linear RGB colour: it is written into the material UBO the fragment reads.";
+
+/**
+ * The uniform setters, each over the lane counts the uniform it names may
+ * have: any reached width, a scalar, three lanes, a matrix.
+ */
+export const SHADER_UNIFORM_WRITE_LANES = {
+    setShaderUniform: [1, 2, 3, 4, 16],
+    setShaderFloat: [1],
+    setShaderVector3: [3],
+    setShaderMatrix: [16],
+} as const satisfies Readonly<Record<string, readonly number[]>>;
+
+/**
+ * A uniform setter (`SHADER_UNIFORM_WRITE_LANES`): by the uniform's name,
+ * which the native runtime resolves (where the program and the name are
+ * known, both pipelines write its slot directly, `shaderUniformSlot`).
+ */
+function shaderUniformWrite(): EngineOperation {
+    return {
+        features: ["material:shader"],
+        parameters: [
+            handle("material"),
+            { kind: "bag", spell: (name) => name.cpp },
+            {
+                kind: "bag",
+                spell: (value) => {
+                    const lanes = value.elements?.();
+                    return lanes
+                        ? uniformLanesCpp(lanes.map((lane) => lane.cpp))
+                        : value.cpp;
+                },
+            },
+        ],
+        required: 3,
+        spell: (engine, [material, name, value]) =>
+            shaderUniformByNameCpp(
+                engine,
+                material ?? "",
+                name ?? "",
+                value ?? "",
+            ),
+        synchronous: true,
+    };
+}
 
 /**
  * `setPbrAlphaCutoff`'s stamp is read when the scene first builds the

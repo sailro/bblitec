@@ -248,7 +248,7 @@ export class IntrinsicOptions {
     public resolveShaderUniform(
         material: Value,
         nameExpression: ts.Expression,
-        expectedCounts: number[],
+        expectedCounts: readonly number[],
         compiledName?: string,
     ): ShaderUniformSlot {
         return resolveShaderUniform(

@@ -67,6 +67,7 @@ import {
     alphaToCoverageCpp,
     alphaToCoverageTarget,
     scenePbrMaterialIndexOf,
+    SHADER_UNIFORM_WRITE_LANES,
     PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
     PBR_UNLIT_TINT_REFUSAL,
     recordPbrAlphaCutoff,
@@ -767,14 +768,16 @@ export function engineReach(
     const consumedOptions = new Set<IrExpression>();
     const unrolled = new Set<IrStatement>();
     /**
-     * `setShaderUniform` on a shader material the reach knows, by a name
-     * generation knows: the write to the slot generation resolves
-     * (`shaderUniformSlot`), as the entry compiler writes it. Any other
-     * write stays by name, which the native runtime resolves.
+     * A uniform setter (`SHADER_UNIFORM_WRITE_LANES`) on a shader material
+     * the reach knows, by a name generation knows: the write to the slot
+     * generation resolves (`shaderUniformSlot`), as the entry compiler
+     * writes it. Any other write stays by name, which the native runtime
+     * resolves.
      */
     const uniformSlotWrite = (
         call: IrExpression,
         material: Reached | undefined,
+        setter: keyof typeof SHADER_UNIFORM_WRITE_LANES,
     ): void => {
         const name = argument(call, 1);
         const known = name && generationValue(name);
@@ -785,20 +788,40 @@ export function engineReach(
             sceneManifest,
             variant,
             known,
-            [1, 2, 3, 4, 16],
+            SHADER_UNIFORM_WRITE_LANES[setter],
             call.node,
             (message) => refuse(call.node, message),
         );
         const sceneMaterialSlot = material.value.sceneMaterialSlot;
+        // Lanes generation knows: an array literal's, or a Float32Array's
+        // built from one, which stores each lane at float precision.
+        const given = argument(call, 2);
+        const read = given && unview(given);
+        const source =
+            read?.kind === "new-intrinsic" &&
+            read.name === "Float32Array" &&
+            read.arguments.length === 1 &&
+            !read.arguments[0]!.spread
+                ? read.arguments[0]!.value
+                : read;
+        const knownValue = source && generationValue(source);
+        const lanes =
+            slot.count > 1 &&
+            isGenerationList(knownValue) &&
+            knownValue.length === slot.count &&
+            knownValue.every((lane) => typeof lane === "number")
+                ? knownValue.map((lane) => floatLiteral(Number(lane)))
+                : undefined;
         preparedCalls.set(call, (engine, [target, , value]) =>
             shaderUniformSlotWriteCpp(
                 engine,
                 target?.cpp ?? "",
                 sceneMaterialSlot,
                 slot.offset,
-                value
-                    ? uniformComponentsFromBag(value, slot.count)
-                    : refuse(call.node, "setShaderUniform takes a value."),
+                lanes ??
+                    (value
+                        ? uniformComponentsFromBag(value, slot.count)
+                        : refuse(call.node, `${setter} takes a value.`)),
             ),
         );
     };
@@ -2144,7 +2167,9 @@ export function engineReach(
                 generated.add(call);
                 return undefined;
             case "setShaderUniform":
-                uniformSlotWrite(call, args[0]);
+            case "setShaderFloat":
+            case "setShaderVector3":
+                uniformSlotWrite(call, args[0], name);
                 return undefined;
             case "setShaderTexture":
                 textureSlotWrite(call, args[0]);

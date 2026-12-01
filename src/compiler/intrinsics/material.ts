@@ -11,6 +11,7 @@ import {
     PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
     PBR_UNLIT_TINT_REFUSAL,
     recordPbrAlphaCutoff,
+    SHADER_UNIFORM_WRITE_LANES,
     scenePbrMaterialIndexOf,
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
@@ -412,7 +413,7 @@ function compileShaderUniformWrite(
     context: MaterialIntrinsicContext,
     material: Value,
     call: ts.CallExpression,
-    expectedCounts: number[],
+    expectedCounts: readonly number[],
     compiledName?: string,
 ): Value {
     if (!material.shaderVariant) {
@@ -1486,7 +1487,7 @@ function compileSetShaderUniform(
         context,
         material,
         call,
-        [1, 2, 3, 4, 16],
+        SHADER_UNIFORM_WRITE_LANES.setShaderUniform,
         name.staticString,
     );
 }
@@ -1586,7 +1587,12 @@ function compileSetShaderFloat(
     context.expectArgumentCount(call, 3, 3);
     const material = context.compileValue(argumentAt(call, 0));
     context.expectKind(material, "material", argumentAt(call, 0));
-    return compileShaderUniformWrite(context, material, call, [1]);
+    return compileShaderUniformWrite(
+        context,
+        material,
+        call,
+        SHADER_UNIFORM_WRITE_LANES.setShaderFloat,
+    );
 }
 
 function compileSetShaderVector3(
@@ -1596,7 +1602,12 @@ function compileSetShaderVector3(
     context.expectArgumentCount(call, 3, 3);
     const material = context.compileValue(argumentAt(call, 0));
     context.expectKind(material, "material", argumentAt(call, 0));
-    return compileShaderUniformWrite(context, material, call, [3]);
+    return compileShaderUniformWrite(
+        context,
+        material,
+        call,
+        SHADER_UNIFORM_WRITE_LANES.setShaderVector3,
+    );
 }
 
 function compileSetShaderMatrix(
@@ -1612,7 +1623,12 @@ function compileSetShaderMatrix(
     );
     context.expectKind(material, "material", argument);
     const provenance = shaderMatrixWriteProvenance(sharedPinnedContext());
-    const write = compileShaderUniformWrite(context, material, call, [16]);
+    const write = compileShaderUniformWrite(
+        context,
+        material,
+        call,
+        SHADER_UNIFORM_WRITE_LANES.setShaderMatrix,
+    );
     return { ...write, cpp: `/* ${provenance} */ ${write.cpp}` };
 }
 
