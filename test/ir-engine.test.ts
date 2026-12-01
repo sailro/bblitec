@@ -9,7 +9,7 @@ import { CompileError } from "../src/compiler/compile-error.js";
 import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
-import { probeError, rightHandedProbes } from "./right-handed-process.js";
+import { probeValue, rightHandedProbes } from "./right-handed-process.js";
 import {
     engineCallName,
     engineStage,
@@ -4183,7 +4183,7 @@ main().catch(console.error);
     );
 });
 
-test("refuses a right-handed program's container entities as scene nodes, whose native root edit starts left-handed", () => {
+test("spells a right-handed program's container entities as scene nodes, its root edit the pin's unmirrored __root__", () => {
     const source = `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
 import type { SceneNode } from "babylon-lite";
 async function main(): Promise<void> {
@@ -4208,8 +4208,8 @@ main().catch(console.error);
         { probe: "irCompile", argument: JSON.stringify({ source, asset }) },
     ]);
     assert.match(
-        probeError(outcome),
-        /A right-handed program's container entities as scene nodes are not reached yet: the native loader's root edit starts as the left-handed __root__\./,
+        String(probeValue(outcome)),
+        /bbl::set_scene_node_position_component\([^;]*bbl::ir::asset_entities\(/,
     );
 });
 
@@ -7441,11 +7441,21 @@ disposePicker(picker);
     assert.match(cpp, /bbl::enable_detailed_picking\(/);
     assert.match(cpp, /bbl::gpu_pick\(.*640\.0, 360\.0\)/);
     assert.match(cpp, /bbl::ir::nullable_tuple\(bbl::picked_point\(/);
-    assert.match(cpp, /bbl::ir::nullable_tuple\(bbl::picked_normal\(.*, true\)\)/);
-    assert.match(cpp, /bbl::ir::tuple_value\(bbl::js::Tuple<3>\(bbl::upstream::normalize_vec3\(/);
+    assert.match(
+        cpp,
+        /bbl::ir::nullable_tuple\(bbl::picked_normal\(.*, true\)\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::tuple_value\(bbl::js::Tuple<3>\(bbl::upstream::normalize_vec3\(/,
+    );
     assert.match(cpp, /bbl::js::number_to_precision\(/);
     assert.match(cpp, /bbl::dispose_picker\(/);
-    for (const feature of ["picking:gpu", "picking:detailed", "math:normalize-vec3"] as const)
+    for (const feature of [
+        "picking:gpu",
+        "picking:detailed",
+        "math:normalize-vec3",
+    ] as const)
         assert.ok(manifest.features.includes(feature), feature);
 });
 
@@ -7478,7 +7488,9 @@ console.log(info.hit ? (info.pickedMesh?.name ?? "") : "miss");
 });
 
 test("removes a mesh from its scene wherever it runs, and a light in run order", () => {
-    const source = (late: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createSceneContext, registerScene, removeFromScene, startEngine } from "babylon-lite";
+    const source = (
+        late: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createSceneContext, registerScene, removeFromScene, startEngine } from "babylon-lite";
 const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
 const scene = createSceneContext(engine);
 scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
@@ -7511,7 +7523,9 @@ if (Math.random() > 0.5) removeFromScene(scene, box);
 });
 
 test("enables a geometry task's velocity and sizes a box per call at run time", () => {
-    const source = (size: string) => `import { addTask, addToScene, createArcRotateCamera, createBox, createEngine, createGeometryRendererTask, createSceneContext, enableGeometryVelocity, GeometryTextureType, registerScene, startEngine } from "babylon-lite";
+    const source = (
+        size: string,
+    ) => `import { addTask, addToScene, createArcRotateCamera, createBox, createEngine, createGeometryRendererTask, createSceneContext, enableGeometryVelocity, GeometryTextureType, registerScene, startEngine } from "babylon-lite";
 import type { EngineContext, SceneContext } from "babylon-lite";
 function box(engine: EngineContext, scene: SceneContext, size: number): void {
     addToScene(scene, createBox(engine, { size: ${size} }));
@@ -7531,7 +7545,10 @@ await startEngine(engine);
         fileName: "velocity.ts",
     });
     assert.match(cpp, /bbl::upstream::enable_geometry_velocity\(.*, true\)/);
-    assert.match(cpp, /bbl::create_box\(.*, bbl::BoxOptions\{static_cast<float>\(\w+_size\), /);
+    assert.match(
+        cpp,
+        /bbl::create_box\(.*, bbl::BoxOptions\{static_cast<float>\(\w+_size\), /,
+    );
     assert.ok(manifest.features.includes("renderer:geometry-velocity"));
     assert.throws(
         () =>
