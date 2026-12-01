@@ -4999,7 +4999,7 @@ const PBR_TEXTURE_SLOT_PROPS: ReadonlyMap<
  * directly in the body of a walk that definitely runs, which holds no
  * statement that skips an element.
  */
-function runsForEveryRenderable(
+export function runsForEveryRenderable(
     expression: ts.Expression,
     walk: AssetMeshWalk,
 ): boolean {
@@ -5018,6 +5018,39 @@ function runsForEveryRenderable(
         statements.includes(expression.parent) &&
         !skips(body)
     );
+}
+
+/** The native slot a PBR texture prop fills and when its write is admitted (`PBR_TEXTURE_SLOT_PROPS`). */
+export function pbrTextureSlotProp(
+    property: string,
+):
+    | {
+          readonly slot: PbrTextureSlot;
+          readonly setup: "registration" | "definite" | "live" | "rebuilt";
+      }
+    | undefined {
+    return PBR_TEXTURE_SLOT_PROPS.get(property);
+}
+
+/**
+ * What a write of a PBR texture slot records of composition: a bent normal
+ * texture's presence is composition input, a state of the materials the
+ * target reaches, `definite` where every one of them takes it before its
+ * first build.
+ */
+export function recordPbrTextureSlotWrite(
+    sceneManifest: Pick<SceneManifestRecorder, "recordPbrStateWrite">,
+    target: Pick<
+        Value,
+        "scenePbrMaterialIndex" | "assetPbrMaterial" | "assetWholeMeshList"
+    >,
+    slot: PbrTextureSlot,
+    definite: boolean,
+): void {
+    if (slot === "bent_normal")
+        sceneManifest.recordPbrStateWrite(target, {
+            bentNormalTexture: definite ? "definite" : true,
+        });
 }
 
 /**
@@ -5093,18 +5126,17 @@ function emitPbrTextureSlotAssignment(
         expression.right,
         property,
     );
-    if (prop.slot === "bent_normal") {
-        // A write every material of its target definitely takes before its
-        // first build composes that state alone.
-        const definite =
-            target.scenePbrMaterialIndex !== undefined
-                ? !context.isInRuntimeControlFlow() && !target.runtimeIteration
-                : target.assetWholeMeshList !== undefined &&
-                  runsForEveryRenderable(expression, target.assetWholeMeshList);
-        context.sceneManifest.recordPbrStateWrite(target, {
-            bentNormalTexture: definite ? "definite" : true,
-        });
-    }
+    // A write every material of its target definitely takes before its
+    // first build composes that state alone.
+    recordPbrTextureSlotWrite(
+        context.sceneManifest,
+        target,
+        prop.slot,
+        target.scenePbrMaterialIndex !== undefined
+            ? !context.isInRuntimeControlFlow() && !target.runtimeIteration
+            : target.assetWholeMeshList !== undefined &&
+                  runsForEveryRenderable(expression, target.assetWholeMeshList),
+    );
     const engine = context.requireEngine(target, expression);
     if (isPbrMaterialValue(target)) {
         context.emit({

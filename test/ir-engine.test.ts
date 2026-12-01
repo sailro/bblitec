@@ -3692,15 +3692,33 @@ main().catch(console.error);
 });
 
 test("spells a glTF container's entities as its root alone, whose scene nodes the engine reads, and refuses a document with punctual lights", () => {
-    const source = `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
-import type { AssetContainer, SceneNode } from "babylon-lite";
-function countChildren(container: AssetContainer): number {
-    let count = 0;
-    for (const entity of container.entities) {
-        const node = entity as unknown as { children?: unknown[] };
-        count += node.children?.length ?? 0;
+    const source = (helper: string, use: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createStandardMaterial, loadGltf, loadTexture2D, registerScene, setPbrUnlit, startEngine } from "babylon-lite";
+import type { AssetContainer, Mesh, PbrMaterialProps, SceneNode } from "babylon-lite";
+function visit(node: unknown, out: Mesh[]): void {
+    const n = node as { _gpu?: unknown; children?: unknown[] };
+    if (n._gpu) {
+        out.push(node as Mesh);
     }
-    return count;
+    for (const child of n.children ?? []) {
+        visit(child, out);
+    }
+}
+function collectMeshes(container: AssetContainer): Mesh[] {
+    const out: Mesh[] = [];
+    const stack: unknown[] = [...container.entities];
+    while (stack.length > 0) {
+        const node = stack.pop() as { _gpu?: unknown; material?: unknown; children?: unknown[] } | undefined;
+        if (!node) {
+            continue;
+        }
+        if ("_gpu" in node && "material" in node) {
+            ${helper}
+        }
+        if (node.children?.length) {
+            stack.push(...node.children);
+        }
+    }
+    return out;
 }
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -3708,8 +3726,9 @@ async function main(): Promise<void> {
     const scene = createSceneContext(engine);
     scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const container = await loadGltf(engine, "https://example.com/model.gltf");
+    const bent = await loadTexture2D(engine, "https://example.com/bent.png");
     (container.entities[0] as SceneNode).position.x = 0.5;
-    canvas.dataset.count = String(countChildren(container));
+${use}
     addToScene(scene, container);
     await registerScene(scene);
     await startEngine(engine);
@@ -3734,27 +3753,91 @@ main().catch(console.error);
                     : {}),
             }),
         );
-    const compile = (lights: boolean) =>
-        compileIrSource(source, {
+    const push = "out.push(node as unknown as Mesh);";
+    const compile = (use: string, lights = false, helper = push) =>
+        compileIrSource(source(helper, use), {
             fileName: "entities.ts",
             readAssetBytes: () => document(lights),
         });
-    const { cpp, manifest } = compile(false);
+    const refuses = (detail: string, use: string, helper?: string) =>
+        assert.throws(
+            () => compile(use, false, helper),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
+    // A recursive visitor's fill: its elements are the container's meshes.
+    const filled = `    const meshes: Mesh[] = [];
+    for (const entity of container.entities) {
+        visit(entity, meshes);
+    }
+    meshes[0]!.material = createStandardMaterial();`;
+    const { cpp, manifest } = compile(filled);
     assert.match(cpp, /#include <bblite\/ir_engine\.hpp>/);
     assert.match(cpp, /bbl::ir::asset_entities\(/);
     assert.match(
         cpp,
         /bbl::set_scene_node_position_component\([^;]*bbl::ir::unbox_engine<bbl::SceneNodeHandle>\([^;]*, 0u, static_cast<double>\(0\.5\)\)|bbl::set_scene_node_position_component\([^;]*, 0u, /,
     );
+    assert.match(
+        cpp,
+        /bbl::set_mesh_material\(\w+, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\(\w+, 0\.0\), "a mesh"\), /,
+    );
     assert.ok(manifest.features.includes("scene:node-transforms"));
+    // A loop over a proven worklist's call: every mesh of the container, so
+    // a stamp in its body is the container's, and packaging proves the walk.
+    const walked = compile(`    for (const mesh of collectMeshes(container)) {
+        const material = mesh.material as PbrMaterialProps;
+        material.bentNormalTexture = bent;
+        setPbrUnlit(material, [0.5, 0.5, 0.5]);
+    }`);
+    assert.match(
+        walked.cpp,
+        /bbl::set_pbr_texture\(\w+, [^;]*, bbl::MaterialTextureSlot::bent_normal, bbl::StoredTexture\{\w+\}\);/,
+    );
+    assert.equal(walked.manifest.meshWalks?.length, 1);
+    const asset = walked.manifest.assets?.find(
+        (each) => each.kind === "gltf",
+    );
+    assert.deepEqual(asset?.meshWalks, [0]);
+    assert.deepEqual(asset?.sceneUnlit, { tint: [0.5, 0.5, 0.5] });
+    // A list the program may change past the fill knows no mesh.
+    refuses(
+        "A store the engine reach records, on an engine object it does not know, is not reached yet.",
+        `${filled}
+    const alias = meshes;
+    alias.reverse();`,
+    );
+    // A stamp a branch may skip, or on a list a loop does not walk whole.
+    const stamp =
+        "setPbrUnlit on a loaded material stamps its container: a call each mesh of a proven walk in run order takes, directly in the walk's body, is reached; another is not.";
+    refuses(
+        stamp,
+        `    for (const mesh of collectMeshes(container)) {
+        if (canvas.width > 1) setPbrUnlit(mesh.material as PbrMaterialProps);
+    }`,
+    );
+    // A walk that collects anything else proves nothing; neither does an
+    // entity held as a type the engine does not spell.
+    const unfollowed =
+        "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.";
+    refuses(
+        unfollowed,
+        "    console.log(collectMeshes(container).length);",
+        `${push} out.push(node as unknown as Mesh);`,
+    );
+    refuses(
+        unfollowed,
+        "    (container.entities[0] as unknown as { position: { x: number } }).position.x = 1;",
+    );
     assert.throws(
-        () => compile(true),
+        () => compile(filled, true),
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===
                 "Reading container.entities as a list needs a glTF document without punctual lights: a loader that appends them has entities that are not scene nodes.",
     );
 });
+
 
 test("registers a GPU uncapturederror listener on the engine's device, its event the record the program reads", () => {
     const source = (

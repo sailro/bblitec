@@ -1,5 +1,6 @@
 import type ts from "typescript";
 import type { StoreSpelling, TaskTarget } from "./engine-reach.js";
+import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import {
     textDataExtentCpp,
     textRenderableTransform,
@@ -773,6 +774,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         "A diffuse texture the engine reach did not prepare.",
                     );
                 return `bbl::${standardDiffuseTexture(storage).setter}(${options.engine}, ${object.cpp}, ${storedDiffuseOperand(storage, `bbl::StoredTexture{${value.cpp}}`)});`;
+            }
+            // A PBR texture slot the engine reach recorded, filled through
+            // the setter the entry compiler fills it with.
+            if (object.handle === "material") {
+                const spelling = options.storeSpellings.get(node);
+                if (spelling?.kind === "pbr-texture")
+                    return setPbrTextureCpp(
+                        options.engine,
+                        object.cpp,
+                        spelling.slot,
+                        `bbl::StoredTexture{${value.cpp}}`,
+                    );
             }
             // A mesh's receiveShadows lane, as the entry compiler stores it,
             // by whether the reach found the mesh's scene profile.

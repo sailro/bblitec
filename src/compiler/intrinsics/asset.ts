@@ -898,12 +898,6 @@ function gltfContainerDocument(
 /** Per glTF asset, whether its container's entities are its root alone. */
 const gltfSoleRoots = new EmissionWeakMap<CompileAsset, boolean>();
 
-/**
- * Whether a glTF container's entities are its synthetic root alone: its
- * document declares no punctual lights (`declaresPunctualLights`), the
- * loader's only appended entities. Undefined where generation reads no
- * asset bytes.
- */
 /** Why a container's `entities` is not read as a list, both pipelines' words. */
 export const ENTITIES_LIST_REFUSALS = {
     container:
@@ -911,6 +905,12 @@ export const ENTITIES_LIST_REFUSALS = {
     lights: "Reading container.entities as a list needs a glTF document without punctual lights: a loader that appends them has entities that are not scene nodes.",
 } as const;
 
+/**
+ * Whether a glTF container's entities are its synthetic root alone: its
+ * document declares no punctual lights (`declaresPunctualLights`), the
+ * loader's only appended entities. Undefined where generation reads no
+ * asset bytes.
+ */
 export function gltfEntitiesSoleRoot(
     context: GltfContainerContext,
     call: ts.Node,

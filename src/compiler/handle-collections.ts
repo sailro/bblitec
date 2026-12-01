@@ -1006,19 +1006,17 @@ export class HandleCollections {
         ) {
             return undefined;
         }
-        const declaration = resolveFunctionDeclaration(
+        const resolved = resolveFunctionDeclaration(
             this.context.checker,
             call.expression,
             (node, message) => this.context.fail(node, message),
         );
-        if (
-            !declaration ||
-            !ts.isFunctionDeclaration(declaration) ||
-            !(
-                isImportedMeshFlattenWalk(declaration) ||
-                isClosureMeshFlattenCollector(declaration)
-            )
-        ) {
+        const declaration =
+            resolved && ts.isFunctionDeclaration(resolved)
+                ? resolved
+                : undefined;
+        const descriptor = declaration && sourceMeshFlattenWalk(declaration);
+        if (!declaration || !descriptor) {
             return undefined;
         }
         const owner = this.context.compileValue(argumentAt(call, 0));
@@ -1033,11 +1031,6 @@ export class HandleCollections {
             return undefined;
         }
         this.requireLoaderFlattenedContainer(owner.asset, call);
-        const descriptor: CompiledMeshWalk = {
-            kind: "source",
-            parameter: declaration.parameters[0]!.name.getText(),
-            body: declaration.body!.getText(),
-        };
         return {
             target: this.sourceMeshWalk(
                 owner,
@@ -1064,19 +1057,13 @@ export class HandleCollections {
             identity === undefined
                 ? undefined
                 : `${walk.kind}\u0000${identity}`;
-        let index =
-            key === undefined ? -1 : (this.meshWalkIdentities.get(key) ?? -1);
-        if (index < 0) {
-            const serialized = JSON.stringify(walk);
-            index = this.context.sceneManifest.meshWalks.findIndex(
-                (candidate) => JSON.stringify(candidate) === serialized,
-            );
-        }
-        if (index < 0)
-            index = this.context.sceneManifest.meshWalks.push(walk) - 1;
+        const index = demandMeshWalk(
+            this.context.sceneManifest,
+            owner.asset,
+            walk,
+            key === undefined ? undefined : this.meshWalkIdentities.get(key),
+        );
         if (key !== undefined) this.meshWalkIdentities.set(key, index);
-        const demanded = (writable(owner.asset).meshWalks ??= []);
-        if (!demanded.includes(index)) writable(demanded).push(index);
         return {
             ...target,
             containerCpp: `bbl::asset_mesh_walk(${target.engineCpp}, ${owner.cpp}, ${index})`,
@@ -1142,62 +1129,15 @@ export class HandleCollections {
         ) {
             return undefined;
         }
-        const statement = declaration.parent?.parent;
-        if (
-            !statement ||
-            !ts.isVariableStatement(statement) ||
-            statement.declarationList.declarations.length !== 1
-        ) {
+        const fill = recursiveMeshFlattenFill(
+            declaration,
+            this.context.checker,
+            (node, message) => this.context.fail(node, message),
+        );
+        if (!fill) {
             return undefined;
         }
-        const loop = nextSibling(statement);
-        if (
-            !loop ||
-            !ts.isForOfStatement(loop) ||
-            isSuspensionPoint(loop) ||
-            !ts.isVariableDeclarationList(loop.initializer) ||
-            loop.initializer.declarations.length !== 1
-        ) {
-            return undefined;
-        }
-        const entity = loop.initializer.declarations[0]!.name;
-        const entities = this.context.unwrap(loop.expression);
-        if (
-            !ts.isIdentifier(entity) ||
-            !ts.isPropertyAccessExpression(entities) ||
-            entities.name.text !== "entities"
-        ) {
-            return undefined;
-        }
-        const body = singleExpressionStatement(loop.statement);
-        const visit = body && unwrapWalkExpression(body);
-        if (
-            !visit ||
-            !ts.isCallExpression(visit) ||
-            !ts.isIdentifier(visit.expression) ||
-            visit.arguments.length !== 2 ||
-            !isIdentifierRead(argumentAt(visit, 0), entity) ||
-            !isIdentifierRead(argumentAt(visit, 1), declaration.name)
-        ) {
-            return undefined;
-        }
-        const resolve = (
-            identifier: ts.Identifier,
-        ): ts.FunctionDeclaration | undefined => {
-            const found = resolveFunctionDeclaration(
-                this.context.checker,
-                identifier,
-                (node, message) => this.context.fail(node, message),
-            );
-            return found && ts.isFunctionDeclaration(found) ? found : undefined;
-        };
-        const walk = resolve(visit.expression);
-        if (
-            !walk ||
-            !isRecursiveMeshFlattenVisitor(walk, resolve, this.context.checker)
-        ) {
-            return undefined;
-        }
+        const { loop, entities } = fill;
         const owner = this.context.compileValue(entities.expression);
         if (owner.kind !== "asset" || !owner.asset) {
             return undefined;
@@ -3647,6 +3587,118 @@ function isOptionalChildrenLength(
         return false;
     }
     return isPropertyReadOf(current.expression, node, "children");
+}
+
+/**
+ * The source walk a container-flatten helper is (`<walk>(container)`), when
+ * its body is proven a closed, total collector: the worklist spelling or the
+ * closure one. Packaging executes it over the pinned hierarchy
+ * (`evaluateMeshWalks`), which refuses one that misses or repeats a mesh.
+ */
+export function sourceMeshFlattenWalk(
+    declaration: ts.FunctionDeclaration,
+): CompiledMeshWalk | undefined {
+    return isImportedMeshFlattenWalk(declaration) ||
+        isClosureMeshFlattenCollector(declaration)
+        ? {
+              kind: "source",
+              parameter: declaration.parameters[0]!.name.getText(),
+              body: declaration.body!.getText(),
+          }
+        : undefined;
+}
+
+/**
+ * The recursive-visitor fill of an empty mesh list (`assetRecursiveFlattenDeclaration`):
+ * the declaration, then the loop over a container's `entities` whose body is
+ * the one call of a proven visitor (`isRecursiveMeshFlattenVisitor`) with
+ * each entity and the list. Its driver loop and the `entities` read.
+ */
+export function recursiveMeshFlattenFill(
+    declaration: ts.VariableDeclaration,
+    checker: ts.TypeChecker,
+    fail: (node: ts.Node, message: string) => never,
+):
+    | {
+          readonly loop: ts.ForOfStatement;
+          readonly entities: ts.PropertyAccessExpression;
+          readonly visit: ts.CallExpression;
+      }
+    | undefined {
+    const statement = declaration.parent?.parent;
+    if (
+        !ts.isIdentifier(declaration.name) ||
+        !statement ||
+        !ts.isVariableStatement(statement) ||
+        statement.declarationList.declarations.length !== 1
+    ) {
+        return undefined;
+    }
+    const loop = nextSibling(statement);
+    if (
+        !loop ||
+        !ts.isForOfStatement(loop) ||
+        isSuspensionPoint(loop) ||
+        !ts.isVariableDeclarationList(loop.initializer) ||
+        loop.initializer.declarations.length !== 1
+    ) {
+        return undefined;
+    }
+    const entity = loop.initializer.declarations[0]!.name;
+    const entities = unwrapWalkExpression(loop.expression);
+    if (
+        !ts.isIdentifier(entity) ||
+        !ts.isPropertyAccessExpression(entities) ||
+        entities.name.text !== "entities"
+    ) {
+        return undefined;
+    }
+    const body = singleExpressionStatement(loop.statement);
+    const visit = body && unwrapWalkExpression(body);
+    if (
+        !visit ||
+        !ts.isCallExpression(visit) ||
+        !ts.isIdentifier(visit.expression) ||
+        visit.arguments.length !== 2 ||
+        !isIdentifierRead(argumentAt(visit, 0), entity) ||
+        !isIdentifierRead(argumentAt(visit, 1), declaration.name)
+    ) {
+        return undefined;
+    }
+    const resolve = (
+        identifier: ts.Identifier,
+    ): ts.FunctionDeclaration | undefined => {
+        const found = resolveFunctionDeclaration(checker, identifier, fail);
+        return found && ts.isFunctionDeclaration(found) ? found : undefined;
+    };
+    const walk = resolve(visit.expression);
+    return walk && isRecursiveMeshFlattenVisitor(walk, resolve, checker)
+        ? { loop, entities, visit }
+        : undefined;
+}
+
+/**
+ * A proven walk's index in the manifest's walks (`known`, else the one
+ * serialized alike, else a new one), demanded of its asset: packaging
+ * observes it over the asset's hierarchy (`packageMeshWalks`).
+ */
+export function demandMeshWalk(
+    manifest: { readonly meshWalks: CompiledMeshWalk[] },
+    asset: CompileAsset,
+    walk: CompiledMeshWalk,
+    known?: number,
+): number {
+    let index = known ?? -1;
+    if (index < 0) {
+        const serialized = JSON.stringify(walk);
+        index = manifest.meshWalks.findIndex(
+            (candidate) => JSON.stringify(candidate) === serialized,
+        );
+    }
+    if (index < 0) index = manifest.meshWalks.push(walk) - 1;
+    const demanded = (writable(asset).meshWalks ??= []);
+    if (!demanded.includes(index)) writable(demanded).push(index);
+    return index;
 }
 
 /**
