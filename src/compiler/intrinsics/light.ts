@@ -1,17 +1,15 @@
 import { assetPathCpp } from "../assets.js";
-import { ENGINE_OPERATIONS } from "../../engine-operations.js";
+import {
+    ENGINE_OPERATIONS,
+    rectAreaLightingCpp,
+    rectAreaLtcTables,
+} from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { argumentAt } from "../syntax.js";
-import { lightKindFacts, type Value } from "../types.js";
+import type { Value } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
 import { recordAt } from "../record-access.js";
-import { doubleLiteral } from "../../cpp-literals.js";
-import { sharedPinnedContext } from "../../lowering/context.js";
-import {
-    areaLightLtcSources,
-    rectAreaLightDefaultIntensity,
-} from "../../lowering/rect-area-light-lowerer.js";
 import { areaLightImageSource } from "../../pinned-rect-area-lights.js";
 
 export interface LightIntrinsicContext
@@ -129,22 +127,25 @@ export function compileLightIntrinsic(
             // src/light/rect-area-light.ts createRectAreaLight(position,
             // width, height, intensity = 1): its `validateSize` checks run
             // natively in the lowered factory, in the pin's order.
-            context.expectArgumentCount(call, 3, 4);
+            const operation = ENGINE_OPERATIONS.createRectAreaLight;
+            context.expectArgumentCount(call, operation.required, 4);
             const engine = context.requireDefaultEngine(call);
             const position = context.compileVec3(argumentAt(call, 0), "float");
             const width = context.compileNumber(argumentAt(call, 1), "double");
             const height = context.compileNumber(argumentAt(call, 2), "double");
             const intensity = call.arguments[3]
                 ? context.compileNumber(call.arguments[3], "double")
-                : doubleLiteral(
-                      rectAreaLightDefaultIntensity(sharedPinnedContext()),
-                  );
-            context.reachFeature(lightKindFacts.rectArea.feature, call);
+                : undefined;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "light",
-                cpp:
-                    `bbl::create_rect_area_light(` +
-                    `${engine}, ${position}, ${width}, ${height}, ${intensity})`,
+                cpp: operation.spell(engine, [
+                    position,
+                    width,
+                    height,
+                    intensity,
+                ]),
                 engineCpp: engine,
                 lightKind: "rectArea",
                 lightIdentity: {},
@@ -160,18 +161,24 @@ export function compileLightIntrinsic(
             context.expectArgumentCount(call, 1, 1);
             const scene = context.compileValue(argumentAt(call, 0));
             context.expectKind(scene, "scene", argumentAt(call, 0));
-            context.reachFeature("light:rect-area-lighting", call);
+            for (const feature of ENGINE_OPERATIONS.enableRectAreaLights
+                .features)
+                context.reachFeature(feature, call);
             // The pin's decoded LTC tables, packaged by generation as the
             // load-hdr BRDF LUT is.
-            const tables = areaLightLtcSources.map((source) =>
-                assetPathCpp(
-                    context.assetRegistry.registerAsset(source, "texture")
-                        .output,
-                ),
-            );
             return {
                 kind: "void",
-                cpp: `bbl::enable_rect_area_lights(${scene.cpp}, ${tables.join(", ")})`,
+                cpp: rectAreaLightingCpp(
+                    scene.cpp,
+                    rectAreaLtcTables((source) =>
+                        assetPathCpp(
+                            context.assetRegistry.registerAsset(
+                                source,
+                                "texture",
+                            ).output,
+                        ),
+                    ),
+                ),
             };
         }
 

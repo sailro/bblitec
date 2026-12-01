@@ -25,6 +25,11 @@ import {
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
+import { sharedPinnedContext } from "./lowering/context.js";
+import {
+    areaLightLtcSources,
+    rectAreaLightDefaultIntensity,
+} from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
 import { splatContainerByLoader } from "./compiler/assets.js";
 import { PARTICLE_REGISTRATION_FEATURES } from "./compiler/intrinsics/particle.js";
@@ -88,6 +93,61 @@ export interface SpelledField {
     readonly names?: readonly string[];
     readonly fail: (message: string) => never;
 }
+
+/**
+ * A splat cloud's `updateData(buffer)`: its rows replaced by the buffer's,
+ * over the engine, the cloud and the buffer's `js::ArrayBuffer`; the
+ * feature it reaches.
+ */
+export const SPLAT_DATA_UPDATE = {
+    feature: "loader:splat-data",
+    spell: (engine: string, cloud: string, buffer: string): string =>
+        `bbl::update_splat_data(${engine}, ${cloud}, ${buffer})`,
+} as const satisfies {
+    readonly feature: Feature;
+    readonly spell: (engine: string, cloud: string, buffer: string) => string;
+};
+
+/**
+ * The pin's LTC tables generation decodes for `enableRectAreaLights`, each
+ * packaged by `register`, which gives its path (as the load-hdr BRDF LUT is).
+ */
+export function rectAreaLtcTables(
+    register: (source: string) => string,
+): string[] {
+    return areaLightLtcSources.map(register);
+}
+
+/**
+ * `enableRectAreaLights(scene)`: the scene's half of the pin's opt-in
+ * (the disposed-scene refusal, the decoded tables' load, the flag the
+ * variant keys read), over the packaged tables (`rectAreaLtcTables`).
+ */
+export function rectAreaLightingCpp(
+    scene: string,
+    tables: readonly string[],
+): string {
+    return `bbl::enable_rect_area_lights(${scene}, ${tables.join(", ")})`;
+}
+
+/** The feature a store to a light's `parent` reaches (`lightParentCpp`). */
+export const LIGHT_PARENT_FEATURE: Feature = "light:hierarchy";
+
+/** `light.parent = node`: the light's world composed under the node's, `undefined` for null (`LIGHT_PARENT_FEATURE`). */
+export function lightParentCpp(
+    engine: string,
+    light: string,
+    parent: string | undefined,
+): string {
+    return `bbl::set_light_parent(${engine}, ${light}, bbl::SceneNodeHandle{${parent ?? "bbl::AssetHandle{}"}});`;
+}
+
+/** The scene node kinds a light's `parent` takes. */
+export const LIGHT_PARENT_KINDS: readonly string[] = [
+    "mesh",
+    "transform-node",
+    "asset-root",
+];
 
 /** The `Sprite2DProps` fields the pinned writer reads. */
 const SPRITE_2D_PROPS: readonly string[] = [
@@ -366,6 +426,35 @@ export const GROUND_OPTIONS: EngineOptions<
     // The UV scale's lanes are a `bbl::Vec2`.
     initializer: ([width, height, subdivisions, u, v]) =>
         `${width}, ${height}, ${subdivisions}, bbl::Vec2{${u}, ${v}}`,
+};
+
+/** The height range a height map displaces its grid by: `minHeight` and `maxHeight`, the pin's 0 and 1 where omitted. */
+export function heightRangeFields(
+    option: (name: string) => string | undefined,
+): [string, string] {
+    return [option("minHeight") ?? "0.0", option("maxHeight") ?? "1.0"];
+}
+
+/**
+ * `createGroundFromHeightMap`'s options: the flat grid's
+ * (`GROUND_OPTIONS`), which the pin builds first, then its height range
+ * (`heightRangeFields`).
+ */
+export const GROUND_HEIGHT_MAP_OPTIONS: EngineOptions<
+    [string, string, string, string, string, string, string]
+> = {
+    names: [...GROUND_OPTIONS.names, "minHeight", "maxHeight"],
+    forms: {
+        ...GROUND_OPTIONS.forms,
+        minHeight: "double",
+        maxHeight: "double",
+    },
+    fields: (option, precision) => [
+        ...GROUND_OPTIONS.fields(option, precision),
+        ...heightRangeFields(option),
+    ],
+    initializer: ([width, height, subdivisions, u, v, min, max]) =>
+        `bbl::GroundOptions{${GROUND_OPTIONS.initializer([width, height, subdivisions, u, v])}}, ${min}, ${max}`,
 };
 
 /**
@@ -1270,6 +1359,7 @@ export function sceneRegistrationDefinition(task?: {
 const sphereOptions = spelledOptions(SPHERE_OPTIONS);
 const boxOptions = spelledOptions(BOX_OPTIONS);
 const groundOptions = spelledOptions(GROUND_OPTIONS);
+const groundHeightMapOptions = spelledOptions(GROUND_HEIGHT_MAP_OPTIONS);
 const torusOptions = spelledOptions(TORUS_OPTIONS);
 const torusKnotOptions = spelledOptions(TORUS_KNOT_OPTIONS);
 const planeOptions = spelledOptions(PLANE_OPTIONS);
@@ -1370,23 +1460,15 @@ const handle = (kind: EngineObjectKind): EngineArgument => ({
     handle: kind,
 });
 
-/** A container loader's call, by its row (`splatContainerByLoader`). */
+/** A container loader's call over its scene and the asset path the reach prepared, by its row (`splatContainerByLoader`). */
 function splatContainerLoad(loader: string): EngineOperation {
     const row = splatContainerByLoader(loader)!;
-    return splatLoad(row.entryPoint, [row.feature]);
-}
-
-/** A splat loader's call over its scene and the asset path the reach prepared. */
-function splatLoad(
-    entryPoint: string,
-    features: readonly Feature[],
-): EngineOperation {
     return {
-        features: ["loader:splat", ...features, "renderer:scene"],
+        features: ["loader:splat", row.feature, "renderer:scene"],
         parameters: [handle("scene"), { kind: "prepared" }],
         required: 2,
-        spell: (_engine, [scene, url]) =>
-            `bbl::${entryPoint}(${scene}, ${url})`,
+        spell: (_engine, [scene, path]) =>
+            `bbl::${row.entryPoint}(${scene}, ${path})`,
         result: "splat-mesh",
         synchronous: true,
     };
@@ -1958,29 +2040,12 @@ export const ENGINE_OPERATIONS = operations({
     stopParticleSystem: generationStep(1),
     animateParticleSystem: generationStep(2),
     /**
-     * The splat loaders: the cloud's asset the reach registers and prepares
-     * (`SPLAT_CONTAINERS` for the containers), the native entry point the
-     * loader's row names; `loadSplat`'s shader fragments are generation's.
+     * The splat containers' loaders, as `loadSplat`: the cloud's asset the
+     * reach registers and prepares, the native entry point and feature
+     * the container's row names (`SPLAT_CONTAINERS`).
      */
-    loadSplat: {
-        ...splatLoad("load_splat", []),
-        parameters: [
-            handle("scene"),
-            { kind: "prepared" },
-            { kind: "absorbed" },
-        ],
-    },
     loadSPZ: splatContainerLoad("loadSPZ"),
     loadSOG: splatContainerLoad("loadSOG"),
-    /** The cloud's TRS baked into its rows, the lowered pinned bake's entry point. */
-    bakeCurrentTransformIntoVertices: {
-        features: ["loader:splat-bake"],
-        parameters: [handle("splat-mesh")],
-        required: 1,
-        spell: (engine, [splat]) =>
-            `bbl::bake_current_transform_into_vertices(${engine}, ${splat})`,
-        synchronous: true,
-    },
     /**
      * The text family's static path: generation loads the font and shapes
      * each default text data (`recordTextData`), which native creates by
@@ -2433,6 +2498,34 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::attach_free_control(${engine}, ${camera}, ${scene})`,
         synchronous: true,
     },
+    /**
+     * `createRectAreaLight(position, width, height, intensity?)`: the pin's
+     * `validateSize` checks run in the lowered factory; the default
+     * intensity is the pinned factory's.
+     */
+    createRectAreaLight: {
+        lightKind: "rectArea",
+        features: [lightKindFacts.rectArea.feature],
+        parameters: [
+            { kind: "vec3", precision: "float" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (engine, [position, width, height, intensity]) =>
+            `bbl::create_rect_area_light(${engine}, ${position}, ${width}, ${height}, ${intensity ?? doubleLiteral(rectAreaLightDefaultIntensity(sharedPinnedContext()))})`,
+        result: "light",
+        synchronous: true,
+    },
+    /** The scene's opt-in, which the engine reach spells whole over its packaged tables (`rectAreaLightingCpp`). */
+    enableRectAreaLights: {
+        features: ["light:rect-area-lighting"],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: () => "",
+        synchronous: true,
+    },
     createDirectionalLight: {
         lightKind: "directional",
         features: [lightKindFacts.directional.feature],
@@ -2554,6 +2647,25 @@ export const ENGINE_OPERATIONS = operations({
         result: "mesh",
         synchronous: true,
     },
+    /** Its height map is the packaged texture the engine reach prepared. */
+    createGroundFromHeightMap: {
+        sceneMesh: "ground",
+        features: ["mesh:ground-heightmap"],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            {
+                kind: "options",
+                options: groundHeightMapOptions,
+                precision: "double",
+            },
+        ],
+        required: 2,
+        spell: (_engine, [engine, path, options]) =>
+            `bbl::create_ground_from_height_map(${engine}, ${options ?? defaultOptionFields(GROUND_HEIGHT_MAP_OPTIONS, "double")}, ${path})`,
+        result: "mesh",
+        synchronous: true,
+    },
     createTorus: {
         sceneMesh: "torus",
         features: ["mesh:torus"],
@@ -2580,6 +2692,16 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, options, surfaceSized]) =>
             `bbl::create_render_target_texture(${engine}, ${options}${surfaceSized ? `, ${surfaceSized}` : ""})`,
         result: "render-target-texture",
+        synchronous: true,
+    },
+    /** Stamps a created PBR material's composition row with the gamma-decoded albedo (`recordScenePbrGammaAlbedo`). */
+    setPbrGammaAlbedo: {
+        ordered: true,
+        features: ["material:pbr-gamma-albedo"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::set_pbr_gamma_albedo(${engine}, ${material})`,
         synchronous: true,
     },
     /** Stamps a created PBR material's composition row as a skybox (the engine reach's `setPbrSkybox`). */
@@ -2865,6 +2987,36 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, path]) =>
             gltfLoadCpp(engine ?? "", path ?? "", false),
         result: "asset",
+        synchronous: true,
+    },
+    /**
+     * `loadSplat(scene, url)`: the cloud at the packaged path the engine
+     * reach prepared, a scene renderable as a loaded glTF is. The shader
+     * plugins a third argument lists compose the splat stages at
+     * generation and spell nothing.
+     */
+    loadSplat: {
+        features: ["loader:splat", "renderer:scene"],
+        parameters: [
+            handle("scene"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: (_engine, [scene, path]) => `bbl::load_splat(${scene}, ${path})`,
+        result: "splat-mesh",
+        synchronous: true,
+    },
+    /**
+     * `bakeCurrentTransformIntoVertices(splat)`: the cloud's rows through
+     * its world matrix, its TRS reset; reaching it keeps the row buffer.
+     */
+    bakeCurrentTransformIntoVertices: {
+        features: ["loader:splat-bake"],
+        parameters: [handle("splat-mesh")],
+        required: 1,
+        spell: (engine, [splat]) =>
+            `bbl::bake_current_transform_into_vertices(${engine}, ${splat})`,
         synchronous: true,
     },
     /** Its features, file and options are `registerBabylonLoad`'s. */

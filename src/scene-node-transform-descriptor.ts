@@ -104,8 +104,9 @@ export function sceneNodeTransformDescriptor(
 
 /**
  * The native place of a scene node's lane (`node.position`), for an owner
- * of `kind` (`mesh`, `transform-node`, `splat-mesh`, `scene-node`, `asset-root`)
- * held as `owner` in the engine `engine`: its components are read off it.
+ * of `kind` (`mesh`, `transform-node`, `splat-mesh`, `scene-node`,
+ * `asset-root`) held as `owner` in the engine `engine`: its components
+ * are read off it.
  */
 export function sceneNodeVectorCpp(
     kind: string,
@@ -182,6 +183,13 @@ export function meshTransformComponentCpp(
         `bbl::mark_mesh_dirty(${engine}, ${mesh});`,
     ];
 }
+
+/** The lanes of a splat cloud a store writes: the ones `build_splat_world` composes. */
+export const SPLAT_TRANSFORM_LANES: readonly string[] = [
+    "position",
+    "rotation",
+    "scaling",
+];
 
 export function isTrsVectorName(
     name: string,

@@ -551,19 +551,57 @@ export function helperHandleRead(
           readonly feature?: Feature;
       }
     | undefined {
+    const rule = helperRule(owner, property);
+    return rule?.helper !== undefined && isEngineObjectKind(rule.value)
+        ? {
+              cpp: helperCallCpp(rule, rule.helper, ownerCpp, engineCpp),
+              handle: rule.value,
+              ...(rule.feature ? { feature: rule.feature } : {}),
+          }
+        : undefined;
+}
+
+/**
+ * A helper rule's read of an engine object `owner.property` producing
+ * data (`splat.splatsData`): its native call, as `helperHandleRead`'s,
+ * the data type it yields and the feature the read reaches.
+ */
+export function helperDataRead(
+    owner: string,
+    property: string,
+    ownerCpp: string,
+    engineCpp: string,
+):
+    | {
+          readonly cpp: string;
+          readonly dataType: DataType;
+          readonly feature?: Feature;
+      }
+    | undefined {
+    const rule = helperRule(owner, property);
+    return rule?.helper !== undefined &&
+        rule.value === "data" &&
+        rule.dataType !== undefined
+        ? {
+              cpp: helperCallCpp(rule, rule.helper, ownerCpp, engineCpp),
+              dataType: rule.dataType,
+              ...(rule.feature ? { feature: rule.feature } : {}),
+          }
+        : undefined;
+}
+
+/** The helper rule that claims `owner.property`, if one does. */
+function helperRule(
+    owner: string,
+    property: string,
+): (PropertyRead & { readonly helper?: string }) | undefined {
     for (const rule of propertyRules)
         if (
             rule.owner === owner &&
             rule.property === property &&
-            "helper" in rule &&
-            rule.helper !== undefined &&
-            isEngineObjectKind(rule.value)
+            "helper" in rule
         )
-            return {
-                cpp: helperCallCpp(rule, rule.helper, ownerCpp, engineCpp),
-                handle: rule.value,
-                ...(rule.feature ? { feature: rule.feature } : {}),
-            };
+            return rule;
     return undefined;
 }
 

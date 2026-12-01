@@ -189,7 +189,6 @@ export function engineStage(
     recordLocalInitializers(program);
     recordParameterArguments(program, checker);
     const engine_ = engineLocal(program);
-    foldEngineSampleCount(program, engine_);
     foldShaderSources(program);
     foldModuleRelativeAssets(program, checker);
     // The folds replaced initializers: what follows reads the folded ones.
@@ -270,16 +269,38 @@ const unchangedLocals = new WeakSet<IrLocal>();
 export function unchangedLocal(local: IrLocal): boolean {
     return unchangedLocals.has(local);
 }
+/**
+ * Per program, the property names no store, `delete` or `Object.assign`
+ * writes (`unwritten`): what run order bound to such a field of an object
+ * literal is what each read of it sees; and those of them every read of
+ * which also leaves the value as it is (`unchanged`, `unchangedLocals`'
+ * reads), which an array literal held there needs.
+ */
+const programFields = new WeakMap<
+    IrProgram,
+    {
+        /** Undefined where an `Object.assign` may write any name. */
+        readonly written: ReadonlySet<string> | undefined;
+        /** The names a read of which may change the value. */
+        readonly changing: ReadonlySet<string>;
+    }
+>();
+/** Whether nothing writes a property named `name` (`programFields`). */
+export function unwrittenField(program: IrProgram, name: string): boolean {
+    const written = programFields.get(program)?.written;
+    return written !== undefined && !written.has(name);
+}
+/** Whether nothing writes a property named `name` and every read of one leaves it as it is (`programFields`). */
+export function unchangedField(program: IrProgram, name: string): boolean {
+    return (
+        unwrittenField(program, name) &&
+        programFields.get(program)?.changing.has(name) === false
+    );
+}
 const loopIterables = new WeakMap<IrLocal, IrExpression>();
 /** What a `for...of` local the program never reassigns takes each value of (`loopIterables`). */
 export function loopIterable(local: IrLocal): IrExpression | undefined {
     return loopIterables.get(local);
-}
-/** The `for...of` locals whose loop body no jump leaves (`break`, `continue`, `return`): each takes every value once, in order. */
-const eachValueLoops = new WeakSet<IrLocal>();
-/** Whether a `for...of` local takes every value of its iterable once, in order (`eachValueLoops`). */
-export function loopTakesEach(local: IrLocal): boolean {
-    return eachValueLoops.has(local);
 }
 /** The pin's `wgsl` tag, through the package entry or its own module. */
 const PINNED_WGSL_TAG: readonly string[] = [
@@ -546,7 +567,6 @@ function recordLocalInitializers(program: IrProgram): void {
     // A store, an update or a delete through a property or an element of
     // a local, at any depth, changes its literal.
     const stored = new Set<IrLocal>();
-    const calls: (IrExpression & { kind: "call" })[] = [];
     const storeThrough = (target: IrPlace): void => {
         let object =
             target.kind === "property" || target.kind === "element"
@@ -563,18 +583,47 @@ function recordLocalInitializers(program: IrProgram): void {
         takers.push(taker);
         literalTakers.set(read.local, takers);
     };
-    const count = (counts: Map<IrLocal, number>, local: IrLocal) =>
-        counts.set(local, (counts.get(local) ?? 0) + 1);
+    const fieldReads = new Map<string, number>();
+    const unchangingFieldReads = new Map<string, number>();
+    const writtenFields = new Set<string>();
+    // `Object.assign` of a source other than an object literal may write
+    // any name: no field is unchanged then.
+    let assignsAny = false;
+    const count = <K>(counts: Map<K, number>, key: K) =>
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+    const calls: (IrExpression & { kind: "call" })[] = [];
     const unchanging = (value: IrExpression): void => {
         const read = unview(value);
         if (read.kind === "local") count(unchangingReads, read.local);
+        else if (read.kind === "property")
+            count(unchangingFieldReads, read.name);
     };
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expression) => {
                 if (expression.kind === "local") count(reads, expression.local);
-                else if (expression.kind === "property") {
+                else if (
+                    (expression.kind === "assign" ||
+                        expression.kind === "delete") &&
+                    expression.target.kind === "property"
+                )
+                    writtenFields.add(expression.target.name);
+                else if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic" &&
+                    expression.callee.name === "Object.assign"
+                )
+                    for (const source of expression.arguments.slice(1)) {
+                        const object = unview(source.value);
+                        if (source.spread || object.kind !== "object")
+                            assignsAny = true;
+                        else
+                            for (const field of object.layout.fields)
+                                writtenFields.add(field.name);
+                    }
+                if (expression.kind === "property") {
+                    count(fieldReads, expression.name);
                     const object = unview(expression.object);
                     if (object.kind === "local")
                         count(literalReads, object.local);
@@ -594,7 +643,7 @@ function recordLocalInitializers(program: IrProgram): void {
                     const array = unview(expression.object);
                     if (array.kind === "local" && !readElements.has(expression))
                         count(elementReads, array.local);
-                } else if (engineCallName(expression) !== undefined)
+                } else if (engineCallName(expression) !== undefined) {
                     for (const argument of expression.kind === "call"
                         ? expression.arguments
                         : [])
@@ -620,13 +669,13 @@ function recordLocalInitializers(program: IrProgram): void {
                                 count(operandReads, local);
                             }
                         }
+                } else if (expression.kind === "call") calls.push(expression);
                 if (
                     expression.kind === "assign" ||
                     expression.kind === "update" ||
                     expression.kind === "delete"
                 )
                     storeThrough(expression.target);
-                if (expression.kind === "call") calls.push(expression);
             },
             (statement) => {
                 if (statement.kind === "declare" && statement.initializer) {
@@ -647,43 +696,61 @@ function recordLocalInitializers(program: IrProgram): void {
                         statement.local,
                         statement.initializer,
                     );
-                else if (
-                    statement.kind === "for-of" &&
-                    !statement.local.reassigned
-                )
-                    loopIterables.set(statement.local, statement.iterable);
-                // A `for...of` over an array reads its elements and leaves
-                // them as they are.
-                if (statement.kind === "for-of" && !statement.await) {
+                else if (statement.kind === "for-of") {
+                    // Iterating a value leaves it as it is.
                     unchanging(statement.iterable);
-                    let jumps = false;
-                    walker(
-                        () => undefined,
-                        (inner) => {
-                            if (
-                                inner.kind === "break" ||
-                                inner.kind === "continue" ||
-                                inner.kind === "return"
-                            )
-                                jumps = true;
-                        },
-                    ).block(statement.body);
-                    if (!jumps) eachValueLoops.add(statement.local);
+                    if (!statement.local.reassigned)
+                        loopIterables.set(statement.local, statement.iterable);
                 }
             },
         );
-    for (const [local, count] of unchangingReads)
-        if (!local.reassigned && reads.get(local) === count)
-            unchangedLocals.add(local);
-    // An argument of a program function's call is its parameter's.
-    for (const call of calls) {
-        const parameters = programCallee(call)?.parameters ?? [];
-        for (const [index, argument] of call.arguments.entries()) {
-            const parameter = parameters[index];
-            if (argument.spread || !parameter || parameter.rest) break;
-            takenBy(argument.value, parameter.local);
-        }
+    // An argument a program function's parameter takes, before any spread:
+    // passing it leaves it as it is where every read of the parameter does,
+    // to a fixpoint over the calls; and the parameter takes its literal
+    // (`readOnlyLiterals`).
+    const unchangedRead = (local: IrLocal): boolean =>
+        !local.reassigned && reads.get(local) === unchangingReads.get(local);
+    const passes: (
+        { argument: IrExpression; parameter: IrLocal } | undefined
+    )[] = calls.flatMap((call) => {
+        const callee = programCallee(call);
+        const spread = call.arguments.findIndex((each) => each.spread);
+        return callee
+            ? call.arguments
+                  .slice(0, spread < 0 ? undefined : spread)
+                  .flatMap((argument, index) => {
+                      const parameter = callee.parameters[index];
+                      return parameter && !parameter.rest
+                          ? [
+                                {
+                                    argument: argument.value,
+                                    parameter: parameter.local,
+                                },
+                            ]
+                          : [];
+                  })
+            : [];
+    });
+    for (const pass of passes) if (pass) takenBy(pass.argument, pass.parameter);
+    for (let passed = true; passed;) {
+        passed = false;
+        for (const [index, pass] of passes.entries())
+            if (pass && unchangedRead(pass.parameter)) {
+                unchanging(pass.argument);
+                passes[index] = undefined;
+                passed = true;
+            }
     }
+    programFields.set(program, {
+        written: assignsAny ? undefined : writtenFields,
+        changing: new Set(
+            [...fieldReads].flatMap(([name, total]) =>
+                unchangingFieldReads.get(name) === total ? [] : [name],
+            ),
+        ),
+    });
+    for (const local of unchangingReads.keys())
+        if (unchangedRead(local)) unchangedLocals.add(local);
     // The greatest set of locals whose every read reads a literal of them
     // or is taken by a local of the set.
     const candidates = new Set(
@@ -821,6 +888,10 @@ export function generationValue(
                 : value;
         }
         case "property": {
+            if (expression.name === "msaaSamples") {
+                const samples = engineSampleCount(expression.object);
+                if (samples !== undefined) return samples;
+            }
             const object = unview(expression.object);
             // A property of a record a path holds a local at.
             const held =
@@ -1185,95 +1256,6 @@ function foldPinnedConstants(
 }
 
 /**
- * Reads the engine's `msaaSamples` as the sample count its creation names
- * (`knownEngineSampleCount`, the entry compiler's): `createEngine`'s
- * `msaaSamples` generation knows, else its default. One it does not know
- * stays a read, which the engine reach refuses at the creation.
- */
-function foldEngineSampleCount(
-    program: IrProgram,
-    engine: IrLocal | undefined,
-): void {
-    if (!engine) return;
-    const isEngine = (value: IrExpression): boolean => {
-        const read = unview(value);
-        return read.kind === "local" && read.local === engine;
-    };
-    let options: IrExpression | undefined;
-    let creation: IrExpression | undefined;
-    // A store to it leaves its reads to the run.
-    let stored = false;
-    for (const fn of program.functions)
-        walkFunction(
-            fn,
-            (expression) => {
-                if (
-                    (expression.kind === "assign" ||
-                        expression.kind === "update" ||
-                        expression.kind === "delete") &&
-                    expression.target.kind === "property" &&
-                    expression.target.name === "msaaSamples" &&
-                    isEngine(expression.target.object)
-                )
-                    stored = true;
-            },
-            (statement) => {
-                if (
-                    statement.kind !== "declare" ||
-                    statement.local !== engine ||
-                    !statement.initializer
-                )
-                    return;
-                const created = unview(statement.initializer);
-                creation =
-                    created.kind === "await" ? unview(created.value) : created;
-                const argument =
-                    creation.kind === "call"
-                        ? creation.arguments[1]
-                        : undefined;
-                options =
-                    argument && !argument.spread ? argument.value : undefined;
-            },
-        );
-    if (
-        stored ||
-        creation?.kind !== "call" ||
-        creation.arguments.some((each) => each.spread)
-    )
-        return;
-    const field = options && unview(options);
-    const index =
-        field?.kind === "object"
-            ? field.layout.fields.findIndex(
-                  ({ name }) => name === "msaaSamples",
-              )
-            : -1;
-    if (options && field?.kind !== "object") return;
-    const named =
-        field?.kind === "object" && index >= 0
-            ? generationValue(field.fields[index]!)
-            : undefined;
-    if (named !== undefined && named !== 1 && named !== 4) return;
-    const count = knownEngineSampleCount(
-        named === undefined ? {} : { msaaSamples: named },
-    );
-    if (count === undefined) return;
-    for (const fn of program.functions)
-        rewriteFunction(fn, (expression) =>
-            expression.kind === "property" &&
-            expression.name === "msaaSamples" &&
-            isEngine(expression.object)
-                ? {
-                      node: expression.node,
-                      type: expression.type,
-                      kind: "constant",
-                      value: count,
-                  }
-                : undefined,
-        );
-}
-
-/**
  * Reads the page's search (`location.search`) as the value generation
  * knows (the deployment's, `deploymentLocation`), as the entry compiler
  * folds it.
@@ -1453,6 +1435,70 @@ export function knownArgument(parameter: IrLocal): IrExpression | undefined {
             : undefined;
     } finally {
         readingLocals.delete(parameter);
+    }
+}
+
+/** An object literal's field `name`, through views; undefined when it has none. */
+export function objectField(
+    expression: IrExpression,
+    name: string,
+): IrExpression | undefined {
+    const object = unview(expression);
+    if (object.kind !== "object") return undefined;
+    const index = object.layout.fields.findIndex(
+        (field) => field.name === name,
+    );
+    return object.fields[index];
+}
+
+/**
+ * The engine's sample count from the count `createEngine` names, as the
+ * entry compiler's `knownEngineSampleCount` reads it.
+ */
+export function engineSamples(named: 1 | 4 | undefined): 1 | 4 | undefined {
+    return knownEngineSampleCount(
+        named === undefined ? {} : { msaaSamples: named },
+    );
+}
+
+/**
+ * The sample count of the engine a value is (`engine.msaaSamples`): a
+ * local never reassigned holding `await createEngine(...)`, whose options
+ * name 1 or 4 or none (`engineSamples`), or another such local; a
+ * parameter every call site passes engines of one count
+ * (`parameterArguments`). Undefined for anything else.
+ */
+function engineSampleCount(value: IrExpression): 1 | 4 | undefined {
+    const read = unview(value);
+    if (
+        read.kind !== "local" ||
+        read.local.reassigned ||
+        readingLocals.has(read.local)
+    )
+        return undefined;
+    readingLocals.add(read.local);
+    try {
+        const passed = parameterArguments.get(read.local);
+        if (passed) {
+            const [first, ...rest] = passed.map(engineSampleCount);
+            return rest.every((count) => count === first) ? first : undefined;
+        }
+        const initializer = localInitializers.get(read.local);
+        const awaited = initializer && unview(initializer);
+        const made =
+            awaited?.kind === "await" ? unview(awaited.value) : awaited;
+        if (made?.kind !== "call" || engineCallName(made) !== "createEngine")
+            return initializer && engineSampleCount(initializer);
+        const options = made.arguments[1];
+        const named = options && objectField(options.value, "msaaSamples");
+        const count = named === undefined ? undefined : generationValue(named);
+        return options?.spread ||
+            (options && unview(options.value).kind !== "object") ||
+            (named !== undefined && count !== 1 && count !== 4)
+            ? undefined
+            : engineSamples(count === 1 || count === 4 ? count : undefined);
+    } finally {
+        readingLocals.delete(read.local);
     }
 }
 
@@ -2655,12 +2701,7 @@ function nodeBlockLoaderFunctions(program: IrProgram): Set<IrFunction> {
             )
                 return;
             const options = expression.arguments[2];
-            const object = options && unview(options.value);
-            if (object?.kind !== "object") return;
-            const index = object.layout.fields.findIndex(
-                (field) => field.name === "blockLoader",
-            );
-            const loader = object.fields[index];
+            const loader = options && objectField(options.value, "blockLoader");
             const called = loader && callbackFunction(loader);
             if (called) loaders.add(called);
         });

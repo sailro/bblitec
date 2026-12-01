@@ -329,60 +329,68 @@ function sceneSplatFragment(
     site: ts.Expression,
 ): SplatFragmentManifest {
     const fields = knownDescriptorProperties(context, value, site);
+    const string = (value: Value | undefined): string => {
+        if (value?.staticString === undefined)
+            return context.fail(site, SPLAT_FRAGMENT_STRINGS);
+        return value.staticString;
+    };
     const helper = fields.helperFunctions;
-    const slots = fields.fragmentSlots;
     return sceneSplatFragmentManifest(
         {
-            ...Object.fromEntries(
-                Object.keys(fields).map((name) => [name, true]),
-            ),
-            id: fields.id?.staticString,
-            helperFunctions:
+            names: Object.keys(fields),
+            id: () => string(fields.id),
+            helperFunctions: () =>
                 helper && absenceOf(helper) !== "undefined"
-                    ? (helper.staticString ?? null)
+                    ? string(helper)
                     : undefined,
-            fragmentSlots: slots
-                ? Object.fromEntries(
-                      Object.entries(
-                          knownDescriptorProperties(context, slots, site),
-                      ).map(([slot, code]) => [slot, code.staticString]),
-                  )
-                : undefined,
+            fragmentSlots: () =>
+                fields.fragmentSlots &&
+                Object.entries(
+                    knownDescriptorProperties(
+                        context,
+                        fields.fragmentSlots,
+                        site,
+                    ),
+                ).map(([slot, code]) => [slot, string(code)] as const),
         },
         (message) => context.fail(site, message),
     );
 }
 
+/** Why a scene's splat fragment refuses where a field is not a string generation knows. */
+export const SPLAT_FRAGMENT_STRINGS =
+    "Splat fragments require generation-known strings.";
+
 /**
- * A scene's `GsShaderFragment` record from what generation knows of its
- * fields: `id` and each slot's code strings, `helperFunctions` a string
- * where present (null where present but not known); no other field.
+ * A `GsShaderFragment` a scene declares, as the pin's record has it: its
+ * field names, then its id, its helper functions where it has some, and
+ * its fragment slots, each read when asked; any other field, or no slots,
+ * refuses. Both pipelines read the record through it.
  */
 export function sceneSplatFragmentManifest(
-    record: Readonly<Record<string, unknown>>,
+    record: {
+        readonly names: readonly string[];
+        readonly id: () => string;
+        readonly helperFunctions: () => string | undefined;
+        readonly fragmentSlots: () =>
+            readonly (readonly [string, string])[] | undefined;
+    },
     fail: (message: string) => never,
 ): SplatFragmentManifest {
-    for (const name of Object.keys(record))
+    for (const name of record.names)
         if (!["id", "helperFunctions", "fragmentSlots"].includes(name))
             fail(
                 "A reached GsShaderFragment carries id, helperFunctions and fragmentSlots only.",
             );
-    const string = (value: unknown): string =>
-        typeof value === "string"
-            ? value
-            : fail("Splat fragments require generation-known strings.");
-    const slots = record["fragmentSlots"];
-    if (slots === undefined || slots === null || typeof slots !== "object")
-        return fail("A GsShaderFragment requires id and fragmentSlots.");
-    const helper = record["helperFunctions"];
+    const slots =
+        record.fragmentSlots() ??
+        fail("A GsShaderFragment requires id and fragmentSlots.");
+    const helper = record.helperFunctions();
     return {
         kind: "scene",
-        id: string(record["id"]),
-        ...(helper !== undefined ? { helperFunctions: string(helper) } : {}),
-        fragmentSlots: Object.entries(slots).map(([slot, code]) => ({
-            slot,
-            code: string(code),
-        })),
+        id: record.id(),
+        ...(helper === undefined ? {} : { helperFunctions: helper }),
+        fragmentSlots: slots.map(([slot, code]) => ({ slot, code })),
     };
 }
 
@@ -900,16 +908,20 @@ function compileLoadSplat(
             call,
         );
     }
-    context.reachFeature("loader:splat", call);
     // A splat cloud is a scene renderable -- upstream pushes it onto
     // the SceneContext's own `_renderables` -- so it reaches the
     // scene renderer the way a loaded glTF does. Nothing here needs
     // any material family.
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS.loadSplat.features)
+        context.reachFeature(feature, call);
+    const engine = context.requireEngine(scene, argumentAt(call, 0));
     return {
         kind: "splat-mesh",
-        cpp: `bbl::load_splat(${scene.cpp}, ${assetPathCpp(asset.output)})`,
-        engineCpp: context.requireEngine(scene, argumentAt(call, 0)),
+        cpp: ENGINE_OPERATIONS.loadSplat.spell(engine, [
+            scene.cpp,
+            assetPathCpp(asset.output),
+        ]),
+        engineCpp: engine,
         asset,
     };
 }

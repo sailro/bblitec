@@ -50,6 +50,7 @@ import {
 } from "./engine-reach.js";
 import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
+    engineSamples,
     engineStage,
     irPrimaryCanvasContext,
     irReactionOrderContext,
@@ -373,6 +374,7 @@ function engineOriginated(
         taskTexture: (object, node) =>
             engine(() => emission.taskTexture(object, node)),
         heldTexture: (value) => engine(() => emission.heldTexture(value)),
+        styleAttribute: (node) => emission.styleAttribute(node),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),
     };
@@ -416,6 +418,9 @@ function engineProgram(
                     taskTextures: lowered.taskTextures,
                     taskTargets: lowered.taskTargets,
                     engineCreation: lowered.engineCreation,
+                    engineSamples: engineSamples(
+                        lowered.parts.engineMsaaSamples,
+                    ),
 
                     realm: lowered.facts.realm,
                     native,

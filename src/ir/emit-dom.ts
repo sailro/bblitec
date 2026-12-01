@@ -1,4 +1,4 @@
-import type ts from "typescript";
+import ts from "typescript";
 import {
     UI_IDL_ATTRIBUTES,
     UI_REFLECTED_ATTRIBUTES,
@@ -27,6 +27,7 @@ import {
 } from "../compiler/ui-style-properties.js";
 import { UI_BORDER_IMAGE_LONGHANDS } from "../ui-border-image.js";
 import { stringLiteral } from "../cpp-literals.js";
+import { isNullable } from "../compiler/type-facts.js";
 import { unview } from "./engine.js";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
 import { refuse, refusalOrigin } from "./refusal.js";
@@ -154,15 +155,21 @@ export function uiElementWrite(store: UiElementStore): string | false {
         refused(
             `A compound store to the DOM property ${name} is not spelled yet.`,
         );
+    // A DOMString setter stores the value's ToString; one that may be null
+    // or undefined (which `textContent` takes as empty) refuses.
     const text = (): string =>
         store.string
             ? value.cpp
-            : refused(
-                  `A store of a value not held as a string to the DOM property ${name} is not spelled yet.`,
-              );
-    // A data or reflected attribute takes the value's ToString.
-    const attributeText = (): string =>
-        store.string ? value.cpp : `bbl::ir::to_string(${value.cpp})`;
+            : value.stringified &&
+                !(
+                    value.expression.type.flags &
+                    (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
+                ) &&
+                !isNullable(value.expression.type)
+              ? value.stringified()
+              : refused(
+                    `A store of a value not held as a string, which may be null or undefined, to the DOM property ${name} is not spelled yet.`,
+                );
     const view = viewOf(object);
     const written = unview(value.expression);
     if (view === "style")
@@ -182,7 +189,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
     if (view === "dataset") {
         if (!store.realm && isCanvasDataset(object))
             refused("A canvas's dataset is not spelled yet.");
-        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)), attributeText())};`;
+        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)), text())};`;
     }
     const backing = view === "element" && canvasBackingAxis(object, name);
     if (backing)
@@ -221,9 +228,9 @@ export function uiElementWrite(store: UiElementStore): string | false {
                   reflected.tags.map((tag) => stringLiteral(tag)),
                   stringLiteral(name),
                   attribute,
-                  attributeText(),
+                  text(),
               )
-            : uiSetAttributeCpp(engine, object.cpp, attribute, attributeText())
+            : uiSetAttributeCpp(engine, object.cpp, attribute, text())
     };`;
 }
 
