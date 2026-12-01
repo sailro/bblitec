@@ -21,6 +21,7 @@ import {
 import {
     engineObjectCppType,
     isEngineObjectKind,
+    SCENE_NODE_HANDLES,
     type EngineObjectKind,
 } from "../compiler/data-types/handles.js";
 import {
@@ -1716,6 +1717,15 @@ class ProgramEmitter {
                 return `bbl::ir::box_engine<${this.heldType(from)}>(${cpp})`;
             if (toHandle && from === "value")
                 return `bbl::ir::unbox_engine<${this.heldType(to)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
+            // A scene node and a node handle it unites, either way (a type
+            // guard's narrowing): through its engine object, checked.
+            const united = (kind: EngineObjectKind | undefined): boolean =>
+                kind !== undefined && SCENE_NODE_HANDLES.includes(kind);
+            if (
+                (fromHandle === "scene-node" && united(toHandle)) ||
+                (toHandle === "scene-node" && united(fromHandle))
+            )
+                return `bbl::ir::unbox_engine<${this.heldType(to)}>(bbl::ir::box_engine<${this.heldType(from)}>(${cpp}), ${stringLiteral(engineObjectLabel(toHandle!))})`;
             return refuseEngine(
                 node,
                 `An engine object (${from}) is used as a ${to}.`,

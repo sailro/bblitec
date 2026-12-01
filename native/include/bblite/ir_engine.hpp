@@ -155,6 +155,13 @@ inline void install_scene_node_reads(Engine& engine) {
     return clips;
 }
 
+/** A scene node's name read off its handle (`scene_node_name`). */
+[[nodiscard]] inline Value scene_node_name_value(Engine& engine, const SceneNodeHandle& node) {
+    if (auto name = detail::scene_node_name(engine, node))
+        return *std::move(name);
+    throw Unsupported("An imported root without a node of its own has no name the engine answers.");
+}
+
 /**
  * A scene node's `children` read off its handle, as the program's array; it
  * installs the engine's reads of the nodes it hands, as `asset_entities`.

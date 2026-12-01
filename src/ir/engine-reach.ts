@@ -6,6 +6,7 @@ import {
     pinnedHandleKind,
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
+import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
 import {
     arrayElementType,
     fixedTupleElements,
@@ -871,6 +872,8 @@ export type StoreSpelling =
     | { readonly kind: "area-light-emission" }
     /** A glTF container's `entities`, its synthetic root alone (`gltfEntitiesSoleRoot`), read as a list. */
     | { readonly kind: "asset-entities" }
+    /** A scene node's `name`, which the engine answers (`scene_node_name_value`). */
+    | { readonly kind: "scene-node-name" }
     /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
     | { readonly kind: "tracked-layer-field"; readonly field: string }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
@@ -5878,6 +5881,8 @@ export function engineReach(
                 (helperHandleRead(owner, value.name, "", "") ??
                     helperDataRead(owner, value.name, "", ""));
             if (helper?.feature) reachFeature(helper.feature, value.node);
+            if (owner === "scene-node" && value.name === "name")
+                storeSpellings.set(value.node, { kind: "scene-node-name" });
             if (owner === "scene" && value.name === "defaultRenderTask")
                 for (const feature of DEFAULT_RENDER_TASK_READ.features)
                     reachFeature(feature, value.node);
@@ -6468,9 +6473,10 @@ export function engineReach(
      * only reads the IR runtime answers (`ir_engine.hpp`: a node's
      * children, `_gpu`, material and name): in a proven flatten's body
      * (`sourceMeshFlattenWalk`), as the loop of a proven recursive fill
-     * (`recursiveMeshFlattenFill`), as an entity held as an engine handle
-     * type (emission spells it through the engine), or as each entity a loop
-     * only adds to a scene.
+     * (`recursiveMeshFlattenFill`), where every use the program makes of
+     * them is one it answers (`readsOnlyAnsweredSceneNodes`), as an entity
+     * held as an engine handle type (emission spells it through the
+     * engine), or as each entity a loop only adds to a scene.
      */
     const followedEntitiesRead = (read: IrExpression): boolean => {
         const enclosing = ts.findAncestor(read.node, ts.isFunctionDeclaration);
@@ -6491,6 +6497,11 @@ export function engineReach(
             list &&
             recursiveMeshFlattenFill(list, checker, fail)?.entities ===
                 read.node
+        )
+            return true;
+        if (
+            ts.isExpression(read.node) &&
+            readsOnlyAnsweredSceneNodes(read.node, checker)
         )
             return true;
         if (!heldEntities) {

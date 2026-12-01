@@ -681,6 +681,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::scene_node_children_value(${options.engine}, ${object.cpp})`,
                     value: true,
                 };
+            // A scene node's name, which the engine answers.
+            if (options.storeSpellings.get(node)?.kind === "scene-node-name")
+                return {
+                    cpp: `bbl::ir::scene_node_name_value(${options.engine}, ${object.cpp})`,
+                    value: true,
+                };
             // A helper's engine object the owner may not hold (a loaded
             // material's `baseColorTexture`): undefined, or boxed; the owner
             // evaluated once.

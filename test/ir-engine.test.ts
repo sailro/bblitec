@@ -4536,6 +4536,36 @@ main().catch(console.error);
         unfollowed,
         "    (container.entities[0] as unknown as { position: { x: number } }).position.x = 1;",
     );
+    // Scene nodes followed through the program functions they are passed
+    // to, each use one the runtime answers (a map of each named node's
+    // meshes); a key it does not answer refuses.
+    const owners = (key: string) => `    function isMeshNode(node: unknown): node is Mesh {
+        return typeof node === "object" && node !== null && "_gpu" in node;
+    }
+    function hasChildren(node: unknown): node is SceneNode {
+        return typeof node === "object" && node !== null && "${key}" in node && Array.isArray((node as { children?: unknown }).children);
+    }
+    function collectByOwner(node: SceneNode, ownerName: string, out: Map<string, Mesh[]>): void {
+        for (const child of node.children) {
+            if (isMeshNode(child)) {
+                const list = out.get(ownerName) ?? [];
+                list.push(child);
+                out.set(ownerName, list);
+            }
+            if (hasChildren(child)) {
+                collectByOwner(child, isMeshNode(child) ? ownerName : child.name, out);
+            }
+        }
+    }
+    const owners = new Map<string, Mesh[]>();
+    for (const entity of container.entities) {
+        if (hasChildren(entity)) {
+            collectByOwner(entity, entity.name, owners);
+        }
+    }
+    console.log(owners.size);`;
+    assert.match(compile(owners("children")).cpp, /bbl::ir::asset_entities\(/);
+    refuses(unfollowed, owners("position"));
     assert.throws(
         () => compile(filled, true),
         (error: unknown) =>

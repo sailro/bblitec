@@ -373,6 +373,13 @@ export function isEngineObjectKind(kind: string): kind is EngineObjectKind {
     return isHandleKind(kind) || isResourceKind(kind);
 }
 
+/** The handles a scene node's (`bbl::SceneNodeHandle`, runtime.hpp) unites. */
+export const SCENE_NODE_HANDLES: readonly EngineObjectKind[] = [
+    "mesh",
+    "transform-node",
+    "asset-root",
+];
+
 /** The native type a value of an engine object kind is held as. */
 export function engineObjectCppType(kind: EngineObjectKind): string {
     return isResourceKind(kind)
