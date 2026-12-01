@@ -1117,6 +1117,78 @@ main().catch(console.error);
         );
 });
 
+test("spells a custom billboard shader descriptor as a native value its system reads", () => {
+    const source = (
+        shader: string,
+        extra = "",
+    ) => `import { addBillboardSpriteIndex, addBillboardSystemToScene, addToScene, createArcRotateCamera, createBillboardCustomShader, createEngine, createFacingBillboardSystem, createSceneContext, createSprite2DCustomShader, createTexture2DFromPixels, loadSpriteAtlas, registerScene, setBillboardShaderParams, startEngine } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+        sampling: "linear",
+    });
+    const palette = createTexture2DFromPixels(engine, new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255]), 2, 1);
+    const customShader = ${shader};
+    ${extra}
+    const billboards = createFacingBillboardSystem(atlas, { capacity: 2, customShader });
+    setBillboardShaderParams(billboards, [1, 0.5, 0.25, 1]);
+    addBillboardSpriteIndex(billboards, { position: [0, 0, 0], sizeWorld: [1, 1], frame: 0 });
+    addBillboardSystemToScene(scene, billboards);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (shader: string, extra?: string) =>
+        compileIrSource(source(shader, extra), {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "billboard-descriptor.ts",
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const billboard = (fragment: string) =>
+        `createBillboardCustomShader({ fragment: \`${fragment}\`, extraTextures: [{ name: "palette", texture: palette }] })`;
+    const { cpp, manifest } = compile(
+        billboard(
+            "return textureSample(paletteTex, paletteSamp, in.uv) * fx.params;",
+        ),
+    );
+    for (const pattern of [
+        /bbl::SpriteCustomShader \w+ = bbl::SpriteCustomShader\{1u, \{std::get<bbl::PixelsTexture>\(bbl::StoredTexture\{\w+\}\)\}, \{"palette"\}\}/,
+        /\.custom_shader = \w+\.program, \.custom_textures = \w+\.textures, \.custom_texture_names = \w+\.texture_names/,
+        /bbl::set_billboard_shader_params\(\w+, \w+, bbl::Vec4\{1\.0f, 0\.5f, 0\.25f, 1\.0f\}\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("sprite:billboard-custom-shader"));
+    const refused = (
+        shader: string,
+        extra: string | undefined,
+        detail: string,
+    ) =>
+        assert.throws(
+            () => compile(shader, extra),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
+    // A 2D descriptor's fragment is written against another varying struct.
+    refused(
+        "createSprite2DCustomShader({ fragment: `return in.tint;` })",
+        undefined,
+        "customShader must be a createBillboardCustomShader descriptor.",
+    );
+    refused(
+        billboard("return in.tint;"),
+        `const other = ${billboard("return in.tint * 0.5;")};`,
+        "A second distinct billboard custom shader is not lowered.",
+    );
+});
+
 test("knows a set-only map's value at a key generation knows", () => {
     const source = (
         extra: string,

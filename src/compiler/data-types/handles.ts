@@ -118,6 +118,9 @@ const handleCppTypes: Record<HandleKind, string> = {
     "billboard-system": "bbl::BillboardSystemHandle",
     "sprite-layer": "bbl::Sprite2DLayerHandle",
     "sprite-atlas": "bbl::SpriteAtlasHandle",
+    // A custom Sprite2D or billboard shader descriptor, a value of its own.
+    "sprite-custom-shader": "bbl::SpriteCustomShader",
+    "billboard-custom-shader": "bbl::SpriteCustomShader",
     "splat-mesh": "bbl::SplatMeshHandle",
     texture: "bbl::StoredTexture",
     "transform-node": "bbl::TransformNodeHandle",

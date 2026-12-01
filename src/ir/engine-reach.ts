@@ -68,6 +68,12 @@ import {
     alphaToCoverageTarget,
     scenePbrMaterialIndexOf,
     SHADER_UNIFORM_WRITE_LANES,
+    SPRITE_CUSTOM_SHADER_FAMILIES,
+    spriteCustomShaderCpp,
+    spriteCustomShaderFields,
+    spriteCustomShaderOptionRefusal,
+    spriteCustomShaderProgram,
+    spriteCustomShaderRefusals,
     PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
     PBR_UNLIT_TINT_REFUSAL,
     recordPbrAlphaCutoff,
@@ -580,6 +586,11 @@ interface CountedLoop {
 /** What the reach knows of a value an engine operation made. */
 type Reached =
     | { readonly kind: "engine" }
+    /** A custom-shader descriptor of its family (`spriteCustomShaderProgram`). */
+    | {
+          readonly kind: "sprite-custom-shader";
+          readonly family: "sprite" | "billboard";
+      }
     | { readonly kind: "scene"; readonly value: Value; camera?: Reached }
     /** A camera, by the factory that made it. */
     | { readonly kind: "camera"; readonly factory: string }
@@ -1840,23 +1851,25 @@ export function engineReach(
         return lanes?.length === 3 ? lanes : undefined;
     };
     /**
-     * A texture a native slot takes as a `bbl::FileTexture`: the reach
-     * knows it loaded from a file; its spelling the alternative the
-     * `bbl::StoredTexture` the IR holds it in holds (`storedDiffuseOperand`).
+     * A texture a native slot takes as a `bbl::FileTexture` or a
+     * `bbl::PixelsTexture`: the reach knows it is of that storage; its
+     * spelling the alternative the `bbl::StoredTexture` the IR holds it in
+     * holds (`storedDiffuseOperand`).
      */
-    const fileTexture = (
+    const storedTexture = (
         texture: IrExpression,
+        storage: "file" | "pixels",
         refusal: string,
     ): ((cpp: string) => string) => {
         const reached = runtimeValue(texture);
         if (
             pinnedHandleKind(texture.type) !== "texture" ||
             reached?.kind !== "texture" ||
-            reached.storage !== "file"
+            reached.storage !== storage
         )
             refuse(texture.node, refusal);
         return (cpp) =>
-            storedDiffuseOperand("file", `bbl::StoredTexture{${cpp}}`);
+            storedDiffuseOperand(storage, `bbl::StoredTexture{${cpp}}`);
     };
     /** The argument at `index` of an engine call, when it is passed. */
     const argument = (
@@ -2270,8 +2283,9 @@ export function engineReach(
                     setter.texture && fields.get(setter.texture.name);
                 const textureCpp =
                     texture &&
-                    fileTexture(
+                    storedTexture(
                         texture,
+                        "file",
                         `${name}'s texture is a texture loaded from a file here.`,
                     );
                 const flag = fields.get("isEnabled");
@@ -2473,7 +2487,11 @@ export function engineReach(
                 const texture = groups.get("thickness")?.get("texture");
                 const textureCpp =
                     texture &&
-                    fileTexture(texture, PBR_SUBSURFACE.textureRefusal);
+                    storedTexture(
+                        texture,
+                        "file",
+                        PBR_SUBSURFACE.textureRefusal,
+                    );
                 const resolve = {
                     number: (field: PbrSubsurfaceField) => {
                         const option = property(field);
@@ -3331,6 +3349,122 @@ export function engineReach(
                     },
                 };
             }
+            // A descriptor: its fragment and extra texture names known at
+            // generation, its program recorded (`spriteCustomShaderProgram`),
+            // its textures pixel textures the run binds.
+            case "createSprite2DCustomShader":
+            case "createBillboardCustomShader": {
+                const refusals = spriteCustomShaderRefusals(name);
+                const options = argument(call, 0);
+                const object = options && unview(options);
+                if (!options || object?.kind !== "object")
+                    return refuse(
+                        options?.node ?? call.node,
+                        refusals.fragment,
+                    );
+                for (const field of object.layout.fields)
+                    if (
+                        field.name !== "fragment" &&
+                        field.name !== "extraTextures"
+                    )
+                        refuse(
+                            object.node,
+                            `${name}'s '${field.name}' is not reached yet.`,
+                        );
+                const fragmentField = objectField(options, "fragment");
+                const fragment =
+                    fragmentField && generationValue(fragmentField);
+                if (typeof fragment !== "string")
+                    return refuse(
+                        fragmentField?.node ?? options.node,
+                        refusals.fragment,
+                    );
+                const extras = objectField(options, "extraTextures");
+                const listed = extras && unview(extras);
+                if (
+                    extras &&
+                    (listed?.kind !== "array" ||
+                        listed.elements.some((element) => element.spread))
+                )
+                    return refuse(extras.node, refusals.extraTextures);
+                const entries = (
+                    listed?.kind === "array" ? listed.elements : []
+                ).map((element) => {
+                    const entryName = objectField(element.value, "name");
+                    const known = entryName && generationValue(entryName);
+                    const texture = objectField(element.value, "texture");
+                    if (typeof known !== "string" || !texture)
+                        return refuse(
+                            element.value.node,
+                            refusals.extraTexture,
+                        );
+                    return {
+                        name: known,
+                        spell: storedTexture(
+                            texture,
+                            "pixels",
+                            refusals.extraTexture,
+                        ),
+                    };
+                });
+                const names = entries.map((entry) => entry.name);
+                const program = spriteCustomShaderProgram(
+                    sceneManifest,
+                    name,
+                    fragment,
+                    names,
+                    (message) => refuse(call.node, message),
+                );
+                reachFeature(program.feature, call.node);
+                preparedCalls.set(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const textures =
+                        entries.length === 0
+                            ? []
+                            : (at(0).field?.("extraTextures")?.elements?.() ??
+                              refuse(call.node, refusals.extraTextures));
+                    return spriteCustomShaderCpp(
+                        program.index,
+                        entries.map((entry, index) =>
+                            entry.spell(
+                                textures[index]?.field?.("texture")?.cpp ??
+                                    refuse(call.node, refusals.extraTexture),
+                            ),
+                        ),
+                        names,
+                    );
+                });
+                return {
+                    kind: "sprite-custom-shader",
+                    family: SPRITE_CUSTOM_SHADER_FAMILIES[name],
+                };
+            }
+            // The params vec4: the lanes generation knows, else the run's.
+            case "setSprite2DShaderParams":
+            case "setBillboardShaderParams": {
+                const value = argument(call, 1);
+                const known = value && generationValue(value);
+                const lanes =
+                    isGenerationList(known) &&
+                    known.length === 4 &&
+                    known.every((lane) => typeof lane === "number")
+                        ? known.map((lane) => floatLiteral(Number(lane)))
+                        : undefined;
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const params =
+                        lanes ??
+                        (
+                            at(1).lanes?.(4) ??
+                            at(1).fail(`${name}'s params take four numbers.`)
+                        ).map((lane) => `static_cast<float>(${lane})`);
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        `bbl::Vec4{${params.join(", ")}}`,
+                    ]);
+                });
+                return undefined;
+            }
             case "createSprite2DLayer": {
                 const options = argument(call, 1);
                 if (!options)
@@ -3339,8 +3473,7 @@ export function engineReach(
                         "createSprite2DLayer without options is not reached yet.",
                     );
                 const layer = sprite2DLayerOptions(options);
-                prepared.set(options, layer.cpp);
-                sceneManifest.recordPlainSpriteProgram("sprite");
+                customShaderOption(call, name, "sprite", options, layer);
                 return { kind: "sprite-layer", depth: layer.depth };
             }
             case "createSpriteRenderer": {
@@ -3397,10 +3530,17 @@ export function engineReach(
                         call.node,
                         `${name} without options is not reached yet.`,
                     );
-                const { cpp, feature } = billboardSystemOptions(options, name);
-                prepared.set(options, cpp);
-                if (feature) reachFeature(feature, options.node);
-                sceneManifest.recordPlainSpriteProgram("billboard");
+                const system = billboardSystemOptions(options, name);
+                if (system.feature) reachFeature(system.feature, options.node);
+                if (
+                    system.customShader &&
+                    name !== "createFacingBillboardSystem"
+                )
+                    return refuse(
+                        system.customShader.node,
+                        `${name}'s customShader is not reached yet.`,
+                    );
+                customShaderOption(call, name, "billboard", options, system);
                 return undefined;
             }
             case "loadSpriteAtlas": {
@@ -4620,6 +4760,49 @@ export function engineReach(
                 },
                 fail,
             );
+        });
+    };
+    /**
+     * A layer's or a system's options (`createSprite2DLayer`,
+     * `createFacingBillboardSystem`, the options its last argument): with
+     * no custom shader, prepared whole over the plain program; with one, a
+     * local holding a descriptor of the family, the creation spelled with
+     * the descriptor's fields read off the value the run holds.
+     */
+    const customShaderOption = (
+        call: IrExpression,
+        name: string,
+        family: "sprite" | "billboard",
+        options: IrExpression,
+        built: {
+            readonly cpp: (descriptor: string | undefined) => string;
+            readonly customShader?: IrExpression;
+        },
+    ): void => {
+        const shader = built.customShader;
+        if (!shader) {
+            prepared.set(options, built.cpp(undefined));
+            sceneManifest.recordPlainSpriteProgram(family);
+            return;
+        }
+        const held = unview(shader);
+        const descriptor = held.kind === "local" ? expression(held) : undefined;
+        if (
+            descriptor?.kind !== "sprite-custom-shader" ||
+            descriptor.family !== family
+        )
+            return refuse(shader.node, spriteCustomShaderOptionRefusal(family));
+        const operation = engineOperation(name);
+        if (!operation) return refuseUnknownOperation(name, call);
+        preparedCalls.set(call, (engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            const value =
+                at(1).field?.("customShader")?.cpp ??
+                refuse(
+                    shader.node,
+                    `${name}'s customShader has no spelling here.`,
+                );
+            return operation.spell(engine, [at(0).cpp, built.cpp(value)]);
         });
     };
     /** `xs.push(v)` on a local, one value pushed: the local and the value. */
@@ -6522,15 +6705,17 @@ export function engineReach(
 
 /**
  * `createSprite2DLayer`'s options struct from options generation knows,
- * over the pin's defaults; a blend mode, a custom shader or a view refuses.
+ * over the pin's defaults, its custom shader the descriptor value spelled
+ * where the run holds it (`spriteCustomShaderFields`); a view refuses.
  */
 function sprite2DLayerOptions(value: IrExpression): {
-    readonly cpp: string;
+    readonly cpp: (descriptor: string | undefined) => string;
     readonly depth: string;
+    readonly customShader?: IrExpression;
 } {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
-    const { known, blend } = spriteFactoryOptions(
+    const { known, blend, customShader } = spriteFactoryOptions(
         value,
         "createSprite2DLayer",
         "sprite",
@@ -6562,26 +6747,33 @@ function sprite2DLayerOptions(value: IrExpression): {
     const depth = known.depth ?? defaults.depth;
     if (typeof depth !== "string")
         return fail("createSprite2DLayer's depth takes a string.");
-    const cpp = sprite2DLayerOptionsCpp({
-        ...number("capacity", "double"),
-        blend:
-            blend ?? pinnedDefaultBlendCpp("sprite", defaults.blendMode, fail),
-        ...number("opacity", "float"),
-        ...(typeof visible === "boolean" ? { visible: String(visible) } : {}),
-        ...number("order", "float"),
-        depth: tableEntry(
-            { fail: (_node, message) => fail(message) },
-            spriteDepthMode,
-            depth,
-            site,
-        ),
-        ...number("layerZ", "double"),
-        ...(pivot ? { pivot: pivot.map(doubleLiteral) } : {}),
-        program: "0u",
-        textures: "{}",
-        textureNames: "{}",
-    });
-    return { cpp, depth };
+    const blendCpp =
+        blend ?? pinnedDefaultBlendCpp("sprite", defaults.blendMode, fail);
+    const depthCpp = tableEntry(
+        { fail: (_node, message) => fail(message) },
+        spriteDepthMode,
+        depth,
+        site,
+    );
+    const cpp = (descriptor: string | undefined) =>
+        sprite2DLayerOptionsCpp({
+            ...number("capacity", "double"),
+            blend: blendCpp,
+            ...number("opacity", "float"),
+            ...(typeof visible === "boolean"
+                ? { visible: String(visible) }
+                : {}),
+            ...number("order", "float"),
+            depth: depthCpp,
+            ...number("layerZ", "double"),
+            ...(pivot ? { pivot: pivot.map(doubleLiteral) } : {}),
+            ...spriteCustomShaderFields(descriptor),
+        });
+    return {
+        cpp,
+        depth,
+        ...(customShader === undefined ? {} : { customShader }),
+    };
 }
 
 /**
@@ -6599,6 +6791,7 @@ function spriteFactoryOptions(
     known: Record<string, GenerationValue>;
     blend?: string;
     feature?: Feature;
+    customShader?: IrExpression;
 } {
     const site = value.node;
     const object = unview(value);
@@ -6610,10 +6803,16 @@ function spriteFactoryOptions(
     const fail = (message: string): never => refuse(site, message);
     let blend: string | undefined;
     let feature: Feature | undefined;
+    let customShader: IrExpression | undefined;
     const known: Record<string, GenerationValue> = {};
     for (const [index, field] of object.layout.fields.entries()) {
         const part = object.fields[index];
         if (!part) continue;
+        // A descriptor value the run holds (`spriteCustomShaderFields`).
+        if (field.name === "customShader") {
+            customShader = part;
+            continue;
+        }
         if (field.name === "blendMode") {
             const name = engineConstantName(part);
             if (name === undefined)
@@ -6638,21 +6837,27 @@ function spriteFactoryOptions(
         known,
         ...(blend === undefined ? {} : { blend }),
         ...(feature === undefined ? {} : { feature }),
+        ...(customShader === undefined ? {} : { customShader }),
     };
 }
 
 /**
  * A billboard system factory's options struct from options generation
- * knows, over the pin's defaults, and the feature its blend mode reaches;
- * a custom shader refuses.
+ * knows, over the pin's defaults, its custom shader the descriptor value
+ * spelled where the run holds it (`spriteCustomShaderFields`), and the
+ * feature its blend mode reaches.
  */
 function billboardSystemOptions(
     value: IrExpression,
     operation: string,
-): { readonly cpp: string; readonly feature?: Feature } {
+): {
+    readonly cpp: (descriptor: string | undefined) => string;
+    readonly feature?: Feature;
+    readonly customShader?: IrExpression;
+} {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
-    const { known, blend, feature } = spriteFactoryOptions(
+    const { known, blend, feature, customShader } = spriteFactoryOptions(
         value,
         operation,
         "billboard",
@@ -6668,24 +6873,30 @@ function billboardSystemOptions(
     const visible = known.visible;
     if (visible !== undefined && typeof visible !== "boolean")
         fail(`${operation}'s visible takes a boolean.`);
-    const cpp = billboardSystemOptionsCpp({
-        ...number("capacity"),
-        blend:
-            blend ??
-            pinnedDefaultBlendCpp(
-                "billboard",
-                billboardSystemDefaults().blendMode,
-                fail,
-            ),
-        ...number("opacity"),
-        ...(typeof visible === "boolean" ? { visible: String(visible) } : {}),
-        ...number("order"),
-        ...number("alphaCutoff"),
-        program: "0u",
-        textures: "{}",
-        textureNames: "{}",
-    });
-    return feature === undefined ? { cpp } : { cpp, feature };
+    const blendCpp =
+        blend ??
+        pinnedDefaultBlendCpp(
+            "billboard",
+            billboardSystemDefaults().blendMode,
+            fail,
+        );
+    const cpp = (descriptor: string | undefined) =>
+        billboardSystemOptionsCpp({
+            ...number("capacity"),
+            blend: blendCpp,
+            ...number("opacity"),
+            ...(typeof visible === "boolean"
+                ? { visible: String(visible) }
+                : {}),
+            ...number("order"),
+            ...number("alphaCutoff"),
+            ...spriteCustomShaderFields(descriptor),
+        });
+    return {
+        cpp,
+        ...(feature === undefined ? {} : { feature }),
+        ...(customShader === undefined ? {} : { customShader }),
+    };
 }
 
 /**

@@ -104,6 +104,8 @@ export type HandleKind =
     | "billboard-system"
     | "sprite-layer"
     | "sprite-atlas"
+    | "sprite-custom-shader"
+    | "billboard-custom-shader"
     | "splat-mesh"
     | "texture"
     | "transform-node"

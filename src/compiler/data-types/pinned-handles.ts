@@ -103,6 +103,8 @@ const pinnedHandleTypes: Record<string, HandleKind> = {
     ShaderMaterial: "material",
     Sprite2DLayer: "sprite-layer",
     SpriteAtlas: "sprite-atlas",
+    BillboardCustomShader: "billboard-custom-shader",
+    Sprite2DCustomShader: "sprite-custom-shader",
     // A cloud is a SceneNode upstream like a Mesh is, and a container's
     // `_gaussianSplats` is the one place its type is read through the data
     // model rather than produced by an intrinsic.
