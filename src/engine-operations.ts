@@ -2980,6 +2980,18 @@ export const ENGINE_OPERATIONS = operations({
         "bbl::set_pbr_iridescence",
         PBR_LAYER_SETTERS.setPbrIridescence,
     ),
+    /** Its call is `pbrSubsurfaceCall`'s, which the engine reach prepares. */
+    setPbrSubsurface: {
+        features: [],
+        parameters: [handle("material"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    setPbrSheen: pbrLayerOperation(
+        "bbl::set_pbr_sheen",
+        PBR_LAYER_SETTERS.setPbrSheen,
+    ),
     /**
      * The target's spelling (`alphaToCoverageCpp`), which the engine reach
      * prepares for the target it knows: a shader material's call here.

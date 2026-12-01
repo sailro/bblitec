@@ -24,7 +24,6 @@ import { setPbrTextureCpp, type PbrTextureSlot } from "../pbr-texture-slots.js";
 import type {
     ScenePbrAnisotropyManifest,
     ScenePbrMetallicReflectanceManifest,
-    ScenePbrSheenManifest,
     ScenePbrSubsurfaceManifest,
     Value,
 } from "../types.js";
@@ -45,33 +44,24 @@ import {
 // defaults below read the same entries, so the record seed IS the number
 // the assert pins.
 import {
-    pinnedDefaultColor3,
     pinnedDefaultColor3Cpp,
     pinnedDefaultFloatCpp,
     pinnedDefaultNumber,
     pinnedDefaultVec2,
     pinnedDefaultVec2Cpp,
-    type PinnedMaterialDefaultName,
 } from "../../lowering/pinned-material-defaults.js";
 import { doubleLiteral, floatLiteral } from "../../cpp-literals.js";
 import {
+    PBR_SUBSURFACE,
     pbrLayerArguments,
     pbrLayerOptionNames,
+    pbrSubsurfaceCall,
+    staticMaterialValueRefusal,
+    type KnownPbrLayer,
     type PbrLayerSetter,
 } from "../../pbr-layer-setters.js";
 import { isGlobalUndefined } from "../symbols.js";
 import { propertyNeverRead } from "../unread-properties.js";
-
-/** One pinned scalar default, in the two forms a setter resolves. */
-function pinnedScalarDefault(name: PinnedMaterialDefaultName): {
-    cpp: string;
-    value: number;
-} {
-    return {
-        cpp: pinnedDefaultFloatCpp(name),
-        value: pinnedDefaultNumber(name),
-    };
-}
 
 export interface MaterialOptionContext
     extends
@@ -179,31 +169,18 @@ export interface CompiledMetallicReflectanceOptions {
 /** A reached layer setter's emitted arguments and its AST-derived composition
  *  input. Keeping both here prevents the manifest from parsing C++ text. */
 export interface CompiledPbrLayerOptions {
-    /** The flag's spelling. */
-    enabled: string;
     /** The native arguments after the material (`pbrLayerArguments`). */
     arguments: string;
-    /** What generation knows of each option (`PbrLayerSetter.record`). */
-    known: (name: string) => number | undefined;
-}
-
-export interface CompiledSheenOptions {
-    enabled: string;
-    color: string;
-    roughness: string;
-    intensity: string;
+    /** What generation knows of the call (`PbrLayerSetter.record`). */
+    known: KnownPbrLayer;
+    /** The texture option's expression, when the call passes one. */
     texture: ts.Expression | undefined;
-    albedoScaling: boolean;
-    manifest: ScenePbrSheenManifest;
 }
 
 export interface CompiledSubsurfaceOptions {
-    intensity: string;
-    color: string;
-    diffusionDistance: string;
     thicknessTexture?: Value;
-    minimumThickness: string;
-    maximumThickness: string;
+    /** The native call (`pbrSubsurfaceCall`). */
+    spell: (engine: string, material: string) => string;
     manifest: ScenePbrSubsurfaceManifest;
 }
 
@@ -297,18 +274,15 @@ function requiredStaticFiniteNumber(
     if (!expression) return { cpp: floatLiteral(fallback), value: fallback };
     const value = selectedStaticNumberValue(context, expression);
     if (value === undefined || !Number.isFinite(value)) {
-        context.fail(
-            expression,
-            `${label} must be a finite static number; the pinned material block is composed at generation.`,
-        );
+        context.fail(expression, staticMaterialValueRefusal(label));
     }
     return { cpp: context.compileNumber(expression, "float"), value };
 }
 
 /**
- * Scene 26's public subsurface setter: thin-surface translucency plus one
- * thickness texture. The pin's color/intensity texture arms and their live UV
- * transforms remain explicit refusals until a reached scene measures them.
+ * `setPbrSubsurface`'s options (`PBR_SUBSURFACE`): object literals of the
+ * groups it reaches, every value static, the thickness texture a file
+ * texture.
  */
 export function compileSubsurfaceOptions(
     context: MaterialOptionContext,
@@ -318,117 +292,66 @@ export function compileSubsurfaceOptions(
     validateObjectProperties(
         context,
         object,
-        ["translucency", "thickness"],
-        "Reached subsurface options support translucency and a thickness texture with static min/max.",
+        Object.keys(PBR_SUBSURFACE.groups),
+        PBR_SUBSURFACE.refusal,
     );
-    const translucencyExpression = context.objectProperty(
-        object,
-        "translucency",
-    );
-    if (!translucencyExpression) {
-        context.fail(
-            object,
-            "Reached setPbrSubsurface requires translucency; refraction uses setPbrTransmission.",
-        );
-    }
-    const translucency = context.expectObjectLiteral(translucencyExpression);
-    validateObjectProperties(
-        context,
-        translucency,
-        ["intensity", "color", "diffusionDistance"],
-        "Reached translucency supports static intensity, color, and diffusionDistance values.",
-    );
-    const intensity = requiredStaticFiniteNumber(
-        context,
-        context.objectProperty(translucency, "intensity"),
-        pinnedDefaultNumber("subsurfaceIntensity"),
-        "Translucency intensity",
-    );
-    const colorExpression = context.objectProperty(translucency, "color");
-    const color = colorExpression
-        ? staticColor3Value(context, colorExpression)
-        : pinnedDefaultColor3("subsurfaceColor");
-    if (!color || color.some((channel) => !Number.isFinite(channel))) {
-        context.fail(
-            colorExpression!,
-            "Translucency color must be a finite static RGB tuple.",
-        );
-    }
-    const diffusionExpression = context.objectProperty(
-        translucency,
-        "diffusionDistance",
-    );
-    const diffusionDistance = diffusionExpression
-        ? staticColor3Value(context, diffusionExpression)
-        : pinnedDefaultColor3("subsurfaceDiffusionDistance");
-    if (
-        !diffusionDistance ||
-        diffusionDistance.some((channel) => !Number.isFinite(channel))
-    ) {
-        context.fail(
-            diffusionExpression!,
-            "Translucency diffusionDistance must be a finite static RGB tuple.",
-        );
-    }
-
-    const thicknessExpression = context.objectProperty(object, "thickness");
-    let thicknessTexture: Value | undefined;
-    let minimum = pinnedScalarDefault("subsurfaceMinimumThickness");
-    let maximum = pinnedScalarDefault("subsurfaceMaximumThickness");
-    if (thicknessExpression) {
-        const thickness = context.expectObjectLiteral(thicknessExpression);
-        validateObjectProperties(
-            context,
-            thickness,
-            ["texture", "min", "max"],
-            "Reached thickness options support one file texture and static min/max values.",
-        );
-        const textureExpression = context.objectProperty(thickness, "texture");
-        if (textureExpression) {
-            thicknessTexture = context.compileValue(textureExpression);
-            if (
-                thicknessTexture.kind !== "texture" ||
-                !thicknessTexture.textureFile
-            ) {
-                context.fail(
-                    textureExpression,
-                    "Reached subsurface thickness maps must come from loadTexture2D.",
-                );
-            }
+    const groups = new Map<string, ts.ObjectLiteralExpression>();
+    for (const [name, group] of Object.entries(PBR_SUBSURFACE.groups)) {
+        const option = context.objectProperty(object, name);
+        if (!option) {
+            if (name === "translucency")
+                context.fail(object, PBR_SUBSURFACE.translucencyRequired);
+            continue;
         }
-        minimum = requiredStaticFiniteNumber(
-            context,
-            context.objectProperty(thickness, "min"),
-            pinnedDefaultNumber("subsurfaceMinimumThickness"),
-            "Minimum thickness",
-        );
-        maximum = requiredStaticFiniteNumber(
-            context,
-            context.objectProperty(thickness, "max"),
-            pinnedDefaultNumber("subsurfaceMaximumThickness"),
-            "Maximum thickness",
-        );
+        const literal = context.expectObjectLiteral(option);
+        validateObjectProperties(context, literal, group.names, group.refusal);
+        groups.set(name, literal);
     }
-
-    return {
-        intensity: intensity.cpp,
-        color: colorExpression
-            ? context.compileColor3(colorExpression)
-            : pinnedDefaultColor3Cpp("subsurfaceColor"),
-        diffusionDistance: diffusionExpression
-            ? context.compileColor3(diffusionExpression)
-            : pinnedDefaultColor3Cpp("subsurfaceDiffusionDistance"),
-        ...(thicknessTexture ? { thicknessTexture } : {}),
-        minimumThickness: minimum.cpp,
-        maximumThickness: maximum.cpp,
-        manifest: {
-            intensity: intensity.value,
-            color,
-            diffusionDistance,
-            hasThicknessTexture: thicknessTexture !== undefined,
-            minimumThickness: minimum.value,
-            maximumThickness: maximum.value,
+    const property = (group: string, name: string) => {
+        const literal = groups.get(group);
+        return literal && context.objectProperty(literal, name);
+    };
+    const textureExpression = property("thickness", "texture");
+    const thicknessTexture =
+        textureExpression && context.compileValue(textureExpression);
+    if (
+        textureExpression &&
+        (thicknessTexture?.kind !== "texture" || !thicknessTexture.textureFile)
+    )
+        context.fail(textureExpression, PBR_SUBSURFACE.textureRefusal);
+    const call = pbrSubsurfaceCall(
+        {
+            number: (field) => {
+                const option = property(field.group, field.name);
+                return (
+                    option &&
+                    requiredStaticFiniteNumber(
+                        context,
+                        option,
+                        pinnedDefaultNumber(field.default),
+                        field.label,
+                    )
+                );
+            },
+            color: (field) => {
+                const option = property(field.group, field.name);
+                if (!option) return undefined;
+                const value = staticColor3Value(context, option);
+                if (!value || value.some((lane) => !Number.isFinite(lane)))
+                    context.fail(
+                        option,
+                        staticMaterialValueRefusal(field.label, true),
+                    );
+                return { value, cpp: context.compileColor3(option) };
+            },
         },
+        thicknessTexture !== undefined,
+    );
+    return {
+        ...(thicknessTexture ? { thicknessTexture } : {}),
+        spell: (engine, material) =>
+            call.spell(engine, material, thicknessTexture?.cpp),
+        manifest: call.manifest,
     };
 }
 
@@ -1254,9 +1177,10 @@ export function compileMetallicReflectanceOptions(
 
 /**
  * A layer setter's options (`PBR_LAYER_SETTERS`): an object literal of
- * the options the setter reaches, the flag compiled as a boolean, each
- * float at float precision, and the numbers generation knows for the
- * composition, which reads them from the AST rather than the C++.
+ * the options the setter reaches, its switches static booleans, the flag
+ * compiled as a boolean, each float at float precision and each colour as
+ * `compileColor3` spells it, and what generation knows for the
+ * composition, which reads it from the AST rather than the C++.
  */
 export function compilePbrLayerOptions(
     context: MaterialOptionContext,
@@ -1270,23 +1194,52 @@ export function compilePbrLayerOptions(
         pbrLayerOptionNames(setter),
         setter.refusal,
     );
+    const switched = new Set(
+        (setter.switches ?? []).flatMap((each) => {
+            const option = context.objectProperty(object, each.name);
+            const value = knownCondition(
+                option ? context.compileBoolean(option) : "false",
+            );
+            if (value === undefined) context.fail(option ?? object, each.refusal);
+            return value ? [each.name] : [];
+        }),
+    );
     const isEnabled = context.objectProperty(object, "isEnabled");
     const enabled = isEnabled ? context.compileBoolean(isEnabled) : "false";
+    const colors = new Set(
+        setter.options.flatMap((each) => (each.color ? [each.name] : [])),
+    );
     const layer = pbrLayerArguments(
         setter,
         () => enabled,
         (name) => {
             const option = context.objectProperty(object, name);
-            return (
-                option && {
-                    known: staticNumberValue(context, option),
-                    cpp: () => context.compileNumber(option, "float"),
-                }
-            );
+            if (!option) return undefined;
+            return colors.has(name)
+                ? {
+                      known: staticColor3Value(context, option),
+                      cpp: () => context.compileColor3(option),
+                  }
+                : {
+                      known: staticNumberValue(context, option),
+                      cpp: () => context.compileNumber(option, "float"),
+                  };
         },
     );
-    // The floats compile here, in their order, as the call's arguments.
-    return { enabled, arguments: layer.arguments, known: layer.known };
+    const texture =
+        setter.texture && context.objectProperty(object, setter.texture.name);
+    // The values compile here, in their order, as the call's arguments.
+    return {
+        arguments: layer.arguments,
+        known: {
+            isEnabled: knownCondition(enabled) === true,
+            number: layer.number,
+            color: layer.color,
+            hasTexture: texture !== undefined,
+            switched: (name) => switched.has(name),
+        },
+        texture,
+    };
 }
 
 /**
@@ -1341,86 +1294,6 @@ export function compileAnisotropyOptions(
                 ? { intensity: staticIntensity }
                 : {}),
             direction: staticDirection,
-        },
-    };
-}
-
-/**
- * The reached slice of `SheenProps`. The pinned defaults come from
- * `writeSheenUBO`, which is also where the `isEnabled` guard lives.
- * `albedoScaling` is read here rather than rejected because it selects
- * which of the two pinned sheen models the fragment composes, and the
- * reached scene leaves it at its legacy default. `roughnessTexture` is
- * rejected: it would need its own binding pair and its own UV.
- */
-export function compileSheenOptions(
-    context: MaterialOptionContext,
-    expression: ts.Expression,
-): CompiledSheenOptions {
-    const object = context.expectObjectLiteral(expression);
-    validateObjectProperties(
-        context,
-        object,
-        [
-            "isEnabled",
-            "color",
-            "roughness",
-            "intensity",
-            "texture",
-            "albedoScaling",
-        ],
-        "Reached sheen options support isEnabled, color, roughness, intensity, texture, and albedoScaling.",
-    );
-    const isEnabled = context.objectProperty(object, "isEnabled");
-    const color = context.objectProperty(object, "color");
-    const roughness = context.objectProperty(object, "roughness");
-    const intensity = context.objectProperty(object, "intensity");
-    const albedoScaling = context.objectProperty(object, "albedoScaling");
-    const albedoScalingValue = albedoScaling
-        ? context.compileBoolean(albedoScaling)
-        : "false";
-    if (knownCondition(albedoScalingValue) === undefined) {
-        context.fail(
-            albedoScaling ?? object,
-            "Sheen albedoScaling must be a static boolean; it selects the composed fragment.",
-        );
-    }
-    const enabled = isEnabled ? context.compileBoolean(isEnabled) : "false";
-    const staticColor = color
-        ? staticColor3Value(context, color)
-        : pinnedDefaultColor3("sheenColor");
-    const staticRoughness = roughness
-        ? staticNumberValue(context, roughness)
-        : pinnedDefaultNumber("sheenRoughness");
-    const staticIntensity = intensity
-        ? staticNumberValue(context, intensity)
-        : pinnedDefaultNumber("sheenIntensity");
-    const texture = context.objectProperty(object, "texture");
-    const albedoScalingEnabled = knownCondition(albedoScalingValue) === true;
-    return {
-        enabled,
-        color: color
-            ? context.compileColor3(color)
-            : pinnedDefaultColor3Cpp("sheenColor"),
-        roughness: roughness
-            ? context.compileNumber(roughness, "float")
-            : pinnedDefaultFloatCpp("sheenRoughness"),
-        intensity: intensity
-            ? context.compileNumber(intensity, "float")
-            : pinnedDefaultFloatCpp("sheenIntensity"),
-        texture,
-        albedoScaling: albedoScalingEnabled,
-        manifest: {
-            isEnabled: knownCondition(enabled) === true,
-            ...(staticColor !== undefined ? { color: staticColor } : {}),
-            ...(staticRoughness !== undefined
-                ? { roughness: staticRoughness }
-                : {}),
-            ...(staticIntensity !== undefined
-                ? { intensity: staticIntensity }
-                : {}),
-            hasTexture: texture !== undefined,
-            albedoScaling: albedoScalingEnabled,
         },
     };
 }

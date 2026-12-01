@@ -3399,7 +3399,7 @@ main().catch(console.error);
 
 test("records PBR layer setters as the entry compiler does", () => {
     const fileName = "pbr-layers.ts";
-    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, setPbrClearCoat, setPbrIridescence, startEngine } from "babylon-lite";
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, loadTexture2D, registerScene, setPbrClearCoat, setPbrIridescence, setPbrSheen, setPbrSubsurface, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -3409,12 +3409,23 @@ async function main(): Promise<void> {
     setPbrClearCoat(coated, { isEnabled: true, intensity: 0.7, roughness: 0.2 });
     const iridescent = createPbrMaterial({ baseColorFactor: [0.1, 0.1, 0.1, 1] });
     setPbrIridescence(iridescent, { isEnabled: true });
+    const cloth = createPbrMaterial({ baseColorFactor: [0.1, 0.2, 0.9, 1] });
+    const sheen = await loadTexture2D(engine, "https://example.com/sheen.png", { invertY: false });
+    setPbrSheen(cloth, { isEnabled: true, color: [1, 0.5, 1], roughness: 0.5, texture: sheen });
+    const skin = createPbrMaterial({ baseColorFactor: [0.9, 0.6, 0.5, 1] });
+    setPbrSubsurface(skin, { translucency: { intensity: 0.8, diffusionDistance: [1, 0.5, 0.25] }, thickness: { texture: sheen, max: 2.2 } });
     const left = createSphere(engine);
     left.material = coated;
     addToScene(scene, left);
     const right = createSphere(engine);
     right.material = iridescent;
     addToScene(scene, right);
+    const middle = createSphere(engine);
+    middle.material = cloth;
+    addToScene(scene, middle);
+    const back = createSphere(engine);
+    back.material = skin;
+    addToScene(scene, back);
     await registerScene(scene);
     await startEngine(engine);
 }
@@ -3440,9 +3451,36 @@ main().catch(console.error);
     const { cpp } = compileIrSource(source, { fileName });
     assert.ok(
         cpp.includes("bbl::set_pbr_clearcoat(") &&
-            cpp.includes("bbl::set_pbr_iridescence("),
+            cpp.includes("bbl::set_pbr_iridescence(") &&
+            cpp.includes("bbl::set_pbr_sheen_texture(") &&
+            cpp.includes("bbl::set_pbr_sheen(") &&
+            cpp.includes("bbl::set_pbr_subsurface("),
         cpp,
     );
+});
+
+test("unpacks a destructured Promise.all a slot of which nothing reads", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadEnvironment, loadGltf, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const [asset, ] = await Promise.all([
+        loadGltf(engine, "https://example.com/model.glb"),
+        loadEnvironment(scene, "https://example.com/room.env", { skipGround: true }),
+    ]);
+    addToScene(scene, asset);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "promise-all-hole.ts" },
+    );
+    // The environment loads as a statement after the model, in order.
+    assert.match(cpp, /model\.glb[\s\S]*bbl::load_environment\(/);
 });
 
 test("records PBR emissive and gamma albedo stamps as the entry compiler does", () => {

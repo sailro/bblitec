@@ -101,7 +101,7 @@ const PINNED_MATERIAL_DEFAULTS = {
     shadowOnlyFalloff: {
         pinned: `${shadowOnlyModule}#writeShadowOnlyUBO#_shadowOnlyFalloff`,
     },
-    // `writeClearcoatUBO` — seeded by `compileClearCoatOptions`.
+    // `writeClearcoatUBO` — seeded by `PBR_LAYER_SETTERS`.
     clearcoatIntensity: {
         pinned: `${clearcoatModule}#writeClearcoatUBO#intensity`,
     },
@@ -114,7 +114,7 @@ const PINNED_MATERIAL_DEFAULTS = {
     clearcoatBumpTextureScale: {
         pinned: `${clearcoatModule}#writeClearcoatUBO#bumpTextureScale`,
     },
-    // `writeIridescenceUBO` — seeded by `compileIridescenceOptions`.
+    // `writeIridescenceUBO` — seeded by `PBR_LAYER_SETTERS`.
     iridescenceIntensity: {
         pinned: `${iridescenceModule}#writeIridescenceUBO#intensity`,
     },
@@ -127,7 +127,7 @@ const PINNED_MATERIAL_DEFAULTS = {
     iridescenceMaximumThickness: {
         pinned: `${iridescenceModule}#writeIridescenceUBO#maximumThickness`,
     },
-    // `writeSheenUBO` — seeded by `compileSheenOptions`.
+    // `writeSheenUBO` — seeded by `PBR_LAYER_SETTERS`.
     sheenColor: { pinned: `${sheenModule}#writeSheenUBO#color` },
     sheenIntensity: { pinned: `${sheenModule}#writeSheenUBO#intensity` },
     sheenRoughness: { pinned: `${sheenModule}#writeSheenUBO#roughness` },

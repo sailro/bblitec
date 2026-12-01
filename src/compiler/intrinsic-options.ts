@@ -24,13 +24,11 @@ import {
     compileMetallicReflectanceOptions,
     compilePbrLayerOptions,
     compilePbrMaterialOptions,
-    compileSheenOptions,
     compileSubsurfaceOptions,
     type CompiledAnisotropyOptions,
     type CompiledMetallicReflectanceOptions,
     type CompiledPbrLayerOptions,
     type CompiledPbrMaterialOptions,
-    type CompiledSheenOptions,
     type CompiledSubsurfaceOptions,
     type MaterialOptionContext,
 } from "./intrinsics/material-options.js";
@@ -195,12 +193,6 @@ export class IntrinsicOptions {
         expression: ts.Expression,
     ): CompiledAnisotropyOptions {
         return compileAnisotropyOptions(this.context, expression);
-    }
-
-    public compileSheenOptions(
-        expression: ts.Expression,
-    ): CompiledSheenOptions {
-        return compileSheenOptions(this.context, expression);
     }
 
     public compileSubsurfaceOptions(

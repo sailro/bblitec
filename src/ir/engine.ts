@@ -179,6 +179,7 @@ export function engineStage(
         ? (settleAwaits(program.entry, checker) ?? [])
         : [];
     const wrapper = settleEntryWrapper(program, checker);
+    unpackDestructuredArrays(program);
     recordLocalInitializers(program);
     recordParameterArguments(program, checker);
     foldShaderSources(program);
@@ -1875,6 +1876,96 @@ export function rewriteBlocks(
 }
 
 /** How many statements `rewrite` would rewrite, in `block` and the blocks nested in it. */
+/**
+ * A destructured array literal (`const [a, , b] = await Promise.all([...])`
+ * once settled) a slot of which nothing reads: unpacked, each element in
+ * order the initializer of the local that reads it, or a statement where
+ * none does. No tuple then stores a slot nothing reads, which an operation
+ * of no native result (`loadEnvironment`'s) cannot fill.
+ */
+function unpackDestructuredArrays(program: IrProgram): void {
+    for (const fn of program.functions) {
+        const reads = new Map<IrLocal, number>();
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local")
+                reads.set(
+                    expression.local,
+                    (reads.get(expression.local) ?? 0) + 1,
+                );
+        });
+        const unpack = (block: IrBlock): void => {
+            const statements = block.statements;
+            for (let at = 0; at < statements.length; at++) {
+                const statement = statements[at]!;
+                for (const nested of nestedBlocks(statement)) unpack(nested);
+                if (
+                    statement.kind !== "declare" ||
+                    statement.local.captured ||
+                    statement.local.reassigned
+                )
+                    continue;
+                const array = statement.initializer;
+                if (
+                    array?.kind !== "array" ||
+                    array.elements.some((element) => element.spread)
+                )
+                    continue;
+                const slots = new Map<number, IrStatement>();
+                let next = at + 1;
+                for (; next < statements.length; next++) {
+                    const read = statements[next]!;
+                    const index =
+                        read.kind === "declare"
+                            ? constantSlotOf(read.initializer, statement.local)
+                            : undefined;
+                    if (
+                        index === undefined ||
+                        index >= array.elements.length ||
+                        slots.has(index)
+                    )
+                        break;
+                    slots.set(index, read);
+                }
+                if (
+                    slots.size === array.elements.length ||
+                    slots.size !== (reads.get(statement.local) ?? 0)
+                )
+                    continue;
+                const unpacked = array.elements.map(
+                    (element, index): IrStatement => {
+                        const slot = slots.get(index);
+                        return slot?.kind === "declare"
+                            ? { ...slot, initializer: element.value }
+                            : { kind: "expression", value: element.value };
+                    },
+                );
+                statements.splice(at, next - at, ...unpacked);
+                fn.locals.splice(fn.locals.indexOf(statement.local), 1);
+                at += unpacked.length - 1;
+            }
+        };
+        unpack(fn.body);
+    }
+}
+
+/** The constant index of `value` when it is `local[index]`. */
+function constantSlotOf(
+    value: IrExpression | undefined,
+    local: IrLocal,
+): number | undefined {
+    if (value?.kind !== "element") return undefined;
+    const object = unview(value.object);
+    const index = unview(value.index);
+    return object.kind === "local" &&
+        object.local === local &&
+        index.kind === "constant" &&
+        typeof index.value === "number" &&
+        Number.isInteger(index.value) &&
+        index.value >= 0
+        ? index.value
+        : undefined;
+}
+
 function countBlocks(
     block: IrBlock,
     rewrite: (statement: IrStatement) => IrStatement | null | undefined,

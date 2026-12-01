@@ -1916,14 +1916,10 @@ function compileSetPbrSubsurface(
     );
     return {
         kind: "void",
-        cpp:
-            `bbl::set_pbr_subsurface(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${subsurface.intensity}, ` +
-            `${subsurface.color}, ${subsurface.diffusionDistance}, ` +
-            `${subsurface.minimumThickness}, ` +
-            `${subsurface.maximumThickness}, ` +
-            `${subsurface.thicknessTexture?.cpp ?? "bbl::FileTexture{}"})`,
+        cpp: subsurface.spell(
+            context.requireEngine(material, call),
+            material.cpp,
+        ),
     };
 }
 
@@ -1947,17 +1943,28 @@ function compileSetPbrLayer(
     setter.record(
         context.sceneManifest,
         scenePbrMaterialAt(context, call, material),
-        knownCondition(layer.enabled) === true,
         layer.known,
     );
+    const engine = context.requireEngine(material, call);
     for (const feature of ENGINE_OPERATIONS[name].features)
         context.reachFeature(feature, call);
+    for (const each of setter.switches ?? [])
+        if (layer.known.switched(each.name))
+            context.reachFeature(each.feature, call);
+    if (setter.texture && layer.texture) {
+        const texture = context.compileValue(layer.texture);
+        context.expectKind(texture, "texture", layer.texture);
+        context.emit({
+            kind: "expression",
+            code: `${setter.texture.spell(engine, material.cpp, texture.cpp)};`,
+        });
+    }
     return {
         kind: "void",
-        cpp: ENGINE_OPERATIONS[name].spell(
-            context.requireEngine(material, call),
-            [material.cpp, layer.arguments],
-        ),
+        cpp: ENGINE_OPERATIONS[name].spell(engine, [
+            material.cpp,
+            layer.arguments,
+        ]),
     };
 }
 
@@ -2242,49 +2249,6 @@ function compileEnableMaterialTracking(
         cpp: `${tracking}(${context.requireEngine(material, call)}, ${material.cpp})`,
         promiseType: "bbl::js::PromiseVoid",
         promiseResult: { kind: "void", cpp: "" },
-    };
-}
-
-function compileSetPbrSheen(
-    context: MaterialIntrinsicContext,
-    call: ts.CallExpression,
-): Value | undefined {
-    // src/material/pbr/set-sheen.ts, the same opt-in shape as
-    // set-clearcoat.ts beside it: the props land on the material and
-    // the fragment extension registers unconditionally, so the call
-    // reaches the feature and the isEnabled guard stays in the
-    // pinned UBO writer.
-    context.expectArgumentCount(call, 2, 2);
-    const material = context.compileValue(argumentAt(call, 0));
-    context.expectKind(material, "material", argumentAt(call, 0));
-    const sheen = context.intrinsicOptions.compileSheenOptions(
-        argumentAt(call, 1),
-    );
-    context.sceneManifest.recordScenePbrSheen(
-        sheen.manifest,
-        scenePbrMaterialAt(context, call, material),
-    );
-    const engine = context.requireEngine(material, call);
-    context.reachFeature("material:sheen", call);
-    if (sheen.albedoScaling) {
-        context.reachFeature("material:sheen-albedo-scaling", call);
-    }
-    if (sheen.texture) {
-        const texture = context.compileValue(sheen.texture);
-        context.expectKind(texture, "texture", sheen.texture);
-        context.emit({
-            kind: "expression",
-            code:
-                `bbl::set_pbr_sheen_texture(` +
-                `${engine}, ${material.cpp}, ${texture.cpp});`,
-        });
-    }
-    return {
-        kind: "void",
-        cpp:
-            `bbl::set_pbr_sheen(${engine}, ${material.cpp}, ` +
-            `${sheen.enabled}, ${sheen.color}, ` +
-            `${sheen.roughness}, ${sheen.intensity})`,
     };
 }
 
@@ -2640,7 +2604,10 @@ const materialIntrinsicHandlers = new EmissionMap<
         "prepareShaderMaterialPipelineForTask",
         compilePrepareShaderMaterialPipelineForTask,
     ],
-    ["setPbrSheen", compileSetPbrSheen],
+    [
+        "setPbrSheen",
+        (context, call) => compileSetPbrLayer(context, call, "setPbrSheen"),
+    ],
     ["setAlphaToCoverage", compileSetAlphaToCoverage],
     ["createStandardMaterial", compileCreateStandardMaterial],
     [
