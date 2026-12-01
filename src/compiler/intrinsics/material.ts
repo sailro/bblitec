@@ -6,10 +6,17 @@ import {
     shaderUniformByNameCpp,
     shaderUniformSlotWriteCpp,
     uniformLanesCpp,
+    alphaToCoverageCpp,
+    alphaToCoverageTarget,
+    scenePbrMaterialIndexOf,
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 import { creationSideTables } from "../shader-side-tables.js";
 import { isPbrMaterialValue } from "../values/model.js";
+import {
+    PBR_LAYER_SETTERS,
+    type PbrLayerSetterName,
+} from "../../pbr-layer-setters.js";
 import {
     compileCreateExternalTexture,
     compileIsExternalTextureReady,
@@ -174,7 +181,7 @@ function compileStorageBufferData(
  * Nothing here interprets a name: the grammar is equality, `startsWith`
  * and the three boolean operators, which is what the reached filter is
  * written in, and every other shape refuses naming itself. That is the
- * point — the selection decides which materials compose the lightmap arm,
+ * point - the selection decides which materials compose the lightmap arm,
  * and a filter this cannot represent has to fail rather than be
  * approximated into stamping the wrong set.
  */
@@ -276,8 +283,8 @@ function compileMeshNamePredicate(
 /**
  * The statements a folded walk's body may hold after its filter.
  *
- * The filter is the only selector the fold represents, so a second one —
- * a `continue` further down, a `break`, an early `return` — would make the
+ * The filter is the only selector the fold represents, so a second one -
+ * a `continue` further down, a `break`, an early `return` - would make the
  * runtime loop visit a set the fold cannot see. Each refuses by name.
  */
 function assertNoSecondSelector(
@@ -285,7 +292,7 @@ function assertNoSecondSelector(
     statement: ts.Statement,
 ): void {
     // One traversal with the container walk's own guard: it stops at a
-    // nested loop, at a function-like and — for an unqualified `break` — at
+    // nested loop, at a function-like and - for an unqualified `break` - at
     // a nested `switch`, so a loop or switch inside the body is not
     // mistaken for a second exit from this one.
     const second = enclosingLoopControl(statement, { returns: true });
@@ -304,7 +311,7 @@ function assertNoSecondSelector(
  * The walk a `setPbrLightmap` on a LOADED material sits inside, folded.
  *
  * A loaded material has no scene-side record a setter could name, so the
- * only compile-time identity is the document its container composes — the
+ * only compile-time identity is the document its container composes - the
  * same position `setPbrUnlit` is in. What differs is the selection: this
  * walk stamps by mesh name, and PBR composition is settled per material at
  * generation, so the filter has to reach generation with it. Hence the
@@ -949,15 +956,11 @@ function scenePbrMaterialAt(
     call: ts.CallExpression,
     material: Value,
 ): number {
-    const index = material.scenePbrMaterialIndex;
-    if (index === undefined)
-        context.fail(
-            call,
-            `${call.expression.getText()} names no scene-code PBR material; only a value ` +
-                "createPbrMaterial produced, or a mesh one was assigned " +
-                "to, resolves which record to stamp.",
-        );
-    return index;
+    return scenePbrMaterialIndexOf(
+        material,
+        call.expression.getText(),
+        (message) => context.fail(call, message),
+    );
 }
 
 function compileSetStandardLightmapTexture(
@@ -1635,13 +1638,15 @@ function compileSetPbrEmissive(
         channels,
         scenePbrMaterialAt(context, call, material),
     );
-    context.reachFeature("material:emissive", call);
+    const operation = ENGINE_OPERATIONS.setPbrEmissive;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::set_pbr_emissive(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${color.cpp})`,
+        cpp: operation.spell(context.requireEngine(material, call), [
+            material.cpp,
+            color.cpp,
+        ]),
     };
 }
 
@@ -1779,14 +1784,14 @@ function compileSetPbrUnlit(
     // src/material/pbr/set-unlit.ts: an opt-in setter that flags the
     // material after creation, registers its fragment extension, and
     // stores the linear-RGB tint that fragment multiplies the base
-    // colour by — the pin guarding that store, so an omitted tint
+    // colour by - the pin guarding that store, so an omitted tint
     // leaves whatever the material already carries.
     context.expectArgumentCount(call, 1, 2);
     const material = context.compileValue(argumentAt(call, 0));
     context.expectKind(material, "material", argumentAt(call, 0));
     // The setters are emitted into the PBR material factory's own
     // translation unit, so a scene that only stamps a loaded
-    // material — never creating one — still needs that unit.
+    // material - never creating one - still needs that unit.
     context.reachFeature("material:pbr", call);
     const tintExpression = call.arguments[1];
     const tint = tintExpression
@@ -1922,74 +1927,37 @@ function compileSetPbrSubsurface(
     };
 }
 
-function compileSetPbrClearCoat(
+/**
+ * A PBR layer setter (`PBR_LAYER_SETTERS`): its options, recorded on the
+ * scene-code PBR material it stamps, and the operation's native call.
+ */
+function compileSetPbrLayer(
     context: MaterialIntrinsicContext,
     call: ts.CallExpression,
+    name: PbrLayerSetterName,
 ): Value | undefined {
-    // src/material/pbr/set-clearcoat.ts assigns the props onto the
-    // material and registers the clearcoat fragment extension. The
-    // registration is unconditional — it does not consult
-    // `isEnabled` — so the call reaches the feature and the
-    // `isEnabled` guard stays where the pin keeps it, in the UBO
-    // writer.
     context.expectArgumentCount(call, 2, 2);
     const material = context.compileValue(argumentAt(call, 0));
     context.expectKind(material, "material", argumentAt(call, 0));
-    const clearCoat = context.intrinsicOptions.compileClearCoatOptions(
+    const setter = PBR_LAYER_SETTERS[name];
+    const layer = context.intrinsicOptions.compilePbrLayerOptions(
         argumentAt(call, 1),
+        setter,
     );
-    context.sceneManifest.recordScenePbrClearCoat(
-        clearCoat.manifest,
+    setter.record(
+        context.sceneManifest,
         scenePbrMaterialAt(context, call, material),
+        knownCondition(layer.enabled) === true,
+        layer.known,
     );
-    context.reachFeature("material:clearcoat", call);
-    // `useF0Remap` is not a reached option, so a scene-code coat
-    // always takes the pin's default: the remap is composed. Only
-    // `gltf-ext-clearcoat.ts` turns it off.
-    context.reachFeature("material:clearcoat-f0-remap", call);
+    for (const feature of ENGINE_OPERATIONS[name].features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::set_pbr_clearcoat(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${clearCoat.enabled}, ` +
-            `${clearCoat.intensity}, ${clearCoat.roughness}, ` +
-            `${clearCoat.indexOfRefraction}, ` +
-            `${clearCoat.bumpTextureScale})`,
-    };
-}
-
-function compileSetPbrIridescence(
-    context: MaterialIntrinsicContext,
-    call: ts.CallExpression,
-): Value | undefined {
-    // src/material/pbr/set-iridescence.ts, the same opt-in shape as
-    // set-clearcoat.ts and set-sheen.ts beside it: the props land on
-    // the material and the fragment extension registers
-    // unconditionally, so the call reaches the feature and the
-    // `isEnabled` guard stays where the pin keeps it, in the UBO
-    // writer.
-    context.expectArgumentCount(call, 2, 2);
-    const material = context.compileValue(argumentAt(call, 0));
-    context.expectKind(material, "material", argumentAt(call, 0));
-    const iridescence = context.intrinsicOptions.compileIridescenceOptions(
-        argumentAt(call, 1),
-    );
-    context.sceneManifest.recordScenePbrIridescence(
-        iridescence.manifest,
-        scenePbrMaterialAt(context, call, material),
-    );
-    context.reachFeature("material:iridescence", call);
-    return {
-        kind: "void",
-        cpp:
-            `bbl::set_pbr_iridescence(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${iridescence.enabled}, ` +
-            `${iridescence.intensity}, ` +
-            `${iridescence.indexOfRefraction}, ` +
-            `${iridescence.minimumThickness}, ` +
-            `${iridescence.maximumThickness})`,
+        cpp: ENGINE_OPERATIONS[name].spell(
+            context.requireEngine(material, call),
+            [material.cpp, layer.arguments],
+        ),
     };
 }
 
@@ -2000,7 +1968,7 @@ function compileEnablePbrLightmap(
     // src/material/pbr/enable-pbr-lightmap.ts: the opt-in that
     // imports the lightmap fragment and registers its extension.
     // Upstream the always-loaded PBR core scans for no
-    // `lightmapTexture` at all, so this call IS the reach — which
+    // `lightmapTexture` at all, so this call IS the reach - which
     // is why the feature is recorded here and not at
     // `setPbrLightmap`, exactly as `enableMaterialPlugins` records
     // its bridges rather than the `plugins` write.
@@ -2120,7 +2088,7 @@ function compileSetPbrLightmap(
         false,
         "A lightmap's gamma",
     );
-    // `material.lightmapLevel = options?.level ?? 1` — the one
+    // `material.lightmapLevel = options?.level ?? 1` - the one
     // runtime lane, so the expression need not settle here.
     const levelExpression = options && context.objectProperty(options, "level");
     const level = levelExpression
@@ -2136,7 +2104,7 @@ function compileSetPbrLightmap(
     context.reachFeature("material:pbr", call);
     // The material record takes a copy of the texture, so a later
     // `uAng`/`invertY` write would move the local where upstream
-    // would have moved the bound object — and with it the arm this
+    // would have moved the bound object - and with it the arm this
     // call just composed.
     context.boundPixelsTextures.add(texture.cpp);
     if (material.assetPbrMaterial) {
@@ -2332,35 +2300,22 @@ function compileSetAlphaToCoverage(
         return undefined;
     }
     const enabled = context.compileBoolean(argumentAt(call, 1));
-    // src/render/alpha-to-coverage.ts: the pin's target set is a WeakSet the
-    // pipeline owners consult when they build; the record's flag is that
-    // membership, which the render plan copies onto each draw. The Standard
-    // and PBR pipelines read it beside the shader ones.
-    if (!material.shaderVariant) {
-        if (material.nodeMaterialIndex !== undefined)
-            context.fail(
-                argumentAt(call, 0),
-                "Alpha-to-coverage is not supported for NodeMaterial.",
-            );
-        if (!material.standardMaterial && !isPbrMaterialValue(material))
-            context.fail(
-                argumentAt(call, 0),
-                "setAlphaToCoverage reaches Standard, PBR and shader materials.",
-            );
-        return {
-            kind: "void",
-            cpp: `${recordAt(`${context.requireEngine(material, call)}.materials`, material.cpp)}.alpha_to_coverage = ${enabled}`,
-        };
-    }
-    context.sceneManifest.reachedShaderProgram(
-        material.shaderVariant,
-        argumentAt(call, 0),
+    const target = alphaToCoverageTarget(material, (message) =>
+        context.fail(argumentAt(call, 0), message),
     );
+    if (material.shaderVariant)
+        context.sceneManifest.reachedShaderProgram(
+            material.shaderVariant,
+            argumentAt(call, 0),
+        );
     return {
         kind: "void",
-        cpp:
-            `bbl::set_alpha_to_coverage(` +
-            `${context.requireEngine(material, call)}, ${material.cpp}, ${enabled})`,
+        cpp: alphaToCoverageCpp(
+            target,
+            context.requireEngine(material, call),
+            material.cpp,
+            enabled,
+        ),
     };
 }
 
@@ -2386,7 +2341,7 @@ function compileParseNodeMaterialFromSnippet(
     call: ts.CallExpression,
 ): Value | undefined {
     // The pin parses the graph, walks it through one emitter per
-    // block class and compiles the module — all of it at page load,
+    // block class and compiles the module - all of it at page load,
     // from data the source already carries. Generation runs that
     // same compiler over the same graph
     // (`src/pinned-node-material.ts`), so what the call reaches here
@@ -2665,8 +2620,15 @@ const materialIntrinsicHandlers = new EmissionMap<
     ["setPbrSkybox", compileSetPbrSkybox],
     ["setPbrMetallicReflectance", compileSetPbrMetallicReflectance],
     ["setPbrSubsurface", compileSetPbrSubsurface],
-    ["setPbrClearCoat", compileSetPbrClearCoat],
-    ["setPbrIridescence", compileSetPbrIridescence],
+    [
+        "setPbrClearCoat",
+        (context, call) => compileSetPbrLayer(context, call, "setPbrClearCoat"),
+    ],
+    [
+        "setPbrIridescence",
+        (context, call) =>
+            compileSetPbrLayer(context, call, "setPbrIridescence"),
+    ],
     ["enablePbrLightmap", compileEnablePbrLightmap],
     ["setPbrLightmap", compileSetPbrLightmap],
     ["enableBentNormals", compileEnableBentNormals],

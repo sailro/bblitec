@@ -9,6 +9,7 @@ import {
     moduleRelativeAssetHelper,
 } from "../compiler/module-relative-assets.js";
 import { definesAccessors, hasEffects } from "./effects.js";
+import { splitShaderMaterialCases } from "./case-split.js";
 import {
     isEffectFunction,
     passedArgument,
@@ -195,6 +196,7 @@ export function engineStage(
     recordLocalInitializers(program);
     foldQueries(program);
     pruneSettledBranches(program);
+    splitShaderMaterialCases(program, checker);
     const generationOnly = nodeBlockLoaderFunctions(program);
     const realm = program.functions.some(
         (fn) => fn.async && !generationOnly.has(fn),
@@ -893,13 +895,9 @@ export function generationValue(
                 if (samples !== undefined) return samples;
             }
             const object = unview(expression.object);
-            // A property of a record a path holds a local at.
-            const held =
-                object.kind === "local"
-                    ? pathValues.get(object.local)
-                    : undefined;
-            if (held && "value" in held)
-                return recordMember(held.value, expression.name);
+            // A member of a record a path holds a local at, at any depth.
+            const onPath = pathMember(object);
+            if (onPath) return recordMember(onPath.value, expression.name);
             // A primitive of a literal no read changes (`INFO.cellWidthPx`).
             const literal = literalOf(expression.object);
             return literal
@@ -987,7 +985,7 @@ export function generationValue(
                     return UNKNOWN_AT_GENERATION;
             }
         }
-        // A conditional whose test generation knows is its branch's value.
+        // The branch a known test takes.
         case "conditional": {
             const test = generationValue(expression.test);
             return test === UNKNOWN_AT_GENERATION
@@ -1039,6 +1037,24 @@ export function generationValue(
     }
 }
 
+/**
+ * What a path holds a local at (`withPathValues`), or a member chain of it
+ * (`opts.tone`); undefined for another expression.
+ */
+function pathMember(
+    expression: IrExpression,
+): { readonly value: GenerationValue } | undefined {
+    if (expression.kind === "local") {
+        const held = pathValues.get(expression.local);
+        return held && "value" in held ? held : undefined;
+    }
+    if (expression.kind !== "property") return undefined;
+    const owner = pathMember(unview(expression.object));
+    if (!owner) return undefined;
+    const value = recordMember(owner.value, expression.name);
+    return value === UNKNOWN_AT_GENERATION ? undefined : { value };
+}
+
 /** Whether a value generation knows is an array of them. */
 export function isGenerationList(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
@@ -1061,21 +1077,35 @@ function recordMember(
 
 /**
  * A library call generation answers, as the entry compiler's browser
- * evaluation does: `parseFloat` of a known string, and a read of a query
- * a `URLSearchParams` built from a known text holds (search-params.ts).
+ * evaluation does: a known number's or string's method (`knownMethodCall`),
+ * `parseFloat` of a known string, and a read of a query a
+ * `URLSearchParams` built from a known text holds (search-params.ts).
  */
 function generationCall(
     call: IrExpression & { kind: "call" },
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
-    if (
-        call.callee.kind !== "intrinsic" ||
-        call.arguments.some((argument) => argument.spread)
-    )
+    if (call.arguments.some((argument) => argument.spread))
         return UNKNOWN_AT_GENERATION;
     const values = call.arguments.map((argument) =>
         generationValue(argument.value),
     );
+    if (call.callee.kind === "method" && call.callee.receiver)
+        return knownMethodCall(
+            generationValue(call.callee.receiver),
+            call.callee.name,
+            values,
+        );
+    if (call.callee.kind !== "intrinsic") return UNKNOWN_AT_GENERATION;
     const [first, second] = values;
+    const method = /^(?:Number|String)\.prototype\.(\w+)$/.exec(
+        call.callee.name,
+    );
+    if (method && call.callee.receiver)
+        return knownMethodCall(
+            generationValue(call.callee.receiver),
+            method[1]!,
+            values,
+        );
     switch (call.callee.name) {
         case "parseFloat":
             return values.length === 1 && typeof first === "string"
@@ -1100,6 +1130,45 @@ function generationCall(
         default:
             return UNKNOWN_AT_GENERATION;
     }
+}
+
+/**
+ * A method of a number or a string generation knows, called with values it
+ * knows, as JavaScript answers it: a number's `toFixed`, `toExponential` or
+ * `toPrecision` (`${x.toFixed(1)}` in a shader source), a string's
+ * `replace` or `replaceAll` of a string by a string. A call JavaScript
+ * throws for (a digit count out of range) is unknown.
+ */
+function knownMethodCall(
+    receiver: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    name: string,
+    values: readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[],
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    const [first, second] = values;
+    try {
+        if (
+            typeof receiver === "number" &&
+            values.length <= 1 &&
+            (first === undefined || typeof first === "number")
+        ) {
+            if (name === "toFixed") return receiver.toFixed(first);
+            if (name === "toExponential") return receiver.toExponential(first);
+            if (name === "toPrecision") return receiver.toPrecision(first);
+        }
+        if (
+            typeof receiver === "string" &&
+            values.length === 2 &&
+            typeof first === "string" &&
+            typeof second === "string"
+        ) {
+            if (name === "replace") return receiver.replace(first, second);
+            if (name === "replaceAll")
+                return receiver.replaceAll(first, second);
+        }
+    } catch {
+        return UNKNOWN_AT_GENERATION;
+    }
+    return UNKNOWN_AT_GENERATION;
 }
 
 /**
@@ -2706,6 +2775,29 @@ function nodeBlockLoaderFunctions(program: IrProgram): Set<IrFunction> {
             if (called) loaders.add(called);
         });
     return loaders;
+}
+
+/** The locals the stores in `blocks` reach through (`a.b[i].c = v`: `a`). */
+export function localsStoredThrough(blocks: Iterable<IrBlock>): Set<IrLocal> {
+    const stored = new Set<IrLocal>();
+    const root = (value: IrExpression): void => {
+        const read = unview(value);
+        if (read.kind === "local") stored.add(read.local);
+        else if (read.kind === "property" || read.kind === "element")
+            root(read.object);
+    };
+    const visit = walker((value) => {
+        const place =
+            value.kind === "assign" ||
+            value.kind === "update" ||
+            value.kind === "delete"
+                ? value.target
+                : undefined;
+        if (place?.kind === "property" || place?.kind === "element")
+            root(place.object);
+    });
+    for (const block of blocks) visit.block(block);
+    return stored;
 }
 
 /** `expression` through its views. */

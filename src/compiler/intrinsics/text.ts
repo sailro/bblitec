@@ -19,6 +19,7 @@ import {
 import { isStringValue, type Value } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
 import { pinnedHandleKind } from "../data-types.js";
+import { alphaToCoverageCpp } from "../../engine-operations.js";
 import {
     snakeCase,
     stringLiteral as cppStringLiteral,
@@ -375,7 +376,12 @@ export function compileTextIntrinsic(
         context.admissions.assertTextPipelineMutable(call);
         return {
             kind: "void",
-            cpp: `bbl::set_alpha_to_coverage(${owner.cpp}, ${context.compileBoolean(argumentAt(call, 1))})`,
+            cpp: alphaToCoverageCpp(
+                "text",
+                "",
+                owner.cpp,
+                context.compileBoolean(argumentAt(call, 1)),
+            ),
         };
     }
     if (name === "createTextRenderable") {

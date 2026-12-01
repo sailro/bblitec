@@ -20,6 +20,7 @@ import {
     sprite2DPropsStructCpp,
     billboardOptions,
     billboardPropsStructCpp,
+    alphaToCoverageCpp,
     billboardSystemCreationCpp,
     billboardSystemOptionsCpp,
     type BillboardSystemSpelling,
@@ -2263,11 +2264,12 @@ function compileSetAlphaToCoverage(
     );
     context.emit({
         kind: "expression",
-        code: `bbl::${
-            target.kind === "sprite-layer"
-                ? "set_sprite_2d_alpha_to_coverage"
-                : "set_billboard_alpha_to_coverage"
-        }(${engineCpp}, ${target.cpp}, ${enabled});`,
+        code: `${alphaToCoverageCpp(
+            target.kind === "sprite-layer" ? "sprite-layer" : "billboard",
+            engineCpp,
+            target.cpp,
+            enabled,
+        )};`,
     });
     return { kind: "void", cpp: "" };
 }
