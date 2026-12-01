@@ -17,10 +17,14 @@
 import { readShaderMaterialFact } from "./shader-material-views.js";
 import { nativeUiStyleProperty } from "./ui-style-properties.js";
 import {
+    UI_FORM_VALUE_TAGS,
     uiCanvasSizeCpp,
+    uiCheckedCpp,
     uiDatasetAttribute,
     uiDatasetValueCpp,
     uiDocumentRootCpp,
+    uiFormValueCpp,
+    uiSelectedCpp,
 } from "./ui-operations.js";
 import { EVENT_TYPE_MEMBER, foreignEventTypes } from "./dom-listeners.js";
 import { AbsentRecordProperties } from "./absent-record-properties.js";
@@ -3282,7 +3286,10 @@ export class PropertyAccessLowerer {
                     );
                 return {
                     kind: "boolean",
-                    cpp: `bbl::ui_get_checked(${this.context.requireEngine(owner, expression)}, ${owner.cpp})`,
+                    cpp: uiCheckedCpp(
+                        this.context.requireEngine(owner, expression),
+                        owner.cpp,
+                    ),
                     impure: true,
                 };
             }
@@ -3294,7 +3301,10 @@ export class PropertyAccessLowerer {
                     );
                 return {
                     kind: "boolean",
-                    cpp: `bbl::ui_get_selected(${this.context.requireEngine(owner, expression)}, ${owner.cpp})`,
+                    cpp: uiSelectedCpp(
+                        this.context.requireEngine(owner, expression),
+                        owner.cpp,
+                    ),
                     impure: true,
                 };
             }
@@ -3458,14 +3468,17 @@ export class PropertyAccessLowerer {
         if (
             owner.kind === "ui-element" &&
             property === "value" &&
-            ["textarea", "input", "select", "option", "output"].includes(
+            UI_FORM_VALUE_TAGS.includes(
                 this.context.ui.declaredUiTag(owner, ownerExpression) ?? "",
             ) &&
             !owner.uiFileInput
         ) {
             return {
                 kind: "string",
-                cpp: `bbl::ui_get_form_value(${this.context.requireEngine(owner, expression)}, ${owner.cpp})`,
+                cpp: uiFormValueCpp(
+                    this.context.requireEngine(owner, expression),
+                    owner.cpp,
+                ),
                 dataType: { kind: "string" },
                 freshData: true,
             };

@@ -3463,6 +3463,20 @@ export const ENGINE_OPERATIONS = operations({
      * takes only a program that never reads the snapshot: the promise
      * fulfils with undefined.
      */
+    /**
+     * The latest GPU task timing snapshot, the pin's plain object
+     * (`bbl::ir::render_task_gpu_timings`): one object per snapshot, as the
+     * pin hands its published one at every read.
+     */
+    getRenderTaskGpuTimings: {
+        features: ["backend:sdl", "engine:gpu-task-timing"],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: (_engine, [engine]) =>
+            `bbl::ir::render_task_gpu_timings(${gpuTaskTimingStateCpp(engine ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
     setRenderTaskGpuTimingEnabled: {
         ordered: true,
         features: ["backend:sdl", "engine:gpu-task-timing", "platform:workers"],

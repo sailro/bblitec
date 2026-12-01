@@ -182,6 +182,7 @@ import {
     callbackFunction,
     engineConstantName,
     generationDocument,
+    isDecodedDocument,
     objectField,
     localInitializer,
     loopIterable,
@@ -2235,6 +2236,8 @@ export function engineReach(
         const graph: unknown =
             typeof document === "string" ? JSON.parse(document) : document;
         if (graph !== UNKNOWN_AT_GENERATION) {
+            // Generation reads the graph: a document it decoded included.
+            consumedOptions.add(json);
             if (!isPlainRecord(graph))
                 refuse(
                     json.node,
@@ -2343,6 +2346,17 @@ export function engineReach(
      */
     const nodeMaterialTextureNames = (textures: IrExpression): string[] => {
         const object = unview(textures);
+        const record =
+            object.kind === "object" ? undefined : runtimeValue(textures);
+        if (record?.kind === "record")
+            return [...record.fields].map(([name, texture]) =>
+                texture?.kind === "texture" && texture.storage === "file"
+                    ? name
+                    : refuse(
+                          textures.node,
+                          "Reached node-material textures come from loadTexture2D or createSolidTexture2D.",
+                      ),
+            );
         if (object.kind !== "object")
             return refuse(
                 textures.node,
@@ -2749,6 +2763,15 @@ export function engineReach(
                 return newScene();
             // Its promise settles on an application realm's loop, as the
             // entry compiler's; the snapshot it holds is not represented.
+            // The snapshot the native timing state holds, which only an
+            // application realm's engine owns (the entry compiler's).
+            case "getRenderTaskGpuTimings":
+                if (!facts.realm)
+                    refuse(
+                        call.node,
+                        "getRenderTaskGpuTimings outside an application realm is not reached.",
+                    );
+                return undefined;
             case "setRenderTaskGpuTimingEnabled":
                 if (!facts.realm)
                     refuse(
@@ -5627,10 +5650,10 @@ export function engineReach(
                                 ),
                         spelled.camera("camera"),
                         velocityInput
-                            ? spelledTaskDescriptor(temporalBag(), new Set()).texture(
-                                  "velocityTexture",
-                                  "sampled",
-                              )
+                            ? spelledTaskDescriptor(
+                                  temporalBag(),
+                                  new Set(),
+                              ).texture("velocityTexture", "sampled")
                             : "std::nullopt",
                         temporal.runTimeHistorySamples
                             ? spelled.number("temporal", "historySamples")
@@ -5892,7 +5915,11 @@ export function engineReach(
             if (!plain)
                 refuse(
                     node,
-                    ssaoWriteRefusal(ssao.record, name, "it takes a plain store"),
+                    ssaoWriteRefusal(
+                        ssao.record,
+                        name,
+                        "it takes a plain store",
+                    ),
                 );
             if (ssao.record === "task" && name === "normalTexture") {
                 const known = generationValue(stored);
@@ -5925,7 +5952,11 @@ export function engineReach(
                 sceneManifest.recordSsaoLiveSetting("normal", ssao.manifest);
                 storeSpellings.set(node, {
                     kind: "ssao-normal",
-                    input: !input ? "none" : input.known ? "attachment" : "choice",
+                    input: !input
+                        ? "none"
+                        : input.known
+                          ? "attachment"
+                          : "choice",
                 });
                 return;
             }
@@ -8248,6 +8279,7 @@ export function engineReach(
             const reached = each.initializer && expression(each.initializer);
             if (reached) values.set(each.local, reached);
             if (
+                (each.initializer && isDecodedDocument(each.initializer)) ||
                 reached?.kind === "particle-graph" ||
                 reached?.kind === "particle-set" ||
                 reached?.kind === "particle-system" ||

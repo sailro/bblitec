@@ -1,12 +1,20 @@
 import ts from "typescript";
 import {
+    UI_DISABLED_TAGS,
+    UI_FORM_VALUE_TAGS,
     UI_IDL_ATTRIBUTES,
     UI_REFLECTED_ATTRIBUTES,
     uiCanvasSizeCpp,
+    uiCheckedCpp,
+    uiFormValueCpp,
+    uiSelectedCpp,
     uiCanvasSizeWriteCpp,
     uiDatasetAttribute,
     uiDatasetValueCpp,
     uiSetAttributeCpp,
+    uiSetBooleanAttributeCpp,
+    uiSetCheckedCpp,
+    uiSetSelectedCpp,
     uiSetDeclaredAttributeCpp,
     uiSetInnerRmlCpp,
     uiSetTextCpp,
@@ -28,10 +36,11 @@ import {
 } from "../compiler/ui-style-properties.js";
 import { UI_BORDER_IMAGE_LONGHANDS } from "../ui-border-image.js";
 import { stringLiteral } from "../cpp-literals.js";
-import { isNullable, unionMembers } from "../compiler/type-facts.js";
+import { holdsOnly, isNullable, unionMembers } from "../compiler/type-facts.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
+import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
-import { unview } from "./engine.js";
+import { generationValue, localInitializer, unview } from "./engine.js";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
 import { refuse, refusalOrigin } from "./refusal.js";
 
@@ -103,6 +112,54 @@ function canvasBackingAxis(
         : undefined;
 }
 
+/**
+ * An element's tag, as the entry compiler's `declaredUiTag` knows it: the
+ * one it was created with (`createdTag`), or the one its declared HTML
+ * interface names (`elementInterfaceTag`) when every present member of
+ * its type names the same one.
+ */
+function declaredTag(object: EngineOperand): string | undefined {
+    const created = createdTag(object);
+    if (created !== undefined) return created ?? undefined;
+    const tags = new Set(
+        unionMembers(object.expression.type)
+            .filter(
+                (member) =>
+                    !(
+                        member.flags &
+                        (ts.TypeFlags.Null | ts.TypeFlags.Undefined)
+                    ),
+            )
+            .map((member) =>
+                elementInterfaceTag(member.getSymbol()?.name ?? ""),
+            ),
+    );
+    return tags.size === 1 ? [...tags][0] : undefined;
+}
+
+/**
+ * The tag of an element the program creates (`document.createElement`),
+ * held by a local: its lower-cased tag, null where generation does not
+ * know it; undefined for an element it does not create.
+ */
+function createdTag(object: EngineOperand): string | null | undefined {
+    const read = unview(object.expression);
+    const initializer =
+        read.kind === "local" ? localInitializer(read.local) : undefined;
+    const created = initializer && unview(initializer);
+    if (
+        created?.kind !== "call" ||
+        created.callee.kind !== "intrinsic" ||
+        !/^(?:document|Document\.prototype)\.createElement$/.test(
+            created.callee.name,
+        )
+    )
+        return undefined;
+    const tag =
+        created.arguments[0] && generationValue(created.arguments[0].value);
+    return typeof tag === "string" ? tag.toLowerCase() : null;
+}
+
 /** Whether a dataset view is a canvas's, whose dataset is the capture handshake. */
 function isCanvasDataset(object: EngineOperand): boolean {
     const view = unview(object.expression);
@@ -129,6 +186,37 @@ export function uiElementRead(
         (name === "classList" || name === "style" || name === "dataset")
     )
         return { cpp: object.cpp, handle: "ui-element" };
+    // A form control's state, as the entry compiler reads it.
+    if (view === "element" && (name === "checked" || name === "selected")) {
+        const required = name === "checked" ? "input" : "option";
+        const tag = declaredTag(object);
+        if (tag !== undefined && tag !== required)
+            refuseDom(node, `UI ${name} requires an ${required} element.`);
+        return {
+            cpp: (name === "checked" ? uiCheckedCpp : uiSelectedCpp)(
+                engine,
+                object.cpp,
+            ),
+            primitive: "boolean",
+        };
+    }
+    if (
+        view === "element" &&
+        name === "value" &&
+        UI_FORM_VALUE_TAGS.includes(declaredTag(object) ?? "")
+    ) {
+        // A type store may make a created input a file input, whose value
+        // the entry compiler does not read as a form value.
+        if (createdTag(object) !== undefined)
+            refuseDom(
+                node,
+                "A created form control's value is not spelled yet.",
+            );
+        return {
+            cpp: uiFormValueCpp(engine, object.cpp),
+            primitive: "string",
+        };
+    }
     const backing = view === "element" && canvasBackingAxis(object, name);
     if (backing)
         return {
@@ -241,6 +329,51 @@ export function uiElementWrite(store: UiElementStore): string | false {
                     `A store of a value not held as a number to a canvas's ${name} is not spelled yet.`,
                 ),
         )};`;
+    // A form control's state, and the boolean attributes the entry
+    // compiler reflects on any element (`hidden`) or on a form control
+    // (`disabled`), from a value held as a boolean.
+    if (
+        view === "element" &&
+        (name === "checked" ||
+            name === "selected" ||
+            name === "disabled" ||
+            name === "hidden")
+    ) {
+        const tag = declaredTag(object);
+        const required =
+            name === "checked"
+                ? ["input"]
+                : name === "selected"
+                  ? ["option"]
+                  : name === "disabled"
+                    ? UI_DISABLED_TAGS
+                    : undefined;
+        if (tag !== undefined && required && !required.includes(tag))
+            refused(
+                name === "disabled"
+                    ? "UI disabled requires a supported form control."
+                    : `UI ${name} requires an ${required[0]} element.`,
+            );
+        const on =
+            holdsOnly(unview(value.expression).type, ["boolean"]) &&
+            value.asBoolean
+                ? value.asBoolean()
+                : refused(
+                      `A store of a value not held as a boolean to the DOM property ${name} is not spelled yet.`,
+                  );
+        return `${
+            name === "checked"
+                ? uiSetCheckedCpp(engine, object.cpp, on)
+                : name === "selected"
+                  ? uiSetSelectedCpp(engine, object.cpp, on)
+                  : uiSetBooleanAttributeCpp(
+                        engine,
+                        object.cpp,
+                        stringLiteral(name),
+                        on,
+                    )
+        };`;
+    }
     if (name === "innerHTML" && store.markup !== undefined)
         return `${uiSetInnerRmlCpp(engine, object.cpp, stringLiteral(store.markup))};`;
     if (name === "textContent" || name === "innerText")

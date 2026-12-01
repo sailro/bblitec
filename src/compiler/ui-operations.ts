@@ -290,6 +290,67 @@ export function uiClassCpp(
     return `bbl::${native}(${engine}, ${element}, ${token}${enabled === undefined ? "" : `, ${enabled}`})`;
 }
 
+/** `input.checked`: an input element's checkedness. */
+export function uiCheckedCpp(engine: string, element: string): string {
+    return `bbl::ui_get_checked(${engine}, ${element})`;
+}
+
+/** `option.selected`: an option element's selectedness. */
+export function uiSelectedCpp(engine: string, element: string): string {
+    return `bbl::ui_get_selected(${engine}, ${element})`;
+}
+
+/** `input.checked = on`. */
+export function uiSetCheckedCpp(
+    engine: string,
+    element: string,
+    on: string,
+): string {
+    return `bbl::ui_set_checked(${engine}, ${element}, ${on})`;
+}
+
+/** `option.selected = on`. */
+export function uiSetSelectedCpp(
+    engine: string,
+    element: string,
+    on: string,
+): string {
+    return `bbl::ui_set_selected(${engine}, ${element}, ${on})`;
+}
+
+/** A boolean content attribute's presence (`hidden`, `disabled`), `attribute` its C++ string. */
+export function uiSetBooleanAttributeCpp(
+    engine: string,
+    element: string,
+    attribute: string,
+    on: string,
+): string {
+    return `bbl::ui_set_boolean_attribute(${engine}, ${element}, ${attribute}, ${on})`;
+}
+
+/** The form controls whose `disabled` the native UI honours. */
+export const UI_DISABLED_TAGS: readonly string[] = [
+    "button",
+    "input",
+    "textarea",
+    "select",
+    "option",
+];
+
+/** The elements whose `value` is their form value (`uiFormValueCpp`). */
+export const UI_FORM_VALUE_TAGS: readonly string[] = [
+    "textarea",
+    "input",
+    "select",
+    "option",
+    "output",
+];
+
+/** A form control's `value` (`UI_FORM_VALUE_TAGS`), a fresh string. */
+export function uiFormValueCpp(engine: string, element: string): string {
+    return `bbl::ui_get_form_value(${engine}, ${element})`;
+}
+
 /** String IDL attributes reflecting one content attribute. */
 export interface UiReflectedAttribute {
     attribute: string;

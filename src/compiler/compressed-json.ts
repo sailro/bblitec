@@ -16,15 +16,6 @@ import {
 // carry the parsed JSON through the compiler's existing record/tuple values.
 // The match is structural so this is a format capability rather than a scene
 // or export-name special case.
-// Generation-time lowering for source-owned compressed JSON documents.
-//
-// Babylon Lite keeps large NME graphs out of its browser bundles by storing
-// gzip/base64 text in a scene-adjacent module.  The module's decoder uses the
-// browser Compression Streams surface, but its result is immutable input to a
-// generated graph, not runtime scene state.  Recognize that source shape and
-// carry the parsed JSON through the compiler's existing record/tuple values.
-// The match is structural so this is a format capability rather than a scene
-// or export-name special case.
 import { gunzipSync } from "node:zlib";
 import ts from "typescript";
 
@@ -260,7 +251,7 @@ function forOfBinding(
 }
 
 /** The browser decoder's exact observable operations, independent of names. */
-function isGzipBase64JsonDecoder(
+export function isGzipBase64JsonDecoder(
     checker: ts.TypeChecker,
     declaration: ts.FunctionDeclaration,
 ): boolean {
@@ -465,7 +456,7 @@ function isInputAliasLoop(
 }
 
 /** The compatibility pass the compressed NME modules apply after decoding. */
-function isInputNameAliasRestorer(
+export function isInputNameAliasRestorer(
     checker: ts.TypeChecker,
     declaration: ts.FunctionDeclaration,
 ): boolean {
@@ -531,7 +522,8 @@ function jsonValue(
     return jsonToValue(context, compressedJsonPolicy, json, node);
 }
 
-function restoreInputNameAliases(json: unknown): unknown {
+/** The input-name alias restorer's effect (`isInputNameAliasRestorer`), on a copy. */
+export function restoreInputNameAliases(json: unknown): unknown {
     const clone = structuredClone(json);
     if (!clone || typeof clone !== "object" || Array.isArray(clone)) {
         return clone;
@@ -556,6 +548,13 @@ function restoreInputNameAliases(json: unknown): unknown {
     return clone;
 }
 
+/** The gzip/base64 JSON decoder's result (`isGzipBase64JsonDecoder`); throws on bad input. */
+export function decodedGzipBase64Json(encoded: string): unknown {
+    return JSON.parse(
+        gunzipSync(Buffer.from(encoded, "base64")).toString("utf8"),
+    );
+}
+
 /** Decode one proven gzip/base64 JSON argument without building Value twice. */
 function decodeCompressedJson(
     context: CompressedJsonContext,
@@ -563,9 +562,7 @@ function decodeCompressedJson(
 ): unknown {
     const encoded = context.compileStringLiteral(expression);
     try {
-        return JSON.parse(
-            gunzipSync(Buffer.from(encoded, "base64")).toString("utf8"),
-        );
+        return decodedGzipBase64Json(encoded);
     } catch (error) {
         context.fail(
             expression,
