@@ -19,6 +19,8 @@ import {
     pinnedHandleKind,
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
+import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
+import { selectsPerCallSite } from "./case-split.js";
 import {
     decideSsaoTask,
     decideSsaoTemporal,
@@ -192,6 +194,9 @@ import {
     isFetchedGltfData,
     isGeneratedGltfData,
     settledTest,
+    assignedValueRead,
+    localCalledFunctions,
+    nestedBlocks,
     withPathValues,
     withoutPathValues,
     holdsPathValue,
@@ -483,6 +488,7 @@ import type {
 } from "./model.js";
 import { IrRefusal, refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
+import { liftedUniformName } from "./shader-builders.js";
 import { engineHandleKind } from "./storage.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
@@ -926,6 +932,8 @@ export type StoreSpelling =
     | { readonly kind: "area-light-emission" }
     /** A glTF container's `entities`, its synthetic root alone (`gltfEntitiesSoleRoot`), read as a list. */
     | { readonly kind: "asset-entities" }
+    /** A scene node's `name`, which the engine answers (`scene_node_name_value`). */
+    | { readonly kind: "scene-node-name" }
     /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
     | { readonly kind: "tracked-layer-field"; readonly field: string }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
@@ -2369,18 +2377,128 @@ export function engineReach(
             return field.name;
         });
     };
-    /** The scene-code PBR material a setter's first argument is (`scenePbrMaterialIndexOf`). */
+    /**
+     * The walks the reach is in, innermost last: run order, one of the
+     * paths a repeated walk takes (a function followed per call, a loop's
+     * iteration), one walk out of run order. Out of run order, what runs
+     * there runs in a block (`blocks`), unless a conditional selects it.
+     */
+    const walks: {
+        readonly id: number;
+        readonly blocks?: ReadonlyMap<IrExpression, IrBlock>;
+        readonly conditional?: ReadonlySet<IrExpression>;
+    }[] = [{ id: 0 }];
+    let walkCount = 0;
+    const blockIds = new Map<IrBlock, number>();
+    /** Runs `run` as a walk of its own; out of run order, over `unordered`. */
+    const inWalk = <T>(run: () => T, unordered?: IrBlock): T => {
+        const blocks = new Map<IrExpression, IrBlock>();
+        const conditional = new Set<IrExpression>();
+        const mark = (expression: IrExpression): void =>
+            walker((each) => {
+                conditional.add(each);
+            }).expression(expression);
+        // Each expression in the innermost block it runs directly in.
+        const visit = (block: IrBlock): void => {
+            if (!blockIds.has(block)) blockIds.set(block, blockIds.size);
+            for (const statement of block.statements) {
+                walker((expression) => {
+                    blocks.set(expression, block);
+                    if (expression.kind === "conditional") {
+                        mark(expression.then);
+                        mark(expression.otherwise);
+                    } else if (expression.kind === "logical")
+                        mark(expression.right);
+                }).block({ statements: [statement] });
+                for (const nested of nestedBlocks(statement)) visit(nested);
+            }
+        };
+        if (unordered) visit(unordered);
+        walks.push({
+            id: ++walkCount,
+            ...(unordered ? { blocks, conditional } : {}),
+        });
+        try {
+            return run();
+        } finally {
+            walks.pop();
+        }
+    };
+    /** Where an expression runs: its walk, and out of run order its block; undefined under a conditional. */
+    const runsWhere = (expression: IrExpression): string | undefined => {
+        const walk = walks.at(-1)!;
+        if (walk.conditional?.has(expression)) return undefined;
+        const block = walk.blocks?.get(expression);
+        return `${walk.id}:${block ? blockIds.get(block) : ""}`;
+    };
+    /**
+     * The PBR records of materials constructed at run time (`constructAt`):
+     * one runtime profile every material the creation makes shares, by
+     * where their creation runs (`runsWhere`).
+     */
+    const profiledPbrMaterials = new Map<number, Set<string | undefined>>();
+    /** The profiled PBR materials a creation on one path made, each with where it ran. */
+    const madeWhere = new WeakMap<Reached, string | undefined>();
+    /**
+     * Where a creation of a profiled PBR material runs; on a path, the
+     * material it made there, which carries where (`madeWhere`).
+     */
+    const profiledCreationRuns = (
+        made: Reached | undefined,
+        call: IrExpression,
+    ): Reached | undefined => {
+        const index =
+            made?.kind === "material"
+                ? made.value.scenePbrMaterialIndex
+                : undefined;
+        const runs = index === undefined ? undefined : profiledPbrMaterials.get(index);
+        if (!made || !runs) return made;
+        const where = runsWhere(call);
+        runs.add(where);
+        const instance = { ...made };
+        madeWhere.set(instance, where);
+        return instance;
+    };
+    /** The setters on profiled PBR materials, by setter and record: where each runs. */
+    const profiledStamps = new Map<
+        string,
+        { index: number; node: ts.Node; runs: Set<string | undefined> }
+    >();
+    /**
+     * The scene-code PBR material a setter's first argument is
+     * (`scenePbrMaterialIndexOf`). One constructed at run time shares its
+     * record with every material its creation makes, which the setter
+     * stamps: where it runs is checked against where they are made
+     * (`profiledStamps`).
+     */
     const scenePbrMaterialOf = (
         name: string,
         call: IrExpression,
         args: readonly (Reached | undefined)[],
     ): number => {
         const [material] = args;
-        return scenePbrMaterialIndexOf(
+        const index = scenePbrMaterialIndexOf(
             material?.kind === "material" ? material.value : {},
             name,
             (message) => refuse(call.node, message),
         );
+        if (profiledPbrMaterials.has(index)) {
+            const key = `${name}\0${index}`;
+            const stamp = profiledStamps.get(key) ?? {
+                index,
+                node: call.node,
+                runs: new Set(),
+            };
+            // A material one path made is that path's; any other, the
+            // setter's own walk.
+            stamp.runs.add(
+                material && madeWhere.has(material)
+                    ? madeWhere.get(material)
+                    : runsWhere(call),
+            );
+            profiledStamps.set(key, stamp);
+        }
+        return index;
     };
     /** A tuple's `count` lanes, when generation knows them all. */
     const knownLanes = (
@@ -4449,10 +4567,11 @@ export function engineReach(
                         )(0).field?.("uniforms");
                         const entries = uniforms?.elements?.();
                         const writes = runtimeDefaults.map((uniform) => {
+                            const entry = entries?.[uniform.index];
                             const value =
-                                entries?.[uniform.index]?.field?.(
-                                    "defaultValue",
-                                ) ??
+                                (uniform.lifted
+                                    ? entry
+                                    : entry?.field?.("defaultValue")) ??
                                 refuse(
                                     options.node,
                                     `Shader uniform default '${uniform.name}' is not spelled here.`,
@@ -6542,6 +6661,8 @@ export function engineReach(
                 (helperHandleRead(owner, value.name, "", "") ??
                     helperDataRead(owner, value.name, "", ""));
             if (helper?.feature) reachFeature(helper.feature, value.node);
+            if (owner === "scene-node" && value.name === "name")
+                storeSpellings.set(value.node, { kind: "scene-node-name" });
             if (owner === "scene" && value.name === "defaultRenderTask")
                 for (const feature of DEFAULT_RENDER_TASK_READ.features)
                     reachFeature(feature, value.node);
@@ -7136,9 +7257,10 @@ export function engineReach(
      * only reads the IR runtime answers (`ir_engine.hpp`: a node's
      * children, `_gpu`, material and name): in a proven flatten's body
      * (`sourceMeshFlattenWalk`), as the loop of a proven recursive fill
-     * (`recursiveMeshFlattenFill`), as an entity held as an engine handle
-     * type (emission spells it through the engine), or as each entity a loop
-     * only adds to a scene.
+     * (`recursiveMeshFlattenFill`), where every use the program makes of
+     * them is one it answers (`readsOnlyAnsweredSceneNodes`), as an entity
+     * held as an engine handle type (emission spells it through the
+     * engine), or as each entity a loop only adds to a scene.
      */
     const followedEntitiesRead = (read: IrExpression): boolean => {
         const enclosing = ts.findAncestor(read.node, ts.isFunctionDeclaration);
@@ -7159,6 +7281,11 @@ export function engineReach(
             list &&
             recursiveMeshFlattenFill(list, checker, fail)?.entities ===
                 read.node
+        )
+            return true;
+        if (
+            ts.isExpression(read.node) &&
+            readsOnlyAnsweredSceneNodes(read.node, checker)
         )
             return true;
         if (!heldEntities) {
@@ -7494,7 +7621,10 @@ export function engineReach(
                 // run constructs at each: through its runtime profile, as out
                 // of run order, rather than a scene slot per walk.
                 if (severalPaths > 0 && madeAtRunTimeOnPaths(name))
-                    return constructAt(name, value);
+                    return profiledCreationRuns(
+                        constructAt(name, value),
+                        value,
+                    );
                 const reached = operation(name, value, args);
                 // Walked on several paths (`walkIterations`, a function
                 // followed per call), what it made is each path's: a read
@@ -7805,9 +7935,13 @@ export function engineReach(
                     if (element) values.set(local, element);
                     else values.delete(local);
                 }
-                withPathValues(path.known, () => {
-                    for (const inner of loopBody.statements) statement(inner);
-                });
+                const walk = () =>
+                    withPathValues(path.known, () => {
+                        for (const inner of loopBody.statements)
+                            statement(inner);
+                    });
+                if (paths.length > 1) inWalk(walk);
+                else walk();
             }
         });
     };
@@ -8158,15 +8292,18 @@ export function engineReach(
         else if (each.kind === "loop" && unrollable(each)) unroll(each);
         else if (each.kind === "return")
             return { returned: each.value && expression(each.value) };
-        // A `try` without a handler runs its block in order, then its
-        // finalizer, a `return` of the block included; a handler runs only
-        // when something throws, which run order does not walk.
-        else if (each.kind === "try" && !each.handler) {
+        // A `try` runs its block in order, then its finalizer, a `return`
+        // of the block included; its handler runs only when something
+        // throws, which run order does not walk: out of run order, where
+        // it stands.
+        else if (each.kind === "try") {
             let result: { returned: Reached | undefined } | undefined;
             for (const inner of each.body.statements) {
                 result = statement(inner);
                 if (result) break;
             }
+            const handler = each.handler;
+            if (handler) inPlace(handler, () => reachUnordered(handler));
             for (const inner of each.finalizer?.statements ?? []) {
                 const finished = statement(inner);
                 if (finished) return finished;
@@ -8268,8 +8405,11 @@ export function engineReach(
         following.add(fn);
         followed.add(fn);
         try {
-            return onPaths((callSites.get(fn)?.length ?? 0) > 1, () =>
-                withPathValues(onPath, () => body(fn), literals),
+            const repeated = (callSites.get(fn)?.length ?? 0) > 1;
+            const walk = () =>
+                withPathValues(onPath, () => body(fn), literals);
+            return onPaths(repeated, () =>
+                repeated ? inWalk(walk) : walk(),
             );
         } finally {
             following.delete(fn);
@@ -8447,7 +8587,8 @@ export function engineReach(
     /**
      * How an engine operation reaches out of run order: `whole`, as in run
      * order, where it records nothing per call (`recordsNothingPerCall`, a
-     * mesh's `addToScene`); `profile` where a factory with a runtime
+     * mesh's `addToScene`) or the same at every call (a caster list the
+     * run builds); `profile` where a factory with a runtime
      * profile constructs (`constructAtRunTime`); undefined where it does
      * not reach there.
      */
@@ -8459,11 +8600,16 @@ export function engineReach(
         // A mesh added to a scene or removed from it records nothing, nor
         // does an entity of a glTF container whose entities are its root
         // alone (`gltfEntitiesSoleRoot`); a light joins or leaves the
-        // scene's lights, which run order counts.
+        // scene's lights, which run order counts. A caster list the run
+        // builds makes its generator's casters dynamic, at every call
+        // alike (`recordShadowTaskCasters`).
         const added = argument(call, 1);
         const entity = added && boundValue(added);
         if (
             recordsNothingPerCall(operation) ||
+            (name === "setShadowTaskCasterMeshes" &&
+                added !== undefined &&
+                unview(added).kind !== "array") ||
             ((name === "addToScene" || name === "removeFromScene") &&
                 added !== undefined &&
                 (pinnedHandleKind(added.type) === "mesh" ||
@@ -8521,6 +8667,14 @@ export function engineReach(
                         needs = true;
                 });
             if (joinedStore(value)) needs = true;
+            // One creation per call site, selected by the site's index
+            // (`splitCallSites`): which one each call makes.
+            if (
+                value.kind === "conditional" &&
+                selectsPerCallSite(value) &&
+                readsAny(value.test, parameters)
+            )
+                needs = true;
             const fn = name === undefined ? programCallee(value) : undefined;
             if (fn && engineFunctions.running.has(fn) && !seen.has(fn)) {
                 seen.add(fn);
@@ -8582,6 +8736,14 @@ export function engineReach(
             );
             if (value?.kind === "mesh")
                 runtimeMeshes.set(call, value.sceneMeshIndex);
+            if (
+                value?.kind === "material" &&
+                value.value.scenePbrMaterialIndex !== undefined
+            )
+                profiledPbrMaterials.set(
+                    value.value.scenePbrMaterialIndex,
+                    new Set(),
+                );
         } else
             refuse(
                 call.node,
@@ -8603,7 +8765,10 @@ export function engineReach(
         if (!read) return undefined;
         if (read.kind === "await") return runtimeValue(read.value);
         if (read.kind === "local") {
-            if (read.local.reassigned) return undefined;
+            if (read.local.reassigned) {
+                const assigned = assignedValueRead(read);
+                return assigned && runtimeValue(assigned);
+            }
             const iterable = loopIterable(read.local);
             return iterable
                 ? (wholeWalkElement(read.local, iterable) ??
@@ -8660,7 +8825,12 @@ export function engineReach(
         });
     /** Out of run order, once for every path: no path's values (`withoutPathValues`). */
     const reachUnordered = (at: IrExpression | IrBlock): void =>
-        withoutPathValues(() => reachUnorderedOnce(at));
+        withoutPathValues(() =>
+            inWalk(
+                () => reachUnorderedOnce(at),
+                "node" in at ? { statements: [{ kind: "expression", value: at }] } : at,
+            ),
+        );
     const reachUnorderedOnce = (at: IrExpression | IrBlock): void => {
         const calls: { name?: string; call: IrExpression; fn?: IrFunction }[] =
             [];
@@ -8724,7 +8894,8 @@ export function engineReach(
                             runtimeValue(argument.value),
                         ),
                     );
-                else if (name !== undefined) constructAt(name, call);
+                else if (name !== undefined)
+                    profiledCreationRuns(constructAt(name, call), call);
             });
         }
         // A push or a map's set records what the run gives it
@@ -8773,29 +8944,11 @@ export function engineReach(
     /** The calls whose results nothing reads: a statement's, or its await's. */
     const discardedCalls = new Set<IrExpression>();
     const referenced = new Set<IrFunction>();
-    const localReads = new Map<IrLocal, number>();
-    const calleeReads = new Map<IrLocal, IrExpression[]>();
-    const declaredWith = new Map<IrLocal, IrFunction>();
     const speedRatioStores: (IrExpression & { kind: "assign" })[] = [];
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expression) => {
-                if (expression.kind === "local")
-                    localReads.set(
-                        expression.local,
-                        (localReads.get(expression.local) ?? 0) + 1,
-                    );
-                const callee =
-                    expression.kind === "call" &&
-                    expression.callee.kind === "value"
-                        ? unview(expression.callee.value)
-                        : undefined;
-                if (callee?.kind === "local")
-                    calleeReads.set(callee.local, [
-                        ...(calleeReads.get(callee.local) ?? []),
-                        expression,
-                    ]);
                 if (
                     engineCallName(expression) ===
                     "createPropertyAnimationGroup"
@@ -8850,25 +9003,12 @@ export function engineReach(
                         value.kind === "await" ? unview(value.value) : value,
                     );
                 }
-                const initializer =
-                    statement.kind === "declare" && statement.initializer
-                        ? unview(statement.initializer)
-                        : undefined;
-                if (
-                    statement.kind === "declare" &&
-                    !statement.local.reassigned &&
-                    initializer?.kind === "closure"
-                )
-                    declaredWith.set(statement.local, initializer.function);
             },
         );
-    // A function a local never reassigned is declared with, every read of
-    // the local a call of it (`const plane = (...) => ...; plane(a);`):
-    // its calls are all direct, as a declared function's.
+    // A function a local is declared with, called only through it
+    // (`localCalledFunctions`): its calls are all direct.
     const calledDirectly = new Set<IrFunction>();
-    for (const [local, fn] of declaredWith) {
-        const sites = calleeReads.get(local) ?? [];
-        if (localReads.get(local) !== sites.length) continue;
+    for (const [fn, sites] of localCalledFunctions(program)) {
         calledDirectly.add(fn);
         callSites.set(fn, sites);
     }
@@ -9193,6 +9333,21 @@ export function engineReach(
         surface: false,
     }));
 
+    // A setter on a profiled PBR material stamps every material of its
+    // creation: reached where each is made, and nowhere else.
+    for (const [name, stamp] of profiledStamps) {
+        const made = profiledPbrMaterials.get(stamp.index) ?? new Set();
+        if (
+            made.has(undefined) ||
+            stamp.runs.has(undefined) ||
+            made.size !== stamp.runs.size ||
+            [...made].some((where) => !stamp.runs.has(where))
+        )
+            refuse(
+                stamp.node,
+                `${name.split("\0")[0]} on one of the PBR materials a creation at run time makes is not reached yet: their record is the profile they all share.`,
+            );
+    }
     for (const call of unstoredAreaLightImages)
         refuse(
             call.node,
@@ -9444,12 +9599,21 @@ function billboardSystemOptions(
     };
 }
 
+/** A typed uniform of a shader material whose default only the run knows (`sceneShaderMaterial`). */
+interface RuntimeShaderDefault {
+    readonly index: number;
+    readonly name: string;
+    readonly components: number;
+    readonly lifted: boolean;
+}
+
 /**
  * A scene-local shader material's program from options generation knows
  * (`reachSceneShaderProgram`, the entry compiler's owner); the options
  * the reach does not follow yet (samplers, external textures, storage
  * buffers, an explicit blend) refuse.
  */
+
 function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
@@ -9458,12 +9622,12 @@ function sceneShaderMaterial(
     readonly name: string;
     readonly id: number;
     readonly transmissive: boolean;
-    /** The typed uniforms whose default only the run knows: their place in the uniforms literal, their name and lane count. */
-    readonly runtimeDefaults: readonly {
-        readonly index: number;
-        readonly name: string;
-        readonly components: number;
-    }[];
+    /**
+     * The typed uniforms whose default only the run knows: their place in
+     * the uniforms literal, their name and lane count, and whether the
+     * entry is a lifted uniform's value itself (`liftedUniformName`).
+     */
+    readonly runtimeDefaults: readonly RuntimeShaderDefault[];
 } {
     const site = value.node;
     const object = unview(value);
@@ -9476,6 +9640,8 @@ function sceneShaderMaterial(
     const known: Record<string, GenerationValue> = {};
     /** The uniforms literal's entries whose `defaultValue` only the run knows. */
     const runtimeDefaultEntries = new Set<number>();
+    /** Those of them that are a lifted uniform's value (`liftedUniformName`). */
+    const liftedEntries = new Set<number>();
     for (const [index, field] of object.layout.fields.entries()) {
         const part = object.fields[index];
         if (!part) continue;
@@ -9483,7 +9649,11 @@ function sceneShaderMaterial(
             fail(`createShaderMaterial's '${field.name}' is not reached yet.`);
         const uniforms =
             field.name === "uniforms"
-                ? runtimeDefaultUniforms(part, runtimeDefaultEntries)
+                ? runtimeDefaultUniforms(
+                      part,
+                      runtimeDefaultEntries,
+                      liftedEntries,
+                  )
                 : undefined;
         if (uniforms) {
             known[field.name] = uniforms;
@@ -9539,11 +9709,7 @@ function sceneShaderMaterial(
         return fail("createShaderMaterial's attributes are a list of strings.");
     validateShaderAttributes(attributes, fail);
     const uniformDefaults: CompiledShaderUniformDefault[] = [];
-    const runtimeDefaults: {
-        index: number;
-        name: string;
-        components: number;
-    }[] = [];
+    const runtimeDefaults: RuntimeShaderDefault[] = [];
     const uniformList = knownList(known.uniforms ?? []);
     if (!uniformList)
         return fail("createShaderMaterial's uniforms are a list.");
@@ -9568,7 +9734,13 @@ function sceneShaderMaterial(
             defaultValue !== undefined || runtimeDefault,
             fail,
         );
-        if (runtimeDefault) runtimeDefaults.push({ index, name, components });
+        if (runtimeDefault)
+            runtimeDefaults.push({
+                index,
+                name,
+                components,
+                lifted: liftedEntries.has(index),
+            });
         else if (defaultValue !== undefined) {
             const lanes = Array.isArray(defaultValue)
                 ? defaultValue
@@ -9692,6 +9864,9 @@ function sceneShaderMaterial(
             fragmentSource,
             attributes,
             uniforms,
+            ...(liftedEntries.size > 0
+                ? { liftedUniforms: liftedEntries.size }
+                : {}),
             uniformDefaults,
             samplers: samplerDeclarations.map(({ name }) => name),
             samplerDeclarations,
@@ -9735,6 +9910,7 @@ function sceneShaderMaterial(
 function runtimeDefaultUniforms(
     value: IrExpression,
     runtime: Set<number>,
+    lifted: Set<number>,
 ): GenerationValue | undefined {
     const list = unview(value);
     if (
@@ -9748,6 +9924,13 @@ function runtimeDefaultUniforms(
         const known = generationValue(element.value);
         if (known !== UNKNOWN_AT_GENERATION) {
             entries.push(known);
+            continue;
+        }
+        const liftedName = liftedUniformName(element.value);
+        if (liftedName !== undefined) {
+            runtime.add(index);
+            lifted.add(index);
+            entries.push({ name: liftedName, type: "f32" });
             continue;
         }
         const entry = unview(element.value);

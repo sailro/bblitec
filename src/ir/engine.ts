@@ -11,6 +11,7 @@ import {
 } from "../compiler/module-relative-assets.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { splitCreationCases } from "./case-split.js";
+import { liftShaderSourceBuilders } from "./shader-builders.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import {
     isEffectFunction,
@@ -233,6 +234,7 @@ export function engineStage(
     recordParameterArguments(program, checker);
     const engine_ = engineLocal(program);
     foldShaderSources(program);
+    liftShaderSourceBuilders(program, checker);
     foldModuleRelativeAssets(program, checker);
     // The folds replaced initializers: what follows reads the folded ones.
     recordLocalInitializers(program);
@@ -603,7 +605,8 @@ function primitiveElements(local: IrLocal, seen = new Set<IrLocal>()): boolean {
 
 /**
  * A primitive a read-only literal holds (`literalOf`): an array's
- * `length`, an object's field; undefined for a field that holds an
+ * `length`, an object's field, undefined for a field it lacks that no
+ * object has (`Object.prototype`'s); unknown for a field that holds an
  * object, which the literal does not keep from change.
  */
 function literalProperty(
@@ -618,15 +621,69 @@ function literalProperty(
     const index = literal.layout.fields.findIndex(
         (field) => field.name === name,
     );
-    const field = index < 0 ? undefined : literal.fields[index];
+    if (index < 0)
+        return name in Object.prototype ? UNKNOWN_AT_GENERATION : undefined;
+    const field = literal.fields[index];
     const value = field ? generationValue(field) : UNKNOWN_AT_GENERATION;
     return typeof value === "object" && value !== null
         ? UNKNOWN_AT_GENERATION
         : value;
 }
 
+/**
+ * The functions a local never reassigned is declared with, every read of
+ * the local a call of it (`const plane = (...) => ...; plane(a);`): their
+ * calls are all direct, as a declared function's. Each with its calls.
+ */
+export function localCalledFunctions(
+    program: IrProgram,
+): Map<IrFunction, IrExpression[]> {
+    const reads = new Map<IrLocal, number>();
+    const calls = new Map<IrLocal, IrExpression[]>();
+    const declared = new Map<IrLocal, IrFunction>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "local")
+                    reads.set(
+                        expression.local,
+                        (reads.get(expression.local) ?? 0) + 1,
+                    );
+                const callee =
+                    expression.kind === "call" &&
+                    expression.callee.kind === "value"
+                        ? unview(expression.callee.value)
+                        : undefined;
+                if (callee?.kind === "local")
+                    calls.set(callee.local, [
+                        ...(calls.get(callee.local) ?? []),
+                        expression,
+                    ]);
+            },
+            (statement) => {
+                const initializer =
+                    statement.kind === "declare" && statement.initializer
+                        ? unview(statement.initializer)
+                        : undefined;
+                if (
+                    statement.kind === "declare" &&
+                    !statement.local.reassigned &&
+                    initializer?.kind === "closure"
+                )
+                    declared.set(statement.local, initializer.function);
+            },
+        );
+    const called = new Map<IrFunction, IrExpression[]>();
+    for (const [local, fn] of declared) {
+        const sites = calls.get(local) ?? [];
+        if (reads.get(local) === sites.length) called.set(fn, sites);
+    }
+    return called;
+}
+
 /** The call sites of each function the program only calls directly, never taking it as a value. */
-function directCalls(program: IrProgram): Map<IrFunction, IrExpression[]> {
+export function directCalls(program: IrProgram): Map<IrFunction, IrExpression[]> {
     const calls = new Map<IrFunction, IrExpression[]>();
     const values = new Set<IrFunction>();
     for (const fn of program.functions)
@@ -2250,12 +2307,13 @@ function inert(value: IrExpression): boolean {
  * generation settles its condition and evaluating it runs no code, as the
  * entry compiler lowers a condition it settled: the other branch is
  * unreachable, and its machinery (an import, an engine operation) is not
- * reached. A pruned conditional is its branch viewed at its type.
+ * reached. A pruned conditional is its branch viewed at its type. A test
+ * of the page's canvas holds (`pageCanvasRead`).
  */
 function pruneSettledBranches(program: IrProgram): void {
     const reads = definesAccessors(program);
     const settled = (test: IrExpression): boolean | undefined =>
-        settledTest(test, reads);
+        settledTest(test, reads) ?? (pageCanvasRead(test) || undefined);
     // The branches not taken, whose functions go once nothing else reaches them.
     const dropped: (IrExpression | IrBlock)[] = [];
     for (const fn of program.functions) {
@@ -2883,16 +2941,13 @@ function settleEntryWrapper(
     checker: ts.TypeChecker,
     settle: boolean,
 ): { function: IrFunction; settled: readonly ts.Node[] } | undefined {
-    // A top-level call, or the one call a top-level test of the page's
-    // canvas guards (`if (canvas) void scene(canvas);`): the native window
-    // always holds that canvas (`ui_primary_canvas`).
+    // A top-level call, or the one call of the block a settled test left
+    // (`if (canvas) void scene(canvas);`, the page canvas holding:
+    // `pageCanvasRead`).
     const sites = program.entry.body.statements.flatMap(
         (statement, index, statements) =>
-            statement.kind === "if" &&
-            !statement.otherwise &&
-            statement.then.statements.length === 1 &&
-            pageCanvasRead(statement.test)
-                ? [{ statements: statement.then.statements, index: 0 }]
+            statement.kind === "block" && statement.body.statements.length === 1
+                ? [{ statements: statement.body.statements, index: 0 }]
                 : [{ statements, index }],
     );
     for (const { statements, index } of sites) {
@@ -2965,7 +3020,7 @@ function dropUncalledDeclarations(program: IrProgram): void {
  * Removes the functions `dropped` (an expression or a block the stage took
  * out of the program) referenced that the entry no longer reaches.
  */
-function dropUnreachedFunctions(
+export function dropUnreachedFunctions(
     program: IrProgram,
     dropped: IrExpression | IrBlock,
 ): void {
@@ -3472,7 +3527,64 @@ function countBlocks(
     return count;
 }
 
-function nestedBlocks(statement: IrStatement): IrBlock[] {
+const assignedReadsOf = new WeakMap<
+    IrFunction,
+    ReadonlyMap<IrExpression, IrExpression>
+>();
+
+/**
+ * The value a read of a local no other function reads or writes
+ * (`captured`) reads, where a plain assignment or a declaration in its
+ * block gave it, and no statement between them in that block writes it:
+ * whatever runs between, the read reads that value.
+ */
+export function assignedValueRead(
+    read: IrExpression & { kind: "local" },
+): IrExpression | undefined {
+    const { local } = read;
+    if (local.captured) return undefined;
+    let reads = assignedReadsOf.get(local.function);
+    if (!reads) {
+        const found = new Map<IrExpression, IrExpression>();
+        const block = (body: IrBlock): void => {
+            const facts = new Map<IrLocal, IrExpression>();
+            for (const statement of body.statements) {
+                const written = new Set<IrLocal>();
+                const readsHere: (IrExpression & { kind: "local" })[] = [];
+                walker((value) => {
+                    if (
+                        (value.kind === "assign" || value.kind === "update") &&
+                        value.target.kind === "local"
+                    )
+                        written.add(value.target.local);
+                    if (value.kind === "local") readsHere.push(value);
+                }).block({ statements: [statement] });
+                for (const each of readsHere) {
+                    const fact = facts.get(each.local);
+                    if (fact && !written.has(each.local)) found.set(each, fact);
+                }
+                for (const each of written) facts.delete(each);
+                if (
+                    statement.kind === "expression" &&
+                    statement.value.kind === "assign" &&
+                    statement.value.operator === undefined &&
+                    statement.value.target.kind === "local"
+                )
+                    facts.set(statement.value.target.local, statement.value.value);
+                else if (statement.kind === "declare" && statement.initializer)
+                    facts.set(statement.local, statement.initializer);
+                for (const nested of nestedBlocks(statement)) block(nested);
+            }
+        };
+        block(local.function.body);
+        reads = found;
+        assignedReadsOf.set(local.function, reads);
+    }
+    return reads.get(read);
+}
+
+/** The blocks a statement holds directly. */
+export function nestedBlocks(statement: IrStatement): IrBlock[] {
     switch (statement.kind) {
         case "block":
         case "labeled":
