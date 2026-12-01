@@ -1253,17 +1253,25 @@ class ProgramEmitter {
         // A render target a dynamic place holds (a record's field) may be a
         // texture a task publishes: a texture slot takes either, from the
         // value as it is held (`heldTexture`).
-        const spelled =
-            handle === "render-target"
-                ? this.unconverted(expression, scope)
-                : spelledValue();
+        // So may one read off a dynamic container (an array's element),
+        // which is read as the value it holds.
+        const read_ = unview(expression);
+        const fromDynamic =
+            handle === "render-target" &&
+            (read_.kind === "element" || read_.kind === "property") &&
+            held(this.storage.representation(read_.object)) === "value";
+        const spelled = fromDynamic
+            ? this.natural(read_, "value", scope)
+            : handle === "render-target"
+              ? this.unconverted(expression, scope)
+              : spelledValue();
         const cpp = this.convert(
             spelled.cpp,
             spelled.held,
             `handle:${handle}`,
             expression.node,
         );
-        const held =
+        const published =
             spelled.held === "value" && handle === "render-target"
                 ? this.engine(expression.node, scope).heldTexture(spelled.cpp)
                 : undefined;
@@ -1272,7 +1280,9 @@ class ProgramEmitter {
             cpp: handle === "engine" ? `(*${cpp})` : cpp,
             expression,
             handle,
-            ...(held === undefined ? {} : { renderTexture: () => held }),
+            ...(published === undefined
+                ? {}
+                : { renderTexture: () => published }),
         };
     }
 

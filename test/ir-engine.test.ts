@@ -9698,6 +9698,23 @@ test("copies a render target and a geometry task's texture, over a viewport, aft
     assert.ok(manifest.features.includes("renderer:geometry-output"));
 });
 
+test("copies the geometry textures an array holds, each element read as the texture it is", () => {
+    const { cpp } = compileIrSource(
+        geometryTaskProgram(
+            `const tiles = [geometry.geometryNormalizedViewDepthTexture!, color];
+    for (let i = 0; i < tiles.length; ++i)
+        addTask(scene, createCopyToTextureTask({ name: "tile", sourceTexture: tiles[i]!, targetTexture: color, viewport: { x: i / 2, y: 0, width: 0.5, height: 0.25 } }, engine, scene));`,
+        ).replace("createBox,", "createBox, createCopyToTextureTask,"),
+        { fileName: "tiles.ts" },
+    );
+    // An element of a dynamic array may be a texture a task publishes: read
+    // as the value it holds, a render texture either way.
+    assert.match(
+        cpp,
+        /bbl::CopyTaskOptions\{"tile", bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>\(bbl::ir::element\(/,
+    );
+});
+
 test("copies the geometry textures records hold, a loop over each strip of them in a function called per strip, and a branch on the engine's sample count", () => {
     const { cpp, manifest } = compileIrSource(
         geometryTaskProgram(
