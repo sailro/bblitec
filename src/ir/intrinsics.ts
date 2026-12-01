@@ -8,6 +8,7 @@ import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
     EPOCH_MILLISECONDS_CPP,
     PERFORMANCE_MILLISECONDS_CPP,
+    PERFORMANCE_TIME_ORIGIN_CPP,
 } from "../compiler/clocks.js";
 import { CANCELS, SCHEDULERS } from "../compiler/schedulers.js";
 import {
@@ -751,19 +752,31 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
             ["document.head", "Head"],
             ["document.body", "Body"],
         ] as const
-    ).map(([name, part]) => [
-        name,
-        (spelling: IntrinsicSpelling): SpelledIntrinsic => ({
-            cpp: uiDocumentRootCpp(
-                spelling.engine() ??
-                    spelling.refuse(
-                        "A DOM operation in a program without its engine is not spelled yet.",
+    )
+        .map(
+            ([name, part]): [
+                string,
+                (spelling: IntrinsicSpelling) => SpelledIntrinsic,
+            ] => [
+                name,
+                (spelling) => ({
+                    cpp: uiDocumentRootCpp(
+                        spelling.engine() ??
+                            spelling.refuse(
+                                "A DOM operation in a program without its engine is not spelled yet.",
+                            ),
+                        part,
                     ),
-                part,
-            ),
-            held: "handle:ui-element",
-        }),
-    ]),
+                    held: "handle:ui-element",
+                }),
+            ],
+        )
+        .concat([
+            [
+                "performance.timeOrigin",
+                () => ({ cpp: PERFORMANCE_TIME_ORIGIN_CPP, held: "number" }),
+            ],
+        ]),
 );
 
 /**

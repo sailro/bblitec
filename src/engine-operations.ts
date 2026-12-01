@@ -102,8 +102,86 @@ export interface SpelledField {
     readonly numberList?: (count: number) => string | undefined;
     /** An object literal's field names, in source order. */
     readonly names?: readonly string[];
+    /** Whether generation knows the value is null. */
+    readonly isNull?: true;
+    /** The engine object it is, whose handle `cpp` spells (`EngineOperand.handle`). */
+    readonly handle?: EngineObjectKind;
     readonly fail: (message: string) => never;
 }
+
+/**
+ * `setParent(child, parent)` as both pipelines spell it: a transform node
+ * under another or none, a mesh under a mesh, a transform node or none (no
+ * parent the handle's null state). An imported root's arm is the entry
+ * compiler's own (`set_asset_root_parent`).
+ */
+export const SET_PARENT = {
+    feature: "mesh:parenting",
+    transformNode: (engine: string, child: string, parent?: string): string =>
+        `bbl::reparent_transform_node(${engine}, ${child}, ${parent ?? `${engineObjectCppType("transform-node")}{}`})`,
+    mesh: (engine: string, child: string, parent?: string): string =>
+        `bbl::set_mesh_parent(${engine}, ${child}, ${parent ?? `${engineObjectCppType("mesh")}{}`})`,
+    /** The IR's call, by the operands' engine objects. */
+    operands: (engine: string, [child, parent]: readonly SpelledField[]): string => {
+        if (!child || !parent) return "";
+        const parentCpp = parent.isNull ? undefined : parent.cpp;
+        if (!parent.isNull && parent.handle === undefined)
+            return parent.fail("a parent other than an engine object or null is not spelled.");
+        if (child.handle === "transform-node") {
+            if (!parent.isNull && parent.handle !== "transform-node")
+                return parent.fail("a transform node's parent is a transform node or null.");
+            return SET_PARENT.transformNode(engine, child.cpp, parentCpp);
+        }
+        if (child.handle !== "mesh")
+            return child.fail("a child other than a mesh or a transform node is not spelled yet.");
+        if (!parent.isNull && parent.handle !== "mesh" && parent.handle !== "transform-node")
+            return parent.fail("a mesh's parent is a mesh, a transform node or null.");
+        return SET_PARENT.mesh(engine, child.cpp, parentCpp);
+    },
+} as const;
+
+/**
+ * `createMorphTargets`' one target and initial weight, and the
+ * `mesh.morphTargets` store attaching it, over the native
+ * `bbl::MorphTargets`, which holds one target.
+ */
+export const MORPH_TARGETS = {
+    target: (targets: SpelledField): string => {
+        const elements =
+            targets.elements?.() ??
+            targets.fail("its targets are an array literal here.");
+        if (elements.length !== 1)
+            return targets.fail("a target list other than one target is not spelled yet.");
+        const target = elements[0]!;
+        const names =
+            target.names ?? target.fail("a target is an object literal here.");
+        const other = names.find(
+            (name) => name !== "positions" && name !== "normals",
+        );
+        if (other !== undefined)
+            target.fail(`a target's ${other} is not spelled: it holds positions and normals.`);
+        const stream = (name: string): string | undefined => {
+            const field = target.field?.(name);
+            return field && !field.isNull
+                ? (field.typedArray?.("f32", `createMorphTargets' ${name}`) ??
+                      field.fail(`a target's ${name} is a Float32Array held as a value here.`))
+                : undefined;
+        };
+        return `${stream("positions") ?? target.fail("a target has its positions.")}, ${stream("normals") ?? "std::vector<float>{}"}`;
+    },
+    weight: (weights: SpelledField): string => {
+        if (weights.isNull) return "0.0f";
+        const first = (
+            weights.elements?.() ??
+            weights.fail("its weights are an array literal or null here.")
+        )[0];
+        return first
+            ? `static_cast<float>(${first.number?.() ?? first.fail("a weight is a number here.")})`
+            : "0.0f";
+    },
+    attach: (engine: string, mesh: string, morph: string): string =>
+        `bbl::attach_morph_targets(${engine}, ${mesh}, ${morph});`,
+} as const;
 
 /**
  * A splat cloud's `updateData(buffer)`: its rows replaced by the buffer's,
@@ -358,6 +436,13 @@ export interface EngineOperation {
      * not of the handle's type (a solid texture, held as a file one).
      */
     readonly held?: (result: string) => string;
+    /** Whether its result is a plain JavaScript value its spelling builds (`bbl::ir::Value`), not an engine object. */
+    readonly value?: true;
+    /**
+     * The call over its operands as run-time spellings, in place of
+     * `spell`: one whose native call the operands' engine objects choose.
+     */
+    readonly spellOperands?: PreparedCall;
     /** The features a call reaches, in order (`reachFeatureIn`). */
     readonly features: readonly Feature[];
     /** Whether generation consumes a call whole (a bake's build or step): it spells nothing. */
@@ -1002,12 +1087,27 @@ function spriteRendererOptionsFromBag(options: SpelledField): string {
             "createSpriteRenderer's layers are spelled from an array literal only.",
         );
     const clearValue = options.field?.("clearValue");
+    // An object literal's channels, each absent one the pin's default; any
+    // other colour's four channels read off it at run time, which the
+    // engine reach requires generation to know all of.
+    const channels = ["r", "g", "b", "a"] as const;
+    const read =
+        clearValue && !clearValue.field
+            ? (clearValue.numberFields?.(channels) ??
+              clearValue.fail(
+                  "createSpriteRenderer's clearValue is an object literal or a record of its four channels here.",
+              ))
+            : undefined;
     return spriteRendererOptionsCpp(
         `{${layers.map((layer) => layer.cpp).join(", ")}}`,
         options.field?.("clear")?.cpp ?? "true",
         {
             color: clearValue
-                ? spriteClearColorCpp((name) => clearValue.field?.(name)?.cpp)
+                ? spriteClearColorCpp((name) =>
+                      read
+                          ? read[channels.indexOf(name)]
+                          : clearValue.field?.(name)?.cpp,
+                  )
                 : SPRITE_CLEAR_COLOR_DEFAULT,
             reader: "{}",
         },
@@ -2118,6 +2218,7 @@ function shadowGeneratorFactory(name: string): EngineOperation {
  */
 export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
     "src/material/pbr/background-dds-environment.ts#addDdsEnvironmentBackground",
+    "src/material/tracking/pbr-tracking.ts#installPbrTracking",
 ]);
 
 /**
@@ -3494,6 +3595,18 @@ export const ENGINE_OPERATIONS = operations({
         "bbl::set_pbr_sheen",
         PBR_LAYER_SETTERS.setPbrSheen,
     ),
+    /**
+     * Its setters' one effect is `markMaterialUboDirty`, which generation
+     * settles for every write it knows: a step it consumes whole.
+     */
+    installPbrTracking: {
+        features: ["material:tracking"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: () => "",
+        generation: true,
+        synchronous: true,
+    },
     setPbrAnisotropy: pbrLayerOperation(
         "bbl::set_pbr_anisotropy",
         PBR_LAYER_SETTERS.setPbrAnisotropy,
@@ -3590,6 +3703,69 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [renderer]) =>
             `bbl::register_sprite_renderer(${engine}, ${renderer})`,
+        synchronous: true,
+    },
+    /**
+     * A custom-shader descriptor (`spriteCustomShaderProgram`), the native
+     * value the engine reach prepares (`spriteCustomShaderCpp`).
+     */
+    createSprite2DCustomShader: {
+        features: [],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "sprite-custom-shader",
+        synchronous: true,
+    },
+    createBillboardCustomShader: {
+        features: [],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "billboard-custom-shader",
+        synchronous: true,
+    },
+    /**
+     * src/material/pbr/fragments/bent-normal-fragment.ts: the global opt-in
+     * installing the bent-normal hooks on the IBL extension, which
+     * generation installs before it composes; a material composes the arm
+     * from its `bentNormalTexture`. Nothing runs (`BENT_NORMALS_ORDER_REFUSAL`).
+     */
+    enableBentNormals: {
+        features: ["material:pbr", "material:bent-normal"],
+        parameters: [],
+        required: 0,
+        spell: () => "",
+        synchronous: true,
+    },
+    /**
+     * A Standard material's lightmap: a loaded file texture, or null to clear
+     * it (`bbl::FileTexture{}`), bound ahead of registration
+     * (`STANDARD_LIGHTMAP_REFUSALS`).
+     */
+    setStandardLightmapTexture: {
+        features: ["material:standard-lightmap"],
+        parameters: [handle("material"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [material, texture]) =>
+            `bbl::set_standard_lightmap_texture(${engine}, ${material}, ${texture})`,
+        synchronous: true,
+    },
+    /** The `params` vec4 a custom shader reads, as a `bbl::Vec4` (prepared by the engine reach). */
+    setSprite2DShaderParams: {
+        features: [],
+        parameters: [handle("sprite-layer"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [layer, params]) =>
+            `bbl::set_sprite_2d_shader_params(${engine}, ${layer}, ${params})`,
+        synchronous: true,
+    },
+    setBillboardShaderParams: {
+        features: [],
+        parameters: [handle("billboard-system"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [system, params]) =>
+            `bbl::set_billboard_shader_params(${engine}, ${system}, ${params})`,
         synchronous: true,
     },
     /** Its options, known at generation, as `billboardSystemCreationCpp` spells them. */
@@ -3890,6 +4066,61 @@ export const ENGINE_OPERATIONS = operations({
         result: "mesh",
         synchronous: true,
     },
+    // Its operands, spelled at run time, whose engine objects choose the call.
+    setParent: {
+        features: [SET_PARENT.feature],
+        parameters: [
+            { kind: "bag", spell: (child) => child.cpp },
+            { kind: "bag", spell: (parent) => parent.cpp },
+        ],
+        required: 2,
+        spell: () => "",
+        spellOperands: SET_PARENT.operands,
+        synchronous: true,
+    },
+    /** A sphere's streams and counts, a fresh object of typed arrays (`bbl::ir::mesh_data_value`). */
+    createSphereData: {
+        features: ["mesh:sphere"],
+        parameters: [
+            { kind: "options", options: sphereOptions, precision: "double" },
+        ],
+        required: 0,
+        spell: (_engine, [options]) =>
+            `bbl::ir::mesh_data_value(bbl::create_sphere_data(bbl::SphereOptions{${options ?? defaultOptionFields(SPHERE_OPTIONS, "double")}}))`,
+        value: true,
+        synchronous: true,
+    },
+    /**
+     * One target's position deltas and optional normal deltas, over a
+     * vertex count, at its initial weight (`MORPH_TARGETS`); a mesh's
+     * `morphTargets` store attaches it.
+     */
+    createMorphTargets: {
+        features: ["mesh:morph-targets"],
+        parameters: [
+            handle("engine"),
+            { kind: "bag", spell: (targets) => MORPH_TARGETS.target(targets) },
+            { kind: "number", precision: "double" },
+            { kind: "bag", spell: (weights) => MORPH_TARGETS.weight(weights) },
+        ],
+        required: 4,
+        spell: (_engine, [, target, vertexCount, weight]) =>
+            `bbl::create_morph_targets(${target}, ${vertexCount}, ${weight})`,
+        result: "morph-targets",
+        synchronous: true,
+    },
+    setMorphTargetWeights: {
+        features: ["mesh:morph-targets"],
+        parameters: [
+            handle("engine"),
+            handle("morph-targets"),
+            { kind: "typed-array", element: "f32" },
+        ],
+        required: 3,
+        spell: (_engine, [engine, morph, weights]) =>
+            `bbl::set_morph_target_weights(${engine}, ${morph}, ${weights})`,
+        synchronous: true,
+    },
     // The Standard material's global opt-ins: each installs its fragment
     // factory, which the composed variant carries; nothing runs natively.
     enableStandardVertexColors: standardOptIn(
@@ -4173,6 +4404,126 @@ export function scenePbrMaterialIndexOf(
 /** `setPbrUnlit`'s tint is written into the material UBO its fragment reads. */
 export const PBR_UNLIT_TINT_REFUSAL =
     "setPbrUnlit's tint must be a static linear RGB colour: it is written into the material UBO the fragment reads.";
+
+/** The pin reads the bent-normal hooks when a material is first built. */
+export const BENT_NORMALS_ORDER_REFUSAL =
+    "enableBentNormals is lowered as an unconditional call before " +
+    "scene registration: a material built before it composes " +
+    "without the bent-normal arm.";
+
+/** `setStandardLightmapTexture`'s refusals: its run order and its texture. */
+export const STANDARD_LIGHTMAP_REFUSALS = {
+    order: "Standard lightmap texture binding requires setup before scene registration.",
+    texture: "Standard lightmaps require a loaded file texture or null.",
+} as const;
+
+/**
+ * A custom-shader descriptor factory's family: a Sprite2D layer's or a
+ * billboard system's. A 2D descriptor names a fragment written against a
+ * varying struct carrying `uv` and `tint` alone, which a billboard stage
+ * would compile against a different contract behind the same names.
+ */
+export const SPRITE_CUSTOM_SHADER_FAMILIES = {
+    createSprite2DCustomShader: "sprite",
+    createBillboardCustomShader: "billboard",
+} as const;
+
+export type SpriteCustomShaderFactory =
+    keyof typeof SPRITE_CUSTOM_SHADER_FAMILIES;
+
+/** The refusals of a descriptor's options a factory does not reach. */
+export const spriteCustomShaderRefusals = (
+    factory: SpriteCustomShaderFactory,
+) => ({
+    fragment: `${factory}: 'fragment' must be a WGSL string literal.`,
+    emptyFragment: `${factory}: 'fragment' must be a non-empty WGSL string.`,
+    extraTextures: `${factory}: 'extraTextures' must be written as an array literal.`,
+    extraTexture: `${factory}: each extra texture needs a literal 'name' and a texture.`,
+});
+
+/**
+ * A custom-shader descriptor's program (src/sprite: the pin takes the
+ * fragment as an opaque string it splices into its own composer): its
+ * one-based index among its family's distinct (fragment, extra texture
+ * names) programs, recorded where new, and the feature building it
+ * reaches (the factory registers the fx hook). A second distinct billboard
+ * program refuses.
+ */
+export function spriteCustomShaderProgram(
+    manifest: Pick<
+        SceneManifestRecorder,
+        "spriteCustomShaders" | "recordSpriteCustomShader"
+    >,
+    factory: SpriteCustomShaderFactory,
+    fragment: string,
+    extraTextureNames: readonly string[],
+    fail: (message: string) => never,
+): { readonly index: number; readonly feature: Feature } {
+    if (fragment.trim().length === 0)
+        fail(spriteCustomShaderRefusals(factory).emptyFragment);
+    const family = SPRITE_CUSTOM_SHADER_FAMILIES[factory];
+    const shaders = manifest
+        .spriteCustomShaders()
+        .filter((entry) => entry.family === family);
+    const existing = shaders.findIndex(
+        (entry) =>
+            entry.fragment === fragment &&
+            entry.extraTextures.join("\0") === extraTextureNames.join("\0"),
+    );
+    if (family === "billboard" && shaders.length > 0 && existing < 0)
+        fail("A second distinct billboard custom shader is not lowered.");
+    if (existing < 0)
+        manifest.recordSpriteCustomShader({
+            family,
+            fragment,
+            extraTextures: [...extraTextureNames],
+        });
+    return {
+        index: existing >= 0 ? existing + 1 : shaders.length + 1,
+        feature:
+            family === "sprite"
+                ? "sprite:custom-shader"
+                : "sprite:billboard-custom-shader",
+    };
+}
+
+/** A layer's or a system's `customShader` that is not a descriptor of its family. */
+export function spriteCustomShaderOptionRefusal(
+    family: "sprite" | "billboard",
+): string {
+    return `customShader must be a ${
+        family === "sprite"
+            ? "createSprite2DCustomShader"
+            : "createBillboardCustomShader"
+    } descriptor.`;
+}
+
+/**
+ * A layer's or a system's custom-shader fields read off a descriptor value
+ * (`bbl::SpriteCustomShader`), or the plain program's where it has none.
+ */
+export function spriteCustomShaderFields(descriptor: string | undefined): {
+    readonly program: string;
+    readonly textures: string;
+    readonly textureNames: string;
+} {
+    return descriptor === undefined
+        ? { program: "0u", textures: "{}", textureNames: "{}" }
+        : {
+              program: `${descriptor}.program`,
+              textures: `${descriptor}.textures`,
+              textureNames: `${descriptor}.texture_names`,
+          };
+}
+
+/** A descriptor as its native value (`bbl::SpriteCustomShader`). */
+export function spriteCustomShaderCpp(
+    index: number,
+    textures: readonly string[],
+    names: readonly string[],
+): string {
+    return `bbl::SpriteCustomShader{${index}u, {${textures.join(", ")}}, {${names.map(stringLiteral).join(", ")}}}`;
+}
 
 /**
  * The uniform setters, each over the lane counts the uniform it names may

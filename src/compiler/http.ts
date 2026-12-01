@@ -24,7 +24,7 @@ export function compileHttpFunction(
  * or the package, as with an empty browser cache; `only-if-cached` would
  * fail there and refuses.
  */
-const CACHE_MODES: ReadonlySet<string> = new Set([
+export const CACHE_MODES: ReadonlySet<string> = new Set([
     "default",
     "no-store",
     "reload",

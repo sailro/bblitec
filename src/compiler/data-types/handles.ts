@@ -64,6 +64,7 @@ const handleCppTypes: Record<HandleKind, string> = {
     "media-stream-track": "std::shared_ptr<bbl::pal::MediaStreamTrack>",
     camera: "bbl::CameraHandle",
     "property-animation-group": "bbl::PropertyAnimationGroup",
+    "morph-targets": "bbl::MorphTargets",
     "ui-element": "bbl::UiElementHandle",
     "utility-layer": "bbl::UtilityLayerHandle",
     "pointer-drag": "bbl::PointerDragHandle",
@@ -118,6 +119,9 @@ const handleCppTypes: Record<HandleKind, string> = {
     "billboard-system": "bbl::BillboardSystemHandle",
     "sprite-layer": "bbl::Sprite2DLayerHandle",
     "sprite-atlas": "bbl::SpriteAtlasHandle",
+    // A custom Sprite2D or billboard shader descriptor, a value of its own.
+    "sprite-custom-shader": "bbl::SpriteCustomShader",
+    "billboard-custom-shader": "bbl::SpriteCustomShader",
     "splat-mesh": "bbl::SplatMeshHandle",
     texture: "bbl::StoredTexture",
     "transform-node": "bbl::TransformNodeHandle",

@@ -1082,10 +1082,17 @@ function nativeHandleKind(type: ts.Type): HandleKind | undefined {
 }
 
 /**
- * The engine object a type is: a pinned handle type, or a pinned interface
- * extending one (`ArcRotateCamera` is a `Camera`).
+ * The engine object a type is: a pinned handle type, a pinned interface
+ * extending one (`ArcRotateCamera` is a `Camera`), or an intersection one
+ * engine object type of which narrows (`Mesh & { morphTargets?: unknown }`).
  */
 export function engineHandleKind(type: ts.Type): HandleKind | undefined {
+    if (type.isIntersection()) {
+        const kinds = new Set(
+            type.types.flatMap((each) => engineHandleKind(each) ?? []),
+        );
+        return kinds.size === 1 ? [...kinds][0] : undefined;
+    }
     const own = pinnedHandleKind(type);
     if (own || !declaredIn(type.symbol, "babylon")) return own;
     // The handle kinds of the pinned types it extends, each the nearest.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import { nativeModuleUrl } from "../src/compiler/deployment.js";
@@ -967,6 +967,25 @@ main().catch(console.error);
     );
     // Both writes reach their slots, none the run-time lookup by name.
     assert.doesNotMatch(cpp, /bbl::set_shader_uniform\(/);
+    // A value typed as a tuple of the uniform's lanes is read lane by lane
+    // at run time; an array of any length is not.
+    const runtime = compileIrSource(
+        source(
+            'const color: readonly [number, number, number] = [canvas.width % 2, 0.5, 0.25];\n    setShaderVector3(material, "color", color);',
+        ),
+        { fileName: "shader-uniform-tuple.ts" },
+    ).cpp;
+    assert.match(runtime, /bbl::ir::tuple_number\(t\d+, 2\)/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    'const color: number[] = [canvas.width % 2, 0.5, 0.25];\n    setShaderVector3(material, "color", color);',
+                ),
+                { fileName: "shader-uniform-array.ts" },
+            ),
+        (error: unknown) => error instanceof CompileError,
+    );
     // A setter's width is its own: a scalar setter on a three-lane uniform refuses.
     assert.throws(
         () =>
@@ -1116,6 +1135,273 @@ main().catch(console.error);
                 error.detail ===
                     "A mesh material the engine reach does not know.",
             extra,
+        );
+});
+
+test("spells a custom billboard shader descriptor as a native value its system reads", () => {
+    const source = (
+        shader: string,
+        extra = "",
+    ) => `import { addBillboardSpriteIndex, addBillboardSystemToScene, addToScene, createArcRotateCamera, createBillboardCustomShader, createEngine, createFacingBillboardSystem, createSceneContext, createSprite2DCustomShader, createTexture2DFromPixels, loadSpriteAtlas, registerScene, setBillboardShaderParams, startEngine } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+        sampling: "linear",
+    });
+    const palette = createTexture2DFromPixels(engine, new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255]), 2, 1);
+    const customShader = ${shader};
+    ${extra}
+    const billboards = createFacingBillboardSystem(atlas, { capacity: 2, customShader });
+    setBillboardShaderParams(billboards, [1, 0.5, 0.25, 1]);
+    addBillboardSpriteIndex(billboards, { position: [0, 0, 0], sizeWorld: [1, 1], frame: 0 });
+    addBillboardSystemToScene(scene, billboards);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (shader: string, extra?: string) =>
+        compileIrSource(source(shader, extra), {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "billboard-descriptor.ts",
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const billboard = (fragment: string) =>
+        `createBillboardCustomShader({ fragment: \`${fragment}\`, extraTextures: [{ name: "palette", texture: palette }] })`;
+    const { cpp, manifest } = compile(
+        billboard(
+            "return textureSample(paletteTex, paletteSamp, in.uv) * fx.params;",
+        ),
+    );
+    for (const pattern of [
+        /bbl::SpriteCustomShader \w+ = bbl::SpriteCustomShader\{1u, \{std::get<bbl::PixelsTexture>\(bbl::StoredTexture\{\w+\}\)\}, \{"palette"\}\}/,
+        /\.custom_shader = \w+\.program, \.custom_textures = \w+\.textures, \.custom_texture_names = \w+\.texture_names/,
+        /bbl::set_billboard_shader_params\(\w+, \w+, bbl::Vec4\{1\.0f, 0\.5f, 0\.25f, 1\.0f\}\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("sprite:billboard-custom-shader"));
+    const refused = (
+        shader: string,
+        extra: string | undefined,
+        detail: string,
+    ) =>
+        assert.throws(
+            () => compile(shader, extra),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
+    // A 2D descriptor's fragment is written against another varying struct.
+    refused(
+        "createSprite2DCustomShader({ fragment: `return in.tint;` })",
+        undefined,
+        "customShader must be a createBillboardCustomShader descriptor.",
+    );
+    refused(
+        billboard("return in.tint;"),
+        `const other = ${billboard("return in.tint * 0.5;")};`,
+        "A second distinct billboard custom shader is not lowered.",
+    );
+});
+
+test("binds a Standard lightmap and enables bent normals ahead of registration only", () => {
+    const source = (
+        after: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, createStandardMaterial, enableBentNormals, loadTexture2D, registerScene, setStandardLightmapTexture, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    enableBentNormals();
+    const material = createStandardMaterial();
+    const lightmap = await loadTexture2D(engine, "https://example.com/lightmap.png");
+    setStandardLightmapTexture(material, lightmap);
+    const sphere = createSphere(engine);
+    sphere.material = material;
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    ${after}
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(""), {
+        fileName: "lightmap.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::set_standard_lightmap_texture\(\w+, \w+, std::get<bbl::FileTexture>\(bbl::StoredTexture\{\w+\}\)\)/,
+    );
+    assert.doesNotMatch(cpp, /enable_bent_normals|enableBentNormals/);
+    for (const feature of [
+        "material:standard-lightmap",
+        "material:bent-normal",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    for (const [after, detail] of [
+        [
+            "setStandardLightmapTexture(material, null);",
+            "Standard lightmap texture binding requires setup before scene registration.",
+        ],
+        [
+            "enableBentNormals();",
+            "enableBentNormals is lowered as an unconditional call before scene registration: a material built before it composes without the bent-normal arm.",
+        ],
+    ] as const)
+        assert.throws(
+            () => compileIrSource(source(after), { fileName: "lightmap.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+            after,
+        );
+});
+
+test("binds an engine call's code-running parts in source order beside the tuples it reads lane by lane", () => {
+    const source = `import { addSprite2DIndex, createArcRotateCamera, createEngine, createSceneContext, createSprite2DLayer, createSpriteRenderer, loadSpriteAtlas, registerSpriteRenderer, startEngine } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+function tint(index: number): [number, number, number, number] {
+    return [index % 2, 0.5, 0.25, 1];
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+        sampling: "linear",
+    });
+    const layer = createSprite2DLayer(atlas, { capacity: 8 });
+    const frames = [3, 1, 4, 1];
+    let calls = 0;
+    const frameFor = (index: number): number => {
+        calls++;
+        return frames[index % frames.length]!;
+    };
+    for (let index = 0; index < canvas.width % 5; index++)
+        addSprite2DIndex(layer, { positionPx: [index * 10, 20], frame: frameFor(index), color: tint(calls) });
+    registerSpriteRenderer(createSpriteRenderer(engine, { layers: [layer] }));
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: resolve(
+            "corpus/babylon-lite/lab/lite/src/lite",
+            "bound-parts.ts",
+        ),
+        publicUrl: pinnedLabPublicUrl(),
+    });
+    // The frame's call runs before the colour's, as written: the colour
+    // reads the count the frame's call raised.
+    assert.match(
+        cpp,
+        /\[&\]\(\) \{ const auto (t\d+) = [^;]*frameFor[^;]*; const auto (t\d+) = \w*tint\([^;]*; const bbl::ir::Value (t\d+) = \2; return bbl::add_sprite_2d_index\([^;]*static_cast<double>\(\1\)[^;]*bbl::ir::tuple_number\(\3, 0\)/,
+    );
+});
+
+test("reads a sprite renderer's clear colour off a record, never the default in its place", () => {
+    const source = (
+        clear: string,
+    ) => `import { createEngine, createSprite2DLayer, createSpriteRenderer, loadSpriteAtlas, registerSpriteRenderer, startEngine } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+export const CLEAR = ${clear};
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+    });
+    const layer = createSprite2DLayer(atlas, { capacity: 4, depth: "none" });
+    registerSpriteRenderer(createSpriteRenderer(engine, { layers: [layer], clearValue: CLEAR }));
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (clear: string) =>
+        compileIrSource(source(clear), {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "sprite-clear.ts",
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const { cpp } = compile("{ r: 0.82, g: 0.8, b: 0.86, a: 1 }");
+    for (const channel of ["r", "g", "b", "a"])
+        assert.match(
+            cpp,
+            new RegExp(`bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`),
+        );
+    assert.throws(
+        () => compile("{ r: 0.82, g: 0.8 }"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A sprite clear colour generation does not know is not reached yet.",
+    );
+});
+
+test("knows a set-only map's value at a key generation knows", () => {
+    const source = (
+        extra: string,
+        key = '"lit"',
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { Material } from "babylon-lite";
+function keep(map: Map<string, Material>): number {
+    return map.size;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const shared = new Map<string, Material>();
+    for (const name of ["lit", "flat"]) {
+        shared.set(name, name === "lit" ? createPbrMaterial({ baseColorFactor: [0.5, 0.5, 0.5, 1] }) : createStandardMaterial());
+    }
+    ${extra}
+    const sphere = createSphere(engine);
+    if (shared.has("lit")) sphere.material = shared.get(${key})!;
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { manifest } = compileIrSource(source(""), { fileName: "mapped.ts" });
+    // The PBR material the "lit" set stored is the sphere's.
+    assert.deepEqual(
+        manifest.scenePbrMaterials.map((row) => row.sceneMeshIndices),
+        [[0]],
+    );
+    for (const [extra, key] of [
+        ["const alias = shared; alias.clear();", undefined],
+        ["keep(shared);", undefined],
+        ['shared.delete("lit");', undefined],
+        ["shared.clear();", undefined],
+        [
+            "shared.set(String(canvas.width), createStandardMaterial());",
+            undefined,
+        ],
+        ["for (const [name] of shared) console.log(name);", undefined],
+        ['shared.set("lit", createStandardMaterial());', undefined],
+        ["", "String(canvas.width)"],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(extra, key), { fileName: "mapped.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail ===
+                    "A mesh material the engine reach does not know.",
+            `${extra} ${key ?? ""}`,
         );
 });
 
@@ -1440,20 +1726,17 @@ main().catch(console.error);
         ),
         call,
     );
-    // The tuple runs first: beside another argument part that runs code, the call refuses.
-    assert.throws(
-        () =>
-            compileIrSource(
-                source(
-                    "{ position: [0, 0, 0], sizeWorld: [1, 1], frame: next(), color: tint(0.5) }",
-                ),
-                { fileName: "lanes.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail ===
-                "An engine operation reading a tuple lane by lane beside arguments that run code is not spelled yet." &&
-            error.line === 21,
+    // Beside another argument part that runs code, both are bound before
+    // the call, in source order.
+    const ordered = compileIrSource(
+        source(
+            "{ position: [0, 0, 0], sizeWorld: [1, 1], frame: next(), color: tint(0.5) }",
+        ),
+        { fileName: "lanes.ts" },
+    ).cpp;
+    assert.match(
+        ordered,
+        /\[&\]\(\) \{ const auto t\d+ = [^;]*f\d+_next\(\)[^;]*; const auto t\d+ = f\d+_tint\(0\.5\);/,
     );
 });
 
@@ -2400,8 +2683,193 @@ main().catch(console.error);
         assert.ok(manifest.features.includes(feature), feature);
 });
 
+test("attaches morph targets built from a sphere's data and drives their weights each frame", () => {
+    const source = (attach: string) => `import { addToScene, createArcRotateCamera, createEngine, createMorphTargets, createSceneContext, createSphere, createSphereData, createStandardMaterial, onBeforeRender, registerScene, setMorphTargetWeights, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const data = createSphereData({ segments: 16 });
+    const deltas = new Float32Array(data.vertexCount * 3);
+    for (let i = 0; i < data.vertexCount; i++) deltas[i * 3 + 1] = data.positions[i * 3 + 1]!;
+    const sphere = createSphere(engine, { segments: 16 }) as Mesh & { morphTargets?: unknown };
+    const morph = createMorphTargets(engine, [{ positions: deltas, normals: null }], data.vertexCount, [0.5]);
+    ${attach}
+    (sphere as { material?: unknown }).material = createStandardMaterial();
+    addToScene(scene, sphere);
+    const weights = new Float32Array([0]);
+    onBeforeRender(scene, () => {
+        weights[0] = 1;
+        setMorphTargetWeights(engine, morph, weights);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("sphere.morphTargets = morph;"),
+        { fileName: "morph.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::mesh_data_value\(bbl::create_sphere_data\(bbl::SphereOptions\{16/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_morph_targets\(bbl::ir::typed_array<float>\(.*std::vector<float>\{\}, .*static_cast<float>\(0\.5\)\)/,
+    );
+    assert.match(cpp, /bbl::attach_morph_targets\(/);
+    // A mesh typed as an intersection, and stored through a view of
+    // another type, is still the engine's mesh.
+    assert.match(cpp, /bbl::set_mesh_material\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::set\([^;]*"(?:morphTargets|material)"/);
+    assert.match(cpp, /bbl::set_morph_target_weights\(.*bbl::ir::typed_array<float>\(/);
+    assert.ok(manifest.features.includes("mesh:morph-targets"));
+    assert.ok(manifest.sceneMeshes?.some((mesh) => mesh.morphTargets));
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("setTimeout(() => { sphere.morphTargets = morph; }, 0);"),
+                { fileName: "late-morph.ts" },
+            ),
+        /morph targets attached out of run order/,
+    );
+});
+
+test("parents meshes in chains over a run-time list, and refuses a parent of another kind", () => {
+    const source = (parent: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, setParent, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const meshes: Mesh[] = [];
+    for (let i = 0; i < 6; i++) meshes.push(createBox(engine));
+    for (let i = 1; i < meshes.length; i++) if (i % 3 !== 0) setParent(meshes[i]!, ${parent});
+    setParent(meshes[0]!, null);
+    for (const mesh of meshes) addToScene(scene, mesh);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source("meshes[i - 1]!"), {
+        fileName: "parents.ts",
+    });
+    assert.match(cpp, /bbl::set_mesh_parent\(.*bbl::ir::/);
+    assert.match(cpp, /bbl::set_mesh_parent\([^;]*bbl::MeshHandle\{\}\)/);
+    assert.ok(manifest.features.includes("mesh:parenting"));
+    assert.throws(
+        () => compileIrSource(source("scene.camera"), { fileName: "camera-parent.ts" }),
+        /setParent: a mesh's parent is a mesh, a transform node or null/,
+    );
+});
+
+test("writes a tracked PBR material's anisotropy intensity each frame, and refuses it untracked", () => {
+    const source = (tracking: string) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, onBeforeRender, registerScene, setPbrAnisotropy, startEngine } from "babylon-lite";
+import { installPbrTracking } from "babylon-lite/material/tracking/pbr-tracking";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createPbrMaterial({});
+    setPbrAnisotropy(material, { isEnabled: true, intensity: 0.5, direction: [1, 0] });
+    ${tracking}
+    const sphere = createSphere(engine);
+    sphere.material = material;
+    addToScene(scene, sphere);
+    let a = 0;
+    onBeforeRender(scene, () => {
+        a += 0.01;
+        material._anisotropy!.intensity = Math.cos(a);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("installPbrTracking(material);"),
+        { fileName: "tracked.ts" },
+    );
+    assert.match(cpp, /\.anisotropy_intensity = static_cast<float>\(/);
+    assert.doesNotMatch(cpp, /installPbrTracking|install_pbr_tracking/);
+    assert.ok(manifest.features.includes("material:tracking"));
+    assert.throws(
+        () => compileIrSource(source(""), { fileName: "untracked.ts" }),
+        /without installPbrTracking/,
+    );
+    // Installed before the layer's setter, tracking does not wrap the layer.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("installPbrTracking(material);").replace(
+                    /( {4}setPbrAnisotropy\([^\n]*\n)( {4}installPbrTracking\(material\);\n)/,
+                    "$2$1",
+                ),
+                { fileName: "tracked-early.ts" },
+            ),
+        /without installPbrTracking after its layer's setter/,
+    );
+});
+
+test("loads a packaged fetch's bytes as raw glTF data, folding the response away", () => {
+    const output = resolve("artifacts/ir-gltf-raw-data");
+    mkdirSync(output, { recursive: true });
+    copyFileSync(
+        resolve("examples/assets/regression/gltf-uv-sets.gltf"),
+        resolve(output, "embedded.gltf"),
+    );
+    writeFileSync(
+        resolve(output, "external.gltf"),
+        JSON.stringify({
+            asset: { version: "2.0" },
+            buffers: [{ uri: "external.bin", byteLength: 4 }],
+        }),
+    );
+    const source = (url: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const response = await fetch("${url}", { cache: "no-store" });
+    if (!response.ok) throw new Error("The packaged glTF is missing.");
+    addToScene(scene, await loadGltf(engine, await response.arrayBuffer()));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source("embedded.gltf"), {
+        fileName: resolve(output, "input.ts"),
+    });
+    assert.deepEqual(
+        manifest.assets.map(({ kind }) => kind),
+        ["gltf"],
+    );
+    assert.match(cpp, /bbl::load_gltf\(.*bbl::asset_path\(/);
+    assert.doesNotMatch(cpp, /fetch|packaged glTF is missing/);
+    // The fetch awaited nothing at run time: the entry's awaits settle.
+    assert.doesNotMatch(cpp, /start_realm_engine/);
+    assert.throws(
+        () =>
+            compileIrSource(source("external.gltf"), {
+                fileName: resolve(output, "input.ts"),
+            }),
+        /no base URL to resolve 'external\.bin'/,
+    );
+});
+
 test("stores a processed area-light image as a rect area light's emission", () => {
-    const source = (stored: string) => `import { addToScene, createArcRotateCamera, createEngine, createRectAreaLight, createSceneContext, createStandardMaterial, enableRectAreaLights, loadTexture2D, processAreaLightTexture, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
+    const source = (
+        stored: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createRectAreaLight, createSceneContext, createStandardMaterial, enableRectAreaLights, loadTexture2D, processAreaLightTexture, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -2420,7 +2888,9 @@ async function main(): Promise<void> {
 main().catch(console.error);
 `;
     const { cpp, manifest } = compileIrSource(
-        source("light.emissionTexture = await processAreaLightTexture(engine, texture);"),
+        source(
+            "light.emissionTexture = await processAreaLightTexture(engine, texture);",
+        ),
         { fileName: "area-image.ts" },
     );
     assert.match(
@@ -2471,8 +2941,14 @@ main().catch(console.error);
 `,
         { fileName: "property-animation.ts" },
     );
-    assert.match(cpp, /bbl::create_property_animation_group\(.*bbl::create_property_animation_clip\("slide"/);
-    assert.match(cpp, /bbl::PropertyAnimationGroupOptions\{\(0(?:\.0)? \/ 30(?:\.0)?\)/);
+    assert.match(
+        cpp,
+        /bbl::create_property_animation_group\(.*bbl::create_property_animation_clip\("slide"/,
+    );
+    assert.match(
+        cpp,
+        /bbl::PropertyAnimationGroupOptions\{\(0(?:\.0)? \/ 30(?:\.0)?\)/,
+    );
     assert.match(cpp, /bbl::go_to_frame\(/);
     assert.match(cpp, /bbl::start_animation_manager\(/);
     assert.ok(manifest.features.includes("animation:property"));

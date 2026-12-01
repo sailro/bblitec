@@ -1,10 +1,15 @@
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
-import { holdsOnly, isNullable } from "../compiler/type-facts.js";
+import {
+    fixedTupleElements,
+    holdsOnly,
+    isNullable,
+} from "../compiler/type-facts.js";
 import {
     assetPathCpp,
     executedModuleReference,
+    resolveBundledAsset,
     splatContainerByLoader,
     type ExecutedModuleReferenceContext,
 } from "../compiler/assets.js";
@@ -68,6 +73,14 @@ import {
     alphaToCoverageTarget,
     scenePbrMaterialIndexOf,
     SHADER_UNIFORM_WRITE_LANES,
+    STANDARD_LIGHTMAP_REFUSALS,
+    BENT_NORMALS_ORDER_REFUSAL,
+    SPRITE_CUSTOM_SHADER_FAMILIES,
+    spriteCustomShaderCpp,
+    spriteCustomShaderFields,
+    spriteCustomShaderOptionRefusal,
+    spriteCustomShaderProgram,
+    spriteCustomShaderRefusals,
     PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
     PBR_UNLIT_TINT_REFUSAL,
     recordPbrAlphaCutoff,
@@ -117,6 +130,7 @@ import {
     unchangedLocal,
     rewriteBlocks,
     programCallee,
+    isFetchedGltfData,
     settledTest,
     withPathValues,
     withoutPathValues,
@@ -158,6 +172,8 @@ import {
     registerBabylonLoad,
     gltfEntitiesSoleRoot,
     registerGltfContainer,
+    rawGltfDataRefusal,
+    rawGltfExternalResource,
     sceneSplatFragmentManifest,
     SPLAT_FRAGMENT_STRINGS,
     texture2DLoadSpelling,
@@ -362,6 +378,8 @@ import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     PBR_LAYER_SETTERS,
     PBR_SUBSURFACE,
+    PBR_TRACKED_LAYER_FIELDS,
+    type PbrLayerSetterName,
     pbrSubsurfaceCall,
     type Color3Lanes,
     type Vec2Lanes,
@@ -622,6 +640,11 @@ interface CountedLoop {
 /** What the reach knows of a value an engine operation made. */
 type Reached =
     | { readonly kind: "engine" }
+    /** A custom-shader descriptor of its family (`spriteCustomShaderProgram`). */
+    | {
+          readonly kind: "sprite-custom-shader";
+          readonly family: "sprite" | "billboard";
+      }
     | { readonly kind: "scene"; readonly value: Value; camera?: Reached }
     /** A camera, by the factory that made it. */
     | { readonly kind: "camera"; readonly factory: string }
@@ -672,6 +695,8 @@ type Reached =
     | { readonly kind: "animation-clip"; readonly clip: PropertyAnimationClip }
     /** A property animation group. */
     | { readonly kind: "property-animation-group" }
+    /** `createMorphTargets`' result, which a mesh's `morphTargets` store attaches. */
+    | { readonly kind: "morph-targets" }
     /** An animation group mask generation folded: its target names and mode. */
     | {
           readonly kind: "animation-group-mask";
@@ -774,6 +799,8 @@ export type StoreSpelling =
       }
     /** A rect area light's `emissionTexture` store of the image `processAreaLightTexture` made. */
     | { readonly kind: "area-light-emission" }
+    /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
+    | { readonly kind: "tracked-layer-field"; readonly field: string }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
     | { readonly kind: "style-attribute"; readonly declarations: string }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
@@ -814,6 +841,13 @@ export function engineReach(
         (node) => node,
         (spelling) => JSON.stringify(spelling),
     );
+    /** The PBR layer setters run on each material, in run order. */
+    const materialLayers = new WeakMap<Reached, Set<PbrLayerSetterName>>();
+    /** The layers `installPbrTracking` wrapped on each material it tracked: those set before it. */
+    const trackedMaterials = new WeakMap<
+        Reached,
+        ReadonlySet<PbrLayerSetterName>
+    >();
     const taskTextures = new Map<ts.Node, GeometryTaskTexture>();
     const taskTargets = new Map<ts.Node, TaskTarget>();
     let engineMsaaSamples: 1 | 4 | undefined;
@@ -879,6 +913,13 @@ export function engineReach(
             knownValue.every((lane) => typeof lane === "number")
                 ? knownValue.map((lane) => floatLiteral(Number(lane)))
                 : undefined;
+        // A value typed as a tuple of exactly the uniform's lanes, read lane
+        // by lane at run time.
+        const typedLanes =
+            slot.count > 1 &&
+            given !== undefined &&
+            fixedTupleElements(checker, checker.getNonNullableType(given.type))
+                ?.length === slot.count;
         preparedCalls.set(call, (engine, [target, , value]) =>
             shaderUniformSlotWriteCpp(
                 engine,
@@ -887,7 +928,14 @@ export function engineReach(
                 slot.offset,
                 lanes ??
                     (value
-                        ? uniformComponentsFromBag(value, slot.count)
+                        ? typedLanes && !value.elements
+                            ? (
+                                  value.lanes?.(slot.count) ??
+                                  value.fail(
+                                      `${setter}'s value is not held as an array here.`,
+                                  )
+                              ).map((lane) => `static_cast<float>(${lane})`)
+                            : uniformComponentsFromBag(value, slot.count)
                         : refuse(call.node, `${setter} takes a value.`)),
             ),
         );
@@ -1905,23 +1953,25 @@ export function engineReach(
         return lanes?.length === 3 ? lanes : undefined;
     };
     /**
-     * A texture a native slot takes as a `bbl::FileTexture`: the reach
-     * knows it loaded from a file; its spelling the alternative the
-     * `bbl::StoredTexture` the IR holds it in holds (`storedDiffuseOperand`).
+     * A texture a native slot takes as a `bbl::FileTexture` or a
+     * `bbl::PixelsTexture`: the reach knows it is of that storage; its
+     * spelling the alternative the `bbl::StoredTexture` the IR holds it in
+     * holds (`storedDiffuseOperand`).
      */
-    const fileTexture = (
+    const storedTexture = (
         texture: IrExpression,
+        storage: "file" | "pixels",
         refusal: string,
     ): ((cpp: string) => string) => {
         const reached = runtimeValue(texture);
         if (
             pinnedHandleKind(texture.type) !== "texture" ||
             reached?.kind !== "texture" ||
-            reached.storage !== "file"
+            reached.storage !== storage
         )
             refuse(texture.node, refusal);
         return (cpp) =>
-            storedDiffuseOperand("file", `bbl::StoredTexture{${cpp}}`);
+            storedDiffuseOperand(storage, `bbl::StoredTexture{${cpp}}`);
     };
     /** The argument at `index` of an engine call, when it is passed. */
     const argument = (
@@ -2035,6 +2085,19 @@ export function engineReach(
         if (postProcessEffect(name) || postProcessComposite(name))
             return postProcessCall(name, call);
         switch (name) {
+            case "createMorphTargets":
+                return { kind: "morph-targets" };
+            case "installPbrTracking":
+                if (args[0]?.kind !== "material")
+                    return refuse(
+                        call.node,
+                        "installPbrTracking takes a material the engine reach knows.",
+                    );
+                trackedMaterials.set(
+                    args[0],
+                    new Set(materialLayers.get(args[0])),
+                );
+                return undefined;
             case "createEngine": {
                 const options = argument(call, 1);
                 if (options) {
@@ -2097,9 +2160,18 @@ export function engineReach(
                         "A glTF container whose cameras the program enables is not reached yet.",
                     );
                 const { value, url } = knownString(call, 1, name);
-                const { asset } = readingAsset(call.node, () =>
-                    registerGltfContainer(gltf, call.node, url),
-                );
+                const { asset } = readingAsset(call.node, () => {
+                    if (!isFetchedGltfData(value))
+                        return registerGltfContainer(gltf, call.node, url);
+                    // A packaged fetch's bytes: the file, parsed as raw
+                    // data with no base URL, as the entry compiler's
+                    // `fetchedGltfSource`.
+                    const source = resolveBundledAsset(url, fileName, options);
+                    const external = rawGltfExternalResource(source, fileName);
+                    if (external !== undefined)
+                        refuse(value.node, rawGltfDataRefusal(external));
+                    return registerGltfContainer(gltf, call.node, source);
+                });
                 prepared.set(value, assetPathCpp(asset.output));
                 return { kind: "asset", asset };
             }
@@ -2314,6 +2386,11 @@ export function engineReach(
             case "setPbrSheen":
             case "setPbrAnisotropy": {
                 const setter = PBR_LAYER_SETTERS[name];
+                if (args[0])
+                    materialLayers.set(
+                        args[0],
+                        new Set([...(materialLayers.get(args[0]) ?? []), name]),
+                    );
                 const index = scenePbrMaterialOf(name, call, args);
                 const options = argument(call, 1);
                 const object = options && unview(options);
@@ -2345,8 +2422,9 @@ export function engineReach(
                     setter.texture && fields.get(setter.texture.name);
                 const textureCpp =
                     texture &&
-                    fileTexture(
+                    storedTexture(
                         texture,
+                        "file",
                         `${name}'s texture is a texture loaded from a file here.`,
                     );
                 const flag = fields.get("isEnabled");
@@ -2548,7 +2626,11 @@ export function engineReach(
                 const texture = groups.get("thickness")?.get("texture");
                 const textureCpp =
                     texture &&
-                    fileTexture(texture, PBR_SUBSURFACE.textureRefusal);
+                    storedTexture(
+                        texture,
+                        "file",
+                        PBR_SUBSURFACE.textureRefusal,
+                    );
                 const resolve = {
                     number: (field: PbrSubsurfaceField) => {
                         const option = property(field);
@@ -3644,6 +3726,158 @@ export function engineReach(
                     },
                 };
             }
+            // A descriptor: its fragment and extra texture names known at
+            // generation, its program recorded (`spriteCustomShaderProgram`),
+            // its textures pixel textures the run binds.
+            case "createSprite2DCustomShader":
+            case "createBillboardCustomShader": {
+                const refusals = spriteCustomShaderRefusals(name);
+                const options = argument(call, 0);
+                const object = options && unview(options);
+                if (!options || object?.kind !== "object")
+                    return refuse(
+                        options?.node ?? call.node,
+                        refusals.fragment,
+                    );
+                for (const field of object.layout.fields)
+                    if (
+                        field.name !== "fragment" &&
+                        field.name !== "extraTextures"
+                    )
+                        refuse(
+                            object.node,
+                            `${name}'s '${field.name}' is not reached yet.`,
+                        );
+                const fragmentField = objectField(options, "fragment");
+                const fragment =
+                    fragmentField && generationValue(fragmentField);
+                if (typeof fragment !== "string")
+                    return refuse(
+                        fragmentField?.node ?? options.node,
+                        refusals.fragment,
+                    );
+                const extras = objectField(options, "extraTextures");
+                const listed = extras && unview(extras);
+                if (
+                    extras &&
+                    (listed?.kind !== "array" ||
+                        listed.elements.some((element) => element.spread))
+                )
+                    return refuse(extras.node, refusals.extraTextures);
+                const entries = (
+                    listed?.kind === "array" ? listed.elements : []
+                ).map((element) => {
+                    const entryName = objectField(element.value, "name");
+                    const known = entryName && generationValue(entryName);
+                    const texture = objectField(element.value, "texture");
+                    if (typeof known !== "string" || !texture)
+                        return refuse(
+                            element.value.node,
+                            refusals.extraTexture,
+                        );
+                    return {
+                        name: known,
+                        spell: storedTexture(
+                            texture,
+                            "pixels",
+                            refusals.extraTexture,
+                        ),
+                    };
+                });
+                const names = entries.map((entry) => entry.name);
+                const program = spriteCustomShaderProgram(
+                    sceneManifest,
+                    name,
+                    fragment,
+                    names,
+                    (message) => refuse(call.node, message),
+                );
+                reachFeature(program.feature, call.node);
+                preparedCalls.set(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const textures =
+                        entries.length === 0
+                            ? []
+                            : (at(0).field?.("extraTextures")?.elements?.() ??
+                              refuse(call.node, refusals.extraTextures));
+                    return spriteCustomShaderCpp(
+                        program.index,
+                        entries.map((entry, index) =>
+                            entry.spell(
+                                textures[index]?.field?.("texture")?.cpp ??
+                                    refuse(call.node, refusals.extraTexture),
+                            ),
+                        ),
+                        names,
+                    );
+                });
+                return {
+                    kind: "sprite-custom-shader",
+                    family: SPRITE_CUSTOM_SHADER_FAMILIES[name],
+                };
+            }
+            // Generation installs the hooks before it composes; the call,
+            // unconditional ahead of registration, is erased.
+            case "enableBentNormals":
+                if (atRunTime || registered || started)
+                    return refuse(call.node, BENT_NORMALS_ORDER_REFUSAL);
+                generated.add(call);
+                return undefined;
+            // A Standard lightmap, bound ahead of registration: a texture the
+            // reach knows loaded from a file, or null.
+            case "setStandardLightmapTexture": {
+                if (atRunTime || registered || started)
+                    return refuse(call.node, STANDARD_LIGHTMAP_REFUSALS.order);
+                const texture = argument(call, 1);
+                const cleared = texture && generationValue(texture) === null;
+                const spell =
+                    texture && !cleared
+                        ? storedTexture(
+                              texture,
+                              "file",
+                              STANDARD_LIGHTMAP_REFUSALS.texture,
+                          )
+                        : undefined;
+                if (!texture)
+                    return refuse(
+                        call.node,
+                        STANDARD_LIGHTMAP_REFUSALS.texture,
+                    );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        spell ? spell(at(1).cpp) : "bbl::FileTexture{}",
+                    ]);
+                });
+                return undefined;
+            }
+            // The params vec4: the lanes generation knows, else the run's.
+            case "setSprite2DShaderParams":
+            case "setBillboardShaderParams": {
+                const value = argument(call, 1);
+                const known = value && generationValue(value);
+                const lanes =
+                    isGenerationList(known) &&
+                    known.length === 4 &&
+                    known.every((lane) => typeof lane === "number")
+                        ? known.map((lane) => floatLiteral(Number(lane)))
+                        : undefined;
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const params =
+                        lanes ??
+                        (
+                            at(1).lanes?.(4) ??
+                            at(1).fail(`${name}'s params take four numbers.`)
+                        ).map((lane) => `static_cast<float>(${lane})`);
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        `bbl::Vec4{${params.join(", ")}}`,
+                    ]);
+                });
+                return undefined;
+            }
             case "createSprite2DLayer": {
                 const options = argument(call, 1);
                 if (!options)
@@ -3652,8 +3886,7 @@ export function engineReach(
                         "createSprite2DLayer without options is not reached yet.",
                     );
                 const layer = sprite2DLayerOptions(options);
-                prepared.set(options, layer.cpp);
-                sceneManifest.recordPlainSpriteProgram("sprite");
+                customShaderOption(call, name, "sprite", options, layer);
                 return { kind: "sprite-layer", depth: layer.depth };
             }
             case "createSpriteRenderer": {
@@ -3685,12 +3918,20 @@ export function engineReach(
                 }
                 const clearValue = objectField(options, "clearValue");
                 const color = clearValue && generationValue(clearValue);
+                // A colour other than an object literal is read channel by
+                // channel at run time: generation knows all four.
+                const literal =
+                    clearValue && unview(clearValue).kind === "object";
                 if (
                     clearValue &&
                     (!isKnownRecord(color) ||
                         !Object.values(color).every(
                             (channel) => typeof channel === "number",
-                        ))
+                        ) ||
+                        (!literal &&
+                            !["r", "g", "b", "a"].every(
+                                (channel) => typeof color[channel] === "number",
+                            )))
                 )
                     refuse(
                         clearValue.node,
@@ -3710,10 +3951,17 @@ export function engineReach(
                         call.node,
                         `${name} without options is not reached yet.`,
                     );
-                const { cpp, feature } = billboardSystemOptions(options, name);
-                prepared.set(options, cpp);
-                if (feature) reachFeature(feature, options.node);
-                sceneManifest.recordPlainSpriteProgram("billboard");
+                const system = billboardSystemOptions(options, name);
+                if (system.feature) reachFeature(system.feature, options.node);
+                if (
+                    system.customShader &&
+                    name !== "createFacingBillboardSystem"
+                )
+                    return refuse(
+                        system.customShader.node,
+                        `${name}'s customShader is not reached yet.`,
+                    );
+                customShaderOption(call, name, "billboard", options, system);
                 return undefined;
             }
             case "loadSpriteAtlas": {
@@ -4428,6 +4676,27 @@ export function engineReach(
             );
             return;
         }
+        // A morph attachment on a scene mesh, which composition reads
+        // (`recordSceneMeshDeformation`), before the engine starts.
+        if (name === "morphTargets") {
+            if (owner?.kind !== "mesh" || value?.kind !== "morph-targets")
+                return refuse(
+                    node,
+                    "A morph attachment other than createMorphTargets' result on a scene mesh is not reached yet.",
+                );
+            if (!plain || started)
+                return refuse(
+                    node,
+                    "A mesh's morph targets take a plain store before startEngine.",
+                );
+            sceneManifest.recordSceneMeshDeformation(
+                owner.sceneMeshIndex,
+                "morphTargets",
+                node,
+            );
+            reachFeature("mesh:morph-targets", node);
+            return;
+        }
         if (owner?.kind === "mesh" && name === "receiveShadows") {
             if (!plain)
                 refuse(node, "A mesh's receiveShadows takes a plain store.");
@@ -4770,6 +5039,11 @@ export function engineReach(
                 stored.node,
                 "A mesh material stored out of run order, on one of several paths the reach walks, is not reached yet.",
             );
+        if (!ordered && name === "morphTargets")
+            refuse(
+                stored.node,
+                "A mesh's morph targets attached out of run order are not reached yet: composition reads the attachment.",
+            );
         if (!ordered && name === "camera")
             refuse(
                 stored.node,
@@ -4952,6 +5226,31 @@ export function engineReach(
             engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
+        else if (value.kind === "assign" && value.target.kind === "property") {
+            // A PBR layer's field a tracked material re-uploads at once.
+            const layer = unview(value.target.object);
+            const tracked =
+                layer.kind === "property" &&
+                engineHandleKind(layer.object.type) === "material"
+                    ? PBR_TRACKED_LAYER_FIELDS[layer.name]
+                    : undefined;
+            const field = tracked?.fields[value.target.name];
+            if (!tracked || field === undefined || layer.kind !== "property")
+                return;
+            const material = boundValue(layer.object);
+            if (
+                !material ||
+                !trackedMaterials.get(material)?.has(tracked.setter)
+            )
+                refuse(
+                    value.node,
+                    "A PBR layer field written on a material without installPbrTracking after its layer's setter, whose UBO the pin re-uploads only at a later dirty mark, is not reached.",
+                );
+            storeSpellings.set(value.node, {
+                kind: "tracked-layer-field",
+                field,
+            });
+        }
     };
     /**
      * The shader plugins a `loadSplat` call's third argument lists, an
@@ -5019,6 +5318,49 @@ export function engineReach(
                 },
                 fail,
             );
+        });
+    };
+    /**
+     * A layer's or a system's options (`createSprite2DLayer`,
+     * `createFacingBillboardSystem`, the options its last argument): with
+     * no custom shader, prepared whole over the plain program; with one, a
+     * local holding a descriptor of the family, the creation spelled with
+     * the descriptor's fields read off the value the run holds.
+     */
+    const customShaderOption = (
+        call: IrExpression,
+        name: string,
+        family: "sprite" | "billboard",
+        options: IrExpression,
+        built: {
+            readonly cpp: (descriptor: string | undefined) => string;
+            readonly customShader?: IrExpression;
+        },
+    ): void => {
+        const shader = built.customShader;
+        if (!shader) {
+            prepared.set(options, built.cpp(undefined));
+            sceneManifest.recordPlainSpriteProgram(family);
+            return;
+        }
+        const held = unview(shader);
+        const descriptor = held.kind === "local" ? expression(held) : undefined;
+        if (
+            descriptor?.kind !== "sprite-custom-shader" ||
+            descriptor.family !== family
+        )
+            return refuse(shader.node, spriteCustomShaderOptionRefusal(family));
+        const operation = engineOperation(name);
+        if (!operation) return refuseUnknownOperation(name, call);
+        preparedCalls.set(call, (engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            const value =
+                at(1).field?.("customShader")?.cpp ??
+                refuse(
+                    shader.node,
+                    `${name}'s customShader has no spelling here.`,
+                );
+            return operation.spell(engine, [at(0).cpp, built.cpp(value)]);
         });
     };
     /** `xs.push(v)` on a local, one value pushed: the local and the value. */
@@ -5105,6 +5447,124 @@ export function engineReach(
             ? first
             : undefined;
     };
+    /** `map.<method>(...)` on a local (`Map.prototype.set`, `get`, `has`), its arguments none spread. */
+    const mapCall = (
+        value: IrExpression,
+        method: "set" | "get" | "has",
+    ):
+        | {
+              readonly local: IrLocal;
+              readonly key: IrExpression;
+              readonly value?: IrExpression;
+          }
+        | undefined => {
+        if (
+            value.kind !== "call" ||
+            value.callee.kind !== "intrinsic" ||
+            value.callee.name !== `Map.prototype.${method}` ||
+            value.arguments.length !== (method === "set" ? 2 : 1) ||
+            value.arguments.some((each) => each.spread)
+        )
+            return undefined;
+        const receiver = value.callee.receiver && unview(value.callee.receiver);
+        const [key, stored] = value.arguments;
+        return receiver?.kind === "local" && key
+            ? {
+                  local: receiver.local,
+                  key: key.value,
+                  ...(stored ? { value: stored.value } : {}),
+              }
+            : undefined;
+    };
+    /** What each set site stored, under the key generation knew, on every walk that reached it. */
+    const mapSetValues = new Map<
+        IrExpression,
+        {
+            readonly key: GenerationValue | typeof UNKNOWN_AT_GENERATION;
+            readonly value: Reached | undefined;
+        }[]
+    >();
+    const mapSiteMemo = new Map<IrLocal, readonly IrExpression[] | undefined>();
+    /**
+     * A local a `new Map()` declares that only sets change: its set sites,
+     * where every use of it is a set, a get or a has, and nothing stores
+     * through it. Any other use (an alias, an argument, a delete, a clear,
+     * an iteration) may change or read it otherwise.
+     */
+    const mapSites = (local: IrLocal): readonly IrExpression[] | undefined => {
+        if (mapSiteMemo.has(local)) return mapSiteMemo.get(local);
+        const initializer = localInitializer(local);
+        const created = initializer && unview(initializer);
+        let sites: IrExpression[] | undefined;
+        if (
+            !local.reassigned &&
+            created?.kind === "new-intrinsic" &&
+            created.name === "Map" &&
+            created.arguments.length === 0
+        ) {
+            const found: IrExpression[] = [];
+            let reads = 0;
+            let allowed = 0;
+            for (const fn of program.functions)
+                walkFunction(fn, (each) => {
+                    if (each.kind === "local" && each.local === local) reads++;
+                    if (mapCall(each, "set")?.local === local) {
+                        found.push(each);
+                        allowed++;
+                    } else if (
+                        mapCall(each, "get")?.local === local ||
+                        mapCall(each, "has")?.local === local
+                    )
+                        allowed++;
+                });
+            if (!storedThrough().has(local) && reads === allowed) sites = found;
+        }
+        mapSiteMemo.set(local, sites);
+        return sites;
+    };
+    /**
+     * `map.get(key)` on a set-only map (`mapSites`), its key one generation
+     * knows: the one value the sets of that key gave, once every set site
+     * was reached, each under a key generation knew; undefined otherwise.
+     */
+    const mappedValueOf = (call: IrExpression): Reached | undefined => {
+        const get = mapCall(call, "get");
+        const sites = get && mapSites(get.local);
+        const key = get && generationValue(get.key);
+        if (!sites || !mapKey(key)) return undefined;
+        const sets = sites.map((site) => mapSetValues.get(site));
+        if (sets.some((each) => !each || each.length === 0)) return undefined;
+        const all = sets.flatMap((each) => each!);
+        if (all.some((each) => !mapKey(each.key))) return undefined;
+        const values = all.flatMap((each) =>
+            each.key === key ? [each.value] : [],
+        );
+        const [first] = values;
+        return first && values.every((value) => value === first)
+            ? first
+            : undefined;
+    };
+    /** A key generation knows that `===` compares as a Map does (SameValueZero): a primitive, not NaN. */
+    const mapKey = (
+        key: GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined,
+    ): boolean =>
+        key !== UNKNOWN_AT_GENERATION &&
+        (key === null ||
+            key === undefined ||
+            typeof key === "string" ||
+            typeof key === "boolean" ||
+            (typeof key === "number" && !Number.isNaN(key)));
+    /** Records what a set stored, under the key generation knows on this walk. */
+    const recordMapSet = (
+        call: IrExpression,
+        value: Reached | undefined,
+    ): void => {
+        const set = mapCall(call, "set");
+        if (!set) return;
+        const values = mapSetValues.get(call) ?? [];
+        values.push({ key: generationValue(set.key), value });
+        mapSetValues.set(call, values);
+    };
     /** What the reach knows of an element of what it reached, at a run-time index. */
     const elementOf = (owner: Reached | undefined): Reached | undefined =>
         owner?.kind === "runtime-meshes"
@@ -5161,6 +5621,20 @@ export function engineReach(
                     values.push(expression(pushed.value));
                     pushedValues.set(value, values);
                     return undefined;
+                }
+                // A set-only map's set, get and has (`mappedValueOf`).
+                const set = name === undefined && mapCall(value, "set");
+                if (set && set.value) {
+                    expression(set.key);
+                    recordMapSet(value, expression(set.value));
+                    return undefined;
+                }
+                const read =
+                    name === undefined &&
+                    (mapCall(value, "get") ?? mapCall(value, "has"));
+                if (read) {
+                    expression(read.key);
+                    return mappedValueOf(value);
                 }
                 if (name === undefined) {
                     // \`Promise.all([...])\` a realm program keeps: its
@@ -5749,9 +6223,10 @@ export function engineReach(
         return true;
     };
     /**
-     * Whether a loop body stores a mesh's material whose value reads the
-     * loop's local, or a local the current path holds at a value, through
-     * the initializers of the locals it reads.
+     * Whether a loop body stores a mesh's material whose value, or sets a
+     * map (`mappedValueOf`) at a key that, reads the loop's local, or a
+     * local the current path holds at a value, through the initializers of
+     * the locals it reads.
      */
     const choosesMaterialBy = (
         loop: IrStatement & { kind: "for-of" },
@@ -5773,12 +6248,14 @@ export function engineReach(
         };
         let chooses = false;
         walker((value) => {
+            const key = mapCall(value, "set")?.key;
             if (
-                value.kind === "assign" &&
-                value.target.kind === "property" &&
-                value.target.name === "material" &&
-                pinnedHandleKind(value.target.object.type) === "mesh" &&
-                reads(value.value, new Set())
+                (value.kind === "assign" &&
+                    value.target.kind === "property" &&
+                    value.target.name === "material" &&
+                    pinnedHandleKind(value.target.object.type) === "mesh" &&
+                    reads(value.value, new Set())) ||
+                (key && reads(key, new Set()))
             )
                 chooses = true;
         }).block(loop.body);
@@ -6354,6 +6831,7 @@ export function engineReach(
                 runtimeValue(read.then),
                 runtimeValue(read.otherwise),
             );
+        if (mapCall(read, "get")) return mappedValueOf(read);
         const called = programCallee(read);
         if (called && engineFunctions.running.has(called))
             return runtimeReturn(called);
@@ -6371,7 +6849,7 @@ export function engineReach(
         const visit = (value: IrExpression): void => {
             if (writesCameraType(value)) unorderedCameraWrite(value.node);
             reachMemberFeature(value);
-            if (pushCall(value)) pushes.push(value);
+            if (pushCall(value) || mapCall(value, "set")) pushes.push(value);
             const name = engineCallName(value);
             const fn = programCallee(value);
             if (name !== undefined) calls.push({ name, call: value });
@@ -6422,8 +6900,14 @@ export function engineReach(
                 else if (name !== undefined) constructAt(name, call);
             });
         }
-        // A push records what the run gives it (`pushedElementOf`).
+        // A push or a map's set records what the run gives it
+        // (`pushedElementOf`, `mappedValueOf`).
         for (const push of pushes) {
+            const set = mapCall(push, "set");
+            if (set) {
+                recordMapSet(push, runtimeValue(set.value));
+                continue;
+            }
             const pushed = pushCall(push);
             const values = pushedValues.get(push) ?? [];
             values.push(pushed && runtimeValue(pushed.value));
@@ -6889,15 +7373,17 @@ export function engineReach(
 
 /**
  * `createSprite2DLayer`'s options struct from options generation knows,
- * over the pin's defaults; a blend mode, a custom shader or a view refuses.
+ * over the pin's defaults, its custom shader the descriptor value spelled
+ * where the run holds it (`spriteCustomShaderFields`); a view refuses.
  */
 function sprite2DLayerOptions(value: IrExpression): {
-    readonly cpp: string;
+    readonly cpp: (descriptor: string | undefined) => string;
     readonly depth: string;
+    readonly customShader?: IrExpression;
 } {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
-    const { known, blend } = spriteFactoryOptions(
+    const { known, blend, customShader } = spriteFactoryOptions(
         value,
         "createSprite2DLayer",
         "sprite",
@@ -6929,26 +7415,33 @@ function sprite2DLayerOptions(value: IrExpression): {
     const depth = known.depth ?? defaults.depth;
     if (typeof depth !== "string")
         return fail("createSprite2DLayer's depth takes a string.");
-    const cpp = sprite2DLayerOptionsCpp({
-        ...number("capacity", "double"),
-        blend:
-            blend ?? pinnedDefaultBlendCpp("sprite", defaults.blendMode, fail),
-        ...number("opacity", "float"),
-        ...(typeof visible === "boolean" ? { visible: String(visible) } : {}),
-        ...number("order", "float"),
-        depth: tableEntry(
-            { fail: (_node, message) => fail(message) },
-            spriteDepthMode,
-            depth,
-            site,
-        ),
-        ...number("layerZ", "double"),
-        ...(pivot ? { pivot: pivot.map(doubleLiteral) } : {}),
-        program: "0u",
-        textures: "{}",
-        textureNames: "{}",
-    });
-    return { cpp, depth };
+    const blendCpp =
+        blend ?? pinnedDefaultBlendCpp("sprite", defaults.blendMode, fail);
+    const depthCpp = tableEntry(
+        { fail: (_node, message) => fail(message) },
+        spriteDepthMode,
+        depth,
+        site,
+    );
+    const cpp = (descriptor: string | undefined) =>
+        sprite2DLayerOptionsCpp({
+            ...number("capacity", "double"),
+            blend: blendCpp,
+            ...number("opacity", "float"),
+            ...(typeof visible === "boolean"
+                ? { visible: String(visible) }
+                : {}),
+            ...number("order", "float"),
+            depth: depthCpp,
+            ...number("layerZ", "double"),
+            ...(pivot ? { pivot: pivot.map(doubleLiteral) } : {}),
+            ...spriteCustomShaderFields(descriptor),
+        });
+    return {
+        cpp,
+        depth,
+        ...(customShader === undefined ? {} : { customShader }),
+    };
 }
 
 /**
@@ -6966,6 +7459,7 @@ function spriteFactoryOptions(
     known: Record<string, GenerationValue>;
     blend?: string;
     feature?: Feature;
+    customShader?: IrExpression;
 } {
     const site = value.node;
     const object = unview(value);
@@ -6977,10 +7471,16 @@ function spriteFactoryOptions(
     const fail = (message: string): never => refuse(site, message);
     let blend: string | undefined;
     let feature: Feature | undefined;
+    let customShader: IrExpression | undefined;
     const known: Record<string, GenerationValue> = {};
     for (const [index, field] of object.layout.fields.entries()) {
         const part = object.fields[index];
         if (!part) continue;
+        // A descriptor value the run holds (`spriteCustomShaderFields`).
+        if (field.name === "customShader") {
+            customShader = part;
+            continue;
+        }
         if (field.name === "blendMode") {
             const name = engineConstantName(part);
             if (name === undefined)
@@ -7005,21 +7505,27 @@ function spriteFactoryOptions(
         known,
         ...(blend === undefined ? {} : { blend }),
         ...(feature === undefined ? {} : { feature }),
+        ...(customShader === undefined ? {} : { customShader }),
     };
 }
 
 /**
  * A billboard system factory's options struct from options generation
- * knows, over the pin's defaults, and the feature its blend mode reaches;
- * a custom shader refuses.
+ * knows, over the pin's defaults, its custom shader the descriptor value
+ * spelled where the run holds it (`spriteCustomShaderFields`), and the
+ * feature its blend mode reaches.
  */
 function billboardSystemOptions(
     value: IrExpression,
     operation: string,
-): { readonly cpp: string; readonly feature?: Feature } {
+): {
+    readonly cpp: (descriptor: string | undefined) => string;
+    readonly feature?: Feature;
+    readonly customShader?: IrExpression;
+} {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
-    const { known, blend, feature } = spriteFactoryOptions(
+    const { known, blend, feature, customShader } = spriteFactoryOptions(
         value,
         operation,
         "billboard",
@@ -7035,24 +7541,30 @@ function billboardSystemOptions(
     const visible = known.visible;
     if (visible !== undefined && typeof visible !== "boolean")
         fail(`${operation}'s visible takes a boolean.`);
-    const cpp = billboardSystemOptionsCpp({
-        ...number("capacity"),
-        blend:
-            blend ??
-            pinnedDefaultBlendCpp(
-                "billboard",
-                billboardSystemDefaults().blendMode,
-                fail,
-            ),
-        ...number("opacity"),
-        ...(typeof visible === "boolean" ? { visible: String(visible) } : {}),
-        ...number("order"),
-        ...number("alphaCutoff"),
-        program: "0u",
-        textures: "{}",
-        textureNames: "{}",
-    });
-    return feature === undefined ? { cpp } : { cpp, feature };
+    const blendCpp =
+        blend ??
+        pinnedDefaultBlendCpp(
+            "billboard",
+            billboardSystemDefaults().blendMode,
+            fail,
+        );
+    const cpp = (descriptor: string | undefined) =>
+        billboardSystemOptionsCpp({
+            ...number("capacity"),
+            blend: blendCpp,
+            ...number("opacity"),
+            ...(typeof visible === "boolean"
+                ? { visible: String(visible) }
+                : {}),
+            ...number("order"),
+            ...number("alphaCutoff"),
+            ...spriteCustomShaderFields(descriptor),
+        });
+    return {
+        cpp,
+        ...(feature === undefined ? {} : { feature }),
+        ...(customShader === undefined ? {} : { customShader }),
+    };
 }
 
 /**
@@ -9013,6 +9525,7 @@ const RECORDED_STORES: readonly string[] = [
     "toneMappingEnabled",
     "toneMapping",
     "receiveShadows",
+    "morphTargets",
     "id",
     "includedOnlyMeshIds",
     ...MATERIAL_COMPOSITION_STORES,

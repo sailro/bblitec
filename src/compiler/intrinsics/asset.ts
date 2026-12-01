@@ -605,17 +605,31 @@ function fetchedGltfSource(
             "loadGltf raw data must come from one packaged fetch URL.",
         );
     }
-    const external = externalGltfResourceUri(
-        readAssetBytesSync(source, context.options.fileName),
-    );
+    const external = rawGltfExternalResource(source, context.options.fileName);
     if (external !== undefined) {
-        context.fail(
-            expression,
-            `loadGltf raw data has no base URL to resolve '${external}'; ` +
-                "the asset must be a GLB or use data: URIs.",
-        );
+        context.fail(expression, rawGltfDataRefusal(external));
     }
     return source;
+}
+
+/**
+ * The first external resource the packaged glTF `source` references, which
+ * the pin cannot resolve where it parses the file as raw data, with no base
+ * URL (`loadGltf(engine, bytes)`); undefined for a self-contained one.
+ */
+export function rawGltfExternalResource(
+    source: string,
+    entryFileName: string,
+): string | undefined {
+    return externalGltfResourceUri(readAssetBytesSync(source, entryFileName));
+}
+
+/** The refusal of fetched glTF bytes referencing `external` (`rawGltfExternalResource`). */
+export function rawGltfDataRefusal(external: string): string {
+    return (
+        `loadGltf raw data has no base URL to resolve '${external}'; ` +
+        "the asset must be a GLB or use data: URIs."
+    );
 }
 
 /**
@@ -820,8 +834,9 @@ export function compileGeneratedGltfLoad(
     engine: Value,
     document: string,
 ): Value {
-    const external = externalGltfResourceUri(
-        readAssetBytesSync(document, context.options.fileName),
+    const external = rawGltfExternalResource(
+        document,
+        context.options.fileName,
     );
     if (external !== undefined) {
         context.fail(

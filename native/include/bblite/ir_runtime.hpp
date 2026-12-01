@@ -2564,6 +2564,19 @@ template <typename Numbers> [[nodiscard]] Value typed_copy(const Numbers& number
     return detail::make_typed_object(detail::TypedClass<T>::table, std::move(typed));
 }
 
+/**
+ * A pinned mesh-data factory's result (`createSphereData`): a fresh object
+ * of its streams as typed arrays and its counts, in the pin's order.
+ */
+template <typename Data> [[nodiscard]] Value mesh_data_value(const Data& data) {
+    static const Shape& shape = Shape::literal(
+        {"positions", "normals", "uvs", "indices", "vertexCount", "indexCount"});
+    return make_object(shape, {typed_copy(data.positions), typed_copy(data.normals),
+                               typed_copy(data.uvs), typed_copy(data.indices),
+                               Value(static_cast<double>(data.vertex_count)),
+                               Value(static_cast<double>(data.index_count))});
+}
+
 [[nodiscard]] inline TypedNumbers& typed_numbers(const Value& value, const char* method) {
     return detail::receiver_of<TypedArrayState>(value, method).numbers;
 }

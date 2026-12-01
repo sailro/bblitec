@@ -905,6 +905,7 @@ class ProgramEmitter {
         expression: IrExpression,
         scope: Scope,
         bindings?: EngineBinding[],
+        bindEffects = false,
     ): EngineOperand {
         const object = unview(expression);
         const spell = () => this.spell(expression, scope).cpp;
@@ -916,7 +917,12 @@ class ProgramEmitter {
                 expression,
                 elements: () =>
                     object.elements.map((element) =>
-                        this.engineOperand(element.value, scope, bindings),
+                        this.engineOperand(
+                            element.value,
+                            scope,
+                            bindings,
+                            bindEffects,
+                        ),
                     ),
             };
         const fields = objectFields(object);
@@ -928,15 +934,34 @@ class ProgramEmitter {
                 expression,
                 field: (name: string) => {
                     const value = fields.get(name);
-                    return value && this.engineOperand(value, scope, bindings);
+                    return (
+                        value &&
+                        this.engineOperand(value, scope, bindings, bindEffects)
+                    );
                 },
             };
         }
         // Spelled once, where engine emission spells the operand: one it reads
-        // only at generation (a pinned constant's name) refuses nothing.
+        // only at generation (a pinned constant's name) refuses nothing. With
+        // `bindEffects`, one that runs code is bound before the call, in
+        // source order with the tuples read lane by lane (`engineCall`).
         let spelledOnce: Spelled | undefined;
-        const spelledValue = (): Spelled =>
-            (spelledOnce ??= this.spell(expression, scope));
+        const spelledValue = (): Spelled => {
+            if (spelledOnce) return spelledOnce;
+            const spelled = this.spell(expression, scope);
+            if (
+                !bindEffects ||
+                !bindings ||
+                !hasEffects(expression, this.accessorsDefined)
+            )
+                return (spelledOnce = spelled);
+            const held = this.temporary();
+            bindings.push({
+                expression,
+                statements: [`const auto ${held} = ${spelled.cpp};`],
+            });
+            return (spelledOnce = { ...spelled, cpp: held });
+        };
         const handle = this.engineTypeOf(expression);
         // A render texture a task publishes, read where a slot takes it.
         const renderTexture = (): string | undefined => {
@@ -1116,13 +1141,15 @@ class ProgramEmitter {
      * or, held in a dynamic place, the one its type names (storage's
      * `engineHandleKind`), which a read unboxes checked: a type assertion's
      * (`scene.camera as FreeCamera`, where the read's own type is a union),
-     * else the type under it.
+     * else the type under it. A view of another type (`mesh as { material?:
+     * unknown }`) keeps the engine object its operand holds.
      */
     private engineTypeOf(
         expression: IrExpression,
     ): EngineObjectKind | undefined {
         return (
             handleOf(held(this.storage.representation(expression))) ??
+            handleOf(held(this.storage.representation(unview(expression)))) ??
             engineHandleKind(expression.type) ??
             engineHandleKind(unview(expression).type)
         );
@@ -1180,46 +1207,68 @@ class ProgramEmitter {
         scope: Scope,
     ): Spelled {
         const node = expression.node;
-        const bindings: EngineBinding[] = [];
-        const args = expression.arguments.map((argument) => {
-            if (argument.spread)
-                refuseEngine(
-                    argument.value.node,
-                    "A spread argument of an engine operation is not spelled.",
+        // The arguments spelled; with `bindEffects`, the parts that run code
+        // bound beside the tuples read lane by lane.
+        const spelledCall = (bindEffects: boolean) => {
+            const bindings: EngineBinding[] = [];
+            const args = expression.arguments.map((argument) => {
+                if (argument.spread)
+                    refuseEngine(
+                        argument.value.node,
+                        "A spread argument of an engine operation is not spelled.",
+                    );
+                return this.engineOperand(
+                    argument.value,
+                    scope,
+                    bindings,
+                    bindEffects,
                 );
-            return this.engineOperand(argument.value, scope, bindings);
-        });
-        const call = this.engine(node, scope).call(
-            name,
-            args,
-            node,
-            expression,
-        );
-        if (!call)
-            return refuseEngine(
+            });
+            const call = this.engine(node, scope).call(
+                name,
+                args,
                 node,
-                `The engine operation ${name} is not spelled yet.`,
+                expression,
             );
+            if (!call)
+                return refuseEngine(
+                    node,
+                    `The engine operation ${name} is not spelled yet.`,
+                );
+            return { call, bindings };
+        };
+        // What the first spelling allocates, dropped where the call is spelled again.
+        const caches = this.caches.length;
+        const temporaries = this.temporaries;
+        let { call, bindings } = spelledCall(false);
         if (bindings.length === 0) return this.engineResult(call, "void", node);
         // The tuples read lane by lane run first, in source order: any other
-        // argument part that runs code would run after them.
-        const bound = new Set(bindings.map((binding) => binding.expression));
-        const runsCodeOutside = (value: IrExpression): boolean => {
-            if (bound.has(value)) return false;
-            const read = unview(value);
-            if (read.kind === "object")
-                return read.fields.some(runsCodeOutside);
-            if (read.kind === "array")
-                return read.elements.some((element) =>
-                    runsCodeOutside(element.value),
-                );
-            return hasEffects(value, this.accessorsDefined);
-        };
-        if (
-            expression.arguments.some((argument) =>
+        // argument part that runs code is bound with them, in source order,
+        // where the spelling allows (`bindEffects`); else it would run
+        // after them.
+        const outside = (current: readonly EngineBinding[]) => {
+            const bound = new Set(current.map((binding) => binding.expression));
+            const runsCodeOutside = (value: IrExpression): boolean => {
+                if (bound.has(value)) return false;
+                const read = unview(value);
+                if (read.kind === "object")
+                    return read.fields.some(runsCodeOutside);
+                if (read.kind === "array")
+                    return read.elements.some((element) =>
+                        runsCodeOutside(element.value),
+                    );
+                return hasEffects(value, this.accessorsDefined);
+            };
+            return expression.arguments.some((argument) =>
                 runsCodeOutside(argument.value),
-            )
-        )
+            );
+        };
+        if (outside(bindings)) {
+            this.caches.length = caches;
+            this.temporaries = temporaries;
+            ({ call, bindings } = spelledCall(true));
+        }
+        if (outside(bindings))
             refuseEngine(
                 node,
                 "An engine operation reading a tuple lane by lane beside arguments that run code is not spelled yet.",
@@ -1331,14 +1380,12 @@ class ProgramEmitter {
         value: IrExpression,
         scope: Scope,
     ): readonly string[] | undefined {
-        if (
-            value.kind !== "assign" ||
-            value.target.kind !== "property" ||
-            value.target.object.kind !== "property" ||
-            !this.engineTypeOf(value.target.object.object)
-        )
+        if (value.kind !== "assign" || value.target.kind !== "property")
             return undefined;
-        const vector = value.target.object;
+        // Through a view of the member (`material._anisotropy!.intensity`).
+        const vector = unview(value.target.object);
+        if (vector.kind !== "property" || !this.engineTypeOf(vector.object))
+            return undefined;
         return this.engine(value.node, scope).vectorComponentWrite(
             this.engineOperand(vector.object, scope),
             vector.name,

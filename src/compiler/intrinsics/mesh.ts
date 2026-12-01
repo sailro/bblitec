@@ -3,6 +3,7 @@ import {
     ENGINE_OPERATIONS,
     GROUND_HEIGHT_MAP_OPTIONS,
     retainedMeshFromDataCpp,
+    SET_PARENT,
     GROUND_OPTIONS,
     isSubtreeNodeKind,
     SPHERE_OPTIONS,
@@ -1228,13 +1229,14 @@ function compileSetParent(
         if (parent.kind !== "json-null") {
             context.expectSameEngine(child, parent, call);
         }
-        context.reachFeature("mesh:parenting", call);
+        context.reachFeature(SET_PARENT.feature, call);
         return {
             kind: "void",
-            cpp:
-                `bbl::reparent_transform_node(` +
-                `${context.requireEngine(child, call)}, ${child.cpp}, ` +
-                `${parent.kind === "json-null" ? `${handleCppType("transform-node")}{}` : parent.cpp})`,
+            cpp: SET_PARENT.transformNode(
+                context.requireEngine(child, call),
+                child.cpp,
+                parent.kind === "json-null" ? undefined : parent.cpp,
+            ),
         };
     }
     if (
@@ -1256,7 +1258,7 @@ function compileSetParent(
     if (parent.kind !== "json-null") {
         context.expectSameEngine(child, parent, call);
     }
-    context.reachFeature("mesh:parenting", call);
+    context.reachFeature(SET_PARENT.feature, call);
     if (child.kind === "asset-root") {
         context.assetRegistry.markAssetRootReparented(
             child,
@@ -1272,10 +1274,11 @@ function compileSetParent(
     }
     return {
         kind: "void",
-        cpp:
-            `bbl::set_mesh_parent(` +
-            `${context.requireEngine(child, call)}, ${child.cpp}, ` +
-            `${parent.kind === "json-null" ? `${handleCppType("mesh")}{}` : parent.cpp})`,
+        cpp: SET_PARENT.mesh(
+            context.requireEngine(child, call),
+            child.cpp,
+            parent.kind === "json-null" ? undefined : parent.cpp,
+        ),
     };
 }
 
