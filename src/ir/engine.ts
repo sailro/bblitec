@@ -9,7 +9,8 @@ import {
     moduleRelativeAssetHelper,
 } from "../compiler/module-relative-assets.js";
 import { definesAccessors, hasEffects } from "./effects.js";
-import { splitShaderMaterialCases } from "./case-split.js";
+import { splitCreationCases } from "./case-split.js";
+import { PURE_STRING_METHODS } from "./string-methods.js";
 import {
     isEffectFunction,
     passedArgument,
@@ -200,7 +201,7 @@ export function engineStage(
     foldQueries(program);
     pruneSettledBranches(program);
     flattenLiteralSpreads(program);
-    splitShaderMaterialCases(program, checker);
+    splitCreationCases(program, checker);
     const generationOnly = nodeBlockLoaderFunctions(program);
     const realm = program.functions.some(
         (fn) => fn.async && !generationOnly.has(fn),
@@ -1242,6 +1243,18 @@ function knownMethodCall(
             if (name === "toExponential") return receiver.toExponential(first);
             if (name === "toPrecision") return receiver.toPrecision(first);
         }
+        const pure = PURE_STRING_METHODS.get(name);
+        if (typeof receiver === "string" && pure) {
+            const primitives = values.filter(
+                (value) =>
+                    typeof value === "string" ||
+                    typeof value === "number" ||
+                    typeof value === "boolean",
+            );
+            return primitives.length === values.length
+                ? pure(receiver, primitives)
+                : UNKNOWN_AT_GENERATION;
+        }
         if (
             typeof receiver === "string" &&
             values.length === 2 &&
@@ -1673,12 +1686,59 @@ export function objectField(
     expression: IrExpression,
     name: string,
 ): IrExpression | undefined {
+    return objectFields(expression)?.get(name);
+}
+
+/**
+ * An object literal's fields by name: a plain literal's, or the data
+ * members of a literal of data members alone (`object-members`, a case
+ * split's resolved spreads), the last setting a name winning; undefined
+ * for another value.
+ */
+export function objectFields(
+    expression: IrExpression,
+): ReadonlyMap<string, IrExpression> | undefined {
     const object = unview(expression);
-    if (object.kind !== "object") return undefined;
-    const index = object.layout.fields.findIndex(
-        (field) => field.name === name,
-    );
-    return object.fields[index];
+    if (object.kind === "object")
+        return new Map(
+            object.layout.fields.map((field, index) => [
+                field.name,
+                object.fields[index]!,
+            ]),
+        );
+    if (
+        object.kind !== "object-members" ||
+        object.members.some((member) => member.kind !== "field")
+    )
+        return undefined;
+    const fields = new Map<string, IrExpression>();
+    for (const member of object.members)
+        if (member.kind === "field")
+            fields.set(object.layout.fields[member.field]!.name, member.value);
+    return fields;
+}
+
+/**
+ * The values a `for...of` takes where generation knows them: the array
+ * literal a local was declared with, which no read changes
+ * (`unchangedLocal`) and no store reaches through (`storedThrough`,
+ * `localsStoredThrough`), nor through the loop's local.
+ */
+export function knownLoopElements(
+    loop: IrStatement & { kind: "for-of" },
+    storedThrough: ReadonlySet<IrLocal>,
+): readonly GenerationValue[] | undefined {
+    const read = unview(loop.iterable);
+    if (
+        read.kind !== "local" ||
+        !unchangedLocal(read.local) ||
+        storedThrough.has(read.local) ||
+        storedThrough.has(loop.local)
+    )
+        return undefined;
+    const initializer = localInitializer(read.local);
+    const value = initializer && generationValue(initializer);
+    return isGenerationList(value) ? value : undefined;
 }
 
 /**

@@ -5444,3 +5444,73 @@ await startEngine(engine);
         /A host page's loader module or startup scripts are not lowered by the IR pipeline yet\./,
     );
 });
+
+test("splits a creation whose props generation knows per element of a loop over known rows", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createPbrMaterial, createPlane, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const ROWS = [
+    { name: "plain", y: 0, color: [0.1, 0.2, 0.3] },
+    { name: "opaque", y: 1, color: [0.4, 0.5, 0.6] },
+] as const;
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+for (const row of ROWS) {
+    const material = createPbrMaterial({
+        baseColorFactor: [...row.color, 1],
+        metallicFactor: 0,
+        ...(row.name.startsWith("opaque") ? { alphaBlend: false } : {}),
+    });
+    const mesh = createPlane(engine, { width: 1, height: 1 });
+    mesh.position.set(0, row.y, 0);
+    mesh.material = material;
+    addToScene(scene, mesh);
+}
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "rows.ts" },
+    );
+    const selected = cpp
+        .split("\n")
+        .find((line) => line.includes("l4_material = "));
+    assert.ok(selected, cpp);
+    // One creation per row, selected by the row's name at run time.
+    assert.ok(
+        selected.includes(
+            '(bbl::ir::get(l3_row, "name", cache_0) == bbl::ir::box(std::string("plain"))) ? bbl::create_pbr_material(',
+        ),
+        selected,
+    );
+    assert.equal(selected.split("bbl::create_pbr_material(").length - 1, 2);
+    assert.ok(selected.includes("bbl::Color4{0.1f, 0.2f, 0.3f, 1.0f}"), selected);
+    assert.ok(selected.includes("bbl::Color4{0.4f, 0.5f, 0.6f, 1.0f}"), selected);
+});
+
+test("splits a creation whose props generation knows per call of its function", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createPbrMaterial, createPlane, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function panel(engine: EngineContext, scene: SceneContext, roughness: number): void {
+    const mesh = createPlane(engine, { width: 1, height: 1 });
+    mesh.material = createPbrMaterial({ roughnessFactor: roughness });
+    addToScene(scene, mesh);
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+panel(engine, scene, 0.25);
+panel(engine, scene, 0.75);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "calls.ts" },
+    );
+    const selected = cpp
+        .split("\n")
+        .find(
+            (line) =>
+                line.includes("== 0.25") &&
+                line.includes("bbl::create_pbr_material("),
+        );
+    assert.ok(selected, cpp);
+    assert.equal(selected.split("bbl::create_pbr_material(").length - 1, 2);
+});
