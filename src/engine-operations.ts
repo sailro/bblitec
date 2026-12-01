@@ -4626,7 +4626,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     setStandardLightmapTexture: {
         features: ["material:standard-lightmap"],
-        parameters: [handle("material"), { kind: "prepared" }],
+        parameters: [handle("material"), { kind: "prepared", anywhere: true }],
         required: 2,
         spell: (engine, [material, texture]) =>
             `bbl::set_standard_lightmap_texture(${engine}, ${material}, ${texture})`,

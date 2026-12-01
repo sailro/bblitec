@@ -4030,9 +4030,10 @@ export function engineReach(
                 generated.add(call);
                 return undefined;
             // A Standard lightmap, bound ahead of registration: a texture the
-            // reach knows loaded from a file, or null.
+            // reach knows loaded from a file, or null; out of run order, only
+            // where it runs in place (a loop run order reaches).
             case "setStandardLightmapTexture": {
-                if (atRunTime || registered || started)
+                if ((atRunTime && !runsInPlace(call)) || registered || started)
                     return refuse(call.node, STANDARD_LIGHTMAP_REFUSALS.order);
                 const texture = argument(call, 1);
                 const cleared = texture && generationValue(texture) === null;
@@ -6935,7 +6936,7 @@ export function engineReach(
             );
             return true;
         }
-        reachUnordered(loop.body);
+        inPlace(loop.body, () => reachUnordered(loop.body));
         return true;
     };
     /**
@@ -7180,7 +7181,9 @@ export function engineReach(
             // A loop run order reaches here runs here, once on this one path.
             if (each.kind === "for-of" && severalPaths === 0)
                 definiteLoops.add(each.local);
-            reachUnordered({ statements: [each] });
+            inPlace({ statements: [each] }, () =>
+                reachUnordered({ statements: [each] }),
+            );
         }
         return undefined;
     };
@@ -7584,6 +7587,30 @@ export function engineReach(
         const name = engineCallName(read);
         return name === undefined ? undefined : constructAt(name, read);
     };
+    /**
+     * The blocks the reach walks out of run order where they stand in it (a
+     * loop or a branch run order reaches): what runs in them directly, not
+     * in a function they call or create, runs there, before what follows
+     * (`runsInPlace`).
+     */
+    const inPlaceBlocks: IrBlock[] = [];
+    const inPlace = (block: IrBlock, walk: () => void): void => {
+        inPlaceBlocks.push(block);
+        try {
+            walk();
+        } finally {
+            inPlaceBlocks.pop();
+        }
+    };
+    /** Whether a call out of run order runs where an in-place block stands (`inPlaceBlocks`). */
+    const runsInPlace = (call: IrExpression): boolean =>
+        inPlaceBlocks.some((block) => {
+            let holds = false;
+            walker((expression) => {
+                if (expression === call) holds = true;
+            }).block(block);
+            return holds;
+        });
     /** Out of run order, once for every path: no path's values (`withoutPathValues`). */
     const reachUnordered = (at: IrExpression | IrBlock): void =>
         withoutPathValues(() => reachUnorderedOnce(at));

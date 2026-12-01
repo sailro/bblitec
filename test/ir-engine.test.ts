@@ -7326,3 +7326,39 @@ await startEngine(engine);
     );
     assert.match(cpp, /bbl::set_pbr_unlit\(/);
 });
+
+test("binds a lightmap in a loop that runs in place before registration, not in a callback", () => {
+    const source = (inLoop: string, inCallback: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, onBeforeRender, registerScene, setStandardLightmapTexture, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const lightmap = await loadTexture2D(engine, "https://example.com/lightmap.png");
+const count = Math.floor(Math.random() * 3) + 1;
+for (let i = 0; i < count; i++) {
+    const material = createStandardMaterial();
+    ${inLoop}
+    const box = createBox(engine, 1);
+    box.material = material;
+    addToScene(scene, box);
+}
+const late = createStandardMaterial();
+onBeforeRender(scene, () => {
+    ${inCallback}
+});
+await registerScene(scene);
+await startEngine(engine);
+`;
+    const { cpp } = compileIrSource(
+        source("setStandardLightmapTexture(material, lightmap);", ""),
+        { fileName: "lightmap-loop.ts" },
+    );
+    assert.match(cpp, /bbl::set_standard_lightmap_texture\(/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("", "setStandardLightmapTexture(late, lightmap);"),
+                { fileName: "lightmap-callback.ts" },
+            ),
+        /Standard lightmap texture binding requires setup before scene registration\./,
+    );
+});
