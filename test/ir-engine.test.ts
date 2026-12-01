@@ -2162,6 +2162,44 @@ main().catch(console.error);
     ]);
 });
 
+test("takes the pin's geometry block loader whole, and stores a transform node's lanes as the scene node it is", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createTransformNode, loadNodeBlockEmitterWithGeometry, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, blockLoader: loadNodeBlockEmitterWithGeometry });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    const holder = createTransformNode("holder");
+    holder.position.y = 1;
+    holder.rotation.z = -0.2;
+    holder.scaling.x += 0.5;
+    plane.parent = holder;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-pinned-loader.ts" },
+    );
+    // The pin's loader owns its registry fallback (`PINNED_GEOMETRY_BLOCK_LOADER`).
+    assert.equal(manifest.nodeMaterials?.[0]?.pinnedBlockLoader, "geometry");
+    assert.doesNotMatch(cpp, /loadNodeBlockEmitterWithGeometry/);
+    // A transform node's lane, whole or compound, through the scene node setter.
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_position_component\(\w+, bbl::SceneNodeHandle\(\w+_holder\), 1u, 1\.0\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_scaling_component\(\w+, bbl::SceneNodeHandle\(\w+_holder\), 0u, static_cast<float>\(\(static_cast<double>\(bbl::scene_node_scaling\(\w+, bbl::SceneNodeHandle\(\w+_holder\)\)\.x\) \+ 0\.5\)\)\);/,
+    );
+});
+
 /** A node-material scene whose graph is a compressed document a shared helper decodes, `use` reading its `json`. */
 const compressedGraphSource = (use: string): string =>
     `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
