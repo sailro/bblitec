@@ -84,6 +84,7 @@ import {
     type PositiveIntegerContext,
 } from "../option-helpers.js";
 import type {
+    CompileAsset,
     SceneMeshNamePredicate,
     ScenePbrLightmapManifest,
 } from "../types.js";
@@ -1784,6 +1785,21 @@ function compileSetShadowOnly(
     };
 }
 
+/**
+ * The container whose materials a setter on a loaded PBR material stamps:
+ * a material read off a loaded mesh has no scene-side record, its arm is
+ * composed from the document, so the fact is the container's, and
+ * `assetWholeMeshList` is the proof that the walk reaching this material
+ * reaches every one of them.
+ */
+export function walkedPbrContainer(
+    material: Pick<Value, "assetPbrMaterial" | "assetWholeMeshList">,
+): CompileAsset | undefined {
+    return material.assetPbrMaterial
+        ? material.assetWholeMeshList?.asset
+        : undefined;
+}
+
 function compileSetPbrUnlit(
     context: MaterialIntrinsicContext,
     call: ts.CallExpression,
@@ -1798,13 +1814,7 @@ function compileSetPbrUnlit(
     const tint = tintExpression
         ? requiredStaticColor3(context, tintExpression, PBR_UNLIT_TINT_REFUSAL)
         : undefined;
-    // A material read off a loaded mesh has no scene-side record to
-    // stamp: its unlit arm is composed from the document. The fact
-    // is the container's, and `assetWholeMeshList` is the proof that
-    // the walk reaching this material reaches every one of them.
-    const container = material.assetPbrMaterial
-        ? material.assetWholeMeshList?.asset
-        : undefined;
+    const container = walkedPbrContainer(material);
     if (container) {
         context.assetRegistry.recordAssetSceneUnlit(
             container,
