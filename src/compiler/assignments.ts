@@ -2769,7 +2769,7 @@ function emitCameraViewportAssignment(
             "A camera viewport is the pinned record { x, y, width, height }.",
         );
     }
-    const lanes = ["x", "y", "width", "height"].map((name) => {
+    const lanes = CAMERA_VIEWPORT_LANES.map((name) => {
         const member = context.objectProperty(literal, name);
         if (!member) {
             context.fail(
@@ -2777,22 +2777,11 @@ function emitCameraViewportAssignment(
                 `A camera viewport requires a numeric '${name}'.`,
             );
         }
-        // The agreement domain is checked, not assumed. `staticNumberValue`
-        // answers `undefined` for anything it cannot fold, so refusing only an
-        // out-of-range LITERAL would let `{ x: t, width: 1 - t }` through with
-        // no check at all and diverge silently outside the unit square. A lane
-        // this port cannot prove is inside it refuses too.
-        const fraction = staticNumberValue(context, member);
-        if (fraction === undefined || fraction < 0 || fraction > 1) {
-            context.fail(
-                member,
-                `A camera viewport '${name}' must be a generation-known fraction ` +
-                    "inside [0, 1]: the pinned render task multiplies the raw " +
-                    "fraction by the target extent where resolveCameraViewport " +
-                    "clamps it first, so the two agree only there -- and this port " +
-                    "emits the clamping one.",
-            );
-        }
+        const refusal = cameraViewportLaneRefusal(
+            name,
+            staticNumberValue(context, member),
+        );
+        if (refusal) context.fail(member, refusal);
         return context.compileNumber(member, "double");
     });
     // The write invalidates the camera's replayable program: a viewport
@@ -2808,9 +2797,13 @@ function emitCameraViewportAssignment(
     );
     context.emit({
         kind: "expression",
-        code:
-            `${recordAt(`${context.requireEngine(scene, expression)}.cameras`, `${scene.cpp}.camera`)}` +
-            `.viewport = bbl::NormalizedViewport{${lanes.join(", ")}};`,
+        code: cameraViewportStoreCpp(
+            recordAt(
+                `${context.requireEngine(scene, expression)}.cameras`,
+                `${scene.cpp}.camera`,
+            ),
+            lanes,
+        ),
     });
 }
 
@@ -3028,7 +3021,12 @@ import {
     emitDeterministicRandomInstall,
     type DeterministicRandomContext,
 } from "./deterministic-random.js";
-import { noteCameraRecordWrite } from "./intrinsics/camera.js";
+import {
+    CAMERA_VIEWPORT_LANES,
+    cameraViewportLaneRefusal,
+    cameraViewportStoreCpp,
+    noteCameraRecordWrite,
+} from "./intrinsics/camera.js";
 import {
     absentReceiverMessage,
     cameraRecordField,

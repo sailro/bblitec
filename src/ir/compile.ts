@@ -521,6 +521,11 @@ function engineProgram(
                 )
                     ? ["#include <bblite/ir_engine.hpp>"]
                     : []),
+                // The timing snapshot as the program's object
+                // (`bbl::ir::render_task_gpu_timings`).
+                ...(features.includes("engine:gpu-task-timing")
+                    ? ["#include <bblite/ir_gpu_task_timing.hpp>"]
+                    : []),
                 ...(lowered.facts.engine
                     ? [
                           "namespace bblscene {",

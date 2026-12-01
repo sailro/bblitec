@@ -68,6 +68,7 @@ import {
     engineCallName,
     generationValue,
     UNKNOWN_AT_GENERATION,
+    isDecodedDocument,
     isFrameYieldStatement,
     objectFields,
     unview,
@@ -3122,6 +3123,11 @@ class ProgramEmitter {
         const node = expression.node;
         switch (expression.kind) {
             case "constant":
+                if (isDecodedDocument(expression))
+                    return refuse(
+                        node,
+                        "A JSON document generation decoded is read at run time.",
+                    );
                 return this.constant(expression.value);
             case "local":
                 return {

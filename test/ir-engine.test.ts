@@ -10,6 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
 import { compileSource } from "../src/compiler.js";
@@ -2026,6 +2027,49 @@ main().catch(console.error);
     );
 });
 
+test("passes a node material the textures record a loading helper returns", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, loadTexture2D, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+import type { Texture2D } from "babylon-lite";
+async function loadTextures(engine: Parameters<typeof loadTexture2D>[0]): Promise<Record<string, Texture2D>> {
+    const [bump, albedo] = await Promise.all([
+        loadTexture2D(engine, "/textures/bump.png", { invertY: false }),
+        loadTexture2D(engine, "/textures/albedo.png", { invertY: false }),
+    ]);
+    return { Bump_texture: bump, Albedo_texture: albedo };
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const textures = await loadTextures(engine);
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, textures });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: "node-helper-textures.ts",
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    assert.deepEqual(manifest.nodeMaterials?.[0]?.textureNames, [
+        "Bump_texture",
+        "Albedo_texture",
+    ]);
+    for (const name of ["Bump_texture", "Albedo_texture"])
+        assert.match(
+            cpp,
+            new RegExp(
+                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::get\\(l\\d+_textures, "${name}"`,
+            ),
+        );
+});
+
 test("composes a node material's closed switch block loader, which no run spells", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
@@ -2060,6 +2104,145 @@ main().catch(console.error);
             module: "material/node/blocks/input-block.js",
         },
     ]);
+});
+
+/** A node-material scene whose graph is a compressed document a shared helper decodes, `use` reading its `json`. */
+const compressedGraphSource = (use: string): string =>
+    `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+const GRAPH = "${gzipSync(JSON.stringify({ blocks: [{ id: 1, inputs: [{ name: "a" }] }] })).toString("base64")}";
+async function decode<T>(encoded: string): Promise<T> {
+    const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return (await new Response(stream).json()) as T;
+}
+function restore<T extends Record<string, unknown>>(json: T): T {
+    const blocks = json.blocks;
+    if (!Array.isArray(blocks)) {
+        return json;
+    }
+    for (const block of blocks) {
+        if (!block || typeof block !== "object") {
+            continue;
+        }
+        const inputs = (block as { inputs?: unknown }).inputs;
+        if (!Array.isArray(inputs)) {
+            continue;
+        }
+        for (const input of inputs) {
+            if (!input || typeof input !== "object") {
+                continue;
+            }
+            const entry = input as { name?: unknown; inputName?: unknown };
+            if (entry.inputName === undefined && typeof entry.name === "string") {
+                entry.inputName = entry.name;
+            }
+        }
+    }
+    return json;
+}
+function graph(): Promise<Record<string, unknown>> {
+    return decode<Record<string, unknown>>(GRAPH).then(restore);
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const json = await graph();
+    ${use}
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+
+test("decodes a node material's compressed graph at generation, its decoder absorbed", () => {
+    const { cpp, manifest } = compileIrSource(compressedGraphSource(""), {
+        fileName: "node-compressed-graph.ts",
+    });
+    assert.doesNotMatch(cpp, /decode|restore|atob|GRAPH/);
+    const [material] = manifest.nodeMaterials ?? [];
+    assert.deepEqual(material?.kind === "literal" && material.graph, {
+        blocks: [{ id: 1, inputs: [{ name: "a", inputName: "a" }] }],
+    });
+});
+
+test("refuses a run-time read of a compressed graph generation decoded", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                compressedGraphSource("console.log(json.blocks);"),
+                { fileName: "node-compressed-graph-read.ts" },
+            ),
+        /A value generation consumed is read at run time/,
+    );
+});
+
+test("erases a store of an engine object's member its pinned type does not declare, which nothing reads", () => {
+    const source = (read: string) =>
+        `import { addToScene, createArcRotateCamera, createEngine, createGround, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createHemisphericLight([0, 1, 0], 1));
+    const ground = createGround(engine, { width: 6, height: 6 });
+    (ground as Mesh & { layerMask?: number }).layerMask = 1;
+    ${read}
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source(""), {
+        fileName: "mesh-expando.ts",
+    });
+    assert.doesNotMatch(cpp, /layerMask/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "console.log((ground as Mesh & { layerMask?: number }).layerMask);",
+                ),
+                { fileName: "mesh-expando-read.ts" },
+            ),
+        /layerMask/,
+    );
+});
+
+test("stores a camera's viewport as the entry compiler does, its lanes fractions generation knows", () => {
+    const source = (viewport: string) =>
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    scene.camera.viewport = ${viewport};
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source("{ x: 0.5, y: 0, width: 0.5, height: 1 }"),
+        { fileName: "camera-viewport.ts" },
+    );
+    assert.match(
+        cpp,
+        /\.viewport = bbl::NormalizedViewport\{0\.5, 0(?:\.0)?, 0\.5, 1(?:\.0)?\};/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("{ x: 0, y: 0, width: 1.5, height: 1 }"), {
+                fileName: "camera-viewport-out.ts",
+            }),
+        /A camera viewport 'width' must be a generation-known fraction inside \[0, 1\]/,
+    );
 });
 
 test("pairs a node material's shadow generators with their lights' slots", () => {
@@ -2893,7 +3076,7 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("light:hemispheric"));
 });
 
-test("refuses a setter on one of the PBR materials a creation at run time makes, whose record they all share", () => {
+test("splits a material helper per call site where a setter takes one call's result, and refuses one its record shares", () => {
     const source = (
         inHelper: string,
         outside: string,
@@ -2923,20 +3106,93 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `;
+    // One creation per call site, as the entry compiler inlines each call:
+    // the setter stamps the third material alone.
+    const emissive = (inHelper: string, outside: string) =>
+        compileIrSource(source(inHelper, outside), {
+            fileName: "per-call-site.ts",
+        }).manifest.scenePbrMaterials?.map(
+            (record) => record.hasEmissiveColor === true,
+        );
+    assert.deepEqual(
+        emissive("", "setPbrEmissive(glow, [0.8, 0.28, 0.08]);"),
+        [false, true],
+    );
+    // Every material of the creation takes it: one record, no split.
+    assert.deepEqual(
+        emissive("setPbrEmissive(result, [0.8, 0.28, 0.08]);", ""),
+        [true],
+    );
+    // One call site run several times shares one record, which a setter
+    // on one of its materials would stamp for all.
     assert.throws(
         () =>
             compileIrSource(
-                source("", "setPbrEmissive(glow, [0.8, 0.28, 0.08]);"),
+                source(
+                    "",
+                    `for (const red of [0, 1, 2]) {
+        const made = material([red, 0, 0]);
+        if (red === 2) setPbrEmissive(made, [0.8, 0.28, 0.08]);
+    }`,
+                ),
                 { fileName: "shared-profile.ts" },
             ),
         /setPbrEmissive on one of the PBR materials a creation at run time makes is not reached yet/,
     );
-    // Every material of the creation takes it: the record they share.
+});
+
+test("splits a material helper per call site where a setter in it takes what each call passes", () => {
     const { manifest } = compileIrSource(
-        source("setPbrEmissive(result, [0.8, 0.28, 0.08]);", ""),
-        { fileName: "every-profile.ts" },
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, loadTexture2D, registerScene, setPbrMetallicReflectance, startEngine } from "babylon-lite";
+import type { Texture2D } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const metallic = await loadTexture2D(engine, "https://example.com/m.png");
+    const reflectance = await loadTexture2D(engine, "https://example.com/r.png");
+    function makeMat(opts: { texture?: Texture2D; reflectanceTexture?: Texture2D; useOnly?: boolean }) {
+        const mat = createPbrMaterial({});
+        setPbrMetallicReflectance(mat, {
+            color: [1, 0.96, 0.96],
+            texture: opts.texture,
+            reflectanceTexture: opts.reflectanceTexture,
+            useOnlyMetallicFromTexture: opts.useOnly,
+        });
+        return mat;
+    }
+    const materials = [
+        makeMat({ texture: metallic }),
+        makeMat({ reflectanceTexture: reflectance }),
+        makeMat({ texture: metallic, reflectanceTexture: reflectance, useOnly: true }),
+    ];
+    for (const material of materials) {
+        const box = createBox(engine);
+        box.material = material;
+        addToScene(scene, box);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "per-call-setter.ts" },
     );
-    assert.equal(manifest.scenePbrMaterials?.[0]?.hasEmissiveColor, true);
+    // One record per call, each with the maps its call passed; an option
+    // a call leaves out of its literal is undefined there.
+    assert.deepEqual(
+        manifest.scenePbrMaterials?.map((record) => [
+            record.metallicReflectance?.hasMetallicTexture,
+            record.metallicReflectance?.hasReflectanceTexture,
+            record.metallicReflectance?.useOnlyMetallicFromTexture,
+        ]),
+        [
+            [true, false, undefined],
+            [false, true, undefined],
+            [true, true, true],
+        ],
+    );
 });
 
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
@@ -3599,6 +3855,37 @@ main().catch(console.error);
     );
 });
 
+test("reads GPU task timing snapshots as the pin's plain objects in an application realm", () => {
+    const source = (
+        timing: string,
+    ) => `import { createEngine, createSceneContext, getRenderTaskGpuTimings, registerScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    ${timing}
+    const timings = getRenderTaskGpuTimings(engine);
+    for (const task of timings.tasks) console.log(timings.status, task.name, task.durationMs.toFixed(3));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source("await setRenderTaskGpuTimingEnabled(engine, true);"),
+        { fileName: "gpu-timings.ts" },
+    );
+    assert.match(cpp, /#include <bblite\/ir_gpu_task_timing\.hpp>/);
+    assert.match(
+        cpp,
+        /bbl::ir::render_task_gpu_timings\(bbl::pal::gpu_task_timing_state\(/,
+    );
+    assert.throws(
+        () => compileIrSource(source(""), { fileName: "gpu-timings-page.ts" }),
+        /getRenderTaskGpuTimings outside an application realm is not reached/,
+    );
+});
+
 test("hosts an editing gizmo on a utility layer over a scene's targets", () => {
     const source = (
         options: string,
@@ -4160,7 +4447,10 @@ main().catch(console.error);
     assert.match(cpp, /bbl::ssao_record\([^;]*\)\.history_samples = /);
     assert.match(cpp, /bbl::ssao_record\([^;]*\)\.active/);
     assert.match(cpp, /\.ssao\.normal = \[\]\(const bbl::ir::Value& texture\)/);
-    assert.match(cpp, /\[\]\(const std::optional<bbl::RenderTextureRef>& texture\)/);
+    assert.match(
+        cpp,
+        /\[\]\(const std::optional<bbl::RenderTextureRef>& texture\)/,
+    );
     const [task] = manifest.ssaoTasks;
     assert.equal(task?.normalAttachment, "VIEW_NORMAL");
     assert.equal(task?.initialNormal, true);
@@ -4169,10 +4459,12 @@ main().catch(console.error);
         previousDepth: true,
     });
     assert.equal(task?.motionPruning, true);
-    assert.deepEqual(
-        [...(task?.live ?? [])].sort(),
-        ["normal", "pruning", "quality", "temporal"],
-    );
+    assert.deepEqual([...(task?.live ?? [])].sort(), [
+        "normal",
+        "pruning",
+        "quality",
+        "temporal",
+    ]);
 });
 
 test("knows a mesh material a loop element, a counter or a loaded mesh store chooses", () => {

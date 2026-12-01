@@ -24,6 +24,7 @@ import {
     childrenMutation,
     readsOnlyAnsweredSceneNodes,
 } from "./scene-node-reads.js";
+import { selectsPerCallSite } from "./case-split.js";
 import {
     decideSsaoTask,
     decideSsaoTemporal,
@@ -186,6 +187,7 @@ import {
     callbackFunction,
     engineConstantName,
     generationDocument,
+    isDecodedDocument,
     objectField,
     localInitializer,
     loopIterable,
@@ -198,6 +200,7 @@ import {
     isGeneratedGltfData,
     settledTest,
     assignedValueRead,
+    localCalledFunctions,
     nestedBlocks,
     withPathValues,
     withoutPathValues,
@@ -2238,6 +2241,8 @@ export function engineReach(
         const graph: unknown =
             typeof document === "string" ? JSON.parse(document) : document;
         if (graph !== UNKNOWN_AT_GENERATION) {
+            // Generation reads the graph: a document it decoded included.
+            consumedOptions.add(json);
             if (!isPlainRecord(graph))
                 refuse(
                     json.node,
@@ -2346,6 +2351,17 @@ export function engineReach(
      */
     const nodeMaterialTextureNames = (textures: IrExpression): string[] => {
         const object = unview(textures);
+        const record =
+            object.kind === "object" ? undefined : runtimeValue(textures);
+        if (record?.kind === "record")
+            return [...record.fields].map(([name, texture]) =>
+                texture?.kind === "texture" && texture.storage === "file"
+                    ? name
+                    : refuse(
+                          textures.node,
+                          "Reached node-material textures come from loadTexture2D or createSolidTexture2D.",
+                      ),
+            );
         if (object.kind !== "object")
             return refuse(
                 textures.node,
@@ -2426,17 +2442,27 @@ export function engineReach(
      * where their creation runs (`runsWhere`).
      */
     const profiledPbrMaterials = new Map<number, Set<string | undefined>>();
-    /** Where a creation of a profiled PBR material runs. */
+    /** The profiled PBR materials a creation on one path made, each with where it ran. */
+    const madeWhere = new WeakMap<Reached, string | undefined>();
+    /**
+     * Where a creation of a profiled PBR material runs; on a path, the
+     * material it made there, which carries where (`madeWhere`).
+     */
     const profiledCreationRuns = (
         made: Reached | undefined,
         call: IrExpression,
-    ): void => {
+    ): Reached | undefined => {
         const index =
             made?.kind === "material"
                 ? made.value.scenePbrMaterialIndex
                 : undefined;
-        if (index !== undefined)
-            profiledPbrMaterials.get(index)?.add(runsWhere(call));
+        const runs = index === undefined ? undefined : profiledPbrMaterials.get(index);
+        if (!made || !runs) return made;
+        const where = runsWhere(call);
+        runs.add(where);
+        const instance = { ...made };
+        madeWhere.set(instance, where);
+        return instance;
     };
     /** The setters on profiled PBR materials, by setter and record: where each runs. */
     const profiledStamps = new Map<
@@ -2468,7 +2494,13 @@ export function engineReach(
                 node: call.node,
                 runs: new Set(),
             };
-            stamp.runs.add(runsWhere(call));
+            // A material one path made is that path's; any other, the
+            // setter's own walk.
+            stamp.runs.add(
+                material && madeWhere.has(material)
+                    ? madeWhere.get(material)
+                    : runsWhere(call),
+            );
             profiledStamps.set(key, stamp);
         }
         return index;
@@ -2736,6 +2768,15 @@ export function engineReach(
                 return newScene();
             // Its promise settles on an application realm's loop, as the
             // entry compiler's; the snapshot it holds is not represented.
+            // The snapshot the native timing state holds, which only an
+            // application realm's engine owns (the entry compiler's).
+            case "getRenderTaskGpuTimings":
+                if (!facts.realm)
+                    refuse(
+                        call.node,
+                        "getRenderTaskGpuTimings outside an application realm is not reached.",
+                    );
+                return undefined;
             case "setRenderTaskGpuTimingEnabled":
                 if (!facts.realm)
                     refuse(
@@ -5614,10 +5655,10 @@ export function engineReach(
                                 ),
                         spelled.camera("camera"),
                         velocityInput
-                            ? spelledTaskDescriptor(temporalBag(), new Set()).texture(
-                                  "velocityTexture",
-                                  "sampled",
-                              )
+                            ? spelledTaskDescriptor(
+                                  temporalBag(),
+                                  new Set(),
+                              ).texture("velocityTexture", "sampled")
                             : "std::nullopt",
                         temporal.runTimeHistorySamples
                             ? spelled.number("temporal", "historySamples")
@@ -5879,7 +5920,11 @@ export function engineReach(
             if (!plain)
                 refuse(
                     node,
-                    ssaoWriteRefusal(ssao.record, name, "it takes a plain store"),
+                    ssaoWriteRefusal(
+                        ssao.record,
+                        name,
+                        "it takes a plain store",
+                    ),
                 );
             if (ssao.record === "task" && name === "normalTexture") {
                 const known = generationValue(stored);
@@ -5912,7 +5957,11 @@ export function engineReach(
                 sceneManifest.recordSsaoLiveSetting("normal", ssao.manifest);
                 storeSpellings.set(node, {
                     kind: "ssao-normal",
-                    input: !input ? "none" : input.known ? "attachment" : "choice",
+                    input: !input
+                        ? "none"
+                        : input.known
+                          ? "attachment"
+                          : "choice",
                 });
                 return;
             }
@@ -7584,11 +7633,11 @@ export function engineReach(
                 // A material made on several paths is one creation site the
                 // run constructs at each: through its runtime profile, as out
                 // of run order, rather than a scene slot per walk.
-                if (severalPaths > 0 && madeAtRunTimeOnPaths(name)) {
-                    const made = constructAt(name, value);
-                    profiledCreationRuns(made, value);
-                    return made;
-                }
+                if (severalPaths > 0 && madeAtRunTimeOnPaths(name))
+                    return profiledCreationRuns(
+                        constructAt(name, value),
+                        value,
+                    );
                 const reached = operation(name, value, args);
                 // Walked on several paths (`walkIterations`, a function
                 // followed per call), what it made is each path's: a read
@@ -8239,6 +8288,7 @@ export function engineReach(
             const reached = each.initializer && expression(each.initializer);
             if (reached) values.set(each.local, reached);
             if (
+                (each.initializer && isDecodedDocument(each.initializer)) ||
                 reached?.kind === "particle-graph" ||
                 reached?.kind === "particle-set" ||
                 reached?.kind === "particle-system" ||
@@ -8631,6 +8681,14 @@ export function engineReach(
                         needs = true;
                 });
             if (joinedStore(value)) needs = true;
+            // One creation per call site, selected by the site's index
+            // (`splitCallSites`): which one each call makes.
+            if (
+                value.kind === "conditional" &&
+                selectsPerCallSite(value) &&
+                readsAny(value.test, parameters)
+            )
+                needs = true;
             const fn = name === undefined ? programCallee(value) : undefined;
             if (fn && engineFunctions.running.has(fn) && !seen.has(fn)) {
                 seen.add(fn);
@@ -8900,9 +8958,6 @@ export function engineReach(
     /** The calls whose results nothing reads: a statement's, or its await's. */
     const discardedCalls = new Set<IrExpression>();
     const referenced = new Set<IrFunction>();
-    const localReads = new Map<IrLocal, number>();
-    const calleeReads = new Map<IrLocal, IrExpression[]>();
-    const declaredWith = new Map<IrLocal, IrFunction>();
     const speedRatioStores: (IrExpression & { kind: "assign" })[] = [];
     /** The calls and stores that may change a scene node's `children` list (`childrenMutation`), and the locals holding one. */
     const childrenWrites: IrExpression[] = [];
@@ -8911,21 +8966,6 @@ export function engineReach(
         walkFunction(
             fn,
             (expression) => {
-                if (expression.kind === "local")
-                    localReads.set(
-                        expression.local,
-                        (localReads.get(expression.local) ?? 0) + 1,
-                    );
-                const callee =
-                    expression.kind === "call" &&
-                    expression.callee.kind === "value"
-                        ? unview(expression.callee.value)
-                        : undefined;
-                if (callee?.kind === "local")
-                    calleeReads.set(callee.local, [
-                        ...(calleeReads.get(callee.local) ?? []),
-                        expression,
-                    ]);
                 if (
                     engineCallName(expression) ===
                     "createPropertyAnimationGroup"
@@ -8992,12 +9032,6 @@ export function engineReach(
                         : undefined;
                 if (
                     statement.kind === "declare" &&
-                    !statement.local.reassigned &&
-                    initializer?.kind === "closure"
-                )
-                    declaredWith.set(statement.local, initializer.function);
-                if (
-                    statement.kind === "declare" &&
                     initializer?.kind === "property" &&
                     initializer.name === "children" &&
                     engineHandleKind(unview(initializer.object).type)
@@ -9056,13 +9090,10 @@ export function engineReach(
             },
             () => undefined,
         );
-    // A function a local never reassigned is declared with, every read of
-    // the local a call of it (`const plane = (...) => ...; plane(a);`):
-    // its calls are all direct, as a declared function's.
+    // A function a local is declared with, called only through it
+    // (`localCalledFunctions`): its calls are all direct.
     const calledDirectly = new Set<IrFunction>();
-    for (const [local, fn] of declaredWith) {
-        const sites = calleeReads.get(local) ?? [];
-        if (localReads.get(local) !== sites.length) continue;
+    for (const [fn, sites] of localCalledFunctions(program)) {
         calledDirectly.add(fn);
         callSites.set(fn, sites);
     }

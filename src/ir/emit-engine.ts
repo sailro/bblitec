@@ -26,6 +26,11 @@ import {
 } from "../compiler/properties.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
 import {
+    CAMERA_VIEWPORT_LANES,
+    cameraViewportLaneRefusal,
+    cameraViewportStoreCpp,
+} from "../compiler/intrinsics/camera.js";
+import {
     lowerResizeSurface,
     surfaceResizeInstallCpp,
 } from "../compiler/surface-pixel-ratio.js";
@@ -126,6 +131,7 @@ import {
     engineConstantName,
     generationValue,
     objectFields,
+    recordMember,
     UNKNOWN_AT_GENERATION,
     unview,
     type GenerationValue,
@@ -1130,6 +1136,28 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         "mesh.material",
                     ),
                 );
+            // The pin's `NormalizedViewport`, its lanes fractions generation
+            // knows (the entry compiler's `emitCameraViewportAssignment`).
+            if (object.handle === "camera" && name === "viewport") {
+                const known = generationValue(value.expression);
+                const lanes = CAMERA_VIEWPORT_LANES.map((lane) => {
+                    const fraction = recordMember(known, lane);
+                    const number =
+                        typeof fraction === "number" ? fraction : undefined;
+                    const refusal = cameraViewportLaneRefusal(lane, number);
+                    return number !== undefined && !refusal
+                        ? doubleLiteral(number)
+                        : refuse(
+                              node,
+                              refusal ??
+                                  `A camera viewport requires a numeric '${lane}'.`,
+                          );
+                });
+                return cameraViewportStoreCpp(
+                    recordAt(`${options.engine}.cameras`, object.cpp),
+                    lanes,
+                );
+            }
             if (object.handle === "light" && name === "shadowGenerator")
                 return lightShadowGeneratorStoreCpp(
                     options.engine,
@@ -1798,7 +1826,6 @@ function vatHandleMethodCpp(
             : VAT_HANDLE.refusal(method),
     );
 }
-
 
 /**
  * The engine's GPU device's `uncapturederror` listener (`GPU_ERROR_LISTENER`):
