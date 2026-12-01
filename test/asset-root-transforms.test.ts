@@ -12,6 +12,8 @@ import {
 import { pinnedMatrixHeader } from "../src/lowering/pinned-matrix.js";
 import { pinnedWorldTransformHeader } from "../src/lowering/pinned-world-transform.js";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
+import { GltfLowerer } from "../src/lowering/gltf-lowerer.js";
+import { probeValue, rightHandedProbes } from "./right-handed-process.js";
 import {
     optionalNativeFixtureTools,
     runGeneratedProgram,
@@ -36,14 +38,21 @@ interface Root {
     worldMatrix: ArrayLike<number>;
 }
 
-test(
-    "imported root transforms and Euler cache match the pinned SceneNode",
-    { skip: !tools },
-    async () => {
+/**
+ * Runs a build's imported root setters (`source`) natively against the
+ * pinned SceneNode its loader starts the root edit as (`start`, the pin's
+ * glTF root scaling): each edit's TRS, Euler cache, world matrix, the
+ * flattened meshes' outer transform and a parented light.
+ */
+async function checkRootTransforms(
+    name: string,
+    source: string,
+    start: readonly [number, number, number],
+): Promise<void> {
         const { createSceneNode } = await importPinnedModule<{
             createSceneNode(this: void, name: string, ...trs: number[]): Root;
         }>("scene/scene-node.js");
-        const root = createSceneNode("root", 0, 0, 0, 0, 0, 0, 1, -1, 1, 1);
+        const root = createSceneNode("root", 0, 0, 0, 0, 0, 0, 1, ...start);
         const { createPointLight } = await importPinnedModule<{
             createPointLight(
                 this: void,
@@ -52,7 +61,7 @@ test(
         }>("light/point-light.js");
         const light = createPointLight([-0.5, 0.25, 1]);
         light.parent = root;
-        const output = resolve("artifacts/asset-root-transforms-check");
+        const output = resolve(`artifacts/${name}`);
         mkdirSync(output, { recursive: true });
         const context = new LoweringContext();
         const headers = join(output, "bblite/upstream");
@@ -84,6 +93,7 @@ inline std::array<float, 16> transform_node_world(const Engine&, TransformNodeHa
         function snapshot(cpp: string) {
             const rotation = root.rotation;
             const quaternion = root.rotationQuaternion;
+            const scaling = root.scaling;
             const expected = [
                 rotation.x,
                 rotation.y,
@@ -100,6 +110,8 @@ inline std::array<float, 16> transform_node_world(const Engine&, TransformNodeHa
             const std::array<double, 7> observed{euler.x, euler.y, euler.z, q.x, q.y, q.z, q.w};
             const std::array<double, 7> expected{${expected.join(",")}};
             for (std::size_t i=0; i<7; ++i) assert(std::abs(observed[i]-expected[i]) < 1e-12);
+            const auto s = engine.assets[0].root_scaling;
+            assert(s.x == ${scaling.x} && s.y == ${scaling.y} && s.z == ${scaling.z});
             const auto world = bbl::asset_root_world_matrix(engine, asset);
             const std::array<float, 16> expected_world{${Array.from(
                 root.worldMatrix,
@@ -108,8 +120,8 @@ inline std::array<float, 16> transform_node_world(const Engine&, TransformNodeHa
                 .join(",")}};
             for (std::size_t i=0; i<16; ++i) assert(std::abs(world[i]-expected_world[i]) < 1e-5f);
             auto corrected = bbl::upstream::outer_transform_matrix(engine.meshes[0]);
-            // Replace the loader's initial X reflection, which is its own inverse.
-            for (std::size_t row=0; row<4; ++row) corrected[row] = -corrected[row];
+            // The flattened worlds carry the start root, which the outer transform replaces: compose it back.
+            for (std::size_t row=0; row<4; ++row) corrected[row] *= ${start[0]};
             for (std::size_t i=0; i<16; ++i) assert(std::abs(corrected[i]-expected_world[i]) < 1e-5f);
             const auto light_world = bbl::upstream::light_world_matrix(engine.lights[0]);
             const std::array<float, 16> expected_light{${Array.from(
@@ -146,7 +158,7 @@ inline std::array<float, 16> transform_node_world(const Engine&, TransformNodeHa
         );
         runGeneratedProgram(
             tools!,
-            "asset-root-transforms-check",
+            name,
             `#include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/js_data.hpp>
 #include <cassert>
@@ -154,13 +166,14 @@ inline std::array<float, 16> transform_node_world(const Engine&, TransformNodeHa
 namespace bbl {
 AssetRecord& asset_record(Engine& engine, std::uint32_t asset) {return engine.assets.at(asset);}
 void mark_mesh_dirty(Engine& engine, MeshHandle mesh) {++engine.meshes.at(mesh.value).transform_version;}
-${assetRootTransformSource(context, false, true)}
+${source}
 }
 ${lightMatrix.source}
 ${lowerLightHierarchy(context).source}
 int main() {
     bbl::Engine engine;
     engine.assets.emplace_back(); engine.meshes.emplace_back();
+    engine.assets[0].root_scaling = {${start.join(",")}};
     engine.assets[0].meshes.push_back(bbl::MeshHandle{0});
     const bbl::AssetHandle asset{0};
     assert(bbl::cloned_asset_container(bbl::SceneNodeHandle{asset}) == asset);
@@ -188,8 +201,55 @@ int main() {
 `,
             { flags: ["/O2", "/I", output] },
         );
+}
+
+test(
+    "imported root transforms and Euler cache match the pinned SceneNode",
+    { skip: !tools },
+    () =>
+        checkRootTransforms(
+            "asset-root-transforms-check",
+            assetRootTransformSource(new LoweringContext(), false, true),
+            [-1, 1, 1],
+        ),
+);
+
+test(
+    "a right-handed build's imported root starts unmirrored, its scaling read and written as the pin's",
+    { skip: !tools },
+    async () => {
+        const [rightHanded, source, loader] = rightHandedProbes([
+            { probe: "rightHanded" },
+            { probe: "assetRootTransform" },
+            { probe: "gltfLoaderAdapter" },
+        ]);
+        assert.equal(probeValue(rightHanded), true);
+        // The loader starts the edit as the pin's root, which no axis flips.
+        assert.match(
+            String(probeValue(loader)),
+            /AssetRecord asset;\n {4}asset\.root_scaling = Vec3d\{1, 1, 1\};/,
+        );
+        assert.match(
+            String(probeValue(source)),
+            /record\.outer_scaling = \{root\.root_scaling\.x, root\.root_scaling\.y, root\.root_scaling\.z\};/,
+        );
+        await checkRootTransforms(
+            "asset-root-transforms-rh-check",
+            String(probeValue(source)),
+            [1, 1, 1],
+        );
     },
 );
+
+test("a left-handed build's loader keeps the record's own start root", () => {
+    const loader = new GltfLowerer(new LoweringContext()).lowerLoaderAdapter()
+        .source;
+    assert.match(loader, /AssetRecord asset;\n {4}js::Callback/);
+    assert.match(
+        assetRootTransformSource(new LoweringContext(), false, true),
+        /record\.outer_scaling = \{-root\.root_scaling\.x, root\.root_scaling\.y, root\.root_scaling\.z\};/,
+    );
+});
 
 test("glTF root TRS reads, compound stores and matrices retain the source owner", () => {
     const url =

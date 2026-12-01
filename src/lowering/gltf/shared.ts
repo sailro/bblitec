@@ -289,6 +289,20 @@ export function pinnedRootFlip(file: ts.SourceFile):
 }
 
 /**
+ * The scaling of the pin's glTF root as the build folds it
+ * (`pinnedRootFlip`): the `__root__` a container's root edit starts as,
+ * whose flip the flattened mesh worlds already carry.
+ */
+export function pinnedRootScaling(
+    file: ts.SourceFile,
+): readonly [number, number, number] {
+    const flip = pinnedRootFlip(file);
+    const lane = (index: number): number =>
+        flip?.lane === index ? flip.sign : 1;
+    return [lane(0), lane(1), lane(2)];
+}
+
+/**
  * Refuses unless `root` still reads every named property (as a property
  * access, a string literal, or a bare identifier — the spellings a JSON
  * walk uses). The anchor that keeps a lowered walk honest about the keys
