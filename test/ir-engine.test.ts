@@ -2707,6 +2707,52 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("light:hemispheric"));
 });
 
+test("refuses a setter on one of the PBR materials a creation at run time makes, whose record they all share", () => {
+    const source = (
+        inHelper: string,
+        outside: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, setPbrEmissive, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = (color: [number, number, number]) => {
+        const result = createPbrMaterial({});
+        result.baseColorFactor = [...color, 1];
+        ${inHelper}
+        return result;
+    };
+    const white = material([0.65, 0.65, 0.65]);
+    const glow = material([0, 0, 0]);
+    ${outside}
+    const plain = createBox(engine);
+    plain.material = white;
+    addToScene(scene, plain);
+    const lit = createBox(engine);
+    lit.material = glow;
+    addToScene(scene, lit);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("", "setPbrEmissive(glow, [0.8, 0.28, 0.08]);"),
+                { fileName: "shared-profile.ts" },
+            ),
+        /setPbrEmissive on one of the PBR materials a creation at run time makes is not reached yet/,
+    );
+    // Every material of the creation takes it: the record they share.
+    const { manifest } = compileIrSource(
+        source("setPbrEmissive(result, [0.8, 0.28, 0.08]);", ""),
+        { fileName: "every-profile.ts" },
+    );
+    assert.equal(manifest.scenePbrMaterials?.[0]?.hasEmissiveColor, true);
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,

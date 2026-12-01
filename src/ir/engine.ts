@@ -3221,7 +3221,8 @@ export function assignedValueRead(
     return reads.get(read);
 }
 
-function nestedBlocks(statement: IrStatement): IrBlock[] {
+/** The blocks a statement holds directly. */
+export function nestedBlocks(statement: IrStatement): IrBlock[] {
     switch (statement.kind) {
         case "block":
         case "labeled":
