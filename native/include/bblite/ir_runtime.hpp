@@ -2829,6 +2829,18 @@ template <typename Vector> [[nodiscard]] std::vector<Vector> vec3_list(const Val
     return vectors;
 }
 
+/** A run-time array of point arrays (a ribbon's paths), each as `vec3_list` reads it. */
+template <typename Vector> [[nodiscard]] std::vector<std::vector<Vector>> vec3_lists(const Value& lists) {
+    const auto* values = lists.get_if<Array<Value>>();
+    if (!values)
+        throw js::NamedError("TypeError", type_of(lists) + " is not an array of paths");
+    std::vector<std::vector<Vector>> paths;
+    paths.reserve(values->size());
+    for (std::size_t index = 0; index < values->size(); ++index)
+        paths.push_back(vec3_list<Vector>(element(lists, static_cast<double>(index))));
+    return paths;
+}
+
 /**
  * `createNavMesh`'s run-time `offMeshConnections`, each record packed as
  * the wrapper's `setOffMeshConnections` reads it: its endpoints, radius

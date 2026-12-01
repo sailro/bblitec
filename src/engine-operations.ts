@@ -33,6 +33,9 @@ import { NAV_MESH_BUILD_PARAM_FIELDS } from "./lowering/navigation-build-plan.js
 import { pinnedAgentParamDefaults } from "./lowering/navigation-lowerer.js";
 import {
     BOUNDING_BOX_GIZMO,
+    DISPLAY_GIZMO_CPP,
+    DISPLAY_GIZMO_OPTIONS_REFUSAL,
+    DISPLAY_GIZMOS,
     canvasPointerDispatcherCpp,
     COMPOSITE_GIZMO_CPP,
     COMPOSITE_GIZMOS,
@@ -91,8 +94,10 @@ import {
     postProcessComposite,
     postProcessEffect,
 } from "./post-process-effects.js";
+import { pinnedPolyhedron, pinnedPolyhedronCount } from "./pinned-polyhedra.js";
 import {
     pinnedMeshOptionDefault,
+    pinnedMeshOptionFlag,
     pinnedParameterFlag,
     transformNodeDefaults,
     type TransformNodeParameter,
@@ -487,6 +492,116 @@ export const TUBE = {
     readonly requiredRefusal: string;
     readonly cpp: (engine: string, args: string) => string;
 };
+
+/**
+ * `createExtrudeShape(engine, { shape, path, scale?, rotation? })`: a 2D
+ * shape swept along a 3D path; `scale` and `rotation` take the factory's
+ * own `??` defaults, and `cap` is not lowered. It records a mesh made
+ * from data.
+ */
+export const EXTRUDE_SHAPE = {
+    features: ["mesh:extrude", "mesh:from-data"],
+    options: ["shape", "path", "scale", "rotation"],
+    optionsRefusal:
+        "Reached extrusions name their shape, path, scale and rotation; cap is not lowered.",
+    requiredRefusal: "An extrusion needs its shape and its path.",
+    /** The pinned default of an unnamed `scale` or `rotation`. */
+    defaultOf: (name: "scale" | "rotation"): string =>
+        doubleLiteral(
+            pinnedMeshOptionDefault(
+                "src/mesh/create-extrude.ts",
+                "createExtrudeShapeData",
+                name,
+            ),
+        ),
+    /** Its operands past the engine: the shape's points, the path's, the scale, the rotation. */
+    cpp: (engine: string, operands: readonly string[]): string =>
+        `bbl::create_extrude_shape(${[engine, ...operands].join(", ")})`,
+} as const satisfies {
+    readonly features: readonly Feature[];
+    readonly options: readonly string[];
+    readonly optionsRefusal: string;
+    readonly requiredRefusal: string;
+    readonly defaultOf: (name: "scale" | "rotation") => string;
+    readonly cpp: (engine: string, operands: readonly string[]) => string;
+};
+
+/**
+ * `createRibbon(engine, { pathArray })`: the reached subset is the path
+ * array alone; `closeArray` and `closePath` are the pin's own defaults,
+ * which the record carries. It records a mesh made from data.
+ */
+export const RIBBON = {
+    features: ["mesh:ribbon"] satisfies Feature[],
+    options: ["pathArray"],
+    optionsRefusal:
+        "Reached ribbons name their pathArray; closeArray, closePath and offset are the pin's own defaults.",
+    requiredRefusal: "A ribbon needs its pathArray.",
+    /** Its paths a `std::vector<std::vector<bbl::Vec3d>>`. */
+    cpp: (engine: string, paths: string): string =>
+        `bbl::create_ribbon(${engine}, bbl::RibbonOptions{${paths}, false, false})`,
+} as const;
+
+/** A polyhedron's options a native field takes from a spelling. */
+export type PolyhedronSpelledOption = "size" | "sizeX" | "sizeY" | "sizeZ" | "flat";
+
+/**
+ * `createPolyhedron(engine, options?)`: its type selects a pinned table row
+ * at generation, which the record carries, clamped to 0 outside the table
+ * as the pin's guard does; each size resolves through `sizeX ?? size ?? 1`
+ * (the factory's own defaults) and `flat` travels as the record field the
+ * native body branches on. It records a mesh made from data.
+ */
+export const POLYHEDRON = {
+    features: ["mesh:polyhedron"] satisfies Feature[],
+    options: ["type", "size", "sizeX", "sizeY", "sizeZ", "flat"],
+    optionsRefusal: "Reached polyhedra name their type, size and flatness.",
+    typeRefusal:
+        "A polyhedron's type selects a pinned table row at generation, so it must be a compile-time number.",
+    /** The native call: `type` generation knows (undefined unnamed), each other option's spelling (undefined unnamed). */
+    cpp: (
+        engine: string,
+        type: number | undefined,
+        option: (name: PolyhedronSpelledOption) => string | undefined,
+    ): string => {
+        const pinned = (local: string): number =>
+            pinnedMeshOptionDefault(
+                "src/mesh/create-polyhedron.ts",
+                "createPolyhedronData",
+                local,
+            );
+        const named = type ?? pinned("type");
+        const preset = pinnedPolyhedron(
+            named < 0 || named >= pinnedPolyhedronCount() ? 0 : named,
+        );
+        const size = option("size");
+        const axis = (name: "sizeX" | "sizeY" | "sizeZ"): string =>
+            option(name) ?? size ?? doubleLiteral(pinned(name));
+        const flat =
+            option("flat") ??
+            String(
+                pinnedMeshOptionFlag(
+                    "src/mesh/create-polyhedron.ts",
+                    "createPolyhedronData",
+                    "flat",
+                ),
+            );
+        const rows = (table: readonly (readonly number[])[]): string =>
+            `{${table.map((row) => `{${row.map((value) => doubleLiteral(value)).join(", ")}}`).join(", ")}}`;
+        return `bbl::create_polyhedron(${engine}, bbl::PolyhedronOptions{${axis("sizeX")}, ${axis("sizeY")}, ${axis("sizeZ")}, ${flat}, ${rows(preset.vertex)}, ${rows(preset.face)}})`;
+    },
+} as const;
+
+/**
+ * A builder's path of points spelled at run time: an array literal's
+ * points each, else the run's array of `{ x, y, z }` records.
+ */
+function vec3PathFromField(path: SpelledField, what: string): string {
+    const literal = path.elements?.();
+    return literal
+        ? `std::vector<bbl::Vec3d>{${literal.map((point) => vec3dFromField(point, `${what} point`)).join(", ")}}`
+        : `bbl::ir::vec3_list<bbl::Vec3d>(${path.boxed?.() ?? path.fail(`${what} is not held as a value here.`)})`;
+}
 
 /**
  * `createSurface(engine, canvas)` as both pipelines spell it: a surface
@@ -1339,6 +1454,28 @@ export const CYLINDER_OPTIONS: EngineOptions<
 };
 
 /**
+ * `DiscOptions`: the whole pinned option set (radius, tessellation, arc),
+ * each default the factory's own `??` value folded at generation.
+ */
+export const DISC_OPTIONS: EngineOptions<[string, string, string]> = {
+    names: ["radius", "tessellation", "arc"],
+    forms: { radius: "double", tessellation: "double", arc: "double" },
+    fields: (option) => {
+        const field = (name: string): string =>
+            option(name) ??
+            doubleLiteral(
+                pinnedMeshOptionDefault(
+                    "src/mesh/create-disc.ts",
+                    "createDiscData",
+                    name,
+                ),
+            );
+        return [field("radius"), field("tessellation"), field("arc")];
+    },
+    initializer: joinedFields,
+};
+
+/**
  * `CapsuleOptions`, in the pin's option order, which is the record's. The
  * one builder that resolves its options by truthiness
  * (`options.height ? options.height : 1`), so an omitted option and a zero
@@ -1468,6 +1605,135 @@ export const FOG_OPTIONS: EngineOptions<
     ],
     initializer: joinedFields,
 };
+
+/**
+ * `createAnimationManager`'s native call: none of its options is the bare
+ * call; else the engine they name, if any, and its
+ * `bbl::PropertyAnimationManagerOptions` fields (`animationManagerFields`).
+ */
+export function animationManagerCpp(options?: {
+    readonly engine?: string;
+    readonly fields: readonly string[];
+}): string {
+    return options === undefined
+        ? "bbl::create_animation_manager()"
+        : `bbl::create_animation_manager(${options.engine ? `${options.engine}, ` : ""}bbl::PropertyAnimationManagerOptions{${options.fields.join(", ")}})`;
+}
+
+/**
+ * The `bbl::PropertyAnimationManagerOptions` designated fields of a fixed
+ * step and an update callback, each spelled: a designated list names every
+ * member without a default initializer once it names any.
+ */
+export function animationManagerFields(
+    fixedDelta: string | undefined,
+    onUpdate: string | undefined,
+    engineNamed: boolean,
+): string[] {
+    return [
+        ...(fixedDelta ? [`.fixed_delta_ms = ${fixedDelta}`] : []),
+        ...(fixedDelta || onUpdate
+            ? [
+                  `.on_update = ${onUpdate ?? "{}"}`,
+                  `.source_engine_present = ${onUpdate && !engineNamed ? "false" : "std::nullopt"}`,
+              ]
+            : []),
+    ];
+}
+
+/** The animation manager options the pin reads; a bag naming another refuses with `refusal`. */
+export const ANIMATION_MANAGER_OPTIONS = {
+    names: ["engine", "fixedDeltaMs", "onUpdate"],
+    refusal:
+        "Animation manager options support engine, fixedDeltaMs and onUpdate.",
+} as const;
+
+/** `createAnimationManager`'s options spelled at run time: its engine and fixed step; an update callback is the entry compiler's alone. */
+function animationManagerFromBag(bag: SpelledField): string {
+    const names =
+        bag.names ??
+        bag.fail(
+            "its options are spelled from an object literal only.",
+        );
+    for (const name of names) {
+        if (!ANIMATION_MANAGER_OPTIONS.names.some((each) => each === name))
+            bag.fail(ANIMATION_MANAGER_OPTIONS.refusal);
+        if (name === "onUpdate")
+            bag.fail(
+                "an onUpdate callback is not spelled yet.",
+            );
+    }
+    const engine = bag.field?.("engine");
+    if (engine && engine.handle !== "engine")
+        engine.fail("its engine is an engine.");
+    const fixedDelta = bag.field?.("fixedDeltaMs");
+    return animationManagerCpp({
+        ...(engine ? { engine: engine.cpp } : {}),
+        fields: animationManagerFields(
+            fixedDelta &&
+                (fixedDelta.number?.() ??
+                    fixedDelta.fail(
+                        "its fixedDeltaMs is a number.",
+                    )),
+            undefined,
+            engine !== undefined,
+        ),
+    });
+}
+
+/** An operation lowered for a glTF animation group alone, given a property one. */
+export function gltfAnimationGroupOnly(operation: string): string {
+    return `${operation} is lowered for a glTF animation group; a property animation group is driven by its manager.`;
+}
+
+/**
+ * `setAnimationAdditive(group, options?)` (src/animation/weighted-gltf-mixer.ts):
+ * the group gains its additive reference and, when a manager already owns
+ * it, blending is enabled on that owner. The reference resolves at
+ * generation where the pin validates it: the pair and a time that is not
+ * finite and non-negative refuse as the pinned setter throws; a frame
+ * (`referenceFrame ?? 0`) is divided by the pinned frame rate natively.
+ */
+export const ANIMATION_ADDITIVE = {
+    features: [
+        "animation:gltf-groups",
+        "animation:gltf-additive",
+        // The setter reaches the mixer module and, through the owner, the
+        // manager machinery, as `enableAnimationBlending` does.
+        "animation:gltf-blending",
+        "animation:managed-groups",
+    ] satisfies Feature[],
+    options: ["referenceFrame", "referenceTime"],
+    optionsRefusal:
+        "Additive animation options support referenceFrame and referenceTime.",
+    bothRefusal:
+        "Additive animation reference must use either referenceFrame or referenceTime, not both - the pinned setter throws on the pair.",
+    unknownRefusal:
+        "An additive animation reference resolves at generation: the pinned setter validates it before any frame runs.",
+    /** The refusal of a reference the pinned guard throws on (a frame's sign and finiteness are its time's). */
+    invalid: (reference: number): string | undefined =>
+        Number.isFinite(reference) && reference >= 0
+            ? undefined
+            : `Additive animation reference time must be a finite non-negative number, got ${reference}.`,
+    cpp: (
+        engine: string,
+        group: string,
+        reference: { readonly time: boolean; readonly cpp: string },
+    ): string =>
+        `bbl::${reference.time ? "set_animation_additive" : "set_animation_additive_from_frame"}(${engine}, ${group}, ${reference.cpp})`,
+} as const;
+
+/** An operation's glTF animation groups, an array value: their handles, each checked as it is unboxed. */
+function animationGroupList(operation: string): EngineArgument {
+    return {
+        kind: "bag",
+        spell: (groups) =>
+            `bbl::ir::engine_handles<bbl::AnimationGroupHandle>(${
+                groups.boxed?.() ??
+                groups.fail(`${operation}'s groups are an array value here.`)
+            }, "an animation group")`,
+    };
+}
 
 /** A builder's native struct's initializer with no options passed. */
 export function defaultOptionFields<Fields extends readonly string[]>(
@@ -2425,6 +2691,7 @@ const torusKnotOptions = spelledOptions(TORUS_KNOT_OPTIONS);
 const planeOptions = spelledOptions(PLANE_OPTIONS);
 const cylinderOptions = spelledOptions(CYLINDER_OPTIONS);
 const capsuleOptions = spelledOptions(CAPSULE_OPTIONS);
+const discOptions = spelledOptions(DISC_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
 
 /**
@@ -3140,6 +3407,56 @@ function compositeGizmoOperations(): Record<string, EngineOperation> {
     );
 }
 
+/** Each display gizmo's factory and attach call, as rows (`DISPLAY_GIZMOS`). */
+function displayGizmoOperations(): Record<string, EngineOperation> {
+    return Object.fromEntries(
+        DISPLAY_GIZMOS.flatMap((shape): [string, EngineOperation][] => [
+            [
+                shape.factory,
+                {
+                    ordered: true,
+                    features: shape.features,
+                    parameters: [
+                        handle("engine"),
+                        handle("utility-layer"),
+                        {
+                            kind: "bag",
+                            spell: (options) =>
+                                options.fail(DISPLAY_GIZMO_OPTIONS_REFUSAL),
+                        },
+                    ],
+                    required: 2,
+                    spell: (_engine, [engine, layer]) =>
+                        DISPLAY_GIZMO_CPP.factory(
+                            shape,
+                            engine ?? "",
+                            layer ?? "",
+                        ),
+                    result: shape.kind,
+                    synchronous: true,
+                },
+            ],
+            [
+                shape.attach,
+                {
+                    ordered: true,
+                    features: [],
+                    parameters: [handle(shape.kind), handle(shape.target)],
+                    required: 2,
+                    spell: (engine, [gizmo, target]) =>
+                        DISPLAY_GIZMO_CPP.attach(
+                            shape,
+                            engine,
+                            gizmo ?? "",
+                            target ?? "",
+                        ),
+                    synchronous: true,
+                },
+            ],
+        ]),
+    );
+}
+
 /** Each editing widget's factory and attach call, as rows (`EDIT_GIZMOS`). */
 function editGizmoOperations(): Record<string, EngineOperation> {
     return Object.fromEntries(
@@ -3596,6 +3913,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     ...editGizmoOperations(),
     ...compositeGizmoOperations(),
+    ...displayGizmoOperations(),
     createBoundingBoxGizmo: {
         ordered: true,
         features: BOUNDING_BOX_GIZMO.features,
@@ -4105,12 +4423,10 @@ export const ENGINE_OPERATIONS = operations({
                             options.field?.(name) ??
                             options.fail(TUBE.requiredRefusal),
                     );
-                    // An array literal's points each, else the run's array
-                    // of records.
-                    const literal = path?.elements?.();
-                    const points = literal
-                        ? `std::vector<bbl::Vec3d>{${literal.map((point) => vec3dFromField(point, "createTube's path point")).join(", ")}}`
-                        : `bbl::ir::vec3_list<bbl::Vec3d>(${path?.boxed?.() ?? options.fail("createTube's path is not held as a value here.")})`;
+                    const points = vec3PathFromField(
+                        path ?? options.fail(TUBE.requiredRefusal),
+                        "createTube's path",
+                    );
                     const number = (value: SpelledField | undefined): string =>
                         value?.number?.() ??
                         options.fail(
@@ -5339,6 +5655,115 @@ export const ENGINE_OPERATIONS = operations({
         result: "mesh",
         synchronous: true,
     },
+    /** A data mesh (`RIBBON`): an array literal's paths each, else the run's array of paths. */
+    createRibbon: {
+        features: RIBBON.features,
+        parameters: [
+            handle("engine"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    for (const name of options.names ?? [])
+                        if (!RIBBON.options.some((each) => each === name))
+                            options.fail(RIBBON.optionsRefusal);
+                    const paths =
+                        options.field?.("pathArray") ??
+                        options.fail(RIBBON.requiredRefusal);
+                    const literal = paths.elements?.();
+                    return literal
+                        ? `std::vector<std::vector<bbl::Vec3d>>{${literal.map((path) => vec3PathFromField(path, "createRibbon's path")).join(", ")}}`
+                        : `bbl::ir::vec3_lists<bbl::Vec3d>(${paths.boxed?.() ?? paths.fail("its pathArray is not held as a value here.")})`;
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [engine, paths]) =>
+            RIBBON.cpp(engine ?? "", paths ?? ""),
+        result: "mesh",
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
+        synchronous: true,
+    },
+    /** A data mesh (`EXTRUDE_SHAPE`): its shape's and path's points read at run time. */
+    createExtrudeShape: {
+        features: EXTRUDE_SHAPE.features,
+        parameters: [
+            handle("engine"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    for (const name of options.names ?? [])
+                        if (!EXTRUDE_SHAPE.options.some((each) => each === name))
+                            options.fail(EXTRUDE_SHAPE.optionsRefusal);
+                    const path = (name: "shape" | "path"): string =>
+                        vec3PathFromField(
+                            options.field?.(name) ??
+                                options.fail(EXTRUDE_SHAPE.requiredRefusal),
+                            `createExtrudeShape's ${name}`,
+                        );
+                    const number = (name: "scale" | "rotation"): string => {
+                        const field = options.field?.(name);
+                        return field
+                            ? (field.number?.() ??
+                                  field.fail(`its ${name} is a number here.`))
+                            : EXTRUDE_SHAPE.defaultOf(name);
+                    };
+                    return [
+                        path("shape"),
+                        path("path"),
+                        number("scale"),
+                        number("rotation"),
+                    ].join(", ");
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [engine, operands]) =>
+            EXTRUDE_SHAPE.cpp(engine ?? "", [operands ?? ""]),
+        result: "mesh",
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
+        synchronous: true,
+    },
+    /**
+     * A data mesh the engine reach spells whole (`POLYHEDRON`), its type
+     * known at generation; the reach records its scene mesh.
+     */
+    createPolyhedron: {
+        features: POLYHEDRON.features,
+        parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
+        required: 1,
+        spell: () => "",
+        result: "mesh",
+        synchronous: true,
+    },
+    /** A data mesh, as `createCylinder` (`DISC_OPTIONS`). */
+    createDisc: {
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
+        features: ["mesh:disc"],
+        parameters: [
+            handle("engine"),
+            { kind: "options", options: discOptions, precision: "double" },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_disc(${engine}, bbl::DiscOptions{${options ?? defaultOptionFields(DISC_OPTIONS, "double")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
     createPlane: {
         sceneMesh: "plane",
         features: ["mesh:plane"],
@@ -5477,14 +5902,7 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [
             handle("engine"),
             handle("mesh"),
-            {
-                kind: "bag",
-                spell: (groups) =>
-                    `bbl::ir::engine_handles<bbl::AnimationGroupHandle>(${
-                        groups.boxed?.() ??
-                        groups.fail("bakeVat's groups are an array value here.")
-                    }, "an animation group")`,
-            },
+            animationGroupList("bakeVat"),
         ],
         required: 3,
         spell: (_engine, [engine, mesh, groups]) =>
@@ -6227,12 +6645,12 @@ export const ENGINE_OPERATIONS = operations({
             ),
         synchronous: true,
     },
-    /** A manager without options; its engine is its first group's (the options' are the entry compiler's alone). */
+    /** A manager (`animationManagerCpp`); without an engine of its options, its engine is its first group's. */
     createAnimationManager: {
         features: ["animation:property"],
-        parameters: [{ kind: "unspelled" }],
+        parameters: [{ kind: "bag", spell: animationManagerFromBag }],
         required: 0,
-        spell: () => "bbl::create_animation_manager()",
+        spell: (_engine, [manager]) => manager ?? animationManagerCpp(),
         result: "animation-manager",
         synchronous: true,
     },
@@ -6272,6 +6690,26 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [group, weight]) =>
             `bbl::set_animation_weight(${engine}, ${group}, ${weight})`,
+        synchronous: true,
+    },
+    /** The weighted glTF skeleton mixer's opt-in (src/animation/weighted-gltf-mixer.ts). */
+    enableAnimationBlending: {
+        features: ["animation:gltf-blending", "animation:managed-groups"],
+        parameters: [handle("animation-manager")],
+        required: 1,
+        spell: (_engine, [manager]) =>
+            `bbl::enable_animation_blending(${manager})`,
+        synchronous: true,
+    },
+    /** The engine reach spells it whole from its group and the reference it resolved (`ANIMATION_ADDITIVE`). */
+    setAnimationAdditive: {
+        features: ANIMATION_ADDITIVE.features,
+        parameters: [
+            handle("animation-group"),
+            { kind: "prepared", anywhere: true },
+        ],
+        required: 1,
+        spell: () => "",
         synchronous: true,
     },
     enablePropertyAnimationBlending: {
@@ -6315,6 +6753,21 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [{ kind: "absorbed" }, { kind: "absorbed" }],
         required: 1,
         spell: () => "",
+        synchronous: true,
+    },
+    /**
+     * src/animation/animation-group-task.ts: each glTF group attached to
+     * the manager, which then ticks it instead of the scene.
+     */
+    addAnimationGroups: {
+        features: ["animation:managed-groups", "animation:gltf-groups"],
+        parameters: [
+            handle("animation-manager"),
+            animationGroupList("addAnimationGroups"),
+        ],
+        required: 2,
+        spell: (engine, [manager, groups]) =>
+            `bbl::add_animation_groups(${manager}, ${engine}, ${groups})`,
         synchronous: true,
     },
     startAnimationManager: {

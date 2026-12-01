@@ -30,6 +30,10 @@ import {
     COMPOSITE_GIZMOS,
     compositeGizmoFeatures,
     compositeGizmoOptionsRefusal,
+    DISPLAY_GIZMO_CPP,
+    DISPLAY_GIZMO_OPTIONS_REFUSAL,
+    DISPLAY_GIZMOS,
+    type DisplayGizmoShape,
     type CompositeGizmoShape,
     EDIT_GIZMOS,
     editGizmoAttachCpp,
@@ -81,30 +85,17 @@ export interface GizmoIntrinsicContext
             | "compileNumber"
         > {}
 
-/**
- * The options bag each factory takes, refused rather than half-supported.
- *
- * Every member of `CameraGizmoOptions` and
- * `LightGizmoOptions` changes what the generated family unit BUILDS -- a
- * colour, a light intensity, whether the body or the frustum exists at all
- * -- and the unit is emitted from the pin's defaults. A scene supplying one
- * therefore refuses by name instead of compiling a widget that ignores it.
- */
-function refuseOptions(
+/** The display gizmo (`DISPLAY_GIZMOS`) whose `name` the call's import is. */
+function displayGizmo(
     context: GizmoIntrinsicContext,
     call: ts.CallExpression,
-    factory: string,
-): void {
-    const options = call.arguments[2];
-    if (options) {
-        context.fail(
-            options,
-            `${factory} options are not supported: the generated gizmo ` +
-                "family is built from the pinned factory's own defaults, " +
-                "so a supplied colour, light intensity or display flag " +
-                "would be accepted and then ignored.",
-        );
-    }
+    importedName: string,
+    name: (shape: DisplayGizmoShape) => string,
+): DisplayGizmoShape {
+    return (
+        DISPLAY_GIZMOS.find((shape) => name(shape) === importedName) ??
+        context.fail(call, "A display gizmo operation names its shape.")
+    );
 }
 
 /**
@@ -581,85 +572,46 @@ export function compileGizmoIntrinsic(
             };
         }
 
-        case "createCameraGizmo": {
-            context.expectArgumentCount(call, 2, 3);
-            refuseOptions(context, call, "createCameraGizmo");
-            const engine = context.compileValue(argumentAt(call, 0));
-            const layer = context.compileValue(argumentAt(call, 1));
-            context.expectKind(engine, "engine", argumentAt(call, 0));
-            context.expectKind(layer, "utility-layer", argumentAt(call, 1));
-            context.expectSameEngine(engine, layer, call);
-            context.reachFeature("gizmo:camera", call);
-            // What the pinned camera-gizmo body builds: BJS
-            // `_CreateCameraMesh` is a box plus three cylinders, and the
-            // frustum wireframe is twelve more cylinders. Reached at this
-            // factory because that is where the pin reaches them.
-            context.reachFeature("mesh:box", call);
-            context.reachFeature("mesh:cylinder", call);
-            return {
-                kind: "camera-gizmo",
-                cpp:
-                    `bbl::create_camera_gizmo(` +
-                    `${engine.cpp}, ${layer.cpp})`,
-                engineCpp: engine.cpp,
-            };
-        }
-
-        case "attachCameraGizmoToCamera": {
-            context.expectArgumentCount(call, 2, 2);
-            const gizmo = context.compileValue(argumentAt(call, 0));
-            const camera = context.compileValue(argumentAt(call, 1));
-            context.expectKind(gizmo, "camera-gizmo", argumentAt(call, 0));
-            context.expectKind(camera, "camera", argumentAt(call, 1));
-            context.expectSameEngine(gizmo, camera, call);
-            return {
-                kind: "void",
-                cpp:
-                    `bbl::attach_camera_gizmo_to_camera(` +
-                    `${context.requireEngine(gizmo, call)}, ` +
-                    `${gizmo.cpp}, ${camera.cpp})`,
-            };
-        }
-
+        case "createCameraGizmo":
         case "createLightGizmo": {
+            const shape = displayGizmo(context, call, importedName, (each) => each.factory);
             context.expectArgumentCount(call, 2, 3);
-            refuseOptions(context, call, "createLightGizmo");
+            if (call.arguments[2])
+                context.fail(
+                    call.arguments[2],
+                    `${shape.factory} ${DISPLAY_GIZMO_OPTIONS_REFUSAL}`,
+                );
             const engine = context.compileValue(argumentAt(call, 0));
             const layer = context.compileValue(argumentAt(call, 1));
             context.expectKind(engine, "engine", argumentAt(call, 0));
             context.expectKind(layer, "utility-layer", argumentAt(call, 1));
             context.expectSameEngine(engine, layer, call);
-            context.reachFeature("gizmo:light", call);
-            // What the pinned light-gizmo body builds: a sphere per type,
-            // the cylinder rays of `_CreateLightLines`, and the hemisphere
-            // dome it assembles itself through `createMeshFromData`.
-            context.reachFeature("mesh:sphere", call);
-            context.reachFeature("mesh:cylinder", call);
-            context.reachFeature("mesh:from-data", call);
+            for (const feature of shape.features)
+                context.reachFeature(feature, call);
             return {
-                kind: "light-gizmo",
-                cpp:
-                    `bbl::create_light_gizmo(` + `${engine.cpp}, ${layer.cpp})`,
+                kind: shape.kind,
+                cpp: DISPLAY_GIZMO_CPP.factory(shape, engine.cpp, layer.cpp),
                 engineCpp: engine.cpp,
             };
         }
 
+        case "attachCameraGizmoToCamera":
         case "attachLightGizmoToLight": {
+            const shape = displayGizmo(context, call, importedName, (each) => each.attach);
             context.expectArgumentCount(call, 2, 2);
             const gizmo = context.compileValue(argumentAt(call, 0));
-            const light = context.compileValue(argumentAt(call, 1));
-            context.expectKind(gizmo, "light-gizmo", argumentAt(call, 0));
-            context.expectKind(light, "light", argumentAt(call, 1));
-            context.expectSameEngine(gizmo, light, call);
-            // Which geometry the attach builds follows the light's TYPE,
-            // and the record carries it -- the same tag the per-frame
-            // follow asks for the position and direction arms.
+            const target = context.compileValue(argumentAt(call, 1));
+            context.expectKind(gizmo, shape.kind, argumentAt(call, 0));
+            context.expectKind(target, shape.target, argumentAt(call, 1));
+            context.expectSameEngine(gizmo, target, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::attach_light_gizmo_to_light(` +
-                    `${context.requireEngine(gizmo, call)}, ` +
-                    `${gizmo.cpp}, ${light.cpp})`,
+                cpp: DISPLAY_GIZMO_CPP.attach(
+                    shape,
+                    context.requireEngine(gizmo, call),
+                    gizmo.cpp,
+                    target.cpp,
+                ),
             };
         }
 
