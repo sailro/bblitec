@@ -68,6 +68,13 @@ export interface SpelledField {
     readonly number?: () => string;
     /** The value as a `bool`, converted from the form it is held in. */
     readonly boolean?: () => string;
+    /** The value as a `std::string`, converted from the form it is held in. */
+    readonly text?: () => string;
+    /** A typed array as the native `js::TypedArray` of `element` (`EngineOperand.typedArray`). */
+    readonly typedArray?: (
+        element: "f32" | "u32",
+        what: string,
+    ) => string | undefined;
     /** A native colour field the value reads (`scene.clearColor`), its location. */
     readonly color4?: () => string | undefined;
     /** A render texture a task publishes that the value reads (`geomTask.geometryDepthTexture`), its reference. */
@@ -1564,6 +1571,30 @@ export function crossFadeAnimationGroupsCpp(
     toWeight: string | undefined,
 ): string {
     return `bbl::cross_fade_animation_groups(${manager}, ${engine}, ${from}, ${to}, ${duration}, ${toWeight ?? "1.0"})`;
+}
+
+/**
+ * `createMeshFromData(engine, name, positions, normals, indices, uvs?,
+ * uvs2?, tangents?, colors?)`: the mesh the engine retains its streams for;
+ * each optional stream spelled as a `std::optional` of its array.
+ */
+export function retainedMeshFromDataCpp(
+    engine: string,
+    name: string,
+    positions: string,
+    normals: string,
+    indices: string,
+    optional: readonly string[],
+): string {
+    return `bbl::create_retained_mesh_from_data(${engine}, ${name}, ${positions}, ${normals}, ${indices}, ${optional.join(", ")})`;
+}
+
+/** A Standard material opt-in generation consumes, reaching `feature`. */
+function standardOptIn(feature: Feature): EngineOperation {
+    return {
+        ...generationStep(0),
+        features: ["material:standard", feature, "renderer:scene"],
+    };
 }
 
 const gltfGroupOperation = (
@@ -3484,6 +3515,31 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::start_animation_manager(${manager}, ${engine})`,
         synchronous: true,
     },
+    /**
+     * A mesh from its streams, which the engine reach spells whole
+     * (`retainedMeshFromDataCpp`) and whose present optional streams
+     * decide its scene mesh profile.
+     */
+    createMeshFromData: {
+        features: ["mesh:from-data"],
+        parameters: [
+            handle("engine"),
+            ...Array.from({ length: 8 }, (): EngineArgument => ({
+                kind: "absorbed",
+            })),
+        ],
+        required: 5,
+        spell: () => "",
+        result: "mesh",
+        synchronous: true,
+    },
+    // The Standard material's global opt-ins: each installs its fragment
+    // factory, which the composed variant carries; nothing runs natively.
+    enableStandardVertexColors: standardOptIn(
+        "material:standard-vertex-colors",
+    ),
+    enableStandardSkeleton: standardOptIn("material:standard-skeleton"),
+    enableStandardUvOffset: standardOptIn("material:standard-uv-offset"),
     playAnimation: gltfGroupOperation("playAnimation"),
     pauseAnimation: gltfGroupOperation("pauseAnimation"),
     stopAnimation: gltfGroupOperation("stopAnimation"),

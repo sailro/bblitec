@@ -2452,16 +2452,8 @@ function compileEnableStandardSkeleton(
     // so the call reaches the feature and emits no statement:
     // the generated Standard fragment carries the pinned slot.
     context.expectArgumentCount(call, 0, 0);
-    context.reachFeature("material:standard", call);
-    context.reachFeature(
-        importedName === "enableStandardSkeleton"
-            ? "material:standard-skeleton"
-            : importedName === "enableStandardUvOffset"
-              ? "material:standard-uv-offset"
-              : "material:standard-vertex-colors",
-        call,
-    );
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS[importedName].features)
+        context.reachFeature(feature, call);
     return { kind: "void", cpp: "" };
 }
 

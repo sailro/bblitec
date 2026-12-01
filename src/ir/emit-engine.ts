@@ -1304,6 +1304,8 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         },
         ...(operand.asNumber ? { number: operand.asNumber } : {}),
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
+        ...(operand.text ? { text: operand.text } : {}),
+        ...(operand.typedArray ? { typedArray: operand.typedArray } : {}),
         ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
         ...(operand.color4 ? { color4: operand.color4 } : {}),
         ...(operand.renderTexture

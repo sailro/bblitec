@@ -1,7 +1,7 @@
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
-import { holdsOnly } from "../compiler/type-facts.js";
+import { holdsOnly, isNullable } from "../compiler/type-facts.js";
 import {
     executedModuleReference,
     type ExecutedModuleReferenceContext,
@@ -80,6 +80,7 @@ import {
     sceneContextCreationCpp,
     thinInstanceGpuCullingDefault,
     SPLAT_DATA_UPDATE,
+    retainedMeshFromDataCpp,
     standardEmissiveTexture,
     processedAreaLightImageCpp,
     PROPERTY_GROUP_OPERATIONS,
@@ -1820,6 +1821,8 @@ export function engineReach(
                 ]),
             );
         reachCallbacks(name, call, reached);
+        // A step generation consumes whole spells nothing at run time.
+        if (reached.generation) generated.add(call);
         // A height map's packaged texture, which the ground displaces by.
         if (name === "createGroundFromHeightMap") {
             const { value, url } = knownString(call, 1, name);
@@ -2509,6 +2512,65 @@ export function engineReach(
                         `${name} in a program with property animation groups is not reached yet.`,
                     );
                 return undefined;
+            // A mesh from its streams: the optional ones present decide its
+            // scene mesh profile, as the entry compiler records it.
+            case "createMeshFromData": {
+                const present = [5, 6, 7, 8].map((index) => {
+                    const stream = argument(call, index);
+                    if (!stream || generationValue(stream) === undefined)
+                        return false;
+                    if (isNullable(stream.type))
+                        refuse(
+                            stream.node,
+                            "An optional mesh stream the run may leave undefined is not reached yet.",
+                        );
+                    return true;
+                });
+                const sceneMeshIndex = sceneManifest.recordSceneMesh(
+                    "from-data",
+                    {
+                        hasUv2: present[1]!,
+                        hasTangents: present[2]!,
+                        hasColors: present[3]!,
+                    },
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const [
+                        ,
+                        meshName,
+                        positions,
+                        normals,
+                        indices,
+                        ...streams
+                    ] = operands;
+                    const typed = (
+                        stream: SpelledField | undefined,
+                        element: "f32" | "u32",
+                    ): string =>
+                        stream?.typedArray?.(element, name) ??
+                        refuse(
+                            call.node,
+                            "createMeshFromData's streams are typed arrays held as values here.",
+                        );
+                    return retainedMeshFromDataCpp(
+                        engine,
+                        meshName?.text?.() ??
+                            refuse(
+                                call.node,
+                                "createMeshFromData's name is a string here.",
+                            ),
+                        typed(positions, "f32"),
+                        typed(normals, "f32"),
+                        typed(indices, "u32"),
+                        present.map((held, index) =>
+                            held
+                                ? `std::optional<bbl::js::F32Array>(${typed(streams[index], "f32")})`
+                                : "std::nullopt",
+                        ),
+                    );
+                });
+                return { kind: "mesh", sceneMeshIndex };
+            }
             // Each group's fade target by its kind; the fade's duration and
             // weight spelled from its options.
             case "crossFadeAnimationGroups": {
