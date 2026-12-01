@@ -14,7 +14,9 @@
  * Shape: a module-scope function declaration whose last statement returns
  * `loadGltf(engine, new Blob(...))`, `engine` a parameter read nowhere else.
  * A function of another shape is an ordinary call, and the inliner owns it;
- * one of this shape that cannot run at generation refuses.
+ * one of this shape that cannot run at generation refuses. The shape, the
+ * run's `loadGltf` and its document are both pipelines' (the IR folds the
+ * call before its engine reach, `foldGltfProducers`).
  */
 import ts from "typescript";
 import { GLB_MAGIC } from "../gltf-document.js";
@@ -32,27 +34,33 @@ import { finalReturn } from "./loop-control.js";
 import type { Value } from "./types.js";
 import { tryResolveFunctionDeclaration } from "./user-functions.js";
 
-interface ExecutedGltfShape {
+export interface GltfProducerShape {
     declaration: ts.FunctionDeclaration;
     name: string;
     /** The parameter the load names as its engine. */
     engine: number;
 }
 
+/** What recognizing a glTF producer reads: the program's symbols, refusals. */
+export type GltfProducerContext = Pick<
+    LoweringServices,
+    "checker" | "symbols" | "fail"
+>;
+
 type ExecutedGltfCallContext = AssetIntrinsicContext &
     Pick<LoweringServices, "runGenerationFunction">;
 
-const shapes = new EmissionWeakMap<ts.Node, ExecutedGltfShape | null>();
+const shapes = new EmissionWeakMap<ts.Node, GltfProducerShape | null>();
 
 function unwrapped(expression: ts.Expression): ts.Expression {
     return unwrapExpression(expression, { await: true });
 }
 
 /** The returned `loadGltf(p, new Blob(...))` of a module-scope function, or undefined. */
-function producerShape(
-    context: ExecutedGltfCallContext,
+export function gltfProducerShape(
+    context: GltfProducerContext,
     declaration: ts.Node,
-): ExecutedGltfShape | undefined {
+): GltfProducerShape | undefined {
     if (
         !ts.isFunctionDeclaration(declaration) ||
         !declaration.body ||
@@ -146,43 +154,66 @@ export function compileExecutedGltfFunctionCall(
     if (!declaration) return undefined;
     let shape = shapes.get(declaration);
     if (shape === undefined) {
-        shape = producerShape(context, declaration) ?? null;
+        shape = gltfProducerShape(context, declaration) ?? null;
         shapes.set(declaration, shape);
     }
     if (!shape) return undefined;
     const engineArgument = call.arguments[shape.engine];
-    if (!engineArgument || call.arguments.length !== 1) {
-        context.fail(
-            call,
-            `'${shape.name}' takes the engine its glTF loads into, alone.`,
-        );
-    }
+    if (!engineArgument || call.arguments.length !== 1)
+        context.fail(call, gltfProducerCallRefusal(shape));
     const engine = context.compileValue(engineArgument);
     context.expectKind(engine, "engine", engineArgument);
-    const label = `glTF producer '${shape.name}'`;
-    const document = context.runGenerationFunction(
-        shape.declaration,
-        [null],
-        label,
-        (name) =>
-            name === "loadGltf"
-                ? (_engine: unknown, source: unknown): string => {
-                      const blob = generationBlobBytes(source);
-                      if (!blob) {
-                          throw new Error(
-                              "its loadGltf was handed something other than a Blob.",
-                          );
-                      }
-                      // The pin tells GLB from JSON by the magic, not the type.
-                      const glb =
-                          blob.bytes.length >= 4 &&
-                          blob.bytes.readUInt32LE(0) === GLB_MAGIC;
-                      return `data:${glb ? "model/gltf-binary" : "model/gltf+json"};base64,${blob.bytes.toString("base64")}`;
-                  }
-                : undefined,
+    const document = producedGltfDocument(shape, call, context.fail, (label) =>
+        context.runGenerationFunction(
+            shape.declaration,
+            [null],
+            label,
+            gltfProducerStandIn,
+        ),
     );
-    if (typeof document !== "string") {
-        context.fail(call, `${label} returned no loaded document.`);
-    }
     return compileGeneratedGltfLoad(context, call, engine, document);
+}
+
+/** Why a producer's call other than of the engine alone is not lowered. */
+export function gltfProducerCallRefusal(shape: GltfProducerShape): string {
+    return `'${shape.name}' takes the engine its glTF loads into, alone.`;
+}
+
+/**
+ * The document a producer's run (`run`, given its label) loads: the
+ * `data:` URL its `loadGltf` stand-in (`gltfProducerStandIn`) returned.
+ */
+export function producedGltfDocument(
+    shape: GltfProducerShape,
+    call: ts.Node,
+    fail: (node: ts.Node, message: string) => never,
+    run: (label: string) => unknown,
+): string {
+    const label = `glTF producer '${shape.name}'`;
+    const document = run(label);
+    return typeof document === "string"
+        ? document
+        : fail(call, `${label} returned no loaded document.`);
+}
+
+/**
+ * The pinned imports a producer's run binds: its `loadGltf`, which records
+ * the Blob it is handed as the `data:` URL of its bytes.
+ */
+export function gltfProducerStandIn(name: string): unknown {
+    return name === "loadGltf"
+        ? (_engine: unknown, source: unknown): string => {
+              const blob = generationBlobBytes(source);
+              if (!blob) {
+                  throw new Error(
+                      "its loadGltf was handed something other than a Blob.",
+                  );
+              }
+              // The pin tells GLB from JSON by the magic, not the type.
+              const glb =
+                  blob.bytes.length >= 4 &&
+                  blob.bytes.readUInt32LE(0) === GLB_MAGIC;
+              return `data:${glb ? "model/gltf-binary" : "model/gltf+json"};base64,${blob.bytes.toString("base64")}`;
+          }
+        : undefined;
 }

@@ -44,6 +44,9 @@ import {
 } from "./ui-style-properties.js";
 import {
     uiAppendChildCpp,
+    uiFirstChildNodeCpp,
+    uiInsertChildCpp,
+    uiInsertTextCpp,
     uiAppendTextCpp,
     uiClassCpp,
     uiCreateElementCpp,
@@ -97,6 +100,11 @@ import {
     PERFORMANCE_MILLISECONDS_CPP,
 } from "./clocks.js";
 import { uiSelectorId } from "../ui-selector.js";
+import {
+    uiMarkupMatches,
+    uiMarkupQuery,
+    uiQueryMarkupCpp,
+} from "./ui-static-markup.js";
 import {
     classifyUiQuerySelector,
     uiQuerySelectorCpp,
@@ -2206,37 +2214,7 @@ export class PlatformCalls {
                     "Retained UI querySelector requires a statically-known retained root.",
                 );
             }
-            const id = uiSelectorId(selector);
-            const query = selector.match(/^\.([A-Za-z_][A-Za-z0-9_-]*)$/)
-                ? {
-                      kind: "class" as const,
-                      name: selector.slice(1),
-                      value: "",
-                  }
-                : id !== undefined
-                  ? {
-                        kind: "attribute" as const,
-                        name: "id",
-                        value: id,
-                    }
-                  : (() => {
-                        const matched = selector.match(
-                            /^\[([A-Za-z_:][A-Za-z0-9_:.-]*)=["']([^"']*)["']\]$/,
-                        );
-                        return matched
-                            ? {
-                                  kind: "attribute" as const,
-                                  name: matched[1]!.toLowerCase(),
-                                  value: matched[2]!,
-                              }
-                            : selector.match(/^[A-Za-z][A-Za-z0-9-]*$/)
-                              ? {
-                                    kind: "tag" as const,
-                                    name: selector.toLowerCase(),
-                                    value: "",
-                                }
-                              : undefined;
-                    })();
+            const query = uiMarkupQuery(selector, uiSelectorId(selector));
             if (!query) {
                 this.context.fail(
                     argumentAt(call, 0),
@@ -2250,11 +2228,7 @@ export class PlatformCalls {
                     "Retained UI markup queries require innerHTML owned directly by the queried root.",
                 );
             const match = descendants.markup.find((node) =>
-                query.kind === "class"
-                    ? node.classes.has(query.name)
-                    : query.kind === "tag"
-                      ? node.tag === query.name
-                      : node.attributes.get(query.name) === query.value,
+                uiMarkupMatches(node, query),
             );
             if (!descendants.complete || !match) {
                 this.context.fail(
@@ -2277,9 +2251,9 @@ export class PlatformCalls {
             }
             return {
                 kind: "ui-element",
-                cpp:
-                    `bbl::ui_query_markup(${engine}, ${element.cpp}, ` +
-                    `${match.id}u, ${this.context.cppString(match.tag)})`,
+                cpp: uiQueryMarkupCpp(engine, element.cpp, match, (text) =>
+                    this.context.cppString(text),
+                ),
                 engineCpp: engine,
                 uiTag: match.tag,
                 truthinessCpp: "true",
@@ -2327,10 +2301,14 @@ export class PlatformCalls {
                             ? `bbl::ui_query_markup_all(${engine}, ${element.cpp}, {${descendants.markup.map((node) => `{${node.id}u, ${this.context.cppString(node.tag)}}`).join(", ")}}, {bbl::UiSelectorTestKind::Class, ${this.context.cppString(matched[1]!)}, ""})`
                             : "bbl::js::Array<bbl::UiElementHandle>{" +
                               markupMatches
-                                  .map(
-                                      (node) =>
-                                          `bbl::ui_query_markup(${engine}, ${element.cpp}, ` +
-                                          `${node.id}u, ${this.context.cppString(node.tag)})`,
+                                  .map((node) =>
+                                      uiQueryMarkupCpp(
+                                          engine,
+                                          element.cpp,
+                                          node,
+                                          (text) =>
+                                              this.context.cppString(text),
+                                      ),
                                   )
                                   .join(", ") +
                               "}",
@@ -2511,7 +2489,16 @@ export class PlatformCalls {
             this.ui.recordUiStaticAppend(receiver, child, false);
             return {
                 ...child,
-                cpp: `bbl::ui_insert_child(${engine}, ${receiver.cpp}, ${child.cpp}, ${reference.kind === "json-null" ? "bbl::UiElementHandle{}" : optional ? `${reference.cpp}.value_or(bbl::UiElementHandle{})` : reference.cpp})`,
+                cpp: uiInsertChildCpp(
+                    engine,
+                    receiver.cpp,
+                    child.cpp,
+                    reference.kind === "json-null"
+                        ? "bbl::UiElementHandle{}"
+                        : optional
+                          ? `${reference.cpp}.value_or(bbl::UiElementHandle{})`
+                          : reference.cpp,
+                ),
             };
         }
         if (
@@ -2700,13 +2687,15 @@ export class PlatformCalls {
                     kind: "declaration",
                     type: "const auto",
                     name: reference,
-                    initializer: `bbl::ui_first_child_node(${engine}, ${receiver.cpp}, {${children
-                        .flatMap((child) =>
+                    initializer: uiFirstChildNodeCpp(
+                        engine,
+                        receiver.cpp,
+                        children.flatMap((child) =>
                             "spread" in child || isStringValue(child)
                                 ? []
                                 : [child.cpp],
-                        )
-                        .join(", ")}})`,
+                        ),
+                    ),
                 });
             const insert = (value: Value): string => {
                 const text = isStringValue(value);
@@ -2733,8 +2722,18 @@ export class PlatformCalls {
                 this.ui.recordUiStaticAppend(receiver, child, !reference);
                 if (reference)
                     return text
-                        ? `bbl::ui_insert_text(${engine}, ${receiver.cpp}, ${value.cpp}, ${reference})`
-                        : `bbl::ui_insert_child(${engine}, ${receiver.cpp}, ${child.cpp}, ${reference})`;
+                        ? uiInsertTextCpp(
+                              engine,
+                              receiver.cpp,
+                              value.cpp,
+                              reference,
+                          )
+                        : uiInsertChildCpp(
+                              engine,
+                              receiver.cpp,
+                              child.cpp,
+                              reference,
+                          );
                 if (text)
                     return uiAppendTextCpp(engine, receiver.cpp, value.cpp);
                 return uiAppendChildCpp(engine, receiver.cpp, child.cpp);

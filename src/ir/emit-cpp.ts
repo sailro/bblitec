@@ -67,6 +67,7 @@ import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
     engineCallName,
     generationValue,
+    UNKNOWN_AT_GENERATION,
     isFrameYieldStatement,
     objectFields,
     unview,
@@ -205,6 +206,11 @@ function handleOf(kind: Held): EngineObjectKind | undefined {
     return handle !== undefined && isEngineObjectKind(handle)
         ? handle
         : undefined;
+}
+
+/** The C++ name of a program function, in `bbl_program`. */
+export function functionCppName(fn: IrFunction): string {
+    return `f${fn.id}_${identifier(fn.name)}`;
 }
 
 /** A C++ identifier fragment of a source name. */
@@ -515,7 +521,7 @@ class ProgramEmitter {
             }
         }
         for (const fn of program.functions)
-            this.functionNames.set(fn, `f${fn.id}_${identifier(fn.name)}`);
+            this.functionNames.set(fn, functionCppName(fn));
         for (const statement of program.entry.body.statements)
             if (
                 statement.kind === "declare" &&
@@ -955,6 +961,7 @@ class ProgramEmitter {
         scope: Scope,
         bindings?: EngineBinding[],
         bindEffects = false,
+        propertyObject = false,
     ): EngineOperand {
         const object = unview(expression);
         const spell = () => this.spell(expression, scope).cpp;
@@ -1041,7 +1048,7 @@ class ProgramEmitter {
             });
             return (spelledOnce = { ...spelled, cpp: held });
         };
-        const handle = this.engineTypeOf(expression);
+        const handle = this.engineTypeOf(expression, propertyObject);
         // A render texture a task publishes, read where a slot takes it.
         const renderTexture = (): string | undefined => {
             const read = unview(expression);
@@ -1239,6 +1246,14 @@ class ProgramEmitter {
         };
     }
 
+    /** The object whose property an engine read or store takes (`engineOperand`'s `propertyObject`). */
+    private propertyObjectOperand(
+        expression: IrExpression,
+        scope: Scope,
+    ): EngineOperand {
+        return this.engineOperand(expression, scope, undefined, false, true);
+    }
+
     /**
      * The engine object an expression is: its handle as storage holds it,
      * or, held in a dynamic place, the one its type names (storage's
@@ -1249,6 +1264,7 @@ class ProgramEmitter {
      */
     private engineTypeOf(
         expression: IrExpression,
+        propertyObject = false,
     ): EngineObjectKind | undefined {
         const read = unview(expression);
         // A local typed as an engine object that storage holds dynamic holds
@@ -1264,13 +1280,32 @@ class ProgramEmitter {
         // object (`engine._device`, the GPU device).
         const owner =
             read.kind === "property"
-                ? this.engineTypeOf(read.object)
+                ? this.engineTypeOf(read.object, true)
                 : undefined;
+        // Where a property of it is read or stored (`propertyObject`), a
+        // DOM element that may be absent, unboxed checked (a TypeError for
+        // null, as JavaScript's), or an element's view.
+        const element = (value: IrExpression): EngineObjectKind | undefined => {
+            if (!propertyObject) return undefined;
+            const representation = this.storage.representation(value);
+            return representation.kind === "handle" &&
+                representation.handle === "ui-element"
+                ? "ui-element"
+                : undefined;
+        };
         return (
             handleOf(held(this.storage.representation(expression))) ??
             handleOf(held(this.storage.representation(read))) ??
+            element(expression) ??
             engineHandleKind(expression.type) ??
             engineHandleKind(read.type) ??
+            // An element's view: its class list, style or dataset.
+            (propertyObject &&
+            owner === "ui-element" &&
+            read.kind === "property" &&
+            ["classList", "style", "dataset"].includes(read.name)
+                ? "ui-element"
+                : undefined) ??
             (owner && read.kind === "property"
                 ? helperHandleRead(owner, read.name, "", "")?.handle
                 : undefined)
@@ -1468,10 +1503,10 @@ class ProgramEmitter {
         if (
             value.kind !== "assign" ||
             value.target.kind !== "property" ||
-            !this.engineTypeOf(value.target.object)
+            !this.engineTypeOf(value.target.object, true)
         )
             return undefined;
-        const object = this.engineOperand(value.target.object, scope);
+        const object = this.propertyObjectOperand(value.target.object, scope);
         return this.engine(value.node, scope).write(
             object,
             value.target.name,
@@ -1496,7 +1531,7 @@ class ProgramEmitter {
         if (
             expression.operator !== undefined ||
             target.kind !== "property" ||
-            !this.engineTypeOf(target.object)
+            !this.engineTypeOf(target.object, true)
         )
             return undefined;
         const node = expression.node;
@@ -1513,7 +1548,7 @@ class ProgramEmitter {
             );
         const stored = this.temporary();
         const write = this.engine(node, scope).write(
-            this.engineOperand(target.object, scope),
+            this.propertyObjectOperand(target.object, scope),
             target.name,
             { ...value, cpp: stored },
             node,
@@ -1565,10 +1600,13 @@ class ProgramEmitter {
         scope: Scope,
     ): Spelled | undefined {
         const vector = expression.object;
-        if (vector.kind !== "property" || !this.engineTypeOf(vector.object))
+        if (
+            vector.kind !== "property" ||
+            !this.engineTypeOf(vector.object, true)
+        )
             return undefined;
         const read = this.engine(expression.node, scope).vectorComponentRead(
-            this.engineOperand(vector.object, scope),
+            this.propertyObjectOperand(vector.object, scope),
             vector.name,
             expression.name,
         );
@@ -1591,10 +1629,13 @@ class ProgramEmitter {
             return undefined;
         // Through a view of the member (`material._anisotropy!.intensity`).
         const vector = unview(value.target.object);
-        if (vector.kind !== "property" || !this.engineTypeOf(vector.object))
+        if (
+            vector.kind !== "property" ||
+            !this.engineTypeOf(vector.object, true)
+        )
             return undefined;
         return this.engine(value.node, scope).vectorComponentWrite(
-            this.engineOperand(vector.object, scope),
+            this.propertyObjectOperand(vector.object, scope),
             vector.name,
             value.target.name,
             this.engineOperand(value.value, scope),
@@ -3207,10 +3248,13 @@ class ProgramEmitter {
                 const target = this.renderTaskTargetRead(expression, scope);
                 if (target) return target;
                 // An engine object's property is the engine's.
-                if (this.engineTypeOf(expression.object))
+                if (this.engineTypeOf(expression.object, true))
                     return this.engineResult(
                         this.engine(node, scope).read(
-                            this.engineOperand(expression.object, scope),
+                            this.propertyObjectOperand(
+                                expression.object,
+                                scope,
+                            ),
                             expression.name,
                             node,
                         ),
@@ -5192,6 +5236,10 @@ class ProgramEmitter {
             string: (operand) => this.stringOf(operand, node),
             number: (operand) => this.numeric(operand, node),
             refuse: (message) => refuse(node, message),
+            realm: () => this.engineProgram?.facts.realm ?? false,
+            markupQuery: () =>
+                this.engineProgram &&
+                this.engine(node, scope).markupQuery(node),
             styleAttribute: () =>
                 this.engineProgram &&
                 this.engine(node, scope).styleAttribute(node),
@@ -5203,7 +5251,9 @@ class ProgramEmitter {
      * compiler runs it (`engineTimeout` and the engine calls of
      * schedulers.ts); undefined for another call, or without an engine,
      * where the realm's event loop runs timers. An animation frame is the
-     * engine's frame, a realm's too.
+     * engine's frame; in a realm, once the engine is stopped, the window's
+     * repaint on the realm's loop, which the browser goes on with (the
+     * entry compiler's realm frame), a cancel following the same rule.
      */
     private engineTimer(
         name: string,
@@ -5227,11 +5277,16 @@ class ProgramEmitter {
                         spelling.refuse(
                             `'${name}' on an engine takes a request's id.`,
                         );
+                    const engine = this.hostEngineReference(
+                        engineLocal,
+                        scope,
+                        node,
+                    );
+                    const number = spelling.number(id!);
                     return {
-                        cpp: engineCancelAnimationFrameCpp(
-                            this.hostEngineReference(engineLocal, scope, node),
-                            spelling.number(id!),
-                        ),
+                        cpp: this.engineProgram?.facts.realm
+                            ? `[&](auto& engine, double id) { if (engine.stopped) bbl::ir::cancel_animation_frame(bbl::ir::Value(id)); else ${engineCancelAnimationFrameCpp("engine", "id")}; }(${engine}, ${number})`
+                            : engineCancelAnimationFrameCpp(engine, number),
                         held: "void",
                     };
                 },
@@ -5249,11 +5304,16 @@ class ProgramEmitter {
                         spelling.refuse(
                             `'${name}' on an engine takes a callback.`,
                         );
+                    const engine = this.hostEngineReference(
+                        engineLocal,
+                        scope,
+                        node,
+                    );
+                    const value = spelling.convert(callback!, "value");
                     return {
-                        cpp: `static_cast<double>(${engineAnimationFrameCpp(
-                            this.hostEngineReference(engineLocal, scope, node),
-                            `bbl::ir::frame_callback(${spelling.convert(callback!, "value")})`,
-                        )})`,
+                        cpp: this.engineProgram?.facts.realm
+                            ? `[&](auto& engine, bbl::ir::Value callback) { return engine.stopped ? bbl::ir::request_animation_frame(callback) : static_cast<double>(${engineAnimationFrameCpp("engine", "bbl::ir::frame_callback(callback)")}); }(${engine}, ${value})`
+                            : `static_cast<double>(${engineAnimationFrameCpp(engine, `bbl::ir::frame_callback(${value})`)})`,
                         held: "number",
                     };
                 },
@@ -5350,11 +5410,19 @@ class ProgramEmitter {
             argument: IrArgument | undefined,
         ): IntrinsicOperand => {
             const closure = argument && unview(argument.value);
+            const known = argument
+                ? generationValue(argument.value)
+                : UNKNOWN_AT_GENERATION;
             return {
                 cpp,
                 held: operand.held,
                 spread: argument?.spread ?? false,
                 constant: argument ? constantOf(argument.value) : undefined,
+                ...(known !== UNKNOWN_AT_GENERATION &&
+                typeof known === "object" &&
+                known !== null
+                    ? { known }
+                    : {}),
                 ...(closure?.kind === "closure"
                     ? { closureParameters: closure.function.parameters.length }
                     : {}),

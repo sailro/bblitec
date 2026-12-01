@@ -133,6 +133,7 @@ import {
     SSAO_RECORD_FIELDS,
     ssaoRecordCpp,
     ssaoRecordOf,
+    ssaoTemporalCpp,
 } from "./intrinsics/ssao-options.js";
 import type { PhysicsIntrinsicContext } from "./intrinsics/physics.js";
 import type { LoweringServices } from "./lowering-services.js";
@@ -5601,7 +5602,7 @@ export class PropertyAccessLowerer {
         if (property === "temporal") {
             return {
                 kind: "task-record",
-                cpp: `bbl::SsaoTemporalRef{${owner.cpp}}`,
+                cpp: ssaoTemporalCpp(owner.cpp),
                 taskRecord: "temporal",
                 ssaoTask: manifest,
                 ...engineCpp,

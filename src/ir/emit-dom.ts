@@ -8,6 +8,7 @@ import {
     uiDatasetValueCpp,
     uiSetAttributeCpp,
     uiSetDeclaredAttributeCpp,
+    uiSetInnerRmlCpp,
     uiSetTextCpp,
 } from "../compiler/ui-operations.js";
 import { declaredInDomLibrary, libraryName } from "../compiler/symbols.js";
@@ -27,7 +28,9 @@ import {
 } from "../compiler/ui-style-properties.js";
 import { UI_BORDER_IMAGE_LONGHANDS } from "../ui-border-image.js";
 import { stringLiteral } from "../cpp-literals.js";
-import { isNullable } from "../compiler/type-facts.js";
+import { isNullable, unionMembers } from "../compiler/type-facts.js";
+import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
+import type { IrExpression } from "./model.js";
 import { unview } from "./engine.js";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
 import { refuse, refusalOrigin } from "./refusal.js";
@@ -44,14 +47,45 @@ function refuseDom(node: ts.Node, message: string): never {
  * operations take.)
  */
 function viewOf(object: EngineOperand): "element" | "style" | "dataset" {
-    const symbol = object.expression.type.getSymbol();
-    if (!symbol || !declaredInDomLibrary(symbol)) return "element";
-    const name = libraryName(symbol);
-    return name === "CSSStyleDeclaration"
-        ? "style"
-        : name === "DOMStringMap"
-          ? "dataset"
-          : "element";
+    return domViewOf(object.expression);
+}
+
+/**
+ * The view of a DOM element an expression is (`viewOf`): one its type
+ * names, or an element's `style` or `dataset` read where its type does not
+ * name the view (`Element`'s, which the library declares without one).
+ */
+export function domViewOf(
+    expression: IrExpression,
+): "element" | "style" | "dataset" {
+    const symbol = expression.type.getSymbol();
+    const name =
+        symbol && declaredInDomLibrary(symbol)
+            ? libraryName(symbol)
+            : undefined;
+    if (name === "CSSStyleDeclaration") return "style";
+    if (name === "DOMStringMap") return "dataset";
+    const read = unview(expression);
+    if (
+        name === undefined &&
+        read.kind === "property" &&
+        (read.name === "style" || read.name === "dataset")
+    ) {
+        const present = unionMembers(read.object.type).filter(
+            (member) =>
+                !(member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)),
+        );
+        if (
+            present.length > 0 &&
+            present.every(
+                (member) =>
+                    member.symbol !== undefined &&
+                    isUiElementHandleType(member.symbol),
+            )
+        )
+            return read.name;
+    }
+    return "element";
 }
 
 /**
@@ -138,6 +172,8 @@ export interface UiElementStore {
         ((engine: string, element: string) => readonly string[]) | undefined;
     /** Where the store is a style declaration's, whether generation audited its known value (the reach's). */
     readonly auditedStyle: boolean;
+    /** Where the store is an `innerHTML` of markup generation knows, its RML (the reach's). */
+    readonly markup: string | undefined;
 }
 
 /**
@@ -160,16 +196,19 @@ export function uiElementWrite(store: UiElementStore): string | false {
     const text = (): string =>
         store.string
             ? value.cpp
-            : value.stringified &&
-                !(
-                    value.expression.type.flags &
-                    (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
-                ) &&
-                !isNullable(value.expression.type)
-              ? value.stringified()
-              : refused(
-                    `A store of a value not held as a string, which may be null or undefined, to the DOM property ${name} is not spelled yet.`,
-                );
+            : // `textContent` is a nullable DOMString: null and undefined store empty text.
+              name === "textContent" && value.boxed
+              ? `bbl::ir::nullable_dom_string(${value.boxed()})`
+              : value.stringified &&
+                  !(
+                      value.expression.type.flags &
+                      (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
+                  ) &&
+                  !isNullable(value.expression.type)
+                ? value.stringified()
+                : refused(
+                      `A store of a value not held as a string, which may be null or undefined, to the DOM property ${name} is not spelled yet.`,
+                  );
     const view = viewOf(object);
     const written = unview(value.expression);
     if (view === "style")
@@ -202,6 +241,8 @@ export function uiElementWrite(store: UiElementStore): string | false {
                     `A store of a value not held as a number to a canvas's ${name} is not spelled yet.`,
                 ),
         )};`;
+    if (name === "innerHTML" && store.markup !== undefined)
+        return `${uiSetInnerRmlCpp(engine, object.cpp, stringLiteral(store.markup))};`;
     if (name === "textContent" || name === "innerText")
         return [
             ...(store.styleSheet?.(engine, object.cpp) ?? []),

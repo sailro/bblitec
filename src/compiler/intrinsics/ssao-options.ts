@@ -15,10 +15,6 @@ import type {
     SsaoTaskManifest,
     Value,
 } from "../types.js";
-import {
-    compileOptionalStaticBoolean,
-    staticNumberValue,
-} from "../option-helpers.js";
 import { recordAt } from "../record-access.js";
 import {
     SSAO_INTRINSICS,
@@ -29,7 +25,13 @@ import { isPbrMaterialValue } from "../values/model.js";
 import { compileRenderTextureValue } from "./engine-options.js";
 import type { EngineIntrinsicContext } from "./engine.js";
 import type { LoweringServices } from "../lowering-services.js";
-import { compileDescriptorOptions } from "./post-process-options.js";
+import {
+    compilerTaskDescriptor,
+    descriptorOptions,
+    type TaskDescriptor,
+} from "./post-process-options.js";
+import { stringLiteral } from "../../cpp-literals.js";
+import type { SceneManifestRecorder } from "../scene-manifest.js";
 
 /** The config members the task reads as handles, or compiles itself. */
 const HANDLE_OPTIONS = new EmissionSet([
@@ -53,7 +55,7 @@ export function isSsaoIntrinsic(name: string): boolean {
 export type SsaoRecord = "task" | NonNullable<Value["taskRecord"]>;
 
 /** One setting a record publishes, as the native record holds it. */
-interface SsaoRecordField {
+export interface SsaoRecordField {
     native: string;
     kind: "boolean" | "number" | "string";
     /** The pin derives it (`active`, `resetVersion`): a read, never a write. */
@@ -90,6 +92,41 @@ export const SSAO_RECORD_FIELDS: Readonly<
     },
 };
 
+/** Why a write of an SSAO record's setting is not lowered, as both pipelines refuse it. */
+export function ssaoWriteRefusal(
+    record: SsaoRecord,
+    setting: string,
+    why: string,
+): string {
+    return `SSAO ${record} '${setting}' write is not lowered: ${why}.`;
+}
+
+/** Why a normal input of another attachment than the task's is not lowered. */
+export function ssaoNormalAttachmentConflict(
+    held: GeometryTextureTypeName,
+): string {
+    return `the task's normal input is its ${held} attachment, and one plan composes one normal format`;
+}
+
+/**
+ * The setting a write names on an SSAO record (`SSAO_RECORD_FIELDS`),
+ * refusing (`fail`) one the record does not publish or the pin derives.
+ */
+export function writtenSsaoSetting(
+    record: SsaoRecord,
+    setting: string,
+    fail: (message: string) => never,
+): SsaoRecordField {
+    const refuse = (why: string): never =>
+        fail(ssaoWriteRefusal(record, setting, why));
+    const field = SSAO_RECORD_FIELDS[record][setting];
+    if (!field)
+        return refuse(
+            `the ${record === "task" ? "task" : "record"} publishes no such setting`,
+        );
+    return field.derived ? refuse("the pin derives it") : field;
+}
+
 /** The record an SSAO value names, if it names one. */
 export function ssaoRecordOf(value: Value): SsaoRecord | undefined {
     if (!value.ssaoTask) return undefined;
@@ -108,97 +145,227 @@ export function ssaoRecordCpp(
         : `bbl::ssao_record(${engine}, ${owner})`;
 }
 
-/** What `config.temporal` compiles to beyond the options composition forwards. */
-interface CompiledTemporal {
-    options: Record<string, PostProcessOptionValue>;
-    /** `velocityTexture` as the factory's argument, with what composition reads of it. */
-    velocity?: {
-        cpp: string;
-        attachment: GeometryTextureTypeName;
-        previousDepth: boolean;
-    };
-    /** A `historySamples` only run time knows, as the factory's argument. */
-    historySamples?: string;
+/** `task.temporal`: the reference naming the task's temporal settings. */
+export function ssaoTemporalCpp(task: string): string {
+    return `bbl::SsaoTemporalRef{${task}}`;
 }
 
-/** `config.temporal`: a boolean, or the reconstruction options this port carries. */
-function compileTemporal(
-    context: EngineIntrinsicContext,
-    object: ts.ObjectLiteralExpression,
-): CompiledTemporal {
-    const expression = context.objectProperty(object, "temporal");
-    if (!expression) return { options: {} };
-    const unwrapped = context.unwrap(expression);
-    if (!ts.isObjectLiteralExpression(unwrapped)) {
+/** The SSAO entry points' native calls, which both pipelines spell. */
+export const SSAO_CALLS = {
+    /** The generated factory of the task `taskIndex` composed. */
+    task: (
+        taskIndex: number,
+        engine: string,
+        depth: string,
+        normal: string,
+        camera: string,
+        velocity: string,
+        historySamples: string,
+    ): string =>
+        `bbl::upstream::create_ssao_task_${taskIndex}(${engine}, ${depth}, ${normal}, ${camera}, ${velocity}, ${historySamples})`,
+    /** An enabler's install, returning its settings' reference. */
+    enabler: (
+        record: "half-resolution" | "motion-pruning",
+        engine: string,
+        task: string,
+    ): string =>
+        `bbl::${record === "half-resolution" ? "enable_ssao_half_resolution" : "enable_ssao_motion_pruning"}(${engine}, ${task})`,
+    resetTemporal: (engine: string, settings: string): string =>
+        `bbl::upstream::reset_ssao_temporal(${ssaoRecordCpp("temporal", engine, settings)})`,
+    /** `enablePbrSsao`'s promise; `materials` the list given, or `std::nullopt`. */
+    pbr: (
+        engine: string,
+        scene: string,
+        task: string,
+        materials: string,
+        binding: { readonly texture: string; readonly sampler: string },
+        pluginId: number,
+    ): string =>
+        `bbl::enable_pbr_ssao(${engine}, ${scene}, ${task}, ${materials}, ` +
+        `${stringLiteral(binding.texture)}, ${stringLiteral(binding.sampler)}, ` +
+        `[](std::uint8_t signature) { return bblscene::pbr_plugin_signature_append(signature, ${pluginId}u); })`,
+} as const;
+
+/**
+ * The pinned PBR plugin `enablePbrSsao` appends and the one texture it
+ * samples; refuses (`fail`) a pin whose plugin samples another count.
+ */
+export function ssaoPbrPlugin(fail: (message: string) => never): {
+    readonly plugin: ReturnType<typeof ssaoPbrPluginManifest>;
+    readonly binding: { readonly texture: string; readonly sampler: string };
+} {
+    const plugin = ssaoPbrPluginManifest();
+    const [binding, ...others] = plugin.samplers ?? [];
+    if (!binding || others.length > 0)
+        return fail(
+            "The pinned PBR SSAO plugin no longer samples exactly one texture.",
+        );
+    return { plugin, binding };
+}
+
+/**
+ * `enablePbrSsao` without a list: its plugin appended to every PBR material
+ * the program made so far, its views aside, and to every asset's.
+ */
+export function recordScenePbrSsaoPlugin(
+    manifest: Pick<
+        SceneManifestRecorder,
+        "scenePbrMaterials" | "recordPbrStateWrite"
+    >,
+    pluginId: number,
+): void {
+    manifest.scenePbrMaterials.forEach((material, index) => {
+        if (!material.noColorView && !material.esmShadowView)
+            manifest.recordPbrStateWrite(
+                { scenePbrMaterialIndex: index },
+                { pluginAppend: pluginId },
+            );
+    });
+    manifest.recordPbrStateWrite({}, { pluginAppend: pluginId });
+}
+
+/** What a pipeline knows at generation of an SSAO task's normal and temporal inputs. */
+export interface SsaoInputs {
+    /** The normal input's attachment, and whether creation knows it is present. */
+    readonly normal?: {
+        readonly attachment: GeometryTextureTypeName;
+        readonly known: boolean;
+    };
+    readonly temporal: SsaoTemporalDecision;
+    /** The attachment `temporal.velocityTexture` names, where it names one. */
+    readonly velocity?: GeometryTextureTypeName;
+}
+
+/** `config.temporal` as composition records it (`decideSsaoTemporal`). */
+export interface SsaoTemporalDecision {
+    /** The options composition forwards to the pin's factory. */
+    readonly options: Readonly<Record<string, PostProcessOptionValue>>;
+    /** Present where `velocityTexture` is named, with `velocityHasPreviousDepth`. */
+    readonly velocity?: { readonly previousDepth: boolean };
+    /** `historySamples` only run time knows, which is the factory's argument. */
+    readonly runTimeHistorySamples: boolean;
+}
+
+/**
+ * `config.temporal`: a boolean, or the reconstruction options this port
+ * carries, as both pipelines decide them; each pipeline compiles the
+ * velocity input and a run-time `historySamples` the decision names.
+ */
+export function decideSsaoTemporal(
+    descriptor: TaskDescriptor,
+): SsaoTemporalDecision {
+    if (!descriptor.property("temporal"))
+        return { options: {}, runTimeHistorySamples: false };
+    if (!descriptor.isObject("temporal"))
         return {
             options: {
-                temporal: compileOptionalStaticBoolean(
-                    context,
-                    expression,
-                    true,
+                temporal: descriptor.optionValue(
+                    "temporal",
                     "createSsaoTask temporal",
+                    { kind: "boolean" },
                 ),
             },
+            runTimeHistorySamples: false,
         };
-    }
-    const compiled: CompiledTemporal = { options: {} };
-    const options = compiled.options;
-    let velocity:
-        { cpp: string; attachment: GeometryTextureTypeName } | undefined;
+    const temporal = descriptor.object("temporal");
+    const options: Record<string, PostProcessOptionValue> = {};
+    let velocity = false;
     let previousDepth = false;
-    for (const property of unwrapped.properties) {
-        const key = ts.isPropertyAssignment(property)
-            ? context.propertyName(property.name)
-            : undefined;
-        if (!key || !ts.isPropertyAssignment(property)) {
-            return context.fail(
-                property,
-                "createSsaoTask temporal options must be named properties.",
-            );
-        }
+    let runTimeHistorySamples = false;
+    for (const key of temporal.names) {
+        const label = `createSsaoTask temporal.${key}`;
         if (key === "enabled") {
-            options["temporal.enabled"] = compileOptionalStaticBoolean(
-                context,
-                property.initializer,
-                true,
-                "createSsaoTask temporal.enabled",
-            );
+            options["temporal.enabled"] = temporal.optionValue(key, label, {
+                kind: "boolean",
+            });
         } else if (key === "historySamples") {
             // The limit selects no pass: one only run time knows is the
             // factory's argument, validated there as the pin validates it.
-            const known = staticNumberValue(context, property.initializer);
+            const known = temporal.generationNumber(key);
             if (known !== undefined) options["temporal.historySamples"] = known;
-            else
-                compiled.historySamples = context.compileNumber(
-                    property.initializer,
-                    "double",
-                );
+            else runTimeHistorySamples = true;
         } else if (key === "velocityTexture") {
-            velocity = geometryAttachmentInput(
-                context,
-                property.initializer,
-                "createSsaoTask temporal.velocityTexture",
-            );
+            velocity = true;
         } else if (key === "velocityHasPreviousDepth") {
-            previousDepth = compileOptionalStaticBoolean(
-                context,
-                property.initializer,
-                false,
-                "createSsaoTask temporal.velocityHasPreviousDepth",
-            );
+            previousDepth =
+                temporal.optionValue(key, label, { kind: "boolean" }) === true;
         } else {
-            return context.fail(
-                property,
+            return temporal.fail(
+                temporal.property(key) ?? temporal.site,
                 `createSsaoTask temporal.${key} is not a reconstruction option the pin declares.`,
             );
         }
     }
-    if (velocity) compiled.velocity = { ...velocity, previousDepth };
-    else if (previousDepth) {
-        // The pin's own refusal: previous depth names the velocity's Z.
+    // The pin's own refusal: previous depth names the velocity's Z.
+    if (!velocity && previousDepth)
         options["temporal.velocityHasPreviousDepth"] = true;
-    }
-    return compiled;
+    return {
+        options,
+        ...(velocity ? { velocity: { previousDepth } } : {}),
+        runTimeHistorySamples,
+    };
+}
+
+/**
+ * One `createSsaoTask` task as composition records it: its name and the
+ * settings forwarded whole to the pin's factory, generation's, beside the
+ * inputs a pipeline read (`SsaoInputs`).
+ */
+export function decideSsaoTask(
+    descriptor: TaskDescriptor,
+    inputs: SsaoInputs,
+    taskIndex: number,
+): SsaoTaskManifest {
+    const name = descriptor.property("name")
+        ? descriptor.knownString("name")
+        : undefined;
+    const options = {
+        ...descriptorOptions(
+            descriptor,
+            { module: SSAO_MODULE, factory: "createSsaoTask" },
+            HANDLE_OPTIONS,
+        ),
+        ...inputs.temporal.options,
+    };
+    if (options.normalSpace !== undefined && options.normalSpace !== "view")
+        descriptor.fail(
+            descriptor.site,
+            "createSsaoTask normalSpace 'world' is not lowered; supply view-space normals.",
+        );
+    return {
+        taskIndex,
+        ...(name !== undefined ? { name } : {}),
+        options,
+        ...(inputs.normal ? { normalAttachment: inputs.normal.attachment } : {}),
+        initialNormal: inputs.normal !== undefined,
+        ...(inputs.temporal.velocity && inputs.velocity
+            ? {
+                  velocity: {
+                      attachment: inputs.velocity,
+                      previousDepth: inputs.temporal.velocity.previousDepth,
+                  },
+              }
+            : {}),
+        halfResolution: false,
+        motionPruning: false,
+        live: [],
+    };
+}
+
+/** The `config.temporal` member `name` its decision names (`decideSsaoTemporal`). */
+function temporalMember(
+    context: EngineIntrinsicContext,
+    object: ts.ObjectLiteralExpression,
+    name: string,
+): ts.Expression {
+    const temporal = context.expectObjectLiteral(
+        context.objectProperty(object, "temporal") ??
+            context.fail(object, "createSsaoTask names no temporal options."),
+    );
+    return (
+        context.objectProperty(temporal, name) ??
+        context.fail(temporal, `createSsaoTask temporal names no ${name}.`)
+    );
 }
 
 /** What compiling an SSAO normal input reads: values, the condition, refusals. */
@@ -298,7 +465,6 @@ export function compileSsaoIntrinsic(
                 call,
                 importedName,
                 "half-resolution",
-                "enable_ssao_half_resolution",
             );
         case "resetSsaoTemporal": {
             context.expectArgumentCount(call, 1, 1);
@@ -311,7 +477,10 @@ export function compileSsaoIntrinsic(
             }
             return {
                 kind: "void",
-                cpp: `bbl::upstream::reset_ssao_temporal(${ssaoRecordCpp("temporal", context.requireEngine(settings, call), settings.cpp)})`,
+                cpp: SSAO_CALLS.resetTemporal(
+                    context.requireEngine(settings, call),
+                    settings.cpp,
+                ),
             };
         }
         case "enablePbrSsao":
@@ -322,7 +491,6 @@ export function compileSsaoIntrinsic(
                 call,
                 importedName,
                 "motion-pruning",
-                "enable_ssao_motion_pruning",
             );
     }
     return context.fail(call, `'${importedName}' is not an SSAO entry point.`);
@@ -338,7 +506,6 @@ function compileSsaoEnabler(
     call: ts.CallExpression,
     intrinsic: string,
     record: "half-resolution" | "motion-pruning",
-    native: string,
 ): Value {
     context.expectArgumentCount(call, 1, 1);
     const task = context.compileValue(argumentAt(call, 0));
@@ -347,7 +514,7 @@ function compileSsaoEnabler(
     const engine = context.requireEngine(task, call);
     return {
         kind: "task-record",
-        cpp: `bbl::${native}(${engine}, ${task.cpp})`,
+        cpp: SSAO_CALLS.enabler(record, engine, task.cpp),
         taskRecord: record,
         ssaoTask: manifest,
         engineCpp: engine,
@@ -373,14 +540,9 @@ function compileEnablePbrSsao(
     const task = context.compileValue(argumentAt(call, 1));
     ssaoTaskOf(context, task, call, "enablePbrSsao");
     context.expectSameEngine(scene, task, call);
-    const plugin = ssaoPbrPluginManifest();
-    const [binding, ...others] = plugin.samplers ?? [];
-    if (!binding || others.length > 0) {
-        return context.fail(
-            call,
-            "The pinned PBR SSAO plugin no longer samples exactly one texture.",
-        );
-    }
+    const { plugin, binding } = ssaoPbrPlugin((message) =>
+        context.fail(call, message),
+    );
     const id = context.sceneManifest.pbrPluginId(plugin);
     const listExpression = call.arguments[2];
     let materials = "std::nullopt";
@@ -414,15 +576,7 @@ function compileEnablePbrSsao(
         });
         materials = `std::vector<bbl::MaterialHandle>{${handles.join(", ")}}`;
     } else {
-        context.sceneManifest.scenePbrMaterials.forEach((material, index) => {
-            if (!material.noColorView && !material.esmShadowView) {
-                context.sceneManifest.recordPbrStateWrite(
-                    { scenePbrMaterialIndex: index },
-                    { pluginAppend: id },
-                );
-            }
-        });
-        context.sceneManifest.recordPbrStateWrite({}, { pluginAppend: id });
+        recordScenePbrSsaoPlugin(context.sceneManifest, id);
     }
     context.reachFeature("material:pbr", call);
     // The pin's enabler calls `enableMaterialPlugins(scene)` itself.
@@ -432,10 +586,7 @@ function compileEnablePbrSsao(
     const engine = context.requireEngine(task, call);
     return {
         kind: "promise",
-        cpp:
-            `bbl::enable_pbr_ssao(${engine}, ${scene.cpp}, ${task.cpp}, ${materials}, ` +
-            `${context.cppString(binding.texture)}, ${context.cppString(binding.sampler)}, ` +
-            `[](std::uint8_t signature) { return bblscene::pbr_plugin_signature_append(signature, ${id}u); })`,
+        cpp: SSAO_CALLS.pbr(engine, scene.cpp, task.cpp, materials, binding, id),
         promiseType: "bbl::js::PromiseVoid",
         promiseResult: { kind: "void", cpp: "" },
     };
@@ -448,10 +599,6 @@ function compileCreateSsaoTask(
 ): Value {
     context.reachFeature("renderer:ssao", call);
     const object = context.expectObjectLiteral(argumentAt(call, 0));
-    const nameExpression = context.objectProperty(object, "name");
-    const name = nameExpression
-        ? context.compileStringLiteral(nameExpression)
-        : undefined;
     const depthExpression = context.objectProperty(object, "depthTexture");
     if (!depthExpression)
         return context.fail(object, "createSsaoTask requires a depthTexture.");
@@ -491,48 +638,52 @@ function compileCreateSsaoTask(
         return context.fail(object, "createSsaoTask requires a camera.");
     const camera = context.compileValue(cameraExpression);
     context.expectKind(camera, "camera", cameraExpression);
-    const temporal = compileTemporal(context, object);
-    const options = {
-        ...compileDescriptorOptions(
+    const descriptor = compilerTaskDescriptor(context, object);
+    const temporal = decideSsaoTemporal(descriptor);
+    const velocity =
+        temporal.velocity &&
+        geometryAttachmentInput(
             context,
-            object,
-            { module: SSAO_MODULE, factory: "createSsaoTask" },
-            HANDLE_OPTIONS,
-        ),
-        ...temporal.options,
-    };
-    if (options.normalSpace !== undefined && options.normalSpace !== "view") {
-        context.fail(
-            object,
-            "createSsaoTask normalSpace 'world' is not lowered; supply view-space normals.",
+            temporalMember(context, object, "velocityTexture"),
+            "createSsaoTask temporal.velocityTexture",
         );
-    }
-    const manifest: SsaoTaskManifest = {
-        taskIndex: context.sceneManifest.ssaoTasks.length,
-        ...(name !== undefined ? { name } : {}),
-        options,
-        ...(normalAttachment !== undefined ? { normalAttachment } : {}),
-        initialNormal: normalAttachment !== undefined,
-        ...(temporal.velocity
-            ? {
-                  velocity: {
-                      attachment: temporal.velocity.attachment,
-                      previousDepth: temporal.velocity.previousDepth,
-                  },
-              }
-            : {}),
-        halfResolution: false,
-        motionPruning: false,
-        live: [],
-    };
+    const historyCpp = temporal.runTimeHistorySamples
+        ? context.compileNumber(
+              temporalMember(context, object, "historySamples"),
+              "double",
+          )
+        : "std::nullopt";
+    const manifest = decideSsaoTask(
+        descriptor,
+        {
+            ...(normalAttachment !== undefined
+                ? {
+                      normal: {
+                          attachment: normalAttachment,
+                          known: normalKnown,
+                      },
+                  }
+                : {}),
+            temporal,
+            ...(velocity ? { velocity: velocity.attachment } : {}),
+        },
+        context.sceneManifest.ssaoTasks.length,
+    );
     context.sceneManifest.recordSsaoTask(manifest);
     if (!normalKnown)
         context.sceneManifest.recordSsaoLiveSetting("normal", manifest);
-    const velocityCpp = temporal.velocity?.cpp ?? "std::nullopt";
-    const historyCpp = temporal.historySamples ?? "std::nullopt";
+    const velocityCpp = velocity ? velocity.cpp : "std::nullopt";
     return {
         kind: "task",
-        cpp: `bbl::upstream::create_ssao_task_${manifest.taskIndex}(${engine.cpp}, ${depth}, ${normalCpp}, ${camera.cpp}, ${velocityCpp}, ${historyCpp})`,
+        cpp: SSAO_CALLS.task(
+            manifest.taskIndex,
+            engine.cpp,
+            depth,
+            normalCpp,
+            camera.cpp,
+            velocityCpp,
+            historyCpp,
+        ),
         engineCpp: engine.engineCpp ?? engine.cpp,
         ssaoTask: manifest,
     };

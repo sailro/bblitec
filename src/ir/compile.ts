@@ -104,6 +104,8 @@ export interface IrCompilation {
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
     readonly postProcessCompositeCount: number;
+    /** The material functions over the tables the reach closed (`materialFunctionsCpp`), as the entry compiler projects them. */
+    readonly materialFunctions: string;
     /** The host page's markup and surface binding (`EngineReach.hostUi`). */
     readonly hostUi: readonly string[];
     /** Whether the engine's surface is a canvas element of its host page. */
@@ -151,13 +153,17 @@ export function lowerIrSource(
             compiler.checker,
             compiler.sourceFile,
             options.hostPage?.hostUi,
+            compiler.startupFiles,
         ),
         options,
     );
 }
 
 /** Refuses, at the entry, the options the IR pipeline does not take (`TAKEN_OPTIONS`). */
-function refuseUntakenOptions(entry: ts.SourceFile, options: CompileOptions): void {
+function refuseUntakenOptions(
+    entry: ts.SourceFile,
+    options: CompileOptions,
+): void {
     const refused = Object.entries(options)
         .filter(
             ([option, value]) =>
@@ -253,6 +259,7 @@ function lowerIr(
         absorbed: reach.absorbed,
         postProcessCompositeCount:
             reach.sceneManifest.postProcessComposites.length,
+        materialFunctions: reach.sceneManifest.materialFunctionsCpp(),
     };
 }
 
@@ -313,6 +320,7 @@ export function compileIrSource(
             compiler.checker,
             compiler.sourceFile,
             options.hostPage?.hostUi,
+            compiler.startupFiles,
         );
         return compileLowered(lowerIr(compiler, reached.ir, options));
     });
@@ -377,6 +385,7 @@ function engineOriginated(
                 styleSheet: styleSheetOf(options.storeSpellings.get(node)),
                 auditedStyle:
                     options.storeSpellings.get(node)?.kind === "audited-style",
+                markup: markupOf(options.storeSpellings.get(node)),
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
@@ -415,6 +424,7 @@ function engineOriginated(
             engine(() => emission.taskTexture(object, node)),
         heldTexture: (value) => engine(() => emission.heldTexture(value)),
         styleAttribute: (node) => emission.styleAttribute(node),
+        markupQuery: (node) => emission.markupQuery(node),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),
     };
@@ -425,6 +435,11 @@ function styleSheetOf(
     spelling: StoreSpelling | undefined,
 ): UiElementStore["styleSheet"] {
     return spelling?.kind === "style-sheet" ? spelling.statements : undefined;
+}
+
+/** The RML of an `innerHTML` store, where the reach lowered its markup. */
+function markupOf(spelling: StoreSpelling | undefined): string | undefined {
+    return spelling?.kind === "inner-markup" ? spelling.rml : undefined;
 }
 
 /** What emission takes of an engine program: its facts, its window, the frame its features select. */
@@ -515,6 +530,9 @@ function engineProgram(
                           "}  // namespace bblscene",
                           "",
                       ]
+                    : []),
+                ...(lowered.materialFunctions
+                    ? [lowered.materialFunctions, ""]
                     : []),
             ].join("\n"),
             // A realm application runs its entry as the window realm's

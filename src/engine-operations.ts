@@ -69,6 +69,7 @@ import {
     rectAreaLightDefaultIntensity,
 } from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
+import { SSAO_CALLS } from "./compiler/intrinsics/ssao-options.js";
 import { handleCollectionLocation } from "./compiler/properties.js";
 import { splatContainerByLoader } from "./compiler/assets.js";
 import { PARTICLE_REGISTRATION_FEATURES } from "./compiler/intrinsics/particle.js";
@@ -250,6 +251,11 @@ function optionalDouble(value: string | undefined): string {
     return value === undefined
         ? "std::optional<double>{}"
         : `std::optional<double>{${value}}`;
+}
+
+/** `waitForGpuIdle`'s promise of the GPU work a realm-owned engine submitted. */
+export function gpuIdleCpp(ownedEngine: string): string {
+    return `bbl::pal::submitted_gpu_work(${ownedEngine}.offscreen_run)`;
 }
 
 /** `PhysicsConstraintOptions`' anchor vectors: the pin's name and the native field. */
@@ -3164,6 +3170,20 @@ export function renderTextureValueCpp(value: string): string {
 }
 
 /**
+ * A render texture slot that may hold none (an SSAO normal input), from a
+ * value a dynamic place holds: undefined or null names none, another value
+ * is read as `renderTextureValueCpp` reads it.
+ */
+export function optionalRenderTextureValueCpp(value: string): string {
+    return `[](const bbl::ir::Value& texture) { return bbl::ir::is_nullish(texture) ? std::optional<bbl::RenderTextureRef>{} : std::optional<bbl::RenderTextureRef>{${renderTextureValueCpp("texture")}}; }(${value})`;
+}
+
+/** A render texture slot that may hold none, read as a value: null, or the texture boxed. */
+export function optionalRenderTextureBoxedCpp(slot: string): string {
+    return `[](const std::optional<bbl::RenderTextureRef>& texture) { return texture ? bbl::ir::box_engine(*texture) : bbl::ir::Value(bbl::js::Null{}); }(${slot})`;
+}
+
+/**
  * `Mesh.id`, the join key `lightAffectsMesh` reads against a light's
  * `includedOnlyMeshIds` (src/render/mesh-light-selection.ts): each mesh's
  * latest id, in the order of its latest write. A program that restricts a
@@ -5393,6 +5413,71 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::set_vat_time(${engine}, ${mesh}, ${seconds})`,
         synchronous: true,
     },
+    /** Its call is `SSAO_CALLS.task`'s over the task the engine reach decided (`decideSsaoTask`). */
+    createSsaoTask: {
+        ordered: true,
+        features: [],
+        parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+        required: 3,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    /** The task's half-resolution settings, installed once (`SSAO_CALLS.enabler`). */
+    enableSsaoHalfResolution: {
+        features: [],
+        parameters: [handle("task")],
+        required: 1,
+        spell: (engine, [task]) =>
+            SSAO_CALLS.enabler("half-resolution", engine, task ?? ""),
+        result: "ssao-half-resolution",
+        synchronous: true,
+    },
+    /** The task's motion-pruning settings, installed once (`SSAO_CALLS.enabler`). */
+    enableSsaoMotionPruning: {
+        features: [],
+        parameters: [handle("task")],
+        required: 1,
+        spell: (engine, [task]) =>
+            SSAO_CALLS.enabler("motion-pruning", engine, task ?? ""),
+        result: "ssao-motion-pruning",
+        synchronous: true,
+    },
+    resetSsaoTemporal: {
+        features: [],
+        parameters: [handle("ssao-temporal")],
+        required: 1,
+        spell: (engine, [settings]) =>
+            SSAO_CALLS.resetTemporal(engine, settings ?? ""),
+        synchronous: true,
+    },
+    /**
+     * Its promise is `SSAO_CALLS.pbr`'s, which the engine reach prepares
+     * with the plugin it records; it settles on the realm's loop.
+     */
+    enablePbrSsao: {
+        features: [
+            "material:pbr",
+            "material:plugins",
+            "material:plugin-index",
+            "material:plugin-textures",
+        ],
+        parameters: [handle("scene"), handle("task"), { kind: "absorbed" }],
+        required: 2,
+        spell: () => "",
+        value: true,
+        synchronous: false,
+    },
+    /** The realm engine's submitted GPU work, a promise (`gpuIdleCpp`); the engine reach refuses it outside a realm. */
+    waitForGpuIdle: {
+        features: ["engine:gpu-retirement"],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: (_engine, [engine]) =>
+            `bbl::ir::promise_void(${gpuIdleCpp(engine ?? "")})`,
+        value: true,
+        synchronous: false,
+    },
     /**
      * `loadSplat(scene, url)`: the cloud at the packaged path the engine
      * reach prepared, a scene renderable as a loaded glTF is. The shader
@@ -6250,12 +6335,12 @@ export const ENGINE_OPERATIONS = operations({
      * The props are the options struct `pbrMaterialOptionsCpp` spells from
      * `decidePbrMaterialOptions`, in the IR's engine reach's prepared call
      * (`createdPbrMaterialCpp`); their textures attach after creation
-     * (`pbrMaterialSettings`).
+     * (`pbrMaterialSettings`). No props are the empty props.
      */
     createPbrMaterial: {
         features: ["material:pbr", "renderer:scene"],
         parameters: [{ kind: "prepared" }],
-        required: 1,
+        required: 0,
         spell: (engine, [options]) =>
             `bbl::create_pbr_material(${engine}, ${options})`,
         result: "material",

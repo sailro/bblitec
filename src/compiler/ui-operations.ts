@@ -55,6 +55,44 @@ export function uiAppendTextCpp(
     return `bbl::ui_append_text(${engine}, ${parent}, ${text})`;
 }
 
+/** `element.innerHTML = markup`, its markup lowered to RML: its children replaced. */
+export function uiSetInnerRmlCpp(
+    engine: string,
+    element: string,
+    markup: string,
+): string {
+    return `bbl::ui_set_inner_rml(${engine}, ${element}, ${markup})`;
+}
+
+/** `parent`'s first child node other than `moved` (the nodes a prepend moves): what they go before. */
+export function uiFirstChildNodeCpp(
+    engine: string,
+    parent: string,
+    moved: readonly string[],
+): string {
+    return `bbl::ui_first_child_node(${engine}, ${parent}, {${moved.join(", ")}})`;
+}
+
+/** `parent.insertBefore(child, reference)`: the child. */
+export function uiInsertChildCpp(
+    engine: string,
+    parent: string,
+    child: string,
+    reference: string,
+): string {
+    return `bbl::ui_insert_child(${engine}, ${parent}, ${child}, ${reference})`;
+}
+
+/** A text node of `text` inserted into `parent` before `reference`. */
+export function uiInsertTextCpp(
+    engine: string,
+    parent: string,
+    text: string,
+    reference: string,
+): string {
+    return `bbl::ui_insert_text(${engine}, ${parent}, ${text}, ${reference})`;
+}
+
 /**
  * The attributes whose write the entry compiler lowers beyond
  * `ui_set_attribute`, by what it knows of the element: a file input's

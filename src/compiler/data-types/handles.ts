@@ -195,6 +195,15 @@ export function belongsToEntryEngine(kind: HandleKind): boolean {
     );
 }
 
+/** The DOM library interfaces whose values are platform objects, each held as its handle. */
+export const DOM_PLATFORM_HANDLES: ReadonlyMap<string, HandleKind> = new Map([
+    ["OffscreenCanvas", "offscreen-canvas"],
+    ["MutationObserver", "worker-mutation-observer"],
+    ["MediaQueryList", "worker-media-query"],
+    ["MessagePort", "message-port"],
+    ["MessageChannel", "message-channel"],
+]);
+
 /**
  * Window platform objects (`MediaQueryList`, `MutationObserver`): each is
  * one shared runtime object the Window realm owns, so a nullable binding
@@ -290,6 +299,20 @@ const resourceValues = {
     // `attachVat`'s playback handle: it names the mesh whose VAT record its
     // methods write.
     "vat-handle": { cppType: "bbl::VatHandle", pinnedType: "VatHandle" },
+    // An SSAO task's settings records (`task.temporal`, the enablers'),
+    // each a reference naming its task.
+    "ssao-temporal": {
+        cppType: "bbl::SsaoTemporalRef",
+        pinnedType: "SsaoTemporalSettings",
+    },
+    "ssao-half-resolution": {
+        cppType: "bbl::SsaoHalfResolutionRef",
+        pinnedType: "SsaoHalfResolutionSettings",
+    },
+    "ssao-motion-pruning": {
+        cppType: "bbl::SsaoMotionPruningRef",
+        pinnedType: "SsaoMotionPruningSettings",
+    },
     "sprite-renderer": {
         cppType: "bbl::SpriteRendererHandle",
         pinnedType: "SpriteRenderer",

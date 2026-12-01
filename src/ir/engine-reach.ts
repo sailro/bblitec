@@ -1,12 +1,38 @@
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import { navMeshBuildArm } from "../navigation-shapes.js";
+import { resolve as resolvePath } from "node:path";
 import ts from "typescript";
+import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
+import { parseHtmlFragments } from "../host-page-parser.js";
+import { uiSelectorId } from "../ui-selector.js";
+import {
+    lowerUiStaticMarkup,
+    uiMarkupElements,
+    uiMarkupMatches,
+    uiMarkupQuery,
+    type UiMarkupElement,
+    type UiStaticMarkupContext,
+    type UiStaticMarkupNode,
+} from "../compiler/ui-static-markup.js";
 import { CompilerSymbols } from "../compiler/symbols.js";
 import {
     pinnedHandleKind,
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
 import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
+import {
+    decideSsaoTask,
+    decideSsaoTemporal,
+    recordScenePbrSsaoPlugin,
+    SSAO_RECORD_FIELDS,
+    ssaoNormalAttachmentConflict,
+    ssaoWriteRefusal,
+    writtenSsaoSetting,
+    type SsaoRecord,
+    type SsaoRecordField,
+    SSAO_CALLS,
+    ssaoPbrPlugin,
+} from "../compiler/intrinsics/ssao-options.js";
 import {
     arrayElementType,
     fixedTupleElements,
@@ -43,6 +69,7 @@ import {
 import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
+import { ApplicationRealmRequired } from "../compiler/worker-modules.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import {
     constructAtRunTime,
@@ -59,6 +86,8 @@ import type {
     Feature,
     GeometryOutputTaskManifest,
     NodeShadowLight,
+    SsaoTaskManifest,
+    GeometryTextureTypeName,
     PixelsTextureSource,
     Value,
 } from "../compiler/types.js";
@@ -111,6 +140,7 @@ import {
     frameGraphTaskFeatures,
     geometryRendererTaskCpp,
     renderTextureFieldCpp,
+    optionalRenderTextureValueCpp,
     clearColorCpp,
     ORTHOGRAPHIC_PLANES,
     PHYSICS_CONSTRAINT_LIMIT,
@@ -160,6 +190,7 @@ import {
     rewriteBlocks,
     programCallee,
     isFetchedGltfData,
+    isGeneratedGltfData,
     settledTest,
     assignedValueRead,
     nestedBlocks,
@@ -168,6 +199,7 @@ import {
     holdsPathValue,
     isGenerationList,
     localsStoredThrough,
+    programRoots,
     reachedFunctions,
     unsettledAwait,
     unview,
@@ -180,7 +212,8 @@ import {
     type IrEntryOptions,
     passedArguments,
 } from "./engine.js";
-import { STORED_ENGINE_CPP } from "./emit-cpp.js";
+import { functionCppName, STORED_ENGINE_CPP } from "./emit-cpp.js";
+import { domViewOf } from "./emit-dom.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import {
     hostUiCpp,
@@ -210,6 +243,7 @@ import {
     ENTITIES_LIST_REFUSALS,
     registerGltfContainer,
     rawGltfDataRefusal,
+    generatedGltfExternalRefusal,
     rawGltfExternalResource,
     sceneSplatFragmentManifest,
     SPLAT_FRAGMENT_STRINGS,
@@ -489,11 +523,7 @@ import {
     isDeterministicRandomRead,
     recordDeterministicRandomArrow,
 } from "../compiler/deterministic-random.js";
-import {
-    declaredInDomLibrary,
-    libraryGlobal,
-    libraryName,
-} from "../compiler/symbols.js";
+import { libraryGlobal, libraryName } from "../compiler/symbols.js";
 import {
     auditsUiStyleValue,
     nativeUiStyleProperty,
@@ -701,7 +731,13 @@ type Reached =
           readonly kind: "sprite-custom-shader";
           readonly family: "sprite" | "billboard";
       }
-    | { readonly kind: "scene"; readonly value: Value; camera?: Reached }
+    | {
+          readonly kind: "scene";
+          readonly value: Value;
+          camera?: Reached;
+          /** Whether it presents into an additional surface (`createSceneContext(surface)`). */
+          readonly surface?: true;
+      }
     /** A camera, by the factory that made it. */
     | { readonly kind: "camera"; readonly factory: string }
     | { readonly kind: "light"; readonly value: Value }
@@ -718,6 +754,11 @@ type Reached =
     | {
           readonly kind: "geometry-task";
           readonly manifest: GeometryOutputTaskManifest;
+      }
+    /** A `createSsaoTask` task, and the settings records it publishes (`SSAO_REACHED_RECORDS`). */
+    | {
+          readonly kind: keyof typeof SSAO_REACHED_RECORDS;
+          readonly manifest: SsaoTaskManifest;
       }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     /**
@@ -861,6 +902,20 @@ export type StoreSpelling =
     | { readonly kind: "pbr-texture"; readonly slot: PbrTextureSlot }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
+    /** An SSAO record's setting (`SSAO_RECORD_FIELDS`), read or stored. */
+    | {
+          readonly kind: "ssao-setting";
+          readonly record: SsaoRecord;
+          readonly field: SsaoRecordField;
+      }
+    /**
+     * An SSAO task's normal input: read, or stored as none, an attachment,
+     * or a choice only run time makes between one and none.
+     */
+    | {
+          readonly kind: "ssao-normal";
+          readonly input: "read" | "none" | "attachment" | "choice";
+      }
     /** A style declaration's store of a known value the entry compiler audits, audited. */
     | { readonly kind: "audited-style" }
     /** A glTF group's `mask` store of a mask generation folded. */
@@ -886,7 +941,254 @@ export type StoreSpelling =
               engine: string,
               element: string,
           ) => readonly string[];
+      }
+    /** `registerScene` of a scene presenting into an additional surface (`SURFACE_SCENE_REGISTRATION`). */
+    | { readonly kind: "surface-scene-registration" }
+    /** An `innerHTML` store of markup generation knows: its RML (`lowerUiStaticMarkup`). */
+    | { readonly kind: "inner-markup"; readonly rml: string }
+    /** A query of an element's known markup: the lowered elements it finds, in document order. */
+    | {
+          readonly kind: "markup-query";
+          readonly nodes: readonly UiMarkupElement[];
       };
+
+/** The library operations that change an element's children: its markup is then not all it holds. */
+const CHILD_CHANGES: ReadonlySet<string> = new Set([
+    "Node.prototype.appendChild",
+    "Node.prototype.insertBefore",
+    "Node.prototype.removeChild",
+    "Node.prototype.replaceChild",
+    "ParentNode.prototype.append",
+    "ParentNode.prototype.prepend",
+    "ParentNode.prototype.replaceChildren",
+    "Element.prototype.insertAdjacentElement",
+    "Element.prototype.insertAdjacentHTML",
+    "Element.prototype.insertAdjacentText",
+    "Element.prototype.setHTMLUnsafe",
+]);
+
+/** The library operations that insert their arguments as children: an element passed to one stays itself. */
+const CHILD_INSERTIONS: ReadonlySet<string> = new Set([
+    "Node.prototype.appendChild",
+    "Node.prototype.insertBefore",
+    "ParentNode.prototype.append",
+    "ParentNode.prototype.prepend",
+    "ParentNode.prototype.replaceChildren",
+]);
+
+/** The element queries a run-time walk of the retained tree answers (`ui_query_element`). */
+const ELEMENT_QUERIES: ReadonlySet<string> = new Set([
+    "ParentNode.prototype.querySelector",
+    "ParentNode.prototype.querySelectorAll",
+]);
+
+/**
+ * Each `innerHTML` store of markup generation knows, lowered as the entry
+ * compiler lowers it (`lowerUiStaticMarkup`), its elements numbered per
+ * owner: the local holding an element from its creation, never
+ * reassigned. A query of such an owner whose one store is all the content
+ * the program gives it finds the markup's elements at generation
+ * (`bbl::ui_query_markup`), as the entry compiler finds them: they are not
+ * in the retained tree a run-time query walks, so any other element query
+ * refuses in a program storing markup.
+ */
+function reachInnerMarkup(
+    program: IrProgram,
+    {
+        checker,
+        storeSpellings,
+        lowering,
+    }: {
+        readonly checker: ts.TypeChecker;
+        readonly storeSpellings: PathSpellings<ts.Node, StoreSpelling>;
+        readonly lowering: (
+            store: IrExpression,
+            firstId: number,
+        ) => UiStaticMarkupContext;
+    },
+): void {
+    // A store to an element that may be absent stores to the element (or throws).
+    const isElement = (type: ts.Type): boolean => {
+        const symbol = checker.getNonNullableType(type).symbol;
+        return symbol !== undefined && isUiElementHandleType(symbol);
+    };
+    const stores: (IrExpression & { kind: "assign" })[] = [];
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "assign" &&
+                expression.target.kind === "property" &&
+                expression.target.name === "innerHTML" &&
+                isElement(expression.target.object.type)
+            )
+                stores.push(expression);
+        });
+    if (stores.length === 0) return;
+    // One browser session parses every known markup.
+    parseHtmlFragments(
+        stores.flatMap((store) => {
+            const markup = generationValue(store.value);
+            return typeof markup === "string" ? [markup] : [];
+        }),
+    );
+    const ownerOf = (object: IrExpression): IrLocal | undefined => {
+        const read = unview(object);
+        return read.kind === "local" &&
+            !read.local.reassigned &&
+            createdElementTag(read) !== undefined
+            ? read.local
+            : undefined;
+    };
+    const owners = new Map<
+        IrLocal,
+        { stores: number; nextId: number; roots: readonly UiStaticMarkupNode[] }
+    >();
+    for (const store of stores)
+        refusalUnit(
+            store.node,
+            () => {
+                if (store.target.kind !== "property") return;
+                const markup = generationValue(store.value);
+                if (typeof markup !== "string" || store.operator !== undefined)
+                    refuse(
+                        store.value.node,
+                        "An innerHTML store of markup generation does not know is not reached yet.",
+                    );
+                const owner = ownerOf(store.target.object);
+                const known = owner && owners.get(owner);
+                const lowered = lowerUiStaticMarkup(
+                    markup,
+                    lowering(store, known?.nextId ?? 0),
+                );
+                if (owner)
+                    owners.set(owner, {
+                        stores: (known?.stores ?? 0) + 1,
+                        nextId: lowered.nextId,
+                        roots: lowered.roots,
+                    });
+                storeSpellings.set(store.node, {
+                    kind: "inner-markup",
+                    rml: lowered.rml,
+                });
+            },
+            () => undefined,
+        );
+    // The owners given other content, or held where it may be given some.
+    const changed = new Set<IrLocal>();
+    const escapes = (value: IrExpression | undefined): void => {
+        const owner = value && ownerOf(value);
+        if (owner) changed.add(owner);
+    };
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "assign") {
+                    escapes(expression.value);
+                    if (
+                        expression.target.kind === "property" &&
+                        ["textContent", "innerText", "outerHTML"].includes(
+                            expression.target.name,
+                        )
+                    )
+                        escapes(expression.target.object);
+                } else if (expression.kind === "call") {
+                    const callee = expression.callee;
+                    const name =
+                        callee.kind === "intrinsic" ? callee.name : undefined;
+                    if (
+                        name &&
+                        CHILD_CHANGES.has(name) &&
+                        callee.kind === "intrinsic"
+                    )
+                        escapes(callee.receiver);
+                    if (!name || !CHILD_INSERTIONS.has(name))
+                        for (const argument of expression.arguments)
+                            escapes(argument.value);
+                } else if (expression.kind === "array")
+                    for (const element of expression.elements)
+                        escapes(element.value);
+                else if (
+                    expression.kind === "new" ||
+                    expression.kind === "new-intrinsic"
+                )
+                    for (const argument of expression.arguments)
+                        escapes(argument.value);
+                else if (expression.kind === "object")
+                    for (const field of expression.fields) escapes(field);
+            },
+            (statement) => {
+                if (statement.kind === "declare")
+                    escapes(statement.initializer);
+                else if (statement.kind === "return") escapes(statement.value);
+            },
+        );
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                !ELEMENT_QUERIES.has(expression.callee.name)
+            )
+                return;
+            const call = expression;
+            const name = expression.callee.name;
+            refusalUnit(
+                call.node,
+                () => {
+                    const owner =
+                        expression.callee.kind === "intrinsic" &&
+                        expression.callee.receiver
+                            ? ownerOf(expression.callee.receiver)
+                            : undefined;
+                    const markup = owner && owners.get(owner);
+                    if (!markup)
+                        refuse(
+                            call.node,
+                            "An element query in a program storing innerHTML markup, other than of the local holding an element created with known markup, is not reached yet: the markup's elements are not in the retained tree a run-time query walks.",
+                        );
+                    if (markup.stores !== 1 || changed.has(owner))
+                        refuse(
+                            call.node,
+                            "Retained UI markup queries require innerHTML owned directly by the queried root.",
+                        );
+                    const [argument] = call.arguments;
+                    const selector =
+                        argument && !argument.spread
+                            ? generationValue(argument.value)
+                            : undefined;
+                    if (typeof selector !== "string")
+                        refuse(
+                            call.node,
+                            "A query selector generation does not know is not reached yet.",
+                        );
+                    const query = uiMarkupQuery(
+                        selector,
+                        uiSelectorId(selector),
+                    );
+                    if (!query)
+                        refuse(
+                            call.node,
+                            `Retained UI querySelector selector '${selector}' is not lowered.`,
+                        );
+                    const nodes = uiMarkupElements(markup.roots).filter(
+                        (node) => uiMarkupMatches(node, query),
+                    );
+                    const all = name.endsWith("All");
+                    if (!all && nodes.length === 0)
+                        refuse(
+                            call.node,
+                            `Retained UI querySelector('${selector}') requires a matching node in a complete static innerHTML subtree.`,
+                        );
+                    storeSpellings.set(call.node, {
+                        kind: "markup-query",
+                        nodes: all ? nodes : nodes.slice(0, 1),
+                    });
+                },
+                () => undefined,
+            );
+        });
+}
 
 export function engineReach(
     program: IrProgram,
@@ -1192,19 +1494,31 @@ export function engineReach(
 
     /** Whether a text renderable was attached: its pipeline is settled from then on. */
     let textAttached = false;
-    const reachFeature = (feature: Feature, site: ts.Node): void =>
-        reachFeatureIn(
-            { features, featureSites },
-            {
-                // A realm program runs in an application realm.
-                workers: facts.realm,
-                entry: sourceFile,
-                entryName: fileName,
-                fail: (node, message) => refuse(node ?? sourceFile, message),
-            },
-            feature,
-            site,
-        );
+    const reachFeature = (feature: Feature, site: ts.Node): void => {
+        try {
+            reachFeatureIn(
+                { features, featureSites },
+                {
+                    // A realm program runs in an application realm.
+                    workers: facts.realm,
+                    entry: sourceFile,
+                    entryName: fileName,
+                    fail: (node, message) =>
+                        refuse(node ?? sourceFile, message),
+                },
+                feature,
+                site,
+            );
+        } catch (error) {
+            // The entry compiler compiles again as a realm; the IR decides
+            // whether a program is one (`EngineFacts.realm`) and refuses.
+            if (!(error instanceof ApplicationRealmRequired)) throw error;
+            refuse(
+                site,
+                `An operation reaching ${feature}, which only an application realm holds, in a program that is not one is not reached.`,
+            );
+        }
+    };
     const fail = (node: ts.Node, message: string): never =>
         refuse(node, message);
     const assetRegistry = new AssetRegistry({
@@ -1255,13 +1569,14 @@ export function engineReach(
     const accessorReads = definesAccessors(program);
     let scenes = 0;
     /** A scene the program creates (`createSceneContext`, `createOverlayScene`). */
-    const newScene = (): Reached => ({
+    const newScene = (surface = false): Reached => ({
         kind: "scene",
         value: {
             kind: "scene",
             cpp: `scene${scenes++}`,
             sceneTopologyState: { lights: [] },
         },
+        ...(surface ? { surface: true as const } : {}),
     });
     /** What `executedModuleReference` reads: the program's symbols and its file. */
     const moduleReferences: ExecutedModuleReferenceContext = {
@@ -1439,6 +1754,43 @@ export function engineReach(
                 : undefined;
         if (texture) taskTextures.set(read.node, texture);
         return texture;
+    };
+    /**
+     * An SSAO input a geometry renderer task's attachment fills (a normal or
+     * velocity input), checked as a colour slot; with `choice`, a choice
+     * only run time makes between one and none (`checked ? normals :
+     * undefined`), as the entry compiler's `compileNormalInput` takes it.
+     */
+    const ssaoGeometryInput = (
+        value: IrExpression,
+        what: string,
+        choice: boolean,
+    ): { attachment: GeometryTextureTypeName; known: boolean } => {
+        const read = unview(value);
+        const absent = (arm: IrExpression) => {
+            const known = generationValue(arm);
+            return known === undefined || known === null;
+        };
+        const arm =
+            choice &&
+            read.kind === "conditional" &&
+            absent(read.then) !== absent(read.otherwise)
+                ? absent(read.then)
+                    ? read.otherwise
+                    : read.then
+                : undefined;
+        const input = arm ?? value;
+        const attachment =
+            taskTexture(input)?.facts.geometryAttachment ??
+            refuse(
+                input.node,
+                `${what} must be a geometry renderer task's attachment.`,
+            );
+        renderTextureSlot(input, what, {
+            sampling: "color",
+            sources: ["geometry"],
+        });
+        return { attachment, known: arm === undefined };
     };
     /**
      * A render-texture slot's value (`describe`), checked as the entry
@@ -1689,28 +2041,31 @@ export function engineReach(
      * refuse.
      */
     const pbrMaterialValues = (
-        props: IrExpression,
+        props: IrExpression | undefined,
     ): { options: PbrMaterialOptionValues; runTime: PbrRunTimeProps } => {
-        const fields = objectFields(props);
-        if (!fields)
-            return refuse(
-                props.node,
-                "createPbrMaterial's props are not an object literal here.",
-            );
+        // No props are the empty props, as the entry compiler reads them.
+        const fields =
+            props === undefined
+                ? new Map<string, IrExpression>()
+                : (objectFields(props) ??
+                  refuse(
+                      props.node,
+                      "createPbrMaterial's props are not an object literal here.",
+                  ));
         const field = (name: string) => fields.get(name);
-        for (const option of fields.keys()) {
+        for (const [option, value] of fields) {
             if (
                 !(PBR_MATERIAL_OPTION_NAMES as readonly string[]).includes(
                     option,
                 )
             )
                 refuse(
-                    props.node,
+                    value.node,
                     `createPbrMaterial has no reached option '${option}'.`,
                 );
             if (PBR_OPTIONS_NOT_REACHED.includes(option))
                 refuse(
-                    props.node,
+                    value.node,
                     `createPbrMaterial's '${option}' is not reached by the IR pipeline yet.`,
                 );
         }
@@ -2368,7 +2723,7 @@ export function engineReach(
                         samples,
                     );
                 });
-                return newScene();
+                return newScene(args[0]?.kind === "surface");
             }
             // An overlay is a scene of its own, drawing over its base.
             case "createOverlayScene":
@@ -2419,6 +2774,21 @@ export function engineReach(
                 const { asset, assetContainer } = readingAsset(
                     call.node,
                     () => {
+                        // A document a producer built at generation, self-
+                        // contained as the entry compiler's
+                        // `compileGeneratedGltfLoad` requires.
+                        if (isGeneratedGltfData(value)) {
+                            const external = rawGltfExternalResource(
+                                url,
+                                fileName,
+                            );
+                            if (external !== undefined)
+                                refuse(
+                                    call.node,
+                                    generatedGltfExternalRefusal(external),
+                                );
+                            return registerGltfContainer(gltf, call.node, url);
+                        }
                         if (!isFetchedGltfData(value))
                             return registerGltfContainer(gltf, call.node, url);
                         // A packaged fetch's bytes: the file, parsed as raw
@@ -3089,7 +3459,10 @@ export function engineReach(
                         hasMetallicTexture: texture !== undefined,
                         hasReflectanceTexture: reflectanceTexture !== undefined,
                         ...(useOnly
-                            ? { useOnlyMetallicFromTexture: useOnlyKnown === true }
+                            ? {
+                                  useOnlyMetallicFromTexture:
+                                      useOnlyKnown === true,
+                              }
                             : {}),
                     },
                     index,
@@ -3928,13 +4301,9 @@ export function engineReach(
                 return { kind: "property-animation-group" };
             }
             case "createPbrMaterial": {
-                const props = argument(call, 0);
-                if (!props)
-                    return refuse(
-                        call.node,
-                        "createPbrMaterial takes its props.",
-                    );
-                const { options, runTime } = pbrMaterialValues(props);
+                const { options, runTime } = pbrMaterialValues(
+                    argument(call, 0),
+                );
                 const decided = decidePbrMaterialOptions(
                     sceneManifest,
                     options,
@@ -3944,7 +4313,7 @@ export function engineReach(
                         engine,
                         decided,
                         runTime,
-                        spelledOperand(call, name, operands)(0),
+                        operands[0],
                         (struct) => reached.spell(engine, [struct]),
                     ),
                 );
@@ -5140,6 +5509,173 @@ export function engineReach(
                 });
                 return { kind: "geometry-task", manifest: decided.manifest };
             }
+            // An SSAO task as the entry compiler decides it
+            // (`decideSsaoTask`): its depth a geometry task's, its normal a
+            // geometry attachment the creation passes; its camera, textures
+            // and engine spelled at run time.
+            case "createSsaoTask": {
+                const options =
+                    argument(call, 0) ??
+                    refuse(call.node, "createSsaoTask takes its descriptor.");
+                if (!argument(call, 2))
+                    refuse(
+                        call.node,
+                        "createSsaoTask without a scene is not supported: the AO frame function reads the scene renderer's camera matrices.",
+                    );
+                for (const feature of frameGraphTaskFeatures(true))
+                    reachFeature(feature, call.node);
+                reachFeature("renderer:ssao", call.node);
+                const descriptor = reachedTaskDescriptor(
+                    options,
+                    pinnedEnumArgument,
+                );
+                const temporal = decideSsaoTemporal(descriptor);
+                // `velocityTexture`, a geometry attachment the factory samples.
+                const temporalOptions = objectField(options, "temporal");
+                const velocity =
+                    temporal.velocity && temporalOptions
+                        ? objectField(temporalOptions, "velocityTexture")
+                        : undefined;
+                const velocityInput =
+                    velocity &&
+                    ssaoGeometryInput(
+                        velocity,
+                        "createSsaoTask temporal.velocityTexture",
+                        false,
+                    ).attachment;
+                const depth =
+                    objectField(options, "depthTexture") ??
+                    refuse(
+                        options.node,
+                        "createSsaoTask requires a depthTexture.",
+                    );
+                if (
+                    pinnedHandleKind(depth.type) === "render-target" &&
+                    !taskTexture(depth)
+                )
+                    refuse(
+                        depth.node,
+                        "createSsaoTask depthTexture as a scene render target is not lowered; pass a geometry renderer task's geometryDepthTexture.",
+                    );
+                renderTextureSlot(depth, "createSsaoTask depthTexture", {
+                    sources: ["geometry-depth"],
+                });
+                const normal = objectField(options, "normalTexture");
+                const normalInput =
+                    normal &&
+                    ssaoGeometryInput(
+                        normal,
+                        "createSsaoTask normalTexture",
+                        true,
+                    );
+                if (!objectField(options, "camera"))
+                    refuse(options.node, "createSsaoTask requires a camera.");
+                const manifest = decideSsaoTask(
+                    descriptor,
+                    {
+                        ...(normalInput ? { normal: normalInput } : {}),
+                        temporal,
+                        ...(velocityInput ? { velocity: velocityInput } : {}),
+                    },
+                    sceneManifest.ssaoTasks.length,
+                );
+                sceneManifest.recordSsaoTask(manifest);
+                if (normalInput && !normalInput.known)
+                    sceneManifest.recordSsaoLiveSetting("normal", manifest);
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const spelled = spelledTaskDescriptor(at(0), new Set());
+                    const normalField = () =>
+                        at(0).field?.("normalTexture") ??
+                        at(0).fail("The task's normalTexture is not spelled.");
+                    const temporalBag = () =>
+                        at(0).field?.("temporal") ??
+                        at(0).fail("The task's temporal is not spelled.");
+                    return SSAO_CALLS.task(
+                        manifest.taskIndex,
+                        engine,
+                        spelled.texture("depthTexture", "sampled"),
+                        !normalInput
+                            ? "std::nullopt"
+                            : normalInput.known
+                              ? spelled.texture("normalTexture", "sampled")
+                              : optionalRenderTextureValueCpp(
+                                    normalField().boxed?.() ??
+                                        normalField().fail(
+                                            "The task's normalTexture is not held as a value.",
+                                        ),
+                                ),
+                        spelled.camera("camera"),
+                        velocityInput
+                            ? spelledTaskDescriptor(temporalBag(), new Set()).texture(
+                                  "velocityTexture",
+                                  "sampled",
+                              )
+                            : "std::nullopt",
+                        temporal.runTimeHistorySamples
+                            ? spelled.number("temporal", "historySamples")
+                            : "std::nullopt",
+                    );
+                });
+                return { kind: "ssao-task", manifest };
+            }
+            case "enableSsaoHalfResolution":
+            case "enableSsaoMotionPruning": {
+                const [task] = args;
+                if (task?.kind !== "ssao-task")
+                    return refuse(
+                        call.node,
+                        `${name} requires a createSsaoTask task.`,
+                    );
+                const record =
+                    name === "enableSsaoHalfResolution"
+                        ? "half-resolution"
+                        : "motion-pruning";
+                sceneManifest.recordSsaoEnabler(record, task.manifest);
+                return {
+                    kind: `ssao-${record}`,
+                    manifest: task.manifest,
+                };
+            }
+            case "resetSsaoTemporal":
+                if (args[0]?.kind !== "ssao-temporal")
+                    refuse(
+                        call.node,
+                        "resetSsaoTemporal requires a createSsaoTask task's temporal settings.",
+                    );
+                return undefined;
+            // The pin's plugin appended to the scene's PBR materials so far
+            // and every asset's (`recordScenePbrSsaoPlugin`).
+            case "enablePbrSsao": {
+                if (args[1]?.kind !== "ssao-task")
+                    return refuse(
+                        call.node,
+                        "enablePbrSsao requires a createSsaoTask task.",
+                    );
+                const list = argument(call, 2);
+                if (list)
+                    refuse(
+                        list.node,
+                        "enablePbrSsao's material list is not reached by the IR pipeline yet.",
+                    );
+                const { plugin, binding } = ssaoPbrPlugin((message) =>
+                    refuse(call.node, message),
+                );
+                const id = sceneManifest.pbrPluginId(plugin);
+                recordScenePbrSsaoPlugin(sceneManifest, id);
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return `bbl::ir::promise_void(${SSAO_CALLS.pbr(engine, at(0).cpp, at(1).cpp, "std::nullopt", binding, id)})`;
+                });
+                return undefined;
+            }
+            case "waitForGpuIdle":
+                if (!facts.realm)
+                    refuse(
+                        call.node,
+                        "GPU completion requires a realm-owned engine.",
+                    );
+                return undefined;
             case "createCopyToTextureTask": {
                 const options =
                     argument(call, 0) ??
@@ -5234,7 +5770,16 @@ export function engineReach(
                 return undefined;
             }
             case "registerScene":
-                sceneRegistrations.push(call.node);
+                // A scene presenting into an additional surface registers
+                // through its default render task, as the entry compiler
+                // registers one (`compileSceneRegistration`).
+                if (args[0]?.kind === "scene" && args[0].surface) {
+                    for (const feature of SURFACE_SCENE_REGISTRATION.features)
+                        reachFeature(feature, call.node);
+                    storeSpellings.set(call.node, {
+                        kind: "surface-scene-registration",
+                    });
+                } else sceneRegistrations.push(call.node);
                 registered = true;
                 return undefined;
             case "registerSceneWithShadowSupport":
@@ -5289,6 +5834,26 @@ export function engineReach(
         );
         transmissionStores.set(store, call);
     };
+    /**
+     * A read of an SSAO record's setting, or of a task's normal input,
+     * which emission reads off the record (`storeSpellings`).
+     */
+    const ssaoRead = (
+        owner: Reached | undefined,
+        node: ts.Node,
+        name: string,
+    ): void => {
+        const ssao = ssaoReachedRecord(owner);
+        const field = ssao && SSAO_RECORD_FIELDS[ssao.record][name];
+        if (ssao && field)
+            storeSpellings.set(node, {
+                kind: "ssao-setting",
+                record: ssao.record,
+                field,
+            });
+        else if (ssao?.record === "task" && name === "normalTexture")
+            storeSpellings.set(node, { kind: "ssao-normal", input: "read" });
+    };
     /** A store to an engine object's property; `plain` for `=`, not a compound one. */
     const store = (
         owner: Reached | undefined,
@@ -5298,6 +5863,64 @@ export function engineReach(
         stored: IrExpression,
         plain: boolean,
     ): void => {
+        // An SSAO record's setting (`writtenSsaoSetting`), or a task's
+        // normal input, as the entry compiler's `emitSsaoSettingAssignment`
+        // records it: a setting that selects programs makes composition
+        // build each of its modes.
+        const ssao = ssaoReachedRecord(owner);
+        if (ssao) {
+            if (!plain)
+                refuse(
+                    node,
+                    ssaoWriteRefusal(ssao.record, name, "it takes a plain store"),
+                );
+            if (ssao.record === "task" && name === "normalTexture") {
+                const known = generationValue(stored);
+                const input =
+                    known === undefined || known === null
+                        ? undefined
+                        : ssaoGeometryInput(
+                              stored,
+                              "SSAO task normalTexture",
+                              true,
+                          );
+                if (input) {
+                    const held = sceneManifest.ssaoNormalAttachment(
+                        ssao.manifest,
+                    );
+                    if (held !== undefined && held !== input.attachment)
+                        refuse(
+                            node,
+                            ssaoWriteRefusal(
+                                "task",
+                                name,
+                                ssaoNormalAttachmentConflict(held),
+                            ),
+                        );
+                    sceneManifest.recordSsaoNormalAttachment(
+                        input.attachment,
+                        ssao.manifest,
+                    );
+                }
+                sceneManifest.recordSsaoLiveSetting("normal", ssao.manifest);
+                storeSpellings.set(node, {
+                    kind: "ssao-normal",
+                    input: !input ? "none" : input.known ? "attachment" : "choice",
+                });
+                return;
+            }
+            const field = writtenSsaoSetting(ssao.record, name, (message) =>
+                refuse(node, message),
+            );
+            if (field.live)
+                sceneManifest.recordSsaoLiveSetting(field.live, ssao.manifest);
+            storeSpellings.set(node, {
+                kind: "ssao-setting",
+                record: ssao.record,
+                field,
+            });
+            return;
+        }
         // A plain effect's settable option, into its parameter slot
         // (`postProcessParamSlot`), which emission spells.
         if (owner?.kind === "post-process-task") {
@@ -5878,45 +6501,47 @@ export function engineReach(
     ): Reached | undefined =>
         owner?.kind === "record"
             ? recordField(owner, name)
-            : owner?.kind === "mesh" && name === "material"
-              ? meshMaterial(owner.sceneMeshIndex)
-              : owner?.kind === "asset" && name === "entities"
-                ? {
-                      kind: "asset-entities",
-                      ...(owner.asset ? { asset: owner.asset } : {}),
-                  }
-                : owner?.kind === "particle-set" && name === "systems"
-                  ? { kind: "particle-systems", set: owner.set }
-                  : owner?.kind === "light" && name === "shadowGenerator"
-                    ? lightShadowGenerator(owner.value)
-                    : owner?.kind === "runtime-mesh" && name === "material"
-                      ? {
-                            kind: "material",
-                            value: {
-                                kind: "material",
-                                cpp: "",
-                                ...carriedMaterialFacts({
-                                    kind: "mesh",
-                                    cpp: "",
-                                    ...(owner.whole && owner.walk
-                                        ? { assetWholeMeshList: owner.walk }
-                                        : {}),
-                                }),
-                            },
-                        }
-                      : owner?.kind === "render-target-texture"
-                        ? renderTargetTextureMember(owner, name)
-                        : owner?.kind === "material"
-                          ? materialTexture(name)
-                          : owner?.kind !== "scene"
-                          ? undefined
-                          : name === "camera"
-                            ? owner.camera
-                            : name === "imageProcessing"
-                              ? { kind: "image-processing" }
-                              : name === "meshes"
-                                ? { kind: "runtime-meshes" }
-                                : undefined;
+            : owner?.kind === "ssao-task" && name === "temporal"
+              ? { kind: "ssao-temporal", manifest: owner.manifest }
+              : owner?.kind === "mesh" && name === "material"
+                ? meshMaterial(owner.sceneMeshIndex)
+                : owner?.kind === "asset" && name === "entities"
+                  ? {
+                        kind: "asset-entities",
+                        ...(owner.asset ? { asset: owner.asset } : {}),
+                    }
+                  : owner?.kind === "particle-set" && name === "systems"
+                    ? { kind: "particle-systems", set: owner.set }
+                    : owner?.kind === "light" && name === "shadowGenerator"
+                      ? lightShadowGenerator(owner.value)
+                      : owner?.kind === "runtime-mesh" && name === "material"
+                        ? {
+                              kind: "material",
+                              value: {
+                                  kind: "material",
+                                  cpp: "",
+                                  ...carriedMaterialFacts({
+                                      kind: "mesh",
+                                      cpp: "",
+                                      ...(owner.whole && owner.walk
+                                          ? { assetWholeMeshList: owner.walk }
+                                          : {}),
+                                  }),
+                              },
+                          }
+                        : owner?.kind === "render-target-texture"
+                          ? renderTargetTextureMember(owner, name)
+                          : owner?.kind === "material"
+                            ? materialTexture(name)
+                            : owner?.kind !== "scene"
+                              ? undefined
+                              : name === "camera"
+                                ? owner.camera
+                                : name === "imageProcessing"
+                                  ? { kind: "image-processing" }
+                                  : name === "meshes"
+                                    ? { kind: "runtime-meshes" }
+                                    : undefined;
     /** The `processAreaLightTexture` calls no light's `emissionTexture` store takes whole. */
     const unstoredAreaLightImages = new Set<IrExpression>();
     /** The material run order last stored on each scene mesh. */
@@ -6236,25 +6861,29 @@ export function engineReach(
         let reads = 0;
         let allowed = 0;
         for (const fn of program.functions)
-            walkFunction(fn, (each) => {
-                if (each.kind === "local" && each.local === local) reads++;
-                if (
-                    use(each) ||
-                    (each.kind === "element" && isLocal(each.object)) ||
-                    (each.kind === "property" &&
-                        each.name === "length" &&
-                        isLocal(each.object))
-                )
-                    allowed++;
-            }, (statement) => {
-                // A loop over it reads its elements.
-                if (
-                    statement.kind === "for-of" &&
-                    !statement.await &&
-                    isLocal(statement.iterable)
-                )
-                    allowed++;
-            });
+            walkFunction(
+                fn,
+                (each) => {
+                    if (each.kind === "local" && each.local === local) reads++;
+                    if (
+                        use(each) ||
+                        (each.kind === "element" && isLocal(each.object)) ||
+                        (each.kind === "property" &&
+                            each.name === "length" &&
+                            isLocal(each.object))
+                    )
+                        allowed++;
+                },
+                (statement) => {
+                    // A loop over it reads its elements.
+                    if (
+                        statement.kind === "for-of" &&
+                        !statement.await &&
+                        isLocal(statement.iterable)
+                    )
+                        allowed++;
+                },
+            );
         return reads === allowed;
     };
     /**
@@ -6726,6 +7355,18 @@ export function engineReach(
                 return bound(value.local);
             case "property": {
                 const owner = expression(value.object);
+                ssaoRead(owner, value.node, value.name);
+                // Only an SSAO task publishes temporal settings, which
+                // emission spells off any task (`ssaoTemporalCpp`).
+                if (
+                    value.name === "temporal" &&
+                    engineHandleKind(value.object.type) === "task" &&
+                    owner?.kind !== "ssao-task"
+                )
+                    refuse(
+                        value.node,
+                        "The temporal settings of a task the engine reach does not know as a createSsaoTask task are not reached.",
+                    );
                 reachMemberFeature(value);
                 taskTargetRead(owner, value);
                 if (owner?.kind === "asset" && value.name === "entities")
@@ -8124,6 +8765,9 @@ export function engineReach(
                 for (const owner of entityOwners(value.object))
                     entitiesList(owner, value);
             if (pushCall(value) || mapCall(value, "set")) pushes.push(value);
+            // An SSAO record's setting read wherever it runs.
+            if (value.kind === "property" && ssaoMember(value))
+                ssaoRead(runtimeValue(value.object), value.node, value.name);
             const name = engineCallName(value);
             const fn = programCallee(value);
             if (name !== undefined) calls.push({ name, call: value });
@@ -8132,7 +8776,8 @@ export function engineReach(
             else if (
                 value.kind === "assign" &&
                 value.target.kind === "property" &&
-                RECORDED_STORES.includes(value.target.name)
+                (RECORDED_STORES.includes(value.target.name) ||
+                    ssaoMember(value.target))
             )
                 stores.push(value);
         };
@@ -8271,10 +8916,17 @@ export function engineReach(
                         : expression.kind === "global"
                           ? expression.name
                           : undefined;
-                for (const feature of (name !== undefined &&
-                    INTRINSIC_FEATURES.get(name)) ||
-                    [])
-                    reachFeature(feature, expression.node);
+                // A refusal of one call's features is that call's.
+                refusalUnit(
+                    expression.node,
+                    () => {
+                        for (const feature of (name !== undefined &&
+                            INTRINSIC_FEATURES.get(name)) ||
+                            [])
+                            reachFeature(feature, expression.node);
+                    },
+                    () => undefined,
+                );
             },
             (statement) => {
                 if (statement.kind === "expression") {
@@ -8458,12 +9110,7 @@ export function engineReach(
                 return;
             // A known value of a style property the entry compiler audits
             // at generation (`auditsUiStyleValue`), audited here too.
-            const declaration = expression.target.object.type.getSymbol();
-            if (
-                declaration &&
-                declaredInDomLibrary(declaration) &&
-                libraryName(declaration) === "CSSStyleDeclaration"
-            ) {
+            if (domViewOf(expression.target.object) === "style") {
                 const native = nativeUiStyleProperty(expression.target.name);
                 const known =
                     expression.operator === undefined
@@ -8506,6 +9153,21 @@ export function engineReach(
                     uiStyles.uiStyleSheetCpp(engine, element, lowered),
             });
         });
+    reachInnerMarkup(program, {
+        checker,
+        storeSpellings,
+        lowering: (store, firstId) =>
+            ({
+                firstId,
+                fail: (message) =>
+                    refuse(store.node, `Native UI innerHTML ${message}`),
+                registerImageSource: (source) =>
+                    assetRegistry.registerImageSource(source),
+                lowerUiAttributeLiteral: (name, value) =>
+                    uiStyles.lowerUiAttributeLiteral(name, value, store.node),
+                reachFeature: (feature) => reachFeature(feature, store.node),
+            }) satisfies UiStaticMarkupContext,
+    });
 
     /**
      * The host page's markup (`hostUiCpp`, as the entry compiler lowers it)
@@ -8516,10 +9178,10 @@ export function engineReach(
      */
     const page = options.hostPage;
     const hostPage = (): { lines: string[]; surface: boolean } => {
-        if (page?.loader || page?.startup?.length)
+        if (page?.loader)
             refuse(
                 sourceFile,
-                "A host page's loader module or startup scripts are not lowered by the IR pipeline yet.",
+                "A host page's loader module is not lowered by the IR pipeline yet.",
             );
         if (page?.hostUi && !facts.realm && !facts.engine)
             refuse(
@@ -8553,7 +9215,24 @@ export function engineReach(
                     sourceFile,
                     "A host page's link navigating its own browsing context is not lowered by the IR pipeline yet.",
                 ),
-            startup: undefined,
+            // A startup script's function, which the page runs at the
+            // script's parser position (`IrProgram.startup`).
+            startup: page?.startup?.length
+                ? (fileName) => {
+                      const script = program.startup.find(
+                          (fn) =>
+                              resolvePath(
+                                  fn.declaration.getSourceFile().fileName,
+                              ) === resolvePath(fileName),
+                      );
+                      if (!script)
+                          refuse(
+                              sourceFile,
+                              `Missing page startup script '${fileName}'.`,
+                          );
+                      return [`bbl_program::${functionCppName(script)}();`];
+                  }
+                : undefined,
         }).map((line) => line.trimStart());
         const tags = hostUiTags(page?.hostUi);
         if (facts.realm || ![...tags.values()].includes("canvas"))
@@ -9589,6 +10268,50 @@ function postProcessTextures(name: string): readonly string[] {
  * it (`TaskDescriptor`): a value it does not know refuses where the pass
  * composition takes it.
  */
+/**
+ * Whether a member may be an SSAO record's setting or a task's normal
+ * input, by its object's type: one the reach records and spells wherever
+ * it runs (`ssaoReachedRecord`), as no other rule claims these members.
+ */
+function ssaoMember(member: { object: IrExpression; name: string }): boolean {
+    if (engineHandleKind(member.object.type) === "task")
+        return (
+            Object.hasOwn(SSAO_RECORD_FIELDS.task, member.name) ||
+            member.name === "normalTexture"
+        );
+    const settings = pinnedResourceValueKind(member.object.type);
+    return (
+        settings === "ssao-temporal" ||
+        settings === "ssao-half-resolution" ||
+        settings === "ssao-motion-pruning"
+    );
+}
+
+/** The SSAO records the reach knows, by the record each is (`SSAO_RECORD_FIELDS`). */
+const SSAO_REACHED_RECORDS = {
+    "ssao-task": "task",
+    "ssao-temporal": "temporal",
+    "ssao-half-resolution": "half-resolution",
+    "ssao-motion-pruning": "motion-pruning",
+} as const satisfies Readonly<Record<string, SsaoRecord>>;
+
+/** The SSAO record a reached value is, with its task; undefined for another. */
+function ssaoReachedRecord(
+    owner: Reached | undefined,
+): { record: SsaoRecord; manifest: SsaoTaskManifest } | undefined {
+    switch (owner?.kind) {
+        case "ssao-task":
+        case "ssao-temporal":
+        case "ssao-half-resolution":
+        case "ssao-motion-pruning":
+            return {
+                record: SSAO_REACHED_RECORDS[owner.kind],
+                manifest: owner.manifest,
+            };
+    }
+    return undefined;
+}
+
 function reachedTaskDescriptor(
     options: IrExpression,
     enumMember: PinnedEnumMember,
@@ -9633,6 +10356,11 @@ function reachedTaskDescriptor(
                       `${label} is a number generation knows here.`,
                   );
         },
+        generationNumber: (name) => {
+            const number = known(name).known;
+            return typeof number === "number" ? number : undefined;
+        },
+        isObject: (name) => unview(known(name).value).kind === "object",
         optionValue: (name, label, kind) => {
             const { value, known: option } = known(name);
             return knownOptionValue(value, option, label, kind, enumMember);
@@ -10084,7 +10812,8 @@ function createdPbrMaterialCpp(
     engine: string,
     decided: DecidedPbrMaterialOptions,
     runTime: PbrRunTimeProps,
-    props: SpelledField,
+    /** The props, absent where the call takes none (and binds nothing). */
+    props: SpelledField | undefined,
     create: (options: string) => string,
 ): string {
     const { textures } = runTime;
@@ -10097,25 +10826,27 @@ function createdPbrMaterialCpp(
             textures.orm === undefined ? PBR_WHITE_FALLBACK_CPP : undefined,
         ),
     );
-    const names =
-        runTime.bindings.length === 0
+    // A run-time binding is a field of the props, so props are present.
+    const bindings =
+        runTime.bindings.length === 0 || props === undefined
             ? []
-            : (props.names ??
-              props.fail(
-                  "createPbrMaterial's props are not an object literal here.",
-              ));
-    const bindings = names.flatMap((name) =>
-        runTime.bindings
-            .filter((binding) => binding.field === name)
-            .map((binding) =>
-                binding.statement(
-                    props.field?.(name) ??
-                        props.fail(
-                            `createPbrMaterial's ${name} is not spelled.`,
-                        ),
-                ),
-            ),
-    );
+            : (
+                  props.names ??
+                  props.fail(
+                      "createPbrMaterial's props are not an object literal here.",
+                  )
+              ).flatMap((name) =>
+                  runTime.bindings
+                      .filter((binding) => binding.field === name)
+                      .map((binding) =>
+                          binding.statement(
+                              props.field?.(name) ??
+                                  props.fail(
+                                      `createPbrMaterial's ${name} is not spelled.`,
+                                  ),
+                          ),
+                      ),
+              );
     const settings = pbrMaterialSettings(decided, textures);
     if (bindings.length === 0 && settings.length === 0) return creation;
     const material = "created_pbr_material";
@@ -10599,9 +11330,10 @@ function runningFunctions(
     skipped?: (expression: IrExpression) => boolean,
 ): Set<IrFunction> {
     return reachedFunctions(
-        program.functions.filter(
-            (fn) => fn === program.entry || fn.owner !== undefined,
-        ),
+        [
+            ...programRoots(program),
+            ...program.functions.filter((fn) => fn.owner !== undefined),
+        ],
         skipped,
     );
 }

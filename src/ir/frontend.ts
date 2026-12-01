@@ -48,6 +48,7 @@ import {
     directCallOf,
     expressionHasEffects,
     hasDeclareModifier,
+    hasExportModifier,
     isAssignmentOperator,
     isAsyncFunction,
     isBlockScopedVariable,
@@ -127,8 +128,9 @@ export function lowerProgram(
     checker: ts.TypeChecker,
     entry: ts.SourceFile,
     hostUi?: NativeHostUi,
+    startup: readonly ts.SourceFile[] = [],
 ): IrProgram {
-    return new Frontend(program, checker, hostUi).lower(entry);
+    return new Frontend(program, checker, hostUi).lower(entry, startup);
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
@@ -285,7 +287,10 @@ class Frontend {
         private readonly hostUi: NativeHostUi | undefined,
     ) {}
 
-    public lower(entry: ts.SourceFile): IrProgram {
+    public lower(
+        entry: ts.SourceFile,
+        startupFiles: readonly ts.SourceFile[],
+    ): IrProgram {
         const modules = this.moduleOrder(entry);
         this.browserHelpers = new BrowserHelperErasure(
             this.checker,
@@ -312,6 +317,7 @@ class Frontend {
                     this.statement(statement, out);
         });
         this.finish(state);
+        const startup = startupFiles.map((file) => this.startupScript(file));
         carryCalleeCaptures(this.functions, this.enclosing);
         for (const { local, node } of this.loopHeadLocals)
             if (local.captured && local.reassigned)
@@ -328,11 +334,48 @@ class Frontend {
         return {
             entry: state.ir,
             modules,
+            startup,
             functions: this.functions,
             classes: this.classes,
             layouts: this.layouts,
             erasedBrowser: this.browserHelpers.erased,
         };
+    }
+
+    /**
+     * A page's classic startup script: its top level as a function with no
+     * parameters. Only expression statements: a declaration there would
+     * bind a global of the window, which the entry may read too.
+     */
+    private startupScript(file: ts.SourceFile): IrFunction {
+        this.findFunctionValues(file);
+        const state = this.state(
+            this.shell("startup", file, {
+                returnType: this.checker.getVoidType(),
+                async: false,
+                generator: false,
+            }),
+            undefined,
+        );
+        this.within(state, file, () => {
+            const out = state.ir.body.statements;
+            for (const statement of file.statements)
+                refusalUnit(
+                    statement,
+                    () => {
+                        if (!ts.isExpressionStatement(statement))
+                            this.fail(
+                                statement,
+                                "a page startup script's top-level statement other than an expression statement",
+                                syntaxName(statement),
+                            );
+                        this.statement(statement, out);
+                    },
+                    () => undefined,
+                );
+        });
+        this.finish(state);
+        return state.ir;
     }
 
     // ---- refusals --------------------------------------------------------
@@ -676,6 +719,13 @@ class Frontend {
                             name,
                         )?.valueDeclaration;
                         if (key && this.locals.has(key)) continue;
+                        if (
+                            ts.isVariableDeclaration(declaration) &&
+                            this.bindsAtDeclaration(declaration)
+                        ) {
+                            this.declaredAtSite.add(declaration);
+                            continue;
+                        }
                         const local = this.declareLocal(name, name.parent);
                         out.push({ kind: "declare", local });
                     }
@@ -683,6 +733,73 @@ class Frontend {
             ts.forEachChild(node, visit);
         };
         for (const statement of statements) visit(statement);
+    }
+
+    /** The `var` declarations that bind at their site (`bindsAtDeclaration`). */
+    private readonly declaredAtSite = new Set<ts.VariableDeclaration>();
+
+    /**
+     * Whether a `var` binds at its declaration, as a `let` would: declared
+     * once, with a value, as a statement of its own function's (or file's)
+     * body, written nowhere else, and read only by code that runs after it
+     * (`runsAfter`). Its hoisted `undefined` is then never observed.
+     */
+    private bindsAtDeclaration(declaration: ts.VariableDeclaration): boolean {
+        const statement = declaration.parent.parent;
+        if (
+            !ts.isIdentifier(declaration.name) ||
+            !declaration.initializer ||
+            !ts.isVariableStatement(statement) ||
+            hasExportModifier(statement)
+        )
+            return false;
+        const container = statement.parent;
+        if (
+            !ts.isSourceFile(container) &&
+            !(ts.isBlock(container) && ts.isFunctionLike(container.parent))
+        )
+            return false;
+        const symbol = declaredSymbol(this.checker, declaration.name);
+        return (
+            symbol?.declarations?.length === 1 &&
+            this.runsAfter(declaration, declaration, container, new Set())
+        );
+    }
+
+    /**
+     * Whether every use of `binding` within `container` reads it after
+     * `at` ran: it is not written, each reference stands after `at`, and
+     * a function declaration around one (hoisted, so callable earlier) is
+     * itself referenced only after `at`.
+     */
+    private runsAfter(
+        binding: ts.Declaration,
+        at: ts.VariableDeclaration,
+        container: ts.Node,
+        seen: Set<ts.Declaration>,
+    ): boolean {
+        if (seen.has(binding)) return true;
+        seen.add(binding);
+        const names = (node: ts.Node): boolean =>
+            ts.isIdentifier(node) &&
+            valueSymbolOf(this.checker, node)?.valueDeclaration === binding;
+        for (const node of sourceFileNodes(container.getSourceFile())) {
+            if (node.pos < container.pos || node.end > container.end) continue;
+            if (writeSites(node).some((site) => names(site.target)))
+                return false;
+            if (!ts.isIdentifier(node) || !isValueReference(node)) continue;
+            if (!names(node)) continue;
+            if (node.getStart() < at.end) return false;
+            for (let up = node.parent; up !== container; up = up.parent)
+                if (
+                    ts.isFunctionDeclaration(up) &&
+                    (!up.name ||
+                        hasExportModifier(up) ||
+                        !this.runsAfter(up, at, container, seen))
+                )
+                    return false;
+        }
+        return true;
     }
 
     /** Function declarations are bound from the start of their scope. */
@@ -903,7 +1020,7 @@ class Frontend {
                 ? (this.boundClass(declaration, out) ??
                   this.expression(declaration.initializer))
                 : undefined;
-            if (scoped)
+            if (scoped || this.declaredAtSite.has(declaration))
                 this.bindName(declaration.name, value, out, true, declaration);
             else if (value)
                 this.bindName(declaration.name, value, out, false, declaration);

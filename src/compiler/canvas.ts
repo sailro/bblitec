@@ -18,6 +18,13 @@ import { nativeFunctionValue } from "./native-function-values.js";
 import { resolvedBuiltinConstructor } from "./builtin-constructors.js";
 import { receiverType } from "./dynamic-binding-storage.js";
 import { parseMediaQuery } from "../media-query.js";
+import {
+    createMutationObserverCpp,
+    MUTATION_OBSERVER_REFUSALS,
+    mutationDisconnectCpp,
+    mutationObservation,
+    mutationObserveCpp,
+} from "../mutation-observer-shapes.js";
 
 export interface CanvasContext
     extends
@@ -355,7 +362,9 @@ export function compileCanvasValue(
             if (node.arguments?.length !== 1)
                 return context.fail(
                     node,
-                    `${constructor} requires one callback.`,
+                    constructor === "MutationObserver"
+                        ? MUTATION_OBSERVER_REFUSALS.callback
+                        : `${constructor} requires one callback.`,
                 );
             requireWindowHost(context, node);
             const callback = context.callbacks.compileFrameCallback(
@@ -369,7 +378,7 @@ export function compileCanvasValue(
                           kind: "handle",
                           handle: "worker-mutation-observer",
                       },
-                      cpp: `bbl::pal::create_mutation_observer(${callback})`,
+                      cpp: createMutationObserverCpp(callback),
                       impure: true,
                   }
                 : {
@@ -460,73 +469,70 @@ export function compileCanvasValue(
         ): Value | undefined => {
             if (owner.kind !== "worker-mutation-observer") return undefined;
             if (member.name === "disconnect" && !node.arguments.length)
-                return { kind: "void", cpp: `${owner.cpp}->disconnect()` };
+                return { kind: "void", cpp: mutationDisconnectCpp(owner.cpp) };
             if (member.name !== "observe" || node.arguments.length !== 2)
-                return context.fail(
-                    node,
-                    "MutationObserver supports observe(element, attributes options) and disconnect().",
-                );
+                return context.fail(node, MUTATION_OBSERVER_REFUSALS.method);
             const element = context.compileValue(argumentAt(node, 0));
             if (element.kind !== "ui-element")
-                return context.fail(
-                    node,
-                    "MutationObserver requires a retained Window element.",
-                );
+                return context.fail(node, MUTATION_OBSERVER_REFUSALS.element);
             const options = context.unwrap(argumentAt(node, 1));
             if (!ts.isObjectLiteralExpression(options))
                 return context.fail(
                     options,
-                    "MutationObserver options must be an object literal.",
+                    MUTATION_OBSERVER_REFUSALS.literal,
                 );
-            let attributes = false;
-            let subtree = false;
-            let filter: string[] | undefined;
+            const properties: ts.PropertyAssignment[] = [];
             for (const property of options.properties) {
                 if (!ts.isPropertyAssignment(property))
                     return context.fail(
                         property,
-                        "MutationObserver requires named options.",
+                        MUTATION_OBSERVER_REFUSALS.named,
                     );
-                const name = context.propertyName(property.name);
-                if (
-                    name === "attributes" &&
-                    property.initializer.kind === ts.SyntaxKind.TrueKeyword
-                )
-                    attributes = true;
-                else if (
-                    name === "subtree" &&
-                    (property.initializer.kind === ts.SyntaxKind.TrueKeyword ||
-                        property.initializer.kind ===
-                            ts.SyntaxKind.FalseKeyword)
-                )
-                    subtree =
-                        property.initializer.kind === ts.SyntaxKind.TrueKeyword;
-                else if (
-                    name === "attributeFilter" &&
-                    ts.isArrayLiteralExpression(property.initializer)
-                ) {
-                    filter = property.initializer.elements.map((item) => {
-                        if (!ts.isStringLiteralLike(item))
-                            return context.fail(
-                                item,
-                                "MutationObserver attribute filters must be static strings.",
-                            );
-                        return context.cppString(item.text);
-                    });
-                } else
-                    return context.fail(
-                        property,
-                        "MutationObserver currently admits attribute notification callbacks without mutation records or old values.",
-                    );
+                properties.push(property);
             }
-            if (!attributes && filter === undefined)
+            const observation = mutationObservation(
+                properties.map(({ name, initializer }) => ({
+                    name: context.propertyName(name) ?? "",
+                    value:
+                        initializer.kind === ts.SyntaxKind.TrueKeyword
+                            ? true
+                            : initializer.kind === ts.SyntaxKind.FalseKeyword
+                              ? false
+                              : ts.isArrayLiteralExpression(initializer)
+                                ? initializer.elements.map((item) =>
+                                      ts.isStringLiteralLike(item)
+                                          ? item.text
+                                          : undefined,
+                                  )
+                                : undefined,
+                })),
+            );
+            if ("refusal" in observation) {
+                const property =
+                    observation.index === undefined
+                        ? undefined
+                        : properties[observation.index];
+                // A filter refuses at its first element that is not a string.
+                const item =
+                    property &&
+                    ts.isArrayLiteralExpression(property.initializer)
+                        ? property.initializer.elements.find(
+                              (each) => !ts.isStringLiteralLike(each),
+                          )
+                        : undefined;
                 return context.fail(
-                    options,
-                    "MutationObserver requires attribute observation.",
+                    item ?? property ?? options,
+                    observation.refusal,
                 );
+            }
             return {
                 kind: "void",
-                cpp: `${owner.cpp}->observe(${element.cpp}, ${filter === undefined ? "std::nullopt" : `std::vector<std::string>{${filter.join(",")}}`}, ${subtree})`,
+                cpp: mutationObserveCpp(
+                    owner.cpp,
+                    element.cpp,
+                    observation,
+                    (text) => context.cppString(text),
+                ),
             };
         };
         if (

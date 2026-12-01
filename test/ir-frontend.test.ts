@@ -328,6 +328,24 @@ function id(v: number): number { return v; }
     );
 });
 
+test("binds a var at its declaration where its hoisted undefined is never read", () => {
+    assertLines(
+        lowered(`var first = 1;
+var second = first + 1;
+early();
+var third = 3;
+function early(): number { return third + second; }
+`),
+        [
+            "  declare third#0",
+            "  declare first#1 = constant(1)",
+            "  declare second#2 = binary(+, local(first#1), constant(1))",
+            "  call(function(early@1))",
+            "  assign(local(third#0), constant(3))",
+        ],
+    );
+});
+
 test("reads library globals, classes and receivers as values", () => {
     assertLines(
         lowered(`class Box {

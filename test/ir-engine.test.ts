@@ -677,7 +677,7 @@ main().catch(console.error);
     );
 });
 
-test("runs an animation frame request on the engine's frame, in a realm program too", () => {
+test("runs an animation frame request on the engine's frame, in a realm program the realm's repaint once the engine is stopped", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, startEngine } from "babylon-lite";
 
@@ -696,7 +696,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /static_cast<double>\(bbl::request_animation_frame\(\(\*(?:stored_engine|l\d+_engine)\), bbl::ir::frame_callback\(/,
+        /\[&\]\(auto& engine, bbl::ir::Value callback\) \{ return engine\.stopped \? bbl::ir::request_animation_frame\(callback\) : static_cast<double>\(bbl::request_animation_frame\(engine, bbl::ir::frame_callback\(callback\)\)\); \}\(\(\*(?:stored_engine|l\d+_engine)\), /,
     );
 });
 
@@ -3740,7 +3740,10 @@ main().catch(console.error);
         ),
         { fileName: "gated.ts" },
     ).cpp;
-    assert.match(gated, /bbl::pal::window_defer_capture_until_canvas_ready\(\);/);
+    assert.match(
+        gated,
+        /bbl::pal::window_defer_capture_until_canvas_ready\(\);/,
+    );
 });
 
 test("settles an entry wrapper the page canvas's presence guards", () => {
@@ -3764,7 +3767,9 @@ if (canvas) {
 });
 
 test("settles async helpers an awaited Promise.all runs in order, as the entry compiler's ordered setup input", () => {
-    const source = (extra: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+    const source = (
+        extra: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
 import type { AssetContainer, EngineContext } from "babylon-lite";
 async function load(engine: EngineContext, url: string): Promise<AssetContainer> {
     return await loadGltf(engine, url);
@@ -3840,6 +3845,190 @@ main().catch(console.error);
     assert.match(cpp, /bbl::set_mesh_material\(\w+, \w+, \w+\);/);
 });
 
+test("composes an SSAO task with its enablers as the entry compiler decides it", () => {
+    const compile = (options: string) =>
+        compileIrSource(
+            `import { addTask, createArcRotateCamera, createEngine, createGeometryRendererTask, createSceneContext, createSsaoTask, enablePbrSsao, enableSsaoHalfResolution, GeometryTextureType, onBeforeRender, registerScene, resetSsaoTemporal, startEngine, waitForGpuIdle } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const geometry = createGeometryRendererTask({ name: "g", samples: 1, textureDescriptions: [{ type: GeometryTextureType.VIEW_NORMAL }] }, engine, scene);
+    const ao = createSsaoTask({ depthTexture: geometry.geometryDepthTexture, normalTexture: geometry.geometryViewNormalTexture!, camera, radius: 0.3, quality: "medium"${options} }, engine, scene);
+    const temporal = ao.temporal;
+    enableSsaoHalfResolution(ao);
+    await enablePbrSsao(scene, ao);
+    addTask(scene, geometry);
+    addTask(scene, ao);
+    let frames = 0;
+    onBeforeRender(scene, () => {
+        if (++frames === 16) resetSsaoTemporal(temporal);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+    await waitForGpuIdle(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+            { fileName: "ssao.ts" },
+        );
+    const { cpp, manifest } = compile("");
+    assert.match(
+        cpp,
+        /bbl::upstream::create_ssao_task_0\(\(\*\w+\), bbl::geometry_task_depth_texture\(\w+\), bbl::geometry_task_texture\(\w+, bbl::GeometryTextureType::view_normal\), \w+, std::nullopt, std::nullopt\)/,
+    );
+    assert.match(cpp, /bbl::enable_ssao_half_resolution\(/);
+    assert.match(
+        cpp,
+        /co_await bbl::ir::awaited\(bbl::ir::promise_void\(bbl::enable_pbr_ssao\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::reset_ssao_temporal\(bbl::ssao_record\(\(\*stored_engine\), bbl::ir::unbox_engine<bbl::SsaoTemporalRef>\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::pal::submitted_gpu_work\(\(\*\w+\)\.offscreen_run\)/,
+    );
+    assert.match(cpp, /inline std::uint8_t pbr_plugin_signature_append\(/);
+    const [task] = manifest.ssaoTasks;
+    assert.equal(task?.normalAttachment, "VIEW_NORMAL");
+    assert.equal(task?.halfResolution, true);
+    assert.equal(task?.options.radius, 0.3);
+    assert.ok(manifest.features.includes("renderer:ssao"));
+    assert.equal(
+        compile(", temporal: false").manifest.ssaoTasks[0]?.options.temporal,
+        false,
+    );
+    assert.throws(
+        () => compile(", temporal: { blend: 1 }"),
+        /createSsaoTask temporal\.blend is not a reconstruction option the pin declares/,
+    );
+});
+
+test("reaches an SSAO task's temporal inputs, its records' settings and a run-time normal choice", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addTask, addToScene, createArcRotateCamera, createBox, createEngine, createGeometryRendererTask, createPbrMaterial, createSceneContext, createSsaoTask, enableGeometryVelocity, enableSsaoHalfResolution, enableSsaoMotionPruning, GeometryTextureType, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const status = document.getElementById("status")!;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const white = createPbrMaterial();
+    white.baseColorFactor = [0.65, 0.65, 0.65, 1];
+    white.metallicFactor = 0;
+    white.roughnessFactor = 0.85;
+    const box = createBox(engine);
+    box.material = white;
+    addToScene(scene, box);
+    const geometry = createGeometryRendererTask({ name: "g", samples: 1, textureDescriptions: [{ type: GeometryTextureType.VIEW_NORMAL }, { type: GeometryTextureType.LINEAR_VELOCITY, format: "rgba16float" }] }, engine, scene);
+    enableGeometryVelocity(geometry, { previousDepth: true });
+    const useNormals = Math.random() < 0.5;
+    const history = Math.ceil(Math.random() * 8) + 1;
+    const ao = createSsaoTask({
+        depthTexture: geometry.geometryDepthTexture,
+        normalTexture: useNormals ? geometry.geometryViewNormalTexture! : undefined,
+        camera,
+        temporal: { velocityTexture: geometry.geometryLinearVelocityTexture!, velocityHasPreviousDepth: true, historySamples: history },
+    }, engine, scene);
+    const temporal = ao.temporal;
+    const resolution = enableSsaoHalfResolution(ao);
+    const pruning = enableSsaoMotionPruning(ao);
+    pruning.enabled = useNormals;
+    ao.quality = useNormals ? "high" : "low";
+    temporal.enabled = !useNormals;
+    temporal.historySamples = history;
+    resolution.enabled = true;
+    let frames = 0;
+    onBeforeRender(scene, () => {
+        const flip = ++frames % 2 === 0;
+        ao.normalTexture = flip ? geometry.geometryViewNormalTexture! : null;
+        ao.enabled = flip;
+        status.textContent = \`\${resolution.active ? "half" : "full"} \${ao.normalTexture ? "texture" : "depth"} \${temporal.historySamples}\`;
+    });
+    addTask(scene, geometry);
+    addTask(scene, ao);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "ssao-records.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::create_ssao_task_0\(\w+, bbl::geometry_task_depth_texture\([^;]*\), \[\]\(const bbl::ir::Value& texture\) \{ return bbl::ir::is_nullish\(texture\)/,
+    );
+    assert.match(
+        cpp,
+        /GeometryTextureType::linear_velocity\), \w+_history\)\);/,
+    );
+    assert.match(cpp, /bbl::enable_ssao_motion_pruning\(/);
+    assert.match(cpp, /bbl::ssao_record\([^;]*\)\.enabled = /);
+    assert.match(cpp, /\.ssao\.quality = /);
+    assert.match(cpp, /bbl::ssao_record\([^;]*\)\.history_samples = /);
+    assert.match(cpp, /bbl::ssao_record\([^;]*\)\.active/);
+    assert.match(cpp, /\.ssao\.normal = \[\]\(const bbl::ir::Value& texture\)/);
+    assert.match(cpp, /\[\]\(const std::optional<bbl::RenderTextureRef>& texture\)/);
+    const [task] = manifest.ssaoTasks;
+    assert.equal(task?.normalAttachment, "VIEW_NORMAL");
+    assert.equal(task?.initialNormal, true);
+    assert.deepEqual(task?.velocity, {
+        attachment: "LINEAR_VELOCITY",
+        previousDepth: true,
+    });
+    assert.equal(task?.motionPruning, true);
+    assert.deepEqual(
+        [...(task?.live ?? [])].sort(),
+        ["normal", "pruning", "quality", "temporal"],
+    );
+});
+
+test("runs a glTF producer at generation and loads the document it built", () => {
+    const compile = (call: string) =>
+        compileIrSource(
+            `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext } from "babylon-lite";
+function produce(engine: EngineContext) {
+    const names: string[] = [];
+    for (let i = 0; i < 2; i++) names.push(\`node\${i}\`);
+    const gltf = { asset: { version: "2.0" }, nodes: names.map((name) => ({ name })), scenes: [{ nodes: [0, 1] }], scene: 0 };
+    return loadGltf(engine, new Blob([JSON.stringify(gltf)], { type: "model/gltf+json" }));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await ${call};
+    addToScene(scene, container);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "producer.ts" },
+        );
+    const { cpp, assetPayloads } = compile("produce(engine)");
+    assert.doesNotMatch(cpp, /produce/);
+    assert.doesNotMatch(cpp, /Blob|JSON/);
+    assert.match(cpp, /bbl::load_gltf\w*\(/);
+    assert.ok(
+        [...assetPayloads.values()].some((payload) =>
+            payload.startsWith("data:model/gltf+json;base64,"),
+        ),
+    );
+    assert.throws(
+        () => compile("produce(engine, engine)"),
+        /'produce' takes the engine its glTF loads into, alone/,
+    );
+});
+
 test("bakes a skinned mesh a node walk finds into a VAT and plays it through its handle", () => {
     const compile = (extra: string) =>
         compileIrSource(
@@ -3908,7 +4097,10 @@ main().catch(console.error);
         cpp,
         /if \(bbl::ir::is_nullish\((\w+)\)\) return bbl::ir::Value\(\); \{ const auto vat_handle = bbl::ir::unbox_engine<bbl::VatHandle>\(\1, "a vat-handle"\); const auto vat_0 = std::string\("swimming"\); const auto vat_1 = 3\.0; const auto vat_2 = 0\.0; bbl::vat_play\(/,
     );
-    assert.match(cpp, /bbl::vat_update\(\(\*stored_engine\), vat_handle, vat_0\)/);
+    assert.match(
+        cpp,
+        /bbl::vat_update\(\(\*stored_engine\), vat_handle, vat_0\)/,
+    );
     for (const feature of [
         "mesh:vat",
         "animation:gltf-groups",
@@ -6748,12 +6940,12 @@ main().catch(console.error);
 `,
         { fileName: "pixels-cache.ts" },
     );
-    assert.match(
-        cpp,
-        /bbl::create_texture_2d_from_pixels\([^;]*\w+_gray\(/,
-    );
+    assert.match(cpp, /bbl::create_texture_2d_from_pixels\([^;]*\w+_gray\(/);
     assert.ok(manifest.features.includes("texture:pixels"));
-    assert.equal(manifest.assets?.some((asset) => asset.kind === "pixels") ?? false, false);
+    assert.equal(
+        manifest.assets?.some((asset) => asset.kind === "pixels") ?? false,
+        false,
+    );
 });
 
 test("walks a for...of once per element where its body records per call", () => {
@@ -7703,6 +7895,11 @@ main().catch(console.error);
     assert.ok(created >= 0 && lookup > created, cpp);
     assert.match(cpp, /bbl::create_surface\([^,]+, /);
     assert.match(cpp, /bbl::create_scene_context\([^)]*surface/i);
+    // Its scene presents into it through its default render task.
+    assert.match(
+        cpp,
+        /bbl_ensure_default_render_task\(default_scene\); bbl::register_scene\(default_scene\); \}\(l\d+_sceneB\)/,
+    );
     // The surface's engine is the program's, as an engine handle is held.
     assert.match(
         cpp,
@@ -7711,24 +7908,155 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("renderer:surface"));
 });
 
-test("refuses a host page's startup scripts", () => {
-    const options = hostUiOptions({ elements: [] }, { fileName: "page.ts" });
+/** A page whose canvas precedes `start.js`, a classic script of `source`. */
+function startupPageOptions(source: string): ReturnType<typeof hostUiOptions> {
+    const options = hostUiOptions(
+        {
+            elements: [
+                { tag: "canvas", attributes: { id: "renderCanvas" } },
+                {
+                    tag: "script",
+                    startupScript: "start.js",
+                    attributes: { src: "/start.js" },
+                },
+            ],
+        },
+        { fileName: "page.ts" },
+    );
+    return {
+        ...options,
+        hostPage: {
+            ...options.hostPage!,
+            startup: [{ fileName: "start.js", source }],
+        },
+    };
+}
+
+const STARTUP_ENTRY = `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+
+test("runs a host page's startup script at its script element, in a window application", () => {
+    const { cpp, manifest } = compileIrSource(
+        STARTUP_ENTRY,
+        startupPageOptions(`(function () {
+  var style = document.createElement('style');
+  style.textContent = '#overlay { color: red; }';
+  document.head.appendChild(style);
+  var overlay = document.createElement('div');
+  overlay.innerHTML = '<div class="ring"></div><div class="text">Loading</div>';
+  document.body.prepend(overlay);
+  var canvas = document.getElementById('renderCanvas');
+  if (canvas) {
+    var observer = new MutationObserver(function () { if (canvas.dataset.ready === 'true') observer.disconnect(); });
+    observer.observe(canvas, { attributes: true, attributeFilter: ['data-ready'] });
+  }
+  function fail(msg) {
+    var text = overlay.querySelector('.text');
+    text.textContent = msg;
+    text.style.display = 'block';
+    overlay.querySelector('.ring').innerHTML = '<span>Error</span>';
+  }
+  window.addEventListener('scene-load-error', function (e) { fail(e.detail); });
+  window.addEventListener('error', function (e) { fail(e.message || 'An error occurred'); });
+  window.addEventListener('unhandledrejection', function (e) { fail(String(e.reason)); });
+})();
+`),
+    );
+    // The script runs where the page's parser meets it, on the window
+    // realm's loop, before the entry.
+    assert.match(cpp, /bbl::pal::run_window_application/);
+    assert.match(
+        cpp,
+        /dispatch_callback\(\[&\] \{\s*bbl_program::f\d+_startup\(\);\s*\}\);/,
+    );
+    // Its style sheet, held in a var bound where it is declared.
+    assert.match(cpp, /bbl::ui_add_id_style\([^;]*"overlay", "color:red;"/);
+    // Its markup, numbered for the queries that find it at generation.
+    assert.match(
+        cpp,
+        /bbl::ui_set_inner_rml\([^;]*"<div class=\\"ring\\" data-bbl-node=\\"0\\"><\/div><div class=\\"text\\" data-bbl-node=\\"1\\">Loading<\/div>"\)/,
+    );
+    assert.match(cpp, /bbl::ui_query_markup\([^;]*1u, "div"\)/);
+    assert.match(cpp, /bbl::ui_query_markup\([^;]*0u, "div"\)/);
+    assert.match(
+        cpp,
+        /bbl::ui_set_inner_rml\([^;]*"<span data-bbl-node=\\"0\\">Error<\/span>"\)/,
+    );
+    assert.match(cpp, /bbl::ui_set_text\([^;]*bbl::ir::nullable_dom_string\(/);
+    assert.match(cpp, /bbl::ui_set_style_property\([^;]*"display", /);
+    // Prepended before the body's first other child.
+    assert.match(cpp, /bbl::ui_first_child_node\([^;]*\{node_0\}\)/);
+    assert.match(cpp, /bbl::ui_insert_child\([^;]*node_0, reference\)/);
+    // The observer and the window's listeners.
+    assert.match(
+        cpp,
+        /bbl::pal::create_mutation_observer\(bbl::ir::void_callback\(/,
+    );
+    assert.match(
+        cpp,
+        /->observe\([^;]*std::vector<std::string>\{"data-ready"\}, false\)/,
+    );
+    assert.match(cpp, /->disconnect\(\)/);
+    assert.match(
+        cpp,
+        /bbl::on_dom_custom\([^;]*bbl::DomEventTarget::window\(\), "scene-load-error"/,
+    );
+    assert.match(cpp, /bbl::pal::window_on_application_error\(false, /);
+    assert.match(cpp, /bbl::pal::window_on_application_error\(true, /);
+    assert.ok(manifest.features.includes("platform:window"));
+});
+
+test("refuses a window listener in a program that is no application realm, without throwing", () => {
+    // The window listener's feature only an application realm holds: the
+    // entry compiler's signal to compile again as one is the IR's refusal.
     assert.throws(
         () =>
             compileIrSource(
-                `import { createEngine, startEngine } from "babylon-lite";
+                `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+await registerScene(createSceneContext(engine));
 await startEngine(engine);
+window.addEventListener("resize", () => undefined);
 `,
-                {
-                    ...options,
-                    hostPage: {
-                        ...options.hostPage!,
-                        startup: [{ fileName: "start.js", source: "void 0;" }],
-                    },
-                },
+                { fileName: "window-resize.ts" },
             ),
-        /A host page's loader module or startup scripts are not lowered by the IR pipeline yet\./,
+        /window-resize\.ts:5:1: An operation reaching platform:window, which only an application realm holds, in a program that is not one is not reached\./,
+    );
+});
+
+test("refuses a startup script's top-level declaration, a global of the window", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                STARTUP_ENTRY,
+                startupPageOptions("var shared = 1;\n"),
+            ),
+        /a page startup script's top-level statement other than an expression statement \(syntax VariableStatement\)/,
+    );
+});
+
+test("refuses an element query that markup may answer other than at generation", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                STARTUP_ENTRY,
+                startupPageOptions(`(function () {
+  var overlay = document.createElement('div');
+  overlay.innerHTML = '<div class="ring"></div>';
+  document.body.appendChild(overlay);
+  document.body.querySelector('.ring').remove();
+})();
+`),
+            ),
+        /An element query in a program storing innerHTML markup, other than of the local holding an element created with known markup, is not reached yet/,
     );
 });
 
@@ -8124,16 +8452,18 @@ if (Math.random() > 0.5) removeFromScene(scene, box);
     // In run order, a mesh whichever builder made it, which the reach
     // need not know: its type says it is one.
     const unknown = compileIrSource(
-        source("").replace(
-            "addToScene(scene, light);",
-            `addToScene(scene, light);
+        source("")
+            .replace(
+                "addToScene(scene, light);",
+                `addToScene(scene, light);
 const meshes: Mesh[] = [];
 meshes.push(Math.random() > 0.5 ? createBox(engine) : box);
 removeFromScene(scene, meshes[0]!);`,
-        ).replace(
-            'from "babylon-lite";',
-            'from "babylon-lite";\nimport type { Mesh } from "babylon-lite";',
-        ),
+            )
+            .replace(
+                'from "babylon-lite";',
+                'from "babylon-lite";\nimport type { Mesh } from "babylon-lite";',
+            ),
         { fileName: "remove-unknown-mesh.ts" },
     );
     assert.match(

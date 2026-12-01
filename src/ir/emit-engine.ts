@@ -1,5 +1,6 @@
 import type ts from "typescript";
 import type { StoreSpelling, TaskTarget } from "./engine-reach.js";
+import type { UiMarkupElement } from "../compiler/ui-static-markup.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import {
     textDataExtentCpp,
@@ -92,6 +93,8 @@ import {
     meshIdsDefinition,
     publishedTextureValueCpp,
     renderTextureValueCpp,
+    optionalRenderTextureBoxedCpp,
+    optionalRenderTextureValueCpp,
     postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
@@ -133,6 +136,10 @@ import type {
     IrLogicalOperator,
 } from "./model.js";
 import { refuse } from "./refusal.js";
+import {
+    ssaoRecordCpp,
+    ssaoTemporalCpp,
+} from "../compiler/intrinsics/ssao-options.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
 import { holdsOnly, isNullable } from "../compiler/type-facts.js";
 import { hasEffects } from "./effects.js";
@@ -227,6 +234,8 @@ export interface EngineEmission {
     heldTexture(value: string): string;
     /** The declarations the reach lowered for `setAttribute("style", known)` at `node`; undefined for another call. */
     styleAttribute(node: ts.Node): string | undefined;
+    /** The elements of known markup the query at `node` finds (the reach's); undefined for another call. */
+    markupQuery(node: ts.Node): readonly UiMarkupElement[] | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -447,9 +456,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     handle: "engine",
                 };
             }
-            // A scene presenting into its page's canvas registers through
-            // its default render task.
-            if (options.pageSurface && name === "registerScene" && args[0]) {
+            // A scene presenting into its page's canvas or an additional
+            // surface registers through its default render task.
+            if (
+                (options.pageSurface ||
+                    options.storeSpellings.get(node)?.kind ===
+                        "surface-scene-registration") &&
+                name === "registerScene" &&
+                args[0]
+            ) {
                 options.native.define(
                     SURFACE_SCENE_REGISTRATION.native.name,
                     SURFACE_SCENE_REGISTRATION.native.lower,
@@ -568,6 +583,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             };
         },
         read: (object, name, node) => {
+            // An SSAO record's setting, or a task's normal input, off the
+            // record the reach found (`ssaoRecordCpp`).
+            const ssao = options.storeSpellings.get(node);
+            if (ssao?.kind === "ssao-setting")
+                return {
+                    cpp: `${ssaoRecordCpp(ssao.record, options.engine, object.cpp)}.${ssao.field.native}`,
+                    primitive: ssao.field.kind,
+                };
+            if (ssao?.kind === "ssao-normal")
+                return {
+                    cpp: optionalRenderTextureBoxedCpp(
+                        `${ssaoRecordCpp("task", options.engine, object.cpp)}.normal`,
+                    ),
+                    value: true,
+                };
             // An additional surface's engine: the program's one, as an
             // engine handle is held (its stored engine).
             if (object.handle === "surface" && name === "engine")
@@ -663,6 +693,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return {
                     cpp: `bbl::ir::asset_entities(${options.engine}, ${object.cpp})`,
                     value: true,
+                };
+            // An SSAO task's temporal settings (the reach proved the task one).
+            if (object.handle === "task" && name === "temporal")
+                return {
+                    cpp: ssaoTemporalCpp(object.cpp),
+                    handle: "ssao-temporal",
                 };
             // A bake's clip rows, the pin's plain object (`vat_clips`).
             if (object.handle === "vat-bake" && name === "clips")
@@ -827,6 +863,44 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         name,
                     ),
                 );
+            // An SSAO record's setting, or a task's normal input: none, an
+            // attachment, or a choice only run time makes.
+            const ssao = options.storeSpellings.get(node);
+            if (ssao?.kind === "ssao-setting") {
+                const { field } = ssao;
+                const spelled =
+                    field.kind === "boolean"
+                        ? (value.asBoolean?.() ??
+                          refuse(node, `SSAO ${name} is a boolean here.`))
+                        : field.kind === "number"
+                          ? spellArgument(
+                                { kind: "number", precision: "double" },
+                                value,
+                                name,
+                            )
+                          : (value.text?.() ??
+                            refuse(node, `SSAO ${name} is a string here.`));
+                return `${ssaoRecordCpp(ssao.record, options.engine, object.cpp)}.${field.native} = ${spelled};`;
+            }
+            if (ssao?.kind === "ssao-normal") {
+                const input =
+                    ssao.input === "none"
+                        ? "std::nullopt"
+                        : ssao.input === "attachment"
+                          ? (value.renderTexture?.() ??
+                            refuse(
+                                node,
+                                "An SSAO normal input the engine reach did not find a task's attachment.",
+                            ))
+                          : optionalRenderTextureValueCpp(
+                                value.boxed?.() ??
+                                    refuse(
+                                        node,
+                                        "An SSAO normal input not held as a value.",
+                                    ),
+                            );
+                return `${ssaoRecordCpp("task", options.engine, object.cpp)}.normal = ${input};`;
+            }
             // A plain post-process effect's settable option, into the
             // parameter slot the engine reach resolved.
             const param = options.storeSpellings.get(node);
@@ -1572,6 +1646,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const spelling = options.storeSpellings.get(node);
             return spelling?.kind === "style-attribute"
                 ? spelling.declarations
+                : undefined;
+        },
+        markupQuery: (node) => {
+            const spelling = options.storeSpellings.get(node);
+            return spelling?.kind === "markup-query"
+                ? spelling.nodes
                 : undefined;
         },
         // A post-process pass's own (the engine reach checks the task is one).
