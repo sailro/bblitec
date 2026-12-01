@@ -599,11 +599,13 @@ let unprobed = 0;
 /** An operand as a placeholder of its run-time spelling, shaped as its literal. */
 function probedOperand(value: IrExpression, cpp: string): SpelledField {
     const read = unview(value);
+    const fields = objectFields(value);
     return {
         cpp,
         number: () => `${cpp}:number`,
         boolean: () => `${cpp}:boolean`,
         text: () => `${cpp}:text`,
+        typedArray: (element) => `${cpp}:${element}`,
         lanes: (count) =>
             Array.from({ length: count }, (_, index) => `${cpp}[${index}]`),
         fail: (message) => refuse(value.node, message),
@@ -615,11 +617,11 @@ function probedOperand(value: IrExpression, cpp: string): SpelledField {
                       ),
               }
             : {}),
-        ...(read.kind === "object"
+        ...(fields
             ? {
-                  names: read.layout.fields.map((field) => field.name),
+                  names: [...fields.keys()],
                   field: (name: string) => {
-                      const field = objectField(value, name);
+                      const field = fields.get(name);
                       return field && probedOperand(field, `${cpp}.${name}`);
                   },
               }

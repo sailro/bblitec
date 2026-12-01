@@ -6704,3 +6704,24 @@ await startEngine(engine);
     for (const feature of ["mesh:skeleton", "mesh:vertex-alpha"] as const)
         assert.ok(manifest.features.includes(feature), feature);
 });
+
+test("compares a creation reading typed arrays across the calls of its function", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createMeshFromData, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function triangle(engine: EngineContext, scene: SceneContext, name: string): void {
+    const mesh = createMeshFromData(engine, name, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), new Uint32Array([0, 1, 2]));
+    mesh.material = createStandardMaterial();
+    addToScene(scene, mesh);
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+triangle(engine, scene, "a");
+triangle(engine, scene, "b");
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "triangles.ts" },
+    );
+    assert.equal(cpp.split("bbl::create_retained_mesh_from_data(").length - 1, 1);
+});
