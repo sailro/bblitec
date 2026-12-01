@@ -427,6 +427,8 @@ function engineOriginated(
         markupQuery: (node) => emission.markupQuery(node),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),
+        childPush: (node, child, site) =>
+            engine(() => emission.childPush(node, child, site)),
     };
 }
 

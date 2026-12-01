@@ -19,7 +19,11 @@ import {
     pinnedHandleKind,
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
-import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
+import {
+    childPush,
+    childrenMutation,
+    readsOnlyAnsweredSceneNodes,
+} from "./scene-node-reads.js";
 import {
     decideSsaoTask,
     decideSsaoTemporal,
@@ -165,6 +169,7 @@ import {
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
     PARENT_STORE,
+    CHILD_PUSH,
     SCENE_REMOVAL,
     SCENE_SKELETON,
     rectAreaLightingCpp,
@@ -8890,6 +8895,9 @@ export function engineReach(
     const calleeReads = new Map<IrLocal, IrExpression[]>();
     const declaredWith = new Map<IrLocal, IrFunction>();
     const speedRatioStores: (IrExpression & { kind: "assign" })[] = [];
+    /** The calls and stores that may change a scene node's `children` list (`childrenMutation`), and the locals holding one. */
+    const childrenWrites: IrExpression[] = [];
+    const childrenAliases = new Map<IrLocal, IrExpression>();
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -8922,6 +8930,12 @@ export function engineReach(
                         "animation-group"
                 )
                     speedRatioStores.push(expression);
+                if (
+                    expression.kind === "call" ||
+                    expression.kind === "assign" ||
+                    expression.kind === "update"
+                )
+                    childrenWrites.push(expression);
                 if (expression.kind === "closure")
                     referenced.add(expression.function);
                 if (
@@ -8973,7 +8987,65 @@ export function engineReach(
                     initializer?.kind === "closure"
                 )
                     declaredWith.set(statement.local, initializer.function);
+                if (
+                    statement.kind === "declare" &&
+                    initializer?.kind === "property" &&
+                    initializer.name === "children" &&
+                    engineHandleKind(unview(initializer.object).type)
+                )
+                    childrenAliases.set(
+                        statement.local,
+                        unview(initializer.object),
+                    );
             },
+        );
+    /**
+     * Whose own children list a scene node holds: a mesh's or a transform
+     * node's, by its type or, typed as any scene node, by the engine
+     * operation its local was declared with (`createTransformNode`'s).
+     */
+    const childListKind = (
+        node: IrExpression,
+    ): "mesh" | "transform-node" | undefined => {
+        const typed = engineHandleKind(node.type);
+        if (typed === "mesh" || typed === "transform-node") return typed;
+        const read = unview(node);
+        const made = read.kind === "local" ? localInitializer(read.local) : read;
+        const name = made && engineCallName(unview(made));
+        const result = name === undefined ? undefined : engineOperation(name)?.result;
+        return result === "mesh" || result === "transform-node"
+            ? result
+            : undefined;
+    };
+    // A scene node's `children` read is a copy of its list (the IR
+    // runtime's `scene_node_children_value`): the list changes only by a
+    // push of one child, as a statement, onto a mesh's or a transform
+    // node's own list (`CHILD_PUSH`); any other change of such a list
+    // refuses, never a copy changed in its place.
+    for (const value of childrenWrites)
+        refusalUnit(
+            value.node,
+            () => {
+                const owner = childrenMutation(value, childrenAliases);
+                if (!owner || !engineHandleKind(owner.type)) return;
+                const kind = childListKind(owner);
+                const pushed = childPush(value) && discardedCalls.has(value);
+                if (pushed && !kind)
+                    refuse(
+                        value.node,
+                        "A push onto the children of a scene node whose kind, a mesh's or a transform node's list, only the run knows is not reached yet.",
+                    );
+                if (pushed && kind) {
+                    for (const feature of CHILD_PUSH.features(kind))
+                        reachFeature(feature, value.node);
+                    return;
+                }
+                refuse(
+                    value.node,
+                    "A scene node's children list changed other than by a push of one child, as a statement, onto a mesh's or a transform node's own list is not reached yet: the program reads the list as a copy.",
+                );
+            },
+            () => undefined,
         );
     // A function a local never reassigned is declared with, every read of
     // the local a call of it (`const plane = (...) => ...; plane(a);`):

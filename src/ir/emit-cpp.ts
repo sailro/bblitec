@@ -73,6 +73,7 @@ import {
     unview,
     type EngineFacts,
 } from "./engine.js";
+import { childPush } from "./scene-node-reads.js";
 import {
     CANCELS,
     SCHEDULERS,
@@ -1688,11 +1689,22 @@ class ProgramEmitter {
         ];
     }
 
-    /** `object.<method>(...)` on a handle-held object, as a statement; undefined for another call. */
+    /**
+     * `object.<method>(...)` on a handle-held object, or a scene node's
+     * `children.push(child)` on its own list (`childPush`), as a statement;
+     * undefined for another call.
+     */
     private engineMethodCall(
         value: IrExpression,
         scope: Scope,
     ): string | undefined {
+        const pushed = childPush(value);
+        if (pushed && this.engineTypeOf(pushed.node))
+            return this.engine(value.node, scope).childPush(
+                this.engineOperand(pushed.node, scope),
+                this.engineOperand(pushed.child, scope),
+                value.node,
+            );
         if (
             value.kind !== "call" ||
             value.callee.kind !== "method" ||

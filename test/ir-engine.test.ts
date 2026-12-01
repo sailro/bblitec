@@ -11,6 +11,11 @@ import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
 import { probeValue, rightHandedProbes } from "./right-handed-process.js";
 import {
+    optionalNativeFixtureTools,
+    runNativeFixtureCompiler,
+} from "./native-fixture.js";
+import { emitUpstreamGenerated } from "../src/upstream-lower.js";
+import {
     engineCallName,
     engineStage,
     irPrimaryCanvasContext,
@@ -1311,7 +1316,7 @@ main().catch(console.error);
     );
 });
 
-test("reads a sprite renderer's clear colour off a record, never the default in its place", () => {
+test("reads a sprite renderer's clear colour off a record, never the default in its place", (t) => {
     const source = (
         clear: string,
     ) => `import { createEngine, createSprite2DLayer, createSpriteRenderer, loadSpriteAtlas, registerSpriteRenderer, startEngine } from "babylon-lite";
@@ -1337,18 +1342,104 @@ main().catch(console.error);
             ),
             publicUrl: pinnedLabPublicUrl(),
         });
-    const { cpp } = compile("{ r: 0.82, g: 0.8, b: 0.86, a: 1 }");
+    const { cpp, manifest } = compile("{ r: 0.82, g: 0.8, b: 0.86, a: 1 }");
+    // Each channel read off the record as a number, which builds natively.
     for (const channel of ["r", "g", "b", "a"])
         assert.match(
             cpp,
-            new RegExp(`bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`),
+            new RegExp(
+                `static_cast<float>\\(bbl::ir::unbox<double>\\(bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`,
+            ),
         );
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const directory = resolve("artifacts/ir-engine-native/sprite-clear");
+        mkdirSync(directory, { recursive: true });
+        emitUpstreamGenerated(directory, manifest.features);
+        const file = resolve(directory, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(directory, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
     assert.throws(
         () => compile("{ r: 0.82, g: 0.8 }"),
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===
                 "A sprite clear colour generation does not know is not reached yet.",
+    );
+});
+
+test("pushes a child onto a scene node's own children list, and refuses any other change of a children read", (t) => {
+    const source = (body: string) =>
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createTransformNode, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const flip = createTransformNode("flip", 0, 0, 0, 0, 0, 0, 1, -1, 1, 1);
+    const box = createBox(engine, 1);
+    box.parent = flip;
+    ${body}
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("flip.children.push(box);"),
+        { fileName: "children-push.ts" },
+    );
+    assert.match(cpp, /bbl::push_transform_node_child\(/);
+    assert.doesNotMatch(cpp, /scene_node_children_value/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const directory = resolve("artifacts/ir-engine-native/children-push");
+        mkdirSync(directory, { recursive: true });
+        emitUpstreamGenerated(directory, manifest.features);
+        const file = resolve(directory, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(directory, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A copy of the list changed in the node's place refuses.
+    for (const body of [
+        "const list = flip.children; list.push(box);",
+        "flip.children.pop();",
+        "flip.children[0] = box;",
+        "flip.children.length = 0;",
+        "const count = flip.children.push(box); void count;",
+    ])
+        assert.throws(
+            () => compileIrSource(source(body), { fileName: "children-copy.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail ===
+                    "A scene node's children list changed other than by a push of one child, as a statement, onto a mesh's or a transform node's own list is not reached yet: the program reads the list as a copy.",
+            body,
+        );
+    // A node whose list only the run knows (a SceneNode parameter).
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "const attach = (node: typeof flip, child: typeof box): void => { node.children.push(child); }; attach(flip, box);",
+                ),
+                { fileName: "children-parameter.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A push onto the children of a scene node whose kind, a mesh's or a transform node's list, only the run knows is not reached yet.",
     );
 });
 

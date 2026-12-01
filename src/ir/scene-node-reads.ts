@@ -10,6 +10,89 @@ import {
     valueConsumer,
     type MemberAccess,
 } from "../compiler/syntax.js";
+import { unview } from "./engine.js";
+import type { IrExpression, IrLocal } from "./model.js";
+
+/** The array methods that change the array they are called on. */
+const MUTATING_ARRAY_METHODS: readonly string[] = [
+    "push",
+    "pop",
+    "shift",
+    "unshift",
+    "splice",
+    "sort",
+    "reverse",
+    "fill",
+    "copyWithin",
+];
+
+/**
+ * `<node>.children`: the node, unviewed (the read views it as the
+ * `SceneNode` declaring `children`), where `value` reads it; undefined
+ * otherwise.
+ */
+function childrenOwner(value: IrExpression): IrExpression | undefined {
+    const read = unview(value);
+    return read.kind === "property" && read.name === "children" && !read.optional
+        ? unview(read.object)
+        : undefined;
+}
+
+/**
+ * `node.children.push(child)` (`CHILD_PUSH`): the node and the one child,
+ * where `value` is that call; undefined otherwise.
+ */
+export function childPush(
+    value: IrExpression,
+): { readonly node: IrExpression; readonly child: IrExpression } | undefined {
+    if (
+        value.kind !== "call" ||
+        value.callee.kind !== "intrinsic" ||
+        value.callee.name !== "Array.prototype.push" ||
+        !value.callee.receiver ||
+        value.arguments.length !== 1 ||
+        value.arguments[0]!.spread
+    )
+        return undefined;
+    const node = childrenOwner(value.callee.receiver);
+    return node && { node, child: value.arguments[0]!.value };
+}
+
+/**
+ * Where `value` changes a `children` list it reads, itself or through a
+ * local `aliases` holds it in (`const list = node.children`): a mutating
+ * array method called on it, or a store to one of its elements or its
+ * length. The node whose list it is; undefined for another expression.
+ */
+export function childrenMutation(
+    value: IrExpression,
+    aliases: ReadonlyMap<IrLocal, IrExpression>,
+): IrExpression | undefined {
+    const listOwner = (list: IrExpression): IrExpression | undefined => {
+        const read = unview(list);
+        return read.kind === "local"
+            ? aliases.get(read.local)
+            : childrenOwner(read);
+    };
+    if (
+        value.kind === "call" &&
+        value.callee.kind === "intrinsic" &&
+        value.callee.receiver &&
+        /^Array\.prototype\./.test(value.callee.name) &&
+        MUTATING_ARRAY_METHODS.includes(
+            value.callee.name.slice("Array.prototype.".length),
+        )
+    )
+        return listOwner(value.callee.receiver);
+    const target =
+        value.kind === "assign" || value.kind === "update"
+            ? value.target
+            : undefined;
+    if (target?.kind === "element") return listOwner(target.object);
+    if (target?.kind === "property" && target.name === "length")
+        return listOwner(target.object);
+    return undefined;
+}
 
 /** The keys of a scene node whose `in` test the IR runtime answers (`ir_engine.hpp`). */
 const TESTED_KEYS: ReadonlySet<string> = new Set([

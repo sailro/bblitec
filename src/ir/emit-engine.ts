@@ -102,6 +102,7 @@ import {
     GPU_ERROR_LISTENER,
     LIGHT_PARENT_KINDS,
     PARENT_STORE,
+    CHILD_PUSH,
     lightParentCpp,
     animationGroupMaskCpp,
     propertyGroupCurrentTimeCpp,
@@ -243,6 +244,8 @@ export interface EngineEmission {
         args: readonly EngineOperand[],
         node: ts.Node,
     ): string;
+    /** `node.children.push(child)` on a mesh or a transform node's own list (`CHILD_PUSH`), as a statement. */
+    childPush(node: EngineOperand, child: EngineOperand, site: ts.Node): string;
 }
 
 /** An operand as emission holds it: its C++, its IR expression, its handle kind when it holds one. */
@@ -1653,6 +1656,25 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             return spelling?.kind === "markup-query"
                 ? spelling.nodes
                 : undefined;
+        },
+        childPush: (parent, child, site) => {
+            const kind =
+                parent.handle === "mesh" || parent.handle === "transform-node"
+                    ? parent.handle
+                    : refuse(
+                          site,
+                          "A children list pushed onto other than a mesh's or a transform node's is not spelled.",
+                      );
+            const childKind = child.handle;
+            if (
+                (childKind !== "mesh" && childKind !== "transform-node") ||
+                !CHILD_PUSH.takes(kind).includes(childKind)
+            )
+                return refuse(
+                    child.expression.node,
+                    CHILD_PUSH.refusal(kind, childKind ?? "a value"),
+                );
+            return CHILD_PUSH.cpp(options.engine, kind, parent.cpp, child.cpp);
         },
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>
