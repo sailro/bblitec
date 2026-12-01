@@ -17,11 +17,10 @@ import type {
     Feature,
 } from "../compiler/types.js";
 import { deploymentLocation } from "../compiler/deployment.js";
-import { entryOptions, type EntryOptions } from "../compiler/entry-options.js";
+import { entryOptions } from "../compiler/entry-options.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
     UPDATE_WINDOW_DOCUMENT_CPP,
-    uiPrimaryCanvasCpp,
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "../compiler/ui-operations.js";
 import {
@@ -55,6 +54,7 @@ import {
     irPrimaryCanvasContext,
     irReactionOrderContext,
     type EngineFacts,
+    type IrEntryOptions,
 } from "./engine.js";
 import { lowerProgram } from "./frontend.js";
 import type {
@@ -81,8 +81,8 @@ export interface IrCompilation {
     readonly parts: Omit<CompileResultParts, "render">;
     /** The program's local files (`CompileManifest.inputs`). */
     readonly inputs: string[];
-    /** Its name, window, search, deployment and asset reads, resolved. */
-    readonly options: EntryOptions;
+    /** Its name, window, search, deployment, asset reads and host page, resolved. */
+    readonly options: IrEntryOptions;
     /** The spellings the engine reach prepared for engine operations' arguments. */
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared. */
@@ -102,6 +102,10 @@ export interface IrCompilation {
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
     readonly postProcessCompositeCount: number;
+    /** The host page's markup and surface binding (`EngineReach.hostUi`). */
+    readonly hostUi: readonly string[];
+    /** Whether the engine's surface is a canvas element of its host page. */
+    readonly pageSurface: boolean;
 }
 
 /**
@@ -109,7 +113,7 @@ export interface IrCompilation {
  * resolves: the entry's name, its window, its asset reads and deployment
  * (asset URLs and files), its page's search, which only a construct the
  * pipeline does not lower yet reads (`location.search`, `import.meta`),
- * refusing at its site. Any other option refuses.
+ * refusing at its site; and its host page. Any other option refuses.
  */
 export const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
     "fileName",
@@ -123,6 +127,7 @@ export const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
     "environment",
     "search",
     "initialSearch",
+    "hostPage",
 ]);
 
 /**
@@ -138,7 +143,12 @@ export function lowerIrSource(
     const compiler = irCompilerProgram(source, options);
     return lowerIr(
         compiler,
-        lowerProgram(compiler.program, compiler.checker, compiler.sourceFile),
+        lowerProgram(
+            compiler.program,
+            compiler.checker,
+            compiler.sourceFile,
+            options.hostPage?.hostUi,
+        ),
         options,
     );
 }
@@ -158,7 +168,11 @@ function irCompilerProgram(
         throw new Error(
             `The IR pipeline does not compile with the '${refused.join("', '")}' option yet.`,
         );
-    return createCompilerProgram(source, entryFileName(options));
+    return createCompilerProgram(
+        source,
+        entryFileName(options),
+        options.hostPage,
+    );
 }
 
 function entryFileName(options: CompileOptions): string {
@@ -172,13 +186,21 @@ function lowerIr(
     options: CompileOptions,
 ): IrCompilation {
     const fileName = entryFileName(options);
-    const resolved = entryOptions(options, fileName);
+    const resolved: IrEntryOptions = {
+        ...entryOptions(options, fileName),
+        ...(options.hostPage ? { hostPage: options.hostPage } : {}),
+    };
     // What generation knows of the browser host and the engine.
     const facts = refusalOrigin("engine", () =>
         engineStage(
             ir,
             checker,
-            irPrimaryCanvasContext(program, checker, sourceFile),
+            irPrimaryCanvasContext(
+                program,
+                checker,
+                sourceFile,
+                options.hostPage,
+            ),
             deploymentLocation(resolved, "search"),
             irReactionOrderContext(program, checker, sourceFile, resolved),
         ),
@@ -218,6 +240,8 @@ function lowerIr(
         taskTextures: reach.taskTextures,
         taskTargets: reach.taskTargets,
         engineCreation: reach.engineCreation,
+        hostUi: reach.hostUi,
+        pageSurface: reach.pageSurface,
         absorbed: reach.absorbed,
         postProcessCompositeCount:
             reach.sceneManifest.postProcessComposites.length,
@@ -273,6 +297,7 @@ export function compileIrSource(
             compiler.program,
             compiler.checker,
             compiler.sourceFile,
+            options.hostPage?.hostUi,
         );
         return compileLowered(lowerIr(compiler, reached.ir, options));
     });
@@ -403,6 +428,9 @@ function engineProgram(
         facts: lowered.facts,
         absorbed: lowered.absorbed,
         native,
+        // A realm's document is made before its entry runs (`realmBody`).
+        engineCreated: lowered.facts.realm ? [] : lowered.hostUi,
+        pageSurface: lowered.pageSurface,
         emission: (engineCpp) =>
             engineOriginated(
                 {
@@ -418,6 +446,7 @@ function engineProgram(
                     taskTextures: lowered.taskTextures,
                     taskTargets: lowered.taskTargets,
                     engineCreation: lowered.engineCreation,
+                    pageSurface: lowered.pageSurface,
                     engineSamples: engineSamples(
                         lowered.parts.engineMsaaSamples,
                     ),
@@ -468,7 +497,7 @@ function engineProgram(
             main: (entry) =>
                 lowered.facts.realm
                     ? windowApplicationMainCpp({
-                          body: realmBody(lowered.facts, entry),
+                          body: realmBody(lowered.hostUi, entry),
                           waitForCanvasReady: lowered.facts.canvasReadyGate,
                           windowOptions: engineOptionsCpp(
                               stringLiteral(window.title),
@@ -483,18 +512,14 @@ function engineProgram(
 
 /**
  * A realm application's initialization, as the entry compiler's host
- * prologue: the document's primary canvas made under each id the program
- * looks it up by (`primaryCanvasIds`), the window document brought up to
- * date, then the entry.
+ * prologue: the window document's markup (`EngineReach.hostUi`: its host
+ * page's, and its primary canvas under each id the program looks it up
+ * by), the document brought up to date, then the entry.
  */
-function realmBody(facts: EngineFacts, entry: string): string {
-    const canvases = facts.primaryCanvasIds.map(
-        (id) =>
-            `        static_cast<void>(${uiPrimaryCanvasCpp(WINDOW_DOCUMENT_ENGINE_CPP, stringLiteral(id))});`,
-    );
+function realmBody(document: readonly string[], entry: string): string {
     return [
-        ...canvases,
-        ...(canvases.length > 0
+        ...document.map((line) => `        ${line}`),
+        ...(document.length > 0
             ? [`        ${UPDATE_WINDOW_DOCUMENT_CPP}`]
             : []),
         entry,

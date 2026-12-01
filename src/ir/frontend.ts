@@ -1,4 +1,5 @@
 import ts from "typescript";
+import type { NativeHostUi } from "../compiler/types.js";
 import {
     someAnalysisNode,
     sourceFileNodes,
@@ -116,14 +117,16 @@ import type {
  * module it imports at run time, transitively, runs first, in dependency
  * order, its top level lowered into the entry function ahead of the
  * entry's own statements. Their top-level bindings are the entry
- * function's locals.
+ * function's locals. A host page's markup (`hostUi`) is what its
+ * browser-only helpers may write the canvas of.
  */
 export function lowerProgram(
     program: ts.Program,
     checker: ts.TypeChecker,
     entry: ts.SourceFile,
+    hostUi?: NativeHostUi,
 ): IrProgram {
-    return new Frontend(program, checker).lower(entry);
+    return new Frontend(program, checker, hostUi).lower(entry);
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
@@ -277,6 +280,7 @@ class Frontend {
     public constructor(
         private readonly program: ts.Program,
         private readonly checker: ts.TypeChecker,
+        private readonly hostUi: NativeHostUi | undefined,
     ) {}
 
     public lower(entry: ts.SourceFile): IrProgram {
@@ -285,6 +289,7 @@ class Frontend {
             this.checker,
             this.program,
             modules,
+            this.hostUi,
         );
         for (const file of modules) this.findFunctionValues(file);
         const state = this.state(
