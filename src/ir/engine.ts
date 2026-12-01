@@ -3140,6 +3140,62 @@ function countBlocks(
     return count;
 }
 
+const assignedReadsOf = new WeakMap<
+    IrFunction,
+    ReadonlyMap<IrExpression, IrExpression>
+>();
+
+/**
+ * The value a read of a local no other function reads or writes
+ * (`captured`) reads, where a plain assignment or a declaration in its
+ * block gave it, and no statement between them in that block writes it:
+ * whatever runs between, the read reads that value.
+ */
+export function assignedValueRead(
+    read: IrExpression & { kind: "local" },
+): IrExpression | undefined {
+    const { local } = read;
+    if (local.captured) return undefined;
+    let reads = assignedReadsOf.get(local.function);
+    if (!reads) {
+        const found = new Map<IrExpression, IrExpression>();
+        const block = (body: IrBlock): void => {
+            const facts = new Map<IrLocal, IrExpression>();
+            for (const statement of body.statements) {
+                const written = new Set<IrLocal>();
+                const readsHere: (IrExpression & { kind: "local" })[] = [];
+                walker((value) => {
+                    if (
+                        (value.kind === "assign" || value.kind === "update") &&
+                        value.target.kind === "local"
+                    )
+                        written.add(value.target.local);
+                    if (value.kind === "local") readsHere.push(value);
+                }).block({ statements: [statement] });
+                for (const each of readsHere) {
+                    const fact = facts.get(each.local);
+                    if (fact && !written.has(each.local)) found.set(each, fact);
+                }
+                for (const each of written) facts.delete(each);
+                if (
+                    statement.kind === "expression" &&
+                    statement.value.kind === "assign" &&
+                    statement.value.operator === undefined &&
+                    statement.value.target.kind === "local"
+                )
+                    facts.set(statement.value.target.local, statement.value.value);
+                else if (statement.kind === "declare" && statement.initializer)
+                    facts.set(statement.local, statement.initializer);
+                for (const nested of nestedBlocks(statement)) block(nested);
+            }
+        };
+        block(local.function.body);
+        reads = found;
+        assignedReadsOf.set(local.function, reads);
+    }
+    return reads.get(read);
+}
+
 function nestedBlocks(statement: IrStatement): IrBlock[] {
     switch (statement.kind) {
         case "block":

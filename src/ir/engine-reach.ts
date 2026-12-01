@@ -155,6 +155,7 @@ import {
     programCallee,
     isFetchedGltfData,
     settledTest,
+    assignedValueRead,
     withPathValues,
     withoutPathValues,
     holdsPathValue,
@@ -7726,7 +7727,10 @@ export function engineReach(
         if (!read) return undefined;
         if (read.kind === "await") return runtimeValue(read.value);
         if (read.kind === "local") {
-            if (read.local.reassigned) return undefined;
+            if (read.local.reassigned) {
+                const assigned = assignedValueRead(read);
+                return assigned && runtimeValue(assigned);
+            }
             const iterable = loopIterable(read.local);
             return iterable
                 ? (wholeWalkElement(read.local, iterable) ??

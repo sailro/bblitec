@@ -7793,6 +7793,42 @@ removeFromScene(scene, meshes[0]!);`,
     );
 });
 
+test("knows a reassigned mesh local out of run order after its assignment in the same block", () => {
+    const source = (
+        early: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, createStandardMaterial, registerScene, removeFromScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const mat = createStandardMaterial();
+let shown = createBox(engine);
+shown.material = mat;
+addToScene(scene, shown);
+if (Math.random() > 0.5) {
+    removeFromScene(scene, shown);
+    ${early}shown = createSphere(engine);
+    shown.material = mat;
+    addToScene(scene, shown);
+}
+await registerScene(scene);
+await startEngine(engine);
+`;
+    const { cpp } = compileIrSource(source(""), { fileName: "reassigned.ts" });
+    assert.match(
+        cpp,
+        /= \(bbl::upstream::begin_scene_mesh_profile\([^;]*bbl::create_sphere\([^;]*;\s*bbl::set_mesh_material\(l0_engine, g\d+_shown\.ref\("shown"\), g\d+_mat\.ref\("mat"\)\);/,
+    );
+    // Before the assignment, the read is what run order left in the local,
+    // which a block walked out of run order does not know.
+    assert.throws(
+        () =>
+            compileIrSource(source("shown.material = mat;\n    "), {
+                fileName: "reassigned-early.ts",
+            }),
+        /on an object it does not know or where run order settles it/,
+    );
+});
+
 test("enables a geometry task's velocity and sizes a box per call at run time", () => {
     const source = (
         size: string,
