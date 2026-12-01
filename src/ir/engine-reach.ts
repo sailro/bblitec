@@ -68,6 +68,7 @@ import {
 import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
+import { ApplicationRealmRequired } from "../compiler/worker-modules.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import {
     constructAtRunTime,
@@ -1488,19 +1489,31 @@ export function engineReach(
 
     /** Whether a text renderable was attached: its pipeline is settled from then on. */
     let textAttached = false;
-    const reachFeature = (feature: Feature, site: ts.Node): void =>
-        reachFeatureIn(
-            { features, featureSites },
-            {
-                // A realm program runs in an application realm.
-                workers: facts.realm,
-                entry: sourceFile,
-                entryName: fileName,
-                fail: (node, message) => refuse(node ?? sourceFile, message),
-            },
-            feature,
-            site,
-        );
+    const reachFeature = (feature: Feature, site: ts.Node): void => {
+        try {
+            reachFeatureIn(
+                { features, featureSites },
+                {
+                    // A realm program runs in an application realm.
+                    workers: facts.realm,
+                    entry: sourceFile,
+                    entryName: fileName,
+                    fail: (node, message) =>
+                        refuse(node ?? sourceFile, message),
+                },
+                feature,
+                site,
+            );
+        } catch (error) {
+            // The entry compiler compiles again as a realm; the IR decides
+            // whether a program is one (`EngineFacts.realm`) and refuses.
+            if (!(error instanceof ApplicationRealmRequired)) throw error;
+            refuse(
+                site,
+                `An operation reaching ${feature}, which only an application realm holds, in a program that is not one is not reached.`,
+            );
+        }
+    };
     const fail = (node: ts.Node, message: string): never =>
         refuse(node, message);
     const assetRegistry = new AssetRegistry({
@@ -3347,7 +3360,10 @@ export function engineReach(
                         hasMetallicTexture: texture !== undefined,
                         hasReflectanceTexture: reflectanceTexture !== undefined,
                         ...(useOnly
-                            ? { useOnlyMetallicFromTexture: useOnlyKnown === true }
+                            ? {
+                                  useOnlyMetallicFromTexture:
+                                      useOnlyKnown === true,
+                              }
                             : {}),
                     },
                     index,
@@ -6389,44 +6405,44 @@ export function engineReach(
             : owner?.kind === "ssao-task" && name === "temporal"
               ? { kind: "ssao-temporal", manifest: owner.manifest }
               : owner?.kind === "mesh" && name === "material"
-              ? meshMaterial(owner.sceneMeshIndex)
-              : owner?.kind === "asset" && name === "entities"
-                ? {
-                      kind: "asset-entities",
-                      ...(owner.asset ? { asset: owner.asset } : {}),
-                  }
-                : owner?.kind === "particle-set" && name === "systems"
-                  ? { kind: "particle-systems", set: owner.set }
-                  : owner?.kind === "light" && name === "shadowGenerator"
-                    ? lightShadowGenerator(owner.value)
-                    : owner?.kind === "runtime-mesh" && name === "material"
-                      ? {
-                            kind: "material",
-                            value: {
-                                kind: "material",
-                                cpp: "",
-                                ...carriedMaterialFacts({
-                                    kind: "mesh",
-                                    cpp: "",
-                                    ...(owner.whole && owner.walk
-                                        ? { assetWholeMeshList: owner.walk }
-                                        : {}),
-                                }),
-                            },
-                        }
-                      : owner?.kind === "render-target-texture"
-                        ? renderTargetTextureMember(owner, name)
-                        : owner?.kind === "material"
-                          ? materialTexture(name)
-                          : owner?.kind !== "scene"
-                            ? undefined
-                            : name === "camera"
-                              ? owner.camera
-                              : name === "imageProcessing"
-                                ? { kind: "image-processing" }
-                                : name === "meshes"
-                                  ? { kind: "runtime-meshes" }
-                                  : undefined;
+                ? meshMaterial(owner.sceneMeshIndex)
+                : owner?.kind === "asset" && name === "entities"
+                  ? {
+                        kind: "asset-entities",
+                        ...(owner.asset ? { asset: owner.asset } : {}),
+                    }
+                  : owner?.kind === "particle-set" && name === "systems"
+                    ? { kind: "particle-systems", set: owner.set }
+                    : owner?.kind === "light" && name === "shadowGenerator"
+                      ? lightShadowGenerator(owner.value)
+                      : owner?.kind === "runtime-mesh" && name === "material"
+                        ? {
+                              kind: "material",
+                              value: {
+                                  kind: "material",
+                                  cpp: "",
+                                  ...carriedMaterialFacts({
+                                      kind: "mesh",
+                                      cpp: "",
+                                      ...(owner.whole && owner.walk
+                                          ? { assetWholeMeshList: owner.walk }
+                                          : {}),
+                                  }),
+                              },
+                          }
+                        : owner?.kind === "render-target-texture"
+                          ? renderTargetTextureMember(owner, name)
+                          : owner?.kind === "material"
+                            ? materialTexture(name)
+                            : owner?.kind !== "scene"
+                              ? undefined
+                              : name === "camera"
+                                ? owner.camera
+                                : name === "imageProcessing"
+                                  ? { kind: "image-processing" }
+                                  : name === "meshes"
+                                    ? { kind: "runtime-meshes" }
+                                    : undefined;
     /** The `processAreaLightTexture` calls no light's `emissionTexture` store takes whole. */
     const unstoredAreaLightImages = new Set<IrExpression>();
     /** The material run order last stored on each scene mesh. */
@@ -8757,10 +8773,17 @@ export function engineReach(
                         : expression.kind === "global"
                           ? expression.name
                           : undefined;
-                for (const feature of (name !== undefined &&
-                    INTRINSIC_FEATURES.get(name)) ||
-                    [])
-                    reachFeature(feature, expression.node);
+                // A refusal of one call's features is that call's.
+                refusalUnit(
+                    expression.node,
+                    () => {
+                        for (const feature of (name !== undefined &&
+                            INTRINSIC_FEATURES.get(name)) ||
+                            [])
+                            reachFeature(feature, expression.node);
+                    },
+                    () => undefined,
+                );
             },
             (statement) => {
                 if (statement.kind === "expression") {

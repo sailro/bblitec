@@ -3656,7 +3656,10 @@ main().catch(console.error);
         ),
         { fileName: "gated.ts" },
     ).cpp;
-    assert.match(gated, /bbl::pal::window_defer_capture_until_canvas_ready\(\);/);
+    assert.match(
+        gated,
+        /bbl::pal::window_defer_capture_until_canvas_ready\(\);/,
+    );
 });
 
 test("settles an entry wrapper the page canvas's presence guards", () => {
@@ -3680,7 +3683,9 @@ if (canvas) {
 });
 
 test("settles async helpers an awaited Promise.all runs in order, as the entry compiler's ordered setup input", () => {
-    const source = (extra: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+    const source = (
+        extra: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
 import type { AssetContainer, EngineContext } from "babylon-lite";
 async function load(engine: EngineContext, url: string): Promise<AssetContainer> {
     return await loadGltf(engine, url);
@@ -3792,12 +3797,18 @@ main().catch(console.error);
         /bbl::upstream::create_ssao_task_0\(\(\*\w+\), bbl::geometry_task_depth_texture\(\w+\), bbl::geometry_task_texture\(\w+, bbl::GeometryTextureType::view_normal\), \w+, std::nullopt, std::nullopt\)/,
     );
     assert.match(cpp, /bbl::enable_ssao_half_resolution\(/);
-    assert.match(cpp, /co_await bbl::ir::awaited\(bbl::ir::promise_void\(bbl::enable_pbr_ssao\(/);
+    assert.match(
+        cpp,
+        /co_await bbl::ir::awaited\(bbl::ir::promise_void\(bbl::enable_pbr_ssao\(/,
+    );
     assert.match(
         cpp,
         /bbl::upstream::reset_ssao_temporal\(bbl::ssao_record\(\(\*stored_engine\), bbl::ir::unbox_engine<bbl::SsaoTemporalRef>\(/,
     );
-    assert.match(cpp, /bbl::pal::submitted_gpu_work\(\(\*\w+\)\.offscreen_run\)/);
+    assert.match(
+        cpp,
+        /bbl::pal::submitted_gpu_work\(\(\*\w+\)\.offscreen_run\)/,
+    );
     assert.match(cpp, /inline std::uint8_t pbr_plugin_signature_append\(/);
     const [task] = manifest.ssaoTasks;
     assert.equal(task?.normalAttachment, "VIEW_NORMAL");
@@ -4002,7 +4013,10 @@ main().catch(console.error);
         cpp,
         /if \(bbl::ir::is_nullish\((\w+)\)\) return bbl::ir::Value\(\); \{ const auto vat_handle = bbl::ir::unbox_engine<bbl::VatHandle>\(\1, "a vat-handle"\); const auto vat_0 = std::string\("swimming"\); const auto vat_1 = 3\.0; const auto vat_2 = 0\.0; bbl::vat_play\(/,
     );
-    assert.match(cpp, /bbl::vat_update\(\(\*stored_engine\), vat_handle, vat_0\)/);
+    assert.match(
+        cpp,
+        /bbl::vat_update\(\(\*stored_engine\), vat_handle, vat_0\)/,
+    );
     for (const feature of [
         "mesh:vat",
         "animation:gltf-groups",
@@ -7859,6 +7873,24 @@ test("runs a host page's startup script at its script element, in a window appli
     assert.match(cpp, /bbl::pal::window_on_application_error\(false, /);
     assert.match(cpp, /bbl::pal::window_on_application_error\(true, /);
     assert.ok(manifest.features.includes("platform:window"));
+});
+
+test("refuses a window listener in a program that is no application realm, without throwing", () => {
+    // The window listener's feature only an application realm holds: the
+    // entry compiler's signal to compile again as one is the IR's refusal.
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+await registerScene(createSceneContext(engine));
+await startEngine(engine);
+window.addEventListener("resize", () => undefined);
+`,
+                { fileName: "window-resize.ts" },
+            ),
+        /window-resize\.ts:5:1: An operation reaching platform:window, which only an application realm holds, in a program that is not one is not reached\./,
+    );
 });
 
 test("refuses a startup script's top-level declaration, a global of the window", () => {
