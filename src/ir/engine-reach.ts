@@ -9432,18 +9432,39 @@ function reachOnce(
         }
     };
     /**
+     * What every call site passes a parameter, joined: the one value they
+     * all pass, or a texture of the one storage they all pass one of, its
+     * own source no longer known; undefined otherwise.
+     */
+    const joinedArgument = (
+        passed: readonly (Reached | undefined)[],
+    ): Reached | undefined => {
+        const [first] = passed;
+        if (!first) return undefined;
+        if (passed.every((each) => each === first)) return first;
+        return first.kind === "texture" &&
+            passed.every(
+                (each) =>
+                    each?.kind === "texture" && each.storage === first.storage,
+            )
+            ? { kind: "texture", storage: first.storage }
+            : undefined;
+    };
+    /**
      * A function walked out of run order, once: each parameter but a rest
-     * one bound to what every call site passes it when they all pass the
-     * same; its initializers run at a time generation does not know.
+     * one bound to what every call site passes it, joined
+     * (`joinedArgument`); its initializers run at a time generation does
+     * not know.
      */
     const reachUnorderedFunction = (fn: IrFunction): void => {
         if (unordered.has(fn)) return;
         unordered.add(fn);
         const sites = bindings.get(fn) ?? [];
         for (const [index, parameter] of fn.parameters.entries()) {
-            const first = parameter.rest ? undefined : sites[0]?.[index];
-            if (first && sites.every((site) => site[index] === first))
-                values.set(parameter.local, first);
+            const joined = parameter.rest
+                ? undefined
+                : joinedArgument(sites.map((site) => site[index]));
+            if (joined) values.set(parameter.local, joined);
             else values.delete(parameter.local);
             if (parameter.initializer) reachUnordered(parameter.initializer);
         }

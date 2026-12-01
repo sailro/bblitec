@@ -2716,6 +2716,109 @@ function bagLanes(
     );
 }
 
+/**
+ * `createGridSpriteAtlas`'s options, each spelled: only those the scene
+ * named, each carrying its presence; an absent one takes the pin's own
+ * `??` in the lowered partition (pinned-grid-atlas.ts).
+ */
+export interface GridSpriteAtlasSpelling {
+    readonly cellWidthPx: string;
+    readonly cellHeightPx: string;
+    readonly columns?: string;
+    readonly rows?: string;
+    readonly marginPx?: string;
+    readonly spacingPx?: string;
+    readonly pivot?: readonly [string, string];
+    readonly premultipliedAlpha?: string;
+}
+
+/** The options `createGridSpriteAtlas` names. */
+const GRID_SPRITE_ATLAS_OPTIONS: ReadonlySet<string> = new Set([
+    "cellWidthPx",
+    "cellHeightPx",
+    "columns",
+    "rows",
+    "marginPx",
+    "spacingPx",
+    "pivot",
+    "premultipliedAlpha",
+]);
+
+/** `createGridSpriteAtlas`'s native call over a texture and its options struct (`gridSpriteAtlasOptionsCpp`). */
+export function gridSpriteAtlasCpp(
+    engine: string,
+    texture: string,
+    options: string,
+): string {
+    return `bbl::create_grid_sprite_atlas(${engine}, ${texture}, ${options})`;
+}
+
+/** `bbl::GridSpriteAtlasOptions` of the options the scene named. */
+export function gridSpriteAtlasOptionsCpp(
+    options: GridSpriteAtlasSpelling,
+): string {
+    const named: string[] = [
+        `.cell_width_px = ${options.cellWidthPx}`,
+        `.cell_height_px = ${options.cellHeightPx}`,
+    ];
+    const present = (member: string, value: string | undefined): void => {
+        if (value !== undefined)
+            named.push(`.has_${member} = true`, `.${member} = ${value}`);
+    };
+    present("columns", options.columns);
+    present("rows", options.rows);
+    present("margin_px", options.marginPx);
+    present("spacing_px", options.spacingPx);
+    present(
+        "pivot",
+        options.pivot &&
+            `bbl::Vec2{static_cast<float>(${options.pivot[0]}), static_cast<float>(${options.pivot[1]})}`,
+    );
+    present("premultiplied_alpha", options.premultipliedAlpha);
+    return `bbl::GridSpriteAtlasOptions{${named.join(", ")}}`;
+}
+
+/** `createGridSpriteAtlas`'s options from a bag spelled at run time. */
+function gridSpriteAtlasFromBag(options: SpelledField): GridSpriteAtlasSpelling {
+    if (!options.names)
+        return options.fail(
+            "createGridSpriteAtlas options are spelled from an object literal only.",
+        );
+    for (const name of options.names)
+        if (!GRID_SPRITE_ATLAS_OPTIONS.has(name))
+            options.fail(`createGridSpriteAtlas option '${name}' is not lowered.`);
+    const number = (name: string): string | undefined => {
+        const field = options.field?.(name);
+        return field && spelledNumber(field, `createGridSpriteAtlas ${name}`);
+    };
+    const cellWidthPx = number("cellWidthPx");
+    const cellHeightPx = number("cellHeightPx");
+    if (cellWidthPx === undefined || cellHeightPx === undefined)
+        return options.fail(
+            "createGridSpriteAtlas requires cellWidthPx and cellHeightPx.",
+        );
+    const pivotField = options.field?.("pivot");
+    const pivot = pivotField && bagLanes(pivotField, "pivot", 2);
+    const premultiplied = options.field?.("premultipliedAlpha");
+    const columns = number("columns");
+    const rows = number("rows");
+    const marginPx = number("marginPx");
+    const spacingPx = number("spacingPx");
+    const premultipliedAlpha =
+        premultiplied &&
+        spelledBoolean(premultiplied, "createGridSpriteAtlas premultipliedAlpha");
+    return {
+        cellWidthPx,
+        cellHeightPx,
+        ...(columns === undefined ? {} : { columns }),
+        ...(rows === undefined ? {} : { rows }),
+        ...(marginPx === undefined ? {} : { marginPx }),
+        ...(spacingPx === undefined ? {} : { spacingPx }),
+        ...(pivot ? { pivot: [pivot[0]!, pivot[1]!] as const } : {}),
+        ...(premultipliedAlpha === undefined ? {} : { premultipliedAlpha }),
+    };
+}
+
 /** `BillboardSpriteProps` for an add from an options bag spelled at run time. */
 function billboardPropsFromBag(props: SpelledField, operation: string): string {
     if (!props.names)
@@ -3289,6 +3392,23 @@ export function retainedMeshFromDataCpp(
  */
 export function runtimeStreamsMeshCpp(engine: string, factory: string): string {
     return `([&] { auto mesh = ${factory}; ${recordAt(`${engine}.meshes`, "mesh")}.runtime_attribute_features = true; return mesh; }())`;
+}
+
+/** What `updateTexture2DFromPixels` reaches (`pixels-texture-writes.ts`). */
+export const PIXELS_TEXTURE_WRITES_FEATURE: Feature = "texture:pixels-writes";
+
+/**
+ * `updateTexture2DFromPixels`'s native call: the texture, the texels and
+ * the four region lanes, each a `std::optional<double>` (`std::nullopt`
+ * for the pin's default).
+ */
+export function updateTexture2DFromPixelsCpp(
+    engine: string,
+    texture: string,
+    data: string,
+    region: readonly string[],
+): string {
+    return `bbl::update_texture_2d_from_pixels(${[engine, texture, data, ...region].join(", ")})`;
 }
 
 /** A Standard material opt-in generation consumes, reaching `feature`. */
@@ -6438,6 +6558,34 @@ export const ENGINE_OPERATIONS = operations({
         result: "texture",
         synchronous: true,
     },
+    // A region of the texture's shared texels (pixels-texture.ts): each
+    // region argument omitted takes the pin's default in the lowered body.
+    updateTexture2DFromPixels: {
+        features: [PIXELS_TEXTURE_WRITES_FEATURE],
+        parameters: [
+            handle("engine"),
+            handle("texture"),
+            { kind: "pixels" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [engine, texture, data, ...region]) =>
+            updateTexture2DFromPixelsCpp(
+                engine ?? "",
+                texture ?? "",
+                data ?? "",
+                [0, 1, 2, 3].map((index) => {
+                    const lane = region[index];
+                    return lane === undefined
+                        ? "std::nullopt"
+                        : `std::optional<double>(${lane})`;
+                }),
+            ),
+        synchronous: true,
+    },
     /** Its mesh arrives through `create_mesh_from_data`: no primitive of its own, no UV2, tangents or colours. */
     createTorusKnot: {
         sceneMesh: "from-data",
@@ -7477,6 +7625,23 @@ export const ENGINE_OPERATIONS = operations({
                 options ?? "",
             ),
         result: "billboard-system",
+        synchronous: true,
+    },
+    /** A grid atlas over a texture: the pin's partition, lowered (pinned-grid-atlas.ts). */
+    createGridSpriteAtlas: {
+        features: ["sprite:2d"],
+        parameters: [
+            handle("texture"),
+            {
+                kind: "bag",
+                spell: (bag) =>
+                    gridSpriteAtlasOptionsCpp(gridSpriteAtlasFromBag(bag)),
+            },
+        ],
+        required: 2,
+        spell: (engine, [texture, options]) =>
+            gridSpriteAtlasCpp(engine, texture ?? "", options ?? ""),
+        result: "sprite-atlas",
         synchronous: true,
     },
     addBillboardSpriteIndex: {

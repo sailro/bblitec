@@ -7780,6 +7780,89 @@ main().catch(console.error);
     );
 });
 
+test("writes regions of a pixels texture, makes a grid atlas, and stores the textures a helper is passed by their one storage", (t) => {
+    const source = (second: string) => `import { addToScene, createArcRotateCamera, createEngine, createGridSpriteAtlas, createPlane, createSceneContext, createStandardMaterial, createTexture2DFromPixels, loadTexture2D, onBeforeRender, registerScene, startEngine, updateTexture2DFromPixels } from "babylon-lite";
+import type { StandardMaterial, Texture2D } from "babylon-lite";
+function panel(texture: Texture2D): StandardMaterial {
+    const material = createStandardMaterial();
+    material.diffuseTexture = texture;
+    return material;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const first = createTexture2DFromPixels(engine, new Uint8Array(16).fill(255), 2, 2);
+    updateTexture2DFromPixels(engine, first, new Uint8Array(4), 1, 1, 1, 1);
+    updateTexture2DFromPixels(engine, first, new Uint8Array(16), 0);
+    const atlas = createGridSpriteAtlas(first, { cellWidthPx: 2, cellHeightPx: 2 });
+    console.log(atlas !== undefined);
+    const left = panel(first);
+    const right = panel(${second});
+    const plane = createPlane(engine, { width: 1, height: 1 });
+    plane.material = left;
+    addToScene(scene, plane);
+    const other = createPlane(engine, { width: 1, height: 1 });
+    other.material = right;
+    other.position.x = 1;
+    addToScene(scene, other);
+    let frame = 0;
+    onBeforeRender(scene, () => {
+        frame++;
+        updateTexture2DFromPixels(engine, first, new Uint8Array(4), frame % 2, 0, 1, 1);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("createTexture2DFromPixels(engine, new Uint8Array(16), 2, 2)"),
+        { fileName: "pixels-writes.ts" },
+    );
+    // An omitted region lane takes the pin's default in the lowered body.
+    assert.match(
+        cpp,
+        /bbl::update_texture_2d_from_pixels\([^;]*std::optional<double>\(1\.0\), std::optional<double>\(1\.0\), std::optional<double>\(1\.0\), std::optional<double>\(1\.0\)\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::update_texture_2d_from_pixels\([^;]*std::optional<double>\(0\.0\), std::nullopt, std::nullopt, std::nullopt\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_grid_sprite_atlas\([^;]*bbl::GridSpriteAtlasOptions\{\.cell_width_px = 2\.0, \.cell_height_px = 2\.0\}\)/,
+    );
+    // Both calls pass a pixels texture: the helper's store takes that setter.
+    assert.match(cpp, /bbl::set_standard_diffuse_pixels_texture\(/);
+    assert.ok(manifest.features.includes("texture:pixels-writes"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/pixels-writes");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // Textures of two storages: the store's setter is the run's to choose.
+    assert.throws(
+        () =>
+            compileIrSource(source('await loadTexture2D(engine, "a.png")'), {
+                fileName: "pixels-writes.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail === "A diffuse texture the engine reach does not know.",
+    );
+});
+
 test("clips a scene by a plane and makes a mesh whose optional streams the run settles", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createMeshFromData, createSceneContext, registerScene, setClipPlane, startEngine } from "babylon-lite";
