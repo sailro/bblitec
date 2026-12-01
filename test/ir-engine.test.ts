@@ -721,13 +721,17 @@ test("reads and writes a realm canvas's backing size as a retained UI canvas, it
     const { cpp } = compileIrSource(
         `import { createEngine, startEngine } from "babylon-lite";
 
+function boxHeight(surface: HTMLCanvasElement): number {
+    return surface.clientHeight;
+}
+
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
     await startEngine(engine);
     await new Promise<void>((resolve) => requestAnimationFrame((_time) => resolve()));
     canvas.height = canvas.width / 2;
-    canvas.dataset.box = String(canvas.clientWidth);
+    canvas.dataset.box = String(canvas.clientWidth + boxHeight(canvas));
     canvas.dataset.ready = "true";
 }
 
@@ -739,8 +743,10 @@ main().catch(console.error);
         cpp,
         /bbl::ui_canvas_set_height\(\S+, l\d+_canvas, [^;]*bbl::ui_canvas_width\(\S+, l\d+_canvas\)/,
     );
-    // Its client box is the engine surface's.
+    // Its client box is the engine surface's, also read through a
+    // parameter every call passes it.
     assert.match(cpp, /\(\*\w+\)\.canvas_client_width/);
+    assert.match(cpp, /\w+\.canvas_client_height/);
 });
 test("boxes an engine object into dynamic places by its handle, and refuses a dynamic access of one known statically", () => {
     const source = (use: string) => `import {
@@ -6913,7 +6919,10 @@ main().catch(console.error);
         ],
     ] as const)
         assert.throws(
-            () => compileIrSource(source(setup), { fileName: "managed-groups.ts" }),
+            () =>
+                compileIrSource(source(setup), {
+                    fileName: "managed-groups.ts",
+                }),
             (error: unknown) =>
                 error instanceof CompileError && error.detail === detail,
             setup,
@@ -6951,7 +6960,11 @@ main().catch(console.error);
         /bbl::create_ribbon\(\w+, bbl::RibbonOptions\{bbl::ir::vec3_lists<bbl::Vec3d>\([^;]*\), false, false\}\)/,
     ])
         assert.match(cpp, pattern);
-    for (const feature of ["mesh:polyhedron", "mesh:extrude", "mesh:ribbon"] as const)
+    for (const feature of [
+        "mesh:polyhedron",
+        "mesh:extrude",
+        "mesh:ribbon",
+    ] as const)
         assert.ok(manifest.features.includes(feature), feature);
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
