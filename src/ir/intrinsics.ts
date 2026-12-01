@@ -14,7 +14,9 @@ import type { IrExpression, IrFunction } from "./model.js";
 import { walkFunction } from "./walk.js";
 import {
     eventParameterUse,
-    pointerEventRecordCpp,
+    eventRecordCpp,
+    isRecordEventFamily,
+    recordEventCpp,
     type EventParameterUse,
 } from "./event-records.js";
 import {
@@ -159,7 +161,7 @@ export interface IntrinsicSpelling {
     /** The elements of known markup the call finds, where it is a query the reach resolved. */
     markupQuery(): readonly UiMarkupElement[] | undefined;
     /**
-     * Whether the call is an event method call a pointer listener reading
+     * Whether the call is an event method call a record listener reading
      * its event makes on it during its dispatch, which its record serves
      * (`servedEventMethodCalls`).
      */
@@ -937,7 +939,8 @@ export function elementListenerFamily(
 /**
  * The listeners whose event a record serves (`eventReadingListener`): a
  * program function of one parameter, used only as the listener of an
- * element's pointer-family `addEventListener` or `removeEventListener`
+ * element's record-family (`isRecordEventFamily`) `addEventListener` or
+ * `removeEventListener`
  * (the literal the call creates, or a local whose every read is one), its
  * use reading members and calling methods directly, not async where it
  * calls one. The calls of its methods on its parameter in its own body.
@@ -952,7 +955,7 @@ export function servedEventMethodCalls(
         return read;
     };
     const listenerArguments = new Set<IrExpression>();
-    const pointerListeners = new Set<IrFunction>();
+    const recordListeners = new Set<IrFunction>();
     for (const fn of functions)
         walkFunction(fn, (expression) => {
             if (
@@ -969,16 +972,15 @@ export function servedEventMethodCalls(
             listenerArguments.add(unviewed(listener.value));
             const read = type && unviewed(type.value);
             const called = listenerFunction(listener.value);
-            if (
-                called &&
-                read?.kind === "constant" &&
-                typeof read.value === "string" &&
-                elementListenerFamily(read.value) === "pointer"
-            )
-                pointerListeners.add(called);
+            const family =
+                read?.kind === "constant" && typeof read.value === "string"
+                    ? elementListenerFamily(read.value)
+                    : undefined;
+            if (called && family && isRecordEventFamily(family))
+                recordListeners.add(called);
         });
     const served = new Set<ts.Node>();
-    for (const listener of pointerListeners) {
+    for (const listener of recordListeners) {
         const use = eventParameterUse(listener, functions);
         if (!use || (use.async && use.methods.length > 0)) continue;
         // Used nowhere but as a listener: no call by name, every read of a
@@ -1106,7 +1108,7 @@ function domListenerRows(): [string, Speller][] {
             plainArguments(call, spelling, 0, 0);
             if (!spelling.servedEventMethod())
                 spelling.refuse(
-                    `An event's ${name} other than one a pointer listener reading it calls on it during its dispatch is not spelled yet.`,
+                    `An event's ${name} other than one a pointer or keyboard listener reading it calls on it during its dispatch is not spelled yet.`,
                 );
             const event =
                 call.receiver ??
@@ -1165,22 +1167,24 @@ function knownListenerOptions(
 }
 
 /**
- * A pointer listener reading its event: called with its record
- * (`pointerEventRecordCpp`); an async listener calls no method of it, as
- * it may call after the dispatch.
+ * A pointer or keyboard listener reading its event: called with its record
+ * (`eventRecordCpp`); an async listener calls no method of it, as it may
+ * call after the dispatch.
  */
 function eventReadingListener(
     family: string,
     use: EventParameterUse,
     refuse: (message: string) => never,
 ): string {
-    if (family !== "pointer")
-        refuse(`A ${family} listener reading its event is not spelled yet.`);
+    if (!isRecordEventFamily(family))
+        return refuse(
+            `A ${family} listener reading its event is not spelled yet.`,
+        );
     if (use.async && use.methods.length > 0)
         refuse(
             "An async DOM listener calling its event's methods, which may run after the dispatch, is not spelled yet.",
         );
-    return `bbl::ir::event_reading_listener<bbl::PlatformMouseEvent>(listener, ${pointerEventRecordCpp(use, "A pointer listener", refuse)})`;
+    return `bbl::ir::event_reading_listener<${recordEventCpp(family)}>(listener, ${eventRecordCpp(family, use, `A ${family} listener`, refuse)})`;
 }
 /**
  * `window.addEventListener(type, listener)` in an application realm: the

@@ -224,13 +224,14 @@ test("calls a pointer listener reading its event with a record of the members it
     panel.addEventListener("pointerdown", ${listener});`);
     const { cpp } = compileIrSource(
         listen(
-            "(e) => { console.log(e.clientX, e.button); e.preventDefault(); }",
+            "(e) => { console.log(e.clientX, e.pointerId, e.shiftKey); e.preventDefault(); }",
         ),
         { fileName: "dom-event-reading.ts" },
     );
     for (const pattern of [
-        /bbl::ir::event_reading_listener<bbl::PlatformMouseEvent>\(listener, \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"clientX", "button", "preventDefault"\}\);/,
-        /bbl::ir::Value\(static_cast<double>\(event\.client_x\)\), bbl::ir::Value\(static_cast<double>\(event\.button\)\), bbl::ir::event_method\(event, \+\[\]\(const bbl::PlatformMouseEvent& dispatched\) \{ dispatched\.prevent_default\(\); \}\)/,
+        /bbl::ir::event_reading_listener<bbl::PlatformMouseEvent>\(listener, \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"clientX", "pointerId", "shiftKey", "preventDefault"\}\);/,
+        // A member another payload's event lacks reads undefined.
+        /\(event\.has_mouse_payload\(\) \? bbl::ir::Value\(event\.client_x\) : bbl::ir::Value\(\)\), \(event\.payload_kind == bbl::DomInputEventKind::Pointer \? bbl::ir::Value\(event\.pointer_id\) : bbl::ir::Value\(\)\), \(event\.has_mouse_payload\(\) \? bbl::ir::Value\(event\.shift_key\) : bbl::ir::Value\(\)\), bbl::ir::event_method\(event, \+\[\]\(const bbl::PlatformMouseEvent& dispatched\) \{ dispatched\.prevent_default\(\); \}\)/,
         /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
     ])
         assert.match(cpp, pattern);
@@ -258,6 +259,29 @@ test("calls a pointer listener reading its event with a record of the members it
                 error instanceof IrRefusal && error.message.endsWith(message),
             listener,
         );
+    // A program function the listener passes its event to, reading it,
+    // reads the record; one calling its methods refuses.
+    const passed = (helper: string) =>
+        engineProgram(`    const panel = document.getElementById("panel")!;
+    const pan = (e: PointerEvent): void => { ${helper} };
+    panel.addEventListener("pointerdown", (e) => { console.log(e.button); pan(e); });`);
+    assert.match(
+        compileIrSource(passed("console.log(e.clientY);"), {
+            fileName: "dom-event-passed.ts",
+        }).cpp,
+        /Shape::literal\(\{"button", "clientY"\}\)/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(passed("e.preventDefault();"), {
+                fileName: "dom-event-passed.ts",
+            }),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
+            ),
+    );
     // An async listener may call after the dispatch.
     assert.throws(
         () =>
@@ -298,24 +322,41 @@ main().catch(console.error);
         (error: unknown) =>
             error instanceof IrRefusal &&
             error.message.endsWith(
-                "An event's preventDefault other than one a pointer listener reading it calls on it during its dispatch is not spelled yet.",
+                "An event's preventDefault other than one a pointer or keyboard listener reading it calls on it during its dispatch is not spelled yet.",
             ),
     );
 });
 
-test("refuses event-reading listeners the record cannot serve", () => {
-    const listen = (listener: string) =>
+test("calls a keyboard listener reading its event with its record, and refuses an event no record serves", () => {
+    const listen = (type: string, listener: string) =>
         engineProgram(`    const panel = document.getElementById("panel")!;
-    panel.addEventListener("keydown", ${listener});`);
-    for (const [listener, message] of [
+    panel.addEventListener("${type}", ${listener});`);
+    const { cpp } = compileIrSource(
+        listen(
+            "keydown",
+            "(e) => { console.log(e.key, e.location, e.repeat); e.preventDefault(); }",
+        ),
+        { fileName: "dom-keyboard-reading.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::event_reading_listener<bbl::PlatformKeyboardEvent>\(listener, \[\]\(const bbl::PlatformKeyboardEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"key", "location", "repeat", "preventDefault"\}\); return bbl::ir::make_object\(shape, \{bbl::ir::Value\(event\.key\), bbl::ir::Value\(static_cast<double>\(event\.location\)\), bbl::ir::Value\(event\.repeat\), bbl::ir::event_method\(event, \+\[\]\(const bbl::PlatformKeyboardEvent& dispatched\) \{ dispatched\.prevent_default\(\); \}\)\}\); \}\)/,
+    );
+    for (const [type, listener, message] of [
         [
-            "(e) => { console.log(e.key); }",
-            "A keyboard listener reading its event is not spelled yet.",
+            "keydown",
+            "(e) => { console.log(e.target); }",
+            "A keyboard listener's read of its event's target is not spelled yet.",
+        ],
+        [
+            "touchmove",
+            "(e) => { console.log(e.touches.length); }",
+            "A touch listener reading its event is not spelled yet.",
         ],
     ] as const)
         assert.throws(
             () =>
-                compileIrSource(listen(listener), {
+                compileIrSource(listen(type, listener), {
                     fileName: "dom-event-reading-refusals.ts",
                 }),
             (error: unknown) =>

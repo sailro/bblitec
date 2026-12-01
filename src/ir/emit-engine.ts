@@ -134,7 +134,8 @@ import {
 import {
     eventParameterUse,
     eventReaderRefusal,
-    pointerEventRecordCpp,
+    eventRecordCpp,
+    recordEventCpp,
 } from "./event-records.js";
 import {
     callbackFunction,
@@ -562,7 +563,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                                     eventReaderRefusal(`${name}'s ${member}`),
                                 );
                             return {
-                                cpp: `bbl::ir::event_predicate<bbl::PlatformMouseEvent>(${value.cpp}, ${pointerEventRecordCpp(use, `${name}'s ${member}`, (message) => refuse(value.expression.node, message))})`,
+                                cpp: `bbl::ir::event_predicate<${recordEventCpp("pointer")}>(${value.cpp}, ${eventRecordCpp("pointer", use, `${name}'s ${member}`, (message) => refuse(value.expression.node, message))})`,
                                 event: true,
                             };
                         }),

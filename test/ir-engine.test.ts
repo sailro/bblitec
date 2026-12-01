@@ -4215,12 +4215,12 @@ main().catch(console.error);
             ),
             { fileName: "deferral-event.ts" },
         ).cpp,
-        /bbl::CameraControlOptions\{bbl::ir::event_predicate<bbl::PlatformMouseEvent>\(.+, \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"button"\}\); return bbl::ir::make_object\(shape, \{bbl::ir::Value\(static_cast<double>\(event\.button\)\)\}\); \}\), \{\}, \{\}\}/,
+        /bbl::CameraControlOptions\{bbl::ir::event_predicate<bbl::PlatformMouseEvent>\(.+, \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"button"\}\); return bbl::ir::make_object\(shape, \{\(event\.has_mouse_payload\(\) \? bbl::ir::Value\(event\.button\) : bbl::ir::Value\(\)\)\}\); \}\), \{\}, \{\}\}/,
     );
     for (const [deferrals, message] of [
         [
-            '{ shouldHandlePointerDown: (event) => event.pointerType === "mouse" }',
-            /attachControl's shouldHandlePointerDown's read of its event's pointerType is not spelled yet/,
+            "{ shouldHandlePointerDown: (event) => event.target === null }",
+            /attachControl's shouldHandlePointerDown's read of its event's target is not spelled yet/,
         ],
         [
             "{ shouldHandlePointerDown: (event) => { event.preventDefault(); return true; } }",
