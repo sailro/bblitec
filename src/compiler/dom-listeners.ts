@@ -288,6 +288,13 @@ export function domListenerOffCpp(
     return `bbl::off_dom_${family}(${prefix}, ${identity}, ${capture})`;
 }
 
+/** An event's dispatch methods and the native event's (`event.prevent_default()`). */
+export const DOM_EVENT_METHODS: ReadonlyMap<string, string> = new Map([
+    ["preventDefault", "prevent_default"],
+    ["stopPropagation", "stop_propagation"],
+    ["stopImmediatePropagation", "stop_immediate_propagation"],
+]);
+
 /** The listener family that dispatches `type`, or undefined for a type no family does. */
 export function domListenerFamily(type: string): DomListenerFamily | undefined {
     const named = NAMED_FAMILIES.find((family) =>

@@ -218,6 +218,112 @@ test("stores a form control's state and boolean attributes through the entry com
         );
 });
 
+test("calls a pointer listener reading its event with a record of the members it reads and the methods it calls", () => {
+    const listen = (listener: string) =>
+        engineProgram(`    const panel = document.getElementById("panel")!;
+    panel.addEventListener("pointerdown", ${listener});`);
+    const { cpp } = compileIrSource(
+        listen(
+            "(e) => { console.log(e.clientX, e.button); e.preventDefault(); }",
+        ),
+        { fileName: "dom-event-reading.ts" },
+    );
+    for (const pattern of [
+        /bbl::ir::event_reading_listener<bbl::PlatformMouseEvent>\(listener, \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"clientX", "button", "preventDefault"\}\);/,
+        /bbl::ir::Value\(static_cast<double>\(event\.client_x\)\), bbl::ir::Value\(static_cast<double>\(event\.button\)\), bbl::ir::event_method\(event, \+\[\]\(const bbl::PlatformMouseEvent& dispatched\) \{ dispatched\.prevent_default\(\); \}\)/,
+        /bbl::ir::call_event_method\([^;]*"preventDefault"\)/,
+    ])
+        assert.match(cpp, pattern);
+    for (const [listener, message] of [
+        [
+            "(e) => { console.log(e.target); }",
+            "A pointer listener's read of its event's target is not spelled yet.",
+        ],
+        [
+            "(e) => { console.log(e); }",
+            "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
+        ],
+
+        [
+            "(e) => { setTimeout(() => e.preventDefault(), 0); }",
+            "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(listen(listener), {
+                    fileName: "dom-event-reading-refusals.ts",
+                }),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.endsWith(message),
+            listener,
+        );
+    // An async listener may call after the dispatch.
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const panel = document.getElementById("panel")!;
+    panel.addEventListener("pointerdown", async (e) => { await Promise.resolve(); e.preventDefault(); });
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+                { fileName: "dom-event-reading-async.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "An async DOM listener calling its event's methods, which may run after the dispatch, is not spelled yet.",
+            ),
+    );
+    // A method call no reading listener's record serves refuses where it
+    // is compiled, never at run time: a listener also held elsewhere.
+    assert.throws(
+        () =>
+            compileIrSource(
+                engineProgram(`    const panel = document.getElementById("panel")!;
+    const onDown = (e: PointerEvent): void => { e.preventDefault(); };
+    panel.addEventListener("pointerdown", onDown);
+    const kept = onDown;
+    console.log(typeof kept);`),
+                { fileName: "dom-event-method-unserved.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "An event's preventDefault other than one a pointer listener reading it calls on it during its dispatch is not spelled yet.",
+            ),
+    );
+});
+
+test("refuses event-reading listeners the record cannot serve", () => {
+    const listen = (listener: string) =>
+        engineProgram(`    const panel = document.getElementById("panel")!;
+    panel.addEventListener("keydown", ${listener});`);
+    for (const [listener, message] of [
+        [
+            "(e) => { console.log(e.key); }",
+            "A keyboard listener reading its event is not spelled yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(listen(listener), {
+                    fileName: "dom-event-reading-refusals.ts",
+                }),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.endsWith(message),
+            listener,
+        );
+});
+
 test("groups an element property the IR does not spell as browser work", () => {
     let refused: IrRefusals | undefined;
     try {
@@ -305,14 +411,14 @@ document.body.append(button);
             compileIrSource(
                 page("").replace(
                     "() => {",
-                    "(event: MouseEvent) => { void event;",
+                    "(event: MouseEvent, extra: number) => { void event; void extra;",
                 ),
                 { fileName: "dom-sheet.ts" },
             ),
         (error: unknown) =>
             error instanceof IrRefusal &&
             error.message.endsWith(
-                "A DOM listener other than a program function declaring no parameter is not spelled yet.",
+                "A DOM listener other than a program function declaring at most its event is not spelled yet.",
             ),
     );
     // A function a local holds listens as itself.

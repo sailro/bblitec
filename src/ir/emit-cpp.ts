@@ -36,6 +36,8 @@ import {
     IR_GLOBAL_FUNCTIONS,
     IR_GLOBAL_VALUES,
     IR_INTRINSICS,
+    eventParameterUse,
+    servedEventMethodCalls,
     regexpLiteralCpp,
     type Held,
     type IntrinsicConstant,
@@ -5262,8 +5264,15 @@ class ProgramEmitter {
             styleAttribute: () =>
                 this.engineProgram &&
                 this.engine(node, scope).styleAttribute(node),
+            servedEventMethod: () =>
+                (this.servedEventCalls ??= servedEventMethodCalls(
+                    this.program.functions,
+                    callbackFunction,
+                )).has(node),
         };
     }
+    /** The event method calls a reading listener's record serves (`servedEventMethodCalls`), made once. */
+    private servedEventCalls: Set<ts.Node> | undefined;
 
     /**
      * A timer of an engine program: on the engine's queues, as the entry
@@ -5430,6 +5439,10 @@ class ProgramEmitter {
         ): IntrinsicOperand => {
             const closure = argument && unview(argument.value);
             const called = argument && callbackFunction(argument.value);
+            const eventUse =
+                called?.parameters.length === 1
+                    ? eventParameterUse(called, this.program.functions)
+                    : undefined;
             const known = argument
                 ? generationValue(argument.value)
                 : UNKNOWN_AT_GENERATION;
@@ -5449,6 +5462,7 @@ class ProgramEmitter {
                 ...(called
                     ? { functionParameters: called.parameters.length }
                     : {}),
+                ...(eventUse ? { eventUse } : {}),
             };
         };
         return this.sequenced(
