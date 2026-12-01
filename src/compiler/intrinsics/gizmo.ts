@@ -19,6 +19,18 @@ import {
     compilePointerDragRegistration,
     pointerDispatcherCpp,
 } from "../pointer-drag.js";
+import {
+    EDIT_GIZMOS,
+    editGizmoAttachCpp,
+    editGizmoCpp,
+    editGizmoFeatures,
+    type EditGizmoShape,
+    type GizmoOption,
+    gizmoOptionCpp,
+    UTILITY_LAYER_FEATURES,
+    utilityLayerCpp,
+    utilityLayerRegistrationCpp,
+} from "../../gizmo-shapes.js";
 
 /** Camera-owned callbacks querying the gizmo dispatcher. */
 export interface CameraDeferralContext
@@ -84,95 +96,6 @@ function refuseOptions(
 }
 
 /**
- * One editing widget, as the factory and its attach call need to see it.
- *
- * The four differ in three things and share everything else: the options
- * member naming the widget's axis, the mesh factories the pinned body
- * calls, and the value kind that keeps one widget's attach call from
- * accepting another's handle.
- */
-interface EditGizmoShape {
-    /** The pinned factory, for the refusal wording. */
-    factory: string;
-    /** The pinned attach call this widget's handle belongs to. */
-    attach: string;
-    kind: ValueKind;
-    /** The generated native factory. */
-    cppFactory: string;
-    /** `dragAxis`, `dragPlaneNormal` or `planeNormal`. */
-    axis: string;
-    /**
-     * The options past the axis the pinned factory defaults through a
-     * `??`, in the order the generated factory takes them. Each travels
-     * as the pin's own optional, so the default it falls back to stays in
-     * the generated body where the pin writes it -- `color` is the first
-     * of them for all four.
-     */
-    options: readonly { name: string; kind: "number" | "boolean" }[];
-    feature: Feature;
-    /** What the pinned body's own mesh factories build. */
-    meshFeatures: readonly Feature[];
-}
-
-const editGizmos: readonly EditGizmoShape[] = [
-    {
-        factory: "createAxisDragGizmo",
-        attach: "attachAxisDragGizmoToNode",
-        kind: "axis-drag-gizmo",
-        cppFactory: "bbl::create_axis_drag_gizmo",
-        axis: "dragAxis",
-        options: [
-            { name: "color", kind: "number" },
-            { name: "thickness", kind: "number" },
-        ],
-        feature: "gizmo:axis-drag",
-        meshFeatures: ["mesh:cylinder"],
-    },
-    {
-        factory: "createAxisScaleGizmo",
-        attach: "attachAxisScaleGizmoToNode",
-        kind: "axis-scale-gizmo",
-        cppFactory: "bbl::create_axis_scale_gizmo",
-        axis: "dragAxis",
-        options: [
-            { name: "color", kind: "number" },
-            { name: "thickness", kind: "number" },
-            { name: "uniformScaling", kind: "boolean" },
-        ],
-        feature: "gizmo:axis-scale",
-        // Three, because the pinned module imports three: the arrow arm's
-        // box and cylinder, and the `centered` arm's octahedron, which
-        // `uniformScaling` selects at run time inside `buildScaleArrow`.
-        // Reached here because that is where the pin reaches them.
-        meshFeatures: ["mesh:box", "mesh:cylinder", "mesh:polyhedron"],
-    },
-    {
-        factory: "createPlaneDragGizmo",
-        attach: "attachPlaneDragGizmoToNode",
-        kind: "plane-drag-gizmo",
-        cppFactory: "bbl::create_plane_drag_gizmo",
-        axis: "dragPlaneNormal",
-        options: [{ name: "color", kind: "number" }],
-        feature: "gizmo:plane-drag",
-        meshFeatures: ["mesh:plane"],
-    },
-    {
-        factory: "createPlaneRotationGizmo",
-        attach: "attachPlaneRotationGizmoToNode",
-        kind: "plane-rotation-gizmo",
-        cppFactory: "bbl::create_plane_rotation_gizmo",
-        axis: "planeNormal",
-        options: [
-            { name: "color", kind: "number" },
-            { name: "tessellation", kind: "number" },
-            { name: "thickness", kind: "number" },
-        ],
-        feature: "gizmo:plane-rotation",
-        meshFeatures: ["mesh:torus"],
-    },
-];
-
-/**
  * One optional member of a gizmo options bag, as the generated factory
  * takes it.
  *
@@ -184,26 +107,20 @@ const editGizmos: readonly EditGizmoShape[] = [
 function compileGizmoOption(
     context: GizmoIntrinsicContext,
     factory: string,
-    option: { name: string; kind: "number" | "boolean" },
+    option: GizmoOption,
     expression: ts.Expression | undefined,
 ): string {
-    if (option.name === "color") {
-        return expression
-            ? `std::optional<bbl::Vec3d>{` +
-                  `${context.compileVec3(expression, "double")}}`
-            : "std::optional<bbl::Vec3d>{}";
-    }
-    if (!expression) {
-        return option.kind === "number"
-            ? "std::optional<double>{}"
-            : "std::optional<bool>{}";
-    }
-    if (option.kind === "number") {
-        return (
-            "std::optional<double>{" +
-            `${context.compileNumber(expression, "double")}}`
+    if (!expression) return gizmoOptionCpp(option, undefined);
+    if (option.name === "color")
+        return gizmoOptionCpp(
+            option,
+            context.compileVec3(expression, "double"),
         );
-    }
+    if (option.kind === "number")
+        return gizmoOptionCpp(
+            option,
+            context.compileNumber(expression, "double"),
+        );
     const value = context.compileValue(expression);
     if (value.kind !== "boolean") {
         context.fail(
@@ -212,7 +129,7 @@ function compileGizmoOption(
                 `${value.kind}.`,
         );
     }
-    return `std::optional<bool>{${value.cpp}}`;
+    return gizmoOptionCpp(option, value.cpp);
 }
 
 /**
@@ -264,23 +181,13 @@ function compileEditGizmo(
             context.objectProperty(options, option.name),
         ),
     );
-    context.reachFeature(shape.feature, call);
-    if (shape.feature === "gizmo:plane-rotation") {
-        context.reachFeature("gizmo:pointer-drag", call);
-        context.reachFeature("picking:gpu", call);
-    }
-    // The layer's own hosting: every widget hangs off a transform node
-    // parented under nothing and carrying the meshes below it.
-    context.reachFeature("mesh:transform-node", call);
-    context.reachFeature("mesh:parenting", call);
-    for (const feature of shape.meshFeatures) {
+    for (const feature of editGizmoFeatures(shape))
         context.reachFeature(feature, call);
-    }
     return valueForKind(shape.kind, {
-        cpp:
-            `${shape.cppFactory}(${engine.cpp}, ${layer.cpp}, ` +
-            `${context.compileVec3(axisExpression, "double")}` +
-            `${supplied.map((argument) => `, ${argument}`).join("")})`,
+        cpp: editGizmoCpp(shape, engine.cpp, layer.cpp, [
+            context.compileVec3(axisExpression, "double"),
+            ...supplied,
+        ]),
         engineCpp: engine.cpp,
     });
 }
@@ -581,10 +488,11 @@ function compileEditGizmoAttach(
     context.expectSameEngine(gizmo, node, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::attach_gizmo_to_node(` +
-            `${context.requireEngine(gizmo, call)}, ` +
-            `${gizmo.cpp}, ${attachedNodeCpp(node)})`,
+        cpp: editGizmoAttachCpp(
+            context.requireEngine(gizmo, call),
+            gizmo.cpp,
+            attachedNodeCpp(node),
+        ),
     };
 }
 
@@ -709,7 +617,7 @@ export function compileGizmoIntrinsic(
     importedName: string,
     call: ts.CallExpression,
 ): Value | undefined {
-    for (const shape of editGizmos) {
+    for (const shape of EDIT_GIZMOS) {
         if (importedName === shape.factory) {
             return compileEditGizmo(context, shape, call);
         }
@@ -759,16 +667,11 @@ export function compileGizmoIntrinsic(
                 scene,
                 argumentAt(call, 1),
             );
-            context.reachFeature("gizmo:utility-layer", call);
-            // The pin's own default light, created by this factory.
-            context.reachFeature("light:hemispheric", call);
-            // Every gizmo the layer hosts hangs off transform nodes, and
-            // the layer is where the family's node parenting starts.
-            context.reachFeature("mesh:transform-node", call);
-            context.reachFeature("mesh:parenting", call);
+            for (const feature of UTILITY_LAYER_FEATURES)
+                context.reachFeature(feature, call);
             return {
                 kind: "utility-layer",
-                cpp: `bbl::create_utility_layer(${scene.cpp}, ${targets})`,
+                cpp: utilityLayerCpp(scene.cpp, targets),
                 engineCpp: context.requireEngine(scene, call),
             };
         }
@@ -779,9 +682,10 @@ export function compileGizmoIntrinsic(
             context.expectKind(layer, "utility-layer", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp:
-                    `bbl::register_utility_layer(` +
-                    `${context.requireEngine(layer, call)}, ${layer.cpp})`,
+                cpp: utilityLayerRegistrationCpp(
+                    context.requireEngine(layer, call),
+                    layer.cpp,
+                ),
             };
         }
 
