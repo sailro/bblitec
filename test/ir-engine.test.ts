@@ -6573,9 +6573,12 @@ main().catch(console.error);
             "Compound assignment is not supported for speedRatio.",
         ],
         [
-            `    createPropertyAnimationGroup(scene, "group");
+            `    const box = createBox(engine);
+    addToScene(scene, box);
+    const clip = createPropertyAnimationClip("slide", [{ path: "position.x", keys: [{ frame: 0, value: 0 }, { frame: 60, value: 2 }] }]);
+    createPropertyAnimationGroup(createAnimationManager(), box, clip, { loop: true });
     for (const g of scene.animationGroups) g.speedRatio = 0.5;`,
-            ", createPropertyAnimationGroup",
+            ", createAnimationManager, createBox, createPropertyAnimationClip, createPropertyAnimationGroup",
             "speedRatio in a program with property animation groups is not reached yet.",
         ],
     ] as const)
@@ -6587,6 +6590,213 @@ main().catch(console.error);
             (error: unknown) =>
                 error instanceof CompileError && error.detail === detail,
         );
+});
+
+test("spells a disc and a manager driving a container's glTF groups: attached, blended, additive, looped and timed", (t) => {
+    const source = (setup: string) =>
+        `import { addAnimationGroups, addToScene, createAnimationManager, createArcRotateCamera, createDisc, createEngine, createSceneContext, enableAnimationBlending, loadGltf, onBeforeRender, registerScene, setAnimationAdditive, startEngine, updateAnimationManager } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createDisc(engine, { radius: 0.5, arc: 0.5 }));
+    const xbot = await loadGltf(engine, "https://example.com/xbot.glb");
+    addToScene(scene, xbot);
+    const walk = xbot.animationGroups?.find((group) => group.name === "walk");
+    if (!walk) throw new Error("no walk");
+    ${setup}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source(`const manager = createAnimationManager({ engine });
+    walk.loopAnimation = true;
+    walk.currentTime = 0.5;
+    addAnimationGroups(manager, [walk]);
+    setAnimationAdditive(walk, { referenceFrame: 2 });
+    enableAnimationBlending(manager);
+    onBeforeRender(scene, (deltaMs) => updateAnimationManager(manager, deltaMs));`),
+        { fileName: "managed-groups.ts" },
+    );
+    for (const pattern of [
+        // An omitted option is the pinned factory's default.
+        /bbl::create_disc\(\w+, bbl::DiscOptions\{0\.5, [\d.]+, 0\.5\}\)/,
+        /bbl::create_animation_manager\(\w+, bbl::PropertyAnimationManagerOptions\{\}\)/,
+        /bbl::ir::engine_array\(bbl::handle_at\(\w+\.assets, \w+\)\.animation_groups\)/,
+        /bbl::set_animation_loop\(\w+, [^;]*l\d+_walk[^;]*, true\);/,
+        /bbl::set_animation_current_time\(\w+, [^;]*l\d+_walk[^;]*, 0\.5\);/,
+        /bbl::add_animation_groups\([^;]*bbl::ir::engine_handles<bbl::AnimationGroupHandle>\(/,
+        /bbl::set_animation_additive_from_frame\(\w+, [^;]*l\d+_walk[^;]*, 2\.0\)/,
+        /bbl::enable_animation_blending\(/,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of [
+        "mesh:disc",
+        "animation:managed-groups",
+        "animation:gltf-blending",
+        "animation:gltf-additive",
+        "animation:gltf-group-time",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/managed-groups");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    for (const [setup, detail] of [
+        [
+            "setAnimationAdditive(walk, { referenceFrame: 1, referenceTime: 0 });",
+            "Additive animation reference must use either referenceFrame or referenceTime, not both - the pinned setter throws on the pair.",
+        ],
+        [
+            "setAnimationAdditive(walk, { referenceTime: -1 });",
+            "Additive animation reference time must be a finite non-negative number, got -1.",
+        ],
+        [
+            "setAnimationAdditive(walk, { referenceFrame: Math.random() });",
+            "An additive animation reference resolves at generation: the pinned setter validates it before any frame runs.",
+        ],
+        [
+            "createAnimationManager({ engine, onUpdate: () => {} });",
+            "createAnimationManager: an onUpdate callback is not spelled yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () => compileIrSource(source(setup), { fileName: "managed-groups.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+            setup,
+        );
+});
+
+test("spells a polyhedron by its pinned table row, and an extrusion and a ribbon along points the run builds", (t) => {
+    const source = (type: string) =>
+        `import { addToScene, createArcRotateCamera, createEngine, createExtrudeShape, createPolyhedron, createRibbon, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createPolyhedron(engine, { type: ${type}, size: 0.8 }));
+    const path: { x: number; y: number; z: number }[] = [];
+    for (let i = 0; i < 4; i++) path.push({ x: i, y: Math.sin(i), z: 0 });
+    const square = [{ x: -0.2, y: -0.2, z: 0 }, { x: 0.2, y: -0.2, z: 0 }, { x: 0.2, y: 0.2, z: 0 }];
+    addToScene(scene, createExtrudeShape(engine, { shape: square, path, scale: 1 }));
+    const rows: { x: number; y: number; z: number }[][] = [];
+    for (let r = 0; r < 2; r++) rows.push(path.map((point) => ({ x: point.x, y: point.y, z: r })));
+    addToScene(scene, createRibbon(engine, { pathArray: rows }));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source("3"), {
+        fileName: "polyhedron-extrude.ts",
+    });
+    for (const pattern of [
+        // The pinned row of type 3, its flatness the factory's default.
+        /bbl::create_polyhedron\(\w+, bbl::PolyhedronOptions\{0\.8, 0\.8, 0\.8, (?:true|false), \{\{/,
+        // The rotation unnamed: the factory's own default.
+        /bbl::create_extrude_shape\(\w+, bbl::ir::vec3_list<bbl::Vec3d>\(l\d+_square\), bbl::ir::vec3_list<bbl::Vec3d>\(l\d+_path\), 1\.0, [\d.]+\)/,
+        /bbl::create_ribbon\(\w+, bbl::RibbonOptions\{bbl::ir::vec3_lists<bbl::Vec3d>\([^;]*\), false, false\}\)/,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of ["mesh:polyhedron", "mesh:extrude", "mesh:ribbon"] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/polyhedron-extrude");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    assert.throws(
+        () =>
+            compileIrSource(source("Math.floor(Math.random() * 4)"), {
+                fileName: "polyhedron-extrude.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A polyhedron's type selects a pinned table row at generation, so it must be a compile-time number.",
+    );
+});
+
+test("spells a camera gizmo and a light gizmo on a utility layer", (t) => {
+    const source = (options: string) =>
+        `import { addToScene, attachCameraGizmoToCamera, attachLightGizmoToLight, createArcRotateCamera, createCameraGizmo, createEngine, createFreeCamera, createHemisphericLight, createLightGizmo, createSceneContext, createUtilityLayer, registerScene, registerUtilityLayer, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createHemisphericLight([0, 1, 0], 1);
+    addToScene(scene, light);
+    const subject = createFreeCamera({ x: 0, y: 1, z: -4 }, { x: 0, y: 0, z: 0 });
+    const { rt, rst } = scene.defaultRenderTask!.config;
+    await registerScene(scene);
+    const layer = createUtilityLayer(scene, { rt, rst });
+    const cameraGizmo = createCameraGizmo(engine, layer${options});
+    attachCameraGizmoToCamera(cameraGizmo, subject);
+    const lightGizmo = createLightGizmo(engine, layer);
+    attachLightGizmoToLight(lightGizmo, light);
+    await registerUtilityLayer(layer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(""), {
+        fileName: "display-gizmos.ts",
+    });
+    for (const pattern of [
+        /bbl::create_camera_gizmo\(\w+, \w+\)/,
+        /bbl::attach_camera_gizmo_to_camera\(\w+, \w+, \w+\)/,
+        /bbl::create_light_gizmo\(\w+, \w+\)/,
+        /bbl::attach_light_gizmo_to_light\(\w+, \w+, \w+\)/,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of ["gizmo:camera", "gizmo:light"] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/display-gizmos");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    assert.throws(
+        () =>
+            compileIrSource(source(", { frustumColor: [1, 0, 0] }"), {
+                fileName: "display-gizmos.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "createCameraGizmo: options are not supported: the generated gizmo family is built from the pinned factory's own defaults, so a supplied colour, light intensity or display flag would be accepted and then ignored.",
+    );
 });
 
 test("reaches what a helper called out of run order returns, through a local closure", () => {

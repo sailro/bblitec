@@ -50,7 +50,7 @@ import {
     meshBoundOverrideCpp,
     meshBoundSide,
     materialColorArray,
-    gltfAnimationSpeedRatioCpp,
+    gltfGroupFieldStore,
     lightShadowGeneratorStoreCpp,
     materialColorArrayCpp,
     receiveShadowsStoreCpp,
@@ -974,16 +974,27 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ) ?? ""
                 );
             }
-            // A glTF group's speed ratio (the reach refuses a property group's).
-            if (object.handle === "animation-group" && name === "speedRatio")
-                return `${gltfAnimationSpeedRatioCpp(
+            // A glTF group's field through its writer (the reach refuses a
+            // property group's).
+            const groupField =
+                object.handle === "animation-group"
+                    ? gltfGroupFieldStore(name)
+                    : undefined;
+            if (groupField)
+                return `${groupField.cpp(
                     options.engine,
                     object.cpp,
-                    spellArgument(
-                        { kind: "number", precision: "double" },
-                        value,
-                        name,
-                    ),
+                    groupField.value === "number"
+                        ? spellArgument(
+                              { kind: "number", precision: "double" },
+                              value,
+                              name,
+                          )
+                        : (value.asBoolean?.() ??
+                              refuse(
+                                  node,
+                                  `A ${name} value not held as a boolean is not spelled yet.`,
+                              )),
                 )};`;
             // A handle the native place holds, of the kind it fixes.
             if (object.handle === "scene" && name === "camera")

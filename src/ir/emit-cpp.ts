@@ -202,6 +202,31 @@ function strictCode(declaration: ts.Node): boolean {
     return false;
 }
 
+/** Whether a link of an optional chain, or one before it, is `?.`: where the chain may stop. */
+function chainStops(link: IrExpression): boolean {
+    switch (link.kind) {
+        case "view":
+            return chainStops(link.value);
+        case "property":
+        case "element":
+        case "private":
+            return link.optional || chainStops(link.object);
+        case "call":
+            return (
+                link.optional ||
+                ((link.callee.kind === "method" ||
+                    link.callee.kind === "private" ||
+                    link.callee.kind === "keyed-method" ||
+                    link.callee.kind === "intrinsic") &&
+                    (link.callee.optional ||
+                        (link.callee.receiver !== undefined &&
+                            chainStops(link.callee.receiver))))
+            );
+        default:
+            return false;
+    }
+}
+
 /** The engine object a value held as `kind` is the handle of, if it is one. */
 function handleOf(kind: Held): EngineObjectKind | undefined {
     const handle = kind.startsWith("handle:") ? kind.slice(7) : undefined;
@@ -5050,6 +5075,14 @@ class ProgramEmitter {
                     );
                     return as({ cpp: retagged.cpp, held: retagged.held });
                 }
+                // An engine object's property no `?.` stops before
+                // (`container.animationGroups?.find(...)`): the engine's read.
+                if (
+                    !link.optional &&
+                    !chainStops(link.object) &&
+                    this.engineTypeOf(link.object)
+                )
+                    return as(this.spell(link, scope));
                 this.dynamicReceiver(link.object, "An optional read", node);
                 return as(
                     this.propertyRead(

@@ -121,22 +121,51 @@ const MATERIAL_COLOR_ARRAYS: ReadonlyMap<
     ]),
 );
 
-/** The features a glTF animation group's `speedRatio` store reaches. */
-export const GLTF_GROUP_SPEED_RATIO_FEATURES = [
-    "animation:gltf-groups",
-    "animation:gltf-group-speed",
-] as const satisfies readonly Feature[];
-
 /**
- * `group.speedRatio = ratio` on a glTF animation group: the writer that
- * pushes it onto the group's controller, whose tick scales its delta by it.
+ * A glTF animation group's public field a plain store writes (a group's
+ * state lives in its asset's runtime): the features it reaches, the form
+ * of its value and its writer. `speedRatio`'s pushes the ratio onto the
+ * group's controller, whose tick scales its delta by it.
  */
-export function gltfAnimationSpeedRatioCpp(
-    engine: string,
-    group: string,
-    ratio: string,
-): string {
-    return `bbl::set_animation_speed_ratio(${engine}, ${group}, ${ratio})`;
+export const GLTF_GROUP_FIELD_STORES: Readonly<
+    Record<
+        "speedRatio" | "loopAnimation" | "currentTime",
+        {
+            readonly features: readonly Feature[];
+            readonly value: "number" | "boolean";
+            readonly cpp: (engine: string, group: string, value: string) => string;
+        }
+    >
+> = {
+    speedRatio: {
+        features: ["animation:gltf-groups", "animation:gltf-group-speed"],
+        value: "number",
+        cpp: (engine, group, ratio) =>
+            `bbl::set_animation_speed_ratio(${engine}, ${group}, ${ratio})`,
+    },
+    loopAnimation: {
+        features: ["animation:gltf-groups"],
+        value: "boolean",
+        cpp: (engine, group, loop) =>
+            `bbl::set_animation_loop(${engine}, ${group}, ${loop})`,
+    },
+    currentTime: {
+        features: ["animation:gltf-groups", "animation:gltf-group-time"],
+        value: "number",
+        cpp: (engine, group, time) =>
+            `bbl::set_animation_current_time(${engine}, ${group}, ${time})`,
+    },
+};
+
+/** The glTF group field a store's name is (`GLTF_GROUP_FIELD_STORES`), if any. */
+export function gltfGroupFieldStore(
+    name: string,
+): (typeof GLTF_GROUP_FIELD_STORES)[keyof typeof GLTF_GROUP_FIELD_STORES] | undefined {
+    return name === "speedRatio" ||
+        name === "loopAnimation" ||
+        name === "currentTime"
+        ? GLTF_GROUP_FIELD_STORES[name]
+        : undefined;
 }
 
 /** A material family's property stored in its record (`materialRecordField`). */
@@ -2268,13 +2297,16 @@ export function emitPropertyAssignment(
             return;
         }
         requireGltfGroupSource(context, group, left, "loopAnimation");
-        context.reachFeature("animation:gltf-groups", left);
+        const store = GLTF_GROUP_FIELD_STORES.loopAnimation;
+        for (const feature of store.features)
+            context.reachFeature(feature, left);
         context.emit({
             kind: "expression",
-            code: `bbl::set_animation_loop(${context.requireEngine(
-                group,
-                expression,
-            )}, ${group.cpp}, ${context.compileBoolean(expression.right)});`,
+            code: `${store.cpp(
+                context.requireEngine(group, expression),
+                group.cpp,
+                context.compileBoolean(expression.right),
+            )};`,
         });
         return;
     }
@@ -2295,11 +2327,12 @@ export function emitPropertyAssignment(
             return;
         }
         requireGltfGroupSource(context, group, left, "speedRatio");
-        for (const feature of GLTF_GROUP_SPEED_RATIO_FEATURES)
+        const store = GLTF_GROUP_FIELD_STORES.speedRatio;
+        for (const feature of store.features)
             context.reachFeature(feature, left);
         context.emit({
             kind: "expression",
-            code: `${gltfAnimationSpeedRatioCpp(
+            code: `${store.cpp(
                 context.requireEngine(group, expression),
                 group.cpp,
                 context.compileNumber(expression.right, "double"),
@@ -2349,14 +2382,16 @@ export function emitPropertyAssignment(
             return;
         }
         requireGltfGroupSource(context, group, left, "currentTime");
-        context.reachFeature("animation:gltf-groups", left);
-        context.reachFeature("animation:gltf-group-time", left);
+        const store = GLTF_GROUP_FIELD_STORES.currentTime;
+        for (const feature of store.features)
+            context.reachFeature(feature, left);
         context.emit({
             kind: "expression",
-            code: `bbl::set_animation_current_time(${context.requireEngine(
-                group,
-                expression,
-            )}, ${group.cpp}, ${value.cpp});`,
+            code: `${store.cpp(
+                context.requireEngine(group, expression),
+                group.cpp,
+                value.cpp,
+            )};`,
         });
         return;
     }
