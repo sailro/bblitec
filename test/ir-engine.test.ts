@@ -684,7 +684,8 @@ async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
     await startEngine(engine);
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    // A callback taking the frame's time: no frame yield, a realm's wait.
+    await new Promise<void>((resolve) => requestAnimationFrame((_time) => resolve()));
     canvas.dataset.ready = "true";
 }
 
@@ -706,7 +707,7 @@ async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
     await startEngine(engine);
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    await new Promise<void>((resolve) => requestAnimationFrame((_time) => resolve()));
     canvas.height = canvas.width / 2;
     canvas.dataset.box = String(canvas.clientWidth);
     canvas.dataset.ready = "true";
@@ -2911,28 +2912,46 @@ main().catch(console.error);
     );
 });
 
-test("refuses an engine program kept asynchronous without a canvas ready gate", () => {
-    const source = (ready: string) => `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+test("runs a frame yield as the entry compiler does: none before the loop, a frame's continuation after it", () => {
+    const source = (wait: string) => `import { createEngine, createSceneContext, invalidateRenderBundles, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     registerScene(createSceneContext(engine));
     await startEngine(engine);
-    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    ${ready}
+    ${wait}
+    invalidateRenderBundles(engine);
 }
 main().catch(console.error);
 `;
-    // Its window realm's capture would precede its first drawn frame.
-    assert.throws(
-        () => compileIrSource(source(""), { fileName: "ungated.ts" }),
-        /without a canvas ready gate, is not reached yet/,
-    );
+    const frame =
+        "await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));";
+    const { cpp } = compileIrSource(source(frame), { fileName: "frame.ts" });
+    // A plain engine program: what follows the yield runs a frame later.
+    assert.doesNotMatch(cpp, /start_realm_engine|request_animation_frame/);
     assert.match(
-        compileIrSource(source('canvas.dataset.ready = "true";'), {
-            fileName: "gated.ts",
-        }).cpp,
-        /window_defer_capture_until_canvas_ready/,
+        cpp,
+        /bbl::defer_start_continuation\(\w+, \[&\]\(\) \{\n\s+bbl::defer_start_continuation\(\w+, \[&\]\(\) \{\n\s+static_cast<void>\(bbl::invalidate_render_bundles/,
+    );
+    // A local a continuation declares ends before the next one runs.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(`const scene = createSceneContext(engine); ${frame} registerScene(scene);`),
+                { fileName: "frame-local.ts" },
+            ),
+        /read past the next frame yield is not spelled yet/,
+    );
+    // Another wait keeps a window realm, whose capture without a canvas
+    // ready gate would precede its first drawn frame.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("await new Promise<void>((resolve) => setTimeout(resolve, 1));"),
+                { fileName: "ungated.ts" },
+            ),
+        /without a canvas ready gate, is not reached yet/,
     );
 });
 

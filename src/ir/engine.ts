@@ -31,6 +31,7 @@ import type { EntryOptions } from "../compiler/entry-options.js";
 import type { HostPage, ResolvedCompileOptions } from "../compiler/types.js";
 import { hostUiTags } from "../compiler/host-ui.js";
 import { unwrapExpression } from "../compiler/syntax.js";
+import { isFrameYield } from "../compiler/promise-executor.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import {
     implicitEngineCanvasIds,
@@ -198,6 +199,11 @@ export function engineStage(
         ? (settleAwaits(program.entry, checker) ?? [])
         : [];
     const wrapper = settleEntryWrapper(program, checker);
+    // A settled frame yield's promise is gone: its executor's functions too.
+    for (const node of [...helpers, ...topLevel, ...(wrapper?.settled ?? [])]) {
+        const promise = frameYields.get(node);
+        if (promise) dropUnreachedFunctions(program, promise);
+    }
     unpackDestructuredArrays(program);
     recordLocalInitializers(program);
     recordParameterArguments(program, checker);
@@ -1398,6 +1404,25 @@ function foldModuleRelativeAssets(
         });
 }
 
+/**
+ * The frame yields the stage settled (`settleStatement`), by their await's
+ * node: the promise each awaited, whose executor's functions go with it.
+ */
+const frameYields = new WeakMap<ts.Node, IrExpression>();
+
+/**
+ * Whether a statement is a frame yield the stage settled: nothing before
+ * the frame loop exists, a cut of the `startEngine` continuation to the
+ * next frame boundary after it (`BrowserErasure.isFrameYield`).
+ */
+export function isFrameYieldStatement(statement: IrStatement): boolean {
+    return (
+        statement.kind === "expression" &&
+        statement.value.kind === "constant" &&
+        frameYields.has(statement.value.node)
+    );
+}
+
 /** The `loadGltf` arguments a packaged fetch's bytes fold to (`foldPackagedFetches`). */
 const fetchedGltfData = new WeakSet<IrExpression>();
 
@@ -2373,14 +2398,25 @@ function settleAwaits(
     walkFunction(fn, (expression) => {
         if (expression.kind === "await") awaits++;
     });
+    // A frame yield emission places: at the top level of a body that runs
+    // startEngine (`isFrameYieldStatement`).
+    const startsEngine = fn.body.statements.some((statement) => {
+        if (statement.kind !== "expression") return false;
+        const value = unview(statement.value);
+        return (
+            engineCallName(value.kind === "await" ? unview(value.value) : value) ===
+            "startEngine"
+        );
+    });
+    const yields = new Set(startsEngine ? fn.body.statements : []);
     const settleable: IrExpression[] = [];
     countBlocks(fn.body, (statement) =>
-        settleStatement(statement, settleable, checker),
+        settleStatement(statement, settleable, checker, yields),
     );
     if (settleable.length !== awaits) return undefined;
     const settledAwaits: IrExpression[] = [];
     rewriteBlocks(fn.body, (statement) =>
-        settleStatement(statement, settledAwaits, checker),
+        settleStatement(statement, settledAwaits, checker, yields),
     );
     fn.async = false;
     return settledAwaits.map((expression) => expression.node);
@@ -2552,7 +2588,33 @@ function settleStatement(
     statement: IrStatement,
     settled: IrExpression[],
     checker: ts.TypeChecker,
+    yields: ReadonlySet<IrStatement>,
 ): IrStatement | undefined {
+    // `await <frame yield>;` (`isFrameYield`) where emission places it
+    // (`yields`): no value, a frame boundary (`isFrameYieldStatement`).
+    const awaited = statement.kind === "expression" ? unview(statement.value) : undefined;
+    if (
+        yields.has(statement) &&
+        awaited?.kind === "await" &&
+        ts.isExpression(awaited.value.node) &&
+        isFrameYield(
+            awaited.value.node,
+            (expression) => libraryGlobal(checker, expression),
+            unwrapExpression,
+        )
+    ) {
+        settled.push(awaited);
+        frameYields.set(awaited.node, awaited.value);
+        return {
+            kind: "expression",
+            value: {
+                kind: "constant",
+                value: undefined,
+                node: awaited.node,
+                type: checker.getUndefinedType(),
+            },
+        };
+    }
     if (statement.kind === "expression") {
         const value = settleIn(statement.value, settled, checker);
         if (value === statement.value) return undefined;

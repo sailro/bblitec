@@ -63,6 +63,7 @@ import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
     engineCallName,
     generationValue,
+    isFrameYieldStatement,
     objectFields,
     unview,
     type EngineFacts,
@@ -392,6 +393,21 @@ function commonAncestor(operands: readonly Operand[]): ts.Node {
 
 function indent(lines: readonly string[]): string[] {
     return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
+}
+
+/** Whether `statement` reads or assigns `local`, the functions it holds aside. */
+function readsLocal(statement: IrStatement, local: IrLocal): boolean {
+    let reads = false;
+    walker((expression) => {
+        if (
+            (expression.kind === "local" && expression.local === local) ||
+            (expression.kind === "assign" &&
+                expression.target.kind === "local" &&
+                expression.target.local === local)
+        )
+            reads = true;
+    }).block({ statements: [statement] });
+    return reads;
 }
 
 /** The constant an expression is, seen through views. */
@@ -2155,20 +2171,49 @@ class ProgramEmitter {
                     : scope.function.declaration,
                 "A startEngine inside a nested block is not spelled yet.",
             );
-        const after = block.statements.slice(start + 1);
-        return [
-            ...cells,
-            ...spelled(block.statements.slice(0, start)),
-            ...(after.length > 0
-                ? [
+        // A frame yield before the loop exists is no wait: that frame's work
+        // is done before the statement after it runs. After it, each one
+        // cuts the continuation: the rest runs at the next frame's drain.
+        const before = block.statements
+            .slice(0, start)
+            .filter((statement) => !isFrameYieldStatement(statement));
+        const segments: IrStatement[][] = [[]];
+        for (const statement of block.statements.slice(start + 1))
+            if (isFrameYieldStatement(statement)) segments.push([]);
+            else segments.at(-1)!.push(statement);
+        // A continuation's locals end with it, before the next one runs.
+        segments.slice(0, -1).forEach((segment, index) => {
+            const later = segments.slice(index + 1).flat();
+            for (const statement of segment)
+                if (
+                    statement.kind === "declare" &&
+                    (statement.local.captured ||
+                        later.some((each) => readsLocal(each, statement.local)))
+                )
+                    refuse(
+                        statement.local.declaration,
+                        "A local declared after startEngine and read past the next frame yield is not spelled yet.",
+                    );
+        });
+        const continuation = (index: number): string[] =>
+            index === segments.length ||
+            (index === segments.length - 1 && segments[index]!.length === 0)
+                ? []
+                : [
                       startContinuationHead(
                           this.engineReference(engineLocal, scope),
                           "[&]",
                       ),
-                      ...indent(spelled(after)),
+                      ...indent([
+                          ...spelled(segments[index]!),
+                          ...continuation(index + 1),
+                      ]),
                       "});",
-                  ]
-                : []),
+                  ];
+        return [
+            ...cells,
+            ...spelled(before),
+            ...continuation(0),
             ...spelled([block.statements[start]!]),
         ];
     }
@@ -2178,6 +2223,12 @@ class ProgramEmitter {
     }
 
     private statement(statement: IrStatement, scope: Scope): string[] {
+        // One the entry's own body places (`block`) is spelled there.
+        if (statement.kind === "expression" && isFrameYieldStatement(statement))
+            return refuse(
+                statement.value.node,
+                "A frame yield other than in the body that runs startEngine, at its top level, is not spelled yet.",
+            );
         switch (statement.kind) {
             case "expression": {
                 const store = this.engineStore(statement.value, scope);
