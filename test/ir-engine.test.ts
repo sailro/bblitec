@@ -9,6 +9,7 @@ import { CompileError } from "../src/compiler/compile-error.js";
 import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
+import { probeError, rightHandedProbes } from "./right-handed-process.js";
 import {
     engineCallName,
     engineStage,
@@ -3838,6 +3839,36 @@ main().catch(console.error);
     );
 });
 
+
+test("refuses a right-handed program's container entities as scene nodes, whose native root edit starts left-handed", () => {
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { SceneNode } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "https://example.com/model.gltf");
+    (container.entities[0] as SceneNode).position.x = 0.5;
+    addToScene(scene, container);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const asset = JSON.stringify({
+        asset: { version: "2.0" },
+        scenes: [{ nodes: [0] }],
+        nodes: [{ name: "node" }],
+    });
+    const [outcome] = rightHandedProbes([
+        { probe: "irCompile", argument: JSON.stringify({ source, asset }) },
+    ]);
+    assert.match(
+        probeError(outcome),
+        /A right-handed program's container entities as scene nodes are not reached yet: the native loader's root edit starts as the left-handed __root__\./,
+    );
+});
 
 test("registers a GPU uncapturederror listener on the engine's device, its event the record the program reads", () => {
     const source = (
