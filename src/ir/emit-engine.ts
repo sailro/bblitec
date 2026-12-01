@@ -38,6 +38,10 @@ import {
     lightProperties,
     lightSetter,
     lightSetterCpp,
+    lightVectorAxis,
+    lightVectorComponentCpp,
+    meshBoundOverrideCpp,
+    meshBoundSide,
     materialColorArray,
     gltfAnimationSpeedRatioCpp,
     lightShadowGeneratorStoreCpp,
@@ -109,6 +113,7 @@ import {
     generationValue,
     objectFields,
     UNKNOWN_AT_GENERATION,
+    unview,
     type GenerationValue,
 } from "./engine.js";
 import type {
@@ -987,6 +992,27 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             ));
                 return `${record}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
             }
+            // A mesh's bound override: the pin keeps the array it is given,
+            // so only a fresh array literal or a value generation knows
+            // unchanged reads the same as the record's copy.
+            const side =
+                object.handle === "mesh" ? meshBoundSide(name) : undefined;
+            if (side) {
+                if (
+                    unview(value.expression).kind !== "array" &&
+                    !vectorLanes(generationValue(value.expression))
+                )
+                    return refuse(
+                        node,
+                        `A mesh's ${name} other than an array literal or a value generation knows is not spelled yet.`,
+                    );
+                return meshBoundOverrideCpp(
+                    options.engine,
+                    object.cpp,
+                    side,
+                    spellArgument({ kind: "vec3", precision: "float" }, value, name),
+                ).join(" ");
+            }
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -1080,6 +1106,41 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             : `${record}.${cameraVector}.${component} ${arithmetic(operator, node)} (${number})`,
                         true,
                     )};`,
+                ];
+            }
+            // A light's position or direction component, through the
+            // pin's ObservableVec3 setter.
+            const light =
+                object.handle === "light"
+                    ? lightKind(object.expression)
+                    : undefined;
+            const axis = lightVectorAxis(component);
+            if (
+                light &&
+                axis !== undefined &&
+                lightSetter(
+                    { kind: "light", cpp: object.cpp, lightKind: light },
+                    vector,
+                    "vector",
+                )
+            ) {
+                if (operator !== undefined)
+                    return refuse(
+                        node,
+                        "A compound store to a light vector component is not spelled yet.",
+                    );
+                return [
+                    lightVectorComponentCpp(
+                        options.engine,
+                        object.cpp,
+                        vector,
+                        axis,
+                        spellArgument(
+                            { kind: "number", precision: "float" },
+                            value,
+                            component,
+                        ),
+                    ),
                 ];
             }
             const transform = sceneNodeTransformDescriptor(vector);

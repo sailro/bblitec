@@ -239,6 +239,8 @@ import {
     materialTypeFamily,
     standardDiffuseTexture,
     storedDiffuseOperand,
+    LIGHT_VECTOR_COMPONENT_FEATURE,
+    lightVectorAxis,
 } from "../compiler/assignments.js";
 import {
     carriedMaterialFacts,
@@ -5388,6 +5390,14 @@ export function engineReach(
             engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
+        else if (
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            lightVectorAxis(value.target.name) !== undefined &&
+            value.target.object.kind === "property" &&
+            engineHandleKind(value.target.object.object.type) === "light"
+        )
+            reachFeature(LIGHT_VECTOR_COMPONENT_FEATURE, value.node);
         else if (value.kind === "assign" && value.target.kind === "property") {
             // A PBR layer's field a tracked material re-uploads at once.
             const layer = unview(value.target.object);

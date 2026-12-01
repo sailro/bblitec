@@ -3556,6 +3556,67 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
+test("spells a light's vector component and a mesh's bound overrides as the entry compiler does", () => {
+    const source = (
+        extra: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createPointLight, createSceneContext, createSphere, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine, { diameter: 0.1 });
+    sphere.boundMin = [0, 0.02 - 0.0025, -0.2];
+    sphere.boundMax = [0, 0.0225, -0.1975];
+    addToScene(scene, sphere);
+    const light = createPointLight([0, 0.02, -0.2], 0.5);
+    addToScene(scene, light);
+    let angle = 0;
+    onBeforeRender(scene, () => {
+        angle += 0.01;
+        light.position.x = Math.sin(angle);${extra}
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (extra = "") =>
+        compileIrSource(source(extra), { fileName: "light-bounds.ts" });
+    const { cpp, manifest } = compile();
+    assert.match(
+        cpp,
+        /bbl::set_light_position_component\([^;]*, 0u, static_cast<float>\([^;]*\)\);/,
+    );
+    assert.match(
+        cpp,
+        /\.bounds_min_override = bbl::Vec3\{0\.0f, 0\.0175f, -0\.2f\}; [^;]*\.has_bounds_min_override = true;/,
+    );
+    assert.match(cpp, /\.has_bounds_max_override = true;/);
+    assert.ok(manifest.features.includes("light:parameters"));
+    assert.throws(
+        () => compile("\n        light.position.z += 0.1;"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A compound store to a light vector component is not spelled yet.",
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("").replace(
+                    "sphere.boundMax = [0, 0.0225, -0.1975];",
+                    "const top: [number, number, number] = [0, canvas.width, 0];\n    sphere.boundMax = top;\n    top[1] = 2;",
+                ),
+                { fileName: "light-bounds.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A mesh's boundMax other than an array literal or a value generation knows is not spelled yet.",
+    );
+});
+
 test("builds the pinned matrix factories' fresh Float32Arrays as program values", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, composeMat4, createArcRotateCamera, createBox, createEngine, createIdentityMat4, createSceneContext, createTranslationMat4, registerScene, setThinInstances, startEngine } from "babylon-lite";
