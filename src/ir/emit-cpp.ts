@@ -65,6 +65,7 @@ import type {
 } from "./model.js";
 import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
+    callbackFunction,
     engineCallName,
     generationValue,
     UNKNOWN_AT_GENERATION,
@@ -5416,6 +5417,7 @@ class ProgramEmitter {
             argument: IrArgument | undefined,
         ): IntrinsicOperand => {
             const closure = argument && unview(argument.value);
+            const called = argument && callbackFunction(argument.value);
             const known = argument
                 ? generationValue(argument.value)
                 : UNKNOWN_AT_GENERATION;
@@ -5431,6 +5433,9 @@ class ProgramEmitter {
                     : {}),
                 ...(closure?.kind === "closure"
                     ? { closureParameters: closure.function.parameters.length }
+                    : {}),
+                ...(called
+                    ? { functionParameters: called.parameters.length }
                     : {}),
             };
         };

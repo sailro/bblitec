@@ -30,6 +30,7 @@ import { CAPTION_ELEMENT_REFUSAL } from "../compiler/dom-lowerings.js";
 import {
     domListenerEventCpp,
     domListenerFamily,
+    domListenerOffCpp,
     domListenerOnCpp,
 } from "../compiler/dom-listeners.js";
 import {
@@ -99,6 +100,12 @@ export interface IntrinsicOperand {
     readonly constant: { readonly value: IntrinsicConstant } | undefined;
     /** Its function's parameter count where it is a closure the call creates. */
     readonly closureParameters?: number;
+    /**
+     * Its function's parameter count where it is a program function
+     * (`callbackFunction`): a closure the call creates, or one a local
+     * declared once holds.
+     */
+    readonly functionParameters?: number;
     /** Its whole value where it is an object or array generation knows (an options literal). */
     readonly known?: GenerationValue;
 }
@@ -883,68 +890,83 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
 );
 
 /**
- * `element.addEventListener(type, listener)` on a retained element, through
- * the entry compiler's DOM listener families (`dom-listeners.ts`): a type an
- * element's family dispatches, generation knowing it, no options, and a
- * listener the call creates that declares no parameter, which the event
- * it is called with is not passed to.
+ * `element.addEventListener(type, listener)` and `removeEventListener` on a
+ * retained element, through the entry compiler's DOM listener families
+ * (`dom-listeners.ts`): a type an element's family dispatches, generation
+ * knowing it, no options, and a program function, its identity the
+ * function's (one the call creates, or one a local holds). An added one
+ * declares no parameter: the event it is called with is not passed to it.
  */
 function domListenerRows(): [string, Speller][] {
-    const add: Speller = (call, spelling) => {
-        const [type, listener] = plainArguments(call, spelling, 2, 2);
-        const known = type?.constant?.value;
-        const name =
-            typeof known === "string"
-                ? known
-                : spelling.refuse(
-                      "A DOM listener's type is a string generation knows.",
+    const listen =
+        (removing: boolean): Speller =>
+        (call, spelling) => {
+            const [type, listener] = plainArguments(call, spelling, 2, 2);
+            const known = type?.constant?.value;
+            const name =
+                typeof known === "string"
+                    ? known
+                    : spelling.refuse(
+                          "A DOM listener's type is a string generation knows.",
+                      );
+            const named = domListenerFamily(name);
+            // An element's load and error are its resource's, its resize, focus
+            // and blur the entry compiler's by what it knows of the target.
+            const family =
+                named &&
+                named !== "custom" &&
+                !["load", "error", "resize", "focus", "blur"].includes(name)
+                    ? named
+                    : spelling.refuse(
+                          `A DOM listener for '${name}' on an element is not spelled yet.`,
+                      );
+            if (
+                removing
+                    ? listener?.functionParameters === undefined
+                    : listener?.functionParameters !== 0
+            )
+                spelling.refuse(
+                    removing
+                        ? "A DOM listener removed other than a program function is not spelled yet."
+                        : "A DOM listener other than a program function declaring no parameter is not spelled yet.",
+                );
+            const element =
+                call.receiver?.held === "handle:ui-element" ||
+                call.receiver?.held === "value"
+                    ? spelling.convert(call.receiver, "handle:ui-element")
+                    : spelling.refuse(
+                          "A DOM listener's target is not a DOM element the IR holds.",
+                      );
+            const engine =
+                spelling.engine() ??
+                spelling.refuse(
+                    "A DOM operation in a program without its engine is not spelled yet.",
+                );
+            const prefix = `${engine}, bbl::DomEventTarget::node(element.value), ${cppStringLiteral(name)}`;
+            const identity = "bbl::ir::listener_identity(listener)";
+            const change = removing
+                ? domListenerOffCpp(family, prefix, identity, "false")
+                : domListenerOnCpp(
+                      family,
+                      prefix,
+                      identity,
+                      `bbl::ir::event_listener<std::remove_cvref_t<${domListenerEventCpp(family)}>>(listener)`,
+                      {
+                          capture: "false",
+                          once: "false",
+                          passive: `bbl::dom_listener_passive_default(${prefix})`,
+                      },
                   );
-        const named = domListenerFamily(name);
-        // An element's load and error are its resource's, its resize, focus
-        // and blur the entry compiler's by what it knows of the target.
-        const family =
-            named &&
-            named !== "custom" &&
-            !["load", "error", "resize", "focus", "blur"].includes(name)
-                ? named
-                : spelling.refuse(
-                      `A DOM listener for '${name}' on an element is not spelled yet.`,
-                  );
-        if (listener?.closureParameters !== 0)
-            spelling.refuse(
-                "A DOM listener other than a function the call creates, declaring no parameter, is not spelled yet.",
-            );
-        const element =
-            call.receiver?.held === "handle:ui-element" ||
-            call.receiver?.held === "value"
-                ? spelling.convert(call.receiver, "handle:ui-element")
-                : spelling.refuse(
-                      "A DOM listener's target is not a DOM element the IR holds.",
-                  );
-        const engine =
-            spelling.engine() ??
-            spelling.refuse(
-                "A DOM operation in a program without its engine is not spelled yet.",
-            );
-        const prefix = `${engine}, bbl::DomEventTarget::node(element.value), ${cppStringLiteral(name)}`;
-        const addition = domListenerOnCpp(
-            family,
-            prefix,
-            "bbl::ir::listener_identity(listener)",
-            `bbl::ir::event_listener<std::remove_cvref_t<${domListenerEventCpp(family)}>>(listener)`,
-            {
-                capture: "false",
-                once: "false",
-                passive: `bbl::dom_listener_passive_default(${prefix})`,
-            },
-        );
-        // The element and the listener evaluate once, in order.
-        return {
-            cpp: `[&](const bbl::UiElementHandle element, const bbl::ir::Value listener) { static_cast<void>(${addition}); }(${element}, ${spelling.convert(listener!, "value")})`,
-            held: "void",
+            // The element and the listener evaluate once, in order.
+            return {
+                cpp: `[&](const bbl::UiElementHandle element, const bbl::ir::Value listener) { static_cast<void>(${change}); }(${element}, ${spelling.convert(listener!, "value")})`,
+                held: "void",
+            };
         };
-    };
-    return [["EventTarget.prototype.addEventListener", add]];
+    return [
+        ["EventTarget.prototype.addEventListener", listen(false)],
+        ["EventTarget.prototype.removeEventListener", listen(true)],
+    ];
 }
 
 /**

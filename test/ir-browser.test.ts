@@ -312,8 +312,24 @@ document.body.append(button);
         (error: unknown) =>
             error instanceof IrRefusal &&
             error.message.endsWith(
-                "A DOM listener other than a function the call creates, declaring no parameter, is not spelled yet.",
+                "A DOM listener other than a program function declaring no parameter is not spelled yet.",
             ),
+    );
+    // A function a local holds listens as itself.
+    const named = compileIrSource(
+        page("").replace(
+            'button.addEventListener("click", () => {\n    button.textContent = "pressed";\n});',
+            'const press = (): void => {\n    button.textContent = "pressed";\n};\nbutton.addEventListener("click", press);\nbutton.removeEventListener("click", press);',
+        ),
+        { fileName: "dom-sheet-named.ts" },
+    );
+    assert.match(
+        named.cpp,
+        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", bbl::ir::listener_identity\(listener\), /,
+    );
+    assert.match(
+        named.cpp,
+        /bbl::off_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", bbl::ir::listener_identity\(listener\), false\)/,
     );
 });
 
