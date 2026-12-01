@@ -5193,7 +5193,9 @@ class ProgramEmitter {
      * compiler runs it (`engineTimeout` and the engine calls of
      * schedulers.ts); undefined for another call, or without an engine,
      * where the realm's event loop runs timers. An animation frame is the
-     * engine's frame, a realm's too.
+     * engine's frame; in a realm, once the engine is stopped, the window's
+     * repaint on the realm's loop, which the browser goes on with (the
+     * entry compiler's realm frame), a cancel following the same rule.
      */
     private engineTimer(
         name: string,
@@ -5217,11 +5219,16 @@ class ProgramEmitter {
                         spelling.refuse(
                             `'${name}' on an engine takes a request's id.`,
                         );
+                    const engine = this.hostEngineReference(
+                        engineLocal,
+                        scope,
+                        node,
+                    );
+                    const number = spelling.number(id!);
                     return {
-                        cpp: engineCancelAnimationFrameCpp(
-                            this.hostEngineReference(engineLocal, scope, node),
-                            spelling.number(id!),
-                        ),
+                        cpp: this.engineProgram?.facts.realm
+                            ? `[&](auto& engine, double id) { if (engine.stopped) bbl::ir::cancel_animation_frame(bbl::ir::Value(id)); else ${engineCancelAnimationFrameCpp("engine", "id")}; }(${engine}, ${number})`
+                            : engineCancelAnimationFrameCpp(engine, number),
                         held: "void",
                     };
                 },
@@ -5239,11 +5246,16 @@ class ProgramEmitter {
                         spelling.refuse(
                             `'${name}' on an engine takes a callback.`,
                         );
+                    const engine = this.hostEngineReference(
+                        engineLocal,
+                        scope,
+                        node,
+                    );
+                    const value = spelling.convert(callback!, "value");
                     return {
-                        cpp: `static_cast<double>(${engineAnimationFrameCpp(
-                            this.hostEngineReference(engineLocal, scope, node),
-                            `bbl::ir::frame_callback(${spelling.convert(callback!, "value")})`,
-                        )})`,
+                        cpp: this.engineProgram?.facts.realm
+                            ? `[&](auto& engine, bbl::ir::Value callback) { return engine.stopped ? bbl::ir::request_animation_frame(callback) : static_cast<double>(${engineAnimationFrameCpp("engine", "bbl::ir::frame_callback(callback)")}); }(${engine}, ${value})`
+                            : `static_cast<double>(${engineAnimationFrameCpp(engine, `bbl::ir::frame_callback(${value})`)})`,
                         held: "number",
                     };
                 },

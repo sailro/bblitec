@@ -29,7 +29,13 @@ import { isPbrMaterialValue } from "../values/model.js";
 import { compileRenderTextureValue } from "./engine-options.js";
 import type { EngineIntrinsicContext } from "./engine.js";
 import type { LoweringServices } from "../lowering-services.js";
-import { compileDescriptorOptions } from "./post-process-options.js";
+import {
+    compilerTaskDescriptor,
+    descriptorOptions,
+    type TaskDescriptor,
+} from "./post-process-options.js";
+import { stringLiteral } from "../../cpp-literals.js";
+import type { SceneManifestRecorder } from "../scene-manifest.js";
 
 /** The config members the task reads as handles, or compiles itself. */
 const HANDLE_OPTIONS = new EmissionSet([
@@ -106,6 +112,139 @@ export function ssaoRecordCpp(
     return record === "task"
         ? `${recordAt(`${engine}.frame_tasks`, owner)}.ssao`
         : `bbl::ssao_record(${engine}, ${owner})`;
+}
+
+/** `task.temporal`: the reference naming the task's temporal settings. */
+export function ssaoTemporalCpp(task: string): string {
+    return `bbl::SsaoTemporalRef{${task}}`;
+}
+
+/** The SSAO entry points' native calls, which both pipelines spell. */
+export const SSAO_CALLS = {
+    /** The generated factory of the task `taskIndex` composed. */
+    task: (
+        taskIndex: number,
+        engine: string,
+        depth: string,
+        normal: string,
+        camera: string,
+        velocity: string,
+        historySamples: string,
+    ): string =>
+        `bbl::upstream::create_ssao_task_${taskIndex}(${engine}, ${depth}, ${normal}, ${camera}, ${velocity}, ${historySamples})`,
+    /** An enabler's install, returning its settings' reference. */
+    enabler: (
+        record: "half-resolution" | "motion-pruning",
+        engine: string,
+        task: string,
+    ): string =>
+        `bbl::${record === "half-resolution" ? "enable_ssao_half_resolution" : "enable_ssao_motion_pruning"}(${engine}, ${task})`,
+    resetTemporal: (engine: string, settings: string): string =>
+        `bbl::upstream::reset_ssao_temporal(${ssaoRecordCpp("temporal", engine, settings)})`,
+    /** `enablePbrSsao`'s promise; `materials` the list given, or `std::nullopt`. */
+    pbr: (
+        engine: string,
+        scene: string,
+        task: string,
+        materials: string,
+        binding: { readonly texture: string; readonly sampler: string },
+        pluginId: number,
+    ): string =>
+        `bbl::enable_pbr_ssao(${engine}, ${scene}, ${task}, ${materials}, ` +
+        `${stringLiteral(binding.texture)}, ${stringLiteral(binding.sampler)}, ` +
+        `[](std::uint8_t signature) { return bblscene::pbr_plugin_signature_append(signature, ${pluginId}u); })`,
+} as const;
+
+/**
+ * The pinned PBR plugin `enablePbrSsao` appends and the one texture it
+ * samples; refuses (`fail`) a pin whose plugin samples another count.
+ */
+export function ssaoPbrPlugin(fail: (message: string) => never): {
+    readonly plugin: ReturnType<typeof ssaoPbrPluginManifest>;
+    readonly binding: { readonly texture: string; readonly sampler: string };
+} {
+    const plugin = ssaoPbrPluginManifest();
+    const [binding, ...others] = plugin.samplers ?? [];
+    if (!binding || others.length > 0)
+        return fail(
+            "The pinned PBR SSAO plugin no longer samples exactly one texture.",
+        );
+    return { plugin, binding };
+}
+
+/**
+ * `enablePbrSsao` without a list: its plugin appended to every PBR material
+ * the program made so far, its views aside, and to every asset's.
+ */
+export function recordScenePbrSsaoPlugin(
+    manifest: Pick<
+        SceneManifestRecorder,
+        "scenePbrMaterials" | "recordPbrStateWrite"
+    >,
+    pluginId: number,
+): void {
+    manifest.scenePbrMaterials.forEach((material, index) => {
+        if (!material.noColorView && !material.esmShadowView)
+            manifest.recordPbrStateWrite(
+                { scenePbrMaterialIndex: index },
+                { pluginAppend: pluginId },
+            );
+    });
+    manifest.recordPbrStateWrite({}, { pluginAppend: pluginId });
+}
+
+/** What a pipeline knows at generation of an SSAO task's normal and temporal inputs. */
+export interface SsaoInputs {
+    /** The normal input's attachment, and whether creation knows it is present. */
+    readonly normal?: {
+        readonly attachment: GeometryTextureTypeName;
+        readonly known: boolean;
+    };
+    /** `temporal`'s options composition forwards. */
+    readonly temporalOptions: Readonly<Record<string, PostProcessOptionValue>>;
+    readonly velocity?: {
+        readonly attachment: GeometryTextureTypeName;
+        readonly previousDepth: boolean;
+    };
+}
+
+/**
+ * One `createSsaoTask` task as composition records it: its name and the
+ * settings forwarded whole to the pin's factory, generation's, beside the
+ * inputs a pipeline read (`SsaoInputs`).
+ */
+export function decideSsaoTask(
+    descriptor: TaskDescriptor,
+    inputs: SsaoInputs,
+    taskIndex: number,
+): SsaoTaskManifest {
+    const name = descriptor.property("name")
+        ? descriptor.knownString("name")
+        : undefined;
+    const options = {
+        ...descriptorOptions(
+            descriptor,
+            { module: SSAO_MODULE, factory: "createSsaoTask" },
+            HANDLE_OPTIONS,
+        ),
+        ...inputs.temporalOptions,
+    };
+    if (options.normalSpace !== undefined && options.normalSpace !== "view")
+        descriptor.fail(
+            descriptor.site,
+            "createSsaoTask normalSpace 'world' is not lowered; supply view-space normals.",
+        );
+    return {
+        taskIndex,
+        ...(name !== undefined ? { name } : {}),
+        options,
+        ...(inputs.normal ? { normalAttachment: inputs.normal.attachment } : {}),
+        initialNormal: inputs.normal !== undefined,
+        ...(inputs.velocity ? { velocity: inputs.velocity } : {}),
+        halfResolution: false,
+        motionPruning: false,
+        live: [],
+    };
 }
 
 /** What `config.temporal` compiles to beyond the options composition forwards. */
@@ -298,7 +437,6 @@ export function compileSsaoIntrinsic(
                 call,
                 importedName,
                 "half-resolution",
-                "enable_ssao_half_resolution",
             );
         case "resetSsaoTemporal": {
             context.expectArgumentCount(call, 1, 1);
@@ -311,7 +449,10 @@ export function compileSsaoIntrinsic(
             }
             return {
                 kind: "void",
-                cpp: `bbl::upstream::reset_ssao_temporal(${ssaoRecordCpp("temporal", context.requireEngine(settings, call), settings.cpp)})`,
+                cpp: SSAO_CALLS.resetTemporal(
+                    context.requireEngine(settings, call),
+                    settings.cpp,
+                ),
             };
         }
         case "enablePbrSsao":
@@ -322,7 +463,6 @@ export function compileSsaoIntrinsic(
                 call,
                 importedName,
                 "motion-pruning",
-                "enable_ssao_motion_pruning",
             );
     }
     return context.fail(call, `'${importedName}' is not an SSAO entry point.`);
@@ -338,7 +478,6 @@ function compileSsaoEnabler(
     call: ts.CallExpression,
     intrinsic: string,
     record: "half-resolution" | "motion-pruning",
-    native: string,
 ): Value {
     context.expectArgumentCount(call, 1, 1);
     const task = context.compileValue(argumentAt(call, 0));
@@ -347,7 +486,7 @@ function compileSsaoEnabler(
     const engine = context.requireEngine(task, call);
     return {
         kind: "task-record",
-        cpp: `bbl::${native}(${engine}, ${task.cpp})`,
+        cpp: SSAO_CALLS.enabler(record, engine, task.cpp),
         taskRecord: record,
         ssaoTask: manifest,
         engineCpp: engine,
@@ -373,14 +512,9 @@ function compileEnablePbrSsao(
     const task = context.compileValue(argumentAt(call, 1));
     ssaoTaskOf(context, task, call, "enablePbrSsao");
     context.expectSameEngine(scene, task, call);
-    const plugin = ssaoPbrPluginManifest();
-    const [binding, ...others] = plugin.samplers ?? [];
-    if (!binding || others.length > 0) {
-        return context.fail(
-            call,
-            "The pinned PBR SSAO plugin no longer samples exactly one texture.",
-        );
-    }
+    const { plugin, binding } = ssaoPbrPlugin((message) =>
+        context.fail(call, message),
+    );
     const id = context.sceneManifest.pbrPluginId(plugin);
     const listExpression = call.arguments[2];
     let materials = "std::nullopt";
@@ -414,15 +548,7 @@ function compileEnablePbrSsao(
         });
         materials = `std::vector<bbl::MaterialHandle>{${handles.join(", ")}}`;
     } else {
-        context.sceneManifest.scenePbrMaterials.forEach((material, index) => {
-            if (!material.noColorView && !material.esmShadowView) {
-                context.sceneManifest.recordPbrStateWrite(
-                    { scenePbrMaterialIndex: index },
-                    { pluginAppend: id },
-                );
-            }
-        });
-        context.sceneManifest.recordPbrStateWrite({}, { pluginAppend: id });
+        recordScenePbrSsaoPlugin(context.sceneManifest, id);
     }
     context.reachFeature("material:pbr", call);
     // The pin's enabler calls `enableMaterialPlugins(scene)` itself.
@@ -432,10 +558,7 @@ function compileEnablePbrSsao(
     const engine = context.requireEngine(task, call);
     return {
         kind: "promise",
-        cpp:
-            `bbl::enable_pbr_ssao(${engine}, ${scene.cpp}, ${task.cpp}, ${materials}, ` +
-            `${context.cppString(binding.texture)}, ${context.cppString(binding.sampler)}, ` +
-            `[](std::uint8_t signature) { return bblscene::pbr_plugin_signature_append(signature, ${id}u); })`,
+        cpp: SSAO_CALLS.pbr(engine, scene.cpp, task.cpp, materials, binding, id),
         promiseType: "bbl::js::PromiseVoid",
         promiseResult: { kind: "void", cpp: "" },
     };
@@ -448,10 +571,6 @@ function compileCreateSsaoTask(
 ): Value {
     context.reachFeature("renderer:ssao", call);
     const object = context.expectObjectLiteral(argumentAt(call, 0));
-    const nameExpression = context.objectProperty(object, "name");
-    const name = nameExpression
-        ? context.compileStringLiteral(nameExpression)
-        : undefined;
     const depthExpression = context.objectProperty(object, "depthTexture");
     if (!depthExpression)
         return context.fail(object, "createSsaoTask requires a depthTexture.");
@@ -492,39 +611,29 @@ function compileCreateSsaoTask(
     const camera = context.compileValue(cameraExpression);
     context.expectKind(camera, "camera", cameraExpression);
     const temporal = compileTemporal(context, object);
-    const options = {
-        ...compileDescriptorOptions(
-            context,
-            object,
-            { module: SSAO_MODULE, factory: "createSsaoTask" },
-            HANDLE_OPTIONS,
-        ),
-        ...temporal.options,
-    };
-    if (options.normalSpace !== undefined && options.normalSpace !== "view") {
-        context.fail(
-            object,
-            "createSsaoTask normalSpace 'world' is not lowered; supply view-space normals.",
-        );
-    }
-    const manifest: SsaoTaskManifest = {
-        taskIndex: context.sceneManifest.ssaoTasks.length,
-        ...(name !== undefined ? { name } : {}),
-        options,
-        ...(normalAttachment !== undefined ? { normalAttachment } : {}),
-        initialNormal: normalAttachment !== undefined,
-        ...(temporal.velocity
-            ? {
-                  velocity: {
-                      attachment: temporal.velocity.attachment,
-                      previousDepth: temporal.velocity.previousDepth,
-                  },
-              }
-            : {}),
-        halfResolution: false,
-        motionPruning: false,
-        live: [],
-    };
+    const manifest = decideSsaoTask(
+        compilerTaskDescriptor(context, object),
+        {
+            ...(normalAttachment !== undefined
+                ? {
+                      normal: {
+                          attachment: normalAttachment,
+                          known: normalKnown,
+                      },
+                  }
+                : {}),
+            temporalOptions: temporal.options,
+            ...(temporal.velocity
+                ? {
+                      velocity: {
+                          attachment: temporal.velocity.attachment,
+                          previousDepth: temporal.velocity.previousDepth,
+                      },
+                  }
+                : {}),
+        },
+        context.sceneManifest.ssaoTasks.length,
+    );
     context.sceneManifest.recordSsaoTask(manifest);
     if (!normalKnown)
         context.sceneManifest.recordSsaoLiveSetting("normal", manifest);
@@ -532,7 +641,15 @@ function compileCreateSsaoTask(
     const historyCpp = temporal.historySamples ?? "std::nullopt";
     return {
         kind: "task",
-        cpp: `bbl::upstream::create_ssao_task_${manifest.taskIndex}(${engine.cpp}, ${depth}, ${normalCpp}, ${camera.cpp}, ${velocityCpp}, ${historyCpp})`,
+        cpp: SSAO_CALLS.task(
+            manifest.taskIndex,
+            engine.cpp,
+            depth,
+            normalCpp,
+            camera.cpp,
+            velocityCpp,
+            historyCpp,
+        ),
         engineCpp: engine.engineCpp ?? engine.cpp,
         ssaoTask: manifest,
     };

@@ -7,6 +7,12 @@ import {
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
 import {
+    decideSsaoTask,
+    recordScenePbrSsaoPlugin,
+    SSAO_CALLS,
+    ssaoPbrPlugin,
+} from "../compiler/intrinsics/ssao-options.js";
+import {
     arrayElementType,
     fixedTupleElements,
     holdsOnly,
@@ -58,6 +64,7 @@ import type {
     Feature,
     GeometryOutputTaskManifest,
     NodeShadowLight,
+    SsaoTaskManifest,
     PixelsTextureSource,
     Value,
 } from "../compiler/types.js";
@@ -715,6 +722,11 @@ type Reached =
     | {
           readonly kind: "geometry-task";
           readonly manifest: GeometryOutputTaskManifest;
+      }
+    /** A `createSsaoTask` task, and its temporal settings (`task.temporal`). */
+    | {
+          readonly kind: "ssao-task" | "ssao-temporal";
+          readonly manifest: SsaoTaskManifest;
       }
     | { readonly kind: "mesh"; readonly sceneMeshIndex: number }
     /**
@@ -5041,6 +5053,144 @@ export function engineReach(
                 });
                 return { kind: "geometry-task", manifest: decided.manifest };
             }
+            // An SSAO task as the entry compiler decides it
+            // (`decideSsaoTask`): its depth a geometry task's, its normal a
+            // geometry attachment the creation passes; its camera, textures
+            // and engine spelled at run time.
+            case "createSsaoTask": {
+                const options =
+                    argument(call, 0) ??
+                    refuse(call.node, "createSsaoTask takes its descriptor.");
+                if (!argument(call, 2))
+                    refuse(
+                        call.node,
+                        "createSsaoTask without a scene is not supported: the AO frame function reads the scene renderer's camera matrices.",
+                    );
+                for (const feature of frameGraphTaskFeatures(true))
+                    reachFeature(feature, call.node);
+                reachFeature("renderer:ssao", call.node);
+                const descriptor = reachedTaskDescriptor(
+                    options,
+                    pinnedEnumArgument,
+                );
+                const temporal = objectField(options, "temporal");
+                if (temporal)
+                    refuse(
+                        temporal.node,
+                        "createSsaoTask's temporal options are not reached by the IR pipeline yet.",
+                    );
+                const depth =
+                    objectField(options, "depthTexture") ??
+                    refuse(
+                        options.node,
+                        "createSsaoTask requires a depthTexture.",
+                    );
+                if (
+                    pinnedHandleKind(depth.type) === "render-target" &&
+                    !taskTexture(depth)
+                )
+                    refuse(
+                        depth.node,
+                        "createSsaoTask depthTexture as a scene render target is not lowered; pass a geometry renderer task's geometryDepthTexture.",
+                    );
+                renderTextureSlot(depth, "createSsaoTask depthTexture", {
+                    sources: ["geometry-depth"],
+                });
+                const normal = objectField(options, "normalTexture");
+                const attachment =
+                    normal &&
+                    (taskTexture(normal)?.facts.geometryAttachment ??
+                        refuse(
+                            normal.node,
+                            "createSsaoTask normalTexture must be a geometry renderer task's attachment.",
+                        ));
+                if (normal)
+                    renderTextureSlot(normal, "createSsaoTask normalTexture", {
+                        sampling: "color",
+                        sources: ["geometry"],
+                    });
+                if (!objectField(options, "camera"))
+                    refuse(options.node, "createSsaoTask requires a camera.");
+                const manifest = decideSsaoTask(
+                    descriptor,
+                    {
+                        ...(attachment
+                            ? { normal: { attachment, known: true } }
+                            : {}),
+                        temporalOptions: {},
+                    },
+                    sceneManifest.ssaoTasks.length,
+                );
+                sceneManifest.recordSsaoTask(manifest);
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const spelled = spelledTaskDescriptor(at(0), new Set());
+                    return SSAO_CALLS.task(
+                        manifest.taskIndex,
+                        engine,
+                        spelled.texture("depthTexture", "sampled"),
+                        normal
+                            ? spelled.texture("normalTexture", "sampled")
+                            : "std::nullopt",
+                        spelled.camera("camera"),
+                        "std::nullopt",
+                        "std::nullopt",
+                    );
+                });
+                return { kind: "ssao-task", manifest };
+            }
+            case "enableSsaoHalfResolution": {
+                const [task] = args;
+                if (task?.kind !== "ssao-task")
+                    return refuse(
+                        call.node,
+                        `${name} requires a createSsaoTask task.`,
+                    );
+                sceneManifest.recordSsaoEnabler(
+                    "half-resolution",
+                    task.manifest,
+                );
+                return undefined;
+            }
+            case "resetSsaoTemporal":
+                if (args[0]?.kind !== "ssao-temporal")
+                    refuse(
+                        call.node,
+                        "resetSsaoTemporal requires a createSsaoTask task's temporal settings.",
+                    );
+                return undefined;
+            // The pin's plugin appended to the scene's PBR materials so far
+            // and every asset's (`recordScenePbrSsaoPlugin`).
+            case "enablePbrSsao": {
+                if (args[1]?.kind !== "ssao-task")
+                    return refuse(
+                        call.node,
+                        "enablePbrSsao requires a createSsaoTask task.",
+                    );
+                const list = argument(call, 2);
+                if (list)
+                    refuse(
+                        list.node,
+                        "enablePbrSsao's material list is not reached by the IR pipeline yet.",
+                    );
+                const { plugin, binding } = ssaoPbrPlugin((message) =>
+                    refuse(call.node, message),
+                );
+                const id = sceneManifest.pbrPluginId(plugin);
+                recordScenePbrSsaoPlugin(sceneManifest, id);
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return `bbl::ir::promise_void(${SSAO_CALLS.pbr(engine, at(0).cpp, at(1).cpp, "std::nullopt", binding, id)})`;
+                });
+                return undefined;
+            }
+            case "waitForGpuIdle":
+                if (!facts.realm)
+                    refuse(
+                        call.node,
+                        "GPU completion requires a realm-owned engine.",
+                    );
+                return undefined;
             case "createCopyToTextureTask": {
                 const options =
                     argument(call, 0) ??
@@ -5779,7 +5929,9 @@ export function engineReach(
     ): Reached | undefined =>
         owner?.kind === "record"
             ? recordField(owner, name)
-            : owner?.kind === "mesh" && name === "material"
+            : owner?.kind === "ssao-task" && name === "temporal"
+              ? { kind: "ssao-temporal", manifest: owner.manifest }
+              : owner?.kind === "mesh" && name === "material"
               ? meshMaterial(owner.sceneMeshIndex)
               : owner?.kind === "asset" && name === "entities"
                 ? {
@@ -6619,6 +6771,17 @@ export function engineReach(
                 return bound(value.local);
             case "property": {
                 const owner = expression(value.object);
+                // Only an SSAO task publishes temporal settings, which
+                // emission spells off any task (`ssaoTemporalCpp`).
+                if (
+                    value.name === "temporal" &&
+                    engineHandleKind(value.object.type) === "task" &&
+                    owner?.kind !== "ssao-task"
+                )
+                    refuse(
+                        value.node,
+                        "The temporal settings of a task the engine reach does not know as a createSsaoTask task are not reached.",
+                    );
                 reachMemberFeature(value);
                 taskTargetRead(owner, value);
                 if (owner?.kind === "asset" && value.name === "entities")

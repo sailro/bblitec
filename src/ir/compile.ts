@@ -104,6 +104,8 @@ export interface IrCompilation {
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
     readonly postProcessCompositeCount: number;
+    /** The material functions over the tables the reach closed (`materialFunctionsCpp`), as the entry compiler projects them. */
+    readonly materialFunctions: string;
     /** The host page's markup and surface binding (`EngineReach.hostUi`). */
     readonly hostUi: readonly string[];
     /** Whether the engine's surface is a canvas element of its host page. */
@@ -253,6 +255,7 @@ function lowerIr(
         absorbed: reach.absorbed,
         postProcessCompositeCount:
             reach.sceneManifest.postProcessComposites.length,
+        materialFunctions: reach.sceneManifest.materialFunctionsCpp(),
     };
 }
 
@@ -512,6 +515,9 @@ function engineProgram(
                           "}  // namespace bblscene",
                           "",
                       ]
+                    : []),
+                ...(lowered.materialFunctions
+                    ? [lowered.materialFunctions, ""]
                     : []),
             ].join("\n"),
             // A realm application runs its entry as the window realm's

@@ -133,6 +133,7 @@ import type {
     IrLogicalOperator,
 } from "./model.js";
 import { refuse } from "./refusal.js";
+import { ssaoTemporalCpp } from "../compiler/intrinsics/ssao-options.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
 import { holdsOnly, isNullable } from "../compiler/type-facts.js";
 import { hasEffects } from "./effects.js";
@@ -663,6 +664,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return {
                     cpp: `bbl::ir::asset_entities(${options.engine}, ${object.cpp})`,
                     value: true,
+                };
+            // An SSAO task's temporal settings (the reach proved the task one).
+            if (object.handle === "task" && name === "temporal")
+                return {
+                    cpp: ssaoTemporalCpp(object.cpp),
+                    handle: "ssao-temporal",
                 };
             // A bake's clip rows, the pin's plain object (`vat_clips`).
             if (object.handle === "vat-bake" && name === "clips")

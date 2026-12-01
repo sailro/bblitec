@@ -677,7 +677,7 @@ main().catch(console.error);
     );
 });
 
-test("runs an animation frame request on the engine's frame, in a realm program too", () => {
+test("runs an animation frame request on the engine's frame, in a realm program the realm's repaint once the engine is stopped", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, startEngine } from "babylon-lite";
 
@@ -696,7 +696,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /static_cast<double>\(bbl::request_animation_frame\(\(\*(?:stored_engine|l\d+_engine)\), bbl::ir::frame_callback\(/,
+        /\[&\]\(auto& engine, bbl::ir::Value callback\) \{ return engine\.stopped \? bbl::ir::request_animation_frame\(callback\) : static_cast<double>\(bbl::request_animation_frame\(engine, bbl::ir::frame_callback\(callback\)\)\); \}\(\(\*(?:stored_engine|l\d+_engine)\), /,
     );
 });
 
@@ -3754,6 +3754,60 @@ main().catch(console.error);
         /bbl::ir::engine_array\(bbl::handle_at\(\w+\.assets, \w+\)\.meshes\)/,
     );
     assert.match(cpp, /bbl::set_mesh_material\(\w+, \w+, \w+\);/);
+});
+
+test("composes an SSAO task with its enablers as the entry compiler decides it", () => {
+    const compile = (options: string) =>
+        compileIrSource(
+            `import { addTask, createArcRotateCamera, createEngine, createGeometryRendererTask, createSceneContext, createSsaoTask, enablePbrSsao, enableSsaoHalfResolution, GeometryTextureType, onBeforeRender, registerScene, resetSsaoTemporal, startEngine, waitForGpuIdle } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const geometry = createGeometryRendererTask({ name: "g", samples: 1, textureDescriptions: [{ type: GeometryTextureType.VIEW_NORMAL }] }, engine, scene);
+    const ao = createSsaoTask({ depthTexture: geometry.geometryDepthTexture, normalTexture: geometry.geometryViewNormalTexture!, camera, radius: 0.3, quality: "medium"${options} }, engine, scene);
+    const temporal = ao.temporal;
+    enableSsaoHalfResolution(ao);
+    await enablePbrSsao(scene, ao);
+    addTask(scene, geometry);
+    addTask(scene, ao);
+    let frames = 0;
+    onBeforeRender(scene, () => {
+        if (++frames === 16) resetSsaoTemporal(temporal);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+    await waitForGpuIdle(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+            { fileName: "ssao.ts" },
+        );
+    const { cpp, manifest } = compile("");
+    assert.match(
+        cpp,
+        /bbl::upstream::create_ssao_task_0\(\(\*\w+\), bbl::geometry_task_depth_texture\(\w+\), bbl::geometry_task_texture\(\w+, bbl::GeometryTextureType::view_normal\), \w+, std::nullopt, std::nullopt\)/,
+    );
+    assert.match(cpp, /bbl::enable_ssao_half_resolution\(/);
+    assert.match(cpp, /co_await bbl::ir::awaited\(bbl::ir::promise_void\(bbl::enable_pbr_ssao\(/);
+    assert.match(
+        cpp,
+        /bbl::upstream::reset_ssao_temporal\(bbl::ssao_record\(\(\*stored_engine\), bbl::ir::unbox_engine<bbl::SsaoTemporalRef>\(/,
+    );
+    assert.match(cpp, /bbl::pal::submitted_gpu_work\(\(\*\w+\)\.offscreen_run\)/);
+    assert.match(cpp, /inline std::uint8_t pbr_plugin_signature_append\(/);
+    const [task] = manifest.ssaoTasks;
+    assert.equal(task?.normalAttachment, "VIEW_NORMAL");
+    assert.equal(task?.halfResolution, true);
+    assert.equal(task?.options.radius, 0.3);
+    assert.ok(manifest.features.includes("renderer:ssao"));
+    assert.throws(
+        () => compile(", temporal: false"),
+        /createSsaoTask's temporal options are not reached by the IR pipeline yet/,
+    );
 });
 
 test("bakes a skinned mesh a node walk finds into a VAT and plays it through its handle", () => {

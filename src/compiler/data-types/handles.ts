@@ -290,6 +290,16 @@ const resourceValues = {
     // `attachVat`'s playback handle: it names the mesh whose VAT record its
     // methods write.
     "vat-handle": { cppType: "bbl::VatHandle", pinnedType: "VatHandle" },
+    // An SSAO task's settings records (`task.temporal`, the enablers'),
+    // each a reference naming its task.
+    "ssao-temporal": {
+        cppType: "bbl::SsaoTemporalRef",
+        pinnedType: "SsaoTemporalSettings",
+    },
+    "ssao-half-resolution": {
+        cppType: "bbl::SsaoHalfResolutionRef",
+        pinnedType: "SsaoHalfResolutionSettings",
+    },
     "sprite-renderer": {
         cppType: "bbl::SpriteRendererHandle",
         pinnedType: "SpriteRenderer",
