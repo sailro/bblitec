@@ -3313,6 +3313,79 @@ main().catch(console.error);
     );
 });
 
+test("parents meshes under a node a bounding-box gizmo binds, and defers the camera to gizmo interaction", () => {
+    const source = (
+        deferrals: string,
+        parent = "root",
+    ) => `import { attachBoundingBoxGizmoToNode, attachControl, attachScaleGizmoToNode, createArcRotateCamera, createBoundingBoxGizmo, createBox, createEngine, createScaleGizmo, createSceneContext, createTransformNode, createUtilityLayer, isGizmoDragging, isGizmoInteracting, registerScene, registerUtilityLayer, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const { rt, rst } = scene.defaultRenderTask!.config;
+    const camera = createArcRotateCamera(0, 1, 10, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    attachControl(camera, canvas, scene, ${deferrals});
+    const root = createTransformNode("root", 0, 1, 0, 0, 0, 0, 1);
+    const cube = createBox(engine, 1);
+    cube.parent = ${parent};
+    await registerScene(scene);
+    const layer = createUtilityLayer(scene, { rt, rst });
+    attachBoundingBoxGizmoToNode(createBoundingBoxGizmo(engine, layer, { color: [1, 1, 0.4] }), root);
+    attachScaleGizmoToNode(createScaleGizmo(engine, layer), cube);
+    await registerUtilityLayer(layer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source(
+            "{ shouldHandlePointerDown: () => !isGizmoInteracting(canvas), isExternalDragActive: () => isGizmoDragging(canvas) }",
+        ),
+        { fileName: "bounding-box.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::attach_control\(\w+, \w+, \w+, bbl::CameraControlOptions\{\[predicate = bbl::ir::predicate_callback\(.+\)\]\(const bbl::PlatformMouseEvent&\) \{ return static_cast<bool>\(predicate\(\)\); \}, bbl::ir::predicate_callback\(.+\), \{\}\}\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::pointer_drag_state\(\(\*stored_engine\)\.canvas_pointer_dispatcher\.lock\(\), 2u\)/,
+    );
+    assert.match(cpp, /bbl::set_mesh_transform_parent\(\w+, \w+, \w+\);/);
+    assert.match(
+        cpp,
+        /bbl::attach_bounding_box_gizmo_to_node\(\w+, bbl::create_bounding_box_gizmo\(\w+, \w+, std::optional<bbl::Vec3d>\{bbl::Vec3d\{1\.0, 1\.0, 0\.4\}\}, std::optional<double>\{\}, std::optional<double>\{\}, std::optional<double>\{\}\), \w+\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::attach_composite_gizmo_to_node\(\w+, bbl::create_scale_gizmo\(\w+, \w+, std::optional<double>\{\}\), \w+\)/,
+    );
+    const features = new Set<string>(manifest.features);
+    for (const feature of [
+        "gizmo:bounding-box",
+        "gizmo:scale",
+        "mesh:polyhedron",
+        "mesh:transform-node",
+    ])
+        assert.ok(features.has(feature), feature);
+    // A null parent unlinks; a predicate reading its event refuses by name.
+    assert.match(
+        compileIrSource(source("{}", "null"), { fileName: "unparent.ts" }).cpp,
+        /bbl::set_mesh_transform_parent\(\w+, \w+, bbl::TransformNodeHandle\{\}\);/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "{ shouldHandlePointerDown: (event) => event.button === 0 }",
+                ),
+                { fileName: "deferral-event.ts" },
+            ),
+        /attachControl's shouldHandlePointerDown declares a parameter/,
+    );
+});
+
 test("runs a frame yield as the entry compiler does: none before the loop, a frame's continuation after it", () => {
     const source = (
         wait: string,
@@ -3799,7 +3872,10 @@ main().catch(console.error);
 });
 
 test("spells a glTF container's entities as its root alone, whose scene nodes the engine reads, and refuses a document with punctual lights", () => {
-    const source = (helper: string, use: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createStandardMaterial, loadGltf, loadTexture2D, registerScene, setPbrUnlit, startEngine } from "babylon-lite";
+    const source = (
+        helper: string,
+        use: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createStandardMaterial, loadGltf, loadTexture2D, registerScene, setPbrUnlit, startEngine } from "babylon-lite";
 import type { AssetContainer, Mesh, PbrMaterialProps, SceneNode } from "babylon-lite";
 function visit(node: unknown, out: Mesh[]): void {
     const n = node as { _gpu?: unknown; children?: unknown[] };
@@ -3902,9 +3978,7 @@ main().catch(console.error);
         /bbl::set_pbr_texture\(\w+, [^;]*, bbl::MaterialTextureSlot::bent_normal, bbl::StoredTexture\{\w+\}\);/,
     );
     assert.equal(walked.manifest.meshWalks?.length, 1);
-    const asset = walked.manifest.assets?.find(
-        (each) => each.kind === "gltf",
-    );
+    const asset = walked.manifest.assets?.find((each) => each.kind === "gltf");
     assert.deepEqual(asset?.meshWalks, [0]);
     assert.deepEqual(asset?.sceneUnlit, { tint: [0.5, 0.5, 0.5] });
     // A list the program may change past the fill knows no mesh.
@@ -3944,7 +4018,6 @@ main().catch(console.error);
                 "Reading container.entities as a list needs a glTF document without punctual lights: a loader that appends them has entities that are not scene nodes.",
     );
 });
-
 
 test("refuses a right-handed program's container entities as scene nodes, whose native root edit starts left-handed", () => {
     const source = `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
@@ -7148,7 +7221,10 @@ await startEngine(engine);
 `,
         { fileName: "skeleton.ts" },
     );
-    assert.match(cpp, /bbl::create_scene_skeleton\(.*bbl::ir::typed_array<std::uint16_t>\(/);
+    assert.match(
+        cpp,
+        /bbl::create_scene_skeleton\(.*bbl::ir::typed_array<std::uint16_t>\(/,
+    );
     assert.match(cpp, /bbl::attach_scene_skeleton\(/);
     assert.match(cpp, /bbl::update_scene_skeleton_bone_matrices\(/);
     assert.match(cpp, /\.has_vertex_alpha = true;/);
@@ -7174,5 +7250,8 @@ await startEngine(engine);
 `,
         { fileName: "triangles.ts" },
     );
-    assert.equal(cpp.split("bbl::create_retained_mesh_from_data(").length - 1, 1);
+    assert.equal(
+        cpp.split("bbl::create_retained_mesh_from_data(").length - 1,
+        1,
+    );
 });

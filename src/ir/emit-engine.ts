@@ -98,6 +98,7 @@ import {
     SPLAT_DATA_UPDATE,
     GPU_ERROR_LISTENER,
     LIGHT_PARENT_KINDS,
+    PARENT_STORE,
     lightParentCpp,
     animationGroupMaskCpp,
     propertyGroupCurrentTimeCpp,
@@ -488,6 +489,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const spelled = operation.parameters.map((parameter, index) => {
                 const operand = args[index];
                 if (!operand || parameter.kind === "absorbed") return undefined;
+                // Each member's function value, a predicate the runtime
+                // calls later (the reach walked each, `reachPredicates`).
+                if (parameter.kind === "predicate-bag")
+                    return parameter.spell(
+                        parameter.members.map((member) => {
+                            const value = operand.field?.(member);
+                            if (!value) return undefined;
+                            const callback = callbackFunction(value.expression);
+                            if (!callback || !options.callbacks.has(callback))
+                                refuse(
+                                    value.expression.node,
+                                    `${name}'s ${member} is not a callback the engine reach walked.`,
+                                );
+                            return `bbl::ir::predicate_callback(${value.cpp})`;
+                        }),
+                    );
                 if (
                     parameter.kind === "frame-callback" ||
                     parameter.kind === "callback" ||
@@ -925,6 +942,32 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                                 "A light's parent other than a mesh, a transform node, an imported root or null is not spelled.",
                             ),
                 );
+            // A mesh's or a transform node's parent (the reach reached
+            // `PARENT_STORE.features`).
+            if (
+                (object.handle === "mesh" ||
+                    object.handle === "transform-node") &&
+                name === "parent" &&
+                operator === undefined
+            ) {
+                const child = object.handle;
+                const kind =
+                    generationValue(value.expression) === null
+                        ? undefined
+                        : (PARENT_STORE.takes(child).find(
+                              (taken) => taken === value.handle,
+                          ) ??
+                          refuse(
+                              node,
+                              `A ${child === "mesh" ? "mesh's parent other than a mesh, a transform node, a light" : "transform node's parent other than a transform node"} or null is not spelled.`,
+                          ));
+                return PARENT_STORE.cpp(
+                    options.engine,
+                    child,
+                    object.cpp,
+                    kind && { kind, cpp: value.cpp },
+                );
+            }
             // A mesh's or a splat cloud's name, its record's.
             if (
                 (object.handle === "mesh" || object.handle === "splat-mesh") &&
@@ -1072,7 +1115,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                     object.cpp,
                     side,
-                    spellArgument({ kind: "vec3", precision: "float" }, value, name),
+                    spellArgument(
+                        { kind: "vec3", precision: "float" },
+                        value,
+                        name,
+                    ),
                 ).join(" ");
             }
             const location =
@@ -1132,7 +1179,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A tracked material's PBR layer field, its record's float,
             // which the material's UBO writer reads.
             const layer = options.storeSpellings.get(node);
-            if (object.handle === "material" && layer?.kind === "tracked-layer-field") {
+            if (
+                object.handle === "material" &&
+                layer?.kind === "tracked-layer-field"
+            ) {
                 if (operator !== undefined)
                     return refuse(
                         node,
@@ -1456,27 +1506,27 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             object.handle === "gpu-device" && method === "addEventListener"
                 ? gpuErrorListenerCpp(object, args, node)
                 : object.handle === "task" &&
-            method === "updateUniforms" &&
-            args.length === 0
-                ? postProcessUniformsUpdateCpp(options.engine, object.cpp)
-                : // A splat cloud's rows, replaced by a buffer's (the reach
-                  // reached its feature).
-                  object.handle === "splat-mesh" &&
-                    method === "updateData" &&
-                    args.length === 1
-                  ? `${SPLAT_DATA_UPDATE.spell(
-                        options.engine,
-                        object.cpp,
-                        args[0]!.arrayBuffer?.("updateData") ??
-                            refuse(
-                                node,
-                                "A splat cloud's updateData of a buffer not held as a value is not spelled.",
-                            ),
-                    )};`
-                  : refuse(
-                        node,
-                        `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
-                    ),
+                    method === "updateUniforms" &&
+                    args.length === 0
+                  ? postProcessUniformsUpdateCpp(options.engine, object.cpp)
+                  : // A splat cloud's rows, replaced by a buffer's (the reach
+                    // reached its feature).
+                    object.handle === "splat-mesh" &&
+                      method === "updateData" &&
+                      args.length === 1
+                    ? `${SPLAT_DATA_UPDATE.spell(
+                          options.engine,
+                          object.cpp,
+                          args[0]!.arrayBuffer?.("updateData") ??
+                              refuse(
+                                  node,
+                                  "A splat cloud's updateData of a buffer not held as a value is not spelled.",
+                              ),
+                      )};`
+                    : refuse(
+                          node,
+                          `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
+                      ),
     };
 }
 
@@ -1664,6 +1714,7 @@ function spellArgument(
         case "frame-callback":
         case "callback":
         case "event-callback":
+        case "predicate-bag":
             return refuse(
                 node,
                 `${operation}'s argument is spelled by its call alone.`,

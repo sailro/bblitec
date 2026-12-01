@@ -62,6 +62,7 @@ import type {
 type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
 import {
     engineOperation,
+    type EngineArgument,
     type EngineOperation,
     nodeMaterialCreation,
     type PreparedCall,
@@ -127,6 +128,7 @@ import {
     animationFadeTargetCpp,
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
+    PARENT_STORE,
     SCENE_SKELETON,
     rectAreaLightingCpp,
     rectAreaLtcTables,
@@ -2253,18 +2255,28 @@ export function engineReach(
                         "A glTF container whose cameras the program enables is not reached yet.",
                     );
                 const { value, url } = knownString(call, 1, name);
-                const { asset, assetContainer } = readingAsset(call.node, () => {
-                    if (!isFetchedGltfData(value))
-                        return registerGltfContainer(gltf, call.node, url);
-                    // A packaged fetch's bytes: the file, parsed as raw
-                    // data with no base URL, as the entry compiler's
-                    // `fetchedGltfSource`.
-                    const source = resolveBundledAsset(url, fileName, options);
-                    const external = rawGltfExternalResource(source, fileName);
-                    if (external !== undefined)
-                        refuse(value.node, rawGltfDataRefusal(external));
-                    return registerGltfContainer(gltf, call.node, source);
-                });
+                const { asset, assetContainer } = readingAsset(
+                    call.node,
+                    () => {
+                        if (!isFetchedGltfData(value))
+                            return registerGltfContainer(gltf, call.node, url);
+                        // A packaged fetch's bytes: the file, parsed as raw
+                        // data with no base URL, as the entry compiler's
+                        // `fetchedGltfSource`.
+                        const source = resolveBundledAsset(
+                            url,
+                            fileName,
+                            options,
+                        );
+                        const external = rawGltfExternalResource(
+                            source,
+                            fileName,
+                        );
+                        if (external !== undefined)
+                            refuse(value.node, rawGltfDataRefusal(external));
+                        return registerGltfContainer(gltf, call.node, source);
+                    },
+                );
                 prepared.set(value, assetPathCpp(asset.output));
                 return {
                     kind: "asset",
@@ -5031,7 +5043,10 @@ export function engineReach(
                 ts.isBinaryExpression(node) &&
                     runsForEveryRenderable(node, walk),
             );
-            storeSpellings.set(node, { kind: "pbr-texture", slot: slotProp.slot });
+            storeSpellings.set(node, {
+                kind: "pbr-texture",
+                slot: slotProp.slot,
+            });
             return;
         }
         if (owner?.kind === "scene" && name === "camera") {
@@ -5532,6 +5547,10 @@ export function engineReach(
             engineHandleKind(value.target.object.type) === "mesh"
                 ? meshRecordField(value.target.name)
                 : undefined;
+        const childKind =
+            value.kind === "assign" && value.target.kind === "property"
+                ? engineHandleKind(value.target.object.type)
+                : undefined;
         if (value.kind === "property") {
             const owner = engineHandleKind(value.object.type);
             const helper =
@@ -5563,7 +5582,22 @@ export function engineReach(
             engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
-        else if (meshField?.feature)
+        else if (
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            value.target.name === "parent" &&
+            (childKind === "mesh" || childKind === "transform-node")
+        ) {
+            // A mesh's or a transform node's parent (`PARENT_STORE`): what
+            // emission spells takes the parent's kind, null aside.
+            const parent = engineHandleKind(value.value.type);
+            const kind = PARENT_STORE.takes(childKind).find(
+                (taken) => taken === parent,
+            );
+            if (kind || generationValue(value.value) === null)
+                for (const feature of PARENT_STORE.features(kind))
+                    reachFeature(feature, value.node);
+        } else if (meshField?.feature)
             reachFeature(meshField.feature, value.node);
         else if (
             value.kind === "assign" &&
@@ -5830,7 +5864,10 @@ export function engineReach(
      */
     const walkFilledElementOf = (object: IrExpression): Reached | undefined => {
         const read = unview(object);
-        if (read.kind !== "local" || !ts.isVariableDeclaration(read.local.declaration))
+        if (
+            read.kind !== "local" ||
+            !ts.isVariableDeclaration(read.local.declaration)
+        )
             return undefined;
         const element = arrayElementType(checker, read.local.type);
         if (!element || pinnedHandleKind(element) !== "mesh") return undefined;
@@ -5884,9 +5921,7 @@ export function engineReach(
         return { kind: "runtime-meshes", walk };
     };
     /** The `for...of` statement each loop local is the binding of. */
-    let forOfLoops:
-        | Map<IrLocal, IrStatement & { kind: "for-of" }>
-        | undefined;
+    let forOfLoops: Map<IrLocal, IrStatement & { kind: "for-of" }> | undefined;
     /** The `for...of` locals run order walks once, on one path (`statement`). */
     const definiteLoops = new Set<IrLocal>();
     /**
@@ -6073,8 +6108,7 @@ export function engineReach(
         owner: Reached & { kind: "asset" },
         read: IrExpression,
     ): void => {
-        if (!owner.asset)
-            refuse(read.node, ENTITIES_LIST_REFUSALS.container);
+        if (!owner.asset) refuse(read.node, ENTITIES_LIST_REFUSALS.container);
         if (gltfEntitiesSoleRoot(gltf, read.node, owner.asset) !== true)
             refuse(read.node, ENTITIES_LIST_REFUSALS.lights);
         // The native loader's root edit starts as the left-handed pin's
@@ -6122,14 +6156,22 @@ export function engineReach(
             declared.declarationList.declarations.length === 1
                 ? declared.declarationList.declarations[0]!
                 : undefined;
-        if (list && recursiveMeshFlattenFill(list, checker, fail)?.entities === read.node)
+        if (
+            list &&
+            recursiveMeshFlattenFill(list, checker, fail)?.entities ===
+                read.node
+        )
             return true;
         if (!heldEntities) {
             const held = new Set<IrExpression>();
-            const entitiesOf = (value: IrExpression): IrExpression | undefined => {
+            const entitiesOf = (
+                value: IrExpression,
+            ): IrExpression | undefined => {
                 const element = unview(value);
                 const list =
-                    element.kind === "element" ? unview(element.object) : undefined;
+                    element.kind === "element"
+                        ? unview(element.object)
+                        : undefined;
                 return list?.kind === "property" && list.name === "entities"
                     ? list
                     : undefined;
@@ -6140,7 +6182,8 @@ export function engineReach(
                 let added = 0;
                 for (const fn of program.functions)
                     walkFunction(fn, (each) => {
-                        if (each.kind === "local" && each.local === local) reads++;
+                        if (each.kind === "local" && each.local === local)
+                            reads++;
                         const entity = argument(each, 1);
                         const read = entity && unview(entity);
                         if (
@@ -6169,7 +6212,9 @@ export function engineReach(
                     },
                     (each) => {
                         const list =
-                            each.kind === "for-of" ? unview(each.iterable) : undefined;
+                            each.kind === "for-of"
+                                ? unview(each.iterable)
+                                : undefined;
                         if (
                             each.kind === "for-of" &&
                             list?.kind === "property" &&
@@ -6199,8 +6244,7 @@ export function engineReach(
                 ? passedArguments(read.local)
                 : undefined;
         const owners = (passed ?? []).map(runtimeValue);
-        return passed?.length &&
-            owners.every((each) => each?.kind === "asset")
+        return passed?.length && owners.every((each) => each?.kind === "asset")
             ? owners.filter(
                   (each): each is Reached & { kind: "asset" } =>
                       each?.kind === "asset",
@@ -6210,7 +6254,10 @@ export function engineReach(
     /** What the reach knows of an element of what it reached, at a run-time index. */
     const elementOf = (owner: Reached | undefined): Reached | undefined =>
         owner?.kind === "runtime-meshes"
-            ? { kind: "runtime-mesh", ...(owner.walk ? { walk: owner.walk } : {}) }
+            ? {
+                  kind: "runtime-mesh",
+                  ...(owner.walk ? { walk: owner.walk } : {}),
+              }
             : owner?.kind === "asset-entities"
               ? { ...owner, kind: "asset-entity" }
               : undefined;
@@ -7229,6 +7276,11 @@ export function engineReach(
         operation: EngineOperation,
     ): void => {
         for (const [index, parameter] of operation.parameters.entries()) {
+            if (parameter.kind === "predicate-bag") {
+                const bag = argument(call, index);
+                if (bag) reachPredicates(name, bag, parameter);
+                continue;
+            }
             if (
                 parameter.kind !== "frame-callback" &&
                 parameter.kind !== "callback" &&
@@ -7241,6 +7293,40 @@ export function engineReach(
                 refuse(
                     callback?.node ?? call.node,
                     `${name}'s callback is reached as a function literal or a local declared with one only.`,
+                );
+            callbacks.add(fn);
+            reachUnorderedFunction(fn);
+        }
+    };
+    /**
+     * An options bag of predicates (`predicate-bag`): an object literal of
+     * its members, each a callback of no parameter, walked as
+     * `reachCallbacks` walks one.
+     */
+    const reachPredicates = (
+        name: string,
+        bag: IrExpression,
+        parameter: EngineArgument & { kind: "predicate-bag" },
+    ): void => {
+        const fields =
+            objectFields(bag) ??
+            refuse(
+                bag.node,
+                `${name}'s options are reached as an object literal only.`,
+            );
+        for (const [member, value] of fields) {
+            if (!parameter.members.includes(member))
+                refuse(value.node, parameter.refusal);
+            const fn =
+                callbackFunction(value) ??
+                refuse(
+                    value.node,
+                    `${name}'s ${member} is reached as a function literal or a local declared with one only.`,
+                );
+            if (fn.parameters.length > 0)
+                refuse(
+                    value.node,
+                    `${name}'s ${member} declares a parameter: a predicate reading the event it is called with is not spelled yet.`,
                 );
             callbacks.add(fn);
             reachUnorderedFunction(fn);
@@ -9468,7 +9554,9 @@ function createdPbrMaterialCpp(
         runTime.bindings.length === 0
             ? []
             : (props.names ??
-              props.fail("createPbrMaterial's props are not an object literal here."));
+              props.fail(
+                  "createPbrMaterial's props are not an object literal here.",
+              ));
     const bindings = names.flatMap((name) =>
         runTime.bindings
             .filter((binding) => binding.field === name)

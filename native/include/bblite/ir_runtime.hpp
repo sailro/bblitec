@@ -1209,6 +1209,18 @@ template <typename... Args> struct ProgramCallback {
     return js::Callback<void()>(ProgramCallback<>{std::move(function)});
 }
 
+/** A program's predicate the engine calls back with no argument: its result, ToBoolean. */
+struct ProgramPredicate {
+    Value function;
+    bool operator()() const { return truthy(call(function, Value(), Array<Value>{})); }
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
+};
+
+/** A predicate the engine calls later with no argument (a camera deferral's). */
+[[nodiscard]] inline js::Callback<bool()> predicate_callback(Value function) {
+    return js::Callback<bool()>(ProgramPredicate{std::move(function)});
+}
+
 /**
  * An event callback (`onPhysicsCollision`'s): called with each native event
  * record, which `convert` makes the value the program's function takes.

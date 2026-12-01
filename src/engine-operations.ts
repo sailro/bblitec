@@ -15,11 +15,20 @@ import {
 } from "./compiler/data-types/handles.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
 import {
+    BOUNDING_BOX_GIZMO,
+    canvasPointerDispatcherCpp,
+    COMPOSITE_GIZMO_CPP,
+    COMPOSITE_GIZMOS,
+    compositeGizmoFeatures,
+    compositeGizmoOptionsRefusal,
+    GIZMO_POINTER_QUERIES,
+    gizmoPointerStateCpp,
     EDIT_GIZMOS,
     editGizmoAttachCpp,
     editGizmoCpp,
     editGizmoFeatures,
     type EditGizmoShape,
+    type GizmoOption,
     gizmoOptionCpp,
     UTILITY_LAYER_FEATURES,
     utilityLayerCpp,
@@ -391,6 +400,45 @@ export const SET_PARENT = {
     },
 } as const;
 
+/** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
+export type ParentStoreKind = "mesh" | "transform-node" | "light";
+
+/**
+ * `child.parent = node` on a mesh or a transform node, as both pipelines
+ * spell it: `IParentable.parent`, the link alone. Upstream the write
+ * leaves `children` alone (the traversal list is pushed separately) and
+ * the world composes through the link lazily. A mesh takes a mesh, a
+ * transform node, a light (whose world its record composes live) or null;
+ * a transform node a transform node or null (`parent` undefined for null).
+ */
+export const PARENT_STORE = {
+    /** The features a store of a parent of `kind` (undefined for null) reaches, in order. */
+    features: (kind: ParentStoreKind | undefined): readonly Feature[] =>
+        kind === undefined
+            ? ["mesh:transform-node"]
+            : kind === "mesh"
+              ? ["mesh:parenting"]
+              : kind === "light"
+                ? ["light:hierarchy", "mesh:parenting"]
+                : [],
+    /** The parent kinds a child of `child`'s kind takes. */
+    takes: (child: "mesh" | "transform-node"): readonly ParentStoreKind[] =>
+        child === "mesh"
+            ? ["mesh", "transform-node", "light"]
+            : ["transform-node"],
+    cpp: (
+        engine: string,
+        child: "mesh" | "transform-node",
+        childCpp: string,
+        parent:
+            | { readonly kind: ParentStoreKind; readonly cpp: string }
+            | undefined,
+    ): string =>
+        parent?.kind === "light"
+            ? `bbl::set_mesh_light_parent(${engine}, ${childCpp}, ${parent.cpp});`
+            : `bbl::${child === "mesh" ? "set_mesh_transform_parent" : "set_transform_node_parent"}(${engine}, ${childCpp}, ${parent?.cpp ?? `${engineObjectCppType("transform-node")}{}`});`,
+} as const;
+
 /**
  * `createMorphTargets`' one target and initial weight, and the
  * `mesh.morphTargets` store attaching it, over the native
@@ -675,6 +723,21 @@ export type EngineArgument =
     | { readonly kind: "frame-callback" }
     /** A function the runtime calls once, later, with no arguments (`() => void`): a scene's disposal. */
     | { readonly kind: "callback" }
+    /**
+     * An options bag of predicates the runtime calls later with no
+     * argument: each of `members` a function or absent, which `spell` takes
+     * in `members` order as the native predicate
+     * (`bbl::ir::predicate_callback`), an absent one undefined.
+     */
+    | {
+          readonly kind: "predicate-bag";
+          readonly members: readonly string[];
+          /** An options bag naming another member refuses with this. */
+          readonly refusal: string;
+          readonly spell: (
+              predicates: readonly (string | undefined)[],
+          ) => string;
+      }
     /**
      * A function the runtime calls with each native event record of type
      * `event`, which `value` spells as the program's value
@@ -1073,11 +1136,44 @@ export function defaultOptionFields<Fields extends readonly string[]>(
 /** `createDirectionalLight`'s and the other positional lights' default intensity. */
 export const LIGHT_INTENSITY_DEFAULT = "1.0f";
 
-/** The camera control options `attachControl` passes: none of the deferrals set. */
+/**
+ * `attachControl`'s camera-deferral callbacks (the pinned
+ * `AttachControlOptions`) in the native `bbl::CameraControlOptions` member
+ * order: each one's name and native member. The pin calls
+ * `shouldHandlePointerDown` with the press's PointerEvent
+ * (`onPointerDown`), the other two with nothing.
+ */
+export const CAMERA_DEFERRALS = [
+    {
+        name: "shouldHandlePointerDown",
+        member: "should_handle_pointer_down",
+        takesEvent: true,
+    },
+    {
+        name: "isExternalDragActive",
+        member: "external_drag_active",
+        takesEvent: false,
+    },
+    {
+        name: "isExternalPickPending",
+        member: "external_pick_pending",
+        takesEvent: false,
+    },
+] as const;
+
+/** A predicate of no argument as a deferral the runtime calls with the press's event (`CAMERA_DEFERRALS`' `takesEvent`), which it ignores. */
+export function pointerPredicateCpp(predicate: string): string {
+    return `[predicate = ${predicate}](const bbl::PlatformMouseEvent&) { return static_cast<bool>(predicate()); }`;
+}
+
+/** An options bag naming a member `CAMERA_DEFERRALS` lacks refuses with this. */
+export const CAMERA_DEFERRAL_REFUSAL = "Unsupported camera-deferral option.";
+
+/** The camera control options `attachControl` passes: each deferral in `CAMERA_DEFERRALS` order, an absent one unset. */
 export function cameraControlOptionsCpp(
-    deferrals: readonly [string, string, string] = ["{}", "{}", "{}"],
+    deferrals: readonly (string | undefined)[] = [],
 ): string {
-    return `bbl::CameraControlOptions{${deferrals.join(", ")}}`;
+    return `bbl::CameraControlOptions{${CAMERA_DEFERRALS.map((_, index) => deferrals[index] ?? "{}").join(", ")}}`;
 }
 
 /** `attachControl(camera, canvas, scene)`: the camera's pointer and keyboard controls. */
@@ -2411,22 +2507,149 @@ function editGizmoArgumentsFromBag(
         );
     return [
         vec3dFromField(axis, `${shape.factory}'s ${shape.axis}`),
-        ...shape.options.map((option) => {
-            const value = options.field?.(option.name);
-            const what = `${shape.factory}'s ${option.name}`;
-            return gizmoOptionCpp(
-                option,
-                value &&
-                    (option.name === "color"
-                        ? vec3dFromField(value, what)
-                        : option.kind === "number"
-                          ? (value.number?.() ??
-                            value.fail(`${what} is a number here.`))
-                          : (value.boolean?.() ??
-                            value.fail(`${what} is a boolean here.`))),
-            );
-        }),
+        ...gizmoOptionsFromBag(shape.factory, shape.options, options),
     ];
+}
+
+/** A gizmo's optional members as its native factory takes them (`gizmoOptionCpp`), from its options bag, if passed. */
+function gizmoOptionsFromBag(
+    factory: string,
+    members: readonly GizmoOption[],
+    options: SpelledField | undefined,
+): string[] {
+    return members.map((option) => {
+        const value = options?.field?.(option.name);
+        const what = `${factory}'s ${option.name}`;
+        return gizmoOptionCpp(
+            option,
+            value &&
+                (option.name === "color"
+                    ? vec3dFromField(value, what)
+                    : option.kind === "number"
+                      ? (value.number?.() ??
+                        value.fail(`${what} is a number here.`))
+                      : (value.boolean?.() ??
+                        value.fail(`${what} is a boolean here.`))),
+        );
+    });
+}
+
+/** Each composite gizmo's factory, attach, coordinate mode and disposal, as rows (`COMPOSITE_GIZMOS`). */
+function compositeGizmoOperations(): Record<string, EngineOperation> {
+    return Object.fromEntries(
+        COMPOSITE_GIZMOS.flatMap((shape): [string, EngineOperation][] => {
+            const defaults = (): string =>
+                gizmoOptionsFromBag(
+                    shape.factory,
+                    shape.options,
+                    undefined,
+                ).join(", ");
+            return [
+                [
+                    shape.factory,
+                    {
+                        ordered: true,
+                        features: compositeGizmoFeatures(shape),
+                        parameters: [
+                            handle("engine"),
+                            handle("utility-layer"),
+                            {
+                                kind: "bag",
+                                spell: (options) => {
+                                    for (const name of options.names ?? [])
+                                        if (
+                                            !shape.options.some(
+                                                (option) =>
+                                                    option.name === name,
+                                            )
+                                        )
+                                            options.fail(
+                                                compositeGizmoOptionsRefusal(
+                                                    shape,
+                                                ),
+                                            );
+                                    return gizmoOptionsFromBag(
+                                        shape.factory,
+                                        shape.options,
+                                        options,
+                                    ).join(", ");
+                                },
+                            },
+                        ],
+                        required: 2,
+                        spell: (_engine, [engine, layer, options]) =>
+                            COMPOSITE_GIZMO_CPP.factory(
+                                shape,
+                                engine ?? "",
+                                layer ?? "",
+                                [options ?? defaults()],
+                            ),
+                        result: shape.kind,
+                        synchronous: true,
+                    },
+                ],
+                [
+                    shape.attach,
+                    {
+                        ordered: true,
+                        features: [],
+                        parameters: [handle(shape.kind), handle("mesh")],
+                        required: 2,
+                        spell: (engine, [gizmo, node]) =>
+                            COMPOSITE_GIZMO_CPP.attach(
+                                engine,
+                                gizmo ?? "",
+                                node ?? "",
+                            ),
+                        synchronous: true,
+                    },
+                ],
+                [
+                    shape.setLocal,
+                    {
+                        features: [],
+                        parameters: [
+                            handle(shape.kind),
+                            {
+                                kind: "bag",
+                                spell: (flag) =>
+                                    spelledBoolean(
+                                        flag,
+                                        `${shape.setLocal}'s flag`,
+                                    ),
+                            },
+                        ],
+                        required: 2,
+                        spell: (engine, [gizmo, useLocal]) =>
+                            COMPOSITE_GIZMO_CPP.setLocal(
+                                engine,
+                                gizmo ?? "",
+                                useLocal ?? "",
+                            ),
+                        synchronous: true,
+                    },
+                ],
+                [
+                    shape.dispose,
+                    {
+                        features: [],
+                        parameters: [
+                            handle(shape.kind),
+                            handle("utility-layer"),
+                        ],
+                        required: 2,
+                        spell: (engine, [gizmo, layer]) =>
+                            COMPOSITE_GIZMO_CPP.dispose(
+                                engine,
+                                gizmo ?? "",
+                                layer ?? "",
+                            ),
+                        synchronous: true,
+                    },
+                ],
+            ];
+        }),
+    );
 }
 
 /** Each editing widget's factory and attach call, as rows (`EDIT_GIZMOS`). */
@@ -2826,6 +3049,53 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: false,
     },
     ...editGizmoOperations(),
+    ...compositeGizmoOperations(),
+    createBoundingBoxGizmo: {
+        ordered: true,
+        features: BOUNDING_BOX_GIZMO.features,
+        parameters: [
+            handle("engine"),
+            handle("utility-layer"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    const names = BOUNDING_BOX_GIZMO.options.map(
+                        ({ name }) => name,
+                    );
+                    for (const name of options.names ?? [])
+                        if (!names.some((member) => member === name))
+                            options.fail(BOUNDING_BOX_GIZMO.optionsRefusal);
+                    return gizmoOptionsFromBag(
+                        BOUNDING_BOX_GIZMO.factory,
+                        BOUNDING_BOX_GIZMO.options,
+                        options,
+                    ).join(", ");
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [engine, layer, options]) =>
+            BOUNDING_BOX_GIZMO.cpp(engine ?? "", layer ?? "", [
+                options ??
+                    gizmoOptionsFromBag(
+                        BOUNDING_BOX_GIZMO.factory,
+                        BOUNDING_BOX_GIZMO.options,
+                        undefined,
+                    ).join(", "),
+            ]),
+        result: "bounding-box-gizmo",
+        synchronous: true,
+    },
+    /** Its node a transform node, as the entry compiler's `compileBoundingBoxAttach` requires. */
+    attachBoundingBoxGizmoToNode: {
+        ordered: true,
+        features: [],
+        parameters: [handle("bounding-box-gizmo"), handle("transform-node")],
+        required: 2,
+        spell: (engine, [gizmo, node]) =>
+            BOUNDING_BOX_GIZMO.attachCpp(engine, gizmo ?? "", node ?? ""),
+        synchronous: true,
+    },
     /** A layer of gizmos over a scene, drawing into its targets as an overlay does. */
     createUtilityLayer: {
         ordered: true,
@@ -2882,12 +3152,44 @@ export const ENGINE_OPERATIONS = operations({
     },
     attachControl: {
         features: [],
-        parameters: [handle("camera"), { kind: "surface" }, handle("scene")],
+        parameters: [
+            handle("camera"),
+            { kind: "surface" },
+            handle("scene"),
+            {
+                kind: "predicate-bag",
+                members: CAMERA_DEFERRALS.map(({ name }) => name),
+                refusal: CAMERA_DEFERRAL_REFUSAL,
+                spell: (predicates) =>
+                    cameraControlOptionsCpp(
+                        CAMERA_DEFERRALS.map(({ takesEvent }, index) => {
+                            const predicate = predicates[index];
+                            return predicate && takesEvent
+                                ? pointerPredicateCpp(predicate)
+                                : predicate;
+                        }),
+                    ),
+            },
+        ],
         required: 3,
-        spell: (engine, [camera, , scene]) =>
-            attachControlCpp(engine, camera ?? "", scene ?? ""),
+        spell: (engine, [camera, , scene, options]) =>
+            attachControlCpp(engine, camera ?? "", scene ?? "", options),
         synchronous: true,
     },
+    ...Object.fromEntries(
+        GIZMO_POINTER_QUERIES.map((query): [string, EngineOperation] => [
+            query,
+            {
+                features: [],
+                parameters: [{ kind: "surface" }],
+                required: 1,
+                spell: (engine) =>
+                    `bbl::ir::Value(${gizmoPointerStateCpp(canvasPointerDispatcherCpp(engine), query)})`,
+                value: true,
+                synchronous: true,
+            },
+        ]),
+    ),
     /** Its camera a geospatial one, which the engine reach checks. */
     attachGeospatialControls: {
         features: [GEOSPATIAL_CAMERA.feature],

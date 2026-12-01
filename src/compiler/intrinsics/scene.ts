@@ -403,13 +403,7 @@ export function compileSceneIntrinsic(
                 configuration = `bbl::ConfigurableFreeControlOptions{${fields.join(", ")}}`;
             }
             const engine = context.requireEngine(camera, call);
-            const deferral = (member: string): string =>
-                deferrals.find((entry) => entry.member === member)?.cpp ?? "{}";
-            const options = cameraControlOptionsCpp([
-                deferral("should_handle_pointer_down"),
-                deferral("external_drag_active"),
-                deferral("external_pick_pending"),
-            ]);
+            const options = cameraControlOptionsCpp(deferrals);
             return {
                 kind: "data",
                 cpp: configurable
