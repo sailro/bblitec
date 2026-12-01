@@ -49,6 +49,7 @@ import {
 } from "../../lowering/pinned-material-defaults.js";
 import { doubleLiteral, floatLiteral } from "../../cpp-literals.js";
 import {
+    PBR_METALLIC_REFLECTANCE,
     PBR_SUBSURFACE,
     pbrLayerArguments,
     pbrLayerOptionNames,
@@ -1071,13 +1072,8 @@ export function compileMetallicReflectanceOptions(
     validateObjectProperties(
         context,
         object,
-        [
-            "color",
-            "texture",
-            "reflectanceTexture",
-            "useOnlyMetallicFromTexture",
-        ],
-        "Reached metallic-reflectance lowering supports color, the two file-texture slots, and useOnlyMetallicFromTexture.",
+        PBR_METALLIC_REFLECTANCE.options,
+        PBR_METALLIC_REFLECTANCE.refusal,
     );
     const colorExpression = context.objectProperty(object, "color");
     let colorCpp: string | undefined;
@@ -1088,10 +1084,7 @@ export function compileMetallicReflectanceOptions(
             !ts.isArrayLiteralExpression(resolved) ||
             resolved.elements.length !== 3
         ) {
-            context.fail(
-                colorExpression,
-                "setPbrMetallicReflectance color must be a static RGB tuple.",
-            );
+            context.fail(colorExpression, PBR_METALLIC_REFLECTANCE.colorRefusal);
         }
         const values = resolved.elements.map((element) =>
             staticNumberValue(context, element),
@@ -1116,10 +1109,7 @@ export function compileMetallicReflectanceOptions(
     for (const value of [texture, reflectanceTexture]) {
         if (!value) continue;
         if (value.kind !== "texture" || !value.textureFile) {
-            context.fail(
-                expression,
-                "Reached metallic-reflectance maps must come from loadTexture2D.",
-            );
+            context.fail(expression, PBR_METALLIC_REFLECTANCE.textureRefusal);
         }
     }
     const useOnly = optionalRecordOption(
@@ -1130,16 +1120,10 @@ export function compileMetallicReflectanceOptions(
         useOnly &&
         (useOnly.kind !== "boolean" || staticBooleanOf(useOnly) === undefined)
     ) {
-        context.fail(
-            expression,
-            "useOnlyMetallicFromTexture must be a static boolean.",
-        );
+        context.fail(expression, PBR_METALLIC_REFLECTANCE.useOnlyRefusal);
     }
     if (colorCpp && !color && !texture && !reflectanceTexture) {
-        context.fail(
-            colorExpression!,
-            "A color-only metallic-reflectance setter requires finite static RGB values so its fragment arm can be determined.",
-        );
+        context.fail(colorExpression!, PBR_METALLIC_REFLECTANCE.colorOnlyRefusal);
     }
     return {
         ...(colorCpp ? { colorCpp } : {}),

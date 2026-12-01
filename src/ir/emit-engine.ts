@@ -115,6 +115,7 @@ import {
     type SpelledField,
     SURFACE_SCENE_REGISTRATION,
     DEFAULT_RENDER_TASK_READ,
+    VAT_HANDLE,
 } from "../engine-operations.js";
 import {
     callbackFunction,
@@ -654,6 +655,23 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             )
                 return {
                     cpp: `bbl::ir::asset_entities(${options.engine}, ${object.cpp})`,
+                    value: true,
+                };
+            // A bake's clip rows, the pin's plain object (`vat_clips`).
+            if (object.handle === "vat-bake" && name === "clips")
+                return {
+                    cpp: `bbl::ir::vat_clips(${options.engine}, ${object.cpp})`,
+                    value: true,
+                };
+            // A scene node's children, which the engine then answers reads of.
+            if (
+                (object.handle === "scene-node" ||
+                    object.handle === "transform-node" ||
+                    object.handle === "mesh") &&
+                name === "children"
+            )
+                return {
+                    cpp: `bbl::ir::scene_node_children_value(${options.engine}, ${object.cpp})`,
                     value: true,
                 };
             // A helper's engine object (`engine.scRT`); the reach reached
@@ -1551,12 +1569,107 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                                   "A splat cloud's updateData of a buffer not held as a value is not spelled.",
                               ),
                       )};`
-                    : refuse(
-                          node,
-                          `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
-                      ),
+                    : object.handle === "vat-handle"
+                      ? vatHandleMethodCpp(
+                            options.engine,
+                            object,
+                            method,
+                            args,
+                            node,
+                        )
+                      : refuse(
+                            node,
+                            `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
+                        ),
     };
 }
+
+/**
+ * A VatHandle's method (`VAT_HANDLE`): its receiver, then its operands,
+ * bound in order, then the writer over the mesh's VAT record (the reach
+ * reached `setInstances`' feature).
+ */
+function vatHandleMethodCpp(
+    engine: string,
+    handle: EngineOperand,
+    method: string,
+    args: readonly EngineOperand[],
+    node: ts.Node,
+): string {
+    const number = (operand: EngineOperand): string =>
+        spellArgument({ kind: "number", precision: "double" }, operand, method);
+    // The receiver and the operands each bound once, in order, around
+    // the call `write` spells over their names.
+    const call = (
+        operands: readonly (string | undefined)[],
+        write: (operand: (index: number) => string | undefined) => string,
+    ): string =>
+        `{ const auto vat_handle = ${handle.cpp}; ${operands
+            .flatMap((cpp, index) =>
+                cpp === undefined ? [] : [`const auto vat_${index} = ${cpp};`],
+            )
+            .join(" ")} ${write((index) =>
+            operands[index] === undefined ? undefined : `vat_${index}`,
+        )} }`;
+    const [first, second] = args;
+    if (method === "play" && first && args.length <= 2) {
+        const fields = second && objectFields(second.expression);
+        if (second && !fields)
+            refuse(
+                second.expression.node,
+                "VatHandle.play takes its playback options as an object literal.",
+            );
+        for (const name of fields?.keys() ?? [])
+            if (!(VAT_HANDLE.playOptions as readonly string[]).includes(name))
+                refuse(
+                    second!.expression.node,
+                    VAT_HANDLE.playOptionRefusal(name),
+                );
+        const option = (name: string): string | undefined => {
+            const field = second?.field?.(name);
+            return field && number(field);
+        };
+        return call(
+            [
+                first.text?.() ??
+                    refuse(node, "VatHandle.play's clip is a string here."),
+                option("offset"),
+                option("fps"),
+            ],
+            (operand) =>
+                VAT_HANDLE.play(
+                    engine,
+                    "vat_handle",
+                    operand(0)!,
+                    operand(1),
+                    operand(2),
+                ),
+        );
+    }
+    if (method === "update" && first && args.length === 1)
+        return call([number(first)], (operand) =>
+            VAT_HANDLE.update(engine, "vat_handle", operand(0)!),
+        );
+    if (method === "setInstances" && first && args.length === 1)
+        return call(
+            [
+                first.typedArray?.("f32", "VatHandle.setInstances") ??
+                    refuse(
+                        node,
+                        "VatHandle.setInstances takes the per-instance Float32Array the pin uploads to the params texture.",
+                    ),
+            ],
+            (operand) =>
+                VAT_HANDLE.setInstances(engine, "vat_handle", operand(0)!),
+        );
+    return refuse(
+        node,
+        (VAT_HANDLE.methods as readonly string[]).includes(method)
+            ? `VatHandle.${method} takes other arguments here.`
+            : VAT_HANDLE.refusal(method),
+    );
+}
+
 
 /**
  * The engine's GPU device's `uncapturederror` listener (`GPU_ERROR_LISTENER`):

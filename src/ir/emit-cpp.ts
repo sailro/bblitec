@@ -11,6 +11,7 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import ts from "typescript";
+import { undefinedOnly } from "../compiler/type-facts.js";
 import { TYPED_ARRAY_ELEMENTS } from "../engine-operations.js";
 import {
     canvasSizeAxis,
@@ -1244,6 +1245,15 @@ class ProgramEmitter {
         expression: IrExpression,
     ): EngineObjectKind | undefined {
         const read = unview(expression);
+        // A local typed as an engine object that storage holds dynamic holds
+        // other engine objects too (`node as unknown as Mesh`): its type
+        // names none of them.
+        if (
+            read.kind === "local" &&
+            this.storage.representation(read).kind === "dynamic" &&
+            engineHandleKind(read.type)
+        )
+            return undefined;
         // An engine object's property a helper reads as another engine
         // object (`engine._device`, the GPU device).
         const owner =
@@ -5000,6 +5010,60 @@ class ProgramEmitter {
                 const callee = link.callee;
                 switch (callee.kind) {
                     case "method": {
+                        // An engine object's method returning nothing
+                        // (`handle?.update(dt)`): the engine's statement once
+                        // the receiver is there; the link is undefined.
+                        const stored = this.storage.representation(
+                            callee.receiver,
+                        );
+                        const engineObject =
+                            stored.kind === "handle"
+                                ? stored.handle
+                                : stored.kind === "resource"
+                                  ? stored.resource
+                                  : undefined;
+                        if (
+                            engineObject &&
+                            undefinedOnly(link.type) &&
+                            !link.optional
+                        ) {
+                            const receiver = object(
+                                callee.receiver,
+                                callee.optional,
+                            );
+                            const operand: EngineOperand = {
+                                cpp: this.convert(
+                                    receiver.cpp,
+                                    receiver.held,
+                                    `handle:${engineObject}`,
+                                    node,
+                                ),
+                                expression: callee.receiver,
+                                handle: engineObject,
+                            };
+                            statements.push(
+                                this.engine(node, scope).method(
+                                    operand,
+                                    callee.name,
+                                    link.arguments.map((argument) => {
+                                        if (argument.spread)
+                                            refuseEngine(
+                                                argument.value.node,
+                                                "A spread argument of an engine object's method is not spelled.",
+                                            );
+                                        return this.engineOperand(
+                                            argument.value,
+                                            scope,
+                                        );
+                                    }),
+                                    node,
+                                ),
+                            );
+                            return as({
+                                cpp: "bbl::ir::Value()",
+                                held: "value",
+                            });
+                        }
                         this.dynamicReceiver(
                             callee.receiver,
                             "An optional method call",

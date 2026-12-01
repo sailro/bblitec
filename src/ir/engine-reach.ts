@@ -2,12 +2,16 @@ import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor
 import { navMeshBuildArm } from "../navigation-shapes.js";
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
-import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
+import {
+    pinnedHandleKind,
+    pinnedResourceValueKind,
+} from "../compiler/data-types/pinned-handles.js";
 import {
     arrayElementType,
     fixedTupleElements,
     holdsOnly,
     isNullable,
+    presentMembers,
     valueKindOf,
 } from "../compiler/type-facts.js";
 import {
@@ -117,6 +121,7 @@ import {
     sceneContextCreationCpp,
     thinInstanceGpuCullingDefault,
     SPLAT_DATA_UPDATE,
+    VAT_HANDLE,
     GPU_ERROR_LISTENER,
     spelledNumber,
     retainedMeshFromDataCpp,
@@ -420,6 +425,7 @@ import {
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     PBR_LAYER_SETTERS,
+    PBR_METALLIC_REFLECTANCE,
     PBR_SUBSURFACE,
     PBR_TRACKED_LAYER_FIELDS,
     type PbrLayerSetterName,
@@ -2035,8 +2041,11 @@ export function engineReach(
         refusal: string,
     ): ((cpp: string) => string) => {
         const reached = runtimeValue(texture);
+        // An optional option's (`texture?: Texture2D`) where it is passed.
         if (
-            pinnedHandleKind(texture.type) !== "texture" ||
+            !presentMembers(texture.type).every(
+                (member) => pinnedHandleKind(member) === "texture",
+            ) ||
             reached?.kind !== "texture" ||
             reached.storage !== storage
         )
@@ -2077,6 +2086,18 @@ export function engineReach(
         return { value, url: known };
     };
 
+    /** Whether the program calls an engine operation making a mesh of its own. */
+    let ownMeshes: boolean | undefined;
+    const makesOwnMeshes = (): boolean =>
+        (ownMeshes ??= program.functions.some((fn) => {
+            let makes = false;
+            walkFunction(fn, (each) => {
+                const made = engineOperation(engineCallName(each) ?? "");
+                if (made?.sceneMesh !== undefined || made?.result === "mesh")
+                    makes = true;
+            });
+            return makes;
+        }));
     /**
      * An engine operation, its arguments reached first; `atRunTime` where
      * the reach does not walk it once in run order (`constructAt`).
@@ -2874,6 +2895,139 @@ export function engineReach(
                 });
                 return undefined;
             }
+            // Its options an object literal (`PBR_METALLIC_REFLECTANCE`): an
+            // option undefined on this path is not passed; each map a file
+            // texture, the switch a boolean generation knows, the colour
+            // known, or spelled at run time beside a map.
+            case "setPbrMetallicReflectance": {
+                const index = scenePbrMaterialOf(name, call, args);
+                const options = argument(call, 1);
+                const fields =
+                    (options && objectFields(options)) ??
+                    refuse(
+                        options?.node ?? call.node,
+                        PBR_METALLIC_REFLECTANCE.refusal,
+                    );
+                for (const [option, value] of fields)
+                    if (
+                        !(
+                            PBR_METALLIC_REFLECTANCE.options as readonly string[]
+                        ).includes(option)
+                    )
+                        refuse(value.node, PBR_METALLIC_REFLECTANCE.refusal);
+                const passed = (option: string): IrExpression | undefined => {
+                    const value = fields.get(option);
+                    return value && generationValue(value) !== undefined
+                        ? value
+                        : undefined;
+                };
+                const map = (option: string) => {
+                    const value = passed(option);
+                    return (
+                        value &&
+                        storedTexture(
+                            value,
+                            "file",
+                            PBR_METALLIC_REFLECTANCE.textureRefusal,
+                        )
+                    );
+                };
+                const texture = map("texture");
+                const reflectanceTexture = map("reflectanceTexture");
+                const useOnly = passed("useOnlyMetallicFromTexture");
+                const useOnlyKnown = useOnly && generationValue(useOnly);
+                if (useOnly && typeof useOnlyKnown !== "boolean")
+                    refuse(
+                        useOnly.node,
+                        PBR_METALLIC_REFLECTANCE.useOnlyRefusal,
+                    );
+                const colorValue = passed("color");
+                const colorObject = colorValue && unview(colorValue);
+                if (
+                    colorValue &&
+                    (colorObject?.kind !== "array" ||
+                        colorObject.elements.length !== 3 ||
+                        colorObject.elements.some((element) => element.spread))
+                )
+                    refuse(
+                        colorValue.node,
+                        PBR_METALLIC_REFLECTANCE.colorRefusal,
+                    );
+                const color = colorValue && knownColor3(colorValue);
+                const knownColor =
+                    color && color.every((lane) => Number.isFinite(lane))
+                        ? color
+                        : undefined;
+                if (
+                    colorValue &&
+                    !knownColor &&
+                    !texture &&
+                    !reflectanceTexture
+                )
+                    refuse(
+                        colorValue.node,
+                        PBR_METALLIC_REFLECTANCE.colorOnlyRefusal,
+                    );
+                // One spelling for the call: a second path deciding another
+                // is not reached.
+                if (preparedCalls.has(call))
+                    refuse(
+                        call.node,
+                        "setPbrMetallicReflectance reached on several paths is not reached yet.",
+                    );
+                sceneManifest.recordScenePbrMetallicReflectance(
+                    {
+                        hasColor: colorValue !== undefined,
+                        ...(knownColor ? { color: knownColor } : {}),
+                        hasMetallicTexture: texture !== undefined,
+                        hasReflectanceTexture: reflectanceTexture !== undefined,
+                        ...(useOnly
+                            ? { useOnlyMetallicFromTexture: useOnlyKnown === true }
+                            : {}),
+                    },
+                    index,
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const field = (option: string) =>
+                        at(1).field?.(option) ??
+                        refuse(
+                            call.node,
+                            `${name}'s ${option} has no spelling here.`,
+                        );
+                    const textureCpp = (
+                        option: string,
+                        stored: ((cpp: string) => string) | undefined,
+                    ): string | undefined => {
+                        if (!stored) return undefined;
+                        const spelled = field(option);
+                        return stored(
+                            spelled.optionalHandle?.("texture") ?? spelled.cpp,
+                        );
+                    };
+                    const colorCpp = !colorValue
+                        ? undefined
+                        : knownColor
+                          ? `bbl::Color3{${knownColor.map(floatLiteral).join(", ")}}`
+                          : `bbl::Color3{${(
+                                field("color").lanes?.(3) ??
+                                refuse(
+                                    colorValue.node,
+                                    PBR_METALLIC_REFLECTANCE.colorRefusal,
+                                )
+                            )
+                                .map((lane) => `static_cast<float>(${lane})`)
+                                .join(", ")}}`;
+                    return PBR_METALLIC_REFLECTANCE.spell(
+                        engine,
+                        at(0).cpp,
+                        colorCpp,
+                        textureCpp("texture", texture),
+                        textureCpp("reflectanceTexture", reflectanceTexture),
+                    );
+                });
+                return undefined;
+            }
             case "markMaterialUboDirty":
                 if (materialArraysMayChange())
                     return refuse(
@@ -3308,6 +3462,15 @@ export function engineReach(
             case "setThinInstanceColors":
             case "enableThinInstanceGpuCulling": {
                 const mesh = args[0];
+                // A mesh the reach does not know, in a program making no
+                // mesh of its own, is a loaded one: the entry compiler
+                // records no scene mesh profile of its pool either.
+                if (
+                    name === "setThinInstances" &&
+                    mesh === undefined &&
+                    !makesOwnMeshes()
+                )
+                    return undefined;
                 if (mesh?.kind !== "mesh")
                     return refuse(
                         call.node,
@@ -5688,6 +5851,16 @@ export function engineReach(
             engineHandleKind(value.callee.receiver.type) === "splat-mesh"
         )
             reachFeature(SPLAT_DATA_UPDATE.feature, value.node);
+        // A VatHandle's per-instance params (its receiver may be null).
+        else if (
+            value.kind === "call" &&
+            value.callee.kind === "method" &&
+            value.callee.name === "setInstances" &&
+            presentMembers(value.callee.receiver.type).every(
+                (member) => pinnedResourceValueKind(member) === "vat-handle",
+            )
+        )
+            reachFeature(VAT_HANDLE.instancesFeature, value.node);
         else if (
             value.kind === "call" &&
             value.callee.kind === "method" &&
