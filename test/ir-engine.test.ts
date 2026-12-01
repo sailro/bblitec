@@ -3556,6 +3556,100 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
+test("builds the pinned matrix factories' fresh Float32Arrays as program values", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, composeMat4, createArcRotateCamera, createBox, createEngine, createIdentityMat4, createSceneContext, createTranslationMat4, registerScene, setThinInstances, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    const matrices = new Float32Array(16 * 3);
+    matrices.set(createTranslationMat4(-2, 2, 0), 0);
+    matrices.set(createIdentityMat4(), 16);
+    matrices.set(composeMat4(2, 1, 0, 0, 0, 0, 1, -1, 1, 1), 32);
+    setThinInstances(box, matrices, 3);
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "mat4-factories.ts" },
+    );
+    for (const pattern of [
+        /bbl::ir::typed_value\(bbl::upstream::create_translation_mat4\(-2\.0, 2\.0, 0\.0\)\)/,
+        /bbl::ir::typed_value\(bbl::upstream::create_identity_mat4\(\)\)/,
+        /bbl::ir::typed_value\(bbl::upstream::compose_mat4\(2\.0, 1\.0, 0\.0, 0\.0, 0\.0, 0\.0, 1\.0, -1\.0, 1\.0, 1\.0\)\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("math:mat4-create"));
+});
+
+test("spells a physics constraint's options and limits as the entry compiler does", () => {
+    const source = (
+        options: string,
+        limits = "",
+    ) => `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsConstraint, createSceneContext, PhysicsConstraintAxis, PhysicsConstraintType, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
+function join(slider: boolean, world: ReturnType<typeof createHavokWorld>, a: ReturnType<typeof createPhysicsAggregate>, b: ReturnType<typeof createPhysicsAggregate>): void {
+    createPhysicsConstraint(world, a.body, b.body, slider ? PhysicsConstraintType.SLIDER : PhysicsConstraintType.PRISMATIC, ${options}${limits});
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const first = createBox(engine, 1);
+    const second = createBox(engine, 1);
+    addToScene(scene, first);
+    addToScene(scene, second);
+    const a = createPhysicsAggregate(world, first, PhysicsShapeType.BOX, { mass: 0, extents: { x: 1, y: 1, z: 1 } });
+    const b = createPhysicsAggregate(world, second, PhysicsShapeType.BOX, { mass: 1, extents: { x: 1, y: 1, z: 1 } });
+    join(true, world, a, b);
+    join(false, world, a, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (options: string, limits?: string) =>
+        compileIrSource(source(options, limits), {
+            fileName: "physics-constraint.ts",
+        });
+    const { cpp, manifest } = compile(
+        "{ pivotA: { x: 0, y: 0, z: -0.2 }, axisA: { x: 0, y: 1, z: 0 }, maxDistance: 2 }",
+        ", [{ axis: PhysicsConstraintAxis.LINEAR_DISTANCE, minLimit: 1, maxLimit: 2 }]",
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::create_physics_constraint\([^;]*bbl::upstream::PhysicsConstraintOptions\{\.pivot_a = bbl::js::Nullable<bbl::Vec3d>\{bbl::Vec3d\{[^}]*\}\}, \.axis_a = [^;]*\.max_distance = bbl::js::Nullable<double>\{[^}]*\}\}, \{\{[^}]*\}\}\)/,
+    );
+    assert.ok(manifest.features.includes("physics:constraints"));
+    for (const [options, limits, refusal] of [
+        ["{ pivotA: { x: 0, y: 0, z: 0 }, stiffness: 1 }", "", "Constraint options support anchor vectors, maximum distance and collision."],
+        [
+            "{}",
+            ", [{ axis: PhysicsConstraintAxis.LINEAR_DISTANCE, minLimit: 1, maxLimit: 2, stiffness: 3 }]",
+            "Constraint limits require both bounds; stiffness and damping are not represented.",
+        ],
+        [
+            "{}",
+            ", [{ axis: PhysicsConstraintAxis.LINEAR_DISTANCE, minLimit: 1 }]",
+            "Constraint limits require an axis, minLimit and maxLimit.",
+        ],
+    ] as const)
+        assert.throws(
+            () => compile(options, limits),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === refusal,
+            options + limits,
+        );
+});
+
 test("reaches a physics collision handler through the runtime's event callback", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";

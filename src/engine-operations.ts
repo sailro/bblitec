@@ -109,6 +109,151 @@ export interface SpelledField {
     readonly fail: (message: string) => never;
 }
 
+/**
+ * The pinned matrix factories (src/math), each a fresh `js::F32Array` the
+ * `math:mat4-create` header lowers from its pinned body: their native
+ * functions and arities.
+ */
+export const MAT4_FACTORIES = {
+    createIdentityMat4: { native: "create_identity_mat4", arity: 0 },
+    createTranslationMat4: { native: "create_translation_mat4", arity: 3 },
+    composeMat4: { native: "compose_mat4", arity: 10 },
+} as const;
+
+/** A pinned matrix factory's call (`MAT4_FACTORIES`) over its arguments as doubles. */
+export function mat4FactoryCpp(
+    name: keyof typeof MAT4_FACTORIES,
+    args: readonly string[],
+): string {
+    return `bbl::upstream::${MAT4_FACTORIES[name].native}(${args.join(", ")})`;
+}
+
+/** A pinned matrix factory as an engine operation: its result the program's Float32Array value. */
+function mat4FactoryOperation(
+    name: keyof typeof MAT4_FACTORIES,
+): EngineOperation {
+    const { arity } = MAT4_FACTORIES[name];
+    return {
+        features: ["math:mat4-create"],
+        parameters: Array.from(
+            { length: arity },
+            (): EngineArgument => ({ kind: "number", precision: "double" }),
+        ),
+        required: arity,
+        spell: (_engine, args) =>
+            `bbl::ir::typed_value(${mat4FactoryCpp(
+                name,
+                args.map((arg) => arg ?? ""),
+            )})`,
+        value: true,
+        synchronous: true,
+    };
+}
+
+/** `PhysicsConstraintOptions`' anchor vectors: the pin's name and the native field. */
+export const PHYSICS_CONSTRAINT_VECTORS = [
+    ["pivotA", "pivot_a"],
+    ["pivotB", "pivot_b"],
+    ["axisA", "axis_a"],
+    ["axisB", "axis_b"],
+    ["perpAxisA", "perp_axis_a"],
+    ["perpAxisB", "perp_axis_b"],
+] as const;
+
+/** The options `createPhysicsConstraint` lowers. */
+export const PHYSICS_CONSTRAINT_OPTIONS: readonly string[] = [
+    ...PHYSICS_CONSTRAINT_VECTORS.map(([name]) => name),
+    "maxDistance",
+    "collision",
+];
+
+/** The fields a constraint limit lowers, all required. */
+export const PHYSICS_CONSTRAINT_LIMIT: readonly string[] = [
+    "axis",
+    "minLimit",
+    "maxLimit",
+];
+
+export const PHYSICS_CONSTRAINT_REFUSALS = {
+    options:
+        "Constraint options support anchor vectors, maximum distance and collision.",
+    limits: "Constraint limits require an inline array.",
+    limitFields:
+        "Constraint limits require both bounds; stiffness and damping are not represented.",
+    limitBounds: "Constraint limits require an axis, minLimit and maxLimit.",
+} as const;
+
+/**
+ * `createPhysicsConstraint`'s native call over its spelled parts: the
+ * options' designated fields and the limits' `{ axis, min, max }` rows,
+ * each joined.
+ */
+export function physicsConstraintCpp(
+    world: string,
+    parent: string,
+    child: string,
+    type: string,
+    fields: string,
+    limits: string,
+): string {
+    return `bbl::upstream::create_physics_constraint(${world}, ${parent}, ${child}, ${type}, bbl::upstream::PhysicsConstraintOptions{${fields}}, {${limits}})`;
+}
+
+/** `createPhysicsConstraint`'s options at run time, as designated fields (`physicsConstraintCpp`). */
+function physicsConstraintOptionsFromBag(options: SpelledField): string {
+    const names =
+        options.names ?? options.fail(PHYSICS_CONSTRAINT_REFUSALS.options);
+    if (names.some((name) => !PHYSICS_CONSTRAINT_OPTIONS.includes(name)))
+        options.fail(PHYSICS_CONSTRAINT_REFUSALS.options);
+    const number = (field: SpelledField, name: string): string =>
+        field.number?.() ?? field.fail(`${name} is a number here.`);
+    const fields: string[] = [];
+    for (const [name, native] of PHYSICS_CONSTRAINT_VECTORS) {
+        const vector = options.field?.(name);
+        if (!vector) continue;
+        const lanes = vector.isNull
+            ? undefined
+            : ["x", "y", "z"].map((lane) => {
+                  const field =
+                      vector.field?.(lane) ??
+                      vector.fail(`${name} is an { x, y, z } object literal here.`);
+                  return number(field, `${name}.${lane}`);
+              });
+        fields.push(
+            `.${native} = ${nullablePhysicsLaneCpp("vec3", lanes && `bbl::Vec3d{${lanes.join(", ")}}`)}`,
+        );
+    }
+    const maximum = options.field?.("maxDistance");
+    if (maximum)
+        fields.push(
+            `.max_distance = ${nullablePhysicsLaneCpp("number", maximum.isNull ? undefined : number(maximum, "maxDistance"))}`,
+        );
+    const collision = options.field?.("collision");
+    if (collision)
+        fields.push(
+            `.collision = ${collision.boolean?.() ?? collision.fail("collision is a boolean here.")}`,
+        );
+    return fields.join(", ");
+}
+
+/** `createPhysicsConstraint`'s limits at run time, each `{ axis, min, max }` (`physicsConstraintCpp`). */
+function physicsConstraintLimitsFromBag(limits: SpelledField): string {
+    const rows = limits.elements?.() ?? limits.fail(PHYSICS_CONSTRAINT_REFUSALS.limits);
+    return rows
+        .map((limit) => {
+            const names = limit.names ?? limit.fail(PHYSICS_CONSTRAINT_REFUSALS.limitFields);
+            if (names.some((name) => !PHYSICS_CONSTRAINT_LIMIT.includes(name)))
+                limit.fail(PHYSICS_CONSTRAINT_REFUSALS.limitFields);
+            const lanes = PHYSICS_CONSTRAINT_LIMIT.map((name) => {
+                const field =
+                    limit.field?.(name) ?? limit.fail(PHYSICS_CONSTRAINT_REFUSALS.limitBounds);
+                return field.number?.() ?? field.fail(`A limit's ${name} is a number here.`);
+            });
+            return `{${lanes.join(", ")}}`;
+        })
+        .join(", ");
+}
+
 /** The clip planes `OrthographicBoundsOptions` names, in the native call's order. */
 export const ORTHOGRAPHIC_PLANES = ["left", "right", "bottom", "top"] as const;
 
@@ -3373,6 +3518,33 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, options]) =>
             `bbl::create_plane(${engine}, bbl::PlaneOptions{${options ?? defaultOptionFields(PLANE_OPTIONS, "float")}})`,
         result: "mesh",
+        synchronous: true,
+    },
+    createIdentityMat4: mat4FactoryOperation("createIdentityMat4"),
+    createTranslationMat4: mat4FactoryOperation("createTranslationMat4"),
+    composeMat4: mat4FactoryOperation("composeMat4"),
+    /** Its options and limits as `physicsConstraintCpp` spells them; the engine reach checks their shape. */
+    createPhysicsConstraint: {
+        features: ["physics:constraints"],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            handle("physics-body"),
+            { kind: "number", precision: "double" },
+            { kind: "bag", spell: physicsConstraintOptionsFromBag },
+            { kind: "bag", spell: physicsConstraintLimitsFromBag },
+        ],
+        required: 4,
+        spell: (_engine, [world, parent, child, type, options, limits]) =>
+            physicsConstraintCpp(
+                world ?? "",
+                parent ?? "",
+                child ?? "",
+                type ?? "",
+                options ?? "",
+                limits ?? "",
+            ),
+        result: "physics-constraint",
         synchronous: true,
     },
     /** Its bounds (`orthographicBoundsCpp`); the camera is the live bounds object it returns. */

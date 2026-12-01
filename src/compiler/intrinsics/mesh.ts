@@ -13,6 +13,7 @@ import {
     CYLINDER_OPTIONS,
     PLANE_OPTIONS,
     thinInstanceGpuCullingDefault,
+    mat4FactoryCpp,
 } from "../../engine-operations.js";
 import {
     EmissionSet,
@@ -1031,12 +1032,12 @@ function compileMat4Compose(
     context.reachFeature("math:mat4-create", call);
     return {
         kind: "data",
-        cpp:
-            `bbl::upstream::compose_mat4(` +
-            call.arguments
-                .map((argument) => context.compileNumber(argument, "double"))
-                .join(", ") +
-            `)`,
+        cpp: mat4FactoryCpp(
+            "composeMat4",
+            call.arguments.map((argument) =>
+                context.compileNumber(argument, "double"),
+            ),
+        ),
         dataType: { kind: "f32array" },
         freshData: true,
     };
@@ -1175,7 +1176,7 @@ function compileMat4Identity(
     context.reachFeature("math:mat4-create", call);
     return {
         kind: "data",
-        cpp: "bbl::upstream::create_identity_mat4()",
+        cpp: mat4FactoryCpp("createIdentityMat4", []),
         dataType: { kind: "f32array" },
         freshData: true,
     };
@@ -1190,12 +1191,12 @@ function compileMat4Translation(
     context.reachFeature("math:mat4-create", call);
     return {
         kind: "data",
-        cpp:
-            `bbl::upstream::create_translation_mat4(` +
-            call.arguments
-                .map((argument) => context.compileNumber(argument, "double"))
-                .join(", ") +
-            `)`,
+        cpp: mat4FactoryCpp(
+            "createTranslationMat4",
+            call.arguments.map((argument) =>
+                context.compileNumber(argument, "double"),
+            ),
+        ),
         dataType: { kind: "f32array" },
         freshData: true,
     };

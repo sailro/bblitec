@@ -97,6 +97,10 @@ import {
     renderTextureFieldCpp,
     clearColorCpp,
     ORTHOGRAPHIC_PLANES,
+    PHYSICS_CONSTRAINT_LIMIT,
+    PHYSICS_CONSTRAINT_OPTIONS,
+    PHYSICS_CONSTRAINT_REFUSALS,
+    PHYSICS_CONSTRAINT_VECTORS,
     postProcessCompositeCpp,
     postProcessTaskCpp,
     sceneContextCreationCpp,
@@ -3018,6 +3022,82 @@ export function engineReach(
                         physicsAggregateOptionsFromBag(at(3)),
                     ]);
                 });
+                return undefined;
+            }
+            // A constraint between two bodies: its pinned type (each arm of
+            // a conditional), options of anchor vectors written as
+            // `{ x, y, z }` and limits of whole rows, all spelled at run time.
+            case "createPhysicsConstraint": {
+                const type = argument(call, 3);
+                if (!type)
+                    return refuse(
+                        call.node,
+                        "createPhysicsConstraint takes its constraint type.",
+                    );
+                const arms = (value: IrExpression): IrExpression[] => {
+                    const read = unview(value);
+                    return read.kind === "conditional"
+                        ? [...arms(read.then), ...arms(read.otherwise)]
+                        : [value];
+                };
+                for (const arm of arms(type))
+                    if (!pinnedEnumArgument(arm, "PhysicsConstraintType"))
+                        refuse(
+                            arm.node,
+                            "A constraint type other than a PhysicsConstraintType member is not reached.",
+                        );
+                const options = argument(call, 4);
+                const object = options && unview(options);
+                if (
+                    object &&
+                    (object.kind !== "object" ||
+                        object.layout.fields.some(
+                            (field) =>
+                                !PHYSICS_CONSTRAINT_OPTIONS.includes(
+                                    field.name,
+                                ),
+                        ))
+                )
+                    refuse(object.node, PHYSICS_CONSTRAINT_REFUSALS.options);
+                for (const [vector] of PHYSICS_CONSTRAINT_VECTORS)
+                    if (options) checkVectorLiteral(options, vector);
+                const limits = argument(call, 5);
+                const rows = limits && unview(limits);
+                if (rows && rows.kind !== "array")
+                    refuse(rows.node, PHYSICS_CONSTRAINT_REFUSALS.limits);
+                for (const row of rows?.kind === "array" ? rows.elements : []) {
+                    const limit = unview(row.value);
+                    if (
+                        row.spread ||
+                        limit.kind !== "object" ||
+                        limit.layout.fields.some(
+                            (field) =>
+                                !PHYSICS_CONSTRAINT_LIMIT.includes(field.name),
+                        )
+                    )
+                        refuse(
+                            row.value.node,
+                            PHYSICS_CONSTRAINT_REFUSALS.limitFields,
+                        );
+                    if (
+                        !PHYSICS_CONSTRAINT_LIMIT.every((name) =>
+                            objectField(row.value, name),
+                        )
+                    )
+                        refuse(
+                            row.value.node,
+                            PHYSICS_CONSTRAINT_REFUSALS.limitBounds,
+                        );
+                    const axis = objectField(row.value, "axis");
+                    if (
+                        axis &&
+                        !pinnedEnumArgument(axis, "PhysicsConstraintAxis")
+                    )
+                        refuse(
+                            axis.node,
+                            "A limit axis other than a PhysicsConstraintAxis member is not reached.",
+                        );
+                }
                 return undefined;
             }
             // A physics shape by its pinned type's arm, its geometry or
