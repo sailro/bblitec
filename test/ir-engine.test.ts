@@ -3361,17 +3361,20 @@ main().catch(console.error);
 
 test("clones a scene node whichever node it is at run time, its lanes set whole", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, createTransformNode, registerScene, startEngine } from "babylon-lite";
 import type { Mesh } from "babylon-lite";
 const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
 const scene = createSceneContext(engine);
 scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const holder = createTransformNode("holder", 0, 1, 0, 0, 0, 0, 1, 1, 1, 1);
 const meshes: Mesh[] = [createBox(engine, 1), createSphere(engine)];
 for (const mesh of meshes) {
     addToScene(scene, mesh);
-    const clone = cloneTransformNode(mesh);
+    const clone = cloneTransformNode(mesh) as Mesh;
     clone.position.set(2, 0, 0);
     clone.scaling.set(0.5, 0.5, 0.5);
+    clone.parent = holder;
+    holder.children.push(clone);
     addToScene(scene, clone);
 }
 await registerScene(scene);
@@ -3382,6 +3385,10 @@ await startEngine(engine);
     assert.match(cpp, /bbl::clone_scene_node\(/);
     assert.match(cpp, /bbl::set_scene_node_position\(/);
     assert.match(cpp, /bbl::set_scene_node_scaling\(/);
+    // The clone, a scene node only the run knows the kind of, hangs under
+    // the holder and joins its children as the node it is.
+    assert.match(cpp, /bbl::set_scene_node_parent\(/);
+    assert.match(cpp, /std::visit\(\[&\]\(const auto& pushed\) \{[^\n]*bbl::push_transform_node_child\(/);
     assert.ok(manifest.features.includes("mesh:clone"));
     assert.ok(manifest.features.includes("scene:node-transforms"));
 });

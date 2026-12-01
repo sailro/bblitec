@@ -5721,8 +5721,10 @@ export class StatementLowerer {
         // holds the list (`CHILD_PUSH`): a transform node pushed under a
         // mesh names a record this port does not have.
         if (
-            (child.kind !== "mesh" && child.kind !== "transform-node") ||
-            !CHILD_PUSH.takes(node.kind).includes(child.kind)
+            (child.kind !== "mesh" &&
+                child.kind !== "transform-node" &&
+                child.kind !== "scene-node") ||
+            !CHILD_PUSH.accepts(node.kind, child.kind)
         )
             context.fail(
                 argumentAt(call, 0),
@@ -5738,6 +5740,7 @@ export class StatementLowerer {
                 node.kind,
                 node.cpp,
                 child.cpp,
+                child.kind,
             ),
         });
         return true;

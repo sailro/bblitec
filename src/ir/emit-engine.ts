@@ -1098,6 +1098,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                                 "A light's parent other than a mesh, a transform node, an imported root or null is not spelled.",
                             ),
                 );
+            // A scene node's parent, the union's own write (the reach
+            // reached `PARENT_STORE.union.features`).
+            if (
+                object.handle === "scene-node" &&
+                name === "parent" &&
+                operator === undefined
+            )
+                return value.handle === "scene-node" ||
+                    value.handle === "mesh" ||
+                    value.handle === "transform-node"
+                    ? PARENT_STORE.union.cpp(options.engine, object.cpp, value.cpp)
+                    : refuse(node, PARENT_STORE.union.refusal);
             // A mesh's or a transform node's parent (the reach reached
             // `PARENT_STORE.features`).
             if (
@@ -1735,14 +1747,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                       );
             const childKind = child.handle;
             if (
-                (childKind !== "mesh" && childKind !== "transform-node") ||
-                !CHILD_PUSH.takes(kind).includes(childKind)
+                (childKind !== "mesh" &&
+                    childKind !== "transform-node" &&
+                    childKind !== "scene-node") ||
+                !CHILD_PUSH.accepts(kind, childKind)
             )
                 return refuse(
                     child.expression.node,
                     CHILD_PUSH.refusal(kind, childKind ?? "a value"),
                 );
-            return CHILD_PUSH.cpp(options.engine, kind, parent.cpp, child.cpp);
+            return CHILD_PUSH.cpp(
+                options.engine,
+                kind,
+                parent.cpp,
+                child.cpp,
+                childKind,
+            );
         },
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>

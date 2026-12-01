@@ -6822,7 +6822,15 @@ export function engineReach(
             if (kind || generationValue(value.value) === null)
                 for (const feature of PARENT_STORE.features(kind))
                     reachFeature(feature, value.node);
-        } else if (meshField?.feature)
+        } else if (
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            value.target.name === "parent" &&
+            childKind === "scene-node"
+        )
+            for (const feature of PARENT_STORE.union.features)
+                reachFeature(feature, value.node);
+        else if (meshField?.feature)
             reachFeature(meshField.feature, value.node);
         else if (
             value.kind === "assign" &&
