@@ -6180,6 +6180,19 @@ export const ENGINE_OPERATIONS = operations({
      * A glTF container whose cameras the program does not enable: the
      * engine reach refuses the cameras' activation.
      */
+    /**
+     * The loader's glTF camera activation, which the asset registry records
+     * (`enableGltfCameras`, its features its own); a later load takes the
+     * document's cameras. The call spells nothing.
+     */
+    enableGltfCameras: {
+        features: [],
+        parameters: [],
+        required: 0,
+        spell: () => "",
+        synchronous: true,
+    },
+    /** A container load; one after `enableGltfCameras` takes the document's cameras (the engine reach's spelling). */
     loadGltf: {
         features: ["loader:gltf", "renderer:scene"],
         parameters: [handle("engine"), { kind: "prepared" }],
