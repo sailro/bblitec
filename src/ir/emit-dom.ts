@@ -10,6 +10,7 @@ import {
     uiSelectedCpp,
     uiCanvasSizeWriteCpp,
     uiDatasetAttribute,
+    uiRemoveAttributeCpp,
     uiDatasetValueCpp,
     uiSetAttributeCpp,
     uiSetBooleanAttributeCpp,
@@ -40,6 +41,7 @@ import { holdsOnly, isNullable, unionMembers } from "../compiler/type-facts.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
+import { uiTreeReadCpp } from "../compiler/properties.js";
 import type { LoweredAlternative } from "./engine-reach.js";
 import { STRING_ALTERNATIVE_LIMIT } from "./string-alternatives.js";
 import { generationValue, localInitializer, unview } from "./engine.js";
@@ -219,6 +221,12 @@ export function uiElementRead(
             primitive: "string",
         };
     }
+    // A tree read (`parentNode`): the element, or null.
+    const tree =
+        view === "element"
+            ? uiTreeReadCpp(engine, object.cpp, name)
+            : undefined;
+    if (tree) return { cpp: `bbl::ir::nullable_engine(${tree})` };
     const backing = view === "element" && canvasBackingAxis(object, name);
     if (backing)
         return {
@@ -456,6 +464,20 @@ export interface UiStyleWriteInput {
     /** Whether generation audited its known value as the entry compiler does (the reach's). */
     readonly audited: boolean;
     readonly refused: (message: string) => never;
+}
+
+/**
+ * `delete element.dataset.key`: its `data-` attribute removed, as a
+ * statement; undefined for another delete.
+ */
+export function uiElementDelete(
+    object: EngineOperand,
+    name: string,
+    engine: string,
+): string | undefined {
+    return object.handle === "ui-element" && viewOf(object) === "dataset"
+        ? `${uiRemoveAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))};`
+        : undefined;
 }
 
 /**

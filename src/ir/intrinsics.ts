@@ -1376,9 +1376,12 @@ function windowObjectRows(): [string, Speller][] {
                     callback!.spread
                 )
                     spelling.refuse(MUTATION_OBSERVER_REFUSALS.callback);
-                if (callback!.closureParameters !== 0)
+                // A program function (one the call creates, or a local
+                // declared once holds) declaring no parameter: called with
+                // none of the records the browser passes.
+                if (callback!.functionParameters !== 0)
                     spelling.refuse(
-                        "A MutationObserver callback other than a function the call creates, declaring no parameter, is not spelled yet.",
+                        "A MutationObserver callback other than a program function declaring no parameter is not spelled yet.",
                     );
                 return {
                     cpp: createMutationObserverCpp(

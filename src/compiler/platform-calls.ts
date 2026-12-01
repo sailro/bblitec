@@ -57,6 +57,7 @@ import {
     uiQueryElementCpp,
     uiQueryElementsCpp,
     uiRemoveChildCpp,
+    uiRemoveAttributeCpp,
     uiReplaceChildrenCpp,
     uiRemoveCpp,
     uiSetAttributeCpp,
@@ -2397,7 +2398,11 @@ export class PlatformCalls {
                 );
             return {
                 kind: "void",
-                cpp: `bbl::ui_remove_attribute(${engine}, ${element.cpp}, ${this.context.cppString(sourceName)})`,
+                cpp: uiRemoveAttributeCpp(
+                    engine,
+                    element.cpp,
+                    this.context.cppString(sourceName),
+                ),
             };
         }
         if (element && callee.name === "setAttribute") {

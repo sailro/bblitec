@@ -22,6 +22,8 @@ import { CompileError } from "../dist/src/compiler/compile-error.js";
 import { compileIrSource } from "../dist/src/ir/compile.js";
 import { irCorpusPrograms } from "../dist/test/language-construct-programs.js";
 import {
+    HEADLESS_REALM_FLAGS,
+    headlessRealmHost,
     optionalNativeFixtureTools,
     runGeneratedProgram,
 } from "../dist/test/native-fixture.js";
@@ -244,10 +246,10 @@ for (const { name, source } of programs) {
         });
         continue;
     }
-    /** @type {string} */
-    let cpp;
+    /** @type {ReturnType<typeof compileIrSource>} */
+    let compiled;
     try {
-        cpp = compileIrSource(source, { fileName: `${name}.ts` }).cpp;
+        compiled = compileIrSource(source, { fileName: `${name}.ts` });
     } catch (error) {
         results.push(
             error instanceof CompileError
@@ -265,9 +267,18 @@ for (const { name, source } of programs) {
         continue;
     }
     try {
-        runGeneratedProgram(tools, `ir-corpus/${name}`, cpp, {
-            timeoutMs: 30000,
-        });
+        // A window application runs in a realm without a display, as the
+        // entry compiler's self-checking programs do.
+        const realm = compiled.manifest.features.includes("platform:window");
+        runGeneratedProgram(
+            tools,
+            `ir-corpus/${name}`,
+            realm ? compiled.cpp + headlessRealmHost() : compiled.cpp,
+            {
+                timeoutMs: 30000,
+                ...(realm ? { flags: [...HEADLESS_REALM_FLAGS] } : {}),
+            },
+        );
         results.push({ name, stage: "passed" });
     } catch (error) {
         results.push({ ...nativeFailure(message(error)), name });

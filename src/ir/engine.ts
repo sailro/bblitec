@@ -18,9 +18,12 @@ import {
     passedArgument,
 } from "../compiler/parameter-effects.js";
 import { opensCanvasReadyGate } from "../compiler/ui-operations.js";
+import { isInstrumentationHostGlobal } from "../compiler/host-globals.js";
+import { hasOnlyReportingEffects } from "../compiler/canvas-instrumentation.js";
 import {
     CompilerSymbols,
     declaredIn,
+    GLOBAL_OBJECT_NAMES,
     libraryGlobal,
     libraryName,
     pinnedConstantProperty,
@@ -199,6 +202,7 @@ export function engineStage(
     // style sheet's text) is their initializers, and of its parameters
     // what each call site passes.
     if (!engine) {
+        if (!pageRealm) dropEntryReporter(program, checker);
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
         return {
@@ -269,6 +273,8 @@ export function engineStage(
         realm,
         new Set([...canvases, ...surfaces]),
     );
+    // Once the erasures dropped what only instrumentation held.
+    foldUnwrittenGlobalExpandos(program);
     const canvasReadyGate = realm && writesCanvasReady(program, canvases);
     // A window realm's capture waits for its canvas's `data-ready`; one the
     // program never raises is the run's, which a window-frame capture takes
@@ -3084,6 +3090,48 @@ function settleAwaits(
 }
 
 /**
+ * `main().catch(reporter)` at the top level of a program without an
+ * engine, whose reporter only reports (`hasOnlyReportingEffects`, the
+ * entry compiler's `entryReporterPromise`: a dataset error, a diagnostic
+ * element, the console): the call alone, the native uncaught-error report
+ * standing in, its reporter's functions gone.
+ */
+function dropEntryReporter(program: IrProgram, checker: ts.TypeChecker): void {
+    const statements = program.entry.body.statements;
+    for (const [index, statement] of statements.entries()) {
+        if (statement.kind !== "expression") continue;
+        const value = statement.value;
+        const promise =
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name === "Promise.prototype.catch"
+                ? value.callee.receiver
+                : undefined;
+        const [handler] = value.kind === "call" ? value.arguments : [];
+        const reporter =
+            handler && !handler.spread ? unview(handler.value) : undefined;
+        if (
+            promise?.kind !== "call" ||
+            promise.callee.kind !== "function" ||
+            !promise.callee.function.async ||
+            value.kind !== "call" ||
+            value.arguments.length !== 1 ||
+            reporter?.kind !== "closure" ||
+            !ts.isExpression(reporter.function.declaration) ||
+            !hasOnlyReportingEffects(checker, reporter.function.declaration, {
+                ownedRejection: true,
+                allowReportingDom: true,
+                isUnobservedWrite: () => false,
+            })
+        )
+            continue;
+        statements[index] = { kind: "expression", value: promise };
+        dropUnreachedFunctions(program, value);
+        return;
+    }
+}
+
+/**
  * `main().catch(handler)`, `main();` or `void main();` at the top level,
  * made synchronous when `settle` and its awaits all settle; as the entry
  * compiler's `entryReporterPromise`, the entry may be a helper called with
@@ -3978,6 +4026,18 @@ function eraseBrowserHost(
         const reads = localReads(program);
         for (const fn of program.functions)
             rewriteBlocks(fn.body, (statement) => {
+                // A test of instrumentation whose branches the erasures
+                // emptied (`if (globalThis.fetch === wrapped) {}`).
+                if (
+                    statement.kind === "if" &&
+                    statement.then.statements.length === 0 &&
+                    (statement.otherwise?.statements.length ?? 0) === 0 &&
+                    isInstrumentation(statement.test)
+                ) {
+                    erased.push(statement.test.node);
+                    erasing = true;
+                    return null;
+                }
                 if (statement.kind !== "declare" || reads.has(statement.local))
                     return undefined;
                 if (canvases.has(statement.local)) {
@@ -4504,6 +4564,49 @@ function isGlobalObject(expression: IrExpression): boolean {
     );
 }
 
+/**
+ * A read of a member of the global object no library declares and the
+ * program never writes (`(globalThis as { __DEMO_ENGINE_KB?: number })
+ * .__DEMO_ENGINE_KB`, a value a browser page injects): natively nothing
+ * defines it, so it reads undefined, as the entry compiler reads it. A
+ * program handing the global object to a call may define any member: then
+ * none is folded.
+ */
+function foldUnwrittenGlobalExpandos(program: IrProgram): void {
+    const written = new Set<string>();
+    let handedOn = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "assign" &&
+                expression.target.kind === "property" &&
+                isGlobalObject(expression.target.object)
+            )
+                written.add(expression.target.name);
+            else if (
+                (expression.kind === "call" || expression.kind === "new") &&
+                expression.arguments.some((argument) =>
+                    isGlobalObject(argument.value),
+                )
+            )
+                handedOn = true;
+        });
+    if (handedOn) return;
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) =>
+            expression.kind === "property" &&
+            isGlobalObject(expression.object) &&
+            !written.has(expression.name)
+                ? {
+                      node: expression.node,
+                      type: expression.type,
+                      kind: "constant",
+                      value: undefined,
+                  }
+                : undefined,
+        );
+}
+
 /** The names of the global object's members the program reads (the frontend lowers only expandos). */
 function globalExpandoReads(program: IrProgram): Set<string> {
     const reads = new Set<string>();
@@ -4633,6 +4736,15 @@ function isInstrumentation(expression: IrExpression): boolean {
             case "template":
             case "view":
             case "object":
+                return;
+            // The global object, or a host property browser loading
+            // instrumentation replaces (`fetch`).
+            case "global":
+                if (
+                    !GLOBAL_OBJECT_NAMES.has(part.name) &&
+                    !isInstrumentationHostGlobal(part.name)
+                )
+                    pure = false;
                 return;
             default:
                 pure = false;

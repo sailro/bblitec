@@ -2995,6 +2995,19 @@ export function isUiTreeRead(name: string): boolean {
     return UI_TREE_READS.has(name);
 }
 
+/** `element.<name>` of a tree read (`parentNode`): the `std::optional` element; undefined for another member. */
+export function uiTreeReadCpp(
+    engine: string,
+    element: string,
+    name: string,
+): string | undefined {
+    const read = UI_TREE_READS.get(name);
+    return (
+        read &&
+        `bbl::ui_tree_element(${engine}, ${element}, bbl::UiTreeRead::${read})`
+    );
+}
+
 /** Element tree reads and their `bbl::UiTreeRead` arms. */
 const UI_TREE_READS: ReadonlyMap<string, string> = new Map([
     ["parentElement", "Parent"],
@@ -3478,14 +3491,13 @@ export class PropertyAccessLowerer {
                     cpp: `bbl::ui_is_content_editable(${this.context.requireEngine(owner, expression)}, ${owner.cpp})`,
                     impure: true,
                 };
-            const treeRead = UI_TREE_READS.get(property);
-            if (treeRead) {
+            if (isUiTreeRead(property)) {
                 const engine = this.context.requireEngine(owner, expression);
                 // A read the checker narrowed to present is that element.
                 return this.context.dataLowerer.narrowOptional(
                     {
                         kind: "data",
-                        cpp: `bbl::ui_tree_element(${engine}, ${owner.cpp}, bbl::UiTreeRead::${treeRead})`,
+                        cpp: uiTreeReadCpp(engine, owner.cpp, property)!,
                         dataType: {
                             kind: "optional",
                             inner: { kind: "handle", handle: "ui-element" },

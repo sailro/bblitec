@@ -34,6 +34,7 @@ import {
     physicsEngineModulePackage,
     declarationInDefaultLibrary,
     declaredInDefaultLibrary,
+    GLOBAL_OBJECT_NAMES,
     declaredSymbol,
     libraryGlobal,
     libraryStaticMember,
@@ -2811,7 +2812,17 @@ class Frontend {
         const number = numberConstant(node, globals);
         if (number !== undefined) return this.constant(node, number);
         const library = libraryStaticMember(this.checker, node);
-        if (library)
+        // A member of the global object no library declares (one a type of
+        // the program names, a value a browser page injects) is the global
+        // object's own property.
+        const expando =
+            library &&
+            GLOBAL_OBJECT_NAMES.has(library.owner) &&
+            ts.isPropertyAccessExpression(node) &&
+            !declaredInDefaultLibrary(
+                accessedPropertySymbol(this.checker, node),
+            );
+        if (library && !expando)
             return this.at(node, {
                 kind: "global",
                 // A member of the global object is the global it names.

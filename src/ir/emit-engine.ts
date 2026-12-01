@@ -205,6 +205,11 @@ export interface EngineEmission {
         operator?: IrBinaryOperator | IrLogicalOperator,
     ): string;
     /**
+     * `delete object.<name>` on a view of a handle-held object (a DOM
+     * element's dataset entry), as a statement; undefined for another.
+     */
+    remove?(object: EngineOperand, name: string): string | undefined;
+    /**
      * `object.<vector>.<component>` read on a handle-held object; undefined
      * where the vector is no lane of the object.
      */

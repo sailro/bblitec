@@ -214,6 +214,31 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /run_window_application/);
 });
 
+test("reacts at run time to the promise of a load the native runtime completes at once", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    const scene = createSceneContext(engine);
+    await Promise.all([loadGltf(engine, "https://example.com/model.glb").then((asset) => addToScene(scene, asset))]);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "realm-load-then.ts" },
+    );
+    // A realm program: the load's result is held, its promise resolved with it.
+    assert.match(cpp, /run_window_application/);
+    assert.match(
+        cpp,
+        /bbl::ir::promise_then\(bbl::ir::promise_resolve\(bbl::ir::box_engine<bbl::AssetHandle>\(bbl::load_gltf\(/,
+    );
+});
+
 test("keeps an entry wrapper async where an await does not settle at generation: a realm program", () => {
     const { facts, dump } = staged(`import { createEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -716,7 +741,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /\[&\]\(auto& engine, bbl::ir::Value callback\) \{ return engine\.stopped \? bbl::ir::request_animation_frame\(callback\) : static_cast<double>\(bbl::request_animation_frame\(engine, bbl::ir::frame_callback\(callback\)\)\); \}\(\(\*(?:stored_engine|l\d+_engine)\), /,
+        /\[&\]\(bbl::Engine\* engine, bbl::ir::Value callback\) \{ return !engine \|\| engine->stopped \? bbl::ir::request_animation_frame\(callback\) : static_cast<double>\(bbl::request_animation_frame\(\(\*engine\), bbl::ir::frame_callback\(callback\)\)\); \}\((?:\(stored_engine\.weak_key\(\)\.expired\(\) \? nullptr : &\*stored_engine\)|&\(\*l\d+_engine\)), /,
     );
 });
 
@@ -1813,7 +1838,7 @@ main().catch(console.error);
                 ),
                 { fileName: "window-hook.ts" },
             ),
-        /window\.__hook read as a value is not spelled yet/,
+        /'window\.__hook' is not spelled yet/,
     );
 });
 
@@ -10730,6 +10755,83 @@ requestAnimationFrame(() => second.replaceChildren(shape));
             }),
         /Native SVG element 'div' is outside the bounded svg\/shape\/text\/image subset/,
     );
+});
+
+test("runs a page script observing its canvas with a named callback and removing an element from its parent", () => {
+    const { cpp } = compileIrSource(
+        STARTUP_ENTRY,
+        startupPageOptions(`(function () {
+  var overlay = document.createElement('div');
+  document.body.prepend(overlay);
+  var canvas = document.getElementById('renderCanvas');
+  if (!canvas) return;
+  function hide() {
+    if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+  }
+  function check() {
+    if (canvas.dataset.ready === 'true') { delete canvas.dataset.loading; hide(); return true; }
+    return false;
+  }
+  if (!check()) new MutationObserver(check).observe(canvas, { attributes: true, attributeFilter: ['data-ready'] });
+})();
+`),
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::nullable_engine\(bbl::ui_tree_element\([^;]*bbl::UiTreeRead::Parent\)\)/,
+    );
+    // A dataset entry's delete removes its attribute.
+    assert.match(
+        cpp,
+        /bbl::ui_remove_attribute\([^;]*"data-loading"\); return true;/,
+    );
+    assert.match(
+        cpp,
+        /bbl::pal::create_mutation_observer\(bbl::ir::void_callback\(/,
+    );
+});
+
+test("erases a fetch replacement as loading instrumentation, and reads an injected global as undefined", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+function install(canvas: HTMLElement): { done(): void } {
+    const engineKB = Math.max(0, (globalThis as { __DEMO_ENGINE_KB?: number }).__DEMO_ENGINE_KB ?? 0);
+    const original = globalThis.fetch;
+    const wrapped: typeof fetch = async (input, init) => {
+        const response = await original.call(globalThis, input, init);
+        canvas.dataset.progress = "50";
+        return response;
+    };
+    globalThis.fetch = wrapped;
+    canvas.dataset.loadingSize = engineKB > 0 ? "Engine " + engineKB + " KB" : "Assets";
+    return {
+        done(): void {
+            if (globalThis.fetch === wrapped) {
+                globalThis.fetch = original;
+            }
+            delete canvas.dataset.progress;
+        },
+    };
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const progress = install(canvas);
+    const engine = await createEngine(canvas);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    progress.done();
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "fetch-instrumentation.ts" },
+    );
+    // A realm program, whose canvas's dataset is its document's.
+    assert.match(cpp, /run_window_application/);
+    assert.doesNotMatch(cpp, /fetch/);
 });
 
 test("refuses a window listener in a program that is no application realm, without throwing", () => {

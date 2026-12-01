@@ -9,6 +9,7 @@ import ts from "typescript";
 import { compileSource } from "../src/compiler.js";
 import type { CompileOptions } from "../src/compiler/types.js";
 import {
+    HEADLESS_REALM_FLAGS,
     headlessRealmHost,
     optionalNativeFixtureTools,
     runGeneratedProgram,
@@ -140,7 +141,7 @@ export async function checkKeyboardWindowProgram(
         return;
     }
     runGeneratedProgram(tools, name, result.cpp + headlessRealmHost(), {
-        flags: ["/DBBLITE_WORKERS=1", "/DBBLITE_HAS_UI=1"],
+        flags: [...HEADLESS_REALM_FLAGS],
         timeoutMs: 10000,
         expectedOutput: "",
     });

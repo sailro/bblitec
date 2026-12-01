@@ -32,6 +32,7 @@ import {
 } from "../engine-operations.js";
 import { emitProgram, type EngineProgram } from "./emit-cpp.js";
 import {
+    uiElementDelete,
     uiElementRead,
     uiElementWrite,
     type UiElementStore,
@@ -379,6 +380,7 @@ function engineOriginated(
         read: (object, name, node) =>
             uiElementRead(object, name, documentEngine, options.realm, node) ??
             engine(() => emission.read(object, name, node)),
+        remove: (object, name) => uiElementDelete(object, name, documentEngine),
         write: (object, name, value, node, operator) =>
             uiElementWrite({
                 object,

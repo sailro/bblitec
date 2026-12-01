@@ -121,15 +121,18 @@ export function defineHostAccessor(
     return `bbl::pal::WorkerRealm::current().define_host_accessor(${realmHostAccessorSlot(key)}, ${getterCpp}, ${configurable});`;
 }
 
+/** Whether a global host property is browser loading instrumentation (`fetch`), erased. */
+export function isInstrumentationHostGlobal(name: string): boolean {
+    return HOST_GLOBALS.get(name)?.kind === "instrumentation";
+}
+
 /** Whether an assignment to `target` replaces erased browser instrumentation. */
 export function isInstrumentationHostWrite(
     context: Context,
     target: ts.Expression,
 ): boolean {
     const name = context.libraryGlobal(target);
-    return (
-        name !== undefined && HOST_GLOBALS.get(name)?.kind === "instrumentation"
-    );
+    return name !== undefined && isInstrumentationHostGlobal(name);
 }
 
 /** A write of a Window realm global host property no table row represents. */

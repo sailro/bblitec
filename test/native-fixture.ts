@@ -1047,6 +1047,12 @@ export function writeFixtureHeaders(
     return directory;
 }
 
+/** The defines a program run in `headlessRealmHost` builds with. */
+export const HEADLESS_REALM_FLAGS: readonly string[] = [
+    "/DBBLITE_WORKERS=1",
+    "/DBBLITE_HAS_UI=1",
+];
+
 /**
  * An application realm on the native event loop, without a display; the
  * options are `windowApplicationHost`'s.
