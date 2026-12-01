@@ -591,6 +591,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::array_buffer_value(${data.cpp})`,
                     value: true,
                 };
+            // An engine object a helper may not have (a grab's texture
+            // before its task's frame graph built it): null, or boxed.
+            if (
+                data?.dataType.kind === "optional" &&
+                data.dataType.inner.kind === "handle"
+            )
+                return {
+                    cpp: `bbl::ir::nullable_engine(${data.cpp})`,
+                    value: true,
+                };
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);

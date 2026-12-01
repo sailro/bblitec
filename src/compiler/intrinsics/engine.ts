@@ -5,6 +5,7 @@ import {
     geometryRendererTaskCpp,
     postProcessCompositeCpp,
     postProcessTaskCpp,
+    RENDER_TASK_TRANSMISSION,
     sceneContextCreationCpp,
 } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
@@ -162,7 +163,6 @@ import {
     compileOptionalStaticBoolean,
     validateObjectProperties,
 } from "../option-helpers.js";
-import { pinnedTransmissionGrabSize } from "../../lowering/pinned-texture.js";
 import {
     compileGpuTaskTimingIntrinsic,
     type GpuTaskTimingIntrinsicContext,
@@ -264,12 +264,7 @@ function reachRenderer(
     context.reachFeature("renderer:geometry-output", call);
 }
 
-/**
- * `enableRenderTaskTransmission(task, engine, options)` in the pin's raw
- * mode: `applyTransmissionOptions` stores each given option on the task and
- * the grab reads stay live. The linear arm retargets the task to an
- * offscreen HDR target with a trailing tone-map pass, which is not lowered.
- */
+/** `enableRenderTaskTransmission(task, engine, options)` (`RENDER_TASK_TRANSMISSION`). */
 function compileRenderTaskTransmission(
     context: EngineIntrinsicContext,
     call: ts.CallExpression,
@@ -280,7 +275,7 @@ function compileRenderTaskTransmission(
     if (!task.renderTask)
         context.fail(
             argumentAt(call, 0),
-            "enableRenderTaskTransmission requires a render task.",
+            RENDER_TASK_TRANSMISSION.renderTaskRefusal,
         );
     const engine = context.compileValue(argumentAt(call, 1));
     context.expectKind(engine, "engine", argumentAt(call, 1));
@@ -293,14 +288,8 @@ function compileRenderTaskTransmission(
         validateObjectProperties(
             context,
             object,
-            [
-                "linear",
-                "copyCount",
-                "generateMipmaps",
-                "mipLevelCount",
-                "grabDepth",
-            ],
-            "Render-task transmission supports linear, copyCount, generateMipmaps, mipLevelCount, and grabDepth.",
+            RENDER_TASK_TRANSMISSION.options,
+            RENDER_TASK_TRANSMISSION.optionsRefusal,
         );
     const linear = object && context.objectProperty(object, "linear");
     if (
@@ -311,37 +300,42 @@ function compileRenderTaskTransmission(
             "Render-task transmission's linear option",
         )
     )
-        context.fail(
-            linear ?? call,
-            "Render-task transmission requires linear: false; the linear offscreen retarget and its tone-map pass are not lowered.",
-        );
+        context.fail(linear ?? call, RENDER_TASK_TRANSMISSION.linearRefusal);
     const optional = (
         name: string,
         compile: (expression: ts.Expression) => string,
-    ): string => {
+    ): string | undefined => {
         const expression = object && context.objectProperty(object, name);
-        return expression ? compile(expression) : "std::nullopt";
+        return expression && compile(expression);
     };
     const engineCpp = context.requireEngine(task, call);
-    reachRenderer(context, call);
-    context.reachFeature("frame-graph:render-task-transmission", call);
-    // A target not proven single-sample may grab through the pin's
-    // multisampled arms.
+    for (const feature of RENDER_TASK_TRANSMISSION.features)
+        context.reachFeature(feature, call);
     if (!task.singleSampleTarget)
         context.reachFeature(
-            "frame-graph:multisampled-task-transmission",
+            RENDER_TASK_TRANSMISSION.multisampledFeature,
             call,
         );
     return {
         kind: "transmission-grab",
-        cpp:
-            `bbl::enable_render_task_transmission(${engineCpp}, ${task.cpp}, ` +
-            `bbl::RenderTaskTransmission{` +
-            `${pinnedTransmissionGrabSize(sharedPinnedContext())}u, ` +
-            `${optional("copyCount", (e) => context.compileNumber(e, "double"))}, ` +
-            `${optional("generateMipmaps", (e) => context.compileBoolean(e))}, ` +
-            `${optional("mipLevelCount", (e) => context.compileNumber(e, "double"))}, ` +
-            `${optional("grabDepth", (e) => context.compileBoolean(e))}})`,
+        cpp: RENDER_TASK_TRANSMISSION.cpp(
+            engineCpp,
+            task.cpp,
+            RENDER_TASK_TRANSMISSION.optionsCpp({
+                copyCount: optional("copyCount", (e) =>
+                    context.compileNumber(e, "double"),
+                ),
+                generateMipmaps: optional("generateMipmaps", (e) =>
+                    context.compileBoolean(e),
+                ),
+                mipLevelCount: optional("mipLevelCount", (e) =>
+                    context.compileNumber(e, "double"),
+                ),
+                grabDepth: optional("grabDepth", (e) =>
+                    context.compileBoolean(e),
+                ),
+            }),
+        ),
         engineCpp,
     };
 }

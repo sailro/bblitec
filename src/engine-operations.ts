@@ -26,6 +26,7 @@ import {
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
 import { sharedPinnedContext } from "./lowering/context.js";
+import { pinnedTransmissionGrabSize } from "./lowering/pinned-texture.js";
 import {
     areaLightLtcSources,
     rectAreaLightDefaultIntensity,
@@ -110,6 +111,53 @@ export const SPLAT_DATA_UPDATE = {
 } as const satisfies {
     readonly feature: Feature;
     readonly spell: (engine: string, cloud: string, buffer: string) => string;
+};
+
+/**
+ * `enableRenderTaskTransmission(task, engine, options)` in the pin's raw
+ * mode, as both pipelines spell it: `applyTransmissionOptions` stores each
+ * given option on the task (an omitted one `std::nullopt`) and the grab's
+ * reads stay live. The linear arm retargets the task to an offscreen HDR
+ * target with a trailing tone-map pass, which is not lowered. A target not
+ * proven single-sample also reaches the multisampled grab arms
+ * (`multisampledFeature`).
+ */
+export const RENDER_TASK_TRANSMISSION = {
+    options: [
+        "linear",
+        "copyCount",
+        "generateMipmaps",
+        "mipLevelCount",
+        "grabDepth",
+    ],
+    optionsRefusal:
+        "Render-task transmission supports linear, copyCount, generateMipmaps, mipLevelCount, and grabDepth.",
+    linearRefusal:
+        "Render-task transmission requires linear: false; the linear offscreen retarget and its tone-map pass are not lowered.",
+    renderTaskRefusal: "enableRenderTaskTransmission requires a render task.",
+    features: [
+        "renderer:scene",
+        "renderer:geometry-output",
+        "frame-graph:render-task-transmission",
+    ],
+    multisampledFeature: "frame-graph:multisampled-task-transmission",
+    optionsCpp: (options: {
+        readonly copyCount?: string | undefined;
+        readonly generateMipmaps?: string | undefined;
+        readonly mipLevelCount?: string | undefined;
+        readonly grabDepth?: string | undefined;
+    }): string =>
+        `bbl::RenderTaskTransmission{${pinnedTransmissionGrabSize(sharedPinnedContext())}u, ` +
+        `${options.copyCount ?? "std::nullopt"}, ` +
+        `${options.generateMipmaps ?? "std::nullopt"}, ` +
+        `${options.mipLevelCount ?? "std::nullopt"}, ` +
+        `${options.grabDepth ?? "std::nullopt"}}`,
+    cpp: (engine: string, task: string, options: string): string =>
+        `bbl::enable_render_task_transmission(${engine}, ${task}, ${options})`,
+} as const satisfies {
+    readonly features: readonly Feature[];
+    readonly multisampledFeature: Feature;
+    readonly [key: string]: unknown;
 };
 
 /**
@@ -1281,13 +1329,16 @@ export function uniformComponentsFromBag(
     value: SpelledField,
     count: number,
 ): string[] {
-    if (count === 1) return [`static_cast<float>(${value.cpp})`];
+    // Each lane converted from the form it is held in (`canvas.width` boxed).
+    const lane = (field: SpelledField): string =>
+        `static_cast<float>(${field.number?.() ?? field.fail("A shader uniform lane is a number.")})`;
+    if (count === 1) return [lane(value)];
     const lanes = value.elements?.();
     if (!lanes || lanes.length !== count)
         return value.fail(
             `A ${count}-lane shader uniform value is spelled from an array literal of its lanes only.`,
         );
-    return lanes.map((lane) => `static_cast<float>(${lane.cpp})`);
+    return lanes.map(lane);
 }
 
 /**
@@ -2247,6 +2298,52 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (_engine, [scene]) => scene ?? "",
         result: "frame-graph",
+        synchronous: true,
+    },
+    /**
+     * A render task's own scene-colour grab, its options a bag
+     * (`RENDER_TASK_TRANSMISSION`); the engine reach checks the raw mode
+     * and reaches the multisampled arms a target not proven single-sample
+     * takes.
+     */
+    enableRenderTaskTransmission: {
+        features: RENDER_TASK_TRANSMISSION.features,
+        parameters: [
+            handle("task"),
+            handle("engine"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    const spelled = (
+                        name: string,
+                        form: "number" | "boolean",
+                    ): string | undefined => {
+                        const field = options.field?.(name);
+                        return (
+                            field &&
+                            (field[form]?.() ??
+                                options.fail(
+                                    `Render-task transmission's ${name} is a ${form} here.`,
+                                ))
+                        );
+                    };
+                    return RENDER_TASK_TRANSMISSION.optionsCpp({
+                        copyCount: spelled("copyCount", "number"),
+                        generateMipmaps: spelled("generateMipmaps", "boolean"),
+                        mipLevelCount: spelled("mipLevelCount", "number"),
+                        grabDepth: spelled("grabDepth", "boolean"),
+                    });
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [task, engine, options]) =>
+            RENDER_TASK_TRANSMISSION.cpp(
+                engine ?? "",
+                task ?? "",
+                options ?? RENDER_TASK_TRANSMISSION.optionsCpp({}),
+            ),
+        result: "transmission-grab",
         synchronous: true,
     },
     /**
