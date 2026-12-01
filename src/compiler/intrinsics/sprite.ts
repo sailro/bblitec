@@ -17,6 +17,7 @@ import { handleCppType } from "../data-types/handles.js";
 import {
     ENGINE_OPERATIONS,
     SPRITE_2D_HIT_FIELDS,
+    SPRITE_DEPTH_HOST_REFUSAL,
     sprite2DLayerOptionsCpp,
     sprite2DPropsStructCpp,
     billboardOptions,
@@ -2248,20 +2249,15 @@ function compileAddDepthHostedSpriteLayer(
     context.expectKind(scene, "scene", argumentAt(call, 0));
     const layer = context.compileValue(argumentAt(call, 1));
     context.expectKind(layer, "sprite-layer", argumentAt(call, 1));
-    if (layer.spriteDepthMode === "none") {
-        context.fail(
-            argumentAt(call, 1),
-            'Depth-hosted sprites require depth != "none".',
-        );
-    }
+    if (layer.spriteDepthMode === "none")
+        context.fail(argumentAt(call, 1), SPRITE_DEPTH_HOST_REFUSAL);
     context.expectSameEngine(scene, layer, call);
-    context.reachFeature("sprite:2d", call);
-    context.reachFeature("sprite:2d-depth-host", call);
-    context.reachFeature("renderer:sprite", call);
-    context.reachFeature("renderer:scene", call);
+    const operation = ENGINE_OPERATIONS.addDepthHostedSpriteLayerToScene;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     context.emit({
         kind: "expression",
-        code: `bbl::add_depth_hosted_sprite_layer(${scene.cpp}, ${layer.cpp});`,
+        code: `${operation.spell("", [scene.cpp, layer.cpp])};`,
     });
     return { kind: "void", cpp: "" };
 }

@@ -1678,6 +1678,50 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("sprite:uv-scroll"));
 });
 
+test("holds a sprite's index and hosts a depth-tested layer in its scene", () => {
+    const source = (
+        depth: string,
+    ) => `import { addDepthHostedSpriteLayerToScene, addSprite2DIndex, createArcRotateCamera, createEngine, createSceneContext, createSprite2DLayer, loadSpriteAtlas, registerScene, startEngine, updateSprite2DIndex } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+    });
+    const layer = createSprite2DLayer(atlas, { capacity: 2, depth: "${depth}" });
+    const index = addSprite2DIndex(layer, { positionPx: [10, 10], sizePx: [16, 16], frame: 0, z: 0.5 });
+    updateSprite2DIndex(layer, index, { positionPx: [20, 10] });
+    addDepthHostedSpriteLayerToScene(scene, layer);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+    const options = {
+        fileName: resolve(
+            "corpus/babylon-lite/lab/lite/src/lite",
+            "sprite-depth.ts",
+        ),
+        publicUrl: pinnedLabPublicUrl(),
+    };
+    const { cpp, manifest } = compileIrSource(source("test-write"), options);
+    // The index the add returns, a number, is the patch's.
+    assert.match(
+        cpp,
+        /(?:double|auto) (\w+) = [^;]*bbl::add_sprite_2d_index\([^;]*;[\s\S]*bbl::update_sprite_2d_index\([^;]*, \1, /,
+    );
+    assert.match(cpp, /bbl::add_depth_hosted_sprite_layer\(\w+, \w+\)/);
+    assert.ok(manifest.features.includes("sprite:2d-depth-host"));
+    assert.throws(
+        () => compileIrSource(source("none"), options),
+        /Depth-hosted sprites require depth != "none"\./,
+    );
+});
+
 test("spells an orthographic camera's bounds and its live half height", () => {
     const source = (
         bounds: string,

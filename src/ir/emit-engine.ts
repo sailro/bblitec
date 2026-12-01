@@ -2135,12 +2135,14 @@ function spellArgument(
 /** What an engine operation's call yields: its engine object's handle, or a plain value it builds. */
 function engineCallResult(
     operation: EngineOperation,
-): Pick<EngineSpelled, "handle" | "value"> {
+): Pick<EngineSpelled, "handle" | "value" | "primitive"> {
     return operation.result
         ? { handle: operation.result }
         : operation.value
           ? { value: true }
-          : {};
+          : operation.primitive
+            ? { primitive: operation.primitive }
+            : {};
 }
 
 function spelledField(operand: EngineOperand, operation: string): SpelledField {

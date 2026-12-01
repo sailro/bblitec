@@ -1223,6 +1223,8 @@ export interface EngineOperation {
     readonly held?: (result: string) => string;
     /** Whether its result is a plain JavaScript value its spelling builds (`bbl::ir::Value`), not an engine object. */
     readonly value?: true;
+    /** Its result where it is a native primitive (`addSprite2DIndex`'s index, a double). */
+    readonly primitive?: "number";
     /**
      * The call over its operands as run-time spellings, in place of
      * `spell`: one whose native call the operands' engine objects choose.
@@ -2108,6 +2110,10 @@ export function sprite2DPropsStructCpp(props: Sprite2DPropsSpelling): string {
         `${named(props.z, "0.0")}}`
     );
 }
+
+/** The refusal of a depth-hosted layer created with depth "none", which the pinned host rejects. */
+export const SPRITE_DEPTH_HOST_REFUSAL =
+    'Depth-hosted sprites require depth != "none".';
 
 /** The fields of `pickSprite2D`'s hit, in the pin's order, and their `bbl::Sprite2DPickResult` reads. */
 export const SPRITE_2D_HIT_FIELDS = [
@@ -6723,6 +6729,7 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [layer, props]) =>
             `bbl::add_sprite_2d_index(${engine}, ${layer}, ${props})`,
+        primitive: "number",
         synchronous: true,
     },
     /**
@@ -6932,6 +6939,23 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [scene, system]) =>
             `bbl::add_billboard_system(${scene}, ${system})`,
+        synchronous: true,
+    },
+    /**
+     * A layer drawn in the scene's pass, depth-tested: one created with a
+     * depth other than "none" (`SPRITE_DEPTH_HOST_REFUSAL`).
+     */
+    addDepthHostedSpriteLayerToScene: {
+        features: [
+            "sprite:2d",
+            "sprite:2d-depth-host",
+            "renderer:sprite",
+            "renderer:scene",
+        ],
+        parameters: [handle("scene"), handle("sprite-layer")],
+        required: 2,
+        spell: (_engine, [scene, layer]) =>
+            `bbl::add_depth_hosted_sprite_layer(${scene}, ${layer})`,
         synchronous: true,
     },
     /**

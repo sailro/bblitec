@@ -178,6 +178,7 @@ import {
     PARENT_STORE,
     SET_PARENT,
     CHILD_PUSH,
+    SPRITE_DEPTH_HOST_REFUSAL,
     SCENE_REMOVAL,
     SCENE_SKELETON,
     rectAreaLightingCpp,
@@ -4342,7 +4343,10 @@ function reachOnce(
                                 ),
                         ))
                 )
-                    return refuse(options.node, ANIMATION_ADDITIVE.optionsRefusal);
+                    return refuse(
+                        options.node,
+                        ANIMATION_ADDITIVE.optionsRefusal,
+                    );
                 const time =
                     fields?.kind === "object"
                         ? objectField(fields, "referenceTime")
@@ -4352,7 +4356,10 @@ function reachOnce(
                         ? objectField(fields, "referenceFrame")
                         : undefined;
                 if (time && frame)
-                    refuse((fields ?? call).node, ANIMATION_ADDITIVE.bothRefusal);
+                    refuse(
+                        (fields ?? call).node,
+                        ANIMATION_ADDITIVE.bothRefusal,
+                    );
                 const selected = time ?? frame;
                 const reference = selected ? generationValue(selected) : 0;
                 if (typeof reference !== "number")
@@ -5131,6 +5138,19 @@ function reachOnce(
                     "A sprite clear colour generation does not know is not reached yet.",
                 );
                 sceneManifest.recordPureSpriteVertex();
+                return undefined;
+            }
+            // A depth-hosted layer, one the reach knows created with a depth.
+            case "addDepthHostedSpriteLayerToScene": {
+                const argumentLayer = argument(call, 1);
+                const layer = argumentLayer && expression(argumentLayer);
+                if (!argumentLayer || layer?.kind !== "sprite-layer")
+                    return refuse(
+                        argumentLayer?.node ?? call.node,
+                        "A depth-hosted sprite layer the engine reach does not know.",
+                    );
+                if (layer.depth === "none")
+                    refuse(argumentLayer.node, SPRITE_DEPTH_HOST_REFUSAL);
                 return undefined;
             }
             case "createEffectRenderTask": {
@@ -6890,50 +6910,50 @@ function reachOnce(
               ? constructorField(program, owner.owner, name)
                   ? owner.fields.get(name)
                   : undefined
-            : owner?.kind === "ssao-task" && name === "temporal"
-              ? { kind: "ssao-temporal", manifest: owner.manifest }
-              : owner?.kind === "mesh" && name === "material"
-                ? meshMaterial(owner.sceneMeshIndex)
-                : owner?.kind === "asset" && name === "entities"
-                  ? {
-                        kind: "asset-entities",
-                        ...(owner.asset ? { asset: owner.asset } : {}),
-                        ...(owner.container === undefined
-                            ? {}
-                            : { container: owner.container }),
-                    }
-                  : owner?.kind === "particle-set" && name === "systems"
-                    ? { kind: "particle-systems", set: owner.set }
-                    : owner?.kind === "light" && name === "shadowGenerator"
-                      ? lightShadowGenerator(owner.value)
-                      : owner?.kind === "runtime-mesh" && name === "material"
-                        ? {
-                              kind: "material",
-                              value: {
-                                  kind: "material",
-                                  cpp: "",
-                                  ...carriedMaterialFacts({
-                                      kind: "mesh",
-                                      cpp: "",
-                                      ...(owner.whole && owner.walk
-                                          ? { assetWholeMeshList: owner.walk }
-                                          : {}),
-                                  }),
-                              },
-                          }
-                        : owner?.kind === "render-target-texture"
-                          ? renderTargetTextureMember(owner, name)
-                          : owner?.kind === "material"
-                            ? materialTexture(name)
-                            : owner?.kind !== "scene"
-                              ? undefined
-                              : name === "camera"
-                                ? owner.camera
-                                : name === "imageProcessing"
-                                  ? { kind: "image-processing" }
-                                  : name === "meshes"
-                                    ? { kind: "runtime-meshes" }
-                                    : undefined;
+              : owner?.kind === "ssao-task" && name === "temporal"
+                ? { kind: "ssao-temporal", manifest: owner.manifest }
+                : owner?.kind === "mesh" && name === "material"
+                  ? meshMaterial(owner.sceneMeshIndex)
+                  : owner?.kind === "asset" && name === "entities"
+                    ? {
+                          kind: "asset-entities",
+                          ...(owner.asset ? { asset: owner.asset } : {}),
+                          ...(owner.container === undefined
+                              ? {}
+                              : { container: owner.container }),
+                      }
+                    : owner?.kind === "particle-set" && name === "systems"
+                      ? { kind: "particle-systems", set: owner.set }
+                      : owner?.kind === "light" && name === "shadowGenerator"
+                        ? lightShadowGenerator(owner.value)
+                        : owner?.kind === "runtime-mesh" && name === "material"
+                          ? {
+                                kind: "material",
+                                value: {
+                                    kind: "material",
+                                    cpp: "",
+                                    ...carriedMaterialFacts({
+                                        kind: "mesh",
+                                        cpp: "",
+                                        ...(owner.whole && owner.walk
+                                            ? { assetWholeMeshList: owner.walk }
+                                            : {}),
+                                    }),
+                                },
+                            }
+                          : owner?.kind === "render-target-texture"
+                            ? renderTargetTextureMember(owner, name)
+                            : owner?.kind === "material"
+                              ? materialTexture(name)
+                              : owner?.kind !== "scene"
+                                ? undefined
+                                : name === "camera"
+                                  ? owner.camera
+                                  : name === "imageProcessing"
+                                    ? { kind: "image-processing" }
+                                    : name === "meshes"
+                                      ? { kind: "runtime-meshes" }
+                                      : undefined;
     /** The `processAreaLightTexture` calls no light's `emissionTexture` store takes whole. */
     const unstoredAreaLightImages = new Set<IrExpression>();
     /** The material run order last stored on each scene mesh. */
@@ -8024,7 +8044,8 @@ function reachOnce(
                             !literal &&
                             !calledOnce(fn) &&
                             (unorderedFunctions.has(fn) ||
-                                (referenced.has(fn) && !calledDirectly.has(fn)) ||
+                                (referenced.has(fn) &&
+                                    !calledDirectly.has(fn)) ||
                                 !needsRunOrder(fn.body, parametersOf(fn)))
                         )
                             return bindAtRunTime(fn, args);
