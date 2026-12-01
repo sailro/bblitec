@@ -567,6 +567,10 @@ import {
 } from "../compiler/intrinsics/particle.js";
 import { pinnedDefaultFlag } from "../lowering/pinned-material-defaults.js";
 import {
+    TEXTURE_UV_PROPERTIES,
+    TEXTURE_UV_REFUSALS,
+} from "../lowering/standard-uv-transform-lowerer.js";
+import {
     isTextLayoutNumber,
     loadTextFont,
     promoteLiveTextData,
@@ -1016,6 +1020,12 @@ export type StoreSpelling =
     | { readonly kind: "scene-node-name" }
     /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
     | { readonly kind: "tracked-layer-field"; readonly field: string }
+    /** A `Texture2D`'s UV transform property (`TEXTURE_UV_PROPERTIES`): its record field, and its value when generation settles it (`invertY`). */
+    | {
+          readonly kind: "texture-uv";
+          readonly record: string;
+          readonly known?: boolean;
+      }
     /** A material's `plugins` list folded at generation: the signature or index its attach names (`recordMaterialPluginList`). */
     | { readonly kind: "material-plugins"; readonly signature: number }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
@@ -6479,6 +6489,12 @@ function reachOnce(
             storeSpellings.set(node, { kind: "ssao-normal", input: "read" });
     };
     /** A store to an engine object's property; `plain` for `=`, not a compound one. */
+    /**
+     * The textures a material slot took a copy of, in run order, which a
+     * later write of a UV transform property would not reach
+     * (`TEXTURE_UV_REFUSALS.bound`).
+     */
+    const boundTextures = new Set<Reached>();
     const store = (
         owner: Reached | undefined,
         name: string,
@@ -6645,6 +6661,27 @@ function reachOnce(
             });
             return;
         }
+        // A texture's UV transform property, written on the texture before
+        // a material slot takes its copy (`boundTextures`); its `invertY`
+        // is composition input, which generation settles.
+        const uv = owner?.kind === "texture" ? TEXTURE_UV_PROPERTIES[name] : undefined;
+        if (uv && owner?.kind === "texture") {
+            if (!plain)
+                refuse(node, `A texture's ${name} takes a plain store.`);
+            if (owner.storage !== "pixels" && owner.storage !== "file")
+                refuse(node, TEXTURE_UV_REFUSALS.storage(name));
+            if (boundTextures.has(owner))
+                refuse(node, TEXTURE_UV_REFUSALS.bound(name));
+            const known = generationValue(stored);
+            if (uv.value === "boolean" && typeof known !== "boolean")
+                refuse(node, TEXTURE_UV_REFUSALS.invertY);
+            storeSpellings.set(node, {
+                kind: "texture-uv",
+                record: uv.record,
+                ...(typeof known === "boolean" ? { known } : {}),
+            });
+            return;
+        }
         // A Standard material's diffuse slot takes the texture through the
         // setter of its storage, which emission spells (`storeSpellings`).
         if (owner?.kind === "material" && name === "diffuseTexture") {
@@ -6653,6 +6690,7 @@ function reachOnce(
                     node,
                     "A diffuse texture the engine reach does not know.",
                 );
+            boundTextures.add(value);
             // The pin clears the slot for undefined, which the setter does not take.
             if (checker.getNonNullableType(stored.type) !== stored.type)
                 refuse(
@@ -6696,6 +6734,7 @@ function reachOnce(
                     `A PBR ${name} other than a loaded file texture is not reached yet.`,
                 );
             reachFeature("material:pbr", node);
+            boundTextures.add(value);
             recordPbrTextureSlotWrite(
                 sceneManifest,
                 owner.value,

@@ -8000,6 +8000,75 @@ main().catch(console.error);
     );
 });
 
+test("writes a texture's UV transform before a material takes it, and marks the material's per-texture transform", (t) => {
+    const source = (after: string, invert = "true") => `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, createTexture2DFromPixels, enableMaterialUvTransform, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const texture = createTexture2DFromPixels(engine, new Uint8Array(16).fill(255), 2, 2);
+    texture.uScale = 2;
+    texture.uAng = 0.5;
+    texture.invertY = ${invert};
+    const material = createStandardMaterial();
+    material.diffuseTexture = texture;
+    ${after}
+    enableMaterialUvTransform(material);
+    const plane = createPlane(engine, { width: 1, height: 1 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(""), {
+        fileName: "texture-uv.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::ir::texture_uv_record\(\w+\)\.uv_transform\.u_scale = 2\.0;/,
+    );
+    assert.match(cpp, /bbl::ir::texture_uv_record\(\w+\)\.uv_invert_y = true;/);
+    assert.match(cpp, /bbl::enable_material_uv_transform\(/);
+    assert.ok(manifest.features.includes("material:standard-uv-transform"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/texture-uv");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    const refuses = (detail: string, after: string, invert?: string) =>
+        assert.throws(
+            () =>
+                compileIrSource(source(after, invert), {
+                    fileName: "texture-uv.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
+    // The material's slot took a copy: a later write would not reach it.
+    refuses(
+        "'vScale' is written after this texture was bound to a material, where the slot already took its copy. Upstream binds one object, so the write would reach the material there and not here.",
+        "texture.vScale = 3;",
+    );
+    // invertY is composition input.
+    refuses(
+        "A texture's `invertY` is composition input — the lightmap extension folds it against `uAng` — so it settles at generation.",
+        "",
+        "Math.random() < 0.5",
+    );
+});
+
 test("clips a scene by a plane and makes a mesh whose optional streams the run settles", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createMeshFromData, createSceneContext, registerScene, setClipPlane, startEngine } from "babylon-lite";

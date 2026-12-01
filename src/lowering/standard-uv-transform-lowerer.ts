@@ -82,6 +82,24 @@ export const TEXTURE_UV_PROPERTIES: Readonly<
     invertY: { record: "uv_invert_y", value: "boolean" },
 };
 
+/** Why a store of a `TEXTURE_UV_PROPERTIES` property refuses, in either pipeline. */
+export const TEXTURE_UV_REFUSALS = {
+    storage: (property: string): string =>
+        `Reached '${property}' writes land on a ` +
+        "createTexture2DFromPixels or loadTexture2D texture; a solid " +
+        "colour and a render attachment carry no transform this port " +
+        "reads back.",
+    bound: (property: string): string =>
+        `'${property}' is written after this texture was bound ` +
+        "to a material, where the slot already took its " +
+        "copy. Upstream binds one object, so the write " +
+        "would reach the material there and not here.",
+    invertY:
+        "A texture's `invertY` is composition input — the lightmap " +
+        "extension folds it against `uAng` — so it settles at " +
+        "generation.",
+} as const;
+
 /**
  * The record correspondences the caller holds, passed in rather than
  * restated.

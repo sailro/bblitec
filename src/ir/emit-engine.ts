@@ -913,6 +913,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     node,
                     "A compound store to an engine property is not spelled yet.",
                 );
+            // A texture's UV transform property, on its own record.
+            const uv = options.storeSpellings.get(node);
+            if (object.handle === "texture" && uv?.kind === "texture-uv")
+                return `bbl::ir::texture_uv_record(${object.cpp}).${uv.record} = ${
+                    uv.known === undefined
+                        ? spellArgument(
+                              { kind: "number", precision: "double" },
+                              value,
+                              name,
+                          )
+                        : String(uv.known)
+                };`;
             // A material's plugin list, which the reach folded.
             const plugins = options.storeSpellings.get(node);
             if (

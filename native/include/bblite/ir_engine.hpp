@@ -6,7 +6,8 @@
 // pin's objects carry them, a loaded punctual light's included. The first read that hands scene nodes to the
 // program (`asset_entities`, `scene_node_children_value`) installs them; any
 // other key, or another engine object, stays `Unsupported`. Engine records
-// the pin holds as plain objects (`vat_clips`) are made here too.
+// the pin holds as plain objects (`vat_clips`) are made here too, and the
+// record a texture's UV transform properties write (`texture_uv_record`).
 
 #include <bblite/ir_runtime.hpp>
 #include <bblite/runtime.hpp>
@@ -180,6 +181,28 @@ inline void install_scene_node_reads(Engine& engine) {
         }
     }
     return clips;
+}
+
+/**
+ * What a `Texture2D`'s UV transform properties write
+ * (`TEXTURE_UV_PROPERTIES`): a pixels texture's own fields, a loaded
+ * texture's data's.
+ */
+struct TextureUvRecord {
+    TextureUvTransform& uv_transform;
+    bool& uv_invert_y;
+};
+
+[[nodiscard]] inline TextureUvRecord texture_uv_record(PixelsTexture& texture) {
+    return {texture.uv_transform, texture.uv_invert_y};
+}
+
+[[nodiscard]] inline TextureUvRecord texture_uv_record(FileTexture& texture) {
+    return {texture.data.uv_transform, texture.data.uv_invert_y};
+}
+
+[[nodiscard]] inline TextureUvRecord texture_uv_record(StoredTexture& texture) {
+    return std::visit([](auto& each) { return texture_uv_record(each); }, texture);
 }
 
 /** A scene node's name read off its handle (`scene_node_name`). */
