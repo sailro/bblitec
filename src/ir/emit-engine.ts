@@ -53,6 +53,7 @@ import {
     sceneLightListClearCpp,
     standardDiffuseTexture,
     materialRecordField,
+    meshRecordField,
     storedDiffuseOperand,
 } from "../compiler/assignments.js";
 import {
@@ -103,6 +104,9 @@ import {
     rectAreaLightEmissionCpp,
     unprocessedAreaLightImageCpp,
     MORPH_TARGETS,
+    SCENE_SKELETON,
+    TYPED_ARRAY_ELEMENTS,
+    type TypedArrayElement,
     type EngineArgument,
     type EngineOperation,
     type PreparedCall,
@@ -128,7 +132,8 @@ import type {
 } from "./model.js";
 import { refuse } from "./refusal.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
-import { holdsOnly } from "../compiler/type-facts.js";
+import { holdsOnly, isNullable } from "../compiler/type-facts.js";
+import { hasEffects } from "./effects.js";
 
 /**
  * Engine emission: how the IR's engine operations, engine object
@@ -258,12 +263,12 @@ export interface EngineOperand {
     ) => readonly string[] | undefined;
     /**
      * A typed-array operand as the native `js::TypedArray` of `element`
-     * (`f32` a Float32Array, `u32` a Uint32Array), sharing the value's
+     * (`TYPED_ARRAY_ELEMENTS`, or `u8` a Uint8Array), sharing the value's
      * buffer, checked at run time to be one (a TypeError naming `what`, the
      * operation); undefined when it is not held as a value.
      */
     readonly typedArray?: (
-        element: "f32" | "u32" | "u8",
+        element: TypedArrayElement | "u8",
         what: string,
     ) => string | undefined;
     /**
@@ -652,6 +657,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::array_buffer_value(${data.cpp})`,
                     value: true,
                 };
+            // A tuple a helper builds (a pick's `pickedPoint`), or may not
+            // have: its lanes as a fresh array, or null.
+            if (data?.dataType.kind === "tuple")
+                return { cpp: `bbl::ir::tuple_value(${data.cpp})`, value: true };
+            if (
+                data?.dataType.kind === "optional" &&
+                data.dataType.inner.kind === "tuple"
+            )
+                return {
+                    cpp: `bbl::ir::nullable_tuple(${data.cpp})`,
+                    value: true,
+                };
             // An engine object a helper may not have (a grab's texture
             // before its task's frame graph built it): null, or boxed.
             if (
@@ -895,6 +912,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         name,
                     ),
                 );
+            if (object.handle === "mesh" && name === "skeleton")
+                return SCENE_SKELETON.attach(
+                    options.engine,
+                    object.cpp,
+                    spellArgument(
+                        { kind: "handle", handle: "scene-skeleton" },
+                        value,
+                        name,
+                    ),
+                );
             // A light's parent, a scene node or null (the reach reached
             // `LIGHT_PARENT_FEATURE`).
             if (object.handle === "light" && name === "parent")
@@ -1020,7 +1047,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         )
                         .join(" ");
                 }
-                const known = generationValue(value.expression);
                 if (recordField.value === "number") {
                     const number = spellArgument(
                         { kind: "number", precision: "double" },
@@ -1032,14 +1058,27 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 const spelled =
                     recordField.value === "color3"
                         ? spellArgument({ kind: "color3" }, value, name)
-                        : typeof known === "boolean"
-                          ? String(known)
-                          : (value.asBoolean?.() ??
-                            refuse(
-                                node,
-                                `A ${name} value not held as a boolean is not spelled yet.`,
-                            ));
+                        : recordBoolean(value, name, node);
                 return `${record}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
+            }
+            // A mesh's boolean record field (`meshRecordField`, the entry
+            // compiler's table; its feature the engine reach's).
+            const meshField =
+                object.handle === "mesh" ? meshRecordField(name) : undefined;
+            if (meshField) {
+                // `undefined` stored where the field takes it: none.
+                const known = generationValue(value.expression);
+                const stored =
+                    meshField.optional && known === undefined
+                        ? "std::nullopt"
+                        : meshField.optional &&
+                            isNullable(value.expression.type)
+                          ? refuse(
+                                node,
+                                `A mesh's ${name} the run may leave undefined is not spelled yet.`,
+                            )
+                          : recordBoolean(value, name, node);
+                return `${recordAt(`${options.engine}.meshes`, object.cpp)}.${meshField.field} = ${stored};`;
             }
             // A mesh's bound override: the pin keeps the array it is given,
             // so only a fresh array literal or a value generation knows
@@ -1507,6 +1546,22 @@ function arithmetic(
           );
 }
 
+/** A boolean a record field stores: one generation knows, else the operand held as a boolean. */
+function recordBoolean(
+    value: EngineOperand,
+    name: string,
+    node: ts.Node,
+): string {
+    const known = generationValue(value.expression);
+    return typeof known === "boolean"
+        ? String(known)
+        : (value.asBoolean?.() ??
+              refuse(
+                  node,
+                  `A ${name} value not held as a boolean is not spelled yet.`,
+              ));
+}
+
 /** The light kind a light's static type names (`DirectionalLight`). */
 function lightKind(expression: IrExpression): LightKind | undefined {
     const name = expression.type.getSymbol()?.getName();
@@ -1609,11 +1664,11 @@ function spellArgument(
             // `ArrayLike` parameter of the pin also takes, is not spelled.
             if (
                 operand.expression.type.symbol?.getName() !==
-                (parameter.element === "f32" ? "Float32Array" : "Uint32Array")
+                TYPED_ARRAY_ELEMENTS[parameter.element].pinned
             )
                 return refuse(
                     node,
-                    `${operation}'s argument is a ${parameter.element === "f32" ? "Float32Array" : "Uint32Array"} here.`,
+                    `${operation}'s argument is a ${TYPED_ARRAY_ELEMENTS[parameter.element].pinned} here.`,
                 );
             return (
                 operand.typedArray?.(parameter.element, operation) ??
@@ -1742,16 +1797,48 @@ function optionSpellings(
                 : number;
         return (name) => (name === scalar ? cpp : undefined);
     }
-    const supplied =
-        typeof value === "number" && options.scalar !== undefined
-            ? { [options.scalar]: value }
-            : value !== null && typeof value === "object" && !isLaneList(value)
-              ? value
-              : refuse(
-                    node,
-                    `${operation}'s options are not an object generation knows here.`,
-                );
+    // An object literal some of whose number options only the run knows
+    // (a size a function's parameter gives): those read at run time, each
+    // once, where reading it runs no code; any other generation knows.
+    const fields =
+        value === UNKNOWN_AT_GENERATION
+            ? objectFields(operand.expression)
+            : undefined;
     const spelled = new Map<string, string>();
+    const known: Record<string, GenerationValue> = {};
+    for (const [name, field] of fields ?? []) {
+        const fieldValue = generationValue(field);
+        if (fieldValue !== UNKNOWN_AT_GENERATION) {
+            known[name] = fieldValue;
+            continue;
+        }
+        const form = options.forms[name];
+        const number =
+            (form === "number" || form === "float" || form === "double") &&
+            !hasEffects(field, true)
+                ? operand.field?.(name)?.asNumber?.()
+                : undefined;
+        if (number === undefined)
+            return refuse(
+                node,
+                `${operation}'s ${name} takes a number generation knows here.`,
+            );
+        const precision = form === "number" ? parameter.precision : form;
+        spelled.set(
+            name,
+            precision === "float" ? `static_cast<float>(${number})` : number,
+        );
+    }
+    const supplied = fields
+        ? known
+        : typeof value === "number" && options.scalar !== undefined
+          ? { [options.scalar]: value }
+          : value !== null && typeof value === "object" && !isLaneList(value)
+            ? value
+            : refuse(
+                  node,
+                  `${operation}'s options are not an object generation knows here.`,
+              );
     for (const [name, field] of Object.entries(supplied)) {
         const form = options.forms[name];
         if (!form) refuse(node, `${operation} has no option ${name}.`);

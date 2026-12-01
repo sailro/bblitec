@@ -89,11 +89,13 @@ class FlowNode {
  * value (`IrRepresentation`, from its checked type). The analysis only
  * narrows: a view several layouts reach is spelled with a switch on the
  * layout id, one it cannot follow (an intrinsic's object result, `any`)
- * is `dynamic`.
+ * is `dynamic`. `engineObjects`: whether the program holds engine
+ * objects at all (it reaches an engine, or is a page's realm).
  */
 export function analyzeStorage(
     program: IrProgram,
     checker: ts.TypeChecker,
+    engineObjects = true,
 ): IrStorage {
     const nodes = new Map<object, FlowNode>();
     const fields = new Map<string, FlowNode>();
@@ -968,7 +970,15 @@ export function analyzeStorage(
         }
     }
     return {
-        representation,
+        // A program holding no engine holds no engine object: a value its
+        // type names one of is any value (an empty list typed as handles).
+        representation: (value) => {
+            const held = representation(value);
+            return !engineObjects &&
+                (held.kind === "handle" || held.kind === "resource")
+                ? { kind: "dynamic" }
+                : held;
+        },
         layouts: (value) =>
             [...(storedNode(value)?.values ?? [])]
                 .filter(isLayout)

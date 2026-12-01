@@ -126,6 +126,8 @@ import {
     animationFadeTargetCpp,
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
+    SCENE_REMOVAL,
+    SCENE_SKELETON,
     rectAreaLightingCpp,
     rectAreaLtcTables,
     type EngineCreationOptions,
@@ -177,6 +179,7 @@ import {
 import { engineCanvasIds } from "../compiler/browser-erasure.js";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import { configureDecoderBase } from "../compiler/asset-decoders.js";
+import { GEOMETRY_VELOCITY } from "../compiler/intrinsics/geometry-velocity.js";
 import {
     BABYLON_LOAD_OPTIONS,
     BABYLON_LOAD_OPTIONS_REFUSAL,
@@ -250,6 +253,7 @@ import {
     recordMeshMaterialStore,
     recordReceiveShadowsStore,
     materialRecordField,
+    meshRecordField,
     materialRecordProperties,
     materialTypeFamily,
     standardDiffuseTexture,
@@ -616,11 +620,13 @@ let unprobed = 0;
 /** An operand as a placeholder of its run-time spelling, shaped as its literal. */
 function probedOperand(value: IrExpression, cpp: string): SpelledField {
     const read = unview(value);
+    const fields = objectFields(value);
     return {
         cpp,
         number: () => `${cpp}:number`,
         boolean: () => `${cpp}:boolean`,
         text: () => `${cpp}:text`,
+        typedArray: (element) => `${cpp}:${element}`,
         lanes: (count) =>
             Array.from({ length: count }, (_, index) => `${cpp}[${index}]`),
         fail: (message) => refuse(value.node, message),
@@ -632,11 +638,11 @@ function probedOperand(value: IrExpression, cpp: string): SpelledField {
                       ),
               }
             : {}),
-        ...(read.kind === "object"
+        ...(fields
             ? {
-                  names: read.layout.fields.map((field) => field.name),
+                  names: [...fields.keys()],
                   field: (name: string) => {
-                      const field = objectField(value, name);
+                      const field = fields.get(name);
                       return field && probedOperand(field, `${cpp}.${name}`);
                   },
               }
@@ -744,6 +750,8 @@ type Reached =
     | { readonly kind: "property-animation-group" }
     /** `createMorphTargets`' result, which a mesh's `morphTargets` store attaches. */
     | { readonly kind: "morph-targets" }
+    /** `createSkeleton`'s result, which a mesh's `skeleton` store attaches. */
+    | { readonly kind: "scene-skeleton" }
     /** An animation group mask generation folded: its target names and mode. */
     | {
           readonly kind: "animation-group-mask";
@@ -2147,6 +2155,8 @@ export function engineReach(
         switch (name) {
             case "createMorphTargets":
                 return { kind: "morph-targets" };
+            case "createSkeleton":
+                return { kind: "scene-skeleton" };
             case "installPbrTracking":
                 if (args[0]?.kind !== "material")
                     return refuse(
@@ -4679,6 +4689,74 @@ export function engineReach(
                 recordSceneLight(sceneManifest, scene.value, resource.value);
                 return undefined;
             }
+            // The velocity of a geometry task's views, which composition reads
+            // at registration (`GEOMETRY_VELOCITY`, the entry compiler's rules).
+            case "enableGeometryVelocity": {
+                const [task] = args;
+                if (task?.kind !== "geometry-task")
+                    return refuse(
+                        call.node,
+                        "enableGeometryVelocity requires a createGeometryRendererTask task.",
+                    );
+                const options = argument(call, 1);
+                const known = options ? generationValue(options) : {};
+                if (
+                    !isKnownRecord(known) ||
+                    Object.keys(known).some((name) => name !== "previousDepth") ||
+                    (known.previousDepth !== undefined &&
+                        typeof known.previousDepth !== "boolean")
+                )
+                    return refuse(
+                        options?.node ?? call.node,
+                        "enableGeometryVelocity's options are an object generation knows, of a boolean previousDepth.",
+                    );
+                const previousDepth = known.previousDepth === true;
+                const refusal = GEOMETRY_VELOCITY.refusal(
+                    task.manifest,
+                    previousDepth,
+                );
+                if (refusal) return refuse(call.node, refusal);
+                if (registered || started)
+                    return refuse(call.node, GEOMETRY_VELOCITY.lateRefusal);
+                sceneManifest.recordGeometryVelocity(
+                    task.manifest,
+                    previousDepth,
+                    call.node,
+                );
+                reachFeature(GEOMETRY_VELOCITY.feature, call.node);
+                preparedCalls.set(call, (engine, [operand]) =>
+                    GEOMETRY_VELOCITY.cpp(
+                        engine,
+                        operand?.cpp ??
+                            refuse(call.node, "enableGeometryVelocity takes its task."),
+                        previousDepth,
+                    ),
+                );
+                return undefined;
+            }
+            // A light leaves the scene's light topology; a node reaches the
+            // node transforms, as the entry compiler's removal does.
+            case "removeFromScene": {
+                const [scene, resource] = args;
+                if (resource?.kind === "light") {
+                    if (scene?.kind !== "scene")
+                        return refuse(
+                            call.node,
+                            "A light removed from a scene the engine reach does not know.",
+                        );
+                    sceneManifest.removeSceneLight(scene.value, resource.value);
+                } else if (resource?.kind === "asset")
+                    reachFeature(SCENE_REMOVAL.nodeFeature, call.node);
+                else if (
+                    resource?.kind !== "mesh" &&
+                    resource?.kind !== "runtime-mesh"
+                )
+                    return refuse(
+                        call.node,
+                        "removeFromScene takes a mesh, a light or an imported root the engine reach knows here.",
+                    );
+                return undefined;
+            }
             case "createGeometryRendererTask": {
                 const options =
                     argument(call, 0) ??
@@ -4931,25 +5009,28 @@ export function engineReach(
             );
             return;
         }
-        // A morph attachment on a scene mesh, which composition reads
-        // (`recordSceneMeshDeformation`), before the engine starts.
-        if (name === "morphTargets") {
-            if (owner?.kind !== "mesh" || value?.kind !== "morph-targets")
+        // A morph or skeleton attachment on a scene mesh, which composition
+        // reads (`recordSceneMeshDeformation`), before the engine starts.
+        const deformation = MESH_DEFORMATIONS.find(
+            (each) => each.property === name,
+        );
+        if (deformation) {
+            if (owner?.kind !== "mesh" || value?.kind !== deformation.value)
                 return refuse(
                     node,
-                    "A morph attachment other than createMorphTargets' result on a scene mesh is not reached yet.",
+                    `A mesh's ${name} other than ${deformation.creation}'s result on a scene mesh is not reached yet.`,
                 );
             if (!plain || started)
                 return refuse(
                     node,
-                    "A mesh's morph targets take a plain store before startEngine.",
+                    `A mesh's ${name} takes a plain store before startEngine.`,
                 );
             sceneManifest.recordSceneMeshDeformation(
                 owner.sceneMeshIndex,
-                "morphTargets",
+                deformation.deformation,
                 node,
             );
-            reachFeature("mesh:morph-targets", node);
+            reachFeature(deformation.feature, node);
             return;
         }
         if (owner?.kind === "mesh" && name === "receiveShadows") {
@@ -5331,10 +5412,13 @@ export function engineReach(
                 stored.node,
                 "A mesh material stored out of run order, on one of several paths the reach walks, is not reached yet.",
             );
-        if (!ordered && name === "morphTargets")
+        if (
+            !ordered &&
+            MESH_DEFORMATIONS.some((each) => each.property === name)
+        )
             refuse(
                 stored.node,
-                "A mesh's morph targets attached out of run order are not reached yet: composition reads the attachment.",
+                `A mesh's ${name} attached out of run order is not reached yet: composition reads the attachment.`,
             );
         if (!ordered && name === "camera")
             refuse(
@@ -5510,6 +5594,13 @@ export function engineReach(
             : undefined;
     };
     const reachMemberFeature = (value: IrExpression): void => {
+        // A mesh's boolean record field (`meshRecordField`).
+        const meshField =
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            engineHandleKind(value.target.object.type) === "mesh"
+                ? meshRecordField(value.target.name)
+                : undefined;
         if (value.kind === "property") {
             const owner = engineHandleKind(value.object.type);
             const helper =
@@ -5541,6 +5632,8 @@ export function engineReach(
             engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
+        else if (meshField?.feature)
+            reachFeature(meshField.feature, value.node);
         else if (
             value.kind === "assign" &&
             value.target.kind === "property" &&
@@ -7305,15 +7398,15 @@ export function engineReach(
         call: IrExpression,
         operation: EngineOperation,
     ): "whole" | "profile" | undefined => {
-        // A mesh added to a scene records nothing, nor does an entity of a
-        // glTF container whose entities are its root alone
-        // (`gltfEntitiesSoleRoot`); a light adds to the scene's lights,
-        // which run order counts.
+        // A mesh added to a scene or removed from it records nothing, nor
+        // does an entity of a glTF container whose entities are its root
+        // alone (`gltfEntitiesSoleRoot`); a light joins or leaves the
+        // scene's lights, which run order counts.
         const added = argument(call, 1);
         const entity = added && boundValue(added);
         if (
             recordsNothingPerCall(operation) ||
-            (name === "addToScene" &&
+            ((name === "addToScene" || name === "removeFromScene") &&
                 added !== undefined &&
                 (pinnedHandleKind(added.type) === "mesh" ||
                     (entity?.kind === "asset-entity" &&
@@ -10248,6 +10341,28 @@ const MATERIAL_COMPOSITION_STORES: readonly string[] = [
     "disableLighting",
 ];
 
+/**
+ * A scene mesh's deformation stores (`recordSceneMeshDeformation`): the
+ * property, the creation whose result it attaches, the deformation
+ * composition reads and the feature.
+ */
+const MESH_DEFORMATIONS = [
+    {
+        property: "morphTargets",
+        value: "morph-targets",
+        creation: "createMorphTargets",
+        deformation: "morphTargets",
+        feature: "mesh:morph-targets",
+    },
+    {
+        property: "skeleton",
+        value: "scene-skeleton",
+        creation: "createSkeleton",
+        deformation: "skinned",
+        feature: SCENE_SKELETON.feature,
+    },
+] as const;
+
 /** The engine object properties whose stores the reach records (`store`). */
 const RECORDED_STORES: readonly string[] = [
     ...materialRecordProperties(),
@@ -10258,7 +10373,7 @@ const RECORDED_STORES: readonly string[] = [
     "toneMappingEnabled",
     "toneMapping",
     "receiveShadows",
-    "morphTargets",
+    ...MESH_DEFORMATIONS.map((each) => each.property),
     "id",
     "includedOnlyMeshIds",
     ...MATERIAL_COMPOSITION_STORES,

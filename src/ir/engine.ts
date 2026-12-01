@@ -347,11 +347,8 @@ const loopIterables = new WeakMap<IrLocal, IrExpression>();
 export function loopIterable(local: IrLocal): IrExpression | undefined {
     return loopIterables.get(local);
 }
-/** The pin's `wgsl` tag, through the package entry or its own module. */
-const PINNED_WGSL_TAG: readonly string[] = [
-    `${PINNED_PACKAGE}#wgsl`,
-    "src/shader/wgsl.ts#wgsl",
-];
+/** The pin's `wgsl` tag, through the package entry or its own module (`pinnedApiName`). */
+const PINNED_WGSL_TAG = `${PINNED_PACKAGE}#wgsl`;
 
 /**
  * The arguments each call site passes a parameter of a function the program
@@ -993,7 +990,7 @@ export function generationValue(
                     : read?.kind === "global"
                       ? read.name
                       : undefined;
-            if (tag === undefined || !PINNED_WGSL_TAG.includes(tag))
+            if (tag !== PINNED_WGSL_TAG)
                 return UNKNOWN_AT_GENERATION;
             return generationTemplate(expression.strings, expression.values);
         }
@@ -1545,7 +1542,10 @@ function foldPackagedFetches(program: IrProgram): void {
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             if (expression.kind === "local" && urls.has(expression.local))
-                uses.set(expression.local, (uses.get(expression.local) ?? 0) + 1);
+                uses.set(
+                    expression.local,
+                    (uses.get(expression.local) ?? 0) + 1,
+                );
             const ok =
                 expression.kind === "property" && expression.name === "ok"
                     ? responseOf(expression.object)
@@ -2096,7 +2096,8 @@ function hoistEngineArguments(program: IrProgram): void {
                           : undefined;
                 const awaited = value?.kind === "await" ? value : undefined;
                 const call = awaited?.value ?? value;
-                const created = call?.kind === "call" ? call.arguments[0] : undefined;
+                const created =
+                    call?.kind === "call" ? call.arguments[0] : undefined;
                 if (
                     call?.kind !== "call" ||
                     call.callee.kind !== "function" ||
@@ -2138,7 +2139,9 @@ function hoistEngineArguments(program: IrProgram): void {
                         ...call.arguments.slice(1),
                     ],
                 };
-                const replaced = awaited ? { ...awaited, value: hoisted } : hoisted;
+                const replaced = awaited
+                    ? { ...awaited, value: hoisted }
+                    : hoisted;
                 statements.splice(
                     at,
                     1,
@@ -2430,8 +2433,9 @@ function settleAwaits(
         if (statement.kind !== "expression") return false;
         const value = unview(statement.value);
         return (
-            engineCallName(value.kind === "await" ? unview(value.value) : value) ===
-            "startEngine"
+            engineCallName(
+                value.kind === "await" ? unview(value.value) : value,
+            ) === "startEngine"
         );
     });
     const yields = new Set(startsEngine ? fn.body.statements : []);
@@ -2505,26 +2509,20 @@ function settleEntryWrapper(
 
 /**
  * Removes the function declarations nothing calls or reads (a shared
- * module's export the entry does not use) and the functions within them:
- * only a call by name or a read as a value (`referencedFunction`) runs a
- * declared function, so none of theirs ever runs. Every other function (the
- * entry, a method, an arrow) stands for itself.
+ * module's export the entry does not use): only a call by name or a read
+ * as a value (`referencedFunction`) runs a declared function. Every other
+ * function (the entry, a method, an accessor, an arrow) stands for itself,
+ * and keeps what it reaches.
  */
 function dropUncalledDeclarations(program: IrProgram): void {
     const declarations = program.functions.filter(
-        (fn) => fn !== program.entry && ts.isFunctionDeclaration(fn.declaration),
+        (fn) =>
+            fn !== program.entry && ts.isFunctionDeclaration(fn.declaration),
     );
-    const within = (inner: IrFunction, outer: IrFunction): boolean =>
-        inner !== outer &&
-        inner.declaration.getSourceFile() === outer.declaration.getSourceFile() &&
-        inner.declaration.pos >= outer.declaration.pos &&
-        inner.declaration.end <= outer.declaration.end;
+    // Every other function stands: a method, an accessor or a class member
+    // runs through its object or class, not a call by name.
     const live = reachedFunctions(
-        program.functions.filter(
-            (fn) =>
-                !declarations.includes(fn) &&
-                !declarations.some((declaration) => within(fn, declaration)),
-        ),
+        program.functions.filter((fn) => !declarations.includes(fn)),
     );
     if (live.size !== program.functions.length)
         program.functions = program.functions.filter((fn) => live.has(fn));
@@ -2618,7 +2616,8 @@ function settleStatement(
 ): IrStatement | undefined {
     // `await <frame yield>;` (`isFrameYield`) where emission places it
     // (`yields`): no value, a frame boundary (`isFrameYieldStatement`).
-    const awaited = statement.kind === "expression" ? unview(statement.value) : undefined;
+    const awaited =
+        statement.kind === "expression" ? unview(statement.value) : undefined;
     if (
         yields.has(statement) &&
         awaited?.kind === "await" &&
@@ -2920,17 +2919,13 @@ function inlineEngineAliases(program: IrProgram): void {
             if (expression.kind !== "call" || engineCallName(expression))
                 return;
             const callee = expression.callee;
-            if (
-                !(
-                    (callee.kind === "intrinsic" &&
-                        !(callee.receiver && rooted(callee.receiver))) ||
-                    (callee.kind === "method" &&
-                        (aliasOf(callee.receiver) === alias ||
-                            engineHandleKind(
-                                rootObject(callee.receiver).type,
-                            )))
-                )
-            )
+            if (!(
+                (callee.kind === "intrinsic" &&
+                    !(callee.receiver && rooted(callee.receiver))) ||
+                (callee.kind === "method" &&
+                    (aliasOf(callee.receiver) === alias ||
+                        engineHandleKind(rootObject(callee.receiver).type)))
+            ))
                 still = false;
         }).block(block);
         return still;
@@ -2971,7 +2966,9 @@ function inlineEngineAliases(program: IrProgram): void {
                     const locals = stableLocals(vector.object);
                     if (
                         !locals ||
-                        locals.some((local) => local.captured && local.reassigned) ||
+                        locals.some(
+                            (local) => local.captured && local.reassigned,
+                        ) ||
                         read !== (componentReads.get(alias) ?? 0) ||
                         !settled(block, new Set(locals), alias)
                     )

@@ -1,3 +1,4 @@
+import { GPU_PICKING } from "../../engine-operations.js";
 import { EmissionSet } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -133,10 +134,10 @@ export function compilePickingIntrinsic(
             context.expectArgumentCount(call, 1, 1);
             const scene = context.compileValue(argumentAt(call, 0));
             context.expectKind(scene, "scene", argumentAt(call, 0));
-            context.reachFeature("picking:gpu", call);
+            context.reachFeature(GPU_PICKING.feature, call);
             return {
                 kind: "gpu-picker",
-                cpp: `bbl::create_gpu_picker(${scene.cpp})`,
+                cpp: GPU_PICKING.create(scene.cpp),
                 engineCpp: scene.engineCpp ?? scene.cpp,
             };
         }
@@ -150,7 +151,7 @@ export function compilePickingIntrinsic(
             const picker = context.compileValue(argumentAt(call, 0));
             context.expectKind(picker, "gpu-picker", argumentAt(call, 0));
             // The coordinates are read before the options literal runs.
-            const [x, y] = [1, 2].map((index) => {
+            const coordinate = (index: number): string => {
                 const cpp = context.compileNumber(
                     argumentAt(call, index),
                     "double",
@@ -161,7 +162,9 @@ export function compilePickingIntrinsic(
                           { kind: "number", cpp },
                           "pick_coordinate",
                       ).cpp;
-            });
+            };
+            const x = coordinate(1);
+            const y = coordinate(2);
             const options =
                 call.arguments.length === 4
                     ? pickOptions(context, argumentAt(call, 3))
@@ -169,11 +172,13 @@ export function compilePickingIntrinsic(
             return {
                 kind: "picking-info",
                 dataType: { kind: "handle", handle: "picking-info" },
-                cpp:
-                    `bbl::gpu_pick(` +
-                    `${context.requireEngine(picker, call)}, ` +
-                    `${picker.cpp}, ${x}, ${y}` +
-                    `${options === undefined ? "" : `, ${options}`})`,
+                cpp: GPU_PICKING.pick(
+                    context.requireEngine(picker, call),
+                    picker.cpp,
+                    x,
+                    y,
+                    options,
+                ),
                 ...(picker.engineCpp === undefined
                     ? {}
                     : {
@@ -189,10 +194,10 @@ export function compilePickingIntrinsic(
             context.expectKind(picker, "gpu-picker", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp:
-                    `bbl::dispose_picker(` +
-                    `${context.requireEngine(picker, call)}, ` +
-                    `${picker.cpp})`,
+                cpp: GPU_PICKING.dispose(
+                    context.requireEngine(picker, call),
+                    picker.cpp,
+                ),
             };
         }
 
@@ -283,15 +288,14 @@ export function compilePickingIntrinsic(
             context.expectArgumentCount(call, 1, 1);
             const picker = context.compileValue(argumentAt(call, 0));
             context.expectKind(picker, "gpu-picker", argumentAt(call, 0));
-            context.reachFeature("picking:detailed", call);
-            context.reachFeature("math:normalize-vec3", call);
-            context.reachFeature("mesh:geometry-access", call);
+            for (const feature of GPU_PICKING.detailedFeatures)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::enable_detailed_picking(` +
-                    `${context.requireEngine(picker, call)}, ` +
-                    `${picker.cpp})`,
+                cpp: GPU_PICKING.enableDetailed(
+                    context.requireEngine(picker, call),
+                    picker.cpp,
+                ),
             };
         }
 
@@ -306,22 +310,18 @@ export function compilePickingIntrinsic(
             // indices, and the emitted body is the detailed half's -- so a
             // scene that reads a normal without arming a detailed pick
             // would otherwise generate clean and fail at link.
-            context.reachFeature("picking:detailed", call);
-            context.reachFeature("math:normalize-vec3", call);
-            context.reachFeature("mesh:geometry-access", call);
+            for (const feature of GPU_PICKING.detailedFeatures)
+                context.reachFeature(feature, call);
             const info = context.compileValue(argumentAt(call, 0));
             context.expectKind(info, "picking-info", argumentAt(call, 0));
             return {
                 kind: "data",
-                cpp:
-                    `bbl::picked_normal(${info.cpp}, ` +
-                    `${
-                        call.arguments.length === 2
-                            ? context.conditions.compileCondition(
-                                  argumentAt(call, 1),
-                              )
-                            : "false"
-                    })`,
+                cpp: GPU_PICKING.normal(
+                    info.cpp,
+                    call.arguments.length === 2
+                        ? context.conditions.compileCondition(argumentAt(call, 1))
+                        : "false",
+                ),
                 dataType: {
                     kind: "optional",
                     inner: { kind: "tuple", arity: 3 },

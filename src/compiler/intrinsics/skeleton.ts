@@ -1,5 +1,6 @@
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
+import { SCENE_SKELETON } from "../../engine-operations.js";
 import { argumentAt } from "../syntax.js";
 import { handleCppType } from "../data-types.js";
 import type { Value } from "../types.js";
@@ -115,9 +116,15 @@ export function compileSkeletonIntrinsic(
                 kind: "declaration",
                 type: `const ${handleCppType("scene-skeleton")}`,
                 name: skeleton,
-                initializer: `bbl::create_scene_skeleton(${engineCpp}, ${joints}, ${weights}, ${boneCount}, ${boneData})`,
+                initializer: SCENE_SKELETON.create(
+                    engineCpp,
+                    joints,
+                    weights,
+                    boneCount,
+                    boneData,
+                ),
             });
-            context.reachFeature("mesh:skeleton", call);
+            context.reachFeature(SCENE_SKELETON.feature, call);
             return {
                 kind: "scene-skeleton",
                 cpp: skeleton,
@@ -147,13 +154,14 @@ export function compileSkeletonIntrinsic(
                 argumentAt(call, 2),
                 "updateSkeletonBoneMatrices",
             );
-            context.reachFeature("mesh:skeleton", call);
+            context.reachFeature(SCENE_SKELETON.feature, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::update_scene_skeleton_bone_matrices(` +
-                    `${context.requireEngine(skeleton, call)}, ` +
-                    `${skeleton.cpp}, ${boneData})`,
+                cpp: SCENE_SKELETON.update(
+                    context.requireEngine(skeleton, call),
+                    skeleton.cpp,
+                    boneData,
+                ),
             };
         }
 

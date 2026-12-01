@@ -14,6 +14,17 @@ import {
     type EngineObjectKind,
 } from "./compiler/data-types/handles.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
+import {
+    EDIT_GIZMOS,
+    editGizmoAttachCpp,
+    editGizmoCpp,
+    editGizmoFeatures,
+    type EditGizmoShape,
+    gizmoOptionCpp,
+    UTILITY_LAYER_FEATURES,
+    utilityLayerCpp,
+    utilityLayerRegistrationCpp,
+} from "./gizmo-shapes.js";
 import { solidTextureFileCpp } from "./compiler/pbr-texture-slots.js";
 import {
     CAMERA_LIMIT_PROPERTIES,
@@ -66,6 +77,14 @@ import {
  * an array literal's elements and an object literal's fields, each spelled
  * when asked; `fail` refuses at the field's site.
  */
+/** A typed-array element an engine operation takes: its pinned class and its native type. */
+export const TYPED_ARRAY_ELEMENTS = {
+    f32: { pinned: "Float32Array", cpp: "float" },
+    u32: { pinned: "Uint32Array", cpp: "std::uint32_t" },
+    u16: { pinned: "Uint16Array", cpp: "std::uint16_t" },
+} as const;
+export type TypedArrayElement = keyof typeof TYPED_ARRAY_ELEMENTS;
+
 export interface SpelledField {
     readonly cpp: string;
     /** The value as a `double`, converted from the form it is held in. */
@@ -76,7 +95,7 @@ export interface SpelledField {
     readonly text?: () => string;
     /** A typed array as the native `js::TypedArray` of `element` (`EngineOperand.typedArray`). */
     readonly typedArray?: (
-        element: "f32" | "u32",
+        element: TypedArrayElement,
         what: string,
     ) => string | undefined;
     /** A native colour field the value reads (`scene.clearColor`), its location. */
@@ -151,10 +170,10 @@ function mat4FactoryOperation(
     const { arity } = MAT4_FACTORIES[name];
     return {
         features: ["math:mat4-create"],
-        parameters: Array.from(
-            { length: arity },
-            (): EngineArgument => ({ kind: "number", precision: "double" }),
-        ),
+        parameters: Array.from({ length: arity }, (): EngineArgument => ({
+            kind: "number",
+            precision: "double",
+        })),
         required: arity,
         spell: (_engine, args) =>
             `bbl::ir::typed_value(${mat4FactoryCpp(
@@ -232,7 +251,9 @@ function physicsConstraintOptionsFromBag(options: SpelledField): string {
             : ["x", "y", "z"].map((lane) => {
                   const field =
                       vector.field?.(lane) ??
-                      vector.fail(`${name} is an { x, y, z } object literal here.`);
+                      vector.fail(
+                          `${name} is an { x, y, z } object literal here.`,
+                      );
                   return number(field, `${name}.${lane}`);
               });
         fields.push(
@@ -254,16 +275,23 @@ function physicsConstraintOptionsFromBag(options: SpelledField): string {
 
 /** `createPhysicsConstraint`'s limits at run time, each `{ axis, min, max }` (`physicsConstraintCpp`). */
 function physicsConstraintLimitsFromBag(limits: SpelledField): string {
-    const rows = limits.elements?.() ?? limits.fail(PHYSICS_CONSTRAINT_REFUSALS.limits);
+    const rows =
+        limits.elements?.() ?? limits.fail(PHYSICS_CONSTRAINT_REFUSALS.limits);
     return rows
         .map((limit) => {
-            const names = limit.names ?? limit.fail(PHYSICS_CONSTRAINT_REFUSALS.limitFields);
+            const names =
+                limit.names ??
+                limit.fail(PHYSICS_CONSTRAINT_REFUSALS.limitFields);
             if (names.some((name) => !PHYSICS_CONSTRAINT_LIMIT.includes(name)))
                 limit.fail(PHYSICS_CONSTRAINT_REFUSALS.limitFields);
             const lanes = PHYSICS_CONSTRAINT_LIMIT.map((name) => {
                 const field =
-                    limit.field?.(name) ?? limit.fail(PHYSICS_CONSTRAINT_REFUSALS.limitBounds);
-                return field.number?.() ?? field.fail(`A limit's ${name} is a number here.`);
+                    limit.field?.(name) ??
+                    limit.fail(PHYSICS_CONSTRAINT_REFUSALS.limitBounds);
+                return (
+                    field.number?.() ??
+                    field.fail(`A limit's ${name} is a number here.`)
+                );
             });
             return `{${lanes.join(", ")}}`;
         })
@@ -293,18 +321,26 @@ export function orthographicBoundsCpp(
  */
 function orthographicBoundsFromBag(bounds: SpelledField): string {
     if (!bounds.names)
-        return bounds.fail("enableOrthographicCamera's bounds are an object literal here.");
+        return bounds.fail(
+            "enableOrthographicCamera's bounds are an object literal here.",
+        );
     for (const name of bounds.names)
-        if (name !== "halfHeight" && !(ORTHOGRAPHIC_PLANES as readonly string[]).includes(name))
+        if (
+            name !== "halfHeight" &&
+            !(ORTHOGRAPHIC_PLANES as readonly string[]).includes(name)
+        )
             bounds.fail(`enableOrthographicCamera's bounds have no '${name}'.`);
     const number = (field: SpelledField): string =>
-        field.number?.() ?? field.fail("An orthographic bound is a number here.");
+        field.number?.() ??
+        field.fail("An orthographic bound is a number here.");
     const halfHeight = bounds.field?.("halfHeight");
     return orthographicBoundsCpp(
         halfHeight ? number(halfHeight) : "1.0",
         ORTHOGRAPHIC_PLANES.map((name) => {
             const plane = bounds.field?.(name);
-            return !plane || plane.isNull ? "std::nullopt" : `std::optional<double>(${number(plane)})`;
+            return !plane || plane.isNull
+                ? "std::nullopt"
+                : `std::optional<double>(${number(plane)})`;
         }),
     );
 }
@@ -322,20 +358,35 @@ export const SET_PARENT = {
     mesh: (engine: string, child: string, parent?: string): string =>
         `bbl::set_mesh_parent(${engine}, ${child}, ${parent ?? `${engineObjectCppType("mesh")}{}`})`,
     /** The IR's call, by the operands' engine objects. */
-    operands: (engine: string, [child, parent]: readonly SpelledField[]): string => {
+    operands: (
+        engine: string,
+        [child, parent]: readonly SpelledField[],
+    ): string => {
         if (!child || !parent) return "";
         const parentCpp = parent.isNull ? undefined : parent.cpp;
         if (!parent.isNull && parent.handle === undefined)
-            return parent.fail("a parent other than an engine object or null is not spelled.");
+            return parent.fail(
+                "a parent other than an engine object or null is not spelled.",
+            );
         if (child.handle === "transform-node") {
             if (!parent.isNull && parent.handle !== "transform-node")
-                return parent.fail("a transform node's parent is a transform node or null.");
+                return parent.fail(
+                    "a transform node's parent is a transform node or null.",
+                );
             return SET_PARENT.transformNode(engine, child.cpp, parentCpp);
         }
         if (child.handle !== "mesh")
-            return child.fail("a child other than a mesh or a transform node is not spelled yet.");
-        if (!parent.isNull && parent.handle !== "mesh" && parent.handle !== "transform-node")
-            return parent.fail("a mesh's parent is a mesh, a transform node or null.");
+            return child.fail(
+                "a child other than a mesh or a transform node is not spelled yet.",
+            );
+        if (
+            !parent.isNull &&
+            parent.handle !== "mesh" &&
+            parent.handle !== "transform-node"
+        )
+            return parent.fail(
+                "a mesh's parent is a mesh, a transform node or null.",
+            );
         return SET_PARENT.mesh(engine, child.cpp, parentCpp);
     },
 } as const;
@@ -351,7 +402,9 @@ export const MORPH_TARGETS = {
             targets.elements?.() ??
             targets.fail("its targets are an array literal here.");
         if (elements.length !== 1)
-            return targets.fail("a target list other than one target is not spelled yet.");
+            return targets.fail(
+                "a target list other than one target is not spelled yet.",
+            );
         const target = elements[0]!;
         const names =
             target.names ?? target.fail("a target is an object literal here.");
@@ -359,28 +412,108 @@ export const MORPH_TARGETS = {
             (name) => name !== "positions" && name !== "normals",
         );
         if (other !== undefined)
-            target.fail(`a target's ${other} is not spelled: it holds positions and normals.`);
+            target.fail(
+                `a target's ${other} is not spelled: it holds positions and normals.`,
+            );
         const stream = (name: string): string | undefined => {
             const field = target.field?.(name);
             return field && !field.isNull
                 ? (field.typedArray?.("f32", `createMorphTargets' ${name}`) ??
-                      field.fail(`a target's ${name} is a Float32Array held as a value here.`))
+                      field.fail(
+                          `a target's ${name} is a Float32Array held as a value here.`,
+                      ))
                 : undefined;
         };
         return `${stream("positions") ?? target.fail("a target has its positions.")}, ${stream("normals") ?? "std::vector<float>{}"}`;
     },
     weight: (weights: SpelledField): string => {
         if (weights.isNull) return "0.0f";
-        const first = (
-            weights.elements?.() ??
-            weights.fail("its weights are an array literal or null here.")
-        )[0];
+        const first = (weights.elements?.() ??
+            weights.fail("its weights are an array literal or null here."))[0];
         return first
             ? `static_cast<float>(${first.number?.() ?? first.fail("a weight is a number here.")})`
             : "0.0f";
     },
     attach: (engine: string, mesh: string, morph: string): string =>
         `bbl::attach_morph_targets(${engine}, ${mesh}, ${morph});`,
+} as const;
+
+/**
+ * `removeFromScene(scene, resource)` (src/scene/scene-core.ts) as both
+ * pipelines spell it: a mesh, a light or a scene node, which the native
+ * removal dispatches by handle; a transform node or an imported root also
+ * reaches the node transforms.
+ */
+export const SCENE_REMOVAL = {
+    feature: "scene:remove",
+    nodeFeature: "scene:node-transforms",
+    /** The node kinds whose removal reaches `nodeFeature`. */
+    nodeKinds: ["scene-node", "transform-node", "asset-root"],
+    cpp: (scene: string, resource: string): string =>
+        `bbl::remove_from_scene(${scene}, ${resource})`,
+} as const;
+
+/**
+ * GPU picking (src/picking/gpu-picker.ts, detailed-picking.ts) as both
+ * pipelines spell it: the picker a scene owns, a pick (ready when it
+ * returns: the readback waits on submitted work), the detailed pipeline's
+ * arming and its features, the picker's release.
+ */
+export const GPU_PICKING = {
+    feature: "picking:gpu",
+    detailedFeatures: [
+        "picking:detailed",
+        "math:normalize-vec3",
+        "mesh:geometry-access",
+    ],
+    create: (scene: string): string => `bbl::create_gpu_picker(${scene})`,
+    pick: (
+        engine: string,
+        picker: string,
+        x: string,
+        y: string,
+        options?: string,
+    ): string =>
+        `bbl::gpu_pick(${engine}, ${picker}, ${x}, ${y}${options === undefined ? "" : `, ${options}`})`,
+    enableDetailed: (engine: string, picker: string): string =>
+        `bbl::enable_detailed_picking(${engine}, ${picker})`,
+    dispose: (engine: string, picker: string): string =>
+        `bbl::dispose_picker(${engine}, ${picker})`,
+    /** A pick's surface normal (picking-helpers.ts), world or local, null where none: the detailed pipeline's. */
+    normal: (info: string, world: string): string =>
+        `bbl::picked_normal(${info}, ${world})`,
+} as const;
+
+/**
+ * `normalizeVec3TupleOrUp(x, y, z, epsilon?)` as both pipelines spell it:
+ * the pinned body's triple, as the fresh tuple a scene holds.
+ */
+export const NORMALIZE_VEC3 = {
+    feature: "math:normalize-vec3",
+    tuple: (lanes: readonly string[]): string =>
+        `bbl::js::Tuple<3>(bbl::upstream::normalize_vec3(${lanes.join(", ")}))`,
+} as const;
+
+/**
+ * A scene-authored skeleton (src/skeleton/create-skeleton.ts,
+ * update-skeleton-bone-matrices.ts) as both pipelines spell it: its joint
+ * and weight streams and its bone palette, snapshotted at each call (the
+ * pin uploads at exactly those calls), its attachment to a scene mesh.
+ */
+export const SCENE_SKELETON = {
+    feature: "mesh:skeleton",
+    create: (
+        engine: string,
+        joints: string,
+        weights: string,
+        boneCount: string,
+        boneData: string,
+    ): string =>
+        `bbl::create_scene_skeleton(${engine}, ${joints}, ${weights}, ${boneCount}, ${boneData})`,
+    update: (engine: string, skeleton: string, boneData: string): string =>
+        `bbl::update_scene_skeleton_bone_matrices(${engine}, ${skeleton}, ${boneData})`,
+    attach: (engine: string, mesh: string, skeleton: string): string =>
+        `bbl::attach_scene_skeleton(${engine}, ${mesh}, ${skeleton});`,
 } as const;
 
 /**
@@ -558,7 +691,7 @@ export type EngineArgument =
     | { readonly kind: "color3" }
     | { readonly kind: "color4" }
     /** A typed array of `element` as the native `js::TypedArray` (`EngineOperand.typedArray`). */
-    | { readonly kind: "typed-array"; readonly element: "f32" | "u32" }
+    | { readonly kind: "typed-array"; readonly element: TypedArrayElement }
     /**
      * A pixel buffer: the packaged asset's path the engine reach prepared
      * (a scene module's producer generation baked), else a run-time
@@ -2291,6 +2424,112 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
     });
 }
 
+/**
+ * A three-lane value, `{ x, y, z }` or `[x, y, z]`, as a `bbl::Vec3d`
+ * (the entry compiler's `compileVec3`, at double precision); refused where
+ * its lanes are not numbers spelled here.
+ */
+function vec3dFromField(value: SpelledField, what: string): string {
+    const lane = (field: SpelledField | undefined): string =>
+        field?.number?.() ?? value.fail(`${what}'s lanes are numbers here.`);
+    const elements = value.elements?.();
+    const lanes = elements
+        ? elements.length === 3
+            ? elements.map(lane)
+            : value.fail(`${what} has three lanes.`)
+        : value.field
+          ? ["x", "y", "z"].map((name) => lane(value.field?.(name)))
+          : (value.numberFields?.(["x", "y", "z"]) ??
+            value.fail(`${what} is a three-lane value here.`));
+    return `bbl::Vec3d{${lanes.join(", ")}}`;
+}
+
+/**
+ * An editing widget's options as its native factory takes them after the
+ * engine and the layer (`editGizmoCpp`): the axis, then each optional
+ * member (`gizmoOptionCpp`); the members only a pointer drag installs
+ * refuse by name, as the entry compiler's do.
+ */
+function editGizmoArgumentsFromBag(
+    shape: EditGizmoShape,
+    options: SpelledField,
+): string[] {
+    const names = [shape.axis, ...shape.options.map(({ name }) => name)];
+    for (const name of options.names ?? [])
+        if (!names.includes(name))
+            options.fail(
+                `${shape.factory} options support ${names.join(", ")}. The rest name a material or a strength only a pointer drag installs, and pointer interaction is not reached.`,
+            );
+    const axis =
+        options.field?.(shape.axis) ??
+        options.fail(
+            `${shape.factory} requires ${shape.axis}: the pinned body orients its root onto it, and there is no default.`,
+        );
+    return [
+        vec3dFromField(axis, `${shape.factory}'s ${shape.axis}`),
+        ...shape.options.map((option) => {
+            const value = options.field?.(option.name);
+            const what = `${shape.factory}'s ${option.name}`;
+            return gizmoOptionCpp(
+                option,
+                value &&
+                    (option.name === "color"
+                        ? vec3dFromField(value, what)
+                        : option.kind === "number"
+                          ? (value.number?.() ??
+                            value.fail(`${what} is a number here.`))
+                          : (value.boolean?.() ??
+                            value.fail(`${what} is a boolean here.`))),
+            );
+        }),
+    ];
+}
+
+/** Each editing widget's factory and attach call, as rows (`EDIT_GIZMOS`). */
+function editGizmoOperations(): Record<string, EngineOperation> {
+    return Object.fromEntries(
+        EDIT_GIZMOS.flatMap((shape): [string, EngineOperation][] => [
+            [
+                shape.factory,
+                {
+                    ordered: true,
+                    features: editGizmoFeatures(shape),
+                    parameters: [
+                        handle("engine"),
+                        handle("utility-layer"),
+                        {
+                            kind: "bag",
+                            spell: (options) =>
+                                editGizmoArgumentsFromBag(shape, options).join(
+                                    ", ",
+                                ),
+                        },
+                    ],
+                    required: 3,
+                    spell: (_engine, [engine, layer, options]) =>
+                        editGizmoCpp(shape, engine ?? "", layer ?? "", [
+                            options ?? "",
+                        ]),
+                    result: shape.kind,
+                    synchronous: true,
+                },
+            ],
+            [
+                shape.attach,
+                {
+                    ordered: true,
+                    features: [],
+                    parameters: [handle(shape.kind), handle("mesh")],
+                    required: 2,
+                    spell: (engine, [gizmo, node]) =>
+                        editGizmoAttachCpp(engine, gizmo ?? "", node ?? ""),
+                    synchronous: true,
+                },
+            ],
+        ]),
+    );
+}
+
 /** The features an overlay scene reaches (the pin's overlay-scene.ts and the frame-graph targets it borrows). */
 export const OVERLAY_SCENE_FEATURES = [
     "scene:overlay",
@@ -2308,7 +2547,9 @@ export function overlayTargetsCpp(rt: string, rst?: string): string {
 function overlayTargetsFromBag(options: SpelledField): string {
     for (const name of options.names ?? [])
         if (name !== "rt" && name !== "rst")
-            options.fail(`Overlay options support only rt and rst, not '${name}'.`);
+            options.fail(
+                `Overlay options support only rt and rst, not '${name}'.`,
+            );
     const target = (name: string) => {
         const value = options.field?.(name);
         if (!value || value.handle === "render-target") return value?.cpp;
@@ -2319,7 +2560,8 @@ function overlayTargetsFromBag(options: SpelledField): string {
         );
     };
     return overlayTargetsCpp(
-        target("rt") ?? options.fail("Overlay options require a color target (rt)."),
+        target("rt") ??
+            options.fail("Overlay options require a color target (rt)."),
         target("rst"),
     );
 }
@@ -2482,7 +2724,10 @@ export function retainedRenderTextureCpp(
 function sceneTaskAdd(atStart: boolean): EngineOperation {
     return {
         ordered: true,
-        features: [...DEFAULT_RENDER_TASK_FEATURES, "frame-graph:live-task-add"],
+        features: [
+            ...DEFAULT_RENDER_TASK_FEATURES,
+            "frame-graph:live-task-add",
+        ],
         parameters: [handle("scene"), handle("task")],
         required: 2,
         spell: (_engine, [scene, task]) =>
@@ -2522,6 +2767,8 @@ function shadowGeneratorFactory(name: string): EngineOperation {
 export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
     "src/material/pbr/background-dds-environment.ts#addDdsEnvironmentBackground",
     "src/material/tracking/pbr-tracking.ts#installPbrTracking",
+    "src/skeleton/create-skeleton.ts#createSkeleton",
+    "src/skeleton/update-skeleton-bone-matrices.ts#updateSkeletonBoneMatrices",
 ]);
 
 /**
@@ -2634,6 +2881,30 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: false,
     },
+    ...editGizmoOperations(),
+    /** A layer of gizmos over a scene, drawing into its targets as an overlay does. */
+    createUtilityLayer: {
+        ordered: true,
+        features: [...OVERLAY_SCENE_FEATURES, ...UTILITY_LAYER_FEATURES],
+        parameters: [
+            handle("scene"),
+            { kind: "bag", spell: overlayTargetsFromBag },
+        ],
+        required: 2,
+        spell: (_engine, [scene, targets]) =>
+            utilityLayerCpp(scene ?? "", targets ?? ""),
+        result: "utility-layer",
+        synchronous: true,
+    },
+    registerUtilityLayer: {
+        ordered: true,
+        features: [],
+        parameters: [handle("utility-layer")],
+        required: 1,
+        spell: (engine, [layer]) =>
+            utilityLayerRegistrationCpp(engine, layer ?? ""),
+        synchronous: true,
+    },
     /** An overlay of a scene, drawing into the caller's targets (`overlayTargetsCpp`). */
     createOverlayScene: {
         ordered: true,
@@ -2680,6 +2951,74 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [camera, , scene]) =>
             GEOSPATIAL_CAMERA.attachControls(engine, camera ?? "", scene ?? ""),
+        synchronous: true,
+    },
+    createGpuPicker: {
+        features: [GPU_PICKING.feature],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) => GPU_PICKING.create(scene ?? ""),
+        result: "gpu-picker",
+        synchronous: true,
+    },
+    /** Its options (`filter`, `ignore`, `discard`) are not spelled. */
+    pickAsync: {
+        features: [],
+        parameters: [
+            handle("gpu-picker"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (engine, [picker, x, y]) =>
+            GPU_PICKING.pick(engine, picker ?? "", x ?? "", y ?? ""),
+        result: "picking-info",
+        synchronous: true,
+    },
+    enableDetailedPicking: {
+        features: GPU_PICKING.detailedFeatures,
+        parameters: [handle("gpu-picker")],
+        required: 1,
+        spell: (engine, [picker]) =>
+            GPU_PICKING.enableDetailed(engine, picker ?? ""),
+        synchronous: true,
+    },
+    /** A plain value: the normal's lanes, or null (`bbl::ir::nullable_tuple`). */
+    getPickedNormal: {
+        features: GPU_PICKING.detailedFeatures,
+        parameters: [
+            handle("picking-info"),
+            {
+                kind: "bag",
+                spell: (world) =>
+                    world.boolean?.() ??
+                    world.fail("getPickedNormal's world flag is a boolean here."),
+            },
+        ],
+        required: 1,
+        spell: (_engine, [info, world]) =>
+            `bbl::ir::nullable_tuple(${GPU_PICKING.normal(info ?? "", world ?? "false")})`,
+        value: true,
+        synchronous: true,
+    },
+    /** A plain value: the normalized triple's lanes (`bbl::ir::tuple_value`). */
+    normalizeVec3TupleOrUp: {
+        features: [NORMALIZE_VEC3.feature],
+        parameters: Array.from(
+            { length: 4 },
+            (): EngineArgument => ({ kind: "number", precision: "double" }),
+        ),
+        required: 3,
+        spell: (_engine, lanes) =>
+            `bbl::ir::tuple_value(${NORMALIZE_VEC3.tuple(lanes.filter((lane) => lane !== undefined))})`,
+        value: true,
+        synchronous: true,
+    },
+    disposePicker: {
+        features: [],
+        parameters: [handle("gpu-picker")],
+        required: 1,
+        spell: (engine, [picker]) => GPU_PICKING.dispose(engine, picker ?? ""),
         synchronous: true,
     },
     createGeospatialCamera: {
@@ -3153,7 +3492,10 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "bag",
                 spell: (value) =>
-                    physicsEnumValueCpp("PhysicsMotionType", spelledNumber(value, "A motion type")),
+                    physicsEnumValueCpp(
+                        "PhysicsMotionType",
+                        spelledNumber(value, "A motion type"),
+                    ),
             },
             { kind: "bag", spell: (flag) => spelledBoolean(flag, "A flag") },
         ],
@@ -3201,7 +3543,10 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "bag",
                 spell: (value) =>
-                    physicsEnumValueCpp("PhysicsPrestepType", spelledNumber(value, "A pre-step type")),
+                    physicsEnumValueCpp(
+                        "PhysicsPrestepType",
+                        spelledNumber(value, "A pre-step type"),
+                    ),
             },
         ],
         required: 2,
@@ -3423,6 +3768,16 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::add_to_scene(${scene}, ${resource})`,
         synchronous: true,
     },
+    /** A light's removal and a node's feature are the engine reach's. */
+    removeFromScene: {
+        ordered: true,
+        features: [SCENE_REMOVAL.feature],
+        parameters: [handle("scene"), handle("scene-node")],
+        required: 2,
+        spell: (_engine, [scene, resource]) =>
+            SCENE_REMOVAL.cpp(scene ?? "", resource ?? ""),
+        synchronous: true,
+    },
     createSphere: {
         sceneMesh: "sphere",
         features: ["mesh:sphere"],
@@ -3602,6 +3957,15 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [options, engine, scene]) =>
             geometryRendererTaskCpp(engine ?? "", scene ?? "", options ?? ""),
         result: "task",
+        synchronous: true,
+    },
+    /** Its rules and call are `GEOMETRY_VELOCITY`'s, which the engine reach applies. */
+    enableGeometryVelocity: {
+        ordered: true,
+        features: [],
+        parameters: [handle("task"), { kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
         synchronous: true,
     },
     /** Its descriptor prepared whole by the engine reach (`decideCopyTask`). */
@@ -3798,7 +4162,13 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 1,
         spell: (engine, [camera, bounds]) =>
-            `bbl::enable_orthographic_camera(${engine}, ${camera}, ${bounds ?? orthographicBoundsCpp("1.0", ORTHOGRAPHIC_PLANES.map(() => "std::nullopt"))})`,
+            `bbl::enable_orthographic_camera(${engine}, ${camera}, ${
+                bounds ??
+                orthographicBoundsCpp(
+                    "1.0",
+                    ORTHOGRAPHIC_PLANES.map(() => "std::nullopt"),
+                )
+            })`,
         result: "camera-ortho",
         synchronous: true,
     },
@@ -4610,6 +4980,43 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [, target, vertexCount, weight]) =>
             `bbl::create_morph_targets(${target}, ${vertexCount}, ${weight})`,
         result: "morph-targets",
+        synchronous: true,
+    },
+    /**
+     * The pin's two-stream arm only: its optional JOINTS_1/WEIGHTS_1 pair
+     * composes another skinned variant, which is not spelled.
+     */
+    createSkeleton: {
+        features: [SCENE_SKELETON.feature],
+        parameters: [
+            handle("engine"),
+            { kind: "typed-array", element: "u16" },
+            { kind: "typed-array", element: "f32" },
+            { kind: "number", precision: "double" },
+            { kind: "typed-array", element: "f32" },
+        ],
+        required: 5,
+        spell: (_engine, [engine, joints, weights, boneCount, boneData]) =>
+            SCENE_SKELETON.create(
+                engine ?? "",
+                joints ?? "",
+                weights ?? "",
+                boneCount ?? "",
+                boneData ?? "",
+            ),
+        result: "scene-skeleton",
+        synchronous: true,
+    },
+    updateSkeletonBoneMatrices: {
+        features: [SCENE_SKELETON.feature],
+        parameters: [
+            handle("engine"),
+            handle("scene-skeleton"),
+            { kind: "typed-array", element: "f32" },
+        ],
+        required: 3,
+        spell: (_engine, [engine, skeleton, boneData]) =>
+            SCENE_SKELETON.update(engine ?? "", skeleton ?? "", boneData ?? ""),
         synchronous: true,
     },
     setMorphTargetWeights: {
