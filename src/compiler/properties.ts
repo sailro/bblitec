@@ -123,7 +123,11 @@ import { eventTargetCpp } from "./dom-targets.js";
 import { readCharacterProperty } from "./intrinsics/character-controller.js";
 import { readPhysicsProperty } from "./physics-surface.js";
 import { geometryTaskTexture } from "./intrinsics/geometry-task-options.js";
-import { postProcessOutputTargetCpp } from "../engine-operations.js";
+import {
+    defaultRenderTaskHandleCpp,
+    postProcessOutputTargetCpp,
+    renderTaskTargetsCpp,
+} from "../engine-operations.js";
 import { VAT_BONE_CAPTURE_FIELDS } from "./intrinsics/vat.js";
 import {
     SSAO_RECORD_FIELDS,
@@ -5438,14 +5442,12 @@ export class PropertyAccessLowerer {
                 expression,
             );
             this.context.emit({ kind: "expression", code: `${task.setup};` });
-            const state = `${task.sceneCpp}.state`;
+            const handle = defaultRenderTaskHandleCpp(task.sceneCpp);
             return {
                 kind: "task",
-                cpp: `${state}->default_render_task_handle`,
+                cpp: handle,
                 engineCpp: this.context.requireEngine(owner, expression),
-                optionalFoundCpp: handleFoundCpp(
-                    `${state}->default_render_task_handle`,
-                ),
+                optionalFoundCpp: handleFoundCpp(handle),
             };
         }
         if (owner.kind === "task" && expression.name.text === "config") {
@@ -5455,7 +5457,7 @@ export class PropertyAccessLowerer {
                 expression.expression,
             );
             const engineCpp = this.context.requireEngine(task, expression);
-            const cpp = `bbl::render_task_targets(${engineCpp}, ${task.cpp})`;
+            const cpp = renderTaskTargetsCpp(engineCpp, task.cpp);
             const target = (field: "rt" | "rst"): Value => ({
                 kind: "render-target",
                 cpp: `${cpp}.${field}`,

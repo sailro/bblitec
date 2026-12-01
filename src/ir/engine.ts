@@ -31,6 +31,7 @@ import type { EntryOptions } from "../compiler/entry-options.js";
 import type { HostPage, ResolvedCompileOptions } from "../compiler/types.js";
 import { hostUiTags } from "../compiler/host-ui.js";
 import { unwrapExpression } from "../compiler/syntax.js";
+import { isFrameYield } from "../compiler/promise-executor.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import {
     implicitEngineCanvasIds,
@@ -161,6 +162,7 @@ export function engineStage(
         reactionsAtOnce.set(checker, (call) =>
             reactionOrderIsUnobservable(order, call),
         );
+    dropUncalledDeclarations(program);
     let engine = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
@@ -187,17 +189,25 @@ export function engineStage(
     }
     if (search !== undefined) foldPageSearch(program, search);
     foldPinnedConstants(program, checker);
-    // Before the awaits settle: a fetch it folds awaits nothing any more.
+    hoistEngineArguments(program);
+    // Before the awaits settle: a fetch it folds awaits nothing any more,
+    // nor does a branch generation does not take (a debug import).
     recordLocalInitializers(program);
     foldPackagedFetches(program);
+    pruneSettledBranches(program);
     const helpers = settleAwaitedHelpers(program, checker);
     // A top-level await settles in the entry itself.
     const topLevel = program.entry.async
         ? (settleAwaits(program.entry, checker) ?? [])
         : [];
     const wrapper = settleEntryWrapper(program, checker);
+    // A settled frame yield's promise is gone: its executor's functions too.
+    for (const node of [...helpers, ...topLevel, ...(wrapper?.settled ?? [])]) {
+        const promise = frameYields.get(node);
+        if (promise) dropUnreachedFunctions(program, promise);
+    }
     unpackDestructuredArrays(program);
-    inlineTransformAliases(program);
+    inlineEngineAliases(program);
     recordLocalInitializers(program);
     recordParameterArguments(program, checker);
     const engine_ = engineLocal(program);
@@ -225,6 +235,21 @@ export function engineStage(
         realm,
         new Set([...canvases, ...surfaces]),
     );
+    const canvasReadyGate = realm && writesCanvasReady(program, canvases);
+    // A window realm's capture waits for its canvas's `data-ready`; one the
+    // program never raises is taken at the window's first frame, before the
+    // asynchronous entry draws (the entry compiler runs such a program as a
+    // plain engine program, its frame yields after startEngine as start
+    // continuations).
+    if (realm && !canvasReadyGate) {
+        const kept = program.functions.find(
+            (fn) => fn.async && !generationOnly.has(fn),
+        )!;
+        refuse(
+            unsettledAwait(kept, checker)?.node ?? kept.declaration,
+            "An engine program kept asynchronous past an await the IR does not settle, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
+        );
+    }
     return {
         engine,
         entryWrapper: wrapper?.function,
@@ -242,7 +267,7 @@ export function engineStage(
                   (message) => refuse(canvas.sourceFile, message),
               )
             : [],
-        canvasReadyGate: realm && writesCanvasReady(program, canvases),
+        canvasReadyGate,
         engineLocal: engine_,
         surfaceCanvases: surfaces,
         realmCanvases: realm ? canvases : new Set(),
@@ -1402,6 +1427,25 @@ function foldModuleRelativeAssets(
         });
 }
 
+/**
+ * The frame yields the stage settled (`settleStatement`), by their await's
+ * node: the promise each awaited, whose executor's functions go with it.
+ */
+const frameYields = new WeakMap<ts.Node, IrExpression>();
+
+/**
+ * Whether a statement is a frame yield the stage settled: nothing before
+ * the frame loop exists, a cut of the `startEngine` continuation to the
+ * next frame boundary after it (`BrowserErasure.isFrameYield`).
+ */
+export function isFrameYieldStatement(statement: IrStatement): boolean {
+    return (
+        statement.kind === "expression" &&
+        statement.value.kind === "constant" &&
+        frameYields.has(statement.value.node)
+    );
+}
+
 /** The `loadGltf` arguments a packaged fetch's bytes fold to (`foldPackagedFetches`). */
 const fetchedGltfData = new WeakSet<IrExpression>();
 
@@ -2019,6 +2063,96 @@ export function engineConstantName(
  * not (a realm program creates its engine behind one); refuses a second
  * engine.
  */
+/**
+ * The engine a call of a program function creates as its first argument
+ * (`run(await createEngine(canvas))`), held in a local of its own declared
+ * just before the call, as `engineLocal` finds the program's engine: the
+ * callee is a function, so nothing runs between the two.
+ */
+function hoistEngineArguments(program: IrProgram): void {
+    let next =
+        Math.max(
+            -1,
+            ...program.functions.flatMap((fn) => [
+                ...fn.locals.map((local) => local.id),
+                ...fn.parameters.map((parameter) => parameter.local.id),
+            ]),
+        ) + 1;
+    for (const fn of program.functions) {
+        const hoist = (block: IrBlock): void => {
+            const statements = block.statements;
+            for (let at = 0; at < statements.length; at++) {
+                const statement = statements[at]!;
+                for (const nested of nestedBlocks(statement)) hoist(nested);
+                const value =
+                    statement.kind === "declare"
+                        ? statement.initializer
+                        : statement.kind === "expression" ||
+                            statement.kind === "return"
+                          ? statement.value
+                          : undefined;
+                const awaited = value?.kind === "await" ? value : undefined;
+                const call = awaited?.value ?? value;
+                const created = call?.kind === "call" ? call.arguments[0] : undefined;
+                if (
+                    call?.kind !== "call" ||
+                    call.callee.kind !== "function" ||
+                    !created ||
+                    created.spread
+                )
+                    continue;
+                const creation = unview(created.value);
+                if (
+                    engineCallName(
+                        creation.kind === "await"
+                            ? unview(creation.value)
+                            : creation,
+                    ) !== "createEngine"
+                )
+                    continue;
+                const local: IrLocal = {
+                    id: next++,
+                    name: "engine",
+                    type: created.value.type,
+                    declaration: created.value.node,
+                    function: fn,
+                    captured: false,
+                    reassigned: false,
+                };
+                fn.locals.push(local);
+                const hoisted: IrExpression = {
+                    ...call,
+                    arguments: [
+                        {
+                            ...created,
+                            value: {
+                                kind: "local",
+                                local,
+                                node: created.value.node,
+                                type: created.value.type,
+                            },
+                        },
+                        ...call.arguments.slice(1),
+                    ],
+                };
+                const replaced = awaited ? { ...awaited, value: hoisted } : hoisted;
+                statements.splice(
+                    at,
+                    1,
+                    { kind: "declare", local, initializer: created.value },
+                    statement.kind === "declare"
+                        ? { ...statement, initializer: replaced }
+                        : statement.kind === "return"
+                          ? { ...statement, value: replaced }
+                          : { kind: "expression", value: replaced },
+                );
+                at++;
+            }
+        };
+        hoist(fn.body);
+    }
+}
+
 function engineLocal(program: IrProgram): IrLocal | undefined {
     let found: IrLocal | undefined;
     for (const fn of program.functions)
@@ -2287,14 +2421,25 @@ function settleAwaits(
     walkFunction(fn, (expression) => {
         if (expression.kind === "await") awaits++;
     });
+    // A frame yield emission places: at the top level of a body that runs
+    // startEngine (`isFrameYieldStatement`).
+    const startsEngine = fn.body.statements.some((statement) => {
+        if (statement.kind !== "expression") return false;
+        const value = unview(statement.value);
+        return (
+            engineCallName(value.kind === "await" ? unview(value.value) : value) ===
+            "startEngine"
+        );
+    });
+    const yields = new Set(startsEngine ? fn.body.statements : []);
     const settleable: IrExpression[] = [];
     countBlocks(fn.body, (statement) =>
-        settleStatement(statement, settleable, checker),
+        settleStatement(statement, settleable, checker, yields),
     );
     if (settleable.length !== awaits) return undefined;
     const settledAwaits: IrExpression[] = [];
     rewriteBlocks(fn.body, (statement) =>
-        settleStatement(statement, settledAwaits, checker),
+        settleStatement(statement, settledAwaits, checker, yields),
     );
     fn.async = false;
     return settledAwaits.map((expression) => expression.node);
@@ -2353,6 +2498,33 @@ function settleEntryWrapper(
         return { function: fn, settled };
     }
     return undefined;
+}
+
+/**
+ * Removes the function declarations nothing calls or reads (a shared
+ * module's export the entry does not use) and the functions within them:
+ * only a call by name or a read as a value (`referencedFunction`) runs a
+ * declared function, so none of theirs ever runs. Every other function (the
+ * entry, a method, an arrow) stands for itself.
+ */
+function dropUncalledDeclarations(program: IrProgram): void {
+    const declarations = program.functions.filter(
+        (fn) => fn !== program.entry && ts.isFunctionDeclaration(fn.declaration),
+    );
+    const within = (inner: IrFunction, outer: IrFunction): boolean =>
+        inner !== outer &&
+        inner.declaration.getSourceFile() === outer.declaration.getSourceFile() &&
+        inner.declaration.pos >= outer.declaration.pos &&
+        inner.declaration.end <= outer.declaration.end;
+    const live = reachedFunctions(
+        program.functions.filter(
+            (fn) =>
+                !declarations.includes(fn) &&
+                !declarations.some((declaration) => within(fn, declaration)),
+        ),
+    );
+    if (live.size !== program.functions.length)
+        program.functions = program.functions.filter((fn) => live.has(fn));
 }
 
 /**
@@ -2439,7 +2611,33 @@ function settleStatement(
     statement: IrStatement,
     settled: IrExpression[],
     checker: ts.TypeChecker,
+    yields: ReadonlySet<IrStatement>,
 ): IrStatement | undefined {
+    // `await <frame yield>;` (`isFrameYield`) where emission places it
+    // (`yields`): no value, a frame boundary (`isFrameYieldStatement`).
+    const awaited = statement.kind === "expression" ? unview(statement.value) : undefined;
+    if (
+        yields.has(statement) &&
+        awaited?.kind === "await" &&
+        ts.isExpression(awaited.value.node) &&
+        isFrameYield(
+            awaited.value.node,
+            (expression) => libraryGlobal(checker, expression),
+            unwrapExpression,
+        )
+    ) {
+        settled.push(awaited);
+        frameYields.set(awaited.node, awaited.value);
+        return {
+            kind: "expression",
+            value: {
+                kind: "constant",
+                value: undefined,
+                node: awaited.node,
+                type: checker.getUndefinedType(),
+            },
+        };
+    }
     if (statement.kind === "expression") {
         const value = settleIn(statement.value, settled, checker);
         if (value === statement.value) return undefined;
@@ -2613,19 +2811,27 @@ function unpackDestructuredArrays(program: IrProgram): void {
 }
 
 /**
- * `const p = mesh.position` (a scene node's transform vector, which the pin
- * hands out live): each read of `p` becomes the property read itself, so
- * `p.x`, `p.x = v` and `p.set(...)` reach the engine object's vector as
- * written in place. Only where the node expression reads the same object at
- * every use: locals, elements and non-null views, whose locals nothing in
- * the declaring block assigns, writes through or mutates, in a block that
- * calls nothing but engine operations, engine objects' methods and
- * intrinsics on other values. Any other alias stays, and refuses.
+ * A local that aliases an engine object's property, each read of it the
+ * property read itself:
+ * - `const p = mesh.position` (a scene node's transform vector, which the
+ *   pin hands out live), so `p.x`, `p.x = v` and `p.set(...)` reach the
+ *   engine object's vector as written in place. Only where the node
+ *   expression reads the same object at every use: locals, elements and
+ *   non-null views, whose locals nothing in the declaring block assigns,
+ *   writes through or mutates, in a block that calls nothing but engine
+ *   operations, engine objects' methods and intrinsics on other values.
+ * - `const { rt, rst } = task.config`'s temporary, read only for those
+ *   targets by the declarations right after it (the pattern's own), which
+ *   emission reads off the task (`renderTaskTargetRead`); the config's
+ *   other fields are not reached.
+ * Any other alias stays, and refuses.
  */
-function inlineTransformAliases(program: IrProgram): void {
-    // A local's reads, and the ones that read a component or call `set`.
+function inlineEngineAliases(program: IrProgram): void {
+    // A local's reads, the ones that read a component or call `set`, and
+    // the ones that read a task config's target.
     const reads = new Map<IrLocal, number>();
     const componentReads = new Map<IrLocal, number>();
+    const targetReads = new Map<IrLocal, number>();
     const count = (counts: Map<IrLocal, number>, local: IrLocal): void => {
         counts.set(local, (counts.get(local) ?? 0) + 1);
     };
@@ -2651,6 +2857,28 @@ function inlineTransformAliases(program: IrProgram): void {
                         ? aliasOf(expression.callee.receiver)
                         : undefined;
             if (component) count(componentReads, component);
+            const target =
+                expression.kind === "property" &&
+                (expression.name === "rt" || expression.name === "rst")
+                    ? aliasOf(expression.object)
+                    : undefined;
+            if (target) count(targetReads, target);
+        });
+    // Whether the `count` statements after `at` are the declarations that
+    // read `alias`'s targets, one each: a destructuring's.
+    const destructured = (
+        statements: readonly IrStatement[],
+        at: number,
+        alias: IrLocal,
+        count: number,
+    ): boolean =>
+        count > 0 &&
+        statements.slice(at + 1, at + 1 + count).every((statement) => {
+            const read =
+                statement.kind === "declare" && statement.initializer
+                    ? unview(statement.initializer)
+                    : undefined;
+            return read?.kind === "property" && aliasOf(read.object) === alias;
         });
     // The locals a stable node expression reads, or undefined for another.
     const stableLocals = (value: IrExpression): IrLocal[] | undefined => {
@@ -2718,21 +2946,34 @@ function inlineTransformAliases(program: IrProgram): void {
                 )
                     continue;
                 const vector = unview(statement.initializer);
-                if (
-                    vector.kind !== "property" ||
-                    !sceneNodeTransformDescriptor(vector.name) ||
-                    !engineHandleKind(unview(vector.object).type)
-                )
-                    continue;
+                if (vector.kind !== "property") continue;
                 const alias = statement.local;
-                const locals = stableLocals(vector.object);
+                const read = reads.get(alias) ?? 0;
+                // The task as written (`scene.defaultRenderTask!`'s non-null view).
                 if (
-                    !locals ||
-                    locals.some((local) => local.captured && local.reassigned) ||
-                    (reads.get(alias) ?? 0) !== (componentReads.get(alias) ?? 0) ||
-                    !settled(block, new Set(locals), alias)
-                )
-                    continue;
+                    vector.name === "config" &&
+                    engineHandleKind(vector.object.type) === "task"
+                ) {
+                    if (
+                        read !== (targetReads.get(alias) ?? 0) ||
+                        !destructured(statements, at, alias, read)
+                    )
+                        continue;
+                } else {
+                    if (
+                        !sceneNodeTransformDescriptor(vector.name) ||
+                        !engineHandleKind(unview(vector.object).type)
+                    )
+                        continue;
+                    const locals = stableLocals(vector.object);
+                    if (
+                        !locals ||
+                        locals.some((local) => local.captured && local.reassigned) ||
+                        read !== (componentReads.get(alias) ?? 0) ||
+                        !settled(block, new Set(locals), alias)
+                    )
+                        continue;
+                }
                 // The declaration reads only: it goes with the alias.
                 statements.splice(at--, 1);
                 fn.locals.splice(fn.locals.indexOf(alias), 1);

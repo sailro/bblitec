@@ -57,7 +57,7 @@ import {
     unwrapExpression,
     isConstDeclaration,
 } from "./syntax.js";
-import { promiseExecutor } from "./promise-executor.js";
+import { isFrameYield, promiseExecutor } from "./promise-executor.js";
 import { isNativeBrowserFileExpression } from "./browser-file.js";
 import { customEventDispatchTarget } from "./custom-events.js";
 import {
@@ -3238,9 +3238,9 @@ export class BrowserErasure {
     }
 
     /**
-     * `await new Promise<void>((r) => requestAnimationFrame(() => r()))` --
-     * the single-frame yield a pinned scene uses to let one more frame draw
-     * before it flags the canvas ready.
+     * The single-frame yield (`isFrameYield` in promise-executor.ts) a
+     * pinned scene uses to let one more frame draw before it flags the
+     * canvas ready.
      *
      * `requestAnimationFrame` is a browser API with no native counterpart,
      * and what the wait buys in the browser is that the work scheduled
@@ -3251,33 +3251,13 @@ export class BrowserErasure {
      * continuation the statements around it already run at a frame
      * boundary, so the yield instead re-queues the rest of the
      * continuation to the NEXT boundary (`emitFrameYieldRequeue`), which
-     * is what keeps "one more frame has drawn" true. Either way the shape
-     * is matched structurally rather than by counting `new Promise`,
-     * because a multi-frame wait or one that resolves on some other
-     * condition is NOT this and must keep refusing.
+     * is what keeps "one more frame has drawn" true.
      */
     public isFrameYield(expression: ts.Expression): boolean {
-        const executor = this.promiseExecutor(expression);
-        if (!executor) return false;
-        const resolveName = executor.resolveName;
-        const raf = this.context.unwrap(executor.body as ts.Expression);
-        if (
-            !ts.isCallExpression(raf) ||
-            !this.isDefaultRequestAnimationFrameCall(raf) ||
-            raf.arguments.length !== 1
-        ) {
-            return false;
-        }
-        const callback = argumentAt(raf, 0);
-        if (!ts.isArrowFunction(callback) || callback.parameters.length !== 0) {
-            return false;
-        }
-        const resolveCall = this.context.unwrap(callback.body as ts.Expression);
-        return (
-            ts.isCallExpression(resolveCall) &&
-            ts.isIdentifier(resolveCall.expression) &&
-            resolveCall.expression.text === resolveName &&
-            resolveCall.arguments.length === 0
+        return isFrameYield(
+            expression,
+            (callee) => this.context.libraryGlobal(callee),
+            (each) => this.context.unwrap(each),
         );
     }
 
