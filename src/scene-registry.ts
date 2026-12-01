@@ -164,7 +164,12 @@ export function sceneReferencePage(scene: SceneDefinition): {
     };
 }
 
-/** Registry generation options, including the runtime Window's live startup. */
+/**
+ * Registry generation options: what a scene's build compiles with, its
+ * host page with the runtime Window's live startup included; not its import
+ * conditions, which the compiling process builds under
+ * (`buildConditionsEnvironment`).
+ */
 export function registrySceneCompileOptions(
     scene: SceneDefinition,
 ): CompileOptions {
@@ -174,6 +179,9 @@ export function registrySceneCompileOptions(
             `Scene '${scene.id}' page '${scene.page?.path}' loads '${page.entry}', not its source.`,
         );
     return {
+        ...(scene.deferredCapabilities === undefined
+            ? {}
+            : { deferredCapabilities: scene.deferredCapabilities }),
         ...(page ? hostPageCompileOptions(page) : {}),
         fileName: resolve(scene.source),
         title: scene.title,

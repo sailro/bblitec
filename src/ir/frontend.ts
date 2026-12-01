@@ -17,6 +17,7 @@ import {
 import { mathConstantAccess } from "../compiler/math-intrinsics.js";
 import { numberConstant } from "../compiler/number-intrinsics.js";
 import { isProgramSourceFile } from "../compiler/program.js";
+import { sharedUpstreamStore } from "../upstream-source.js";
 import { arrayElementType } from "../compiler/type-facts.js";
 import {
     absentLiteral,
@@ -3338,15 +3339,24 @@ function readsOwnThis(declaration: ts.Node): boolean {
 /**
  * The engine API a symbol of the pinned package names, by its pinned
  * declaration: `babylon-lite#createSphere` for the package entry's
- * exports, `<module>#<name>` for a subpath module's. Undefined for any
- * other symbol: a program's own `createSphere` is a program function.
+ * exports, and for a subpath module's export the entry re-exports as the
+ * same binding (`findPublicExport`); `<module>#<name>` for another subpath
+ * export. Undefined for any other symbol: a program's own `createSphere`
+ * is a program function.
  */
 function pinnedApiName(symbol: ts.Symbol): string | undefined {
     const declaration = symbol.declarations?.[0];
     if (!declaration || declarationOrigin(declaration) !== "babylon")
         return undefined;
     const module = pinnedTypingsModule(declaration.getSourceFile().fileName);
-    return `${module ?? PINNED_PACKAGE}#${symbol.name}`;
+    const entry =
+        module === undefined
+            ? undefined
+            : sharedUpstreamStore().findPublicExport(symbol.name);
+    return module === undefined ||
+        (entry?.modulePath === module && entry.importedName === symbol.name)
+        ? `${PINNED_PACKAGE}#${symbol.name}`
+        : `${module}#${symbol.name}`;
 }
 
 function syntaxName(node: ts.Node): string {

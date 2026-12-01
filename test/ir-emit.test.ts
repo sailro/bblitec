@@ -1947,3 +1947,28 @@ load();
             error.line === 2,
     );
 });
+
+test("formats a run-time number with toPrecision as Node does", (t) => {
+    const source = `
+const values = [0, -0, 1, -1, 2.5, 0.5, 1.45, 123.456, 99.99, 0.000123, 1e-7, 5e-7, 123456789, 1e21, -0.00001, 6.02214076e23, NaN, Infinity, -Infinity];
+const lines: string[] = [];
+for (const value of values)
+    for (const digits of [1, 2, 3, 6, 12, 21])
+        lines.push(value.toPrecision(digits));
+lines.push((2 / 3).toPrecision());
+console.log(lines.join(" "));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "to-precision.ts" });
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/to-precision", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});

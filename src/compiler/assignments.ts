@@ -1,6 +1,7 @@
 import {
     meshMaterialAssignmentCpp,
     recordMeshMaterial,
+    SCENE_SKELETON,
     sceneCameraAssignmentCpp,
 } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
@@ -191,6 +192,35 @@ export function materialRecordField(
               invert: found.invert === true,
               precision: found.scalarPrecision ?? "float",
           };
+}
+
+/** A mesh's boolean property stored in its record (`meshRecordField`). */
+export interface MeshRecordField {
+    readonly field: string;
+    /** Whether `undefined` is a value it stores (`visible`'s inherit). */
+    readonly optional: boolean;
+    readonly feature: Feature | undefined;
+}
+
+/**
+ * A mesh's property the program writes as one boolean record field
+ * (`hasVertexAlpha`, `pickable`, `visible` which also takes
+ * `undefined`), as the entry compiler's record-field assignment stores
+ * it; undefined for any other.
+ */
+export function meshRecordField(property: string): MeshRecordField | undefined {
+    const found = recordFieldAssignments.find(
+        (each) => each.kind === "mesh" && each.property === property,
+    );
+    return (found?.value === "boolean" ||
+        found?.value === "optional-boolean") &&
+        typeof found.field === "string"
+        ? {
+              field: found.field,
+              optional: found.value === "optional-boolean",
+              feature: found.feature,
+          }
+        : undefined;
 }
 
 /**
@@ -4761,9 +4791,7 @@ function emitSkeletonAssignment(
         const engine = context.requireEngine(target, expression);
         context.emit({
             kind: "expression",
-            code:
-                `bbl::attach_scene_skeleton(${engine}, ${target.cpp}, ` +
-                `${skeleton.cpp});`,
+            code: SCENE_SKELETON.attach(engine, target.cpp, skeleton.cpp),
         });
         // The generation half of the same assignment: the pin's
         // `_computeMeshFeatures` reads `mesh.skeleton` for MSH_HAS_SKELETON,
@@ -4774,7 +4802,7 @@ function emitSkeletonAssignment(
             "skinned",
             expression,
         );
-        context.reachFeature("mesh:skeleton", expression);
+        context.reachFeature(SCENE_SKELETON.feature, expression);
         return true;
     }
     return false;

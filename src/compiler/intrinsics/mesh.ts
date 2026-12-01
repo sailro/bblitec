@@ -14,6 +14,7 @@ import {
     PLANE_OPTIONS,
     thinInstanceGpuCullingDefault,
     mat4FactoryCpp,
+    NORMALIZE_VEC3,
 } from "../../engine-operations.js";
 import {
     EmissionSet,
@@ -1079,19 +1080,18 @@ function compileNormalizeVec3(
     call: ts.CallExpression,
 ): Value | undefined {
     context.expectArgumentCount(call, 3, 4);
-    context.reachFeature("math:normalize-vec3", call);
+    context.reachFeature(NORMALIZE_VEC3.feature, call);
     context.reachJsData();
     return {
         kind: "data",
         // The pinned body answers a plain triple; the array
         // IDENTITY a scene sees is added here, where a scene is
         // what holds it.
-        cpp:
-            `bbl::js::Tuple<3>(bbl::upstream::normalize_vec3(` +
-            call.arguments
-                .map((argument) => context.compileNumber(argument, "double"))
-                .join(", ") +
-            `))`,
+        cpp: NORMALIZE_VEC3.tuple(
+            call.arguments.map((argument) =>
+                context.compileNumber(argument, "double"),
+            ),
+        ),
         dataType: { kind: "tuple", arity: 3 },
         freshData: true,
     };

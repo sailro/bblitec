@@ -1392,7 +1392,10 @@ main().catch(console.error);
             new RegExp(`bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`),
         );
     // A literal local stored whole to an engine property never read back.
-    assert.match(cpp, /\.clear_color = bbl::Color4\{0\.2f, 0\.3f, 0\.4f, 1\.0f\};/);
+    assert.match(
+        cpp,
+        /\.clear_color = bbl::Color4\{0\.2f, 0\.3f, 0\.4f, 1\.0f\};/,
+    );
     assert.throws(
         () => compile("{ r: 0.82, g: 0.8 }"),
         (error: unknown) =>
@@ -1488,7 +1491,9 @@ main().catch(console.error);
             ),
             publicUrl: pinnedLabPublicUrl(),
         });
-    const { cpp, manifest } = compile("{ halfHeight: HALF, left: -4, top: null }");
+    const { cpp, manifest } = compile(
+        "{ halfHeight: HALF, left: -4, top: null }",
+    );
     assert.match(
         cpp,
         /bbl::enable_orthographic_camera\(\w+, \w+, [^,]*HALF[^,]*, std::optional<double>\(+-4\.0\)+, std::nullopt, std::nullopt, std::nullopt\)/,
@@ -1529,7 +1534,10 @@ main().catch(console.error);
 `;
     const compile = (options: string) =>
         compileIrSource(source(options), {
-            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "dds.ts"),
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "dds.ts",
+            ),
             publicUrl: pinnedLabPublicUrl(),
         });
     const { cpp, manifest } = compile(
@@ -1568,7 +1576,10 @@ main().catch(console.error);
 `;
     const compile = (options: string) =>
         compileIrSource(source(options), {
-            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "hdr.ts"),
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "hdr.ts",
+            ),
             publicUrl: pinnedLabPublicUrl(),
         });
     const { cpp, manifest } = compile(
@@ -2943,7 +2954,9 @@ main().catch(console.error);
 });
 
 test("attaches morph targets built from a sphere's data and drives their weights each frame", () => {
-    const source = (attach: string) => `import { addToScene, createArcRotateCamera, createEngine, createMorphTargets, createSceneContext, createSphere, createSphereData, createStandardMaterial, onBeforeRender, registerScene, setMorphTargetWeights, startEngine } from "babylon-lite";
+    const source = (
+        attach: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createMorphTargets, createSceneContext, createSphere, createSphereData, createStandardMaterial, onBeforeRender, registerScene, setMorphTargetWeights, startEngine } from "babylon-lite";
 import type { Mesh } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -2985,21 +2998,28 @@ main().catch(console.error);
     // another type, is still the engine's mesh.
     assert.match(cpp, /bbl::set_mesh_material\(/);
     assert.doesNotMatch(cpp, /bbl::ir::set\([^;]*"(?:morphTargets|material)"/);
-    assert.match(cpp, /bbl::set_morph_target_weights\(.*bbl::ir::typed_array<float>\(/);
+    assert.match(
+        cpp,
+        /bbl::set_morph_target_weights\(.*bbl::ir::typed_array<float>\(/,
+    );
     assert.ok(manifest.features.includes("mesh:morph-targets"));
     assert.ok(manifest.sceneMeshes?.some((mesh) => mesh.morphTargets));
     assert.throws(
         () =>
             compileIrSource(
-                source("setTimeout(() => { sphere.morphTargets = morph; }, 0);"),
+                source(
+                    "setTimeout(() => { sphere.morphTargets = morph; }, 0);",
+                ),
                 { fileName: "late-morph.ts" },
             ),
-        /morph targets attached out of run order/,
+        /A mesh.s morphTargets attached out of run order/,
     );
 });
 
 test("parents meshes in chains over a run-time list, and refuses a parent of another kind", () => {
-    const source = (parent: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, setParent, startEngine } from "babylon-lite";
+    const source = (
+        parent: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, setParent, startEngine } from "babylon-lite";
 import type { Mesh } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -3023,13 +3043,18 @@ main().catch(console.error);
     assert.match(cpp, /bbl::set_mesh_parent\([^;]*bbl::MeshHandle\{\}\)/);
     assert.ok(manifest.features.includes("mesh:parenting"));
     assert.throws(
-        () => compileIrSource(source("scene.camera"), { fileName: "camera-parent.ts" }),
+        () =>
+            compileIrSource(source("scene.camera"), {
+                fileName: "camera-parent.ts",
+            }),
         /setParent: a mesh's parent is a mesh, a transform node or null/,
     );
 });
 
 test("writes a tracked PBR material's anisotropy intensity each frame, and refuses it untracked", () => {
-    const source = (tracking: string) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, onBeforeRender, registerScene, setPbrAnisotropy, startEngine } from "babylon-lite";
+    const source = (
+        tracking: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, onBeforeRender, registerScene, setPbrAnisotropy, startEngine } from "babylon-lite";
 import { installPbrTracking } from "babylon-lite/material/tracking/pbr-tracking";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -3091,7 +3116,9 @@ test("loads a packaged fetch's bytes as raw glTF data, folding the response away
             buffers: [{ uri: "external.bin", byteLength: 4 }],
         }),
     );
-    const source = (url: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+    const source = (
+        url: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -3126,7 +3153,9 @@ main().catch(console.error);
 });
 
 test("draws an overlay scene into its base's targets, on an engine created as an argument", () => {
-    const source = (targets: string) => `import { addToScene, createArcRotateCamera, createEngine, createHemisphericLight, createOverlayScene, createRenderTarget, createSceneContext, createSphere, registerScene, startEngine, type EngineContext } from "babylon-lite";
+    const source = (
+        targets: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createHemisphericLight, createOverlayScene, createRenderTarget, createSceneContext, createSphere, registerScene, startEngine, type EngineContext } from "babylon-lite";
 async function run(engine: EngineContext): Promise<void> {
     const root = createSceneContext(engine);
     root.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
@@ -3158,17 +3187,26 @@ main().catch(console.error);
     );
     assert.ok(manifest.features.includes("scene:overlay"));
     assert.throws(
-        () => compileIrSource(source("{ rt: target, clr: true }"), { fileName: "overlay.ts" }),
+        () =>
+            compileIrSource(source("{ rt: target, clr: true }"), {
+                fileName: "overlay.ts",
+            }),
         /Overlay options support only rt and rst, not 'clr'/,
     );
     assert.throws(
-        () => compileIrSource(source("{ rst: target }"), { fileName: "overlay.ts" }),
+        () =>
+            compileIrSource(source("{ rst: target }"), {
+                fileName: "overlay.ts",
+            }),
         /Overlay options require a color target \(rt\)/,
     );
 });
 
 test("reads a scene's default render task's targets, and switches GPU task timing whose snapshot nothing reads", () => {
-    const source = (targets: string, timing: string) => `import { createEngine, createOverlayScene, createSceneContext, registerScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
+    const source = (
+        targets: string,
+        timing: string,
+    ) => `import { createEngine, createOverlayScene, createSceneContext, registerScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -3189,16 +3227,28 @@ main().catch(console.error);
         fileName: "default-task.ts",
     });
     // The task built first; its absent resolve target is none.
-    assert.match(cpp, /bbl_ensure_default_render_task\(default_scene\); return default_scene\.state->default_render_task_handle;/);
+    assert.match(
+        cpp,
+        /bbl_ensure_default_render_task\(default_scene\); return default_scene\.state->default_render_task_handle;/,
+    );
     assert.match(cpp, /bbl::render_task_targets\(.*\)\.rt;/);
-    assert.match(cpp, /bbl::ir::unbox_engine_or_none<bbl::RenderTargetHandle>\(/);
-    assert.match(cpp, /bbl::ir::promise_void\(bbl::set_render_task_gpu_timing_enabled\(bbl::pal::gpu_task_timing_state\(/);
+    assert.match(
+        cpp,
+        /bbl::ir::unbox_engine_or_none<bbl::RenderTargetHandle>\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::promise_void\(bbl::set_render_task_gpu_timing_enabled\(bbl::pal::gpu_task_timing_state\(/,
+    );
     assert.ok(manifest.features.includes("engine:gpu-task-timing"));
     // Another field of the config, and the snapshot read, are not reached.
     assert.throws(
         () =>
             compileIrSource(
-                source(`${targets} void root.defaultRenderTask!.config.name;`, timing),
+                source(
+                    `${targets} void root.defaultRenderTask!.config.name;`,
+                    timing,
+                ),
                 { fileName: "default-task-name.ts" },
             ),
         /The engine property config of a task is not spelled yet/,
@@ -3213,8 +3263,60 @@ main().catch(console.error);
     );
 });
 
+test("hosts an editing gizmo on a utility layer over a scene's targets", () => {
+    const source = (
+        options: string,
+    ) => `import { attachAxisDragGizmoToNode, createAxisDragGizmo, createBox, createEngine, createSceneContext, createUtilityLayer, registerScene, registerUtilityLayer, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const { rt, rst } = scene.defaultRenderTask!.config;
+    const cube = createBox(engine, 1);
+    await registerScene(scene);
+    const layer = createUtilityLayer(scene, { rt, rst });
+    const drag = createAxisDragGizmo(engine, layer, ${options});
+    attachAxisDragGizmoToNode(drag, cube);
+    await registerUtilityLayer(layer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("{ dragAxis: { x: 1, y: 0, z: 0 }, color: [1, 0, 0] }"),
+        { fileName: "gizmo.ts" },
+    );
+    assert.match(cpp, /bbl::create_utility_layer\(\w+, bbl::OverlayTargets\{/);
+    assert.match(
+        cpp,
+        /bbl::create_axis_drag_gizmo\(\w+, \w+, bbl::Vec3d\{1\.0, 0\.0, 0\.0\}, std::optional<bbl::Vec3d>\{bbl::Vec3d\{1\.0, 0\.0, 0\.0\}\}, std::optional<double>\{\}\)/,
+    );
+    assert.match(cpp, /bbl::attach_gizmo_to_node\(\w+, \w+, \w+\)/);
+    assert.match(cpp, /bbl::register_utility_layer\(\w+, \w+\)/);
+    const features = new Set<string>(manifest.features);
+    for (const feature of [
+        "gizmo:utility-layer",
+        "gizmo:axis-drag",
+        "mesh:cylinder",
+    ])
+        assert.ok(features.has(feature), feature);
+    // A member only a pointer drag installs refuses by name.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "{ dragAxis: { x: 1, y: 0, z: 0 }, hoverColor: [1, 1, 0] }",
+                ),
+                { fileName: "gizmo-hover.ts" },
+            ),
+        /createAxisDragGizmo options support dragAxis, color, thickness/,
+    );
+});
+
 test("runs a frame yield as the entry compiler does: none before the loop, a frame's continuation after it", () => {
-    const source = (wait: string) => `import { createEngine, createSceneContext, invalidateRenderBundles, registerScene, startEngine } from "babylon-lite";
+    const source = (
+        wait: string,
+    ) => `import { createEngine, createSceneContext, invalidateRenderBundles, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -3239,7 +3341,9 @@ main().catch(console.error);
     assert.throws(
         () =>
             compileIrSource(
-                source(`const scene = createSceneContext(engine); ${frame} registerScene(scene);`),
+                source(
+                    `const scene = createSceneContext(engine); ${frame} registerScene(scene);`,
+                ),
                 { fileName: "frame-local.ts" },
             ),
         /read past the next frame yield is not spelled yet/,
@@ -3249,7 +3353,9 @@ main().catch(console.error);
     assert.throws(
         () =>
             compileIrSource(
-                source("await new Promise<void>((resolve) => setTimeout(resolve, 1));"),
+                source(
+                    "await new Promise<void>((resolve) => setTimeout(resolve, 1));",
+                ),
                 { fileName: "ungated.ts" },
             ),
         /without a canvas ready gate, is not reached yet/,
@@ -3905,7 +4011,8 @@ main().catch(console.error);
         () => compile("lost"),
         (error: unknown) =>
             error instanceof CompileError &&
-            error.detail === "Only GPU uncapturederror listeners are represented.",
+            error.detail ===
+                "Only GPU uncapturederror listeners are represented.",
     );
 });
 
@@ -4098,7 +4205,11 @@ main().catch(console.error);
     );
     assert.ok(manifest.features.includes("physics:constraints"));
     for (const [options, limits, refusal] of [
-        ["{ pivotA: { x: 0, y: 0, z: 0 }, stiffness: 1 }", "", "Constraint options support anchor vectors, maximum distance and collision."],
+        [
+            "{ pivotA: { x: 0, y: 0, z: 0 }, stiffness: 1 }",
+            "",
+            "Constraint options support anchor vectors, maximum distance and collision.",
+        ],
         [
             "{}",
             ", [{ axis: PhysicsConstraintAxis.LINEAR_DISTANCE, minLimit: 1, maxLimit: 2, stiffness: 3 }]",
@@ -4155,7 +4266,9 @@ main().catch(console.error);
     for (const enumName of ["PhysicsMotionType", "PhysicsPrestepType"])
         assert.match(
             cpp,
-            new RegExp(`static_cast<bbl::upstream::${enumName}>\\(bbl::ir::unbox<double>\\(`),
+            new RegExp(
+                `static_cast<bbl::upstream::${enumName}>\\(bbl::ir::unbox<double>\\(`,
+            ),
         );
 });
 
@@ -6202,17 +6315,13 @@ main().catch(console.error);
         { fileName: "parameter-argument.ts" },
     );
     assert.match(cpp, /bbl::BoxOptions\{2\.0f, 2\.0f, 2\.0f\}/);
-    // Call sites passing different values leave the parameter a run-time one.
-    assert.throws(
-        () =>
-            compileIrSource(
-                program(
-                    "    addBox(engine, scene, 2);\n    addBox(engine, scene, 3);",
-                ),
-                { fileName: "parameter-arguments.ts" },
-            ),
-        /generation knows/,
+    // Call sites passing different values leave the parameter a run-time
+    // one, which the options read at run time.
+    const { cpp: varying } = compileIrSource(
+        program("    addBox(engine, scene, 2);\n    addBox(engine, scene, 3);"),
+        { fileName: "parameter-arguments.ts" },
     );
+    assert.match(varying, /bbl::BoxOptions\{static_cast<float>\(\w+_size\), /);
 });
 
 test("folds a module-relative asset through a parameter only where every call site passes import.meta.url", () => {
@@ -6693,7 +6802,10 @@ void run();
             hostUiOptions(
                 {
                     styleSheets: [
-                        { text: "canvas { width: 640px; height: 360px; }", line: 3 },
+                        {
+                            text: "canvas { width: 640px; height: 360px; }",
+                            line: 3,
+                        },
                     ],
                     htmlAttributes: { lang: "en" },
                     elements: [
@@ -6701,7 +6813,10 @@ void run();
                             tag: "div",
                             attributes: { id: "frame" },
                             children: [
-                                { tag: "canvas", attributes: { id: "renderCanvas" } },
+                                {
+                                    tag: "canvas",
+                                    attributes: { id: "renderCanvas" },
+                                },
                             ],
                         },
                     ],
@@ -6728,7 +6843,10 @@ void run();
     let at = created;
     for (const line of expected) {
         const found = lines.indexOf(line, at + 1);
-        assert.ok(found > at, `missing in order after line ${at}:\n${line}\nin:\n${cpp}`);
+        assert.ok(
+            found > at,
+            `missing in order after line ${at}:\n${line}\nin:\n${cpp}`,
+        );
         at = found;
     }
     // The scene presents into the canvas through its default render task.
@@ -6813,8 +6931,14 @@ await startEngine(engine);
         selected,
     );
     assert.equal(selected.split("bbl::create_pbr_material(").length - 1, 2);
-    assert.ok(selected.includes("bbl::Color4{0.1f, 0.2f, 0.3f, 1.0f}"), selected);
-    assert.ok(selected.includes("bbl::Color4{0.4f, 0.5f, 0.6f, 1.0f}"), selected);
+    assert.ok(
+        selected.includes("bbl::Color4{0.1f, 0.2f, 0.3f, 1.0f}"),
+        selected,
+    );
+    assert.ok(
+        selected.includes("bbl::Color4{0.4f, 0.5f, 0.6f, 1.0f}"),
+        selected,
+    );
 });
 
 test("splits a creation whose props generation knows per call of its function", () => {
@@ -6876,7 +7000,10 @@ main().catch(console.error);
         .split("\n")
         .find((line) => line.includes("bbl::process_area_light_texture("));
     assert.ok(processed, cpp);
-    assert.match(processed, /_asset == std::string\("a\.png"\)\) \? bbl::process_area_light_texture\(/);
+    assert.match(
+        processed,
+        /_asset == std::string\("a\.png"\)\) \? bbl::process_area_light_texture\(/,
+    );
     assert.equal(
         processed.split("bbl::process_area_light_texture(").length - 1,
         2,
@@ -6908,7 +7035,10 @@ await startEngine(engine);
         cpp,
         /bbl::set_geospatial_orientation\(.*, 14u, 0\.0, 0\.7, 2000\.0, bbl::Vec3d\{bbl::ir::to_number\(bbl::ir::get\(/,
     );
-    assert.match(cpp, /record\.controls_enabled = true; record\.controls_scene = /);
+    assert.match(
+        cpp,
+        /record\.controls_enabled = true; record\.controls_scene = /,
+    );
     assert.ok(manifest.features.includes("camera:geospatial"));
     assert.throws(
         () =>
@@ -6964,5 +7094,207 @@ await startEngine(engine);
 `,
         { fileName: "boxed-texture.ts" },
     );
-    assert.match(cpp, /bbl::ir::box_engine<bbl::StoredTexture>\(bbl::load_file_texture\(/);
+    assert.match(
+        cpp,
+        /bbl::ir::box_engine<bbl::StoredTexture>\(bbl::load_file_texture\(/,
+    );
+});
+
+test("names a subpath export the entry re-exports as the entry's operation", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import { createMeshFromData } from "babylon-lite/mesh/mesh-factories.js";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const mesh = createMeshFromData(engine, "tri", new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), new Uint32Array([0, 1, 2]));
+mesh.material = createStandardMaterial();
+addToScene(scene, mesh);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "subpath-mesh.ts" },
+    );
+    assert.match(cpp, /bbl::create_retained_mesh_from_data\(/);
+    assert.match(cpp, /bbl::set_mesh_material\(/);
+});
+
+test("reaches a scene-authored skeleton and a mesh's vertex-alpha flag", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createEngine, createSceneContext, createStandardMaterial, enableStandardSkeleton, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import { createMeshFromData } from "babylon-lite/mesh/mesh-factories.js";
+import { createSkeleton } from "babylon-lite/skeleton/create-skeleton.js";
+import { updateSkeletonBoneMatrices } from "babylon-lite/skeleton/update-skeleton-bone-matrices.js";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+enableStandardSkeleton();
+const mesh = createMeshFromData(engine, "tri", new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), new Uint32Array([0, 1, 2]));
+mesh.hasVertexAlpha = true;
+mesh.material = createStandardMaterial();
+const bones = new Float32Array(16);
+bones[0] = bones[5] = bones[10] = bones[15] = 1;
+const skeleton = createSkeleton(engine, new Uint16Array(12), new Float32Array(12).fill(0.25), 1, bones);
+mesh.skeleton = skeleton;
+addToScene(scene, mesh);
+onBeforeRender(scene, () => {
+    bones[12] += 0.01;
+    updateSkeletonBoneMatrices(engine, skeleton, bones);
+});
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "skeleton.ts" },
+    );
+    assert.match(cpp, /bbl::create_scene_skeleton\(.*bbl::ir::typed_array<std::uint16_t>\(/);
+    assert.match(cpp, /bbl::attach_scene_skeleton\(/);
+    assert.match(cpp, /bbl::update_scene_skeleton_bone_matrices\(/);
+    assert.match(cpp, /\.has_vertex_alpha = true;/);
+    for (const feature of ["mesh:skeleton", "mesh:vertex-alpha"] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("compares a creation reading typed arrays across the calls of its function", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createMeshFromData, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function triangle(engine: EngineContext, scene: SceneContext, name: string): void {
+    const mesh = createMeshFromData(engine, name, new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), new Uint32Array([0, 1, 2]));
+    mesh.material = createStandardMaterial();
+    addToScene(scene, mesh);
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+triangle(engine, scene, "a");
+triangle(engine, scene, "b");
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "triangles.ts" },
+    );
+    assert.equal(cpp.split("bbl::create_retained_mesh_from_data(").length - 1, 1);
+});
+
+test("picks through a GPU picker and reads the pick's point and normal", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, disposePicker, enableDetailedPicking, getPickedNormal, normalizeVec3TupleOrUp, pickAsync, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+addToScene(scene, createBox(engine, 1));
+await registerScene(scene);
+await startEngine(engine);
+const picker = createGpuPicker(scene);
+enableDetailedPicking(picker);
+const info = await pickAsync(picker, 640, 360);
+const point = info.hit ? info.pickedPoint : null;
+const normal = getPickedNormal(info, true);
+const axis = normal ? normalizeVec3TupleOrUp(normal[0], normal[1], normal[2], 1e-8) : null;
+console.log(point ? point.map((lane) => lane.toPrecision(12)).join(",") : "", axis);
+disposePicker(picker);
+`,
+        { fileName: "pick.ts" },
+    );
+    assert.match(cpp, /bbl::create_gpu_picker\(/);
+    assert.match(cpp, /bbl::enable_detailed_picking\(/);
+    assert.match(cpp, /bbl::gpu_pick\(.*640\.0, 360\.0\)/);
+    assert.match(cpp, /bbl::ir::nullable_tuple\(bbl::picked_point\(/);
+    assert.match(cpp, /bbl::ir::nullable_tuple\(bbl::picked_normal\(.*, true\)\)/);
+    assert.match(cpp, /bbl::ir::tuple_value\(bbl::js::Tuple<3>\(bbl::upstream::normalize_vec3\(/);
+    assert.match(cpp, /bbl::js::number_to_precision\(/);
+    assert.match(cpp, /bbl::dispose_picker\(/);
+    for (const feature of ["picking:gpu", "picking:detailed", "math:normalize-vec3"] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("reads a pick's node name through its optional chain and stores a mesh's visibility", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+addToScene(scene, box);
+const hidden = createBox(engine, 1);
+addToScene(scene, hidden);
+hidden.visible = false;
+box.visible = undefined;
+await registerScene(scene);
+await startEngine(engine);
+const info = await pickAsync(createGpuPicker(scene), 640, 360);
+console.log(info.hit ? (info.pickedMesh?.name ?? "") : "miss");
+`,
+        { fileName: "pick-name.ts" },
+    );
+    assert.match(cpp, /\.visible = false;/);
+    assert.match(cpp, /\.visible = std::nullopt;/);
+    assert.match(
+        cpp,
+        /if \(!\(\(\w+\.picked_kind != bbl::PickedNodeKind::none\)\)\) .*bbl::picked_node_name\(\w+\)/s,
+    );
+    assert.ok(manifest.features.includes("mesh:visible"));
+});
+
+test("removes a mesh from its scene wherever it runs, and a light in run order", () => {
+    const source = (late: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createSceneContext, registerScene, removeFromScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+addToScene(scene, box);
+const light = createHemisphericLight([0, 1, 0]);
+addToScene(scene, light);
+${late}
+await registerScene(scene);
+await startEngine(engine);
+if (Math.random() > 0.5) removeFromScene(scene, box);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("removeFromScene(scene, light);"),
+        { fileName: "remove.ts" },
+    );
+    assert.equal(cpp.split("bbl::remove_from_scene(").length - 1, 2);
+    assert.ok(manifest.features.includes("scene:remove"));
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("").replace(
+                    "removeFromScene(scene, box);",
+                    "removeFromScene(scene, light);",
+                ),
+                { fileName: "remove-late-light.ts" },
+            ),
+        /records per call, where the engine reach does not walk it once in run order/,
+    );
+});
+
+test("enables a geometry task's velocity and sizes a box per call at run time", () => {
+    const source = (size: string) => `import { addTask, addToScene, createArcRotateCamera, createBox, createEngine, createGeometryRendererTask, createSceneContext, enableGeometryVelocity, GeometryTextureType, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function box(engine: EngineContext, scene: SceneContext, size: number): void {
+    addToScene(scene, createBox(engine, { size: ${size} }));
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement, { msaaSamples: 1 });
+const scene = createSceneContext(engine, { defaultRenderTask: false });
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+box(engine, scene, 0.9);
+box(engine, scene, 0.7);
+const geometry = createGeometryRendererTask({ name: "velocity", samples: 1, textureDescriptions: [{ type: GeometryTextureType.LINEAR_VELOCITY, format: "rgba16float" }] }, engine, scene);
+enableGeometryVelocity(geometry, { previousDepth: true });
+addTask(scene, geometry);
+await registerScene(scene);
+await startEngine(engine);
+`;
+    const { cpp, manifest } = compileIrSource(source("size"), {
+        fileName: "velocity.ts",
+    });
+    assert.match(cpp, /bbl::upstream::enable_geometry_velocity\(.*, true\)/);
+    assert.match(cpp, /bbl::create_box\(.*, bbl::BoxOptions\{static_cast<float>\(\w+_size\), /);
+    assert.ok(manifest.features.includes("renderer:geometry-velocity"));
+    assert.throws(
+        () =>
+            compileIrSource(source("Math.random()"), {
+                fileName: "velocity-random.ts",
+            }),
+        /createBox's size takes a number generation knows here\./,
+    );
 });
