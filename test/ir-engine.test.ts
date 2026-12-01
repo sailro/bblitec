@@ -6155,7 +6155,7 @@ main().catch(console.error);
 test("reaches physics shapes, bodies and aggregates wherever they run, their options spelled at run time", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
-import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeFilterCollideMask, setPhysicsShapeFilterMembershipMask, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, physicsRaycast, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeFilterCollideMask, setPhysicsShapeFilterMembershipMask, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas, { useHighPrecisionMatrix: true, useFloatingOrigin: true });
@@ -6169,6 +6169,8 @@ async function main(): Promise<void> {
     setPhysicsShapeMaterial(world, shape, 0.5, 0.2);
     setPhysicsShapeFilterMembershipMask(world, shape, 2);
     setPhysicsShapeFilterCollideMask(world, shape, 1 | 4);
+    const hit = physicsRaycast(world, { x: 0, y: 5, z: 0 }, { x: 0, y: -5, z: 0 }, { collideWith: 2 });
+    if (hit.hasHit) ground.position.set(0, hit.hitPoint.y, 0);
     const body = createPhysicsBody(world, ground, PhysicsMotionType.STATIC);
     setPhysicsBodyShape(world, body, shape);
     const motions = [PhysicsMotionType.DYNAMIC, PhysicsMotionType.ANIMATED];
@@ -6189,6 +6191,8 @@ main().catch(console.error);
         // A filter mask, a uint32 the pin hands the back end (`PHYSICS_SHAPE_FILTER_MASKS`).
         /bbl::upstream::set_physics_shape_filter_membership_mask\(\w+, \w+, bbl::js::to_uint32\(2\.0\)\)/,
         /bbl::upstream::set_physics_shape_filter_collide_mask\(\w+, \w+, bbl::js::to_uint32\(/,
+        // A raycast's filter option, the others at their defaults (`PHYSICS_RAYCAST.filter`).
+        /bbl::upstream::physics_raycast\([^;]*bbl::Vec3d\{0\.0, -5\.0, 0\.0\}, 0xffffffffu, bbl::js::to_uint32\(2\.0\), false\)/,
         /bbl::upstream::create_physics_body\(\w+, bbl::upstream::physics_node\(\w+\), static_cast<bbl::upstream::PhysicsMotionType>\(/,
         // In the loop, the aggregate's mass and extents are the run's own.
         /bbl::upstream::create_physics_aggregate\(\w+, \w+, bbl::upstream::PhysicsShapeType::BOX, bbl::upstream::PhysicsAggregateOptions\{\w+, /,

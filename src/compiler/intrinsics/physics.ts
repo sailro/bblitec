@@ -34,7 +34,6 @@ import type { NativeCaptureBinding } from "../closure-captures.js";
 // are. A native build links a solver through `pal_physics_*.cpp` and never
 // sees the WASM the browser loaded.
 import ts from "typescript";
-import { jsToUint32Call } from "../../lowering/pinned-operators.js";
 import { argumentAt, unwrapExpression } from "../syntax.js";
 import { characterVectorValue } from "./character-controller.js";
 import { vec3Record } from "./mesh.js";
@@ -1939,17 +1938,17 @@ function compilePhysicsRaycast(
     });
     const from = compileRayPointArgument(context, argumentAt(call, 1));
     const to = compileRayPointArgument(context, argumentAt(call, 2));
-    let membership = "0xffffffffu";
-    let collideWith = "0xffffffffu";
-    let shouldHitTriggers = "false";
+    let membership: string | undefined;
+    let collideWith: string | undefined;
+    let shouldHitTriggers: string | undefined;
     if (call.arguments[3]) {
         const argument = context.unwrap(call.arguments[3]);
         const options = context.expectObjectLiteral(argument);
         validateObjectProperties(
             context,
             options,
-            ["membership", "collideWith", "shouldHitTriggers"],
-            "A physics raycast option outside the reached filter slice.",
+            PHYSICS_RAYCAST.options,
+            PHYSICS_RAYCAST.optionRefusal,
         );
         // Resolution supplies the accepted shape, but an alias already ran
         // its initializer. Read the captured object instead of running it again.
@@ -1971,10 +1970,7 @@ function compilePhysicsRaycast(
                 !ts.isPropertyAssignment(property) &&
                 !ts.isShorthandPropertyAssignment(property)
             ) {
-                context.fail(
-                    property,
-                    "A physics raycast option outside the reached filter slice.",
-                );
+                context.fail(property, PHYSICS_RAYCAST.optionRefusal);
             }
             const expression = ts.isPropertyAssignment(property)
                 ? property.initializer
@@ -2022,9 +2018,8 @@ function compilePhysicsRaycast(
             if (name === "shouldHitTriggers") shouldHitTriggers = snapshot;
             else {
                 context.reachJsData();
-                if (name === "membership")
-                    membership = jsToUint32Call(snapshot);
-                else collideWith = jsToUint32Call(snapshot);
+                if (name === "membership") membership = snapshot;
+                else collideWith = snapshot;
             }
         }
     }
@@ -2037,9 +2032,7 @@ function compilePhysicsRaycast(
             worldCpp,
             from,
             to,
-            membership,
-            collideWith,
-            shouldHitTriggers,
+            PHYSICS_RAYCAST.filter(membership, collideWith, shouldHitTriggers),
         ),
     });
     return {

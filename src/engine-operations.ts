@@ -684,16 +684,31 @@ export const VEC3_MATH = {
  * generated query over its two points and its filter (every membership and
  * every collision group, triggers missed, where the query names none).
  */
+/** A physics raycast's filter arguments: each mask a uint32 (ToUint32), every group and no trigger by default. */
+function physicsRaycastFilter(
+    membership?: string,
+    collideWith?: string,
+    shouldHitTriggers = "false",
+): string {
+    return [
+        membership === undefined ? "0xffffffffu" : jsToUint32Call(membership),
+        collideWith === undefined ? "0xffffffffu" : jsToUint32Call(collideWith),
+        shouldHitTriggers,
+    ].join(", ");
+}
+
 export const PHYSICS_RAYCAST = {
+    /** The options of the reached filter slice. */
+    options: ["membership", "collideWith", "shouldHitTriggers"],
+    optionRefusal: "A physics raycast option outside the reached filter slice.",
+    filter: physicsRaycastFilter,
     cpp: (
         world: string,
         from: string,
         to: string,
-        membership = "0xffffffffu",
-        collideWith = "0xffffffffu",
-        shouldHitTriggers = "false",
+        filter = physicsRaycastFilter(),
     ): string =>
-        `bbl::upstream::physics_raycast(${world}, ${from}, ${to}, ${membership}, ${collideWith}, ${shouldHitTriggers})`,
+        `bbl::upstream::physics_raycast(${world}, ${from}, ${to}, ${filter})`,
 } as const;
 
 /** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
@@ -4381,11 +4396,34 @@ export const ENGINE_OPERATIONS = operations({
             handle("physics-world"),
             { kind: "vec3", precision: "double" },
             { kind: "vec3", precision: "double" },
-            { kind: "unspelled" },
+            {
+                kind: "bag",
+                spell: (options) => {
+                    if (
+                        (options.names ?? []).some(
+                            (name) =>
+                                !(
+                                    PHYSICS_RAYCAST.options as readonly string[]
+                                ).includes(name),
+                        )
+                    )
+                        return options.fail(PHYSICS_RAYCAST.optionRefusal);
+                    const mask = (name: string): string | undefined => {
+                        const field = options.field?.(name);
+                        return field && spelledNumber(field, "A raycast mask");
+                    };
+                    const triggers = options.field?.("shouldHitTriggers");
+                    return PHYSICS_RAYCAST.filter(
+                        mask("membership"),
+                        mask("collideWith"),
+                        triggers && spelledBoolean(triggers, "A flag"),
+                    );
+                },
+            },
         ],
         required: 3,
-        spell: (_engine, [world, from, to]) =>
-            `bbl::ir::physics_raycast_value(${PHYSICS_RAYCAST.cpp(world ?? "", from ?? "", to ?? "")})`,
+        spell: (_engine, [world, from, to, filter]) =>
+            `bbl::ir::physics_raycast_value(${PHYSICS_RAYCAST.cpp(world ?? "", from ?? "", to ?? "", filter)})`,
         value: true,
         synchronous: true,
     },
