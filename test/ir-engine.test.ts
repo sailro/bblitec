@@ -1242,6 +1242,50 @@ main().catch(console.error);
         );
 });
 
+test("binds an engine call's code-running parts in source order beside the tuples it reads lane by lane", () => {
+    const source = `import { addSprite2DIndex, createArcRotateCamera, createEngine, createSceneContext, createSprite2DLayer, createSpriteRenderer, loadSpriteAtlas, registerSpriteRenderer, startEngine } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+function tint(index: number): [number, number, number, number] {
+    return [index % 2, 0.5, 0.25, 1];
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+        sampling: "linear",
+    });
+    const layer = createSprite2DLayer(atlas, { capacity: 8 });
+    const frames = [3, 1, 4, 1];
+    let calls = 0;
+    const frameFor = (index: number): number => {
+        calls++;
+        return frames[index % frames.length]!;
+    };
+    for (let index = 0; index < canvas.width % 5; index++)
+        addSprite2DIndex(layer, { positionPx: [index * 10, 20], frame: frameFor(index), color: tint(calls) });
+    registerSpriteRenderer(createSpriteRenderer(engine, { layers: [layer] }));
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: resolve(
+            "corpus/babylon-lite/lab/lite/src/lite",
+            "bound-parts.ts",
+        ),
+        publicUrl: pinnedLabPublicUrl(),
+    });
+    // The frame's call runs before the colour's, as written: the colour
+    // reads the count the frame's call raised.
+    assert.match(
+        cpp,
+        /\[&\]\(\) \{ const auto (t\d+) = [^;]*frameFor[^;]*; const auto (t\d+) = \w*tint\([^;]*; const bbl::ir::Value (t\d+) = \2; return bbl::add_sprite_2d_index\([^;]*static_cast<double>\(\1\)[^;]*bbl::ir::tuple_number\(\3, 0\)/,
+    );
+});
+
 test("knows a set-only map's value at a key generation knows", () => {
     const source = (
         extra: string,
@@ -1620,20 +1664,17 @@ main().catch(console.error);
         ),
         call,
     );
-    // The tuple runs first: beside another argument part that runs code, the call refuses.
-    assert.throws(
-        () =>
-            compileIrSource(
-                source(
-                    "{ position: [0, 0, 0], sizeWorld: [1, 1], frame: next(), color: tint(0.5) }",
-                ),
-                { fileName: "lanes.ts" },
-            ),
-        (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail ===
-                "An engine operation reading a tuple lane by lane beside arguments that run code is not spelled yet." &&
-            error.line === 21,
+    // Beside another argument part that runs code, both are bound before
+    // the call, in source order.
+    const ordered = compileIrSource(
+        source(
+            "{ position: [0, 0, 0], sizeWorld: [1, 1], frame: next(), color: tint(0.5) }",
+        ),
+        { fileName: "lanes.ts" },
+    ).cpp;
+    assert.match(
+        ordered,
+        /\[&\]\(\) \{ const auto t\d+ = [^;]*f\d+_next\(\)[^;]*; const auto t\d+ = f\d+_tint\(0\.5\);/,
     );
 });
 
@@ -2580,7 +2621,9 @@ main().catch(console.error);
 });
 
 test("stores a processed area-light image as a rect area light's emission", () => {
-    const source = (stored: string) => `import { addToScene, createArcRotateCamera, createEngine, createRectAreaLight, createSceneContext, createStandardMaterial, enableRectAreaLights, loadTexture2D, processAreaLightTexture, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
+    const source = (
+        stored: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createRectAreaLight, createSceneContext, createStandardMaterial, enableRectAreaLights, loadTexture2D, processAreaLightTexture, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -2599,7 +2642,9 @@ async function main(): Promise<void> {
 main().catch(console.error);
 `;
     const { cpp, manifest } = compileIrSource(
-        source("light.emissionTexture = await processAreaLightTexture(engine, texture);"),
+        source(
+            "light.emissionTexture = await processAreaLightTexture(engine, texture);",
+        ),
         { fileName: "area-image.ts" },
     );
     assert.match(
@@ -2650,8 +2695,14 @@ main().catch(console.error);
 `,
         { fileName: "property-animation.ts" },
     );
-    assert.match(cpp, /bbl::create_property_animation_group\(.*bbl::create_property_animation_clip\("slide"/);
-    assert.match(cpp, /bbl::PropertyAnimationGroupOptions\{\(0(?:\.0)? \/ 30(?:\.0)?\)/);
+    assert.match(
+        cpp,
+        /bbl::create_property_animation_group\(.*bbl::create_property_animation_clip\("slide"/,
+    );
+    assert.match(
+        cpp,
+        /bbl::PropertyAnimationGroupOptions\{\(0(?:\.0)? \/ 30(?:\.0)?\)/,
+    );
     assert.match(cpp, /bbl::go_to_frame\(/);
     assert.match(cpp, /bbl::start_animation_manager\(/);
     assert.ok(manifest.features.includes("animation:property"));
