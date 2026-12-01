@@ -37,6 +37,7 @@ import { isFrameYield } from "../compiler/promise-executor.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import { foldMathCall } from "../compiler/math-intrinsics.js";
 import { holdsOnly } from "../compiler/type-facts.js";
+import { fieldLocation, helperHandleRead } from "../compiler/properties.js";
 import {
     implicitEngineCanvasIds,
     type PrimaryCanvasContext,
@@ -3639,11 +3640,14 @@ function inlineEngineAliases(program: IrProgram): void {
                 )
                     continue;
                 // A view of the engine object a never reassigned local holds
-                // (`scene as unknown as { _rebuildHook?: unknown }`): each
-                // read of the alias is the view, which reads the engine
-                // object's properties through the engine. A view as another
-                // engine object (`node as unknown as Mesh`) stays the
-                // dynamic local the run answers reads of.
+                // (`scene as unknown as { _rebuildHook?: unknown }`), read only
+                // for properties emission spells of that object
+                // (`engineAnsweredReads`): each read of the
+                // alias is the view, read through the engine. Another view
+                // (one as another engine object, `node as unknown as Mesh`,
+                // or one read for what the engine does not answer, a
+                // material's `baseColorFactor`) stays the dynamic local the
+                // run answers reads of.
                 const viewed = statement.initializer;
                 const held = unview(viewed);
                 const heldKind =
@@ -3656,7 +3660,13 @@ function inlineEngineAliases(program: IrProgram): void {
                     held.kind === "local" &&
                     !held.local.reassigned &&
                     heldKind !== undefined &&
-                    (viewKind === undefined || viewKind === heldKind)
+                    (viewKind === undefined || viewKind === heldKind) &&
+                    engineAnsweredReads(
+                        fn,
+                        statement.local,
+                        heldKind,
+                        reads.get(statement.local) ?? 0,
+                    )
                 ) {
                     const alias = statement.local;
                     statements.splice(at--, 1);
@@ -3712,6 +3722,33 @@ function inlineEngineAliases(program: IrProgram): void {
         };
         inline(fn.body);
     }
+}
+
+/**
+ * Whether each of `count` reads of `alias` in `fn` is a read of a
+ * property emission spells of an engine object of `kind`: a helper's
+ * engine object (`helperHandleRead`) or a native field
+ * (`fieldLocation`).
+ */
+function engineAnsweredReads(
+    fn: IrFunction,
+    alias: IrLocal,
+    kind: string,
+    count: number,
+): boolean {
+    let answered = 0;
+    walkFunction(fn, (expression) => {
+        if (expression.kind !== "property" || expression.optional) return;
+        const object = unview(expression.object);
+        if (
+            object.kind === "local" &&
+            object.local === alias &&
+            (helperHandleRead(kind, expression.name, "owner", "engine") ??
+                fieldLocation(kind, expression.name, "owner", "engine"))
+        )
+            answered++;
+    });
+    return count > 0 && answered === count;
 }
 
 /** The object a chain of property and element reads starts from. */

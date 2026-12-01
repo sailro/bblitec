@@ -5,6 +5,7 @@ import {
     ENVIRONMENT_ROTATION,
     FOG_OPTIONS,
     liveTaskAddCpp,
+    SCENE_CLIP_PLANE,
     SCENE_REGISTRATION,
     SCENE_REMOVAL,
     recordSceneLight,
@@ -562,12 +563,13 @@ export function compileSceneIntrinsic(
             context.expectArgumentCount(call, 2, 2);
             const scene = context.compileValue(argumentAt(call, 0));
             context.expectKind(scene, "scene", argumentAt(call, 0));
-            context.reachFeature("renderer:clip-plane", call);
+            context.reachFeature(SCENE_CLIP_PLANE.feature, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::set_scene_clip_plane(${scene.cpp}, ` +
-                    `${context.evaluator.compileVec4(argumentAt(call, 1))})`,
+                cpp: SCENE_CLIP_PLANE.cpp(
+                    scene.cpp,
+                    context.evaluator.compileVec4(argumentAt(call, 1)),
+                ),
             };
         }
 

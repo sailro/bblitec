@@ -7441,6 +7441,89 @@ main().catch(console.error);
         );
 });
 
+test("keeps a view of a material the run answers reads of dynamic, and inlines one the engine spells", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createSolidTexture2D, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { Material, Texture2D } from "babylon-lite";
+function albedo(engine: Parameters<typeof createSolidTexture2D>[0], mat: Material): Texture2D {
+    const m = mat as { baseColorTexture?: Texture2D; baseColorFactor?: readonly number[]; diffuseColor?: readonly number[] };
+    if (m.baseColorTexture) return m.baseColorTexture;
+    const c = m.baseColorFactor ?? m.diffuseColor ?? [0.8, 0.8, 0.8];
+    return createSolidTexture2D(engine, c[0] ?? 0.8, c[1] ?? 0.8, c[2] ?? 0.8, 1);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    const material = createStandardMaterial();
+    material.diffuseTexture = albedo(engine, material);
+    box.material = material;
+    addToScene(scene, box);
+    const internals = scene as unknown as { _rebuildHook?: unknown };
+    console.log(internals._rebuildHook ? "pending" : "applied");
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "material-view.ts" },
+    );
+    // The material's view stays the dynamic local the run answers reads of.
+    assert.match(cpp, /bbl::ir::get\([^;]*"baseColorFactor"/);
+    // The scene's, read only for its native field, is the scene.
+    assert.match(cpp, /\w+\.topology_rebuild_pending/);
+});
+
+test("clips a scene by a plane and makes a mesh whose optional streams the run settles", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createMeshFromData, createSceneContext, registerScene, setClipPlane, startEngine } from "babylon-lite";
+interface Data { positions: Float32Array; normals: Float32Array; indices: Uint32Array; uvs?: Float32Array; colors?: Float32Array }
+function data(colored: boolean): Data {
+    const triangle: Data = {
+        positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+        normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+        indices: new Uint32Array([0, 1, 2]),
+    };
+    if (colored) triangle.colors = new Float32Array([1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]);
+    return triangle;
+}
+const PLANE: readonly [number, number, number, number] = [0.8, 0.4, 0, -0.45];
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    setClipPlane(scene, PLANE);
+    const made = data(Math.random() > 0.5);
+    addToScene(scene, createMeshFromData(engine, "tri", made.positions, made.normals, made.indices, made.uvs, undefined, undefined, made.colors));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "clip-runtime-streams.ts" },
+    );
+    assert.match(cpp, /bbl::set_scene_clip_plane\(\w+, bbl::Vec4\{static_cast<float>\(/);
+    assert.match(cpp, /bbl::ir::optional_typed_array<float>\([^;]*"colors"/);
+    assert.match(cpp, /\.runtime_attribute_features = true;/);
+    assert.ok(manifest.features.includes("renderer:clip-plane"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/clip-runtime-streams");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
 test("re-registers a scene after a topology change and reads its rebuild sentinel through a view alias", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createSceneContext, rebuildSceneRenderables, registerScene, removeFromScene, startEngine, unregisterScene } from "babylon-lite";

@@ -3,6 +3,7 @@ import {
     ENGINE_OPERATIONS,
     GROUND_HEIGHT_MAP_OPTIONS,
     retainedMeshFromDataCpp,
+    runtimeStreamsMeshCpp,
     SET_PARENT,
     GROUND_OPTIONS,
     isSubtreeNodeKind,
@@ -1441,7 +1442,7 @@ function compileCreateMeshFromData(
         kind: "mesh",
         sceneMeshIndex,
         cpp: runtimeStreams
-            ? `([&] { auto mesh = ${factory}; ${recordAt(`${engine.cpp}.meshes`, "mesh")}.runtime_attribute_features = true; return mesh; }())`
+            ? runtimeStreamsMeshCpp(engine.cpp, factory)
             : factory,
         engineCpp: engine.engineCpp ?? engine.cpp,
         directMorphCompatible: true,

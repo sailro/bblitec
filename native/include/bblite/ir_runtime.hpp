@@ -2372,6 +2372,14 @@ template <typename T>
     return std::get<0>(typed_array_of<T>(value, what));
 }
 
+/** An optional typed-array argument the run may leave undefined (a mesh's stream): none for undefined. */
+template <typename T>
+[[nodiscard]] std::optional<js::TypedArray<T>> optional_typed_array(const Value& value, const char* what) {
+    if (value.is<Undefined>())
+        return std::nullopt;
+    return typed_array<T>(value, what);
+}
+
 /**
  * An engine operation's Uint8Array argument (`createTexture2DFromPixels`'s
  * pixels) as the `js::U8Array` view the engine takes, sharing its bytes.

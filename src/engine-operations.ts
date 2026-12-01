@@ -1827,6 +1827,18 @@ function clusteredOptionsFromBag(
 }
 
 /**
+ * `setClipPlane(scene, plane)` (src/scene/scene-ubo-extras.ts): the plane
+ * stored on the scene, its UBO lane's writer registered at the same call,
+ * which importing the setter opts into.
+ */
+export const SCENE_CLIP_PLANE = {
+    feature: "renderer:clip-plane" satisfies Feature,
+    /** The plane a `bbl::Vec4` of four float lanes. */
+    cpp: (scene: string, plane: string): string =>
+        `bbl::set_scene_clip_plane(${scene}, ${plane})`,
+} as const;
+
+/**
  * A registered scene's withdrawal (`unregisterScene`) and the rebuild of
  * its renderables a topology change armed (`rebuildSceneRenderables`).
  */
@@ -3188,6 +3200,15 @@ export function retainedMeshFromDataCpp(
     optional: readonly string[],
 ): string {
     return `bbl::create_retained_mesh_from_data(${engine}, ${name}, ${positions}, ${normals}, ${indices}, ${optional.join(", ")})`;
+}
+
+/**
+ * A mesh from data whose optional streams only the run settles: its record
+ * marked to select its attribute features at run time (the scene mesh's
+ * `runtimeStreams`).
+ */
+export function runtimeStreamsMeshCpp(engine: string, factory: string): string {
+    return `([&] { auto mesh = ${factory}; ${recordAt(`${engine}.meshes`, "mesh")}.runtime_attribute_features = true; return mesh; }())`;
 }
 
 /** A Standard material opt-in generation consumes, reaching `feature`. */
@@ -5561,6 +5582,33 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [container]) =>
             CLUSTERED_LIGHTS.dirtyCpp(engine, container ?? ""),
+        synchronous: true,
+    },
+    /** The plane's four lanes read at run time (`SCENE_CLIP_PLANE`). */
+    setClipPlane: {
+        features: [SCENE_CLIP_PLANE.feature],
+        parameters: [
+            handle("scene"),
+            {
+                kind: "bag",
+                spell: (plane) => {
+                    const lanes =
+                        plane.elements?.().map(
+                            (lane) =>
+                                lane.number?.() ??
+                                lane.fail("its plane's lanes are numbers here."),
+                        ) ??
+                        plane.lanes?.(4) ??
+                        plane.fail("its plane is four numbers here.");
+                    if (lanes.length !== 4)
+                        plane.fail("its plane is four numbers here.");
+                    return `bbl::Vec4{${lanes.map((lane) => `static_cast<float>(${lane})`).join(", ")}}`;
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [scene, plane]) =>
+            SCENE_CLIP_PLANE.cpp(scene ?? "", plane ?? ""),
         synchronous: true,
     },
     unregisterScene: {
