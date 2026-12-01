@@ -8771,20 +8771,25 @@ function reachOnce(
     ): "whole" | "profile" | undefined => {
         // A mesh added to a scene or removed from it records nothing, nor
         // does an entity of a glTF container whose entities are its root
-        // alone (`gltfEntitiesSoleRoot`); a light joins or leaves the
+        // alone (`gltfEntitiesSoleRoot`), nor a node added (a scene node
+        // handle, a clone's, holds no light); a light joins or leaves the
         // scene's lights, which run order counts. A caster list the run
         // builds makes its generator's casters dynamic, at every call
         // alike (`recordShadowTaskCasters`).
         const added = argument(call, 1);
         const entity = added && boundValue(added);
+        const addedKind = added && pinnedHandleKind(added.type);
         if (
             recordsNothingPerCall(operation) ||
             (name === "setShadowTaskCasterMeshes" &&
                 added !== undefined &&
                 unview(added).kind !== "array") ||
+            (name === "addToScene" &&
+                (addedKind === "transform-node" ||
+                    addedKind === "scene-node")) ||
             ((name === "addToScene" || name === "removeFromScene") &&
                 added !== undefined &&
-                (pinnedHandleKind(added.type) === "mesh" ||
+                (addedKind === "mesh" ||
                     (entity?.kind === "asset-entity" &&
                         entity.asset !== undefined &&
                         gltfEntitiesSoleRoot(gltf, call.node, entity.asset) ===

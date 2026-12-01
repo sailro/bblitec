@@ -3429,6 +3429,34 @@ await startEngine(engine);
     assert.ok(manifest.features.includes("scene:node-transforms"));
 });
 
+test("adds a clone or a transform node to a scene out of run order, as a mesh is", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createTransformNode, onBeforeRender, registerScene, removeFromScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+addToScene(scene, box);
+const clone = cloneTransformNode(box);
+clone.position.set(0, 2, 0);
+const holder = createTransformNode("holder", 0, 0, 0, 0, 0, 0, 1, 1, 1, 1);
+let frame = 0;
+onBeforeRender(scene, () => {
+    if (++frame === 10) {
+        removeFromScene(scene, box);
+        addToScene(scene, clone);
+        addToScene(scene, holder);
+    }
+});
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "clone-added-later.ts" },
+    );
+    // A scene node handle holds no light: adding it records nothing per call.
+    assert.equal(cpp.match(/bbl::add_to_scene\(/g)?.length, 3, cpp);
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,
