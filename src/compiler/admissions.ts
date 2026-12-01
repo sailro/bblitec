@@ -1,6 +1,7 @@
 import { emissionArray, journaled } from "./emission-transaction.js";
 import ts from "typescript";
 import { noteCameraRecordWrite } from "./intrinsics/camera.js";
+import { NODE_INPUT_REFUSALS } from "./node-input-surface.js";
 import type { Feature, Value } from "./types.js";
 import type { PositiveIntegerContext } from "./option-helpers.js";
 import type { EngineLifecycle } from "./engine-lifecycle.js";
@@ -189,10 +190,7 @@ export class AdmissionRecorder {
             this.context.engineLifecycle.engineStartMark !== undefined ||
             this.temporalSceneRegistration
         ) {
-            this.context.fail(
-                node,
-                "Node input texture changes require setup before scene registration; captured bind-group replacement is not represented.",
-            );
+            this.context.fail(node, NODE_INPUT_REFUSALS.order);
         }
     }
 

@@ -2,6 +2,7 @@ import {
     attachControlCpp,
     cameraControlOptionsCpp,
     ENGINE_OPERATIONS,
+    ENVIRONMENT_ROTATION,
     FOG_OPTIONS,
     liveTaskAddCpp,
     SCENE_REMOVAL,
@@ -433,17 +434,15 @@ export function compileSceneIntrinsic(
             const scene = context.compileValue(argumentAt(call, 0));
             context.expectKind(scene, "scene", argumentAt(call, 0));
             if (scene.sceneEnvironmentState!.hasTexturedSkybox) {
-                context.fail(
-                    call,
-                    "setEnvironmentRotation is currently lowered without a textured environment skybox; rotating one requires native skybox rotation support.",
-                );
+                context.fail(call, ENVIRONMENT_ROTATION.texturedSkyboxRefusal);
             }
             writable(scene.sceneEnvironmentState!).rotationSet = true;
             return {
                 kind: "void",
-                cpp:
-                    `${scene.cpp}.environment.rotation_y = ` +
+                cpp: ENGINE_OPERATIONS.setEnvironmentRotation.spell(scene.cpp, [
+                    scene.cpp,
                     context.compileNumber(argumentAt(call, 1), "float"),
+                ]),
             };
         }
 

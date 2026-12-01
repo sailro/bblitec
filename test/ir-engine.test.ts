@@ -2070,6 +2070,43 @@ main().catch(console.error);
         );
 });
 
+test("stores a node material input's texture before registration, as the entry compiler does", () => {
+    const source = (before: string, after: string) =>
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createSolidTexture2D, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))} });
+    const red = createSolidTexture2D(engine, 1, 0, 0, 1);
+    ${before}
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    ${after}
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const store = "material.inputs.albedo!.texture = red;";
+    const { cpp, manifest } = compileIrSource(source(store, ""), {
+        fileName: "node-input-texture.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::set_node_input_texture\(bbl::ir::unbox_engine<bbl::NodeInputHandle>\(bbl::ir::get\(.*bbl::node_material_inputs\(\w+, \w+material\)\), "albedo", \w+\), "a node-input"\), /,
+    );
+    assert.ok(manifest.features.includes("material:node-inputs"));
+    assert.throws(
+        () =>
+            compileIrSource(source("", store), {
+                fileName: "node-input-texture-late.ts",
+            }),
+        /Node input texture changes require setup before scene registration/,
+    );
+});
+
 test("composes a node material's closed switch block loader, which no run spells", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
@@ -3114,10 +3151,10 @@ main().catch(console.error);
         }).manifest.scenePbrMaterials?.map(
             (record) => record.hasEmissiveColor === true,
         );
-    assert.deepEqual(
-        emissive("", "setPbrEmissive(glow, [0.8, 0.28, 0.08]);"),
-        [false, true],
-    );
+    assert.deepEqual(emissive("", "setPbrEmissive(glow, [0.8, 0.28, 0.08]);"), [
+        false,
+        true,
+    ]);
     // Every material of the creation takes it: one record, no split.
     assert.deepEqual(
         emissive("setPbrEmissive(result, [0.8, 0.28, 0.08]);", ""),
@@ -3270,6 +3307,90 @@ await startEngine(engine);
     // whatever path it runs on; so does the material stored on it.
     assert.match(cpp, /begin_scene_mesh_profile/);
     assert.match(cpp, /bbl::set_mesh_material\(/);
+});
+
+test("rotates a scene's environment, refused with a visible textured skybox either side of it", () => {
+    const source = (
+        load: string,
+        after: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, loadEnvironment, registerScene, setEnvironmentRotation, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${load}
+    setEnvironmentRotation(scene, 1.9);
+    ${after}
+    addToScene(scene, createBox(engine, 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source(
+            'await loadEnvironment(scene, "https://example.com/studio.env", { skipSkybox: true, skipGround: true });',
+            "",
+        ),
+        { fileName: "environment-rotation.ts" },
+    );
+    assert.match(cpp, /\.environment\.rotation_y = 1\.9f?/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    'await loadEnvironment(scene, "https://example.com/studio.env", { skyboxUrl: "https://example.com/studio.env", skipGround: true });',
+                    "",
+                ),
+                { fileName: "rotation-after-skybox.ts" },
+            ),
+        /setEnvironmentRotation is currently lowered without a textured environment skybox/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "",
+                    'await loadEnvironment(scene, "https://example.com/studio.env", { skyboxUrl: "https://example.com/studio.env", skipGround: true });',
+                ),
+                { fileName: "skybox-after-rotation.ts" },
+            ),
+        /Loading a visible environment skybox after setEnvironmentRotation/,
+    );
+});
+
+test("clones a scene node whichever node it is at run time, its lanes set whole", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, createTransformNode, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const holder = createTransformNode("holder", 0, 1, 0, 0, 0, 0, 1, 1, 1, 1);
+const meshes: Mesh[] = [createBox(engine, 1), createSphere(engine)];
+for (const mesh of meshes) {
+    addToScene(scene, mesh);
+    const clone = cloneTransformNode(mesh) as Mesh;
+    clone.position.set(2, 0, 0);
+    clone.scaling.set(0.5, 0.5, 0.5);
+    clone.parent = holder;
+    holder.children.push(clone);
+    addToScene(scene, clone);
+}
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "clone-scene-node.ts" },
+    );
+    assert.match(cpp, /bbl::clone_scene_node\(/);
+    assert.match(cpp, /bbl::set_scene_node_position\(/);
+    assert.match(cpp, /bbl::set_scene_node_scaling\(/);
+    // The clone, a scene node only the run knows the kind of, hangs under
+    // the holder and joins its children as the node it is.
+    assert.match(cpp, /bbl::set_scene_node_parent\(/);
+    assert.match(cpp, /std::visit\(\[&\]\(const auto& pushed\) \{[^\n]*bbl::push_transform_node_child\(/);
+    assert.ok(manifest.features.includes("mesh:clone"));
+    assert.ok(manifest.features.includes("scene:node-transforms"));
 });
 
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
@@ -5407,7 +5528,9 @@ main().catch(console.error);
     // Scene nodes followed through the program functions they are passed
     // to, each use one the runtime answers (a map of each named node's
     // meshes); a key it does not answer refuses.
-    const owners = (key: string) => `    function isMeshNode(node: unknown): node is Mesh {
+    const owners = (
+        key: string,
+    ) => `    function isMeshNode(node: unknown): node is Mesh {
         return typeof node === "object" && node !== null && "_gpu" in node;
     }
     function hasChildren(node: unknown): node is SceneNode {
@@ -5836,6 +5959,44 @@ main().catch(console.error);
         assert.match(cpp, pattern);
 });
 
+test("binds a physics mesh shape and a body to a transform node typed as any scene node", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createSceneContext, createTransformNode, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyShape, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const flip = createTransformNode("flip", 0, 0, 0, 0, 0, 0, 1, -1, 1, 1);
+    box.parent = flip;
+    flip.children.push(box);
+    const shape = createPhysicsShape(world, { type: PhysicsShapeType.MESH, mesh: flip, includeChildMeshes: true });
+    const body = createPhysicsBody(world, flip, PhysicsMotionType.STATIC);
+    setPhysicsBodyShape(world, body, shape);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "havok-node-mesh.ts" },
+    );
+    // \`createTransformNode\` returns a SceneNode: the node's kind is the
+    // operation's result, as emission holds it.
+    assert.match(
+        cpp,
+        /bbl::upstream::create_physics_mesh_shape\(\w+, bbl::upstream::PhysicsShapeType::MESH, bbl::upstream::physics_node\(\w+\), true\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::create_physics_body\(\w+, bbl::upstream::physics_node\(\w+\), static_cast<bbl::upstream::PhysicsMotionType>\(/,
+    );
+});
+
 test("reaches createEngine's sample count, pixel ratio cap and required limits through the entry compiler's rules", () => {
     const result = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -6141,7 +6302,10 @@ main().catch(console.error);
         ${list}
         setShadowTaskCasterMeshes(shadows, next);
     });`,
-        ).replace("registerSceneWithShadowSupport,", "onBeforeRender, registerSceneWithShadowSupport,");
+        ).replace(
+            "registerSceneWithShadowSupport,",
+            "onBeforeRender, registerSceneWithShadowSupport,",
+        );
     const dynamic = lowerIrSource(
         perFrame(
             "const next: (typeof box)[] = []; if (Math.random() > 0.5) next.push(box);",
@@ -6151,9 +6315,15 @@ main().catch(console.error);
     assert.match(JSON.stringify(dynamic), /"dynamicCasters":true/);
     assert.throws(
         () =>
-            compileIrSource(perFrame("const next = 0;").replace("shadows, next", "shadows, [box]"), {
-                fileName: "per-frame-literal.ts",
-            }),
+            compileIrSource(
+                perFrame("const next = 0;").replace(
+                    "shadows, next",
+                    "shadows, [box]",
+                ),
+                {
+                    fileName: "per-frame-literal.ts",
+                },
+            ),
         /records per call, where the engine reach does not walk it once in run order/,
     );
 });
@@ -8084,7 +8254,10 @@ function lifted(name: string, bias = 0): ShaderMaterial {
 }`;
     // Arguments known at the call: the builder's text, its function gone.
     const closed = compileIrSource(
-        source(lifts, `const box = createBox(engine, 1); box.material = make("a"); addToScene(scene, box);`),
+        source(
+            lifts,
+            `const box = createBox(engine, 1); box.material = make("a"); addToScene(scene, box);`,
+        ),
         { fileName: "closed-builder.ts" },
     );
     assert.equal(closed.manifest.customShaderPrograms.length, 1, closed.cpp);
@@ -8095,7 +8268,10 @@ function lifted(name: string, bias = 0): ShaderMaterial {
     // A number only the run knows is one program, its formatted text read
     // from a uniform the creation writes.
     const holes = compileIrSource(
-        source(biased, `for (const bias of [0, Math.random()]) { const box = createBox(engine, 1); box.material = lifted("m", bias); addToScene(scene, box); }`),
+        source(
+            biased,
+            `for (const bias of [0, Math.random()]) { const box = createBox(engine, 1); box.material = lifted("m", bias); addToScene(scene, box); }`,
+        ),
         { fileName: "lifted-builder.ts" },
     );
     assert.equal(holes.manifest.customShaderPrograms.length, 1, holes.cpp);

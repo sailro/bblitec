@@ -26,6 +26,10 @@ import {
 } from "../compiler/properties.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
 import {
+    nodeMaterialInputsCpp,
+    setNodeInputTextureCpp,
+} from "../compiler/node-input-surface.js";
+import {
     CAMERA_VIEWPORT_LANES,
     cameraViewportLaneRefusal,
     cameraViewportStoreCpp,
@@ -67,6 +71,7 @@ import {
     sceneNodeVectorCpp,
     SPLAT_TRANSFORM_LANES,
     meshTransformSetCpp,
+    nodeTransformSetCpp,
     sceneNodeTransformDescriptor,
     sceneNodeComponentCpp,
 } from "../scene-node-transform-descriptor.js";
@@ -709,6 +714,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: ssaoTemporalCpp(object.cpp),
                     handle: "ssao-temporal",
                 };
+            // A node material's public inputs, the pin's plain object of
+            // their handles by name, made at each read as the entry
+            // compiler's map is.
+            if (object.handle === "material" && name === "inputs")
+                return {
+                    cpp: `[&](const auto& inputs) { bbl::ir::Value object = bbl::ir::make_literal(); bbl::ir::PropertyCache cache; for (const auto& [key, input] : inputs) bbl::ir::set(object, key, bbl::ir::box_engine(input), cache); return object; }(${nodeMaterialInputsCpp(options.engine, object.cpp)})`,
+                    value: true,
+                };
             // A bake's clip rows, the pin's plain object (`vat_clips`).
             if (object.handle === "vat-bake" && name === "clips")
                 return {
@@ -1096,6 +1109,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                                 "A light's parent other than a mesh, a transform node, an imported root or null is not spelled.",
                             ),
                 );
+            // A scene node's parent, the union's own write (the reach
+            // reached `PARENT_STORE.union.features`).
+            if (
+                object.handle === "scene-node" &&
+                name === "parent" &&
+                operator === undefined
+            )
+                return value.handle === "scene-node" ||
+                    value.handle === "mesh" ||
+                    value.handle === "transform-node"
+                    ? PARENT_STORE.union.cpp(options.engine, object.cpp, value.cpp)
+                    : refuse(node, PARENT_STORE.union.refusal);
             // A mesh's or a transform node's parent (the reach reached
             // `PARENT_STORE.features`).
             if (
@@ -1147,6 +1172,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         "mesh.material",
                     ),
                 );
+            // A texture2d node input's texture (the reach checked the store).
+            if (object.handle === "node-input" && name === "texture")
+                return `${setNodeInputTextureCpp(
+                    object.cpp,
+                    spellArgument(
+                        { kind: "handle", handle: "texture" },
+                        value,
+                        "a node input's texture",
+                    ),
+                )};`;
             // The pin's `NormalizedViewport`, its lanes fractions generation
             // knows (the entry compiler's `emitCameraViewportAssignment`).
             if (object.handle === "camera" && name === "viewport") {
@@ -1626,6 +1661,23 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         .join(" ")} }`,
                 ];
             }
+            if (
+                (object.handle === "scene-node" ||
+                    object.handle === "transform-node") &&
+                transform
+            )
+                return [
+                    nodeTransformSetCpp(
+                        transform,
+                        object.handle,
+                        options.engine,
+                        object.cpp,
+                        components(
+                            transform.components.length,
+                            transform.precision,
+                        ),
+                    ),
+                ];
             if (object.handle === "mesh" && transform)
                 return meshTransformSetCpp(
                     transform,
@@ -1706,14 +1758,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                       );
             const childKind = child.handle;
             if (
-                (childKind !== "mesh" && childKind !== "transform-node") ||
-                !CHILD_PUSH.takes(kind).includes(childKind)
+                (childKind !== "mesh" &&
+                    childKind !== "transform-node" &&
+                    childKind !== "scene-node") ||
+                !CHILD_PUSH.accepts(kind, childKind)
             )
                 return refuse(
                     child.expression.node,
                     CHILD_PUSH.refusal(kind, childKind ?? "a value"),
                 );
-            return CHILD_PUSH.cpp(options.engine, kind, parent.cpp, child.cpp);
+            return CHILD_PUSH.cpp(
+                options.engine,
+                kind,
+                parent.cpp,
+                child.cpp,
+                childKind,
+            );
         },
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>

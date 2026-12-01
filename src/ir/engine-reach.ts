@@ -101,6 +101,7 @@ import type {
 type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
 import {
     engineOperation,
+    ENVIRONMENT_ROTATION,
     type EngineArgument,
     type EngineOperation,
     nodeMaterialCreation,
@@ -185,6 +186,10 @@ import {
     SURFACE_SCENE_REGISTRATION,
     DEFAULT_RENDER_TASK_READ,
 } from "../engine-operations.js";
+import {
+    NODE_INPUT_REFUSALS,
+    NODE_INPUTS_FEATURE,
+} from "../compiler/node-input-surface.js";
 import {
     engineCallName,
     generationValue,
@@ -2387,6 +2392,38 @@ export function engineReach(
         });
     };
     /**
+     * Per scene, in run order: whether a visible textured environment
+     * skybox loaded, and whether its rotation was set
+     * (`ENVIRONMENT_ROTATION`, which each refuses where the other came
+     * first).
+     */
+    const environments = new Map<
+        unknown,
+        { textured: boolean; rotated: boolean }
+    >();
+    const sceneEnvironment = (
+        scene: Reached | undefined,
+        node: ts.Node,
+    ): { textured: boolean; rotated: boolean } => {
+        if (scene?.kind !== "scene")
+            return refuse(node, "A scene the engine reach does not know.");
+        const known = environments.get(scene.value);
+        if (known) return known;
+        const fresh = { textured: false, rotated: false };
+        environments.set(scene.value, fresh);
+        return fresh;
+    };
+    /** A visible textured environment skybox a scene loads: refused after its rotation. */
+    const texturedSkybox = (
+        scene: Reached | undefined,
+        node: ts.Node,
+        refusal: string,
+    ): void => {
+        const environment = sceneEnvironment(scene, node);
+        if (environment.rotated) refuse(node, refusal);
+        environment.textured = true;
+    };
+    /**
      * The walks the reach is in, innermost last: run order, one of the
      * paths a repeated walk takes (a function followed per call, a loop's
      * iteration), one walk out of run order. Out of run order, what runs
@@ -2460,7 +2497,8 @@ export function engineReach(
             made?.kind === "material"
                 ? made.value.scenePbrMaterialIndex
                 : undefined;
-        const runs = index === undefined ? undefined : profiledPbrMaterials.get(index);
+        const runs =
+            index === undefined ? undefined : profiledPbrMaterials.get(index);
         if (!made || !runs) return made;
         const where = runsWhere(call);
         runs.add(where);
@@ -4061,12 +4099,7 @@ export function engineReach(
                     refuse,
                 );
                 const node = argument(call, 1);
-                const kind = node && pinnedHandleKind(node.type);
-                if (
-                    name === "createPhysicsBody" &&
-                    kind !== "mesh" &&
-                    kind !== "transform-node"
-                )
+                if (name === "createPhysicsBody" && !(node && sceneNodeKind(node)))
                     return refuse(
                         node?.node ?? call.node,
                         "createPhysicsBody binds a body to a scene node: a mesh or a transform node.",
@@ -5417,9 +5450,13 @@ export function engineReach(
                 return undefined;
             }
             // Its options, each a value generation knows, as the entry
-            // compiler reads them; the rotation it refuses after is not
-            // reached by the IR (setEnvironmentRotation refuses).
+            // compiler reads them; its skybox refuses after a rotation.
             case "addDdsEnvironmentBackground": {
+                texturedSkybox(
+                    args[0],
+                    call.node,
+                    ENVIRONMENT_ROTATION.laterSkyboxRefusal,
+                );
                 const options = argument(call, 1);
                 const object = options && unview(options);
                 if (!options || object?.kind !== "object")
@@ -5501,6 +5538,12 @@ export function engineReach(
                             call.node,
                         refusal.message,
                     );
+                if (known.useCubemapSkybox)
+                    texturedSkybox(
+                        args[0],
+                        call.node,
+                        ENVIRONMENT_ROTATION.laterHdrSkyboxRefusal,
+                    );
                 const load = hdrEnvironmentLoad(assetRegistry, url, known);
                 for (const feature of load.features)
                     reachFeature(feature, call.node);
@@ -5528,7 +5571,25 @@ export function engineReach(
                 );
                 for (const feature of load.features)
                     reachFeature(feature, call.node);
+                if (load.hasEnvironmentSkybox)
+                    texturedSkybox(
+                        args[0],
+                        call.node,
+                        ENVIRONMENT_ROTATION.laterSkyboxRefusal,
+                    );
                 prepared.set(value, load.initializer);
+                return undefined;
+            }
+            // The scene's Y rotation, in run order: refused where a visible
+            // textured skybox loaded before it (`ENVIRONMENT_ROTATION`).
+            case "setEnvironmentRotation": {
+                const environment = sceneEnvironment(args[0], call.node);
+                if (environment.textured)
+                    refuse(
+                        call.node,
+                        ENVIRONMENT_ROTATION.texturedSkyboxRefusal,
+                    );
+                environment.rotated = true;
                 return undefined;
             }
             case "addToScene": {
@@ -6496,6 +6557,29 @@ export function engineReach(
                 `A store to a node-particle system's ${name} is not reached yet.`,
             );
     };
+    /**
+     * `material.inputs.name.texture = texture` (the entry compiler's
+     * `compileNodeInputMutation`): a plain store, before scene registration
+     * and the engine's start, in run order or where an in-place block
+     * stands (`runsInPlace`), which the material's binding then holds.
+     */
+    const isNodeInputTextureStore = (
+        target: IrPlace & { kind: "property" },
+    ): boolean =>
+        target.name === "texture" &&
+        engineHandleKind(
+            checker.getNonNullableType(unview(target.object).type),
+        ) === "node-input";
+    const nodeInputTextureStore = (
+        store: IrExpression & { kind: "assign" },
+        ordered: boolean,
+    ): void => {
+        if (store.operator !== undefined)
+            refuse(store.node, NODE_INPUT_REFUSALS.computed);
+        if ((!ordered && !runsInPlace(store)) || registered || started)
+            refuse(store.node, NODE_INPUT_REFUSALS.order);
+        reachFeature(NODE_INPUTS_FEATURE, store.node);
+    };
     /** The mesh id stores and light include-set stores reached, each whether in run order. */
     const idStores: boolean[] = [];
     const includeStores: boolean[] = [];
@@ -6780,6 +6864,8 @@ export function engineReach(
             if (helper?.feature) reachFeature(helper.feature, value.node);
             if (owner === "scene-node" && value.name === "name")
                 storeSpellings.set(value.node, { kind: "scene-node-name" });
+            if (owner === "material" && value.name === "inputs")
+                reachFeature(NODE_INPUTS_FEATURE, value.node);
             if (owner === "scene" && value.name === "defaultRenderTask")
                 for (const feature of DEFAULT_RENDER_TASK_READ.features)
                     reachFeature(feature, value.node);
@@ -6790,6 +6876,16 @@ export function engineReach(
             engineHandleKind(value.callee.receiver.type) === "splat-mesh"
         )
             reachFeature(SPLAT_DATA_UPDATE.feature, value.node);
+        // A scene node's lane set whole (\`nodeTransformSetCpp\`).
+        else if (
+            value.kind === "call" &&
+            value.callee.kind === "method" &&
+            value.callee.name === "set" &&
+            value.callee.receiver.kind === "property" &&
+            sceneNodeTransformDescriptor(value.callee.receiver.name) &&
+            engineHandleKind(value.callee.receiver.object.type) === "scene-node"
+        )
+            reachFeature("scene:node-transforms", value.node);
         // A VatHandle's per-instance params (its receiver may be null).
         else if (
             value.kind === "call" &&
@@ -6829,7 +6925,15 @@ export function engineReach(
             if (kind || generationValue(value.value) === null)
                 for (const feature of PARENT_STORE.features(kind))
                     reachFeature(feature, value.node);
-        } else if (meshField?.feature)
+        } else if (
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            value.target.name === "parent" &&
+            childKind === "scene-node"
+        )
+            for (const feature of PARENT_STORE.union.features)
+                reachFeature(feature, value.node);
+        else if (meshField?.feature)
             reachFeature(meshField.feature, value.node);
         else if (
             value.kind === "assign" &&
@@ -7923,6 +8027,11 @@ export function engineReach(
                     RECORDED_STORES.includes(value.target.name)
                 )
                     recordedStore(value, value.target, owner, stored, true);
+                else if (
+                    value.target.kind === "property" &&
+                    isNodeInputTextureStore(value.target)
+                )
+                    nodeInputTextureStore(value, true);
                 else if (value.target.kind === "property")
                     store(
                         owner,
@@ -8532,11 +8641,8 @@ export function engineReach(
         followed.add(fn);
         try {
             const repeated = (callSites.get(fn)?.length ?? 0) > 1;
-            const walk = () =>
-                withPathValues(onPath, () => body(fn), literals);
-            return onPaths(repeated, () =>
-                repeated ? inWalk(walk) : walk(),
-            );
+            const walk = () => withPathValues(onPath, () => body(fn), literals);
+            return onPaths(repeated, () => (repeated ? inWalk(walk) : walk()));
         } finally {
             following.delete(fn);
         }
@@ -8954,7 +9060,9 @@ export function engineReach(
         withoutPathValues(() =>
             inWalk(
                 () => reachUnorderedOnce(at),
-                "node" in at ? { statements: [{ kind: "expression", value: at }] } : at,
+                "node" in at
+                    ? { statements: [{ kind: "expression", value: at }] }
+                    : at,
             ),
         );
     const reachUnorderedOnce = (at: IrExpression | IrBlock): void => {
@@ -8981,7 +9089,8 @@ export function engineReach(
                 value.kind === "assign" &&
                 value.target.kind === "property" &&
                 (RECORDED_STORES.includes(value.target.name) ||
-                    ssaoMember(value.target))
+                    ssaoMember(value.target) ||
+                    isNodeInputTextureStore(value.target))
             )
                 stores.push(value);
         };
@@ -9048,6 +9157,8 @@ export function engineReach(
                     stored.target.kind !== "property"
                 )
                     return;
+                if (isNodeInputTextureStore(stored.target))
+                    return nodeInputTextureStore(stored, false);
                 const owner = runtimeValue(stored.target.object);
                 if (
                     !RECORDED_STORES.includes(stored.target.name) &&
@@ -9155,24 +9266,6 @@ export function engineReach(
                     );
             },
         );
-    /**
-     * Whose own children list a scene node holds: a mesh's or a transform
-     * node's, by its type or, typed as any scene node, by the engine
-     * operation its local was declared with (`createTransformNode`'s).
-     */
-    const childListKind = (
-        node: IrExpression,
-    ): "mesh" | "transform-node" | undefined => {
-        const typed = engineHandleKind(node.type);
-        if (typed === "mesh" || typed === "transform-node") return typed;
-        const read = unview(node);
-        const made = read.kind === "local" ? localInitializer(read.local) : read;
-        const name = made && engineCallName(unview(made));
-        const result = name === undefined ? undefined : engineOperation(name)?.result;
-        return result === "mesh" || result === "transform-node"
-            ? result
-            : undefined;
-    };
     // A scene node's `children` read is a copy of its list (the IR
     // runtime's `scene_node_children_value`): the list changes only by a
     // push of one child, as a statement, onto a mesh's or a transform
@@ -9184,7 +9277,7 @@ export function engineReach(
             () => {
                 const owner = childrenMutation(value, childrenAliases);
                 if (!owner || !engineHandleKind(owner.type)) return;
-                const kind = childListKind(owner);
+                const kind = sceneNodeKind(owner);
                 const pushed = childPush(value) && discardedCalls.has(value);
                 if (pushed && !kind)
                     refuse(
@@ -11483,6 +11576,26 @@ function physicsAggregateOptionsFromBag(bag: SpelledField): string {
 }
 
 /**
+ * A scene node's own kind, a mesh's or a transform node's: by its type or,
+ * typed as any scene node, by the engine operation its local was declared
+ * with (`createTransformNode`'s), as emission holds it.
+ */
+function sceneNodeKind(
+    node: IrExpression,
+): "mesh" | "transform-node" | undefined {
+    const typed = engineHandleKind(node.type);
+    if (typed === "mesh" || typed === "transform-node") return typed;
+    const read = unview(node);
+    const made = read.kind === "local" ? localInitializer(read.local) : read;
+    const name = made && engineCallName(unview(made));
+    const result =
+        name === undefined ? undefined : engineOperation(name)?.result;
+    return result === "mesh" || result === "transform-node"
+        ? result
+        : undefined;
+}
+
+/**
  * The pinned shape geometry (`SHAPE_PARAMETERS`) of an options bag at run
  * time, each a nullable lane: a number, or an `{ x, y, z }` object literal
  * (`checkVectorLiteral`).
@@ -11572,9 +11685,7 @@ function physicsShapeCall(
     }
     const mesh = objectField(options, "mesh");
     if (!mesh) return refuse(options.node, PHYSICS_SHAPE_REFUSAL.mesh);
-    const kind = pinnedHandleKind(mesh.type);
-    if (kind !== "mesh" && kind !== "transform-node")
-        refuse(mesh.node, PHYSICS_SHAPE_REFUSAL.node);
+    if (!sceneNodeKind(mesh)) refuse(mesh.node, PHYSICS_SHAPE_REFUSAL.node);
     return (world, bag) =>
         physicsMeshShapeCpp(
             world,

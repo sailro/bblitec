@@ -5489,15 +5489,17 @@ function emitUnionParent(
         parent.kind !== "mesh" &&
         parent.kind !== "transform-node"
     )
-        context.fail(
-            expression.right,
-            "A SceneNode's parent is a scene node natively.",
-        );
+        context.fail(expression.right, PARENT_STORE.union.refusal);
     context.expectSameEngine(target, parent, expression);
-    context.reachFeature("scene:node-transforms", expression);
+    for (const feature of PARENT_STORE.union.features)
+        context.reachFeature(feature, expression);
     context.emit({
         kind: "expression",
-        code: `bbl::set_scene_node_parent(${context.requireEngine(target, expression)}, bbl::SceneNodeHandle(${target.cpp}), bbl::SceneNodeHandle(${parent.cpp}));`,
+        code: PARENT_STORE.union.cpp(
+            context.requireEngine(target, expression),
+            target.cpp,
+            parent.cpp,
+        ),
     });
 }
 

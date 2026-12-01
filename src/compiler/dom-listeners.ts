@@ -275,6 +275,19 @@ export function domListenerOnCpp(
     );
 }
 
+/**
+ * A listener's native removal from a family (`bbl::off_dom_<family>`):
+ * `prefix` its engine, target and type, then its identity and capture.
+ */
+export function domListenerOffCpp(
+    family: DomListenerFamily,
+    prefix: string,
+    identity: string,
+    capture: string,
+): string {
+    return `bbl::off_dom_${family}(${prefix}, ${identity}, ${capture})`;
+}
+
 /** The listener family that dispatches `type`, or undefined for a type no family does. */
 export function domListenerFamily(type: string): DomListenerFamily | undefined {
     const named = NAMED_FAMILIES.find((family) =>
@@ -786,7 +799,7 @@ export function emitDomEventListener(
         const options = listenerOptions(context, call.arguments[2], true);
         context.emit({
             kind: "expression",
-            code: `bbl::off_dom_${family}(${prefix}, ${identity}, ${options.capture});`,
+            code: `${domListenerOffCpp(family, prefix, identity, options.capture)};`,
         });
         return true;
     }

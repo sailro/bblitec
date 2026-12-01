@@ -21,6 +21,7 @@ import type { AssetRegistry } from "../asset-registry.js";
 import type { EntryOptions } from "../entry-options.js";
 import {
     ENGINE_OPERATIONS,
+    ENVIRONMENT_ROTATION,
     babylonLoadCpp,
     babylonLoadOptionsCpp,
     gltfLoadCpp,
@@ -1622,10 +1623,7 @@ function compileLoadEnvironment(
     for (const feature of load.features) context.reachFeature(feature, call);
     const { environmentAsset, hasEnvironmentSkybox } = load;
     if (hasEnvironmentSkybox && scene.sceneEnvironmentState!.rotationSet) {
-        context.fail(
-            call,
-            "Loading a visible environment skybox after setEnvironmentRotation requires native skybox rotation support.",
-        );
+        context.fail(call, ENVIRONMENT_ROTATION.laterSkyboxRefusal);
     }
     writable(scene.sceneEnvironmentState!).hasTexturedSkybox ||=
         hasEnvironmentSkybox;
@@ -1662,10 +1660,7 @@ function compileAddDdsEnvironmentBackground(
     for (const feature of operation.features)
         context.reachFeature(feature, call);
     if (scene.sceneEnvironmentState!.rotationSet) {
-        context.fail(
-            call,
-            "Loading a visible environment skybox after setEnvironmentRotation requires native skybox rotation support.",
-        );
+        context.fail(call, ENVIRONMENT_ROTATION.laterSkyboxRefusal);
     }
     writable(scene.sceneEnvironmentState!).hasTexturedSkybox = true;
     return {
@@ -1750,10 +1745,7 @@ function compileLoadHdrEnvironment(
             refusal.message,
         );
     if (options.useCubemapSkybox && scene.sceneEnvironmentState!.rotationSet) {
-        context.fail(
-            call,
-            "Loading a visible HDR environment skybox after setEnvironmentRotation requires native skybox rotation support.",
-        );
+        context.fail(call, ENVIRONMENT_ROTATION.laterHdrSkyboxRefusal);
     }
     writable(scene.sceneEnvironmentState!).hasTexturedSkybox ||=
         options.useCubemapSkybox;
