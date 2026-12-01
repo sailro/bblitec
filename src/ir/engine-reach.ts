@@ -148,6 +148,8 @@ import {
     unview,
     UNKNOWN_AT_GENERATION,
     irPrimaryCanvasContext,
+    knownLoopElements,
+    objectFields,
     type EngineFacts,
     type GenerationValue,
     type IrEntryOptions,
@@ -1617,27 +1619,27 @@ export function engineReach(
     const pbrMaterialValues = (
         props: IrExpression,
     ): { options: PbrMaterialOptionValues; runTime: PbrRunTimeProps } => {
-        const object = unview(props);
-        if (object.kind !== "object")
+        const fields = objectFields(props);
+        if (!fields)
             return refuse(
                 props.node,
                 "createPbrMaterial's props are not an object literal here.",
             );
-        const field = (name: string) => objectField(props, name);
-        for (const option of object.layout.fields) {
+        const field = (name: string) => fields.get(name);
+        for (const option of fields.keys()) {
             if (
                 !(PBR_MATERIAL_OPTION_NAMES as readonly string[]).includes(
-                    option.name,
+                    option,
                 )
             )
                 refuse(
                     props.node,
-                    `createPbrMaterial has no reached option '${option.name}'.`,
+                    `createPbrMaterial has no reached option '${option}'.`,
                 );
-            if (PBR_OPTIONS_NOT_REACHED.includes(option.name))
+            if (PBR_OPTIONS_NOT_REACHED.includes(option))
                 refuse(
                     props.node,
-                    `createPbrMaterial's '${option.name}' is not reached by the IR pipeline yet.`,
+                    `createPbrMaterial's '${option}' is not reached by the IR pipeline yet.`,
                 );
         }
         // Locals of the creation's own block, one set per call.
@@ -2157,11 +2159,25 @@ export function engineReach(
             }
             case "createArcRotateCamera":
             case "createFreeCamera":
-            case "createDefaultCamera": {
+            case "createDefaultCamera":
+            case "createGeospatialCamera": {
                 const camera: Reached = { kind: "camera", factory: name };
                 if (name === "createArcRotateCamera")
                     cameraPrograms.set(camera, arcRotateProgram(call) ?? null);
                 return camera;
+            }
+            case "setGeospatialOrientation":
+            case "attachGeospatialControls": {
+                const [camera] = args;
+                if (
+                    camera?.kind !== "camera" ||
+                    camera.factory !== "createGeospatialCamera"
+                )
+                    return refuse(
+                        call.node,
+                        `${name} requires a GeospatialCamera.`,
+                    );
+                return undefined;
             }
             case "loadGltf": {
                 if (features.has("loader:gltf-cameras"))
@@ -6062,15 +6078,23 @@ export function engineReach(
                     reachFeature(ANIMATION_GROUP_MASK_FEATURE, value.node);
                     storeSpellings.set(value.node, stored);
                 }
-                // A rect area light's emission, a processed image.
-                const image = unview(value.value);
+                // A rect area light's emission, a processed image (or a
+                // case split's selection of them, `splitCreationCases`).
+                const images = (image: IrExpression): IrExpression[] => {
+                    const at = unview(image);
+                    return at.kind === "await"
+                        ? images(at.value)
+                        : at.kind === "conditional"
+                          ? [...images(at.then), ...images(at.otherwise)]
+                          : [at];
+                };
                 if (
                     value.target.kind === "property" &&
                     value.target.name === "emissionTexture" &&
                     stored?.kind === "area-light-image" &&
-                    unstoredAreaLightImages.delete(
-                        image.kind === "await" ? unview(image.value) : image,
-                    )
+                    images(value.value)
+                        .map((image) => unstoredAreaLightImages.delete(image))
+                        .includes(true)
                 )
                     storeSpellings.set(value.node, {
                         kind: "area-light-emission",
@@ -6399,32 +6423,9 @@ export function engineReach(
         }).block(loop.body);
         return chooses;
     };
-    /**
-     * The values a `for...of` takes where generation knows them: the
-     * array literal a local was declared with, which no read changes
-     * (`unchangedLocal`) and no store reaches through, nor through the
-     * loop's local (`storedThrough`).
-     */
-    const knownElements = (
-        loop: IrStatement & { kind: "for-of" },
-    ): readonly GenerationValue[] | undefined => {
-        const read = unview(loop.iterable);
-        // An array literal written in place, which nothing else holds.
-        if (read.kind === "array" && !storedThrough().has(loop.local)) {
-            const value = generationValue(read);
-            return isGenerationList(value) ? value : undefined;
-        }
-        if (
-            read.kind !== "local" ||
-            !unchangedLocal(read.local) ||
-            storedThrough().has(read.local) ||
-            storedThrough().has(loop.local)
-        )
-            return undefined;
-        const initializer = localInitializer(read.local);
-        const value = initializer && generationValue(initializer);
-        return isGenerationList(value) ? value : undefined;
-    };
+    /** The values a `for...of` takes where generation knows them (`knownLoopElements`). */
+    const knownElements = (loop: IrStatement & { kind: "for-of" }) =>
+        knownLoopElements(loop, storedThrough());
     let materialArrays: boolean | undefined;
     /**
      * Whether a material field takes an array the program may still hold:
@@ -6873,9 +6874,11 @@ export function engineReach(
      * Whether a block runs, itself or through the program functions it
      * calls, an engine operation that does not reach out of run order
      * (`outOfOrderReach`): walked there, it would refuse. So does a
-     * mesh's material store of one of the `parameters` of the function
-     * the block is the body of: a material each call names, which only
-     * the walk of that call knows (the entry compiler's call inlined).
+     * mesh's material store of a value reading one of the `parameters` of
+     * the function the block is the body of (the parameter itself, or a
+     * creation a case split selects by it, `splitCreationCases`): a
+     * material each call names, which only the walk of that call knows
+     * (the entry compiler's call inlined).
      */
     const needsRunOrder = (
         block: IrBlock,
@@ -6891,9 +6894,10 @@ export function engineReach(
                 value.target.name === "material" &&
                 pinnedHandleKind(value.target.object.type) === "mesh"
             ) {
-                const stored = unview(value.value);
-                if (stored.kind === "local" && parameters.has(stored.local))
-                    needs = true;
+                walker((read) => {
+                    if (read.kind === "local" && parameters.has(read.local))
+                        needs = true;
+                }).expression(value.value);
             }
             const name = engineCallName(value);
             const reached = name !== undefined && engineOperation(name);
@@ -8052,7 +8056,7 @@ function runtimeDefaultUniforms(
 
 /**
  * What a run-time selection between two materials gives (a case split's
- * creations, `splitShaderMaterialCases`): for two shader materials of
+ * creations, `splitCreationCases`): for two shader materials of
  * variants generation knows, the material drawing any of them; undefined
  * for any other pair.
  */
@@ -8957,7 +8961,12 @@ function createdPbrMaterialCpp(
             textures.orm === undefined ? PBR_WHITE_FALLBACK_CPP : undefined,
         ),
     );
-    const bindings = (props.names ?? []).flatMap((name) =>
+    const names =
+        runTime.bindings.length === 0
+            ? []
+            : (props.names ??
+              props.fail("createPbrMaterial's props are not an object literal here."));
+    const bindings = names.flatMap((name) =>
         runTime.bindings
             .filter((binding) => binding.field === name)
             .map((binding) =>

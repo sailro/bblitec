@@ -1,15 +1,27 @@
 /**
- * The run-time case split of a shader material's creation, as the entry
- * compiler's (`compileWithRuntimeCaseSplit`): a `createShaderMaterial`
- * whose sources generation knows only once the few outcomes of its
- * function's parameters are fixed (a boolean, an optional record present
- * or absent, a string of a literal union, a member of a record a
- * parameter names) becomes a selection, at run time, among one creation
- * per outcome, each with the options generation knows under it. The
- * engine reach then reaches each creation as any other, its program
- * composed once per variant.
+ * The run-time case split of an engine creation, as the entry compiler's
+ * (`compileWithRuntimeCaseSplit`, and its per-element and per-call
+ * specialization): a creation becomes a selection, at run time, among one
+ * creation per outcome, each with the arguments generation knows under it,
+ * which the engine reach reaches as any other.
+ *
+ * - A `createShaderMaterial` whose sources generation knows only once the
+ *   few outcomes of its function's parameters are fixed (a boolean, an
+ *   optional record present or absent, a string of a literal union, a
+ *   member of a record a parameter names): its program composed once per
+ *   variant.
+ * - A creation taking an argument the engine reach prepares, part of which
+ *   generation knows only per element of a `for...of` over values it knows
+ *   (`knownLoopElements`), or per primitive the call sites of its function
+ *   pass a parameter (`passedArguments`): one creation per element or per
+ *   primitive, so each spells the same on every path the reach walks it
+ *   (`PathSpellings`). An engine call taking the local such a creation
+ *   is declared into is split over the same outcomes, each the same call:
+ *   its spelling may read what the handle's creation decided (a processed
+ *   image baked from a load's file).
  */
 import type ts from "typescript";
+import { engineOperation } from "../engine-operations.js";
 import {
     finiteScalarValues,
     nullability,
@@ -18,7 +30,10 @@ import {
 import {
     engineCallName,
     generationValue,
+    isGenerationList,
+    knownLoopElements,
     localsStoredThrough,
+    passedArguments,
     settledTest,
     unview,
     UNKNOWN_AT_GENERATION,
@@ -50,26 +65,106 @@ const COMPOSED_OPTIONS: readonly string[] = [
 type Outcome = GenerationValue | typeof PRESENT;
 const PRESENT = Symbol("present");
 
-/** A finite run-time value a parameter gives: its path below the parameter, a read of it, its outcomes. */
+/**
+ * A finite run-time value a parameter (or a loop's local) gives: its path
+ * below the local, a read of it, its outcomes; with `bound`, the value
+ * each outcome binds the local to whole (a loop's element).
+ */
 interface Selector {
     readonly parameter: IrLocal;
     readonly path: readonly string[];
     readonly read: IrExpression;
     readonly outcomes: readonly Outcome[];
+    readonly bound?: ReadonlyMap<Outcome, GenerationValue>;
 }
 
-/** Splits each `createShaderMaterial` of the program whose sources its function's parameters select. */
-export function splitShaderMaterialCases(
+/**
+ * Splits each `createShaderMaterial` of the program whose sources its
+ * function's parameters select, and each creation whose prepared arguments
+ * generation knows per element of a loop or per call of its function.
+ */
+export function splitCreationCases(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): void {
     const reads = definesAccessors(program);
-    for (const fn of program.functions)
-        rewriteFunction(fn, (expression) =>
-            engineCallName(expression) === "createShaderMaterial"
-                ? splitCreation(fn, expression, checker, reads)
-                : undefined,
-        );
+    const storedThrough = localsStoredThrough(
+        program.functions.map((fn) => fn.body),
+    );
+    for (const fn of program.functions) {
+        const loops = enclosingLoops(fn.body);
+        const declared = declaredCreations(fn.body);
+        const splitHandles = new Map<IrLocal, readonly Arm[]>();
+        rewriteFunction(fn, (expression) => {
+            const name = engineCallName(expression);
+            if (!name) return undefined;
+            if (name === "createShaderMaterial")
+                return splitCreation(fn, expression, checker, reads);
+            const prepared = preparedIndices(name);
+            const split =
+                (prepared.length > 0
+                    ? splitPathCreation(fn, expression, prepared, {
+                          checker,
+                          reads,
+                          selectors: [
+                              ...loopSelectors(
+                                  loops.get(expression) ?? [],
+                                  storedThrough,
+                              ),
+                              ...callSelectors(fn),
+                          ],
+                      })
+                    : undefined) ?? handleSplit(expression, splitHandles);
+            if (!split) return undefined;
+            const local = declared.get(expression);
+            if (local) splitHandles.set(local, split.arms);
+            return selection(expression, split.arms, split.creations, checker);
+        });
+    }
+}
+
+/** A creation split over its arms: one creation per arm. */
+interface Split {
+    readonly arms: readonly Arm[];
+    readonly creations: readonly IrExpression[];
+}
+
+/** Each engine call a never-reassigned local of a block is declared with (awaited or not), by the call. */
+function declaredCreations(body: IrBlock): Map<IrExpression, IrLocal> {
+    const declared = new Map<IrExpression, IrLocal>();
+    walker(
+        () => undefined,
+        (statement) => {
+            if (
+                statement.kind !== "declare" ||
+                statement.local.reassigned ||
+                !statement.initializer
+            )
+                return;
+            const value = unview(statement.initializer);
+            const call = value.kind === "await" ? unview(value.value) : value;
+            if (engineCallName(call)) declared.set(call, statement.local);
+        },
+    ).block(body);
+    return declared;
+}
+
+/**
+ * An engine call taking, as an argument, a local a split creation was
+ * declared into (`splitHandles`): the same call per arm of that split.
+ */
+function handleSplit(
+    call: IrExpression,
+    splitHandles: ReadonlyMap<IrLocal, readonly Arm[]>,
+): Split | undefined {
+    if (call.kind !== "call" || call.arguments.some((each) => each.spread))
+        return undefined;
+    for (const argument of call.arguments) {
+        const value = unview(argument.value);
+        const arms = value.kind === "local" && splitHandles.get(value.local);
+        if (arms) return { arms, creations: arms.map(() => ({ ...call })) };
+    }
+    return undefined;
 }
 
 /** `reads`: whether a property read may run a getter's code (`definesAccessors`). */
@@ -103,7 +198,16 @@ function splitCreation(
             arguments: [{ spread: false, value: residual }],
         });
     }
-    // The last creation is the outcome every test before it excludes.
+    return selection(call, arms, creations, checker);
+}
+
+/** The creations selected by their arms' tests, the last the outcome every test before it excludes. */
+function selection(
+    call: IrExpression,
+    arms: readonly Arm[],
+    creations: readonly IrExpression[],
+    checker: ts.TypeChecker,
+): IrExpression {
     let selected = creations[creations.length - 1]!;
     for (let index = arms.length - 2; index >= 0; index--)
         selected = {
@@ -115,6 +219,406 @@ function splitCreation(
             otherwise: selected,
         };
     return selected;
+}
+
+/** The arguments of an engine operation the engine reach prepares. */
+function preparedIndices(name: string): number[] {
+    return (engineOperation(name)?.parameters ?? []).flatMap(
+        (parameter, index) => (parameter.kind === "prepared" ? [index] : []),
+    );
+}
+
+/** Each expression of a block, by the `for...of` statements enclosing it, outermost first. */
+function enclosingLoops(
+    body: IrBlock,
+): Map<IrExpression, (IrStatement & { kind: "for-of" })[]> {
+    const loops = new Map<IrExpression, (IrStatement & { kind: "for-of" })[]>();
+    walker(
+        () => undefined,
+        (statement) => {
+            if (statement.kind !== "for-of") return;
+            walker((expression) => {
+                const enclosing = loops.get(expression) ?? [];
+                enclosing.push(statement);
+                loops.set(expression, enclosing);
+            }).block(statement.body);
+        },
+    ).block(body);
+    return loops;
+}
+
+/**
+ * A loop's local over elements generation knows (`knownLoopElements`):
+ * one outcome per element, the local bound to it, told apart at run time
+ * by the element itself (distinct primitives) or by its first member read
+ * in the body whose primitive values are distinct across the elements.
+ */
+function loopSelectors(
+    loops: readonly (IrStatement & { kind: "for-of" })[],
+    storedThrough: ReadonlySet<IrLocal>,
+): Selector[] {
+    return loops.flatMap((loop) => {
+        const elements = knownLoopElements(loop, storedThrough);
+        if (!elements || elements.length < 2 || loop.local.reassigned)
+            return [];
+        let selector: Selector | undefined;
+        walker((expression) => {
+            if (selector) return;
+            const read = unview(expression);
+            const owner =
+                read.kind === "property" && !read.optional
+                    ? unview(read.object)
+                    : undefined;
+            const path =
+                read.kind === "local" && read.local === loop.local
+                    ? []
+                    : read.kind === "property" &&
+                        owner?.kind === "local" &&
+                        owner.local === loop.local
+                      ? [read.name]
+                      : undefined;
+            if (!path) return;
+            const outcomes = elements.map((element) =>
+                path.length === 0
+                    ? element
+                    : isRecord(element)
+                      ? element[path[0]!]
+                      : undefined,
+            );
+            if (
+                outcomes.every(isPrimitive) &&
+                new Set(outcomes).size === outcomes.length
+            )
+                selector = {
+                    parameter: loop.local,
+                    path,
+                    read: expression,
+                    outcomes,
+                    bound: new Map(
+                        outcomes.map((outcome, index) => [
+                            outcome,
+                            elements[index]!,
+                        ]),
+                    ),
+                };
+        }).block(loop.body);
+        return selector ? [selector] : [];
+    });
+}
+
+/**
+ * A parameter of a function the program only calls directly, never
+ * reassigned, to which every call site passes a primitive generation knows
+ * (`passedArguments`): one outcome per distinct primitive.
+ */
+function callSelectors(fn: IrFunction): Selector[] {
+    return fn.parameters.flatMap(({ local, rest }) => {
+        const passed =
+            rest || local.reassigned ? undefined : passedArguments(local);
+        const values = passed?.map(generationValue);
+        if (!values || !values.every(isPrimitive)) return [];
+        const outcomes = [...new Set(values)];
+        if (outcomes.length < 2) return [];
+        let read: IrExpression | undefined;
+        walker((expression) => {
+            if (
+                !read &&
+                expression.kind === "local" &&
+                expression.local === local
+            )
+                read = expression;
+        }).block(fn.body);
+        return read ? [{ parameter: local, path: [], read, outcomes }] : [];
+    });
+}
+
+function isPrimitive(value: unknown): value is string | number | boolean {
+    return (
+        typeof value === "string" ||
+        typeof value === "number" ||
+        typeof value === "boolean"
+    );
+}
+
+/** What a path creation's split reads: the checker, whether reads may run getters, and the selectors in scope. */
+interface PathSplit {
+    readonly checker: ts.TypeChecker;
+    readonly reads: boolean;
+    readonly selectors: readonly Selector[];
+}
+
+/**
+ * A creation whose prepared arguments generation knows more of under each
+ * outcome of a selector in scope: one creation per combination of those
+ * selectors' outcomes, its prepared arguments as generation knows them
+ * there (`residualValue`). Undefined for a creation no selector adds to,
+ * or one of more than `MAX_ARMS` creations.
+ */
+function splitPathCreation(
+    fn: IrFunction,
+    call: IrExpression,
+    prepared: readonly number[],
+    split: PathSplit,
+): Split | undefined {
+    if (call.kind !== "call" || call.arguments.some((each) => each.spread))
+        return undefined;
+    const known = (): number =>
+        prepared.reduce((sum, index) => {
+            const argument = call.arguments[index];
+            return (
+                sum + (argument ? knownParts(argument.value, split.reads) : 0)
+            );
+        }, 0);
+    const unbound = known();
+    const relevant = split.selectors.filter((selector) =>
+        selector.outcomes.every(
+            (outcome) =>
+                withPathValues(
+                    boundParameters(new Map([[selector, outcome]])),
+                    known,
+                ) > unbound,
+        ),
+    );
+    if (relevant.length === 0) return undefined;
+    const combinations = outcomeCombinations(relevant);
+    if (combinations.length > MAX_ARMS) return undefined;
+    // Only the outcomes under which the creation runs: the last arm takes
+    // the others, which never reach it.
+    const arms = combinations.filter((arm) =>
+        withPathValues(boundParameters(arm), () =>
+            runsUnder(fn.body, call, split.reads),
+        ),
+    );
+    if (arms.length === 0) return undefined;
+    const creations: IrExpression[] = [];
+    for (const arm of arms) {
+        const residual = withPathValues(boundParameters(arm), () => {
+            const walked = walkedLocals(fn.body, call, split.reads);
+            return (
+                walked &&
+                withPathValues(walked, () =>
+                    call.arguments.map((argument, index) => {
+                        if (!prepared.includes(index)) return argument;
+                        const value = residualValue(
+                            argument.value,
+                            split.reads,
+                            split.checker,
+                        );
+                        return value && { spread: false, value };
+                    }),
+                )
+            );
+        });
+        if (!residual || residual.some((argument) => !argument))
+            return undefined;
+        creations.push({
+            ...call,
+            arguments: residual.filter((argument) => argument !== undefined),
+        });
+    }
+    return { arms, creations };
+}
+
+/**
+ * Whether `call` may run under the current path values: no conditional
+ * enclosing it in `body` settles its test (`settledTest`) to the branch
+ * not holding it.
+ */
+function runsUnder(body: IrBlock, call: IrExpression, reads: boolean): boolean {
+    const holds = (branch: IrExpression): boolean => {
+        let found = false;
+        walker((expression) => {
+            if (expression === call) found = true;
+        }).expression(branch);
+        return found;
+    };
+    let runs = true;
+    walker((expression) => {
+        if (!runs || expression.kind !== "conditional") return;
+        const inThen = holds(expression.then);
+        if (!inThen && !holds(expression.otherwise)) return;
+        const taken = settledTest(expression.test, reads);
+        if (taken !== undefined && taken !== inThen) runs = false;
+    }).block(body);
+    return runs;
+}
+
+/**
+ * How many parts of an argument generation knows: the argument whole, or
+ * the fields and elements of its literal, a conditional (a spread's) whose
+ * test it settles counting with its branch's.
+ */
+function knownParts(value: IrExpression, reads: boolean): number {
+    if (generationValue(value) !== UNKNOWN_AT_GENERATION) return 1;
+    const at = unview(value);
+    const spread = (member: IrExpression): number => knownParts(member, reads);
+    switch (at.kind) {
+        case "object":
+            return at.fields.reduce((sum, field) => sum + spread(field), 0);
+        case "object-members":
+            return at.members.reduce(
+                (sum, member) =>
+                    sum +
+                    (member.kind === "field" || member.kind === "spread"
+                        ? spread(member.value)
+                        : 0),
+                0,
+            );
+        case "array":
+            return at.elements.reduce(
+                (sum, element) => sum + spread(element.value),
+                0,
+            );
+        case "conditional": {
+            const taken = settledTest(at.test, reads);
+            return taken === undefined
+                ? 0
+                : 1 + spread(taken ? at.then : at.otherwise);
+        }
+        default:
+            return 0;
+    }
+}
+
+/**
+ * An argument as generation knows it under the current path values: a
+ * primitive, or a list of primitives, it knows as a literal; a literal's
+ * fields and elements so; a conditional it settles as its branch; an
+ * object literal's spreads of literals (or of conditionals it settles
+ * choosing one, or null or undefined) as their members. Undefined for a
+ * spread it cannot resolve so.
+ */
+function residualValue(
+    value: IrExpression,
+    reads: boolean,
+    checker: ts.TypeChecker,
+): IrExpression | undefined {
+    const known = generationValue(value);
+    if (isPrimitive(known) || known === null)
+        return value.kind === "constant"
+            ? value
+            : {
+                  node: value.node,
+                  type: value.type,
+                  kind: "constant",
+                  value: known,
+              };
+    if (
+        known !== UNKNOWN_AT_GENERATION &&
+        isGenerationList(known) &&
+        known.every(isPrimitive)
+    )
+        return {
+            node: value.node,
+            type: value.type,
+            kind: "array",
+            elements: known.map((element) => ({
+                spread: false,
+                value: {
+                    node: value.node,
+                    type:
+                        typeof element === "number"
+                            ? checker.getNumberType()
+                            : typeof element === "string"
+                              ? checker.getStringType()
+                              : checker.getBooleanType(),
+                    kind: "constant",
+                    value: element,
+                },
+            })),
+        };
+    const at = unview(value);
+    switch (at.kind) {
+        case "conditional": {
+            const taken = settledTest(at.test, reads);
+            return taken === undefined
+                ? value
+                : residualValue(taken ? at.then : at.otherwise, reads, checker);
+        }
+        case "object": {
+            const fields = at.fields.map((field) =>
+                residualValue(field, reads, checker),
+            );
+            return fields.every((field) => field !== undefined)
+                ? { ...at, fields }
+                : undefined;
+        }
+        case "object-members": {
+            const members = residualMembers(at, reads, checker);
+            return members && { ...at, members };
+        }
+        case "array": {
+            const elements = [];
+            for (const element of at.elements) {
+                const resolved = residualValue(element.value, reads, checker);
+                if (!resolved) return undefined;
+                // A spread of a literal it resolves is the literal's elements.
+                const spread = element.spread ? unview(resolved) : undefined;
+                if (
+                    spread?.kind === "array" &&
+                    spread.elements.every((each) => !each.spread)
+                )
+                    elements.push(...spread.elements);
+                else elements.push({ spread: element.spread, value: resolved });
+            }
+            return { ...at, elements };
+        }
+        default:
+            return value;
+    }
+}
+
+/**
+ * An object literal's members with each spread resolved to the data
+ * members of the literal it spreads (`residualValue`), each placed at the
+ * outer layout's field of its name; undefined where a spread does not
+ * resolve to one, or names a field the outer layout has not.
+ */
+function residualMembers(
+    object: IrExpression & { kind: "object-members" },
+    reads: boolean,
+    checker: ts.TypeChecker,
+): (IrExpression & { kind: "object-members" })["members"] | undefined {
+    const members: (IrExpression & {
+        kind: "object-members";
+    })["members"][number][] = [];
+    const field = (name: string, value: IrExpression): boolean => {
+        const index = object.layout.fields.findIndex(
+            (each) => each.name === name,
+        );
+        if (index < 0) return false;
+        members.push({ kind: "field", field: index, value });
+        return true;
+    };
+    for (const member of object.members) {
+        if (member.kind === "field") {
+            const value = residualValue(member.value, reads, checker);
+            if (!value) return undefined;
+            members.push({ ...member, value });
+            continue;
+        }
+        if (member.kind !== "spread") return undefined;
+        const spread = residualValue(member.value, reads, checker);
+        const at = spread && unview(spread);
+        if (
+            at?.kind === "constant" &&
+            (at.value === null || at.value === undefined)
+        )
+            continue;
+        if (at?.kind === "object") {
+            for (const [index, each] of at.layout.fields.entries())
+                if (!field(each.name, at.fields[index]!)) return undefined;
+            continue;
+        }
+        if (at?.kind !== "object-members") return undefined;
+        for (const inner of at.members)
+            if (
+                inner.kind !== "field" ||
+                !field(at.layout.fields[inner.field]!.name, inner.value)
+            )
+                return undefined;
+    }
+    return members;
 }
 
 /** Whether generation knows every option a creation's program is composed from. */
@@ -242,6 +746,10 @@ function outcomeCombinations(selectors: readonly Selector[]): Arm[] {
 function boundParameters(arm: Arm): Map<IrLocal, GenerationValue> {
     const values = new Map<IrLocal, GenerationValue>();
     for (const [selector, outcome] of arm) {
+        if (selector.bound) {
+            values.set(selector.parameter, selector.bound.get(outcome));
+            continue;
+        }
         if (selector.path.length === 0) {
             if (outcome !== PRESENT) values.set(selector.parameter, outcome);
             continue;

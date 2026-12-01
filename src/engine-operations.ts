@@ -998,6 +998,52 @@ export function attachControlCpp(
 }
 
 /**
+ * The geospatial camera family as both pipelines spell it
+ * (src/camera/geospatial-camera.ts, geospatial-camera-controls.ts).
+ */
+export const GEOSPATIAL_CAMERA = {
+    feature: "camera:geospatial",
+    create: (engine: string, planetRadius: string): string =>
+        `bbl::create_geospatial_camera(${engine}, ${planetRadius})`,
+    /**
+     * The pin's own four-field delta: an omitted field keeps the camera's
+     * live value, which the generated setter resolves through the present
+     * mask (yaw, pitch, radius, then center).
+     */
+    orientation: (engine: string, camera: string, delta: string): string =>
+        `bbl::set_geospatial_orientation(${engine}, ${camera}, ${delta})`,
+    /** The delta's arguments: the present mask, the three scalars, the center. */
+    orientationDelta: (fields: {
+        readonly yaw: string | undefined;
+        readonly pitch: string | undefined;
+        readonly radius: string | undefined;
+        readonly center: string | undefined;
+    }): string => {
+        const scalars = [fields.yaw, fields.pitch, fields.radius];
+        const mask =
+            scalars.reduce(
+                (bits, value, index) =>
+                    value === undefined ? bits : bits | (1 << index),
+                0,
+            ) | (fields.center === undefined ? 0 : 1 << scalars.length);
+        return (
+            `${mask}u, ${scalars.map((value) => value ?? "0.0").join(", ")}, ` +
+            (fields.center ?? "bbl::Vec3d{}")
+        );
+    },
+    /**
+     * The attach: the camera's controls enabled on the scene, its result
+     * the detach (the pinned function installs canvas listeners and one
+     * scene hook, and makes no camera the scene's).
+     */
+    attachControls: (engine: string, camera: string, scene: string): string =>
+        `[&]() { auto& record = ${recordAt(`${engine}.cameras`, camera)}; record.controls_enabled = true; record.controls_scene = ${scene}.state; ` +
+        // An init-capture names an engine spelled as an expression.
+        `return std::function<void()>{[&camera_engine = ${engine}, camera = ${camera}]() { ` +
+        `${recordAt("camera_engine.cameras", "camera")}.controls_enabled = false; }}; }()`,
+} as const;
+
+/**
  * What `createEngine`'s options set of the native engine beyond its
  * window: a run's sample count (a count generation knows is the
  * manifest's), the device pixel ratio cap, and the `requiredLimits`
@@ -2501,6 +2547,75 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [camera, , scene]) =>
             attachControlCpp(engine, camera ?? "", scene ?? ""),
+        synchronous: true,
+    },
+    /** Its camera a geospatial one, which the engine reach checks. */
+    attachGeospatialControls: {
+        features: [GEOSPATIAL_CAMERA.feature],
+        parameters: [handle("camera"), { kind: "surface" }, handle("scene")],
+        required: 3,
+        spell: (engine, [camera, , scene]) =>
+            GEOSPATIAL_CAMERA.attachControls(engine, camera ?? "", scene ?? ""),
+        synchronous: true,
+    },
+    createGeospatialCamera: {
+        ordered: true,
+        features: [GEOSPATIAL_CAMERA.feature],
+        parameters: [
+            {
+                kind: "bag",
+                spell: (options) => {
+                    const radius = options.field?.("planetRadius");
+                    return (
+                        radius?.number?.() ??
+                        options.fail(
+                            "createGeospatialCamera requires a planetRadius.",
+                        )
+                    );
+                },
+            },
+        ],
+        required: 1,
+        spell: (engine, [planetRadius]) =>
+            GEOSPATIAL_CAMERA.create(engine, planetRadius ?? ""),
+        result: "camera",
+        synchronous: true,
+    },
+    /** Its camera a geospatial one, which the engine reach checks. */
+    setGeospatialOrientation: {
+        features: [GEOSPATIAL_CAMERA.feature],
+        parameters: [
+            handle("camera"),
+            {
+                kind: "bag",
+                spell: (orientation) => {
+                    const number = (name: string): string | undefined => {
+                        const field = orientation.field?.(name);
+                        return (
+                            field &&
+                            (field.number?.() ??
+                                field.fail(`${name} is a number here.`))
+                        );
+                    };
+                    const center = orientation.field?.("center");
+                    const lanes =
+                        center &&
+                        (center.numberFields?.(["x", "y", "z"]) ??
+                            center.fail(
+                                "center is an { x, y, z } record here.",
+                            ));
+                    return GEOSPATIAL_CAMERA.orientationDelta({
+                        yaw: number("yaw"),
+                        pitch: number("pitch"),
+                        radius: number("radius"),
+                        center: lanes && `bbl::Vec3d{${lanes.join(", ")}}`,
+                    });
+                },
+            },
+        ],
+        required: 2,
+        spell: (engine, [camera, delta]) =>
+            GEOSPATIAL_CAMERA.orientation(engine, camera ?? "", delta ?? ""),
         synchronous: true,
     },
     /**
