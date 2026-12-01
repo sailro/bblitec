@@ -1505,7 +1505,14 @@ class ProgramEmitter {
         const caches = this.caches.length;
         const temporaries = this.temporaries;
         let { call, bindings } = spelledCall(false);
-        if (bindings.length === 0) return this.engineResult(call, "void", node);
+        // A native primitive result (`addSprite2DIndex`'s index) is held as
+        // the call's storage holds it; another result is its own.
+        const resultHeld = (spelled: EngineSpelled): Held =>
+            spelled.primitive
+                ? held(this.storage.representation(expression))
+                : "void";
+        if (bindings.length === 0)
+            return this.engineResult(call, resultHeld(call), node);
         // The tuples read lane by lane run first, in source order: any other
         // argument part that runs code is bound with them, in source order,
         // where the spelling allows (`bindEffects`); else it would run
@@ -1549,7 +1556,7 @@ class ProgramEmitter {
                 ...call,
                 cpp: `[&]() { ${statements.join(" ")} return ${call.cpp}; }()`,
             },
-            "void",
+            resultHeld(call),
             node,
         );
     }

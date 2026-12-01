@@ -20,6 +20,7 @@ import {
     isBarrierProperty,
     fieldPrimitive,
     handleCollectionLocation,
+    spriteRendererLayersCpp,
     fieldValueKind,
     helperDataRead,
     helperHandleRead,
@@ -747,6 +748,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (object.handle === "material" && name === "inputs")
                 return {
                     cpp: `[&](const auto& inputs) { bbl::ir::Value object = bbl::ir::make_literal(); bbl::ir::PropertyCache cache; for (const auto& [key, input] : inputs) bbl::ir::set(object, key, bbl::ir::box_engine(input), cache); return object; }(${nodeMaterialInputsCpp(options.engine, object.cpp)})`,
+                    value: true,
+                };
+            // A sprite renderer's layers: an array of their handles, boxed.
+            if (object.handle === "sprite-renderer" && name === "layers")
+                return {
+                    cpp: `bbl::ir::engine_array(${spriteRendererLayersCpp(options.engine, object.cpp)})`,
                     value: true,
                 };
             // A bake's clip rows, the pin's plain object (`vat_clips`).
@@ -2128,12 +2135,14 @@ function spellArgument(
 /** What an engine operation's call yields: its engine object's handle, or a plain value it builds. */
 function engineCallResult(
     operation: EngineOperation,
-): Pick<EngineSpelled, "handle" | "value"> {
+): Pick<EngineSpelled, "handle" | "value" | "primitive"> {
     return operation.result
         ? { handle: operation.result }
         : operation.value
           ? { value: true }
-          : {};
+          : operation.primitive
+            ? { primitive: operation.primitive }
+            : {};
 }
 
 function spelledField(operand: EngineOperand, operation: string): SpelledField {

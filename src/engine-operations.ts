@@ -1224,6 +1224,8 @@ export interface EngineOperation {
     readonly held?: (result: string) => string;
     /** Whether its result is a plain JavaScript value its spelling builds (`bbl::ir::Value`), not an engine object. */
     readonly value?: true;
+    /** Its result where it is a native primitive (`addSprite2DIndex`'s index, a double). */
+    readonly primitive?: "number";
     /**
      * The call over its operands as run-time spellings, in place of
      * `spell`: one whose native call the operands' engine objects choose.
@@ -1956,16 +1958,34 @@ export const ANIMATION_ADDITIVE = {
         `bbl::${reference.time ? "set_animation_additive" : "set_animation_additive_from_frame"}(${engine}, ${group}, ${reference.cpp})`,
 } as const;
 
-/** An operation's glTF animation groups, an array value: their handles, each checked as it is unboxed. */
-function animationGroupList(operation: string): EngineArgument {
+/**
+ * An operation's list of engine objects, an array value (`engine_array`'s):
+ * their `handle` handles, each checked as it is unboxed as `kind`.
+ */
+function engineHandleList(
+    operation: string,
+    noun: string,
+    handle: string,
+    kind: string,
+): EngineArgument {
     return {
         kind: "bag",
-        spell: (groups) =>
-            `bbl::ir::engine_handles<bbl::AnimationGroupHandle>(${
-                groups.boxed?.() ??
-                groups.fail(`${operation}'s groups are an array value here.`)
-            }, "an animation group")`,
+        spell: (list) =>
+            `bbl::ir::engine_handles<${handle}>(${
+                list.boxed?.() ??
+                list.fail(`${operation}'s ${noun} are an array value here.`)
+            }, "${kind}")`,
     };
+}
+
+/** An operation's glTF animation groups (`engineHandleList`). */
+function animationGroupList(operation: string): EngineArgument {
+    return engineHandleList(
+        operation,
+        "groups",
+        "bbl::AnimationGroupHandle",
+        "an animation group",
+    );
 }
 
 /** A builder's native struct's initializer with no options passed. */
@@ -2211,6 +2231,72 @@ export function sprite2DPropsStructCpp(props: Sprite2DPropsSpelling): string {
         `${named(props.visible, "true")}, ` +
         `${named(props.z, "0.0")}}`
     );
+}
+
+/** The refusal of a depth-hosted layer created with depth "none", which the pinned host rejects. */
+export const SPRITE_DEPTH_HOST_REFUSAL =
+    'Depth-hosted sprites require depth != "none".';
+
+/**
+ * A pick's hit record, as the pin returns it: the native result's name
+ * (`hit`), the test that it found nothing, and each field in the pin's
+ * order, its read and its form (an engine object's handle, a number, a
+ * point that may be absent).
+ */
+export interface HitRecord {
+    readonly result: string;
+    readonly miss: string;
+    readonly fields: readonly (readonly [
+        name: string,
+        read: string,
+        form: "handle" | "number" | "point",
+    ])[];
+}
+
+/** `pickSprite2D`'s hit, off its `std::optional<bbl::Sprite2DPickResult>`. */
+export const SPRITE_2D_HIT: HitRecord = {
+    result: "hit",
+    miss: "!hit",
+    fields: [
+        ["layer", "hit->layer", "handle"],
+        ["spriteIndex", "static_cast<double>(hit->sprite_index)", "number"],
+        ["u", "hit->u", "number"],
+        ["v", "hit->v", "number"],
+    ],
+};
+
+/** `pickBillboardSprite`'s hit, off its `bbl::PickingInfo`. */
+export const BILLBOARD_SPRITE_HIT: HitRecord = {
+    result: "info",
+    miss: "info.picked_kind != bbl::PickedNodeKind::billboard_sprite",
+    fields: [
+        ["system", "bbl::BillboardSystemHandle{info.picked_index}", "handle"],
+        [
+            "spriteIndex",
+            "static_cast<double>(info.picked_range_offset)",
+            "number",
+        ],
+        ["pickedPoint", "bbl::picked_point(info)", "point"],
+        ["distance", "info.distance", "number"],
+    ],
+};
+
+/** A camera's world position (`getCameraPosition`), off its world matrix: a `bbl::Vec3d`. */
+export function cameraPositionCpp(engine: string, camera: string): string {
+    return `bbl::upstream::camera_position(${recordAt(`${engine}.cameras`, camera)})`;
+}
+
+/** `pick`, the native result of a pick, as a plain value: null, or its `hit` record. */
+export function hitRecordValueCpp(hit: HitRecord, pick: string): string {
+    const names = hit.fields.map(([name]) => `"${name}"`);
+    const values = hit.fields.map(([, read, form]) =>
+        form === "handle"
+            ? `bbl::ir::box_engine(${read})`
+            : form === "point"
+              ? `bbl::ir::nullable_tuple(${read})`
+              : `bbl::ir::Value(${read})`,
+    );
+    return `[&](const auto& ${hit.result}) -> bbl::ir::Value { if (${hit.miss}) return bbl::ir::Value(bbl::ir::Null{}); static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${values.join(", ")}}); }(${pick})`;
 }
 
 /**
@@ -4080,7 +4166,12 @@ function physicsShapeFilterMaskOperation(
         ],
         required: 3,
         spell: (_engine, [world, shape, mask]) =>
-            physicsShapeFilterMaskCpp(name, world ?? "", shape ?? "", mask ?? ""),
+            physicsShapeFilterMaskCpp(
+                name,
+                world ?? "",
+                shape ?? "",
+                mask ?? "",
+            ),
         synchronous: true,
     };
 }
@@ -5093,7 +5184,10 @@ export const ENGINE_OPERATIONS = operations({
                 kind: "event-callback",
                 event: PHYSICS_EVENT_INFO.trigger.type,
                 value: (record) =>
-                    physicsInfoValueCpp(PHYSICS_EVENT_INFO.trigger.fields, record),
+                    physicsInfoValueCpp(
+                        PHYSICS_EVENT_INFO.trigger.fields,
+                        record,
+                    ),
             },
         ],
         required: 2,
@@ -6992,6 +7086,59 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [layer, props]) =>
             `bbl::add_sprite_2d_index(${engine}, ${layer}, ${props})`,
+        primitive: "number",
+        synchronous: true,
+    },
+    /**
+     * A plain value: null, or the hit's record, its layer's handle boxed
+     * (`SPRITE_2D_HIT`).
+     */
+    pickSprite2D: {
+        features: ["sprite:2d"],
+        parameters: [
+            engineHandleList(
+                "pickSprite2D",
+                "layers",
+                "bbl::Sprite2DLayerHandle",
+                "a sprite layer",
+            ),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (engine, [layers, x, y]) =>
+            hitRecordValueCpp(
+                SPRITE_2D_HIT,
+                `bbl::pick_sprite_2d(${engine}, ${layers}, ${x}, ${y})`,
+            ),
+        value: true,
+        synchronous: true,
+    },
+    /** A plain value: null, or the hit's record (`BILLBOARD_SPRITE_HIT`). */
+    pickBillboardSprite: {
+        features: ["picking:gpu", "picking:billboard"],
+        parameters: [
+            handle("scene"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (engine, [scene, x, y]) =>
+            hitRecordValueCpp(
+                BILLBOARD_SPRITE_HIT,
+                `bbl::pick_billboard_sprite(${engine}, ${scene}, ${x}, ${y})`,
+            ),
+        value: true,
+        synchronous: true,
+    },
+    /** A plain value: the pin's `{ x, y, z }` record (`cameraPositionCpp`). */
+    getCameraPosition: {
+        features: [],
+        parameters: [handle("camera")],
+        required: 1,
+        spell: (engine, [camera]) =>
+            `[&](const bbl::Vec3d eye) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"x", "y", "z"}); return bbl::ir::make_object(shape, {bbl::ir::Value(eye.x), bbl::ir::Value(eye.y), bbl::ir::Value(eye.z)}); }(${cameraPositionCpp(engine, camera ?? "")})`,
+        value: true,
         synchronous: true,
     },
     /** Its patch: a field it does not name keeps the slot's (`Sprite2DProps`). */
@@ -7168,6 +7315,7 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [system, props]) =>
             `bbl::add_billboard_sprite_index(${engine}, ${system}, ${props})`,
+        primitive: "number",
         synchronous: true,
     },
     /** A billboard system draws in the scene renderer's pass, which even a scene of billboards alone needs. */
@@ -7177,6 +7325,23 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [scene, system]) =>
             `bbl::add_billboard_system(${scene}, ${system})`,
+        synchronous: true,
+    },
+    /**
+     * A layer drawn in the scene's pass, depth-tested: one created with a
+     * depth other than "none" (`SPRITE_DEPTH_HOST_REFUSAL`).
+     */
+    addDepthHostedSpriteLayerToScene: {
+        features: [
+            "sprite:2d",
+            "sprite:2d-depth-host",
+            "renderer:sprite",
+            "renderer:scene",
+        ],
+        parameters: [handle("scene"), handle("sprite-layer")],
+        required: 2,
+        spell: (_engine, [scene, layer]) =>
+            `bbl::add_depth_hosted_sprite_layer(${scene}, ${layer})`,
         synchronous: true,
     },
     /**

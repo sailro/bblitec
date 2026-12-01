@@ -1,10 +1,10 @@
-import { GPU_PICKING } from "../../engine-operations.js";
+import { BILLBOARD_SPRITE_HIT, GPU_PICKING } from "../../engine-operations.js";
 import { EmissionSet } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { argumentAt, conditionalExpression, selectionArms } from "../syntax.js";
 import { knownCondition, staticBooleanOf } from "../values/model.js";
-import { dataTypesEqual, handleCppType, type DataType } from "../data-types.js";
+import { dataTypesEqual, type DataType } from "../data-types.js";
 import type { Value } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
 import {
@@ -59,6 +59,20 @@ export interface PickingIntrinsicContext
             | "probeEmission"
             | "runModelCall"
         > {}
+
+/** What each field of `pickBillboardSprite`'s hit (`BILLBOARD_SPRITE_HIT`) accepts as its declared type. */
+const billboardHitAccepts: Readonly<
+    Record<string, (type: DataType) => boolean>
+> = {
+    system: (type) =>
+        type.kind === "handle" && type.handle === "billboard-system",
+    spriteIndex: numberField,
+    pickedPoint: (type) =>
+        type.kind === "optional" &&
+        type.inner.kind === "tuple" &&
+        type.inner.arity === 3,
+    distance: numberField,
+};
 
 /**
  * GPU picking, at the slice scene 129 reaches.
@@ -239,38 +253,19 @@ export function compilePickingIntrinsic(
                     // reconstructs both before it hands the info to a
                     // contributor -- and the contributor's `resolve` adds
                     // the two that identify the sprite.
-                    fields: {
-                        system: {
-                            cpp: `${handleCppType("billboard-system")}{info.picked_index}`,
-                            accepts: (type) =>
-                                type.kind === "handle" &&
-                                type.handle === "billboard-system",
-                        },
-                        spriteIndex: {
-                            cpp: "static_cast<double>(info.picked_range_offset)",
-                            accepts: numberField,
-                        },
-                        pickedPoint: {
-                            cpp: "bbl::picked_point(info)",
-                            accepts: (type) =>
-                                type.kind === "optional" &&
-                                type.inner.kind === "tuple" &&
-                                type.inner.arity === 3,
-                        },
-                        distance: {
-                            cpp: "info.distance",
-                            accepts: numberField,
-                        },
-                    },
+                    fields: Object.fromEntries(
+                        BILLBOARD_SPRITE_HIT.fields.map(([name, cpp]) => [
+                            name,
+                            { cpp, accepts: billboardHitAccepts[name]! },
+                        ]),
+                    ),
                     probe:
                         `const bbl::PickingInfo info = ` +
                         `bbl::pick_billboard_sprite(${engine}, ` +
                         `${scene.cpp}, ` +
                         `${context.compileNumber(argumentAt(call, 1), "double")}, ` +
                         `${context.compileNumber(argumentAt(call, 2), "double")});`,
-                    miss:
-                        "info.picked_kind != " +
-                        "bbl::PickedNodeKind::billboard_sprite",
+                    miss: BILLBOARD_SPRITE_HIT.miss,
                 }),
                 engineCpp: engine,
             };
@@ -319,7 +314,9 @@ export function compilePickingIntrinsic(
                 cpp: GPU_PICKING.normal(
                     info.cpp,
                     call.arguments.length === 2
-                        ? context.conditions.compileCondition(argumentAt(call, 1))
+                        ? context.conditions.compileCondition(
+                              argumentAt(call, 1),
+                          )
                         : "false",
                 ),
                 dataType: {
