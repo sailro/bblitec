@@ -709,9 +709,17 @@ function runsUnder(body: IrBlock, call: IrExpression, reads: boolean): boolean {
  * test it settles counting with its branch's.
  */
 function knownParts(value: IrExpression, reads: boolean): number {
-    if (generationValue(value) !== UNKNOWN_AT_GENERATION) return 1;
     const at = unview(value);
     const spread = (member: IrExpression): number => knownParts(member, reads);
+    // A literal's parts count one by one, known whole or in part, so a
+    // binding that completes it counts its parts.
+    if (
+        generationValue(value) !== UNKNOWN_AT_GENERATION &&
+        at.kind !== "object" &&
+        at.kind !== "object-members" &&
+        at.kind !== "array"
+    )
+        return 1;
     switch (at.kind) {
         case "object":
             return at.fields.reduce((sum, field) => sum + spread(field), 0);

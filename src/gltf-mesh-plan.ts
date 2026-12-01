@@ -169,7 +169,8 @@ export interface GltfMeshPlan extends GltfLightPlan, GltfCameraPlan {
     geometries: GltfMeshGeometry[];
     /**
      * The pin's node hierarchy, for a scene that writes SceneNode transforms
-     * (`GltfLoadFeatures.nodeTransforms`).
+     * or reads the loaded hierarchy (`GltfLoadFeatures.nodeTransforms`,
+     * `nodeHierarchy`).
      */
     hierarchy?: GltfNodeHierarchy;
 }
@@ -194,6 +195,11 @@ export interface GltfLoadFeatures {
      * pin's node hierarchy for the loader to build.
      */
     nodeTransforms?: boolean;
+    /**
+     * Scene code reads the loaded node hierarchy and moves no node, so the
+     * asset carries the pin's node hierarchy too.
+     */
+    nodeHierarchy?: boolean;
 }
 type CoreMaterial = object;
 type Material = object;
@@ -1328,23 +1334,31 @@ export async function recordMeshPlan(
                 packer,
             );
         }
-        // A scene that writes SceneNode transforms moves the pin's nodes
-        // and everything beneath them, so the loader builds the pin's own
-        // hierarchy; animation poses those nodes. What the native runtime
-        // places from its own copy of the loaded nodes would not follow
-        // it, and refuses.
+        // A scene that writes SceneNode transforms or reads the loaded
+        // node hierarchy gets the pin's own hierarchy from the loader;
+        // writes and animation move those nodes and everything beneath
+        // them. What the native runtime places from its own copy of the
+        // loaded nodes would not follow a move, and refuses where one can
+        // happen: a write, or an animation of the asset.
         let hierarchy: GltfNodeHierarchy | undefined;
-        if (options.nodeTransforms === true) {
+        if (options.nodeTransforms === true || options.nodeHierarchy === true) {
+            const animated = asRecords(document.animations).length > 0;
             const refuse = (what: string): never =>
                 refuseGeneration(
-                    "scene:node-transforms",
-                    `A scene that writes SceneNode transforms loads a glTF ` +
-                        `asset with ${what}, which the native runtime ` +
+                    options.nodeTransforms === true
+                        ? "scene:node-transforms"
+                        : "scene:node-hierarchy",
+                    (options.nodeTransforms === true
+                        ? "A scene that writes SceneNode transforms loads a glTF asset"
+                        : "A scene that reads a loaded node hierarchy loads an animated glTF asset") +
+                        ` with ${what}, which the native runtime ` +
                         "places from its own loaded node worlds rather " +
                         "than from the scene's node records.",
                 );
-            if (sourceLights.length > 0) refuse("punctual lights");
-            if (sourceCameras.length > 0) refuse("cameras");
+            if (options.nodeTransforms === true || animated) {
+                if (sourceLights.length > 0) refuse("punctual lights");
+                if (sourceCameras.length > 0) refuse("cameras");
+            }
             hierarchy = packageNodeHierarchy(root, nodeMap, packer);
         }
         return {

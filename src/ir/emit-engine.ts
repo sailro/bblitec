@@ -25,9 +25,9 @@ import {
     handleCollectionLocation,
     spriteRendererLayersCpp,
     fieldValueKind,
-    helperDataRead,
     helperHandleRead,
 } from "../compiler/properties.js";
+import { helperDataValue } from "./engine-data-reads.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
 import {
     nodeMaterialInputsCpp,
@@ -111,6 +111,7 @@ import {
     optionalRenderTextureValueCpp,
     postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
+    renderTextureSamplerCpp,
     sceneCameraAssignmentCpp,
     SPLAT_DATA_UPDATE,
     GPU_ERROR_LISTENER,
@@ -830,40 +831,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                 );
             if (helper) return { cpp: helper.cpp, handle: helper.handle };
-            // A helper's buffer (`splat.splatsData`), the object holding it.
+            // A helper's data (`splat.splatsData`, a pick's `pickedPoint`,
+            // a loaded material's `baseColorFactor`) as the program's value.
             const data =
                 object.handle &&
-                helperDataRead(object.handle, name, object.cpp, options.engine);
-            if (data?.dataType.kind === "arraybuffer")
-                return {
-                    cpp: `bbl::ir::array_buffer_value(${data.cpp})`,
-                    value: true,
-                };
-            // A tuple a helper builds (a pick's `pickedPoint`), or may not
-            // have: its lanes as a fresh array, or null.
-            if (data?.dataType.kind === "tuple")
-                return {
-                    cpp: `bbl::ir::tuple_value(${data.cpp})`,
-                    value: true,
-                };
-            if (
-                data?.dataType.kind === "optional" &&
-                data.dataType.inner.kind === "tuple"
-            )
-                return {
-                    cpp: `bbl::ir::nullable_tuple(${data.cpp})`,
-                    value: true,
-                };
-            // An engine object a helper may not have (a grab's texture
-            // before its task's frame graph built it): null, or boxed.
-            if (
-                data?.dataType.kind === "optional" &&
-                data.dataType.inner.kind === "handle"
-            )
-                return {
-                    cpp: `bbl::ir::nullable_engine(${data.cpp})`,
-                    value: true,
-                };
+                helperDataValue(
+                    object.handle,
+                    name,
+                    object.cpp,
+                    options.engine,
+                );
+            if (data) return { cpp: data, value: true };
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -884,6 +862,20 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             return primitive ? { cpp: location, primitive } : { cpp: location };
         },
         write: (object, name, value, node, operator) => {
+            // A render target's texture's sampler (`renderTextureSamplerCpp`),
+            // the texture's target found, and checked, at run time.
+            if (object.handle === "texture" && name === "sampler")
+                return operator === undefined
+                    ? renderTextureSamplerCpp(
+                          options.engine,
+                          object.cpp,
+                          spellArgument(
+                              { kind: "handle", handle: "gpu-sampler" },
+                              value,
+                              name,
+                          ),
+                      )
+                    : refuse(node, "A texture's sampler is stored whole.");
             // A camera scalar's write versions the camera on a change.
             const cameraField =
                 object.handle === "camera" &&
@@ -1568,13 +1560,20 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 ];
             }
             const transform = sceneNodeTransformDescriptor(vector);
-            // A scene node's lane component, through its generated setter
-            // (the reach reached `scene:node-transforms`); a compound one
-            // reads the lane first.
+            // A scene node's lane component, or a transform node's as the
+            // scene node it is, through its generated setter (the reach
+            // reached `scene:node-transforms`); a compound one reads the
+            // lane first.
             const axis_ =
                 transform?.components.findIndex((each) => each === component) ??
                 -1;
-            if (object.handle === "scene-node" && transform && axis_ >= 0) {
+            const node_ =
+                object.handle === "scene-node"
+                    ? object.cpp
+                    : object.handle === "transform-node"
+                      ? `bbl::SceneNodeHandle(${object.cpp})`
+                      : undefined;
+            if (node_ !== undefined && transform && axis_ >= 0) {
                 const number = spellArgument(
                     { kind: "number", precision: "double" },
                     value,
@@ -1583,12 +1582,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 const result =
                     operator === undefined
                         ? number
-                        : `(static_cast<double>(bbl::scene_node_${transform.nativeField}(${options.engine}, ${object.cpp}).${component}) ${arithmetic(operator, node)} ${number})`;
+                        : `(static_cast<double>(bbl::scene_node_${transform.nativeField}(${options.engine}, ${node_}).${component}) ${arithmetic(operator, node)} ${number})`;
                 return [
                     sceneNodeComponentCpp(
                         transform,
                         options.engine,
-                        object.cpp,
+                        node_,
                         axis_,
                         transform.precision === "float"
                             ? `static_cast<float>(${result})`

@@ -3739,6 +3739,8 @@ export type Feature =
     | "physics:thin-instances"
     | "scene:remove"
     | "scene:node-transforms"
+    // A loaded node hierarchy the program reads but never moves.
+    | "scene:node-hierarchy"
     // `src/scene/overlay-scene.ts`: scenes that composite over a base scene.
     | "scene:overlay"
     // `src/math/normalize-vec3.ts`, which a scene calls directly and the

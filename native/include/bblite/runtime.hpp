@@ -6419,6 +6419,14 @@ inline void set_render_texture_sampler(Engine& engine, const RenderTextureRef& t
     auto& target = handle_at(engine.render_targets, texture.target);
     (texture.depth_only ? target.depth_sampler : target.sampler) = sampler.state;
 }
+/** The same on a Texture2D in plain data: the render target its facade keeps (`stored_render_texture`). */
+inline void set_render_texture_sampler(Engine& engine, const StoredTexture& texture,
+                                       const GpuSampler& sampler) {
+    const auto* reference = stored_render_texture(texture);
+    if (!reference)
+        throw std::runtime_error("A sampler is set only on a render target's texture.");
+    set_render_texture_sampler(engine, *reference, sampler);
+}
 /** The sampler `texture.sampler` set for a bound render texture, or none. */
 inline const TextureSamplerState* render_texture_sampler(const Engine& engine,
                                                          const RenderTextureRef& texture) {

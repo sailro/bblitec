@@ -26,6 +26,9 @@ import {
 import { emitUpstreamGenerated } from "../src/upstream-lower.js";
 import { readAssetBytesSync } from "../src/compiler/asset-bytes-sync.js";
 import { buildGlb } from "./glb-fixture.js";
+import { nodeHierarchyFeatures } from "../src/compiler/output-projection.js";
+import { GenerationRefusal } from "../src/generation-refusal.js";
+import { packageGltfLoadPlan } from "../src/gltf-load-plan.js";
 import {
     engineCallName,
     engineStage,
@@ -1392,7 +1395,7 @@ main().catch(console.error);
     );
 });
 
-test("reads a glTF container's entities with the punctual lights its loader appends", (t) => {
+test("reads a glTF container's entities with the punctual lights its loader appends", async (t) => {
     const directory = mkdtempSync(join(tmpdir(), "bblite-ir-lights-"));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
     writeFileSync(
@@ -1451,6 +1454,26 @@ main().catch(console.error);
         "console.log(collectMeshes(loaded).length);",
     );
     assert.match(cpp, /bbl::ir::asset_entities\(/);
+    // The walk reads the loaded hierarchy and moves no node: the loader
+    // keeps the hierarchy beside the light it places as loaded, where a
+    // write of a node's transform refuses the light.
+    assert.ok(manifest.features.includes("scene:node-hierarchy"));
+    assert.ok(!manifest.features.includes("scene:node-transforms"));
+    const lamp = readFileSync(join(directory, "lamp.glb"));
+    await packageGltfLoadPlan(
+        lamp,
+        "lamp.glb",
+        nodeHierarchyFeatures(manifest.features),
+    );
+    await assert.rejects(
+        packageGltfLoadPlan(lamp, "lamp.glb", { nodeTransforms: true }),
+        (error: unknown) =>
+            error instanceof GenerationRefusal &&
+            error.unit === "scene:node-transforms" &&
+            error.message.startsWith(
+                "A scene that writes SceneNode transforms loads a glTF asset with punctual lights",
+            ),
+    );
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
         const output = resolve("artifacts/ir-engine-native/entities-lights");
@@ -2337,6 +2360,44 @@ main().catch(console.error);
             module: "material/node/blocks/input-block.js",
         },
     ]);
+});
+
+test("takes the pin's geometry block loader whole, and stores a transform node's lanes as the scene node it is", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createTransformNode, loadNodeBlockEmitterWithGeometry, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, blockLoader: loadNodeBlockEmitterWithGeometry });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    const holder = createTransformNode("holder");
+    holder.position.y = 1;
+    holder.rotation.z = -0.2;
+    holder.scaling.x += 0.5;
+    plane.parent = holder;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-pinned-loader.ts" },
+    );
+    // The pin's loader owns its registry fallback (`PINNED_GEOMETRY_BLOCK_LOADER`).
+    assert.equal(manifest.nodeMaterials?.[0]?.pinnedBlockLoader, "geometry");
+    assert.doesNotMatch(cpp, /loadNodeBlockEmitterWithGeometry/);
+    // A transform node's lane, whole or compound, through the scene node setter.
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_position_component\(\w+, bbl::SceneNodeHandle\(\w+_holder\), 1u, 1\.0\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_scaling_component\(\w+, bbl::SceneNodeHandle\(\w+_holder\), 0u, static_cast<float>\(\(static_cast<double>\(bbl::scene_node_scaling\(\w+, bbl::SceneNodeHandle\(\w+_holder\)\)\.x\) \+ 0\.5\)\)\);/,
+    );
 });
 
 /** A node-material scene whose graph is a compressed document a shared helper decodes, `use` reading its `json`. */
@@ -4051,6 +4112,36 @@ await startEngine(engine);
     // walked per call (`THIN_INSTANCE_OPERATIONS`), one spelling for both.
     assert.equal(cpp.match(/bbl::set_thin_instances\(/g)?.length, 1, cpp);
     assert.ok(manifest.features.includes("mesh:thin-instances"));
+});
+
+test("splits a helper's effect per name it is called with, and samples a render target through a pooled sampler", () => {
+    const { cpp } = compileIrSource(
+        `import { addTaskAtStart, createEffectRenderTask, createEffectWrapper, createEngine, createRenderTargetTexture, createSceneContext, getOrCreateSampler, registerScene, startEngine } from "babylon-lite";
+const FILL = "@fragment fn effectFragment(input:EffectVertexOutput)->@location(0) vec4<f32>{return vec4<f32>(input.vUV, 0.0, 1.0);}";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const filled = (name: string) => {
+    const target = createRenderTargetTexture(engine, { lbl: name, format: "rgba8unorm", samples: 1, size: { width: 4, height: 4 } });
+    const effect = createEffectWrapper(engine, { name, fragmentWGSL: FILL });
+    addTaskAtStart(scene, createEffectRenderTask({ name, effect, target: target.rt, clear: true }, engine, scene));
+    return target;
+};
+filled("smooth");
+const sharp = filled("sharp");
+sharp.texture.sampler = getOrCreateSampler(engine, { magFilter: "nearest", minFilter: "nearest" });
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "sampler.ts" },
+    );
+    // One effect descriptor per name the calls pass (`callSelectors`).
+    assert.equal(cpp.match(/bbl::create_effect_wrapper\(/g)?.length, 2, cpp);
+    // The pool's sampler, its key's members the descriptor's or the pool's,
+    // set on the render target the texture keeps (`renderTextureSamplerCpp`).
+    assert.match(
+        cpp,
+        /bbl::set_render_texture_sampler\(\w+, bbl::StoredTexture\{[^\n]*\.mag_filter = std::string\("nearest"\), \.min_filter = std::string\("nearest"\)/,
+    );
 });
 
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
@@ -7557,15 +7648,20 @@ main().catch(console.error);
         );
 });
 
-test("keeps a view of a material the run answers reads of dynamic, and inlines one the engine spells", () => {
-    const { cpp } = compileIrSource(
+test("inlines a view of a material or a scene where the engine spells each of its reads, and keeps one it does not dynamic", (t) => {
+    const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createSolidTexture2D, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
 import type { Material, Texture2D } from "babylon-lite";
 function albedo(engine: Parameters<typeof createSolidTexture2D>[0], mat: Material): Texture2D {
-    const m = mat as { baseColorTexture?: Texture2D; baseColorFactor?: readonly number[]; diffuseColor?: readonly number[] };
+    const m = mat as { baseColorTexture?: Texture2D; diffuseTexture?: Texture2D; baseColorFactor?: readonly number[]; diffuseColor?: readonly number[] };
     if (m.baseColorTexture) return m.baseColorTexture;
+    if (m.diffuseTexture) return m.diffuseTexture;
     const c = m.baseColorFactor ?? m.diffuseColor ?? [0.8, 0.8, 0.8];
     return createSolidTexture2D(engine, c[0] ?? 0.8, c[1] ?? 0.8, c[2] ?? 0.8, 1);
+}
+function tagged(mat: Material): boolean {
+    const m = mat as { baseColorFactor?: readonly number[]; tag?: string };
+    return m.tag !== undefined && m.baseColorFactor !== undefined;
 }
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -7577,6 +7673,7 @@ async function main(): Promise<void> {
     material.diffuseTexture = albedo(engine, material);
     box.material = material;
     addToScene(scene, box);
+    console.log(tagged(material));
     const internals = scene as unknown as { _rebuildHook?: unknown };
     console.log(internals._rebuildHook ? "pending" : "applied");
     await registerScene(scene);
@@ -7586,10 +7683,33 @@ main().catch(console.error);
 `,
         { fileName: "material-view.ts" },
     );
-    // The material's view stays the dynamic local the run answers reads of.
-    assert.match(cpp, /bbl::ir::get\([^;]*"baseColorFactor"/);
+    // A loaded material's albedo reads, each the engine's: its textures
+    // where it holds them, its colours undefined where its props gave none.
+    assert.match(cpp, /bbl::material_texture_present\([^;]*base_color\)/);
+    assert.ok(manifest.features.includes("material:source-texture-read"));
+    assert.match(
+        cpp,
+        /bbl::ir::optional_number_array\(bbl::material_color\([^;]*base_color_factor\)\)/,
+    );
+    // A view also read for a field the engine has not stays the dynamic
+    // local the run answers reads of.
+    assert.match(cpp, /bbl::ir::get\([^;]*"tag"/);
     // The scene's, read only for its native field, is the scene.
     assert.match(cpp, /\w+\.topology_rebuild_pending/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/material-view");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 
 test("clips a scene by a plane and makes a mesh whose optional streams the run settles", (t) => {
@@ -10086,6 +10206,23 @@ test("copies a render target and a geometry task's texture, over a viewport, aft
         /bbl::CopyTaskOptions\{"copy-task", bbl::render_target_texture\(\w+_color\), bbl::swapchain_render_target\(\w+\), bbl::RenderTargetHandle\{\}, false, bbl::NormalizedViewport\{\}\}/,
     );
     assert.ok(manifest.features.includes("renderer:geometry-output"));
+});
+
+test("copies the geometry textures an array holds, each element read as the texture it is", () => {
+    const { cpp } = compileIrSource(
+        geometryTaskProgram(
+            `const tiles = [geometry.geometryNormalizedViewDepthTexture!, color];
+    for (let i = 0; i < tiles.length; ++i)
+        addTask(scene, createCopyToTextureTask({ name: "tile", sourceTexture: tiles[i]!, targetTexture: color, viewport: { x: i / 2, y: 0, width: 0.5, height: 0.25 } }, engine, scene));`,
+        ).replace("createBox,", "createBox, createCopyToTextureTask,"),
+        { fileName: "tiles.ts" },
+    );
+    // An element of a dynamic array may be a texture a task publishes: read
+    // as the value it holds, a render texture either way.
+    assert.match(
+        cpp,
+        /bbl::CopyTaskOptions\{"tile", bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>\(bbl::ir::element\(/,
+    );
 });
 
 test("copies the geometry textures records hold, a loop over each strip of them in a function called per strip, and a branch on the engine's sample count", () => {

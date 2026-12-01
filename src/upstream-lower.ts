@@ -10,6 +10,7 @@ import {
 } from "./pinned-picking-shaders.js";
 import { CppDefinitions, type CppModule } from "./cpp-definitions.js";
 import { renderLoweredSourceUnits } from "./compiler/lowered-source-units.js";
+import { nodeHierarchyFeatures } from "./compiler/output-projection.js";
 import { createHash } from "node:crypto";
 import type { ComposedEsmShadow } from "./pinned-esm-shadow.js";
 import { lowerLocalCubemap } from "./lowering/local-cubemap-lowerer.js";
@@ -1454,7 +1455,7 @@ ${lowerThinInstanceSync(context)}
                     features.includes("animation:managed-groups") ||
                     features.includes("animation:property"),
                 transformNodes: features.includes("mesh:transform-node"),
-                sceneNodeTransforms: features.includes("scene:node-transforms"),
+                sceneNodeTransforms: nodeHierarchyFeatures(features).retained,
                 mirroredMeshes: features.includes("mesh:mirrored"),
                 worldMatrixProviders: features.includes(
                     "mesh:world-matrix-provider",
@@ -2644,7 +2645,7 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
                     ),
                     pinnedSkeletonPalette:
                         options.pinnedSkeletonPalette ?? false,
-                    nodeTransforms: features.includes("scene:node-transforms"),
+                    nodeTransforms: nodeHierarchyFeatures(features).retained,
                     nonTrianglePrimitives: options.nonTrianglePrimitives,
                     gaussianSplats: options.gaussianSplats,
                     compressedImages: options.compressedImages,
