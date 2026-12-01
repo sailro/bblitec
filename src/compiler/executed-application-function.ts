@@ -129,6 +129,12 @@ export interface ExecutedFunctionContext {
      * value instead of evaluating it.
      */
     opaque?(identifier: ts.Identifier): boolean;
+    /**
+     * Whether the run may not write through its arguments: each crosses
+     * deep-frozen, so a write throws in the run's strict code and the run
+     * refuses (a pass over a document the program still holds).
+     */
+    readonly readOnlyArguments?: boolean;
     readonly unreadNumbers?: ReadonlyMap<
         number,
         {
@@ -296,10 +302,15 @@ export function runApplicationFunction(
         "(value, lane, message) => { let owner = value; for (const key of lane.slice(0, -1)) owner = owner[key]; Object.defineProperty(owner, lane[lane.length - 1], { get() { throw new Error(message); }, enumerable: true }); }",
         realm,
     );
+    const freeze: unknown = vm.runInContext(
+        "(function freeze(value) { if (typeof value === 'object' && value !== null) { Object.freeze(value); for (const key of Object.keys(value)) freeze(value[key]); } return value; })",
+        realm,
+    );
     if (
         typeof parse !== "function" ||
         typeof plain !== "function" ||
-        typeof unread !== "function"
+        typeof unread !== "function" ||
+        typeof freeze !== "function"
     ) {
         throw new Error("A generation function realm has no JSON.parse.");
     }
@@ -312,7 +323,9 @@ export function runApplicationFunction(
         value: ExecutedArgument | undefined,
         index: number,
     ): unknown => {
-        const crossed = inRealm(value);
+        const crossed = context.readOnlyArguments
+            ? Reflect.apply(freeze, undefined, [inRealm(value)])
+            : inRealm(value);
         const numbers = context.unreadNumbers?.get(index);
         if (numbers)
             for (const lane of numbers.lanes)

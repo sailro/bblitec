@@ -2585,6 +2585,118 @@ test("refuses a node material's texture a load in a try may leave unset", () => 
     );
 });
 
+/**
+ * A scene whose shared graph module decodes its node-material graph, lists
+ * its texture blocks in a pass over it, returns both, and derives a second
+ * graph from the first (`pass`: the derivation the scene calls); casters of
+ * a generator the page may leave out, morph bounds enabled.
+ */
+const sharedGraphEntry = (pass: string): string => {
+    const directory = resolve("artifacts/ir-engine-shared-graph");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+        join(directory, "graph.ts"),
+        `const GRAPH = "${gzipSync(
+            JSON.stringify({
+                blocks: [
+                    { id: 1, customType: "BABYLON.InputBlock", name: "a" },
+                    {
+                        id: 2,
+                        customType: "BABYLON.TextureBlock",
+                        name: "Albedo texture",
+                        texture: { url: "/textures/albedo.png" },
+                    },
+                ],
+            }),
+        ).toString("base64")}";
+async function decode<T>(encoded: string): Promise<T> {
+    const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return (await new Response(stream).json()) as T;
+}
+export interface TextureInfo { readonly name: string; readonly url: string }
+function textureInfos(json: Record<string, unknown>): TextureInfo[] {
+    const infos: TextureInfo[] = [];
+    for (const b of (json as { blocks?: Array<Record<string, unknown>> }).blocks ?? []) {
+        const tex = b["texture"] as { url?: string } | undefined;
+        if (b["customType"] !== "BABYLON.TextureBlock" || !tex?.url) continue;
+        infos.push({ name: b["name"] as string, url: tex.url });
+    }
+    return infos;
+}
+export function sanitize(name: string): string {
+    return name.replace(/[^A-Za-z0-9_]/g, "_");
+}
+export async function getGraph(): Promise<{ json: Record<string, unknown>; textures: TextureInfo[] }> {
+    const json = await decode<Record<string, unknown>>(GRAPH);
+    return { json, textures: textureInfos(json) };
+}
+export function derive(json: Record<string, unknown>): Record<string, unknown> {
+    const clone = JSON.parse(JSON.stringify(json)) as Record<string, unknown>;
+    clone.derived = true;
+    return clone;
+}
+export function mark(json: Record<string, unknown>): Record<string, unknown> {
+    json.marked = true;
+    return json;
+}
+`,
+    );
+    return `import { addToScene, createArcRotateCamera, createDirectionalLight, createEngine, createPcfDirectionalShadowGenerator, createPlane, createSceneContext, enableMorphTargetShadows, loadTexture2D, parseNodeMaterialFromSnippet, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
+import type { Texture2D } from "babylon-lite";
+import { getGraph, sanitize, derive, mark } from "./graph.js";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const noShadows = new URLSearchParams(location.search).has("noShadows");
+    const light = createDirectionalLight([1, -1, 1], 0.7);
+    addToScene(scene, light);
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    const sg = noShadows ? null : createPcfDirectionalShadowGenerator(engine, light, { mapSize: 512 });
+    if (sg) {
+        enableMorphTargetShadows(sg);
+        setShadowTaskCasterMeshes(sg, [plane]);
+    }
+    light.shadowGenerator = sg ?? undefined;
+    const { json, textures } = await getGraph();
+    const overrides: Record<string, Texture2D> = {};
+    for (const t of textures) overrides[sanitize(t.name)] = await loadTexture2D(engine, t.url, { invertY: false });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${pass}(json), textures: overrides });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+};
+
+test("runs a shared module's passes over a decoded graph at generation, a helper's result built of them", () => {
+    const { cpp, manifest } = compileIrSource(sharedGraphEntry("derive"), {
+        fileName: resolve("artifacts/ir-engine-shared-graph/entry.ts"),
+        publicUrl: pinnedLabPublicUrl(),
+    });
+    assert.doesNotMatch(cpp, /getGraph|textureInfos|derive|sanitize|BABYLON/);
+    assert.equal(cpp.match(/bbl::load_file_texture\(/g)?.length, 1);
+    const [material] = manifest.nodeMaterials ?? [];
+    assert.equal(material?.kind === "literal" && material.graph.derived, true);
+    assert.deepEqual(material?.textureNames, ["Albedo_texture"]);
+    assert.match(cpp, /bbl::enable_morph_target_shadows\(\w+, /);
+    assert.match(cpp, /bbl::set_shadow_task_caster_meshes\(/);
+});
+
+test("refuses a pass at generation that writes the decoded graph it takes", () => {
+    assert.throws(
+        () =>
+            compileIrSource(sharedGraphEntry("mark"), {
+                fileName: resolve("artifacts/ir-engine-shared-graph/entry-mark.ts"),
+                publicUrl: pinnedLabPublicUrl(),
+            }),
+        /mark threw at generation/,
+    );
+});
+
 test("refuses a node material's textures record a store at a key generation does not know fills", () => {
     assert.throws(
         () =>

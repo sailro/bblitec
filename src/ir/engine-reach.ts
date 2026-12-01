@@ -219,6 +219,7 @@ import {
     engineConstantName,
     generationDocument,
     isDecodedDocument,
+    isDocumentPart,
     objectField,
     localInitializer,
     loopIterable,
@@ -230,6 +231,7 @@ import {
     programCallee,
     isFetchedGltfData,
     isGeneratedGltfData,
+    settledNullish,
     settledTest,
     assignedValueRead,
     localCalledFunctions,
@@ -4943,7 +4945,7 @@ function reachOnce(
                     for (const element of literal.elements)
                         if (
                             !element.spread &&
-                            pinnedHandleKind(element.value.type) !== "mesh"
+                            engineHandleKind(element.value.type) !== "mesh"
                         )
                             refuse(
                                 element.value.node,
@@ -8491,6 +8493,28 @@ function reachOnce(
                 }
                 expression(value.operand);
                 return undefined;
+            // A left operand generation settles decides, as the branch of
+            // a conditional does: whether the right one runs, and which
+            // is the value. One the run settles walks out of run order.
+            case "logical": {
+                const leftOnly =
+                    value.operator === "??"
+                        ? settledNullish(value.left, accessorReads) === false
+                        : settledTest(value.left, accessorReads) ===
+                          (value.operator === "||");
+                const rightToo =
+                    value.operator === "??"
+                        ? settledNullish(value.left, accessorReads) === true
+                        : settledTest(value.left, accessorReads) ===
+                          (value.operator === "&&");
+                if (leftOnly) return expression(value.left, awaited);
+                if (rightToo) {
+                    expression(value.left);
+                    return expression(value.right, awaited);
+                }
+                reachUnordered(value);
+                return undefined;
+            }
             // The branch a test generation settles on this path takes (a
             // followed call's argument, `withPathValues`): the other does
             // not run here. A test the run settles walks out of run order.
@@ -9309,7 +9333,9 @@ function reachOnce(
             const reached = each.initializer && expression(each.initializer);
             if (reached) values.set(each.local, reached);
             if (
-                (each.initializer && isDecodedDocument(each.initializer)) ||
+                (each.initializer &&
+                    (isDecodedDocument(each.initializer) ||
+                        isDocumentPart(each.initializer))) ||
                 reached?.kind === "particle-graph" ||
                 reached?.kind === "particle-set" ||
                 reached?.kind === "particle-system" ||
