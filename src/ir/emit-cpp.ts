@@ -65,6 +65,7 @@ import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
     engineCallName,
     generationValue,
+    UNKNOWN_AT_GENERATION,
     isFrameYieldStatement,
     objectFields,
     unview,
@@ -203,6 +204,11 @@ function handleOf(kind: Held): EngineObjectKind | undefined {
     return handle !== undefined && isEngineObjectKind(handle)
         ? handle
         : undefined;
+}
+
+/** The C++ name of a program function, in `bbl_program`. */
+export function functionCppName(fn: IrFunction): string {
+    return `f${fn.id}_${identifier(fn.name)}`;
 }
 
 /** A C++ identifier fragment of a source name. */
@@ -513,7 +519,7 @@ class ProgramEmitter {
             }
         }
         for (const fn of program.functions)
-            this.functionNames.set(fn, `f${fn.id}_${identifier(fn.name)}`);
+            this.functionNames.set(fn, functionCppName(fn));
         for (const statement of program.entry.body.statements)
             if (
                 statement.kind === "declare" &&
@@ -1255,11 +1261,27 @@ class ProgramEmitter {
             read.kind === "property"
                 ? this.engineTypeOf(read.object)
                 : undefined;
+        // A DOM element that may be absent: a read of its property unboxes
+        // it checked, a TypeError for null as JavaScript's.
+        const element = (value: IrExpression): EngineObjectKind | undefined => {
+            const representation = this.storage.representation(value);
+            return representation.kind === "handle" &&
+                representation.handle === "ui-element"
+                ? "ui-element"
+                : undefined;
+        };
         return (
             handleOf(held(this.storage.representation(expression))) ??
             handleOf(held(this.storage.representation(read))) ??
+            element(expression) ??
             engineHandleKind(expression.type) ??
             engineHandleKind(read.type) ??
+            // An element's view: its class list, style or dataset.
+            (owner === "ui-element" &&
+            read.kind === "property" &&
+            ["classList", "style", "dataset"].includes(read.name)
+                ? "ui-element"
+                : undefined) ??
             (owner && read.kind === "property"
                 ? helperHandleRead(owner, read.name, "", "")?.handle
                 : undefined)
@@ -5118,6 +5140,10 @@ class ProgramEmitter {
             string: (operand) => this.stringOf(operand, node),
             number: (operand) => this.numeric(operand, node),
             refuse: (message) => refuse(node, message),
+            realm: () => this.engineProgram?.facts.realm ?? false,
+            markupQuery: () =>
+                this.engineProgram &&
+                this.engine(node, scope).markupQuery(node),
             styleAttribute: () =>
                 this.engineProgram &&
                 this.engine(node, scope).styleAttribute(node),
@@ -5276,11 +5302,19 @@ class ProgramEmitter {
             argument: IrArgument | undefined,
         ): IntrinsicOperand => {
             const closure = argument && unview(argument.value);
+            const known = argument
+                ? generationValue(argument.value)
+                : UNKNOWN_AT_GENERATION;
             return {
                 cpp,
                 held: operand.held,
                 spread: argument?.spread ?? false,
                 constant: argument ? constantOf(argument.value) : undefined,
+                ...(known !== UNKNOWN_AT_GENERATION &&
+                typeof known === "object" &&
+                known !== null
+                    ? { known }
+                    : {}),
                 ...(closure?.kind === "closure"
                     ? { closureParameters: closure.function.parameters.length }
                     : {}),

@@ -6,6 +6,7 @@ import {
 import { KEYED_COLLECTIONS } from "./receiver-methods.js";
 import {
     belongsToEntryEngine,
+    DOM_PLATFORM_HANDLES,
     isEngineScopedHandleKind,
     isRuntimeIdentityHandleKind,
     isWindowHandleKind,
@@ -6762,21 +6763,8 @@ export class DataTypeRegistry {
         if (type.symbol && isUiElementHandleType(type.symbol)) {
             return { kind: "handle", handle: "ui-element" };
         }
-        if (libraryName(type) === "OffscreenCanvas") {
-            return { kind: "handle", handle: "offscreen-canvas" };
-        }
-        if (libraryName(type) === "MutationObserver") {
-            return { kind: "handle", handle: "worker-mutation-observer" };
-        }
-        if (libraryName(type) === "MediaQueryList") {
-            return { kind: "handle", handle: "worker-media-query" };
-        }
-        if (libraryName(type) === "MessagePort") {
-            return { kind: "handle", handle: "message-port" };
-        }
-        if (libraryName(type) === "MessageChannel") {
-            return { kind: "handle", handle: "message-channel" };
-        }
+        const platform = DOM_PLATFORM_HANDLES.get(libraryName(type) ?? "");
+        if (platform) return { kind: "handle", handle: platform };
         if (
             type.symbol &&
             (type.symbol.declarations ?? []).some(ts.isClassLike)

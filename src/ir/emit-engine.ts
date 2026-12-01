@@ -1,5 +1,6 @@
 import type ts from "typescript";
 import type { StoreSpelling, TaskTarget } from "./engine-reach.js";
+import type { UiMarkupElement } from "../compiler/ui-static-markup.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import {
     textDataExtentCpp,
@@ -226,6 +227,8 @@ export interface EngineEmission {
     heldTexture(value: string): string;
     /** The declarations the reach lowered for `setAttribute("style", known)` at `node`; undefined for another call. */
     styleAttribute(node: ts.Node): string | undefined;
+    /** The elements of known markup the query at `node` finds (the reach's); undefined for another call. */
+    markupQuery(node: ts.Node): readonly UiMarkupElement[] | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -446,9 +449,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     handle: "engine",
                 };
             }
-            // A scene presenting into its page's canvas registers through
-            // its default render task.
-            if (options.pageSurface && name === "registerScene" && args[0]) {
+            // A scene presenting into its page's canvas or an additional
+            // surface registers through its default render task.
+            if (
+                (options.pageSurface ||
+                    options.storeSpellings.get(node)?.kind ===
+                        "surface-scene-registration") &&
+                name === "registerScene" &&
+                args[0]
+            ) {
                 options.native.define(
                     SURFACE_SCENE_REGISTRATION.native.name,
                     SURFACE_SCENE_REGISTRATION.native.lower,
@@ -1548,6 +1557,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const spelling = options.storeSpellings.get(node);
             return spelling?.kind === "style-attribute"
                 ? spelling.declarations
+                : undefined;
+        },
+        markupQuery: (node) => {
+            const spelling = options.storeSpellings.get(node);
+            return spelling?.kind === "markup-query"
+                ? spelling.nodes
                 : undefined;
         },
         // A post-process pass's own (the engine reach checks the task is one).

@@ -833,6 +833,10 @@ template <typename T> [[nodiscard]] Value box_engine(T handle) {
         using Id = decltype(handle.value);
         if (T{}.value == std::numeric_limits<Id>::max() && handle.value == T{}.value)
             return Value();
+    } else if constexpr (requires { handle == nullptr; }) {
+        // A platform object a binding holds before its creation (`std::shared_ptr`): none yet.
+        if (handle == nullptr)
+            return Value();
     }
     return Value(EngineObject(std::move(handle)));
 }
@@ -1009,6 +1013,11 @@ namespace detail {
     return js::array_join(values, separator, [](const Value& element) {
         return is_nullish(element) ? std::string() : to_string(element);
     });
+}
+
+/** A nullable DOMString's conversion (`textContent`'s): null and undefined are empty, else ToString. */
+[[nodiscard]] inline std::string nullable_dom_string(const Value& value) {
+    return is_nullish(value) ? std::string() : to_string(value);
 }
 
 /** ToString. */
@@ -1268,6 +1277,67 @@ template <typename Event> struct EventListenerCallback {
 template <typename Event>
 [[nodiscard]] js::Callback<void(const Event&)> event_listener(Value listener) {
     return js::Callback<void(const Event&)>(EventListenerCallback<Event>{std::move(listener)});
+}
+
+/**
+ * A DOM listener that reads its event: the program's function, called with
+ * the event as `convert` makes it the value the function takes.
+ */
+template <typename Event, typename Convert> struct EventReadingListener {
+    Value function;
+    Convert convert;
+    void operator()(Event& event) const {
+        static_cast<void>(call(function, Value(), Array<Value>{convert(event)}));
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
+};
+
+namespace detail {
+[[nodiscard]] inline Value from_json(const js::JsonValue& json);
+} // namespace detail
+
+/** A custom event (`CustomEvent`) as the program reads it: its type and its detail. */
+template <typename Event> [[nodiscard]] Value custom_event_value(const Event& event) {
+    static const Shape& shape = Shape::literal({"type", "detail"});
+    return make_object(shape, {Value(event.dom->type), detail::from_json(event.detail())});
+}
+
+/** `listener` as a custom event's callback, called with the event (`custom_event_value`). */
+template <typename Event>
+[[nodiscard]] js::Callback<void(const Event&)> custom_event_listener(Value listener) {
+    const auto convert = [](const Event& event) { return custom_event_value(event); };
+    return js::Callback<void(const Event&)>(
+        EventReadingListener<const Event, decltype(convert)>{std::move(listener), convert});
+}
+
+/**
+ * A window error (`ErrorEvent`) or rejection (`PromiseRejectionEvent`) as
+ * the program reads it: its type, and an Error of its message as its error
+ * (with the message and an unknown location) or as its reason.
+ */
+template <typename Event>
+[[nodiscard]] Value application_error_value(const Event& event, bool rejection) {
+    if (rejection) {
+        static const Shape& shape = Shape::literal({"type", "reason"});
+        return make_object(shape, {Value(std::string("unhandledrejection")),
+                                   make_error("Error", event.message)});
+    }
+    static const Shape& shape =
+        Shape::literal({"type", "message", "error", "filename", "lineno", "colno"});
+    return make_object(shape, {Value(std::string("error")), Value(event.message),
+                               make_error("Error", event.message), Value(std::string()),
+                               Value(0.0), Value(0.0)});
+}
+
+/** `listener` as the window's error or rejection callback, called with the event (`application_error_value`). */
+template <typename Event>
+[[nodiscard]] js::Callback<void(Event&)> application_error_listener(Value listener,
+                                                                    bool rejection) {
+    const auto convert = [rejection](const Event& event) {
+        return application_error_value(event, rejection);
+    };
+    return js::Callback<void(Event&)>(
+        EventReadingListener<Event, decltype(convert)>{std::move(listener), convert});
 }
 
 /** A DOM listener's identity, its function's: a second addition of it is a duplicate. */

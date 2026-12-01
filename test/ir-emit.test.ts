@@ -334,6 +334,7 @@ class IrBuilder {
         return {
             entry: this.entry,
             modules: [],
+            startup: [],
             functions: this.functions,
             classes: this.classes,
             layouts: this.layouts,

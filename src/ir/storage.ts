@@ -27,7 +27,10 @@ import {
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
 import type { HandleKind } from "../compiler/data-types/model.js";
-import { isHandleKind } from "../compiler/data-types/handles.js";
+import {
+    DOM_PLATFORM_HANDLES,
+    isHandleKind,
+} from "../compiler/data-types/handles.js";
 import { engineOperation } from "../engine-operations.js";
 import { engineCallName, unview } from "./engine.js";
 import {
@@ -1074,14 +1077,17 @@ export function representationOf(
 }
 
 /**
- * The native handle a value of a type is: an engine object's, or a DOM
- * node's retained UI element (`isUiElementHandleType`). An element's
- * class list, style declaration and dataset are its element's handle too:
- * their operations take the element.
+ * The native handle a value of a type is: an engine object's, a DOM
+ * platform object's (`DOM_PLATFORM_HANDLES`), or a DOM node's retained UI
+ * element (`isUiElementHandleType`). An element's class list, style
+ * declaration and dataset are its element's handle too: their operations
+ * take the element.
  */
 function nativeHandleKind(type: ts.Type): HandleKind | undefined {
     const engine = engineHandleKind(type);
     if (engine || !type.symbol) return engine;
+    const platform = DOM_PLATFORM_HANDLES.get(libraryName(type.symbol) ?? "");
+    if (platform) return platform;
     return isUiElementHandleType(type.symbol) ||
         (declaredInDomLibrary(type.symbol) &&
             ["DOMTokenList", "CSSStyleDeclaration", "DOMStringMap"].includes(
