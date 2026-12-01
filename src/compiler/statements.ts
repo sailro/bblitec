@@ -49,6 +49,7 @@ import {
 } from "./host-globals.js";
 import {
     meshTransformSetCpp,
+    nodeTransformSetCpp,
     sceneNodeTransformDescriptor,
     type SceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
@@ -5538,23 +5539,21 @@ export class StatementLowerer {
                           "scene_node_transform_target",
                       ).cpp
                     : target.cpp;
-            const vector = `${transform.cppType}{${this.setCallComponents(
-                context,
-                call,
-                transform.components.length,
-                `${transform.sourceProperty}.set`,
-                transform.precision,
-            ).join(", ")}}`;
             context.emit({
                 kind: "expression",
-                code:
-                    `bbl::${
-                        target.kind === "scene-node"
-                            ? transform.sceneNodeSetter
-                            : transform.transformNodeSetter
-                    }(` +
-                    `${context.requireEngine(target, call)}, ` +
-                    `${targetCpp}, ${vector});`,
+                code: nodeTransformSetCpp(
+                    transform,
+                    target.kind,
+                    context.requireEngine(target, call),
+                    targetCpp,
+                    this.setCallComponents(
+                        context,
+                        call,
+                        transform.components.length,
+                        `${transform.sourceProperty}.set`,
+                        transform.precision,
+                    ),
+                ),
             });
             return true;
         }
@@ -5722,8 +5721,10 @@ export class StatementLowerer {
         // holds the list (`CHILD_PUSH`): a transform node pushed under a
         // mesh names a record this port does not have.
         if (
-            (child.kind !== "mesh" && child.kind !== "transform-node") ||
-            !CHILD_PUSH.takes(node.kind).includes(child.kind)
+            (child.kind !== "mesh" &&
+                child.kind !== "transform-node" &&
+                child.kind !== "scene-node") ||
+            !CHILD_PUSH.accepts(node.kind, child.kind)
         )
             context.fail(
                 argumentAt(call, 0),
@@ -5739,6 +5740,7 @@ export class StatementLowerer {
                 node.kind,
                 node.cpp,
                 child.cpp,
+                child.kind,
             ),
         });
         return true;

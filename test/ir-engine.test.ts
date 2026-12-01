@@ -3309,6 +3309,90 @@ await startEngine(engine);
     assert.match(cpp, /bbl::set_mesh_material\(/);
 });
 
+test("rotates a scene's environment, refused with a visible textured skybox either side of it", () => {
+    const source = (
+        load: string,
+        after: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, loadEnvironment, registerScene, setEnvironmentRotation, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${load}
+    setEnvironmentRotation(scene, 1.9);
+    ${after}
+    addToScene(scene, createBox(engine, 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source(
+            'await loadEnvironment(scene, "https://example.com/studio.env", { skipSkybox: true, skipGround: true });',
+            "",
+        ),
+        { fileName: "environment-rotation.ts" },
+    );
+    assert.match(cpp, /\.environment\.rotation_y = 1\.9f?/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    'await loadEnvironment(scene, "https://example.com/studio.env", { skyboxUrl: "https://example.com/studio.env", skipGround: true });',
+                    "",
+                ),
+                { fileName: "rotation-after-skybox.ts" },
+            ),
+        /setEnvironmentRotation is currently lowered without a textured environment skybox/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "",
+                    'await loadEnvironment(scene, "https://example.com/studio.env", { skyboxUrl: "https://example.com/studio.env", skipGround: true });',
+                ),
+                { fileName: "skybox-after-rotation.ts" },
+            ),
+        /Loading a visible environment skybox after setEnvironmentRotation/,
+    );
+});
+
+test("clones a scene node whichever node it is at run time, its lanes set whole", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, createTransformNode, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const holder = createTransformNode("holder", 0, 1, 0, 0, 0, 0, 1, 1, 1, 1);
+const meshes: Mesh[] = [createBox(engine, 1), createSphere(engine)];
+for (const mesh of meshes) {
+    addToScene(scene, mesh);
+    const clone = cloneTransformNode(mesh) as Mesh;
+    clone.position.set(2, 0, 0);
+    clone.scaling.set(0.5, 0.5, 0.5);
+    clone.parent = holder;
+    holder.children.push(clone);
+    addToScene(scene, clone);
+}
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "clone-scene-node.ts" },
+    );
+    assert.match(cpp, /bbl::clone_scene_node\(/);
+    assert.match(cpp, /bbl::set_scene_node_position\(/);
+    assert.match(cpp, /bbl::set_scene_node_scaling\(/);
+    // The clone, a scene node only the run knows the kind of, hangs under
+    // the holder and joins its children as the node it is.
+    assert.match(cpp, /bbl::set_scene_node_parent\(/);
+    assert.match(cpp, /std::visit\(\[&\]\(const auto& pushed\) \{[^\n]*bbl::push_transform_node_child\(/);
+    assert.ok(manifest.features.includes("mesh:clone"));
+    assert.ok(manifest.features.includes("scene:node-transforms"));
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,
@@ -5873,6 +5957,44 @@ main().catch(console.error);
         /bbl::upstream::set_physics_body_motion_type\(\w+, .+, static_cast<bbl::upstream::PhysicsMotionType>\(/,
     ])
         assert.match(cpp, pattern);
+});
+
+test("binds a physics mesh shape and a body to a transform node typed as any scene node", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createSceneContext, createTransformNode, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyShape, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const flip = createTransformNode("flip", 0, 0, 0, 0, 0, 0, 1, -1, 1, 1);
+    box.parent = flip;
+    flip.children.push(box);
+    const shape = createPhysicsShape(world, { type: PhysicsShapeType.MESH, mesh: flip, includeChildMeshes: true });
+    const body = createPhysicsBody(world, flip, PhysicsMotionType.STATIC);
+    setPhysicsBodyShape(world, body, shape);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "havok-node-mesh.ts" },
+    );
+    // \`createTransformNode\` returns a SceneNode: the node's kind is the
+    // operation's result, as emission holds it.
+    assert.match(
+        cpp,
+        /bbl::upstream::create_physics_mesh_shape\(\w+, bbl::upstream::PhysicsShapeType::MESH, bbl::upstream::physics_node\(\w+\), true\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::create_physics_body\(\w+, bbl::upstream::physics_node\(\w+\), static_cast<bbl::upstream::PhysicsMotionType>\(/,
+    );
 });
 
 test("reaches createEngine's sample count, pixel ratio cap and required limits through the entry compiler's rules", () => {

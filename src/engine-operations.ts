@@ -602,6 +602,18 @@ export const PARENT_STORE = {
         parent?.kind === "light"
             ? `bbl::set_mesh_light_parent(${engine}, ${childCpp}, ${parent.cpp});`
             : `bbl::${child === "mesh" ? "set_mesh_transform_parent" : "set_transform_node_parent"}(${engine}, ${childCpp}, ${parent?.cpp ?? `${engineObjectCppType("transform-node")}{}`});`,
+    /**
+     * `child.parent = node` where either side is read as the SceneNode
+     * union (a clone, an imported root): the union's own write, which
+     * links a node to the parent it hangs under (`set_scene_node_parent`),
+     * a scene node natively on both sides.
+     */
+    union: {
+        features: ["scene:node-transforms"] as readonly Feature[],
+        refusal: "A SceneNode's parent is a scene node natively.",
+        cpp: (engine: string, childCpp: string, parentCpp: string): string =>
+            `bbl::set_scene_node_parent(${engine}, bbl::SceneNodeHandle(${childCpp}), bbl::SceneNodeHandle(${parentCpp}));`,
+    },
 } as const;
 
 /**
@@ -610,14 +622,20 @@ export const PARENT_STORE = {
  * list (the pin's `parent` store leaves `children` alone). A mesh's list
  * (`MeshRecord::children`, which the visibility cascade walks) takes
  * meshes; a transform node's, the pin's mixed list, meshes and transform
- * nodes.
+ * nodes. A scene node only the run knows the kind of (a clone,
+ * `clone_scene_node`'s) is pushed as the one it is, checked at run time.
  */
 export const CHILD_PUSH = {
     /** The child kinds a node of `node`'s kind takes. */
     takes: (
         node: "mesh" | "transform-node",
-    ): readonly ("mesh" | "transform-node")[] =>
-        node === "mesh" ? ["mesh"] : ["mesh", "transform-node"],
+    ): readonly ("mesh" | "transform-node" | "scene-node")[] =>
+        node === "mesh"
+            ? ["mesh", "scene-node"]
+            : ["mesh", "transform-node", "scene-node"],
+    /** Whether a node of `node`'s kind takes a child of `child`'s. */
+    accepts: (node: "mesh" | "transform-node", child: string | undefined) =>
+        CHILD_PUSH.takes(node).some((kind) => kind === child),
     /** The features a push onto a node of `node`'s kind reaches. */
     features: (node: "mesh" | "transform-node"): readonly Feature[] =>
         node === "mesh" ? ["mesh:parenting"] : [],
@@ -628,8 +646,17 @@ export const CHILD_PUSH = {
         node: "mesh" | "transform-node",
         nodeCpp: string,
         childCpp: string,
-    ): string =>
-        `bbl::${node === "mesh" ? "push_mesh_child" : "push_transform_node_child"}(${engine}, ${nodeCpp}, ${childCpp});`,
+        child: "mesh" | "transform-node" | "scene-node",
+    ): string => {
+        const push = node === "mesh" ? "push_mesh_child" : "push_transform_node_child";
+        if (child !== "scene-node")
+            return `bbl::${push}(${engine}, ${nodeCpp}, ${childCpp});`;
+        // A mesh's list takes a mesh; a transform node's, a mesh or a
+        // transform node: another alternative throws.
+        return node === "mesh"
+            ? `bbl::push_mesh_child(${engine}, ${nodeCpp}, std::get<bbl::MeshHandle>(${childCpp}));`
+            : `std::visit([&](const auto& pushed) { if constexpr (std::is_same_v<std::decay_t<decltype(pushed)>, bbl::AssetHandle>) throw std::runtime_error("A transform node's children take meshes and transform nodes."); else bbl::push_transform_node_child(${engine}, ${nodeCpp}, pushed); }, ${childCpp});`;
+    },
 } as const;
 
 /**
@@ -3465,6 +3492,20 @@ export function physicsCollisionInfoValueCpp(info: string): string {
     );
 }
 
+/**
+ * `setEnvironmentRotation` and a visible textured environment skybox:
+ * native rotates no such skybox, so each refuses where the other came
+ * first in run order. Both pipelines read these.
+ */
+export const ENVIRONMENT_ROTATION = {
+    texturedSkyboxRefusal:
+        "setEnvironmentRotation is currently lowered without a textured environment skybox; rotating one requires native skybox rotation support.",
+    laterSkyboxRefusal:
+        "Loading a visible environment skybox after setEnvironmentRotation requires native skybox rotation support.",
+    laterHdrSkyboxRefusal:
+        "Loading a visible HDR environment skybox after setEnvironmentRotation requires native skybox rotation support.",
+} as const;
+
 /** The engine operations by pinned export name (`createSphere`). */
 export const ENGINE_OPERATIONS = operations({
     /**
@@ -5639,6 +5680,34 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /** Its features and the options struct are `environmentLoad`'s. */
+    /**
+     * src/scene/transform-node.ts's deep clone of a scene node, whichever
+     * node it is at run time (a mesh, a transform node, an imported root):
+     * `clone_scene_node` routes it as the pin's `"_gpu" in src` arm does,
+     * as the entry compiler spells a node it holds at run time.
+     */
+    cloneTransformNode: {
+        features: ["mesh:clone", "scene:node-transforms"],
+        parameters: [handle("scene-node")],
+        required: 1,
+        spell: (engine, [node]) => `bbl::clone_scene_node(${engine}, ${node})`,
+        result: "scene-node",
+        synchronous: true,
+    },
+    /**
+     * src/scene/set-environment-rotation.ts's Y rotation, which native
+     * carries in its scene's EnvironmentState: the shared scene block and
+     * the composed IBL shader consume it (`ENVIRONMENT_ROTATION`).
+     */
+    setEnvironmentRotation: {
+        ordered: true,
+        features: [],
+        parameters: [handle("scene"), { kind: "number", precision: "float" }],
+        required: 2,
+        spell: (_engine, [scene, angle]) =>
+            `${scene}.environment.rotation_y = ${angle}`,
+        synchronous: true,
+    },
     loadEnvironment: {
         features: [],
         parameters: [
