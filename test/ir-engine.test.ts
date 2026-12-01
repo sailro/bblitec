@@ -3093,6 +3093,33 @@ main().catch(console.error);
     );
 });
 
+test("clones a scene node whichever node it is at run time, its lanes set whole", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const meshes: Mesh[] = [createBox(engine, 1), createSphere(engine)];
+for (const mesh of meshes) {
+    addToScene(scene, mesh);
+    const clone = cloneTransformNode(mesh);
+    clone.position.set(2, 0, 0);
+    clone.scaling.set(0.5, 0.5, 0.5);
+    addToScene(scene, clone);
+}
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "clone-scene-node.ts" },
+    );
+    assert.match(cpp, /bbl::clone_scene_node\(/);
+    assert.match(cpp, /bbl::set_scene_node_position\(/);
+    assert.match(cpp, /bbl::set_scene_node_scaling\(/);
+    assert.ok(manifest.features.includes("mesh:clone"));
+    assert.ok(manifest.features.includes("scene:node-transforms"));
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,

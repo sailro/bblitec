@@ -67,6 +67,7 @@ import {
     sceneNodeVectorCpp,
     SPLAT_TRANSFORM_LANES,
     meshTransformSetCpp,
+    nodeTransformSetCpp,
     sceneNodeTransformDescriptor,
     sceneNodeComponentCpp,
 } from "../scene-node-transform-descriptor.js";
@@ -1612,6 +1613,23 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         .join(" ")} }`,
                 ];
             }
+            if (
+                (object.handle === "scene-node" ||
+                    object.handle === "transform-node") &&
+                transform
+            )
+                return [
+                    nodeTransformSetCpp(
+                        transform,
+                        object.handle,
+                        options.engine,
+                        object.cpp,
+                        components(
+                            transform.components.length,
+                            transform.precision,
+                        ),
+                    ),
+                ];
             if (object.handle === "mesh" && transform)
                 return meshTransformSetCpp(
                     transform,

@@ -6738,6 +6738,16 @@ export function engineReach(
             engineHandleKind(value.callee.receiver.type) === "splat-mesh"
         )
             reachFeature(SPLAT_DATA_UPDATE.feature, value.node);
+        // A scene node's lane set whole (\`nodeTransformSetCpp\`).
+        else if (
+            value.kind === "call" &&
+            value.callee.kind === "method" &&
+            value.callee.name === "set" &&
+            value.callee.receiver.kind === "property" &&
+            sceneNodeTransformDescriptor(value.callee.receiver.name) &&
+            engineHandleKind(value.callee.receiver.object.type) === "scene-node"
+        )
+            reachFeature("scene:node-transforms", value.node);
         // A VatHandle's per-instance params (its receiver may be null).
         else if (
             value.kind === "call" &&

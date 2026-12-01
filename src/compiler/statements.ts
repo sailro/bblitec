@@ -48,6 +48,7 @@ import {
 } from "./host-globals.js";
 import {
     meshTransformSetCpp,
+    nodeTransformSetCpp,
     sceneNodeTransformDescriptor,
     type SceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
@@ -5537,23 +5538,21 @@ export class StatementLowerer {
                           "scene_node_transform_target",
                       ).cpp
                     : target.cpp;
-            const vector = `${transform.cppType}{${this.setCallComponents(
-                context,
-                call,
-                transform.components.length,
-                `${transform.sourceProperty}.set`,
-                transform.precision,
-            ).join(", ")}}`;
             context.emit({
                 kind: "expression",
-                code:
-                    `bbl::${
-                        target.kind === "scene-node"
-                            ? transform.sceneNodeSetter
-                            : transform.transformNodeSetter
-                    }(` +
-                    `${context.requireEngine(target, call)}, ` +
-                    `${targetCpp}, ${vector});`,
+                code: nodeTransformSetCpp(
+                    transform,
+                    target.kind,
+                    context.requireEngine(target, call),
+                    targetCpp,
+                    this.setCallComponents(
+                        context,
+                        call,
+                        transform.components.length,
+                        `${transform.sourceProperty}.set`,
+                        transform.precision,
+                    ),
+                ),
             });
             return true;
         }

@@ -139,6 +139,26 @@ export function sceneNodeComponentCpp(
 }
 
 /**
+ * `node.<lane>.set(...)` on a transform node, or a scene node held at run
+ * time: the node's generated setter over the lane's vector, which moves
+ * the field and marks its local matrix dirty (upstream a TransformNode is
+ * a SceneNode, its lanes the observables a mesh's are).
+ */
+export function nodeTransformSetCpp(
+    transform: SceneNodeTransformDescriptor,
+    kind: "transform-node" | "scene-node",
+    engine: string,
+    node: string,
+    components: readonly string[],
+): string {
+    const setter =
+        kind === "scene-node"
+            ? transform.sceneNodeSetter
+            : transform.transformNodeSetter;
+    return `bbl::${setter}(${engine}, ${node}, ${transform.cppType}{${components.join(", ")}});`;
+}
+
+/**
  * `mesh.<lane>.set(...)`: the native statements writing a mesh's lane,
  * its components spelled at the lane's precision. A lane with a mesh
  * setter goes through it; another is a record store and the world-matrix

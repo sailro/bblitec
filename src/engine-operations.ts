@@ -5604,6 +5604,20 @@ export const ENGINE_OPERATIONS = operations({
     },
     /** Its features and the options struct are `environmentLoad`'s. */
     /**
+     * src/scene/transform-node.ts's deep clone of a scene node, whichever
+     * node it is at run time (a mesh, a transform node, an imported root):
+     * `clone_scene_node` routes it as the pin's `"_gpu" in src` arm does,
+     * as the entry compiler spells a node it holds at run time.
+     */
+    cloneTransformNode: {
+        features: ["mesh:clone", "scene:node-transforms"],
+        parameters: [handle("scene-node")],
+        required: 1,
+        spell: (engine, [node]) => `bbl::clone_scene_node(${engine}, ${node})`,
+        result: "scene-node",
+        synchronous: true,
+    },
+    /**
      * src/scene/set-environment-rotation.ts's Y rotation, which native
      * carries in its scene's EnvironmentState: the shared scene block and
      * the composed IBL shader consume it (`ENVIRONMENT_ROTATION`).
