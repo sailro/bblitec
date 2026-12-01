@@ -3552,6 +3552,69 @@ main().catch(console.error);
         /Text pipeline\/order changes require definite initialization before text attachment/,
     );
 });
+test("stores the scene camera where its value is read and sets a text renderable's transform records", () => {
+    const { cpp } = compileIrSource(
+        `import { addTextRenderableToScene, attachControl, createArcRotateCamera, createDefaultTextData, createEngine, createSceneContext, createTextRenderable, loadFont, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = (scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 }));
+    attachControl(camera, canvas, scene);
+    const font = await loadFont("/fonts/Roboto-Regular.ttf");
+    const data = createDefaultTextData(font, 64, "Hi", [1, 1, 1, 1]);
+    const text = createTextRenderable(data, { opacity: 1 });
+    const scale = 0.01;
+    text.position.set(-data.width * scale * 0.5, 0, 0);
+    text.scaling.set(scale, scale, scale);
+    addTextRenderableToScene(scene, text);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "text-transform.ts",
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    assert.match(
+        cpp,
+        /bbl::CameraHandle \w+_camera = \[&\]\(\) \{ auto (\w+) = bbl::create_arc_rotate_camera\([^;]*; \w+_scene\.camera = \1; return \1; \}\(\);/,
+    );
+    assert.match(
+        cpp,
+        /\{ const double text_argument_0 = [^;]*->width[^;]*; const double text_argument_1 = 0\.0; const double text_argument_2 = 0\.0; bbl::observable_vec3_set\(\(\w+_text\)->position, text_argument_0, text_argument_1, text_argument_2\); \}/,
+    );
+    assert.match(
+        cpp,
+        /bbl::observable_vec3_set\(\(\w+_text\)->scaling, text_argument_0, text_argument_1, text_argument_2\);/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const fov = (camera.fov = 0.8);
+    console.log(fov);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+                { fileName: "camera-fov-value.ts" },
+            ),
+        /A store on an engine object read as a value is spelled only for an engine object value/,
+    );
+});
 test("loads a splat cloud with the shader fragments generation splices, its position a float store", () => {
     const source = (
         fragments: string,

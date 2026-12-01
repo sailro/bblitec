@@ -1,6 +1,11 @@
 import type ts from "typescript";
 import type { StoreSpelling, TaskTarget } from "./engine-reach.js";
-import { textDataExtentCpp } from "../compiler/text-surface.js";
+import {
+    textDataExtentCpp,
+    textRenderableTransform,
+    textTransformArity,
+    textTransformSetCpp,
+} from "../compiler/text-surface.js";
 import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineObjectCppType,
@@ -1159,6 +1164,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         `bbl::Vec3{${components(3, "float").join(", ")}}`,
                     ),
                 ];
+            // A text renderable's transform record, through its pinned
+            // setter, as the entry compiler's; the arguments run first.
+            const textTransform =
+                object.handle === "text-renderable"
+                    ? textRenderableTransform(vector)
+                    : undefined;
+            if (textTransform) {
+                const lanes = components(
+                    textTransformArity(textTransform),
+                    "double",
+                );
+                const bound = lanes.map((_, index) => `text_argument_${index}`);
+                return [
+                    `{ ${lanes.map((lane, index) => `const double ${bound[index]!} = ${lane};`).join(" ")} ${textTransformSetCpp(object.cpp, textTransform, bound)}; }`,
+                ];
+            }
             return refuse(
                 node,
                 `${vector}.set on a ${object.handle ?? "value"} is not spelled yet.`,

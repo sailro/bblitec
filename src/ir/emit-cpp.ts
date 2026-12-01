@@ -1246,6 +1246,50 @@ class ProgramEmitter {
         );
     }
 
+    /**
+     * `object.name = <engine object>` whose value is read
+     * (`const camera = (scene.camera = createArcRotateCamera(...))`): the
+     * value bound once, stored through the engine spelling, and yielded;
+     * undefined for another assignment.
+     */
+    private engineHandleStore(
+        expression: IrExpression & { kind: "assign" },
+        kind: Held,
+        scope: Scope,
+    ): Spelled | undefined {
+        const target = expression.target;
+        if (
+            expression.operator !== undefined ||
+            target.kind !== "property" ||
+            !this.engineTypeOf(target.object)
+        )
+            return undefined;
+        const node = expression.node;
+        if (hasEffects(target.object, this.accessorsDefined))
+            refuseEngine(
+                node,
+                "A store on an engine object whose receiver runs code, read as a value, is not spelled yet.",
+            );
+        const value = this.engineOperand(expression.value, scope);
+        if (!value.handle)
+            refuseEngine(
+                node,
+                "A store on an engine object read as a value is spelled only for an engine object value.",
+            );
+        const stored = this.temporary();
+        const write = this.engine(node, scope).write(
+            this.engineOperand(target.object, scope),
+            target.name,
+            { ...value, cpp: stored },
+            node,
+            undefined,
+        );
+        return {
+            cpp: `[&]() { auto ${stored} = ${value.cpp}; ${write} return ${this.convert(stored, `handle:${value.handle}`, kind, node)}; }()`,
+            held: kind,
+        };
+    }
+
     /** `object.<vector>.<component>` read on a handle-held object, held as storage holds it; undefined for another read. */
     private engineVectorComponentRead(
         expression: IrExpression & { kind: "property" },
@@ -3213,6 +3257,8 @@ class ProgramEmitter {
     ): Spelled {
         const node = expression.node;
         const operator = expression.operator;
+        const handleStore = this.engineHandleStore(expression, kind, scope);
+        if (handleStore) return handleStore;
         const place = this.place(expression.target, scope, node);
         const store = (value: Spelled): string =>
             `${place.write(this.convert(value.cpp, value.held, place.held, node))} return ${this.convert(value.cpp, value.held, kind, node)};`;
