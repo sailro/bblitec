@@ -26,6 +26,8 @@ import { EvaluationOrder } from "../compiler/evaluation-order.js";
 import { ClassHierarchy } from "../compiler/class-members.js";
 import { engineBodies } from "../compiler/engine-bodies.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
+import type { HostPage, ResolvedCompileOptions } from "../compiler/types.js";
+import { hostUiTags } from "../compiler/host-ui.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import {
@@ -226,8 +228,10 @@ export function engineStage(
             ...eraseSurfaceCanvases(program, surfaces),
         ],
         primaryCanvasIds: realm
-            ? implicitEngineCanvasIds(canvas, new Set(), (message) =>
-                  refuse(canvas.sourceFile, message),
+            ? implicitEngineCanvasIds(
+                  canvas,
+                  hostUiTags(canvas.options.hostPage?.hostUi),
+                  (message) => refuse(canvas.sourceFile, message),
               )
             : [],
         canvasReadyGate: realm && writesCanvasReady(program, canvases),
@@ -236,6 +240,10 @@ export function engineStage(
         realmCanvases: realm ? canvases : new Set(),
     };
 }
+
+/** The options an IR compile resolves: its entry's (`entryOptions`), and its host page. */
+export type IrEntryOptions = EntryOptions &
+    Pick<ResolvedCompileOptions, "hostPage">;
 
 /** A value generation knows: a constant, or an array or object literal of known values. */
 export type GenerationValue =
@@ -2677,7 +2685,7 @@ export function irReactionOrderContext(
     program: ts.Program,
     checker: ts.TypeChecker,
     sourceFile: ts.SourceFile,
-    options: EntryOptions,
+    options: IrEntryOptions,
 ): ReactionOrderContext {
     return {
         checker,
@@ -2697,12 +2705,13 @@ export function irReactionOrderContext(
 
 /**
  * What the engine canvas ids read of an IR program (`engineCanvasIds`):
- * its files and their symbols; the IR pipeline takes no host page.
+ * its files and their symbols, and its host page.
  */
 export function irPrimaryCanvasContext(
     program: ts.Program,
     checker: ts.TypeChecker,
     sourceFile: ts.SourceFile,
+    hostPage?: HostPage,
 ): PrimaryCanvasContext {
     return {
         checker,
@@ -2710,7 +2719,7 @@ export function irPrimaryCanvasContext(
         sourceFiles: () => program.getSourceFiles(),
         symbols: new CompilerSymbols(checker),
         unwrap: unwrapExpression,
-        options: {},
+        options: hostPage ? { hostPage } : {},
     };
 }
 

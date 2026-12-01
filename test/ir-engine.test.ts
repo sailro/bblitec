@@ -26,6 +26,7 @@ import { printProgram } from "../src/ir/print.js";
 import { representationOf } from "../src/ir/storage.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { pinnedLabPublicUrl } from "../src/pinned-lab-public.js";
+import { hostUiOptions } from "./host-page-fixture.js";
 
 /** Scene 2 of the registry (Directional Light Sphere), as the lab writes it. */
 const scene2 = `import {
@@ -315,6 +316,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         taskTextures: new Map(),
         taskTargets: new Map(),
         engineCreation: {},
+        pageSurface: false,
         engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
@@ -1681,6 +1683,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         taskTextures: new Map(),
         taskTargets: new Map(),
         engineCreation: {},
+        pageSurface: false,
         engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
@@ -5474,5 +5477,105 @@ test("refuses a geometry task's texture it was not asked for, its depth sampled 
                 { fileName: "geometry.ts" },
             ),
         /The engine property geometryDepthTexture of a task is not spelled yet\./,
+    );
+});
+
+test("makes a host page's markup on the engine once it is created and presents into the page's canvas", () => {
+    const page = (source: string) =>
+        compileIrSource(
+            `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function run(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+${source}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void run();
+`,
+            hostUiOptions(
+                {
+                    styleSheets: [
+                        { text: "canvas { width: 640px; height: 360px; }", line: 3 },
+                    ],
+                    htmlAttributes: { lang: "en" },
+                    elements: [
+                        {
+                            tag: "div",
+                            attributes: { id: "frame" },
+                            children: [
+                                { tag: "canvas", attributes: { id: "renderCanvas" } },
+                            ],
+                        },
+                    ],
+                },
+                { fileName: "page.ts" },
+            ),
+        );
+    const { cpp, manifest } = page("");
+    const lines = cpp.split("\n").map((line) => line.trim());
+    const created = lines.findIndex((line) =>
+        line.includes("stored_engine = bbl::StoredEngine("),
+    );
+    const expected = [
+        'const auto host_ui_style_1 = bbl::ui_create_element((*stored_engine), "style");',
+        'bbl::ui_set_attribute((*stored_engine), bbl::ui_document_root((*stored_engine), bbl::UiDocumentPart::Html), "lang", "en");',
+        'const auto host_ui_element_2 = bbl::ui_create_element((*stored_engine), "div");',
+        'const auto host_ui_element_3 = bbl::ui_create_element((*stored_engine), "canvas");',
+        "bbl::ui_append_child((*stored_engine), host_ui_element_2, host_ui_element_3);",
+        "bbl::ui_append_to_root((*stored_engine), host_ui_element_2);",
+        'const auto host_ui_surface = bbl::ui_get_element_by_id((*stored_engine), "renderCanvas");',
+        "(*stored_engine).surface_canvas = host_ui_surface;",
+        "bbl::handle_at((*stored_engine).ui_elements, host_ui_surface).client_rect_requested = true;",
+    ];
+    let at = created;
+    for (const line of expected) {
+        const found = lines.indexOf(line, at + 1);
+        assert.ok(found > at, `missing in order after line ${at}:\n${line}\nin:\n${cpp}`);
+        at = found;
+    }
+    // The scene presents into the canvas through its default render task.
+    assert.ok(
+        lines.some((line) =>
+            line.includes(
+                "bbl_ensure_default_render_task(default_scene); bbl::register_scene(default_scene);",
+            ),
+        ),
+        cpp,
+    );
+    for (const feature of [
+        "ui:rml",
+        "renderer:surface",
+        "frame-graph:resources",
+        "frame-graph:target-disposal",
+        "renderer:geometry-output",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+    // The canvas's size is its element's, which the IR does not read yet.
+    assert.throws(
+        () => page("    const width = canvas.width;\n    console.log(width);"),
+        /The width of a host page canvas that is the engine's surface is not spelled yet\./,
+    );
+});
+
+test("refuses a host page's startup scripts", () => {
+    const options = hostUiOptions({ elements: [] }, { fileName: "page.ts" });
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+await startEngine(engine);
+`,
+                {
+                    ...options,
+                    hostPage: {
+                        ...options.hostPage!,
+                        startup: [{ fileName: "start.js", source: "void 0;" }],
+                    },
+                },
+            ),
+        /A host page's loader module or startup scripts are not lowered by the IR pipeline yet\./,
     );
 });

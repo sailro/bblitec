@@ -101,6 +101,7 @@ import {
     type PreparedCall,
     type PreparedSpelling,
     type SpelledField,
+    SURFACE_SCENE_REGISTRATION,
 } from "../engine-operations.js";
 import {
     callbackFunction,
@@ -355,6 +356,8 @@ export interface EngineEmissionOptions {
     readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
     readonly engineCreation: EngineCreationOptions;
+    /** Whether the engine's surface is a canvas element of its host page (`EngineReach.pageSurface`). */
+    readonly pageSurface: boolean;
     /** The engine's sample count (`knownEngineSampleCount`), which `engine.msaaSamples` reads. */
     readonly engineSamples: 1 | 4 | undefined;
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
@@ -410,6 +413,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     )}; ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
                     handle: "engine",
                 };
+            }
+            // A scene presenting into its page's canvas registers through
+            // its default render task.
+            if (options.pageSurface && name === "registerScene" && args[0]) {
+                options.native.define(
+                    SURFACE_SCENE_REGISTRATION.native.name,
+                    SURFACE_SCENE_REGISTRATION.native.lower,
+                );
+                return { cpp: SURFACE_SCENE_REGISTRATION.cpp(args[0].cpp) };
             }
             // A realm engine's start is a promise of its first frame, awaited.
             if (options.realm && name === "startEngine" && args[0])

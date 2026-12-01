@@ -7,16 +7,19 @@ import {
 } from "./emission-transaction.js";
 import ts from "typescript";
 import {
+    documentAssetSource,
     registerAsset,
     registerContentAsset,
+    registerUiImageAsset,
     resolveBundledAsset,
     type AssetRecordContext,
 } from "./assets.js";
+import { readablePackagedAsset } from "./static-fetch.js";
 import { readAssetBytesSync } from "./asset-bytes-sync.js";
 import { isKtx2 } from "../compressed-texture-package.js";
 import { contentKey } from "../content-key.js";
 import { isZip, packagedFiles, ZIP_MINIMUM_BYTES } from "../zip-archive.js";
-import { localAssetPath, readFilePrefix } from "../asset-source.js";
+import { localAssetPath, readFilePrefix, urlFilePath } from "../asset-source.js";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AssetDecoderConfiguration } from "../asset-decoders.js";
@@ -163,6 +166,25 @@ export class AssetRegistry {
         if ((kind === "gltf" || kind === "ktx2") && decoders)
             writable(asset).assetDecoders = decoders;
         return asset;
+    }
+
+    /**
+     * A generation-known img source packages its file; a source no file
+     * holds packages nothing and fails to load, as the browser's does.
+     */
+    public registerImageSource(source: string): void {
+        if (
+            source &&
+            readablePackagedAsset(
+                this.context,
+                resolveBundledAsset(
+                    documentAssetSource(this.context, urlFilePath(source)),
+                    this.context.options.fileName,
+                    this.context.options,
+                ),
+            )
+        )
+            registerUiImageAsset(this.context, source, source);
     }
 
     /** A loader selects a packaged image by the bytes behind an object URL. */

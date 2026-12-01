@@ -38,6 +38,7 @@ import { isPbrMaterialValue } from "./compiler/values/model.js";
 import { PBR_LAYER_SETTERS, type PbrLayerSetter } from "./pbr-layer-setters.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
 import {
+    DEFAULT_RENDER_TASK_FEATURES,
     DEFAULT_RENDER_TASK_FUNCTION,
     defaultRenderTaskFunction,
 } from "./compiler/default-render-task.js";
@@ -1557,6 +1558,23 @@ export function sceneRegistrationCpp(scene: string): string {
 }
 
 /**
+ * `registerScene` of a scene presenting into a canvas element of its page
+ * (its engine's surface bound to it, `surfaceCanvasBindingCpp`): its
+ * default render task built first (`defaultRenderTaskFunction`), which
+ * presents into the canvas's box, then the scene registered, as the entry
+ * compiler registers it.
+ */
+export const SURFACE_SCENE_REGISTRATION = {
+    features: DEFAULT_RENDER_TASK_FEATURES,
+    native: {
+        name: DEFAULT_RENDER_TASK_FUNCTION,
+        lower: defaultRenderTaskFunction,
+    },
+    cpp: (scene: string): string =>
+        `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); bbl::register_scene(default_scene); }(${scene})`,
+};
+
+/**
  * The registration wrapper `sceneRegistrationCpp` calls (in `bblscene`):
  * its prototype and its definition; `task` is the default render task a
  * timed scene sets up first.
@@ -2146,13 +2164,7 @@ export function retainedRenderTextureCpp(
 function sceneTaskAdd(atStart: boolean): EngineOperation {
     return {
         ordered: true,
-        features: [
-            "renderer:scene",
-            "renderer:geometry-output",
-            "frame-graph:resources",
-            "frame-graph:target-disposal",
-            "frame-graph:live-task-add",
-        ],
+        features: [...DEFAULT_RENDER_TASK_FEATURES, "frame-graph:live-task-add"],
         parameters: [handle("scene"), handle("task")],
         required: 2,
         spell: (_engine, [scene, task]) =>

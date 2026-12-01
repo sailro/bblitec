@@ -1,5 +1,14 @@
 import { handleCppType } from "./data-types.js";
 import { recordAt } from "./record-access.js";
+import type { Feature } from "./types.js";
+
+/** What a scene's default render task reaches: its scene pass, its targets and their disposal. */
+export const DEFAULT_RENDER_TASK_FEATURES: readonly Feature[] = [
+    "renderer:scene",
+    "renderer:geometry-output",
+    "frame-graph:resources",
+    "frame-graph:target-disposal",
+];
 
 /**
  * The native function that gives a scene its default render task before a
