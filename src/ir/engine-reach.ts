@@ -1,12 +1,21 @@
+import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
+import { sharedUpstreamStore } from "../upstream-source.js";
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import {
+    arrayElementType,
     fixedTupleElements,
     holdsOnly,
     isNullable,
     valueKindOf,
 } from "../compiler/type-facts.js";
+import {
+    demandMeshWalk,
+    recursiveMeshFlattenFill,
+    sourceMeshFlattenWalk,
+} from "../compiler/handle-collections.js";
+import type { CompiledMeshWalk } from "../gltf-mesh-walks.js";
 import {
     assetPathCpp,
     executedModuleReference,
@@ -36,6 +45,7 @@ import {
     sceneMaterialCreationCpp,
 } from "../compiler/runtime-construction.js";
 import type {
+    AssetMeshWalk,
     CompileAsset,
     CompiledBlendState,
     CompiledNodeMaterial,
@@ -117,6 +127,7 @@ import {
     animationFadeTargetCpp,
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
+    SCENE_SKELETON,
     rectAreaLightingCpp,
     rectAreaLtcTables,
     type EngineCreationOptions,
@@ -156,6 +167,7 @@ import {
     type EngineFacts,
     type GenerationValue,
     type IrEntryOptions,
+    passedArguments,
 } from "./engine.js";
 import { STORED_ENGINE_CPP } from "./emit-cpp.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
@@ -183,6 +195,7 @@ import {
     NO_ENVIRONMENT_OPTIONS,
     registerBabylonLoad,
     gltfEntitiesSoleRoot,
+    ENTITIES_LIST_REFUSALS,
     registerGltfContainer,
     rawGltfDataRefusal,
     rawGltfExternalResource,
@@ -239,13 +252,18 @@ import {
     recordMeshMaterialStore,
     recordReceiveShadowsStore,
     materialRecordField,
+    meshRecordField,
     materialRecordProperties,
     materialTypeFamily,
     standardDiffuseTexture,
     storedDiffuseOperand,
     LIGHT_VECTOR_COMPONENT_FEATURE,
     lightVectorAxis,
+    pbrTextureSlotProp,
+    recordPbrTextureSlotWrite,
+    runsForEveryRenderable,
 } from "../compiler/assignments.js";
+import type { PbrTextureSlot } from "../compiler/pbr-texture-slots.js";
 import {
     carriedMaterialFacts,
     helperDataRead,
@@ -303,7 +321,10 @@ import {
     reachFoldedGridMaterial,
     tripleOptions,
 } from "../compiler/grid-material.js";
-import { gridUniformWritesCpp } from "../compiler/intrinsics/material.js";
+import {
+    gridUniformWritesCpp,
+    walkedPbrContainer,
+} from "../compiler/intrinsics/material.js";
 import {
     checkLineSystemPermutation,
     checkLineThinInstanceFlags,
@@ -598,11 +619,13 @@ let unprobed = 0;
 /** An operand as a placeholder of its run-time spelling, shaped as its literal. */
 function probedOperand(value: IrExpression, cpp: string): SpelledField {
     const read = unview(value);
+    const fields = objectFields(value);
     return {
         cpp,
         number: () => `${cpp}:number`,
         boolean: () => `${cpp}:boolean`,
         text: () => `${cpp}:text`,
+        typedArray: (element) => `${cpp}:${element}`,
         lanes: (count) =>
             Array.from({ length: count }, (_, index) => `${cpp}[${index}]`),
         fail: (message) => refuse(value.node, message),
@@ -614,11 +637,11 @@ function probedOperand(value: IrExpression, cpp: string): SpelledField {
                       ),
               }
             : {}),
-        ...(read.kind === "object"
+        ...(fields
             ? {
-                  names: read.layout.fields.map((field) => field.name),
+                  names: [...fields.keys()],
                   field: (name: string) => {
-                      const field = objectField(value, name);
+                      const field = fields.get(name);
                       return field && probedOperand(field, `${cpp}.${name}`);
                   },
               }
@@ -685,10 +708,16 @@ type Reached =
     /**
      * A scene's meshes, a run-time list, and one of them: a mesh no scene
      * record names, whose material is a loaded asset's
-     * (`carriedMaterialFacts`).
+     * (`carriedMaterialFacts`). A proven walk's list holds its container's
+     * meshes (`walk`); an element a loop over the walk's call itself
+     * binds is every one of them in turn (`whole`, `assetWholeMeshList`).
      */
-    | { readonly kind: "runtime-meshes" }
-    | { readonly kind: "runtime-mesh" }
+    | { readonly kind: "runtime-meshes"; readonly walk?: AssetMeshWalk }
+    | {
+          readonly kind: "runtime-mesh";
+          readonly walk?: AssetMeshWalk;
+          readonly whole?: true;
+      }
     | { readonly kind: "material"; readonly value: Value }
     /** A node material's block selection, the emitters generation composes (`selectedBlockEmitters`). */
     | {
@@ -698,7 +727,12 @@ type Reached =
           >;
       }
     /** A loaded container: a glTF one's packaged asset, whose generation facts the program's calls record. */
-    | { readonly kind: "asset"; readonly asset?: CompileAsset }
+    | {
+          readonly kind: "asset";
+          readonly asset?: CompileAsset;
+          /** The container among its document's (`recordGltfContainerLoad`). */
+          readonly container?: number;
+      }
     | {
           readonly kind: "texture";
           readonly storage: "file" | "pixels" | "render";
@@ -715,6 +749,8 @@ type Reached =
     | { readonly kind: "property-animation-group" }
     /** `createMorphTargets`' result, which a mesh's `morphTargets` store attaches. */
     | { readonly kind: "morph-targets" }
+    /** `createSkeleton`'s result, which a mesh's `skeleton` store attaches. */
+    | { readonly kind: "scene-skeleton" }
     /** An animation group mask generation folded: its target names and mode. */
     | {
           readonly kind: "animation-group-mask";
@@ -805,6 +841,8 @@ export type StoreSpelling =
           readonly storage: Parameters<typeof standardDiffuseTexture>[0];
       }
     | { readonly kind: "receive-shadows"; readonly profiled: boolean }
+    /** A PBR texture prop's slot (`pbrTextureSlotProp`) on a loaded material, through its PBR view where the record may be Standard. */
+    | { readonly kind: "pbr-texture"; readonly slot: PbrTextureSlot }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
     /** A style declaration's store of a known value the entry compiler audits, audited. */
@@ -817,6 +855,8 @@ export type StoreSpelling =
       }
     /** A rect area light's `emissionTexture` store of the image `processAreaLightTexture` made. */
     | { readonly kind: "area-light-emission" }
+    /** A glTF container's `entities`, its synthetic root alone (`gltfEntitiesSoleRoot`), read as a list. */
+    | { readonly kind: "asset-entities" }
     /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
     | { readonly kind: "tracked-layer-field"; readonly field: string }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
@@ -2114,6 +2154,8 @@ export function engineReach(
         switch (name) {
             case "createMorphTargets":
                 return { kind: "morph-targets" };
+            case "createSkeleton":
+                return { kind: "scene-skeleton" };
             case "installPbrTracking":
                 if (args[0]?.kind !== "material")
                     return refuse(
@@ -2211,7 +2253,7 @@ export function engineReach(
                         "A glTF container whose cameras the program enables is not reached yet.",
                     );
                 const { value, url } = knownString(call, 1, name);
-                const { asset } = readingAsset(call.node, () => {
+                const { asset, assetContainer } = readingAsset(call.node, () => {
                     if (!isFetchedGltfData(value))
                         return registerGltfContainer(gltf, call.node, url);
                     // A packaged fetch's bytes: the file, parsed as raw
@@ -2224,7 +2266,13 @@ export function engineReach(
                     return registerGltfContainer(gltf, call.node, source);
                 });
                 prepared.set(value, assetPathCpp(asset.output));
-                return { kind: "asset", asset };
+                return {
+                    kind: "asset",
+                    asset,
+                    ...(assetContainer !== undefined
+                        ? { container: assetContainer }
+                        : {}),
+                };
             }
             case "loadBabylon": {
                 const { value, url } = knownString(call, 1, name);
@@ -2587,16 +2635,45 @@ export function engineReach(
                 );
                 return undefined;
             }
-            // The unlit stamp on the scene-code PBR material the reach
-            // knows, its tint a colour generation knows. A loaded
-            // material's is its container's fact, which needs the entry
-            // compiler's proof that the walk reaches every mesh: refused.
+            // The unlit stamp, its tint a colour generation knows: on the
+            // scene-code PBR material the reach knows, or on a loaded
+            // material each mesh of a proven walk holds, its container's
+            // fact (`walkedPbrContainer`), where the call runs for every
+            // mesh (`runsForEveryRenderable`).
             case "setPbrUnlit": {
-                const index = scenePbrMaterialOf(name, call, args);
                 const tint = argument(call, 1);
-                if (tint && !knownColor3(tint))
+                const color = tint && knownColor3(tint);
+                if (tint && !color)
                     return refuse(tint.node, PBR_UNLIT_TINT_REFUSAL);
-                sceneManifest.recordScenePbrUnlit(index);
+                const [material] = args;
+                const walked =
+                    material?.kind === "material"
+                        ? material.value.assetWholeMeshList
+                        : undefined;
+                const container =
+                    material?.kind === "material"
+                        ? walkedPbrContainer(material.value)
+                        : undefined;
+                if (container) {
+                    if (
+                        !walked ||
+                        !ts.isCallExpression(call.node) ||
+                        !runsForEveryRenderable(call.node, walked)
+                    )
+                        return refuse(
+                            call.node,
+                            "setPbrUnlit on a loaded material stamps its container: a call each mesh of a proven walk in run order takes, directly in the walk's body, is reached; another is not.",
+                        );
+                    assetRegistry.recordAssetSceneUnlit(
+                        container,
+                        color,
+                        call.node,
+                    );
+                    return undefined;
+                }
+                sceneManifest.recordScenePbrUnlit(
+                    scenePbrMaterialOf(name, call, args),
+                );
                 return undefined;
             }
             // The alpha-test stamp, read when the scene first builds the
@@ -4863,25 +4940,28 @@ export function engineReach(
             );
             return;
         }
-        // A morph attachment on a scene mesh, which composition reads
-        // (`recordSceneMeshDeformation`), before the engine starts.
-        if (name === "morphTargets") {
-            if (owner?.kind !== "mesh" || value?.kind !== "morph-targets")
+        // A morph or skeleton attachment on a scene mesh, which composition
+        // reads (`recordSceneMeshDeformation`), before the engine starts.
+        const deformation = MESH_DEFORMATIONS.find(
+            (each) => each.property === name,
+        );
+        if (deformation) {
+            if (owner?.kind !== "mesh" || value?.kind !== deformation.value)
                 return refuse(
                     node,
-                    "A morph attachment other than createMorphTargets' result on a scene mesh is not reached yet.",
+                    `A mesh's ${name} other than ${deformation.creation}'s result on a scene mesh is not reached yet.`,
                 );
             if (!plain || started)
                 return refuse(
                     node,
-                    "A mesh's morph targets take a plain store before startEngine.",
+                    `A mesh's ${name} takes a plain store before startEngine.`,
                 );
             sceneManifest.recordSceneMeshDeformation(
                 owner.sceneMeshIndex,
-                "morphTargets",
+                deformation.deformation,
                 node,
             );
-            reachFeature("mesh:morph-targets", node);
+            reachFeature(deformation.feature, node);
             return;
         }
         if (owner?.kind === "mesh" && name === "receiveShadows") {
@@ -4915,6 +4995,43 @@ export function engineReach(
             const { features: reached } = standardDiffuseTexture(storage);
             for (const feature of reached) reachFeature(feature, node);
             storeSpellings.set(node, { kind: "diffuse-texture", storage });
+            return;
+        }
+        // A PBR texture prop on a loaded material each mesh of a proven
+        // walk holds, its loop in run order before registration (the pin
+        // binds it when the material is first built); a bent normal
+        // texture's presence is composition input (`recordPbrTextureSlotWrite`).
+        const slotProp = pbrTextureSlotProp(name);
+        if (owner?.kind === "material" && slotProp) {
+            const walk = owner.value.assetWholeMeshList;
+            if (
+                slotProp.slot !== "bent_normal" ||
+                !walk?.definiteBody ||
+                materialValueFamily(owner.value) !== "pbr"
+            )
+                return refuse(
+                    node,
+                    `A store to PBR ${name} is reached on the loaded material of each mesh a proven walk visits in run order; another is not reached yet.`,
+                );
+            if (!plain || registered || started)
+                return refuse(
+                    node,
+                    `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`,
+                );
+            if (value?.kind !== "texture" || value.storage !== "file")
+                return refuse(
+                    node,
+                    `A PBR ${name} other than a loaded file texture is not reached yet.`,
+                );
+            reachFeature("material:pbr", node);
+            recordPbrTextureSlotWrite(
+                sceneManifest,
+                owner.value,
+                slotProp.slot,
+                ts.isBinaryExpression(node) &&
+                    runsForEveryRenderable(node, walk),
+            );
+            storeSpellings.set(node, { kind: "pbr-texture", slot: slotProp.slot });
             return;
         }
         if (owner?.kind === "scene" && name === "camera") {
@@ -5226,10 +5343,13 @@ export function engineReach(
                 stored.node,
                 "A mesh material stored out of run order, on one of several paths the reach walks, is not reached yet.",
             );
-        if (!ordered && name === "morphTargets")
+        if (
+            !ordered &&
+            MESH_DEFORMATIONS.some((each) => each.property === name)
+        )
             refuse(
                 stored.node,
-                "A mesh's morph targets attached out of run order are not reached yet: composition reads the attachment.",
+                `A mesh's ${name} attached out of run order is not reached yet: composition reads the attachment.`,
             );
         if (!ordered && name === "camera")
             refuse(
@@ -5347,6 +5467,9 @@ export function engineReach(
                                 ...carriedMaterialFacts({
                                     kind: "mesh",
                                     cpp: "",
+                                    ...(owner.whole && owner.walk
+                                        ? { assetWholeMeshList: owner.walk }
+                                        : {}),
                                 }),
                             },
                         }
@@ -5402,6 +5525,13 @@ export function engineReach(
             : undefined;
     };
     const reachMemberFeature = (value: IrExpression): void => {
+        // A mesh's boolean record field (`meshRecordField`).
+        const meshField =
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            engineHandleKind(value.target.object.type) === "mesh"
+                ? meshRecordField(value.target.name)
+                : undefined;
         if (value.kind === "property") {
             const owner = engineHandleKind(value.object.type);
             const helper =
@@ -5433,6 +5563,8 @@ export function engineReach(
             engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
+        else if (meshField?.feature)
+            reachFeature(meshField.feature, value.node);
         else if (
             value.kind === "assign" &&
             value.target.kind === "property" &&
@@ -5441,6 +5573,14 @@ export function engineReach(
             engineHandleKind(value.target.object.object.type) === "light"
         )
             reachFeature(LIGHT_VECTOR_COMPONENT_FEATURE, value.node);
+        else if (
+            (value.kind === "assign" || value.kind === "update") &&
+            value.target.kind === "property" &&
+            value.target.object.kind === "property" &&
+            sceneNodeTransformDescriptor(value.target.object.name) &&
+            engineHandleKind(value.target.object.object.type) === "scene-node"
+        )
+            reachFeature("scene:node-transforms", value.node);
         else if (value.kind === "assign" && value.target.kind === "property") {
             // A PBR layer's field a tracked material re-uploads at once.
             const layer = unview(value.target.object);
@@ -5604,46 +5744,190 @@ export function engineReach(
         readonly IrExpression[] | undefined
     >();
     /**
+     * Whether a local an empty array literal declares is only read where
+     * `use` allows (each allowed expression reads it once) or as an
+     * element or its length: no other use (an element store, a splice, an
+     * alias) may change it. A store through an element (`xs[i].p = v`)
+     * changes the element, which `elements` that hold engine objects
+     * allow; another refuses (`localsStoredThrough`).
+     */
+    const readsOnlyAllow = (
+        local: IrLocal,
+        use: (each: IrExpression) => boolean,
+        elements: "plain" | "engine" = "plain",
+    ): boolean => {
+        const initializer = localInitializer(local);
+        const array = initializer && unview(initializer);
+        if (
+            local.reassigned ||
+            array?.kind !== "array" ||
+            array.elements.length !== 0 ||
+            (elements === "plain" && storedThrough().has(local))
+        )
+            return false;
+        const isLocal = (value: IrExpression): boolean => {
+            const read = unview(value);
+            return read.kind === "local" && read.local === local;
+        };
+        let reads = 0;
+        let allowed = 0;
+        for (const fn of program.functions)
+            walkFunction(fn, (each) => {
+                if (each.kind === "local" && each.local === local) reads++;
+                if (
+                    use(each) ||
+                    (each.kind === "element" && isLocal(each.object)) ||
+                    (each.kind === "property" &&
+                        each.name === "length" &&
+                        isLocal(each.object))
+                )
+                    allowed++;
+            });
+        return reads === allowed;
+    };
+    /**
      * A local an empty array literal declares that only pushes grow: its
      * push sites, where every use of it is a one-value push, an element
-     * read or a length read, and nothing stores through it. Any other use
-     * (an element store, a splice, an alias, an argument) may change it.
+     * read or a length read (`readsOnlyAllow`). Any other use (an
+     * argument among them) may change it.
      */
     const pushSites = (local: IrLocal): readonly IrExpression[] | undefined => {
         if (pushSiteMemo.has(local)) return pushSiteMemo.get(local);
-        const initializer = localInitializer(local);
-        const array = initializer && unview(initializer);
-        let sites: IrExpression[] | undefined;
-        if (
-            !local.reassigned &&
-            array?.kind === "array" &&
-            array.elements.length === 0
-        ) {
-            const found: IrExpression[] = [];
-            const isLocal = (value: IrExpression): boolean => {
-                const read = unview(value);
-                return read.kind === "local" && read.local === local;
-            };
-            let reads = 0;
-            let allowed = 0;
-            for (const fn of program.functions)
-                walkFunction(fn, (each) => {
-                    if (each.kind === "local" && each.local === local) reads++;
-                    if (pushCall(each)?.local === local) {
-                        found.push(each);
-                        allowed++;
-                    } else if (
-                        (each.kind === "element" && isLocal(each.object)) ||
-                        (each.kind === "property" &&
-                            each.name === "length" &&
-                            isLocal(each.object))
-                    )
-                        allowed++;
-                });
-            if (!storedThrough().has(local) && reads === allowed) sites = found;
-        }
+        const found: IrExpression[] = [];
+        const sites = readsOnlyAllow(local, (each) => {
+            if (pushCall(each)?.local !== local) return false;
+            found.push(each);
+            return true;
+        })
+            ? found
+            : undefined;
         pushSiteMemo.set(local, sites);
         return sites;
+    };
+    /** The containers each `entities` read reached (`entitiesList`), by its node. */
+    const entitiesOwners = new Map<ts.Node, (Reached & { kind: "asset" })[]>();
+    /**
+     * A container's walk, where its `entities` read reached one container:
+     * the asset and the container among its document's.
+     */
+    const containerWalk = (
+        owner: Reached & { kind: "asset" },
+    ): AssetMeshWalk | undefined =>
+        owner.asset?.kind === "gltf"
+            ? {
+                  asset: owner.asset,
+                  ...(owner.container !== undefined
+                      ? { container: owner.container }
+                      : {}),
+              }
+            : undefined;
+    /**
+     * An element of a list a recursive visitor fills from a container's
+     * entities (`recursiveMeshFlattenFill`, the entry compiler's proof that
+     * every push is a mesh of the walk): a mesh of that container, where
+     * the list is `Mesh[]`, read only as an element, its length or by the
+     * proven visit (`readsOnlyAllow`).
+     */
+    const walkFilledElementOf = (object: IrExpression): Reached | undefined => {
+        const read = unview(object);
+        if (read.kind !== "local" || !ts.isVariableDeclaration(read.local.declaration))
+            return undefined;
+        const element = arrayElementType(checker, read.local.type);
+        if (!element || pinnedHandleKind(element) !== "mesh") return undefined;
+        const fill = recursiveMeshFlattenFill(
+            read.local.declaration,
+            checker,
+            fail,
+        );
+        const [owner, ...others] = fill
+            ? (entitiesOwners.get(fill.entities) ?? [])
+            : [];
+        const walk = owner && others.length === 0 && containerWalk(owner);
+        return walk &&
+            readsOnlyAllow(
+                read.local,
+                (each) => each.node === fill!.visit,
+                "engine",
+            )
+            ? { kind: "runtime-mesh", walk }
+            : undefined;
+    };
+    /** The program functions a proven container flatten is (`sourceMeshFlattenWalk`), by function. */
+    const flattenWalkOf = (
+        fn: IrFunction | undefined,
+    ): CompiledMeshWalk | undefined =>
+        fn && ts.isFunctionDeclaration(fn.declaration)
+            ? sourceMeshFlattenWalk(fn.declaration)
+            : undefined;
+    /**
+     * `<walk>(container)`, a proven flatten's call on one glTF container:
+     * the list of the container's meshes. Where an element is every mesh in
+     * turn (`whole`), packaging proves the walk visits each mesh once
+     * (`demandMeshWalk`, the entry compiler's `evaluateMeshWalks`).
+     */
+    const flattenedMeshes = (
+        value: IrExpression,
+        whole: boolean,
+    ): (Reached & { kind: "runtime-meshes" }) | undefined => {
+        const call = unview(value);
+        if (
+            call.kind !== "call" ||
+            call.arguments.length !== 1 ||
+            call.arguments[0]!.spread
+        )
+            return undefined;
+        const source = flattenWalkOf(programCallee(call));
+        const owner = source && runtimeValue(call.arguments[0]!.value);
+        const walk = owner?.kind === "asset" ? containerWalk(owner) : undefined;
+        if (!source || !walk) return undefined;
+        if (whole) demandMeshWalk(sceneManifest, walk.asset, source);
+        return { kind: "runtime-meshes", walk };
+    };
+    /** The `for...of` statement each loop local is the binding of. */
+    let forOfLoops:
+        | Map<IrLocal, IrStatement & { kind: "for-of" }>
+        | undefined;
+    /** The `for...of` locals run order walks once, on one path (`statement`). */
+    const definiteLoops = new Set<IrLocal>();
+    /**
+     * The element a `for...of` over a proven flatten's call itself binds,
+     * where the body leaves no element early: every mesh of the container
+     * in turn, whose material's container a setter stamps
+     * (`assetWholeMeshList`); its body definite where run order walks the
+     * loop once (`runsForEveryRenderable`).
+     */
+    const wholeWalkElement = (
+        local: IrLocal,
+        iterable: IrExpression,
+    ): Reached | undefined => {
+        forOfLoops ??= new Map();
+        if (forOfLoops.size === 0)
+            for (const fn of program.functions)
+                walkFunction(
+                    fn,
+                    () => undefined,
+                    (each) => {
+                        if (each.kind === "for-of")
+                            forOfLoops!.set(each.local, each);
+                    },
+                );
+        const loop = forOfLoops.get(local);
+        if (!loop || loop.await || leavesEarly(loop.body)) return undefined;
+        const list = flattenedMeshes(iterable, true);
+        const statement = local.declaration.parent?.parent;
+        if (!list?.walk) return undefined;
+        return {
+            kind: "runtime-mesh",
+            walk: {
+                ...list.walk,
+                ...(definiteLoops.has(local) &&
+                statement &&
+                ts.isForOfStatement(statement)
+                    ? { definiteBody: statement.statement }
+                    : {}),
+            },
+            whole: true,
+        };
     };
     /**
      * An element of a push-only array (`pushSites`) at a run-time index:
@@ -5780,10 +6064,153 @@ export function engineReach(
         values.push({ key: generationValue(set.key), value });
         mapSetValues.set(call, values);
     };
+    /**
+     * A container's `entities` read as a list: a glTF container's whose
+     * document declares no punctual light, its synthetic root alone; the
+     * program reaches its scene nodes (`scene:node-transforms`).
+     */
+    const entitiesList = (
+        owner: Reached & { kind: "asset" },
+        read: IrExpression,
+    ): void => {
+        if (!owner.asset)
+            refuse(read.node, ENTITIES_LIST_REFUSALS.container);
+        if (gltfEntitiesSoleRoot(gltf, read.node, owner.asset) !== true)
+            refuse(read.node, ENTITIES_LIST_REFUSALS.lights);
+        // The native loader's root edit starts as the left-handed pin's
+        // `__root__` (`AssetRecord::root_scaling`), which the node
+        // hierarchy checks its right-handed one against.
+        if (sharedUpstreamStore().rightHanded())
+            refuse(
+                read.node,
+                "A right-handed program's container entities as scene nodes are not reached yet: the native loader's root edit starts as the left-handed __root__.",
+            );
+        if (!followedEntitiesRead(read))
+            refuse(
+                read.node,
+                "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.",
+            );
+        reachFeature("scene:node-transforms", read.node);
+        storeSpellings.set(read.node, { kind: "asset-entities" });
+        const owners = entitiesOwners.get(read.node) ?? [];
+        if (!owners.includes(owner)) owners.push(owner);
+        entitiesOwners.set(read.node, owners);
+    };
+    /** The `entities` reads an engine-typed use holds (`followedEntitiesRead`). */
+    let heldEntities: Set<IrExpression> | undefined;
+    /**
+     * Whether a container's scene nodes read from this `entities` reach
+     * only reads the IR runtime answers (`ir_engine.hpp`: a node's
+     * children, `_gpu`, material and name): in a proven flatten's body
+     * (`sourceMeshFlattenWalk`), as the loop of a proven recursive fill
+     * (`recursiveMeshFlattenFill`), as an entity held as an engine handle
+     * type (emission spells it through the engine), or as each entity a loop
+     * only adds to a scene.
+     */
+    const followedEntitiesRead = (read: IrExpression): boolean => {
+        const enclosing = ts.findAncestor(read.node, ts.isFunctionDeclaration);
+        if (enclosing && sourceMeshFlattenWalk(enclosing)) return true;
+        const loop = ts.findAncestor(read.node, ts.isForOfStatement);
+        const siblings =
+            loop && (ts.isBlock(loop.parent) || ts.isSourceFile(loop.parent))
+                ? loop.parent.statements
+                : undefined;
+        const declared = siblings?.[siblings.indexOf(loop!) - 1];
+        const list =
+            declared &&
+            ts.isVariableStatement(declared) &&
+            declared.declarationList.declarations.length === 1
+                ? declared.declarationList.declarations[0]!
+                : undefined;
+        if (list && recursiveMeshFlattenFill(list, checker, fail)?.entities === read.node)
+            return true;
+        if (!heldEntities) {
+            const held = new Set<IrExpression>();
+            const entitiesOf = (value: IrExpression): IrExpression | undefined => {
+                const element = unview(value);
+                const list =
+                    element.kind === "element" ? unview(element.object) : undefined;
+                return list?.kind === "property" && list.name === "entities"
+                    ? list
+                    : undefined;
+            };
+            const decided = new Set<IrExpression>();
+            const addsOnly = (local: IrLocal): boolean => {
+                let reads = 0;
+                let added = 0;
+                for (const fn of program.functions)
+                    walkFunction(fn, (each) => {
+                        if (each.kind === "local" && each.local === local) reads++;
+                        const entity = argument(each, 1);
+                        const read = entity && unview(entity);
+                        if (
+                            engineCallName(each) === "addToScene" &&
+                            read?.kind === "local" &&
+                            read.local === local
+                        )
+                            added++;
+                    });
+                return reads > 0 && reads === added;
+            };
+            for (const fn of program.functions)
+                walkFunction(
+                    fn,
+                    (each) => {
+                        if (decided.has(each)) return;
+                        // The outermost view decides the type it is held as.
+                        let inner = each;
+                        while (inner.kind === "view") {
+                            inner = inner.value;
+                            decided.add(inner);
+                        }
+                        const list = entitiesOf(inner);
+                        if (list && pinnedHandleKind(each.type) !== undefined)
+                            held.add(list);
+                    },
+                    (each) => {
+                        const list =
+                            each.kind === "for-of" ? unview(each.iterable) : undefined;
+                        if (
+                            each.kind === "for-of" &&
+                            list?.kind === "property" &&
+                            list.name === "entities" &&
+                            addsOnly(each.local)
+                        )
+                            held.add(list);
+                    },
+                );
+            heldEntities = held;
+        }
+        return heldEntities.has(read);
+    };
+    /**
+     * The containers an `entities` read's object holds out of run order:
+     * the one it reached, else, for a parameter, each container every call
+     * site passes it (`passedArguments`); none where one is not a container.
+     */
+    const entityOwners = (
+        object: IrExpression,
+    ): (Reached & { kind: "asset" })[] => {
+        const owner = runtimeValue(object);
+        if (owner?.kind === "asset") return [owner];
+        const read = unview(object);
+        const passed =
+            !owner && read.kind === "local" && !read.local.reassigned
+                ? passedArguments(read.local)
+                : undefined;
+        const owners = (passed ?? []).map(runtimeValue);
+        return passed?.length &&
+            owners.every((each) => each?.kind === "asset")
+            ? owners.filter(
+                  (each): each is Reached & { kind: "asset" } =>
+                      each?.kind === "asset",
+              )
+            : [];
+    };
     /** What the reach knows of an element of what it reached, at a run-time index. */
     const elementOf = (owner: Reached | undefined): Reached | undefined =>
         owner?.kind === "runtime-meshes"
-            ? { kind: "runtime-mesh" }
+            ? { kind: "runtime-mesh", ...(owner.walk ? { walk: owner.walk } : {}) }
             : owner?.kind === "asset-entities"
               ? { ...owner, kind: "asset-entity" }
               : undefined;
@@ -5817,6 +6244,8 @@ export function engineReach(
                 const owner = expression(value.object);
                 reachMemberFeature(value);
                 taskTargetRead(owner, value);
+                if (owner?.kind === "asset" && value.name === "entities")
+                    entitiesList(owner, value);
                 return member(owner, value.name);
             }
             case "call": {
@@ -6073,7 +6502,9 @@ export function engineReach(
                     };
                 return owner?.kind === "tuple" && typeof index === "number"
                     ? owner.values[index]
-                    : (elementOf(owner) ?? pushedElementOf(value.object));
+                    : (elementOf(owner) ??
+                          pushedElementOf(value.object) ??
+                          walkFilledElementOf(value.object));
             }
             case "assign": {
                 reachMemberFeature(value);
@@ -6675,8 +7106,12 @@ export function engineReach(
         } else if (
             !(each.kind === "loop" && iterate(each)) &&
             !(each.kind === "for-of" && iterateEach(each))
-        )
+        ) {
+            // A loop run order reaches here runs here, once on this one path.
+            if (each.kind === "for-of" && severalPaths === 0)
+                definiteLoops.add(each.local);
             reachUnordered({ statements: [each] });
+        }
         return undefined;
     };
     /** A function's body in run order; what its last statement, a `return`, returns. */
@@ -7030,7 +7465,8 @@ export function engineReach(
             if (read.local.reassigned) return undefined;
             const iterable = loopIterable(read.local);
             return iterable
-                ? elementOf(runtimeValue(iterable))
+                ? (wholeWalkElement(read.local, iterable) ??
+                      elementOf(runtimeValue(iterable)))
                 : (bound(read.local) ??
                       runtimeValue(localInitializer(read.local)));
         }
@@ -7039,7 +7475,8 @@ export function engineReach(
         if (read.kind === "element")
             return (
                 elementOf(runtimeValue(read.object)) ??
-                pushedElementOf(read.object)
+                pushedElementOf(read.object) ??
+                walkFilledElementOf(read.object)
             );
         if (read.kind === "conditional")
             return selectedMaterial(
@@ -7047,6 +7484,8 @@ export function engineReach(
                 runtimeValue(read.otherwise),
             );
         if (mapCall(read, "get")) return mappedValueOf(read);
+        const flattened = flattenedMeshes(read, false);
+        if (flattened) return flattened;
         const called = programCallee(read);
         if (called && engineFunctions.running.has(called))
             return runtimeReturn(called);
@@ -7064,6 +7503,9 @@ export function engineReach(
         const visit = (value: IrExpression): void => {
             if (writesCameraType(value)) unorderedCameraWrite(value.node);
             reachMemberFeature(value);
+            if (value.kind === "property" && value.name === "entities")
+                for (const owner of entityOwners(value.object))
+                    entitiesList(owner, value);
             if (pushCall(value) || mapCall(value, "set")) pushes.push(value);
             const name = engineCallName(value);
             const fn = programCallee(value);
@@ -9838,16 +10280,39 @@ const MATERIAL_COMPOSITION_STORES: readonly string[] = [
     "disableLighting",
 ];
 
+/**
+ * A scene mesh's deformation stores (`recordSceneMeshDeformation`): the
+ * property, the creation whose result it attaches, the deformation
+ * composition reads and the feature.
+ */
+const MESH_DEFORMATIONS = [
+    {
+        property: "morphTargets",
+        value: "morph-targets",
+        creation: "createMorphTargets",
+        deformation: "morphTargets",
+        feature: "mesh:morph-targets",
+    },
+    {
+        property: "skeleton",
+        value: "scene-skeleton",
+        creation: "createSkeleton",
+        deformation: "skinned",
+        feature: SCENE_SKELETON.feature,
+    },
+] as const;
+
 /** The engine object properties whose stores the reach records (`store`). */
 const RECORDED_STORES: readonly string[] = [
     ...materialRecordProperties(),
     "diffuseTexture",
+    "bentNormalTexture",
     "camera",
     "material",
     "toneMappingEnabled",
     "toneMapping",
     "receiveShadows",
-    "morphTargets",
+    ...MESH_DEFORMATIONS.map((each) => each.property),
     "id",
     "includedOnlyMeshIds",
     ...MATERIAL_COMPOSITION_STORES,

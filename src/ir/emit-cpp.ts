@@ -11,6 +11,7 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import ts from "typescript";
+import { TYPED_ARRAY_ELEMENTS } from "../engine-operations.js";
 import {
     canvasSizeAxis,
     canvasSizeCpp,
@@ -1052,7 +1053,7 @@ class ProgramEmitter {
                     return spelled.held === "value"
                         ? element === "u8"
                             ? `bbl::ir::u8_array(${spelled.cpp}, ${stringLiteral(what)})`
-                            : `bbl::ir::typed_array<${element === "f32" ? "float" : "std::uint32_t"}>(${spelled.cpp}, ${stringLiteral(what)})`
+                            : `bbl::ir::typed_array<${TYPED_ARRAY_ELEMENTS[element].cpp}>(${spelled.cpp}, ${stringLiteral(what)})`
                         : undefined;
                 },
                 arrayBuffer: (what) => {

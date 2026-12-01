@@ -1,6 +1,7 @@
 import {
     meshMaterialAssignmentCpp,
     recordMeshMaterial,
+    SCENE_SKELETON,
     sceneCameraAssignmentCpp,
 } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
@@ -191,6 +192,26 @@ export function materialRecordField(
               invert: found.invert === true,
               precision: found.scalarPrecision ?? "float",
           };
+}
+
+/** A mesh's boolean property stored in its record (`meshRecordField`). */
+export interface MeshRecordField {
+    readonly field: string;
+    readonly feature: Feature | undefined;
+}
+
+/**
+ * A mesh's property the program writes as one boolean record field
+ * (`hasVertexAlpha`, `pickable`), as the entry compiler's record-field
+ * assignment stores it; undefined for any other.
+ */
+export function meshRecordField(property: string): MeshRecordField | undefined {
+    const found = recordFieldAssignments.find(
+        (each) => each.kind === "mesh" && each.property === property,
+    );
+    return found?.value === "boolean" && typeof found.field === "string"
+        ? { field: found.field, feature: found.feature }
+        : undefined;
 }
 
 /**
@@ -2409,9 +2430,13 @@ export function emitPropertyAssignment(
                 );
                 context.emit({
                     kind: "expression",
-                    code:
-                        `bbl::${trsVector.sceneNodeComponentSetter}(` +
-                        `${engine}, ${target}, ${axis}u, ${replacement});`,
+                    code: sceneNodeComponentCpp(
+                        trsVector,
+                        engine,
+                        target,
+                        axis,
+                        replacement,
+                    ),
                 });
                 return;
             }
@@ -3043,6 +3068,7 @@ import {
 import {
     isTrsVectorName,
     meshTransformComponentCpp,
+    sceneNodeComponentCpp,
     sceneNodeTransformDescriptor,
     sceneNodeVectorCpp,
     SPLAT_TRANSFORM_LANES,
@@ -4756,9 +4782,7 @@ function emitSkeletonAssignment(
         const engine = context.requireEngine(target, expression);
         context.emit({
             kind: "expression",
-            code:
-                `bbl::attach_scene_skeleton(${engine}, ${target.cpp}, ` +
-                `${skeleton.cpp});`,
+            code: SCENE_SKELETON.attach(engine, target.cpp, skeleton.cpp),
         });
         // The generation half of the same assignment: the pin's
         // `_computeMeshFeatures` reads `mesh.skeleton` for MSH_HAS_SKELETON,
@@ -4769,7 +4793,7 @@ function emitSkeletonAssignment(
             "skinned",
             expression,
         );
-        context.reachFeature("mesh:skeleton", expression);
+        context.reachFeature(SCENE_SKELETON.feature, expression);
         return true;
     }
     return false;
@@ -4994,7 +5018,7 @@ const PBR_TEXTURE_SLOT_PROPS: ReadonlyMap<
  * directly in the body of a walk that definitely runs, which holds no
  * statement that skips an element.
  */
-function runsForEveryRenderable(
+export function runsForEveryRenderable(
     expression: ts.Expression,
     walk: AssetMeshWalk,
 ): boolean {
@@ -5013,6 +5037,39 @@ function runsForEveryRenderable(
         statements.includes(expression.parent) &&
         !skips(body)
     );
+}
+
+/** The native slot a PBR texture prop fills and when its write is admitted (`PBR_TEXTURE_SLOT_PROPS`). */
+export function pbrTextureSlotProp(
+    property: string,
+):
+    | {
+          readonly slot: PbrTextureSlot;
+          readonly setup: "registration" | "definite" | "live" | "rebuilt";
+      }
+    | undefined {
+    return PBR_TEXTURE_SLOT_PROPS.get(property);
+}
+
+/**
+ * What a write of a PBR texture slot records of composition: a bent normal
+ * texture's presence is composition input, a state of the materials the
+ * target reaches, `definite` where every one of them takes it before its
+ * first build.
+ */
+export function recordPbrTextureSlotWrite(
+    sceneManifest: Pick<SceneManifestRecorder, "recordPbrStateWrite">,
+    target: Pick<
+        Value,
+        "scenePbrMaterialIndex" | "assetPbrMaterial" | "assetWholeMeshList"
+    >,
+    slot: PbrTextureSlot,
+    definite: boolean,
+): void {
+    if (slot === "bent_normal")
+        sceneManifest.recordPbrStateWrite(target, {
+            bentNormalTexture: definite ? "definite" : true,
+        });
 }
 
 /**
@@ -5088,18 +5145,17 @@ function emitPbrTextureSlotAssignment(
         expression.right,
         property,
     );
-    if (prop.slot === "bent_normal") {
-        // A write every material of its target definitely takes before its
-        // first build composes that state alone.
-        const definite =
-            target.scenePbrMaterialIndex !== undefined
-                ? !context.isInRuntimeControlFlow() && !target.runtimeIteration
-                : target.assetWholeMeshList !== undefined &&
-                  runsForEveryRenderable(expression, target.assetWholeMeshList);
-        context.sceneManifest.recordPbrStateWrite(target, {
-            bentNormalTexture: definite ? "definite" : true,
-        });
-    }
+    // A write every material of its target definitely takes before its
+    // first build composes that state alone.
+    recordPbrTextureSlotWrite(
+        context.sceneManifest,
+        target,
+        prop.slot,
+        target.scenePbrMaterialIndex !== undefined
+            ? !context.isInRuntimeControlFlow() && !target.runtimeIteration
+            : target.assetWholeMeshList !== undefined &&
+                  runsForEveryRenderable(expression, target.assetWholeMeshList),
+    );
     const engine = context.requireEngine(target, expression);
     if (isPbrMaterialValue(target)) {
         context.emit({

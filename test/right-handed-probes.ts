@@ -13,6 +13,7 @@ import { lowerPhysicsMesh } from "../src/lowering/physics-mesh-lowerer.js";
 import { lowerPipelineFrontFaces } from "../src/lowering/pipeline-front-face.js";
 import { lowerShaderSystemBlockFinish } from "../src/lowering/shader-system-cache.js";
 import { isMainModule } from "../src/tooling/flags.js";
+import { compileIrSource } from "../src/ir/compile.js";
 import { DoctoredStore } from "./doctored-store.js";
 
 type Probe = (context: LoweringContext, argument?: string | boolean) => unknown;
@@ -32,6 +33,17 @@ const probes = {
         lowerRootedWorldCpp(
             context.store.getSourceFile("src/loader-gltf/gltf-parser.ts"),
         ),
+    /** The IR pipeline's C++ of a program (`{ source, asset }`, the asset the text every load reads). */
+    irCompile: (_context, argument) => {
+        const { source, asset } = JSON.parse(String(argument)) as {
+            source: string;
+            asset: string;
+        };
+        return compileIrSource(source, {
+            fileName: "right-handed.ts",
+            readAssetBytes: () => new TextEncoder().encode(asset),
+        }).cpp;
+    },
 } satisfies Record<string, Probe>;
 
 type RightHandedProbe = keyof typeof probes;

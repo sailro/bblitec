@@ -148,6 +148,21 @@ private:
     std::shared_ptr<const Base> held_;
 };
 
+/**
+ * The engine's answers to a dynamic read and an `in` test of an engine
+ * object, where it gives one (`ir_engine.hpp` installs them); without one,
+ * the access is `Unsupported`.
+ */
+struct EngineObjectReads {
+    std::optional<Value> (*get)(const EngineObject& object, std::string_view key) = nullptr;
+    std::optional<bool> (*has)(const EngineObject& object, std::string_view key) = nullptr;
+};
+
+[[nodiscard]] inline EngineObjectReads& engine_object_reads() {
+    static EngineObjectReads reads;
+    return reads;
+}
+
 namespace detail {
 /** A dynamic access of an engine object, whose properties emission spells through the engine. */
 [[noreturn]] inline void dynamic_engine_object(const char* access) {
@@ -866,11 +881,32 @@ template <typename Handles> [[nodiscard]] Value engine_array(const Handles& hand
     return Value(std::move(values));
 }
 
-/** The engine object a dynamic place holds, as its handle of a `T`; a TypeError for another value. */
+namespace detail {
+/** Whether a handle type is a union of handles (`SceneNodeHandle`), and one of them widened to it. */
+template <typename T> struct HandleUnion : std::false_type {};
+template <typename... Handles> struct HandleUnion<std::variant<Handles...>> : std::true_type {
+    [[nodiscard]] static std::optional<std::variant<Handles...>> widen(const EngineObject& object) {
+        std::optional<std::variant<Handles...>> widened;
+        ((widened ? void() : object.get_if<Handles>() ? void(widened = *object.get_if<Handles>())
+                                                       : void()),
+         ...);
+        return widened;
+    }
+};
+} // namespace detail
+
+/**
+ * The engine object a dynamic place holds, as its handle of a `T` (a union
+ * `T` takes any of its handles); a TypeError for another value.
+ */
 template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const char* kind) {
-    if (const auto* object = value.get_if<EngineObject>())
+    if (const auto* object = value.get_if<EngineObject>()) {
         if (const auto* handle = object->get_if<T>())
             return *handle;
+        if constexpr (detail::HandleUnion<T>::value)
+            if (auto widened = detail::HandleUnion<T>::widen(*object))
+                return *std::move(widened);
+    }
     throw js::NamedError("TypeError", type_of(value) + " is not " + kind);
 }
 
@@ -1473,8 +1509,12 @@ inline std::map<std::size_t, Value>& function_properties() {
             return detail::object_prototype_member(key);
         return Value();
     }
-    if (object.is<EngineObject>())
+    if (const auto* engine_object = object.get_if<EngineObject>()) {
+        if (const auto read = engine_object_reads().get)
+            if (auto answered = read(*engine_object, key))
+                return *std::move(answered);
         detail::dynamic_engine_object("property read");
+    }
     if (is_nullish(object))
         detail::nullish_property(object, key, "read");
     if (const auto* values = object.get_if<Array<Value>>()) {
@@ -1728,8 +1768,12 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
         if (const Value* own = detail::function_own_properties(*function))
             if ((*own->get_if<ObjectRef>())->shape->find(name))
                 return true;
-    if (object.is<EngineObject>())
+    if (const auto* engine_object = object.get_if<EngineObject>()) {
+        if (const auto has = engine_object_reads().has)
+            if (const auto answered = has(*engine_object, name))
+                return *answered;
         detail::dynamic_engine_object("`in` test");
+    }
     throw js::NamedError("TypeError", "Cannot use 'in' operator to search for '" + name + "' in " +
                                           to_string(object));
 }
