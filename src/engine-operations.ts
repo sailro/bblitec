@@ -4099,7 +4099,8 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "pixels" },
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
-            { kind: "prepared" },
+            // Options generation knows, the same at every run of the call.
+            { kind: "prepared", anywhere: true },
         ],
         required: 4,
         spell: (_engine, [engine, pixels, width, height, options]) =>

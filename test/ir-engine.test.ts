@@ -6031,6 +6031,47 @@ main().catch(console.error);
     assert.ok(cpp.includes("bbl::ir::u8_array("), cpp);
 });
 
+test("creates pixels textures out of run order, from a producer taking arguments, their options the same each run", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createTexture2DFromPixels, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Texture2D } from "babylon-lite";
+export function gray(size: number, level: number): Uint8Array {
+    return new Uint8Array(size * size * 4).fill(level);
+}
+class Cache {
+    private readonly textures = new Map<number, Texture2D>();
+    constructor(private readonly engine: EngineContext) {}
+    get(level: number): Texture2D {
+        const cached = this.textures.get(level);
+        if (cached) return cached;
+        const texture = createTexture2DFromPixels(this.engine, gray(2, level), 2, 2, { addressModeU: "repeat", addressModeV: "repeat" });
+        this.textures.set(level, texture);
+        return texture;
+    }
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const cache = new Cache(engine);
+    cache.get(128);
+    cache.get(64);
+    addToScene(scene, createPlane(engine, { width: 1, height: 1 }));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "pixels-cache.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_texture_2d_from_pixels\([^;]*\w+_gray\(/,
+    );
+    assert.ok(manifest.features.includes("texture:pixels"));
+    assert.equal(manifest.assets?.some((asset) => asset.kind === "pixels") ?? false, false);
+});
+
 test("walks a for...of once per element where its body records per call", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createHemisphericLight, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";

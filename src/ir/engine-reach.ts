@@ -1302,18 +1302,17 @@ export function engineReach(
                 "createTexture2DFromPixels takes its pixels.",
             );
         const produced = unview(pixels);
+        // A zero-argument producer generation runs; one taking arguments
+        // runs with the program, as its run-time pixels.
         const reference =
-            produced.kind === "call" ? executedModule(produced) : undefined;
+            produced.kind === "call" && produced.arguments.length === 0
+                ? executedModule(produced)
+                : undefined;
         // A baked producer's source and the size generation knows, which a
         // particle system's atlas partitions by (the entry compiler's
         // `pixelsTexture` record); run-time pixels carry none.
         let baked: { source: string; output: string } | undefined;
         if (produced.kind === "call" && reference) {
-            if (produced.arguments.length !== 0)
-                refuse(
-                    produced.node,
-                    "A pixel buffer factory takes no arguments.",
-                );
             const asset = assetRegistry.registerAsset(
                 pixelsAssetSource(reference.module, reference.exportName),
                 "pixels",
