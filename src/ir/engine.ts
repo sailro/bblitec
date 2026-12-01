@@ -3455,6 +3455,9 @@ function unpackDestructuredArrays(program: IrProgram): void {
  *   other fields are not reached.
  * Any other alias stays, and refuses.
  */
+/** The components a scene node's vector or quaternion alias is read or written by. */
+const VECTOR_COMPONENTS: readonly string[] = ["x", "y", "z", "w"];
+
 function inlineEngineAliases(program: IrProgram): void {
     // A local's reads, the ones that read a component or call `set`, and
     // the ones that read a task config's target.
@@ -3473,12 +3476,12 @@ function inlineEngineAliases(program: IrProgram): void {
             if (expression.kind === "local") count(reads, expression.local);
             const component =
                 expression.kind === "property" &&
-                ["x", "y", "z"].includes(expression.name)
+                VECTOR_COMPONENTS.includes(expression.name)
                     ? aliasOf(expression.object)
                     : (expression.kind === "assign" ||
                             expression.kind === "update") &&
                         expression.target.kind === "property" &&
-                        ["x", "y", "z"].includes(expression.target.name)
+                        VECTOR_COMPONENTS.includes(expression.target.name)
                       ? aliasOf(expression.target.object)
                       : expression.kind === "call" &&
                           expression.callee.kind === "method" &&
@@ -3509,14 +3512,73 @@ function inlineEngineAliases(program: IrProgram): void {
                     : undefined;
             return read?.kind === "property" && aliasOf(read.object) === alias;
         });
-    // The locals a stable node expression reads, or undefined for another.
+    // The locals a stable node expression reads, or undefined for another:
+    // a field it reads is one nothing writes.
     const stableLocals = (value: IrExpression): IrLocal[] | undefined => {
         const read = unview(value);
         if (read.kind === "local") return [read.local];
+        if (read.kind === "property" && !read.optional)
+            return unwrittenField(program, read.name)
+                ? stableLocals(read.object)
+                : undefined;
         if (read.kind !== "element") return undefined;
         const object = stableLocals(read.object);
         const index = stableLocals(read.index);
         return object && index ? [...object, ...index] : undefined;
+    };
+    // Whether a value is an engine object's transform vector: a method of
+    // it writes the vector, which changes no object a local holds.
+    const nodeVector = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return (
+            read.kind === "property" &&
+            sceneNodeTransformDescriptor(read.name) !== undefined &&
+            engineHandleKind(unview(read.object).type) !== undefined
+        );
+    };
+    // Whether a program function writes only its own locals and calls only
+    // intrinsics on no receiver and functions as pure (a cycle is not).
+    const purity = new Map<IrFunction, boolean>();
+    const pureFunction = (fn: IrFunction): boolean => {
+        const known = purity.get(fn);
+        if (known !== undefined) return known;
+        purity.set(fn, false);
+        const own = new Set([
+            ...fn.locals,
+            ...fn.parameters.map((parameter) => parameter.local),
+        ]);
+        let pure = true;
+        walkFunction(fn, (expression) => {
+            if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update" ||
+                    expression.kind === "delete") &&
+                !(
+                    expression.target.kind === "local" &&
+                    own.has(expression.target.local)
+                )
+            )
+                pure = false;
+            if (
+                ["new", "new-intrinsic", "construct", "await", "yield"].includes(
+                    expression.kind,
+                )
+            )
+                pure = false;
+            if (expression.kind !== "call") return;
+            const callee = expression.callee;
+            if (
+                engineCallName(expression) !== undefined ||
+                !(
+                    (callee.kind === "intrinsic" && !callee.receiver) ||
+                    (callee.kind === "function" &&
+                        pureFunction(callee.function))
+                )
+            )
+                pure = false;
+        });
+        purity.set(fn, pure);
+        return pure;
     };
     // Whether a block leaves `locals` and what they hold as they are; a
     // method of `alias` is the engine object's vector's own.
@@ -3551,7 +3613,9 @@ function inlineEngineAliases(program: IrProgram): void {
                     !(callee.receiver && rooted(callee.receiver))) ||
                 (callee.kind === "method" &&
                     (aliasOf(callee.receiver) === alias ||
-                        engineHandleKind(rootObject(callee.receiver).type)))
+                        engineHandleKind(rootObject(callee.receiver).type) ||
+                        nodeVector(callee.receiver))) ||
+                (callee.kind === "function" && pureFunction(callee.function))
             ))
                 still = false;
         }).block(block);
