@@ -4096,12 +4096,7 @@ export function engineReach(
                     refuse,
                 );
                 const node = argument(call, 1);
-                const kind = node && pinnedHandleKind(node.type);
-                if (
-                    name === "createPhysicsBody" &&
-                    kind !== "mesh" &&
-                    kind !== "transform-node"
-                )
+                if (name === "createPhysicsBody" && !(node && sceneNodeKind(node)))
                     return refuse(
                         node?.node ?? call.node,
                         "createPhysicsBody binds a body to a scene node: a mesh or a transform node.",
@@ -9162,24 +9157,6 @@ export function engineReach(
                     );
             },
         );
-    /**
-     * Whose own children list a scene node holds: a mesh's or a transform
-     * node's, by its type or, typed as any scene node, by the engine
-     * operation its local was declared with (`createTransformNode`'s).
-     */
-    const childListKind = (
-        node: IrExpression,
-    ): "mesh" | "transform-node" | undefined => {
-        const typed = engineHandleKind(node.type);
-        if (typed === "mesh" || typed === "transform-node") return typed;
-        const read = unview(node);
-        const made = read.kind === "local" ? localInitializer(read.local) : read;
-        const name = made && engineCallName(unview(made));
-        const result = name === undefined ? undefined : engineOperation(name)?.result;
-        return result === "mesh" || result === "transform-node"
-            ? result
-            : undefined;
-    };
     // A scene node's `children` read is a copy of its list (the IR
     // runtime's `scene_node_children_value`): the list changes only by a
     // push of one child, as a statement, onto a mesh's or a transform
@@ -9191,7 +9168,7 @@ export function engineReach(
             () => {
                 const owner = childrenMutation(value, childrenAliases);
                 if (!owner || !engineHandleKind(owner.type)) return;
-                const kind = childListKind(owner);
+                const kind = sceneNodeKind(owner);
                 const pushed = childPush(value) && discardedCalls.has(value);
                 if (pushed && !kind)
                     refuse(
@@ -11485,6 +11462,26 @@ function physicsAggregateOptionsFromBag(bag: SpelledField): string {
 }
 
 /**
+ * A scene node's own kind, a mesh's or a transform node's: by its type or,
+ * typed as any scene node, by the engine operation its local was declared
+ * with (`createTransformNode`'s), as emission holds it.
+ */
+function sceneNodeKind(
+    node: IrExpression,
+): "mesh" | "transform-node" | undefined {
+    const typed = engineHandleKind(node.type);
+    if (typed === "mesh" || typed === "transform-node") return typed;
+    const read = unview(node);
+    const made = read.kind === "local" ? localInitializer(read.local) : read;
+    const name = made && engineCallName(unview(made));
+    const result =
+        name === undefined ? undefined : engineOperation(name)?.result;
+    return result === "mesh" || result === "transform-node"
+        ? result
+        : undefined;
+}
+
+/**
  * The pinned shape geometry (`SHAPE_PARAMETERS`) of an options bag at run
  * time, each a nullable lane: a number, or an `{ x, y, z }` object literal
  * (`checkVectorLiteral`).
@@ -11574,9 +11571,7 @@ function physicsShapeCall(
     }
     const mesh = objectField(options, "mesh");
     if (!mesh) return refuse(options.node, PHYSICS_SHAPE_REFUSAL.mesh);
-    const kind = pinnedHandleKind(mesh.type);
-    if (kind !== "mesh" && kind !== "transform-node")
-        refuse(mesh.node, PHYSICS_SHAPE_REFUSAL.node);
+    if (!sceneNodeKind(mesh)) refuse(mesh.node, PHYSICS_SHAPE_REFUSAL.node);
     return (world, bag) =>
         physicsMeshShapeCpp(
             world,

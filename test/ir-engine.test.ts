@@ -5959,6 +5959,44 @@ main().catch(console.error);
         assert.match(cpp, pattern);
 });
 
+test("binds a physics mesh shape and a body to a transform node typed as any scene node", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createSceneContext, createTransformNode, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyShape, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const flip = createTransformNode("flip", 0, 0, 0, 0, 0, 0, 1, -1, 1, 1);
+    box.parent = flip;
+    flip.children.push(box);
+    const shape = createPhysicsShape(world, { type: PhysicsShapeType.MESH, mesh: flip, includeChildMeshes: true });
+    const body = createPhysicsBody(world, flip, PhysicsMotionType.STATIC);
+    setPhysicsBodyShape(world, body, shape);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "havok-node-mesh.ts" },
+    );
+    // \`createTransformNode\` returns a SceneNode: the node's kind is the
+    // operation's result, as emission holds it.
+    assert.match(
+        cpp,
+        /bbl::upstream::create_physics_mesh_shape\(\w+, bbl::upstream::PhysicsShapeType::MESH, bbl::upstream::physics_node\(\w+\), true\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::create_physics_body\(\w+, bbl::upstream::physics_node\(\w+\), static_cast<bbl::upstream::PhysicsMotionType>\(/,
+    );
+});
+
 test("reaches createEngine's sample count, pixel ratio cap and required limits through the entry compiler's rules", () => {
     const result = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
