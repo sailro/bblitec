@@ -685,6 +685,8 @@ interface CountedLoop {
 /** What the reach knows of a value an engine operation made. */
 type Reached =
     | { readonly kind: "engine" }
+    /** An additional surface (`createSurface`), whose scenes sample at its own count. */
+    | { readonly kind: "surface" }
     /** A custom-shader descriptor of its family (`spriteCustomShaderProgram`). */
     | {
           readonly kind: "sprite-custom-shader";
@@ -2156,6 +2158,8 @@ export function engineReach(
         if (postProcessEffect(name) || postProcessComposite(name))
             return postProcessCall(name, call);
         switch (name) {
+            case "createSurface":
+                return { kind: "surface" };
             case "createMorphTargets":
                 return { kind: "morph-targets" };
             case "createSkeleton":
@@ -2217,7 +2221,11 @@ export function engineReach(
             }
             case "createSceneContext": {
                 const choice = sceneDefaultRenderTask(argument(call, 1));
-                const samples = `${engineMsaaSamples ?? 4}u`;
+                // An additional surface's samples are its own, the engine's not.
+                const samples =
+                    args[0]?.kind === "surface"
+                        ? "4u"
+                        : `${engineMsaaSamples ?? 4}u`;
                 preparedCalls.set(call, (engine, operands) => {
                     const at = spelledOperand(call, name, operands);
                     const creation = reached.spell(engine, [at(0).cpp]);

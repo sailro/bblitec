@@ -250,6 +250,8 @@ export function engineStage(
             "An engine program kept asynchronous past an await the IR does not settle, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
         );
     }
+    const erasedSurfaces = eraseSurfaceCanvases(program, surfaces);
+    if (engine_ && !realm) deferHostLookups(engine_);
     return {
         engine,
         entryWrapper: wrapper?.function,
@@ -258,7 +260,7 @@ export function engineStage(
         erasedBrowser: [
             ...program.erasedBrowser,
             ...erasedHost,
-            ...eraseSurfaceCanvases(program, surfaces),
+            ...erasedSurfaces,
         ],
         primaryCanvasIds: realm
             ? implicitEngineCanvasIds(
@@ -939,8 +941,7 @@ export function generationValue(
             const onPath = pathValues.get(expression.local);
             if (onPath && "value" in onPath) return onPath.value;
             // The literal a followed call passes the parameter on this path.
-            if (onPath)
-                return readOnlyValue(expression.local, onPath.literal);
+            if (onPath) return readOnlyValue(expression.local, onPath.literal);
             if (parameterArguments.has(expression.local)) {
                 const known = knownArgument(expression.local);
                 return known ? generationValue(known) : UNKNOWN_AT_GENERATION;
@@ -3262,6 +3263,9 @@ function surfaceCanvasLocals(
     canvases: ReadonlySet<IrLocal>,
 ): Set<IrLocal> {
     const surfaces = new Set<IrLocal>();
+    // A canvas an additional surface presents into (`createSurface`'s) is
+    // its own element, not the engine's surface, whatever else takes it.
+    const additional = new Set<IrLocal>();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             const name = engineCallName(expression);
@@ -3271,15 +3275,18 @@ function surfaceCanvasLocals(
             expression.arguments.forEach((argument, index) => {
                 const read = unview(argument.value);
                 if (
-                    operation.parameters[index]?.kind === "surface" &&
                     !argument.spread &&
                     read.kind === "local" &&
                     canvases.has(read.local) &&
                     !read.local.reassigned
-                )
-                    surfaces.add(read.local);
+                ) {
+                    if (name === "createSurface") additional.add(read.local);
+                    else if (operation.parameters[index]?.kind === "surface")
+                        surfaces.add(read.local);
+                }
             });
         });
+    for (const local of additional) surfaces.delete(local);
     const isSurface = (value: IrExpression): boolean => {
         const read = unview(value);
         return read.kind === "local" && surfaces.has(read.local);
@@ -3411,6 +3418,56 @@ function eraseSurfaceCanvases(
         fn.captures.splice(0, fn.captures.length, ...kept);
     }
     return erased;
+}
+
+/**
+ * A page element looked up by a literal id (`document.getElementById`)
+ * before the function creating the engine creates it: the engine owns the
+ * document its page is, so the lookup runs right after the creation, where
+ * nothing between reads the local it declares (a lookup runs no code).
+ */
+function deferHostLookups(engine: IrLocal): void {
+    const statements = engine.function.body.statements;
+    const isLookup = (value: IrExpression): boolean => {
+        const call = unview(value);
+        return (
+            call.kind === "call" &&
+            call.callee.kind === "intrinsic" &&
+            call.callee.name === "document.getElementById" &&
+            call.arguments.length === 1 &&
+            typeof generationValue(call.arguments[0]!.value) === "string"
+        );
+    };
+    const reads = (statement: IrStatement, local: IrLocal): boolean => {
+        let found = false;
+        walker((expression) => {
+            if (expression.kind === "local" && expression.local === local)
+                found = true;
+        }).block({ statements: [statement] });
+        return found;
+    };
+    const created = (): number =>
+        statements.findIndex(
+            (statement) =>
+                statement.kind === "declare" && statement.local === engine,
+        );
+    const deferred: IrStatement[] = [];
+    for (let index = created() - 1; index >= 0; index--) {
+        const statement = statements[index]!;
+        if (
+            statement.kind !== "declare" ||
+            !statement.initializer ||
+            statement.local.reassigned ||
+            !isLookup(statement.initializer) ||
+            statements
+                .slice(index + 1, created() + 1)
+                .some((later) => reads(later, statement.local))
+        )
+            continue;
+        statements.splice(index, 1);
+        deferred.unshift(statement);
+    }
+    if (deferred.length > 0) statements.splice(created() + 1, 0, ...deferred);
 }
 
 /** The program's locals holding a canvas. */

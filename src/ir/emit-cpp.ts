@@ -88,6 +88,7 @@ import type {
     EngineSpelled,
     NativeDefinitions,
 } from "./emit-engine.js";
+import { STORED_ENGINE_HANDLE_CPP } from "./emit-engine.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
@@ -373,7 +374,7 @@ const PROPERTY_READING_INTRINSICS: ReadonlySet<string> = new Set([
 ]);
 
 /** The program's `bbl::StoredEngine`, through which a function not owning the engine reaches it (`engineReference`). */
-const storedEngine = "stored_engine";
+const storedEngine = STORED_ENGINE_HANDLE_CPP;
 
 /** The program's engine through its stored engine, which any function reaches once the engine is created. */
 export const STORED_ENGINE_CPP = `(*${storedEngine})`;

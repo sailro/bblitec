@@ -444,6 +444,21 @@ export const TUBE = {
 };
 
 /**
+ * `createSurface(engine, canvas)` as both pipelines spell it: a surface
+ * presenting into a canvas element of the page, beside the engine's own.
+ */
+export const ADDITIONAL_SURFACE = {
+    feature: "renderer:surface",
+    canvasRefusal: "Additional surfaces require retained canvas elements.",
+    cpp: (engine: string, canvas: string): string =>
+        `bbl::create_surface(${engine}, ${canvas})`,
+} as const satisfies {
+    readonly feature: Feature;
+    readonly canvasRefusal: string;
+    readonly cpp: (engine: string, canvas: string) => string;
+};
+
+/**
  * The pinned Vec3 math (src/math: add-vec3.ts, vec3-ref.ts and the rest)
  * as both pipelines spell it over `bbl::Vec3d` operands `a`, `b`, `v`: each
  * result's lanes, or its number, in the pin's own arithmetic.
@@ -3318,7 +3333,18 @@ export const ENGINE_OPERATIONS = operations({
     createSceneContext: {
         ordered: true,
         features: [],
-        parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
+        parameters: [
+            {
+                kind: "bag",
+                spell: (base) =>
+                    base.handle === "engine" || base.handle === "surface"
+                        ? base.cpp
+                        : base.fail(
+                              "createSceneContext takes an engine or a surface.",
+                          ),
+            },
+            { kind: "prepared", anywhere: true },
+        ],
         required: 1,
         spell: (_engine, [engine]) => `bbl::create_scene_context(${engine})`,
         result: "scene",
@@ -3474,6 +3500,26 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [camera, , scene, options]) =>
             attachControlCpp(engine, camera ?? "", scene ?? "", options),
+        synchronous: true,
+    },
+    /** An additional surface over a canvas element of the page (`ADDITIONAL_SURFACE`). */
+    createSurface: {
+        ordered: true,
+        features: [ADDITIONAL_SURFACE.feature],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "bag",
+                spell: (canvas) =>
+                    canvas.handle === "ui-element"
+                        ? canvas.cpp
+                        : canvas.fail(ADDITIONAL_SURFACE.canvasRefusal),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [engine, canvas]) =>
+            ADDITIONAL_SURFACE.cpp(engine ?? "", canvas ?? ""),
+        result: "surface",
         synchronous: true,
     },
     /** Its options (`locateFile`) name a browser concern and carry nothing (`NAVIGATION_CPP.plugin`). */

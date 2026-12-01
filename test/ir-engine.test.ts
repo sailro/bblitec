@@ -7208,6 +7208,57 @@ void run();
     );
 });
 
+test("presents a second scene into a page's second canvas through an additional surface", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, attachControl, createArcRotateCamera, createBox, createEngine, createSceneContext, createSurface, registerScene, startEngine } from "babylon-lite";
+import type { ArcRotateCamera } from "babylon-lite";
+async function main(): Promise<void> {
+    const renderCanvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const canvasB = document.getElementById("canvasB") as HTMLCanvasElement;
+    const engine = await createEngine(renderCanvas);
+    const surfaceB = createSurface(engine, canvasB);
+    const sceneA = createSceneContext(engine);
+    sceneA.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(sceneA, createBox(engine, 1));
+    const sceneB = createSceneContext(surfaceB);
+    sceneB.camera = createArcRotateCamera(1, 1, 5, { x: 0, y: 0, z: 0 });
+    attachControl(sceneB.camera as ArcRotateCamera, canvasB, sceneB);
+    addToScene(sceneB, createBox(surfaceB.engine, 2));
+    await registerScene(sceneA);
+    await registerScene(sceneB);
+    await startEngine(engine);
+    canvasB.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    { tag: "canvas", attributes: { id: "canvasB" } },
+                ],
+            },
+            { fileName: "surfaces.ts" },
+        ),
+    );
+    // The second canvas, looked up once the engine owns the page, is the
+    // surface's element; the engine's own canvas is its surface.
+    const lines = cpp.split("\n").map((line) => line.trim());
+    const created = lines.findIndex((line) =>
+        line.includes("stored_engine = bbl::StoredEngine("),
+    );
+    const lookup = lines.findIndex((line) => line.includes('"canvasB"'));
+    assert.ok(created >= 0 && lookup > created, cpp);
+    assert.match(cpp, /bbl::create_surface\([^,]+, /);
+    assert.match(cpp, /bbl::create_scene_context\([^)]*surface/i);
+    // The surface's engine is the program's, as an engine handle is held.
+    assert.match(
+        cpp,
+        /bbl::create_box\(\(\*stored_engine\), bbl::BoxOptions\{2\.0f/,
+    );
+    assert.ok(manifest.features.includes("renderer:surface"));
+});
+
 test("refuses a host page's startup scripts", () => {
     const options = hostUiOptions({ elements: [] }, { fileName: "page.ts" });
     assert.throws(
