@@ -32,6 +32,7 @@ import type { HostPage, ResolvedCompileOptions } from "../compiler/types.js";
 import { hostUiTags } from "../compiler/host-ui.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import { isFrameYield } from "../compiler/promise-executor.js";
+import { engineHandleKind } from "./storage.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import {
     implicitEngineCanvasIds,
@@ -205,6 +206,7 @@ export function engineStage(
         if (promise) dropUnreachedFunctions(program, promise);
     }
     unpackDestructuredArrays(program);
+    foldRenderTaskConfigs(program);
     recordLocalInitializers(program);
     recordParameterArguments(program, checker);
     const engine_ = engineLocal(program);
@@ -1402,6 +1404,74 @@ function foldModuleRelativeAssets(
                       value: folded,
                   };
         });
+}
+
+/**
+ * A local a render task's config is (`const { rt, rst } = task.config`,
+ * the pattern's temporary) that the program reads only for its targets:
+ * each read `task.config.rt` / `.rst` in its place, which emission reads
+ * off the task (`renderTaskTargetRead`), the local gone. Its other fields
+ * (the task's name, its clear colour) are not reached.
+ */
+function foldRenderTaskConfigs(program: IrProgram): void {
+    for (const fn of program.functions) {
+        const configs = new Map<IrLocal, IrExpression>();
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind !== "declare" ||
+                    !statement.initializer ||
+                    statement.local.reassigned ||
+                    statement.local.captured
+                )
+                    return;
+                const config = unview(statement.initializer);
+                if (
+                    config.kind === "property" &&
+                    config.name === "config" &&
+                    engineHandleKind(config.object.type) === "task"
+                )
+                    configs.set(statement.local, statement.initializer);
+            },
+        );
+        if (configs.size === 0) continue;
+        const reads = new Map<IrLocal, number>();
+        const targetReads = new Map<IrLocal, number>();
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local" && configs.has(expression.local))
+                reads.set(expression.local, (reads.get(expression.local) ?? 0) + 1);
+            const object =
+                expression.kind === "property" ? unview(expression.object) : undefined;
+            if (
+                expression.kind === "property" &&
+                (expression.name === "rt" || expression.name === "rst") &&
+                object?.kind === "local" &&
+                configs.has(object.local)
+            )
+                targetReads.set(object.local, (targetReads.get(object.local) ?? 0) + 1);
+        });
+        for (const local of [...configs.keys()])
+            if (reads.get(local) !== targetReads.get(local)) configs.delete(local);
+        if (configs.size === 0) continue;
+        rewriteFunction(fn, (expression) => {
+            const object =
+                expression.kind === "property" ? unview(expression.object) : undefined;
+            const config = object?.kind === "local" ? configs.get(object.local) : undefined;
+            return config && expression.kind === "property"
+                ? { ...expression, object: config }
+                : undefined;
+        });
+        rewriteBlocks(fn.body, (statement) =>
+            statement.kind === "declare" && configs.has(statement.local) ? null : undefined,
+        );
+        fn.locals.splice(
+            0,
+            fn.locals.length,
+            ...fn.locals.filter((local) => !configs.has(local)),
+        );
+    }
 }
 
 /**

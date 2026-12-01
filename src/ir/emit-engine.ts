@@ -102,6 +102,7 @@ import {
     type PreparedSpelling,
     type SpelledField,
     SURFACE_SCENE_REGISTRATION,
+    DEFAULT_RENDER_TASK_READ,
 } from "../engine-operations.js";
 import {
     callbackFunction,
@@ -295,6 +296,8 @@ export interface EngineOperand {
      * TypeError otherwise); refused where its form cannot hold one.
      */
     readonly asHandle?: (kind: EngineObjectKind) => string;
+    /** As `asHandle`, undefined the handle that names none (`T | undefined`). */
+    readonly asOptionalHandle?: (kind: EngineObjectKind) => string;
 }
 
 /**
@@ -534,6 +537,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // `scene.camera`: the scene keeps the camera's handle.
             if (object.handle === "scene" && name === "camera")
                 return { cpp: `${object.cpp}.camera`, handle: "camera" };
+            // `scene.defaultRenderTask`, built first as the pin made it.
+            if (object.handle === "scene" && name === "defaultRenderTask") {
+                options.native.define(
+                    DEFAULT_RENDER_TASK_READ.native.name,
+                    DEFAULT_RENDER_TASK_READ.native.lower,
+                );
+                return {
+                    cpp: DEFAULT_RENDER_TASK_READ.cpp(object.cpp),
+                    handle: "task",
+                };
+            }
             // A camera's world matrix, the typed array the pin keeps it in,
             // copied as the entry compiler copies it into data
             // (`camera_world_matrix`, the single store the pin performs).
@@ -1503,6 +1517,9 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
             ? { isNull: true as const }
             : {}),
         ...(operand.handle ? { handle: operand.handle } : {}),
+        ...(operand.asOptionalHandle
+            ? { optionalHandle: operand.asOptionalHandle }
+            : {}),
         ...(operand.asNumber ? { number: operand.asNumber } : {}),
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
         ...(operand.text ? { text: operand.text } : {}),

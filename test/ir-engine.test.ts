@@ -2912,6 +2912,52 @@ main().catch(console.error);
     );
 });
 
+test("reads a scene's default render task's targets, and switches GPU task timing whose snapshot nothing reads", () => {
+    const source = (targets: string, timing: string) => `import { createEngine, createOverlayScene, createSceneContext, registerScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const root = createSceneContext(engine);
+    ${targets}
+    await registerScene(root);
+    await registerScene(overlay);
+    ${timing}
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+    const targets =
+        "const { rt, rst } = root.defaultRenderTask!.config; const overlay = createOverlayScene(root, { rt, rst });";
+    const timing = "await setRenderTaskGpuTimingEnabled(engine, true);";
+    const { cpp, manifest } = compileIrSource(source(targets, timing), {
+        fileName: "default-task.ts",
+    });
+    // The task built first; its absent resolve target is none.
+    assert.match(cpp, /bbl_ensure_default_render_task\(default_scene\); return default_scene\.state->default_render_task_handle;/);
+    assert.match(cpp, /bbl::render_task_targets\(.*\)\.rt;/);
+    assert.match(cpp, /bbl::ir::unbox_engine_or_none<bbl::RenderTargetHandle>\(/);
+    assert.match(cpp, /bbl::ir::promise_void\(bbl::set_render_task_gpu_timing_enabled\(bbl::pal::gpu_task_timing_state\(/);
+    assert.ok(manifest.features.includes("engine:gpu-task-timing"));
+    // Another field of the config, and the snapshot read, are not reached.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(`${targets} void root.defaultRenderTask!.config.name;`, timing),
+                { fileName: "default-task-name.ts" },
+            ),
+        /The engine property config of a task is not spelled yet/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(targets, `const snapshot = ${timing} void snapshot;`),
+                { fileName: "default-task-timing.ts" },
+            ),
+        /The GPU timing snapshot setRenderTaskGpuTimingEnabled resolves to, read, is not reached yet/,
+    );
+});
+
 test("runs a frame yield as the entry compiler does: none before the loop, a frame's continuation after it", () => {
     const source = (wait: string) => `import { createEngine, createSceneContext, invalidateRenderBundles, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {

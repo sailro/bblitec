@@ -106,6 +106,8 @@ export interface SpelledField {
     readonly isNull?: true;
     /** The engine object it is, whose handle `cpp` spells (`EngineOperand.handle`). */
     readonly handle?: EngineObjectKind;
+    /** A value that may be an engine object of `kind` or undefined, as its handle or the one naming none. */
+    readonly optionalHandle?: (kind: EngineObjectKind) => string;
     readonly fail: (message: string) => never;
 }
 
@@ -1636,6 +1638,33 @@ export const SURFACE_SCENE_REGISTRATION = {
 };
 
 /**
+ * `scene.defaultRenderTask`: the scene's default render task, built first
+ * (`defaultRenderTaskFunction`) as the entry compiler builds it before it
+ * reads one; no task (an invalid handle) where the scene has none.
+ */
+export const DEFAULT_RENDER_TASK_READ = {
+    features: DEFAULT_RENDER_TASK_FEATURES,
+    native: SURFACE_SCENE_REGISTRATION.native,
+    cpp: (scene: string): string =>
+        `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); return ${defaultRenderTaskHandleCpp("default_scene")}; }(${scene})`,
+};
+
+/** A scene's default render task's handle, once built. */
+export function defaultRenderTaskHandleCpp(scene: string): string {
+    return `${scene}.state->default_render_task_handle`;
+}
+
+/** An engine's GPU task timing state, created on first use. */
+export function gpuTaskTimingStateCpp(engine: string): string {
+    return `bbl::pal::gpu_task_timing_state(${engine})`;
+}
+
+/** A render task's targets (`task.config.rt`, `.rst`), the native struct both pipelines read. */
+export function renderTaskTargetsCpp(engine: string, task: string): string {
+    return `bbl::render_task_targets(${engine}, ${task})`;
+}
+
+/**
  * The registration wrapper `sceneRegistrationCpp` calls (in `bblscene`):
  * its prototype and its definition; `task` is the default render task a
  * timed scene sets up first.
@@ -2088,9 +2117,12 @@ function overlayTargetsFromBag(options: SpelledField): string {
             options.fail(`Overlay options support only rt and rst, not '${name}'.`);
     const target = (name: string) => {
         const value = options.field?.(name);
-        if (value && value.handle !== "render-target")
-            options.fail(`Overlay ${name} requires a render target.`);
-        return value?.cpp;
+        if (!value || value.handle === "render-target") return value?.cpp;
+        // An optional resolve target (`task.config.rst`): none where undefined.
+        return (
+            (name === "rst" && value.optionalHandle?.("render-target")) ||
+            options.fail(`Overlay ${name} requires a render target.`)
+        );
     };
     return overlayTargetsCpp(
         target("rt") ?? options.fail("Overlay options require a color target (rt)."),
@@ -2382,6 +2414,30 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine]) => `bbl::create_scene_context(${engine})`,
         result: "scene",
         synchronous: true,
+    },
+    /**
+     * GPU task timing switched on or off: a promise of the next timing
+     * snapshot, which an application realm's loop settles. The engine reach
+     * takes only a program that never reads the snapshot: the promise
+     * fulfils with undefined.
+     */
+    setRenderTaskGpuTimingEnabled: {
+        ordered: true,
+        features: ["backend:sdl", "engine:gpu-task-timing", "platform:workers"],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "bag",
+                spell: (enabled) =>
+                    enabled.boolean?.() ??
+                    enabled.fail("GPU task timing's switch is a boolean here."),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [engine, enabled]) =>
+            `bbl::ir::promise_void(bbl::set_render_task_gpu_timing_enabled(${gpuTaskTimingStateCpp(engine ?? "")}, ${enabled}))`,
+        value: true,
+        synchronous: false,
     },
     /** An overlay of a scene, drawing into the caller's targets (`overlayTargetsCpp`). */
     createOverlayScene: {

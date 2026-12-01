@@ -79,6 +79,7 @@ import {
     engineTimeoutCpp,
 } from "../compiler/schedulers.js";
 import { startContinuationHead } from "../compiler/engine-lifecycle.js";
+import { renderTaskTargetsCpp } from "../engine-operations.js";
 import type {
     EngineEmission,
     EngineOperand,
@@ -393,6 +394,11 @@ function commonAncestor(operands: readonly Operand[]): ts.Node {
 
 function indent(lines: readonly string[]): string[] {
     return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
+}
+
+/** An engine object kind as an unbox's TypeError names it ("a mesh", "an asset"). */
+function engineObjectLabel(kind: EngineObjectKind): string {
+    return `${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind}`;
 }
 
 /** Whether `statement` reads or assigns `local`, the functions it holds aside. */
@@ -1133,6 +1139,17 @@ class ProgramEmitter {
                         expression.node,
                     );
                 },
+                asOptionalHandle: (kind) => {
+                    const spelled = spelledValue();
+                    return spelled.held === "value"
+                        ? `bbl::ir::unbox_engine_or_none<${this.heldType(`handle:${kind}`, expression.node)}>(${spelled.cpp}, ${stringLiteral(engineObjectLabel(kind))})`
+                        : this.convert(
+                              spelled.cpp,
+                              spelled.held,
+                              `handle:${kind}`,
+                              expression.node,
+                          );
+                },
                 // An array value read lane by lane: bound once, before the call.
                 ...(bindings
                     ? {
@@ -1431,6 +1448,40 @@ class ProgramEmitter {
         };
     }
 
+    /**
+     * A render target a task's config holds (`task.config.rt`, `.rst`),
+     * read off the task (`renderTaskTargetsCpp`); a resolve target the task
+     * has none of boxes to undefined, as the pin's config holds none.
+     * Undefined for another read.
+     */
+    private renderTaskTargetRead(
+        expression: IrExpression & { kind: "property" },
+        scope: Scope,
+    ): Spelled | undefined {
+        const config = unview(expression.object);
+        if (
+            (expression.name !== "rt" && expression.name !== "rst") ||
+            config.kind !== "property" ||
+            config.name !== "config" ||
+            this.engineTypeOf(config.object) !== "task"
+        )
+            return undefined;
+        const engineLocal = this.engineProgram?.facts.engineLocal;
+        if (!engineLocal)
+            return refuseEngine(
+                expression.node,
+                "A render task's targets in a program without createEngine are not spelled.",
+            );
+        const targets = renderTaskTargetsCpp(
+            this.engineReference(engineLocal, scope),
+            this.engineOperand(config.object, scope).cpp,
+        );
+        return {
+            cpp: `${targets}.${expression.name}`,
+            held: "handle:render-target",
+        };
+    }
+
     /** `object.<vector>.<component>` read on a handle-held object, held as storage holds it; undefined for another read. */
     private engineVectorComponentRead(
         expression: IrExpression & { kind: "property" },
@@ -1584,7 +1635,7 @@ class ProgramEmitter {
             if (fromHandle && to === "value")
                 return `bbl::ir::box_engine(${cpp})`;
             if (toHandle && from === "value")
-                return `bbl::ir::unbox_engine<${this.heldType(to, node)}>(${cpp}, ${stringLiteral(`${/^[aeiou]/.test(toHandle) ? "an" : "a"} ${toHandle}`)})`;
+                return `bbl::ir::unbox_engine<${this.heldType(to, node)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
             return refuseEngine(
                 node,
                 `An engine object (${from}) is used as a ${to}.`,
@@ -3067,6 +3118,8 @@ class ProgramEmitter {
                 // A lane's component of an engine object (`mesh.position.y`).
                 const lane = this.engineVectorComponentRead(expression, scope);
                 if (lane) return lane;
+                const target = this.renderTaskTargetRead(expression, scope);
+                if (target) return target;
                 // An engine object's property is the engine's.
                 if (this.engineTypeOf(expression.object))
                     return this.engineResult(
