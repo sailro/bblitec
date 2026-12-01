@@ -331,6 +331,69 @@ export const BOUNDING_BOX_GIZMO = {
         `bbl::attach_bounding_box_gizmo_to_node(${engine}, ${gizmo}, ${node})`,
 } as const;
 
+/**
+ * The display gizmos: `create<Camera|Light>Gizmo(engine, layer)` and its
+ * attach to what it shows. Each factory's features are its own, then what
+ * the pinned body builds: BJS `_CreateCameraMesh` is a box plus three
+ * cylinders and the frustum wireframe twelve more; a light's is a sphere
+ * per type, the cylinder rays of `_CreateLightLines` and the hemisphere
+ * dome it assembles through `createMeshFromData`. A light gizmo's attach
+ * builds the geometry of the light's type, which its record carries.
+ */
+export const DISPLAY_GIZMOS = [
+    {
+        factory: "createCameraGizmo",
+        attach: "attachCameraGizmoToCamera",
+        kind: "camera-gizmo",
+        target: "camera",
+        native: "camera",
+        features: ["gizmo:camera", "mesh:box", "mesh:cylinder"],
+    },
+    {
+        factory: "createLightGizmo",
+        attach: "attachLightGizmoToLight",
+        kind: "light-gizmo",
+        target: "light",
+        native: "light",
+        features: [
+            "gizmo:light",
+            "mesh:sphere",
+            "mesh:cylinder",
+            "mesh:from-data",
+        ],
+    },
+] as const satisfies readonly {
+    readonly factory: string;
+    readonly attach: string;
+    readonly kind: ResourceKind;
+    readonly target: "camera" | "light";
+    readonly native: string;
+    readonly features: readonly Feature[];
+}[];
+
+export type DisplayGizmoShape = (typeof DISPLAY_GIZMOS)[number];
+
+/**
+ * A display gizmo's options change what the generated family unit builds,
+ * which is emitted from the pin's defaults: a supplied one refuses by name
+ * rather than compile a widget that ignores it.
+ */
+export const DISPLAY_GIZMO_OPTIONS_REFUSAL =
+    "options are not supported: the generated gizmo family is built from the pinned factory's own defaults, so a supplied colour, light intensity or display flag would be accepted and then ignored.";
+
+/** A display gizmo's factory and attach calls. */
+export const DISPLAY_GIZMO_CPP = {
+    factory: (shape: DisplayGizmoShape, engine: string, layer: string): string =>
+        `bbl::create_${shape.native}_gizmo(${engine}, ${layer})`,
+    attach: (
+        shape: DisplayGizmoShape,
+        engine: string,
+        gizmo: string,
+        target: string,
+    ): string =>
+        `bbl::attach_${shape.native}_gizmo_to_${shape.native}(${engine}, ${gizmo}, ${target})`,
+} as const;
+
 /** The pointer-drag dispatcher of the engine's own canvas. */
 export function canvasPointerDispatcherCpp(engine: string): string {
     return `${engine}.canvas_pointer_dispatcher.lock()`;
