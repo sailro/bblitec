@@ -1117,6 +1117,63 @@ main().catch(console.error);
         );
 });
 
+test("knows a set-only map's value at a key generation knows", () => {
+    const source = (
+        extra: string,
+        key = '"lit"',
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { Material } from "babylon-lite";
+function keep(map: Map<string, Material>): number {
+    return map.size;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const shared = new Map<string, Material>();
+    for (const name of ["lit", "flat"]) {
+        shared.set(name, name === "lit" ? createPbrMaterial({ baseColorFactor: [0.5, 0.5, 0.5, 1] }) : createStandardMaterial());
+    }
+    ${extra}
+    const sphere = createSphere(engine);
+    if (shared.has("lit")) sphere.material = shared.get(${key})!;
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { manifest } = compileIrSource(source(""), { fileName: "mapped.ts" });
+    // The PBR material the "lit" set stored is the sphere's.
+    assert.deepEqual(
+        manifest.scenePbrMaterials.map((row) => row.sceneMeshIndices),
+        [[0]],
+    );
+    for (const [extra, key] of [
+        ["const alias = shared; alias.clear();", undefined],
+        ["keep(shared);", undefined],
+        ['shared.delete("lit");', undefined],
+        ["shared.clear();", undefined],
+        [
+            "shared.set(String(canvas.width), createStandardMaterial());",
+            undefined,
+        ],
+        ["for (const [name] of shared) console.log(name);", undefined],
+        ['shared.set("lit", createStandardMaterial());', undefined],
+        ["", "String(canvas.width)"],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(extra, key), { fileName: "mapped.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail ===
+                    "A mesh material the engine reach does not know.",
+            `${extra} ${key ?? ""}`,
+        );
+});
+
 test("names a shader material whose name generation does not know by its position", () => {
     const source = `import {
     addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,

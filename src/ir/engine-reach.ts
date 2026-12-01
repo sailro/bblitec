@@ -4706,6 +4706,124 @@ export function engineReach(
             ? first
             : undefined;
     };
+    /** `map.<method>(...)` on a local (`Map.prototype.set`, `get`, `has`), its arguments none spread. */
+    const mapCall = (
+        value: IrExpression,
+        method: "set" | "get" | "has",
+    ):
+        | {
+              readonly local: IrLocal;
+              readonly key: IrExpression;
+              readonly value?: IrExpression;
+          }
+        | undefined => {
+        if (
+            value.kind !== "call" ||
+            value.callee.kind !== "intrinsic" ||
+            value.callee.name !== `Map.prototype.${method}` ||
+            value.arguments.length !== (method === "set" ? 2 : 1) ||
+            value.arguments.some((each) => each.spread)
+        )
+            return undefined;
+        const receiver = value.callee.receiver && unview(value.callee.receiver);
+        const [key, stored] = value.arguments;
+        return receiver?.kind === "local" && key
+            ? {
+                  local: receiver.local,
+                  key: key.value,
+                  ...(stored ? { value: stored.value } : {}),
+              }
+            : undefined;
+    };
+    /** What each set site stored, under the key generation knew, on every walk that reached it. */
+    const mapSetValues = new Map<
+        IrExpression,
+        {
+            readonly key: GenerationValue | typeof UNKNOWN_AT_GENERATION;
+            readonly value: Reached | undefined;
+        }[]
+    >();
+    const mapSiteMemo = new Map<IrLocal, readonly IrExpression[] | undefined>();
+    /**
+     * A local a `new Map()` declares that only sets change: its set sites,
+     * where every use of it is a set, a get or a has, and nothing stores
+     * through it. Any other use (an alias, an argument, a delete, a clear,
+     * an iteration) may change or read it otherwise.
+     */
+    const mapSites = (local: IrLocal): readonly IrExpression[] | undefined => {
+        if (mapSiteMemo.has(local)) return mapSiteMemo.get(local);
+        const initializer = localInitializer(local);
+        const created = initializer && unview(initializer);
+        let sites: IrExpression[] | undefined;
+        if (
+            !local.reassigned &&
+            created?.kind === "new-intrinsic" &&
+            created.name === "Map" &&
+            created.arguments.length === 0
+        ) {
+            const found: IrExpression[] = [];
+            let reads = 0;
+            let allowed = 0;
+            for (const fn of program.functions)
+                walkFunction(fn, (each) => {
+                    if (each.kind === "local" && each.local === local) reads++;
+                    if (mapCall(each, "set")?.local === local) {
+                        found.push(each);
+                        allowed++;
+                    } else if (
+                        mapCall(each, "get")?.local === local ||
+                        mapCall(each, "has")?.local === local
+                    )
+                        allowed++;
+                });
+            if (!storedThrough().has(local) && reads === allowed) sites = found;
+        }
+        mapSiteMemo.set(local, sites);
+        return sites;
+    };
+    /**
+     * `map.get(key)` on a set-only map (`mapSites`), its key one generation
+     * knows: the one value the sets of that key gave, once every set site
+     * was reached, each under a key generation knew; undefined otherwise.
+     */
+    const mappedValueOf = (call: IrExpression): Reached | undefined => {
+        const get = mapCall(call, "get");
+        const sites = get && mapSites(get.local);
+        const key = get && generationValue(get.key);
+        if (!sites || !mapKey(key)) return undefined;
+        const sets = sites.map((site) => mapSetValues.get(site));
+        if (sets.some((each) => !each || each.length === 0)) return undefined;
+        const all = sets.flatMap((each) => each!);
+        if (all.some((each) => !mapKey(each.key))) return undefined;
+        const values = all.flatMap((each) =>
+            each.key === key ? [each.value] : [],
+        );
+        const [first] = values;
+        return first && values.every((value) => value === first)
+            ? first
+            : undefined;
+    };
+    /** A key generation knows that `===` compares as a Map does (SameValueZero): a primitive, not NaN. */
+    const mapKey = (
+        key: GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined,
+    ): boolean =>
+        key !== UNKNOWN_AT_GENERATION &&
+        (key === null ||
+            key === undefined ||
+            typeof key === "string" ||
+            typeof key === "boolean" ||
+            (typeof key === "number" && !Number.isNaN(key)));
+    /** Records what a set stored, under the key generation knows on this walk. */
+    const recordMapSet = (
+        call: IrExpression,
+        value: Reached | undefined,
+    ): void => {
+        const set = mapCall(call, "set");
+        if (!set) return;
+        const values = mapSetValues.get(call) ?? [];
+        values.push({ key: generationValue(set.key), value });
+        mapSetValues.set(call, values);
+    };
     /** What the reach knows of an element of what it reached, at a run-time index. */
     const elementOf = (owner: Reached | undefined): Reached | undefined =>
         owner?.kind === "runtime-meshes"
@@ -4762,6 +4880,20 @@ export function engineReach(
                     values.push(expression(pushed.value));
                     pushedValues.set(value, values);
                     return undefined;
+                }
+                // A set-only map's set, get and has (`mappedValueOf`).
+                const set = name === undefined && mapCall(value, "set");
+                if (set && set.value) {
+                    expression(set.key);
+                    recordMapSet(value, expression(set.value));
+                    return undefined;
+                }
+                const read =
+                    name === undefined &&
+                    (mapCall(value, "get") ?? mapCall(value, "has"));
+                if (read) {
+                    expression(read.key);
+                    return mappedValueOf(value);
                 }
                 if (name === undefined) {
                     // \`Promise.all([...])\` a realm program keeps: its
@@ -5320,9 +5452,10 @@ export function engineReach(
         return true;
     };
     /**
-     * Whether a loop body stores a mesh's material whose value reads the
-     * loop's local, or a local the current path holds at a value, through
-     * the initializers of the locals it reads.
+     * Whether a loop body stores a mesh's material whose value, or sets a
+     * map (`mappedValueOf`) at a key that, reads the loop's local, or a
+     * local the current path holds at a value, through the initializers of
+     * the locals it reads.
      */
     const choosesMaterialBy = (
         loop: IrStatement & { kind: "for-of" },
@@ -5344,12 +5477,14 @@ export function engineReach(
         };
         let chooses = false;
         walker((value) => {
+            const key = mapCall(value, "set")?.key;
             if (
-                value.kind === "assign" &&
-                value.target.kind === "property" &&
-                value.target.name === "material" &&
-                pinnedHandleKind(value.target.object.type) === "mesh" &&
-                reads(value.value, new Set())
+                (value.kind === "assign" &&
+                    value.target.kind === "property" &&
+                    value.target.name === "material" &&
+                    pinnedHandleKind(value.target.object.type) === "mesh" &&
+                    reads(value.value, new Set())) ||
+                (key && reads(key, new Set()))
             )
                 chooses = true;
         }).block(loop.body);
@@ -5365,6 +5500,11 @@ export function engineReach(
         loop: IrStatement & { kind: "for-of" },
     ): readonly GenerationValue[] | undefined => {
         const read = unview(loop.iterable);
+        // An array literal written in place, which nothing else holds.
+        if (read.kind === "array" && !storedThrough().has(loop.local)) {
+            const value = generationValue(read);
+            return isGenerationList(value) ? value : undefined;
+        }
         if (
             read.kind !== "local" ||
             !unchangedLocal(read.local) ||
@@ -5939,6 +6079,7 @@ export function engineReach(
                 runtimeValue(read.then),
                 runtimeValue(read.otherwise),
             );
+        if (mapCall(read, "get")) return mappedValueOf(read);
         const called = programCallee(read);
         if (called && engineFunctions.running.has(called))
             return runtimeReturn(called);
@@ -5956,7 +6097,7 @@ export function engineReach(
         const visit = (value: IrExpression): void => {
             if (writesCameraType(value)) unorderedCameraWrite(value.node);
             reachMemberFeature(value);
-            if (pushCall(value)) pushes.push(value);
+            if (pushCall(value) || mapCall(value, "set")) pushes.push(value);
             const name = engineCallName(value);
             const fn = programCallee(value);
             if (name !== undefined) calls.push({ name, call: value });
@@ -6007,8 +6148,14 @@ export function engineReach(
                 else if (name !== undefined) constructAt(name, call);
             });
         }
-        // A push records what the run gives it (`pushedElementOf`).
+        // A push or a map's set records what the run gives it
+        // (`pushedElementOf`, `mappedValueOf`).
         for (const push of pushes) {
+            const set = mapCall(push, "set");
+            if (set) {
+                recordMapSet(push, runtimeValue(set.value));
+                continue;
+            }
             const pushed = pushCall(push);
             const values = pushedValues.get(push) ?? [];
             values.push(pushed && runtimeValue(pushed.value));
