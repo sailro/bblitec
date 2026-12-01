@@ -182,6 +182,16 @@ inline void install_scene_node_reads(Engine& engine) {
     return clips;
 }
 
+/**
+ * The render target a texture's facade keeps (`stored_render_texture`), for
+ * a store of its `sampler`: one only a render target's texture has.
+ */
+[[nodiscard]] inline const RenderTextureRef& render_texture_of(const StoredTexture& texture) {
+    if (const auto* reference = stored_render_texture(texture))
+        return *reference;
+    throw Unsupported("A sampler is set only on a render target's texture.");
+}
+
 /** A scene node's name read off its handle (`scene_node_name`). */
 [[nodiscard]] inline Value scene_node_name_value(Engine& engine, const SceneNodeHandle& node) {
     if (auto name = detail::scene_node_name(engine, node))

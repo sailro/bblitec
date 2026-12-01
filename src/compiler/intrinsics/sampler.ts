@@ -32,19 +32,43 @@ export function compileSamplerIntrinsic(
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));
     const given = samplerDescriptor(context, call.arguments[1]);
+    return {
+        kind: "gpu-sampler",
+        cpp: pooledSamplerCpp(engine.cpp, pooledSamplerStateCpp(given)),
+        engineCpp: engine.cpp,
+        dataType: { kind: "handle", handle: "gpu-sampler" },
+    };
+}
+
+/**
+ * The state of the pool's sampler for a descriptor's members
+ * (`getOrCreateSampler`): each member the pool's key reads given or the
+ * pool's default, so equal keys are one sampler as upstream.
+ */
+export function pooledSamplerStateCpp(
+    given: ReadonlyMap<string, string | number>,
+): string {
     const key = new Map<string, string | number>();
     for (const [name, fallback] of pinnedSamplerKey(sharedPinnedContext())
         .members) {
         const value = given.get(name) ?? fallback;
         if (value !== undefined) key.set(name, value);
     }
-    return {
-        kind: "gpu-sampler",
-        cpp: `bbl::GpuSampler{bbl::gpu_device_identity(${engine.cpp}), bbl::texture_sampler_state(${gpuSamplerDescriptorCpp(key)})}`,
-        engineCpp: engine.cpp,
-        dataType: { kind: "handle", handle: "gpu-sampler" },
-    };
+    return `bbl::texture_sampler_state(${gpuSamplerDescriptorCpp(key)})`;
 }
+
+/** The pool's sampler on the engine's device, of a state (`pooledSamplerStateCpp`). */
+export function pooledSamplerCpp(engine: string, state: string): string {
+    return `bbl::GpuSampler{bbl::gpu_device_identity(${engine}), ${state}}`;
+}
+
+/** A sampler descriptor's refusals, as both pipelines read it. */
+export const SAMPLER_DESCRIPTOR_REFUSAL = {
+    unknown: "A sampler descriptor must be known at generation.",
+    member: (name: string) => `'${name}' is not a GPUSamplerDescriptor member.`,
+    kind: (name: string, kind: string) =>
+        `A sampler descriptor's '${name}' must be a ${kind} known at generation.`,
+} as const;
 
 /**
  * `device.createSampler(descriptor?)` on the engine's device: a new sampler
@@ -80,24 +104,21 @@ function samplerDescriptor(
     if (!descriptor) return given;
     const value = context.compileValue(descriptor);
     if (value.kind !== "record" || !value.recordProperties)
-        return context.fail(
-            descriptor,
-            "A sampler descriptor must be known at generation.",
-        );
+        return context.fail(descriptor, SAMPLER_DESCRIPTOR_REFUSAL.unknown);
     for (const [name, field] of Object.entries(value.recordProperties)) {
         if (absenceOf(field) === "undefined") continue;
         const member = gpuSamplerDescriptorMembers.get(name);
         if (!member)
             return context.fail(
                 descriptor,
-                `'${name}' is not a GPUSamplerDescriptor member.`,
+                SAMPLER_DESCRIPTOR_REFUSAL.member(name),
             );
         const known =
             member.kind === "string" ? field.staticString : field.staticNumber;
         if (known === undefined)
             return context.fail(
                 descriptor,
-                `A sampler descriptor's '${name}' must be a ${member.kind} known at generation.`,
+                SAMPLER_DESCRIPTOR_REFUSAL.kind(name, member.kind),
             );
         given.set(name, known);
     }

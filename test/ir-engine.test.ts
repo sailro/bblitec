@@ -3747,6 +3747,36 @@ await startEngine(engine);
     assert.ok(manifest.features.includes("mesh:thin-instances"));
 });
 
+test("splits a helper's effect per name it is called with, and samples a render target through a pooled sampler", () => {
+    const { cpp } = compileIrSource(
+        `import { addTaskAtStart, createEffectRenderTask, createEffectWrapper, createEngine, createRenderTargetTexture, createSceneContext, getOrCreateSampler, registerScene, startEngine } from "babylon-lite";
+const FILL = "@fragment fn effectFragment(input:EffectVertexOutput)->@location(0) vec4<f32>{return vec4<f32>(input.vUV, 0.0, 1.0);}";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const filled = (name: string) => {
+    const target = createRenderTargetTexture(engine, { lbl: name, format: "rgba8unorm", samples: 1, size: { width: 4, height: 4 } });
+    const effect = createEffectWrapper(engine, { name, fragmentWGSL: FILL });
+    addTaskAtStart(scene, createEffectRenderTask({ name, effect, target: target.rt, clear: true }, engine, scene));
+    return target;
+};
+filled("smooth");
+const sharp = filled("sharp");
+sharp.texture.sampler = getOrCreateSampler(engine, { magFilter: "nearest", minFilter: "nearest" });
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "sampler.ts" },
+    );
+    // One effect descriptor per name the calls pass (`callSelectors`).
+    assert.equal(cpp.match(/bbl::create_effect_wrapper\(/g)?.length, 2, cpp);
+    // The pool's sampler, its key's members the descriptor's or the pool's,
+    // set on the render target the texture keeps (`renderTextureSamplerCpp`).
+    assert.match(
+        cpp,
+        /bbl::set_render_texture_sampler\(\w+, bbl::ir::render_texture_of\([^\n]*\.mag_filter = std::string\("nearest"\), \.min_filter = std::string\("nearest"\)/,
+    );
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,

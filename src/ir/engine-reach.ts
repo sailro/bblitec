@@ -249,6 +249,11 @@ import { AssetRegistry } from "../compiler/asset-registry.js";
 import { configureDecoderBase } from "../compiler/asset-decoders.js";
 import { GEOMETRY_VELOCITY } from "../compiler/intrinsics/geometry-velocity.js";
 import {
+    pooledSamplerStateCpp,
+    SAMPLER_DESCRIPTOR_REFUSAL,
+} from "../compiler/intrinsics/sampler.js";
+import { gpuSamplerDescriptorMembers } from "../lowering/gpu-schema.js";
+import {
     BABYLON_LOAD_OPTIONS,
     BABYLON_LOAD_OPTIONS_REFUSAL,
     compressedTextureLoadCpp,
@@ -4831,6 +4836,37 @@ function reachOnce(
                     effectWrapperDescriptor(options),
                 );
                 prepared.set(options, `${index}u`);
+                return undefined;
+            }
+            // The pool's sampler: its descriptor generation knows, each
+            // member a GPUSamplerDescriptor's, as the entry compiler reads it.
+            case "getOrCreateSampler": {
+                const descriptor = argument(call, 1);
+                if (!descriptor) return undefined;
+                const known = generationValue(descriptor);
+                if (!isKnownRecord(known))
+                    return refuse(
+                        descriptor.node,
+                        SAMPLER_DESCRIPTOR_REFUSAL.unknown,
+                    );
+                const given = new Map<string, string | number>();
+                for (const [member, value] of Object.entries(known)) {
+                    if (value === undefined) continue;
+                    const kind = gpuSamplerDescriptorMembers.get(member)?.kind;
+                    if (!kind)
+                        return refuse(
+                            descriptor.node,
+                            SAMPLER_DESCRIPTOR_REFUSAL.member(member),
+                        );
+                    if (typeof value !== kind)
+                        return refuse(
+                            descriptor.node,
+                            SAMPLER_DESCRIPTOR_REFUSAL.kind(member, kind),
+                        );
+                    if (typeof value === "string" || typeof value === "number")
+                        given.set(member, value);
+                }
+                prepared.set(descriptor, pooledSamplerStateCpp(given));
                 return undefined;
             }
             case "createEffectRenderer": {

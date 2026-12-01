@@ -107,6 +107,7 @@ import {
     optionalRenderTextureValueCpp,
     postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
+    renderTextureSamplerCpp,
     sceneCameraAssignmentCpp,
     SPLAT_DATA_UPDATE,
     GPU_ERROR_LISTENER,
@@ -848,6 +849,20 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             return primitive ? { cpp: location, primitive } : { cpp: location };
         },
         write: (object, name, value, node, operator) => {
+            // A render target's texture's sampler (`renderTextureSamplerCpp`),
+            // the texture's target checked at run time.
+            if (object.handle === "texture" && name === "sampler")
+                return operator === undefined
+                    ? renderTextureSamplerCpp(
+                          options.engine,
+                          `bbl::ir::render_texture_of(${object.cpp})`,
+                          spellArgument(
+                              { kind: "handle", handle: "gpu-sampler" },
+                              value,
+                              name,
+                          ),
+                      )
+                    : refuse(node, "A texture's sampler is stored whole.");
             // A camera scalar's write versions the camera on a change.
             const cameraField =
                 object.handle === "camera" &&
