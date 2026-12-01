@@ -1070,6 +1070,53 @@ main().catch(console.error);
     );
 });
 
+test("knows an element of a push-only array while every push gives the same value", () => {
+    const source = (
+        extra: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+function keep(list: unknown[]): number {
+    return list.length;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const materials = [];
+    materials.push(createPbrMaterial({ baseColorFactor: [0.5, 0.5, 0.5, 1] }));
+    ${extra}
+    for (let i = 0; i < canvas.width % 7; i++) {
+        const sphere = createSphere(engine);
+        sphere.material = materials[i % materials.length]!;
+        addToScene(scene, sphere);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source(""), { fileName: "pushed.ts" });
+    assert.ok(cpp.includes("bbl::set_mesh_material("), cpp);
+    // Any other use may change the array, and another push may give
+    // another value: the element is no longer known.
+    for (const extra of [
+        "materials[0] = createPbrMaterial({});",
+        "materials.splice(0, 1);",
+        "materials.unshift(createPbrMaterial({}));",
+        "const alias = materials; alias.length = 0;",
+        "keep(materials);",
+        "materials.push(createPbrMaterial({ alpha: 0.5 }));",
+    ])
+        assert.throws(
+            () => compileIrSource(source(extra), { fileName: "pushed.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail ===
+                    "A mesh material the engine reach does not know.",
+            extra,
+        );
+});
+
 test("names a shader material whose name generation does not know by its position", () => {
     const source = `import {
     addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,

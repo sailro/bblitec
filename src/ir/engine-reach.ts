@@ -4622,6 +4622,90 @@ export function engineReach(
             );
         });
     };
+    /** `xs.push(v)` on a local, one value pushed: the local and the value. */
+    const pushCall = (
+        value: IrExpression,
+    ):
+        | { readonly local: IrLocal; readonly value: IrExpression }
+        | undefined => {
+        if (
+            value.kind !== "call" ||
+            value.callee.kind !== "intrinsic" ||
+            value.callee.name !== "Array.prototype.push" ||
+            value.arguments.length !== 1 ||
+            value.arguments[0]!.spread
+        )
+            return undefined;
+        const receiver = value.callee.receiver && unview(value.callee.receiver);
+        return receiver?.kind === "local"
+            ? { local: receiver.local, value: value.arguments[0]!.value }
+            : undefined;
+    };
+    /** What each push site pushed, on every walk that reached it. */
+    const pushedValues = new Map<IrExpression, (Reached | undefined)[]>();
+    const pushSiteMemo = new Map<
+        IrLocal,
+        readonly IrExpression[] | undefined
+    >();
+    /**
+     * A local an empty array literal declares that only pushes grow: its
+     * push sites, where every use of it is a one-value push, an element
+     * read or a length read, and nothing stores through it. Any other use
+     * (an element store, a splice, an alias, an argument) may change it.
+     */
+    const pushSites = (local: IrLocal): readonly IrExpression[] | undefined => {
+        if (pushSiteMemo.has(local)) return pushSiteMemo.get(local);
+        const initializer = localInitializer(local);
+        const array = initializer && unview(initializer);
+        let sites: IrExpression[] | undefined;
+        if (
+            !local.reassigned &&
+            array?.kind === "array" &&
+            array.elements.length === 0
+        ) {
+            const found: IrExpression[] = [];
+            const isLocal = (value: IrExpression): boolean => {
+                const read = unview(value);
+                return read.kind === "local" && read.local === local;
+            };
+            let reads = 0;
+            let allowed = 0;
+            for (const fn of program.functions)
+                walkFunction(fn, (each) => {
+                    if (each.kind === "local" && each.local === local) reads++;
+                    if (pushCall(each)?.local === local) {
+                        found.push(each);
+                        allowed++;
+                    } else if (
+                        (each.kind === "element" && isLocal(each.object)) ||
+                        (each.kind === "property" &&
+                            each.name === "length" &&
+                            isLocal(each.object))
+                    )
+                        allowed++;
+                });
+            if (!storedThrough().has(local) && reads === allowed) sites = found;
+        }
+        pushSiteMemo.set(local, sites);
+        return sites;
+    };
+    /**
+     * An element of a push-only array (`pushSites`) at a run-time index:
+     * the one value every push site gave, on every walk that reached it,
+     * once every site was reached; undefined otherwise.
+     */
+    const pushedElementOf = (object: IrExpression): Reached | undefined => {
+        const read = unview(object);
+        const sites = read.kind === "local" ? pushSites(read.local) : undefined;
+        if (!sites || sites.length === 0) return undefined;
+        const values = sites.map((site) => pushedValues.get(site));
+        if (values.some((each) => !each || each.length === 0)) return undefined;
+        const [first] = values[0]!;
+        return first &&
+            values.every((each) => each!.every((value) => value === first))
+            ? first
+            : undefined;
+    };
     /** What the reach knows of an element of what it reached, at a run-time index. */
     const elementOf = (owner: Reached | undefined): Reached | undefined =>
         owner?.kind === "runtime-meshes"
@@ -4670,6 +4754,15 @@ export function engineReach(
                     );
                 const name = engineCallName(value);
                 reachMemberFeature(value);
+                // A push onto a local array: what it pushes, as this walk
+                // reaches it (`pushedElementOf`).
+                const pushed = name === undefined ? pushCall(value) : undefined;
+                if (pushed) {
+                    const values = pushedValues.get(value) ?? [];
+                    values.push(expression(pushed.value));
+                    pushedValues.set(value, values);
+                    return undefined;
+                }
                 if (name === undefined) {
                     // \`Promise.all([...])\` a realm program keeps: its
                     // elements run in order, once each, and it settles
@@ -4892,7 +4985,7 @@ export function engineReach(
                     };
                 return owner?.kind === "tuple" && typeof index === "number"
                     ? owner.values[index]
-                    : elementOf(owner);
+                    : (elementOf(owner) ?? pushedElementOf(value.object));
             }
             case "assign": {
                 reachMemberFeature(value);
@@ -5837,7 +5930,10 @@ export function engineReach(
         if (read.kind === "property")
             return member(runtimeValue(read.object), read.name);
         if (read.kind === "element")
-            return elementOf(runtimeValue(read.object));
+            return (
+                elementOf(runtimeValue(read.object)) ??
+                pushedElementOf(read.object)
+            );
         if (read.kind === "conditional")
             return selectedMaterial(
                 runtimeValue(read.then),
@@ -5856,9 +5952,11 @@ export function engineReach(
         const calls: { name?: string; call: IrExpression; fn?: IrFunction }[] =
             [];
         const stores: IrExpression[] = [];
+        const pushes: IrExpression[] = [];
         const visit = (value: IrExpression): void => {
             if (writesCameraType(value)) unorderedCameraWrite(value.node);
             reachMemberFeature(value);
+            if (pushCall(value)) pushes.push(value);
             const name = engineCallName(value);
             const fn = programCallee(value);
             if (name !== undefined) calls.push({ name, call: value });
@@ -5908,6 +6006,13 @@ export function engineReach(
                     );
                 else if (name !== undefined) constructAt(name, call);
             });
+        }
+        // A push records what the run gives it (`pushedElementOf`).
+        for (const push of pushes) {
+            const pushed = pushCall(push);
+            const values = pushedValues.get(push) ?? [];
+            values.push(pushed && runtimeValue(pushed.value));
+            pushedValues.set(push, values);
         }
         // A store records as in run order, on what the reach knows of its
         // object and value (`recordedStore`).
