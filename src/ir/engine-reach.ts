@@ -1145,6 +1145,15 @@ export function engineReach(
     /** Whether a property read may run a getter's code (`definesAccessors`). */
     const accessorReads = definesAccessors(program);
     let scenes = 0;
+    /** A scene the program creates (`createSceneContext`, `createOverlayScene`). */
+    const newScene = (): Reached => ({
+        kind: "scene",
+        value: {
+            kind: "scene",
+            cpp: `scene${scenes++}`,
+            sceneTopologyState: { lights: [] },
+        },
+    });
     /** What `executedModuleReference` reads: the program's symbols and its file. */
     const moduleReferences: ExecutedModuleReferenceContext = {
         symbols: new CompilerSymbols(checker),
@@ -2101,15 +2110,11 @@ export function engineReach(
                         samples,
                     );
                 });
-                return {
-                    kind: "scene",
-                    value: {
-                        kind: "scene",
-                        cpp: `scene${scenes++}`,
-                        sceneTopologyState: { lights: [] },
-                    },
-                };
+                return newScene();
             }
+            // An overlay is a scene of its own, drawing over its base.
+            case "createOverlayScene":
+                return newScene();
             case "createArcRotateCamera":
             case "createFreeCamera":
             case "createDefaultCamera": {

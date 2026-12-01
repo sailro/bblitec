@@ -2007,6 +2007,36 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
     });
 }
 
+/** The features an overlay scene reaches (the pin's overlay-scene.ts and the frame-graph targets it borrows). */
+export const OVERLAY_SCENE_FEATURES = [
+    "scene:overlay",
+    "renderer:geometry-output",
+    "frame-graph:resources",
+    "frame-graph:target-disposal",
+] as const;
+
+/** `createOverlayScene`'s targets: its color target and its optional resolve target (none an invalid handle). */
+export function overlayTargetsCpp(rt: string, rst?: string): string {
+    return `bbl::OverlayTargets{${rt}, ${rst ?? "bbl::RenderTargetHandle{}"}}`;
+}
+
+/** The IR's overlay targets: an object literal of render targets, `rt` and an optional `rst`. */
+function overlayTargetsFromBag(options: SpelledField): string {
+    for (const name of options.names ?? [])
+        if (name !== "rt" && name !== "rst")
+            options.fail(`Overlay options support only rt and rst, not '${name}'.`);
+    const target = (name: string) => {
+        const value = options.field?.(name);
+        if (value && value.handle !== "render-target")
+            options.fail(`Overlay ${name} requires a render target.`);
+        return value?.cpp;
+    };
+    return overlayTargetsCpp(
+        target("rt") ?? options.fail("Overlay options require a color target (rt)."),
+        target("rst"),
+    );
+}
+
 /**
  * A texture slot's value as the frame-graph reference it binds: a texture
  * a task publishes as it is, a render target's colour attachment.
@@ -2289,6 +2319,20 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
         required: 1,
         spell: (_engine, [engine]) => `bbl::create_scene_context(${engine})`,
+        result: "scene",
+        synchronous: true,
+    },
+    /** An overlay of a scene, drawing into the caller's targets (`overlayTargetsCpp`). */
+    createOverlayScene: {
+        ordered: true,
+        features: OVERLAY_SCENE_FEATURES,
+        parameters: [
+            handle("scene"),
+            { kind: "bag", spell: overlayTargetsFromBag },
+        ],
+        required: 2,
+        spell: (_engine, [base, targets]) =>
+            `bbl::create_overlay_scene(${base}, ${targets})`,
         result: "scene",
         synchronous: true,
     },

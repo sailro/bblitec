@@ -45,6 +45,7 @@ import type {
     IrCallee,
     IrClass,
     IrExpression,
+    IrField,
     IrFunction,
     IrLayout,
     IrLocal,
@@ -896,6 +897,30 @@ class ProgramEmitter {
     }
 
     /**
+     * The fields of a record `value` holds, where every object it can be
+     * is a literal's and every such literal has the same fields in the same
+     * order (`IrStorage.layouts`), never absent: undefined otherwise.
+     */
+    private recordShape(value: IrExpression): readonly IrField[] | undefined {
+        const held = this.storage.representation(value);
+        if (held.kind !== "object" || held.absent !== "none") return undefined;
+        const [first, ...others] = this.storage.layouts(value);
+        if (
+            !first ||
+            [first, ...others].some((layout) => layout.kind !== "literal") ||
+            others.some(
+                (layout) =>
+                    layout.fields.length !== first.fields.length ||
+                    layout.fields.some(
+                        (field, index) => field.name !== first.fields[index]!.name,
+                    ),
+            )
+        )
+            return undefined;
+        return first.fields;
+    }
+
+    /**
      * An operand of an engine operation: its C++ as held, its IR, its
      * handle. An object or array literal's (an options bag, a tuple) is
      * spelled whole, field by field or element by element, when engine
@@ -931,6 +956,32 @@ class ProgramEmitter {
                 },
             };
         }
+        // A record a local holds (options a parameter takes), every object
+        // of which literals of one shape made: an options bag reads its
+        // fields off it.
+        const shape =
+            object.kind === "local" ? this.recordShape(expression) : undefined;
+        const record: EngineOperand["record"] = shape && {
+            names: shape.map((field) => field.name),
+            field: (name: string) => {
+                const field = shape.find((each) => each.name === name);
+                return (
+                    field &&
+                    this.engineOperand(
+                        {
+                            kind: "property",
+                            object: expression,
+                            name,
+                            optional: false,
+                            node: expression.node,
+                            type: field.type,
+                        },
+                        scope,
+                        bindings,
+                    )
+                );
+            },
+        };
         // Spelled once, where engine emission spells the operand: one it reads
         // only at generation (a pinned constant's name) refuses nothing.
         let spelledOnce: Spelled | undefined;
@@ -953,6 +1004,7 @@ class ProgramEmitter {
                     return spelledValue().cpp;
                 },
                 expression,
+                ...(record ? { record } : {}),
                 typedArray: (element, what) => {
                     const spelled = spelledValue();
                     return spelled.held === "value"

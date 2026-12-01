@@ -197,9 +197,11 @@ main().catch(console.error);
 test("keeps an entry wrapper async where an await does not settle at generation: a realm program", () => {
     const { facts, dump } = staged(`import { createEngine } from "babylon-lite";
 async function main(): Promise<void> {
-    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
     await new Promise<void>((resolve) => setTimeout(resolve, 1));
     void engine;
+    canvas.dataset.ready = "true";
 }
 main().catch(console.error);
 `);
@@ -2014,13 +2016,14 @@ async function main(): Promise<void> {
     ${lookup}
     await new Promise<void>((resolve) => setTimeout(resolve, 1));
     await startEngine(engine);
+    canvas.dataset.ready = "true";
 }
 main().catch(console.error);
 `;
     // A bare canvas query selects the host's own canvas.
     const bare = lowerIrSource(
         realm(
-            `const engine = await createEngine(document.querySelector("canvas") as HTMLCanvasElement);`,
+            `const canvas = document.querySelector("canvas") as HTMLCanvasElement; const engine = await createEngine(canvas);`,
         ),
         { fileName: "realm-bare-canvas.ts" },
     );
@@ -2029,7 +2032,7 @@ main().catch(console.error);
         () =>
             lowerIrSource(
                 realm(
-                    `const engine = await createEngine(document.getElementById("a") as HTMLCanvasElement); await createEngine(document.getElementById("b") as HTMLCanvasElement);`,
+                    `const canvas = document.getElementById("a") as HTMLCanvasElement; const engine = await createEngine(canvas); await createEngine(document.getElementById("b") as HTMLCanvasElement);`,
                 ),
                 { fileName: "realm-two-canvases.ts" },
             ),
@@ -2580,6 +2583,73 @@ main().catch(console.error);
                 fileName: resolve(output, "input.ts"),
             }),
         /no base URL to resolve 'external\.bin'/,
+    );
+});
+
+test("draws an overlay scene into its base's targets, on an engine created as an argument", () => {
+    const source = (targets: string) => `import { addToScene, createArcRotateCamera, createEngine, createHemisphericLight, createOverlayScene, createRenderTarget, createSceneContext, createSphere, registerScene, startEngine, type EngineContext } from "babylon-lite";
+async function run(engine: EngineContext): Promise<void> {
+    const root = createSceneContext(engine);
+    root.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const target = createRenderTarget({ lbl: "overlay-target", format: engine.format, samples: 1, size: engine });
+    const overlay = createOverlayScene(root, ${targets});
+    overlay.camera = root.camera;
+    addToScene(overlay, createHemisphericLight([0, 1, 0], 1));
+    addToScene(overlay, createSphere(engine, { diameter: 1 }));
+    await registerScene(root);
+    await registerScene(overlay);
+    await startEngine(engine);
+}
+// A shared module's export the entry never calls: nothing of it runs.
+export async function unused(engine: EngineContext): Promise<void> {
+    await run(engine);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    await run(await createEngine(canvas));
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source("{ rt: target }"), {
+        fileName: "overlay.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::create_overlay_scene\(\w+, bbl::OverlayTargets\{\w+, bbl::RenderTargetHandle\{\}\}\)/,
+    );
+    assert.ok(manifest.features.includes("scene:overlay"));
+    assert.throws(
+        () => compileIrSource(source("{ rt: target, clr: true }"), { fileName: "overlay.ts" }),
+        /Overlay options support only rt and rst, not 'clr'/,
+    );
+    assert.throws(
+        () => compileIrSource(source("{ rst: target }"), { fileName: "overlay.ts" }),
+        /Overlay options require a color target \(rt\)/,
+    );
+});
+
+test("refuses an engine program kept asynchronous without a canvas ready gate", () => {
+    const source = (ready: string) => `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    ${ready}
+}
+main().catch(console.error);
+`;
+    // Its window realm's capture would precede its first drawn frame.
+    assert.throws(
+        () => compileIrSource(source(""), { fileName: "ungated.ts" }),
+        /without a canvas ready gate, is not reached yet/,
+    );
+    assert.match(
+        compileIrSource(source('canvas.dataset.ready = "true";'), {
+            fileName: "gated.ts",
+        }).cpp,
+        /window_defer_capture_until_canvas_ready/,
     );
 });
 

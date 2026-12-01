@@ -3,6 +3,8 @@ import {
     copyToTextureTaskCpp,
     frameGraphTaskFeatures,
     geometryRendererTaskCpp,
+    OVERLAY_SCENE_FEATURES,
+    overlayTargetsCpp,
     postProcessCompositeCpp,
     postProcessTaskCpp,
     RENDER_TASK_TRANSMISSION,
@@ -357,10 +359,8 @@ export function compileOverlayBase(
     context.expectKind(base, "scene", argument);
     if (base.surfaceCanvas)
         context.fail(argument, overlayRefusals.auxiliarySurface);
-    context.reachFeature("scene:overlay", argument);
-    context.reachFeature("renderer:geometry-output", argument);
-    context.reachFeature("frame-graph:resources", argument);
-    context.reachFeature("frame-graph:target-disposal", argument);
+    for (const feature of OVERLAY_SCENE_FEATURES)
+        context.reachFeature(feature, argument);
     return base;
 }
 
@@ -374,7 +374,7 @@ export function compileOverlayTargets(
     const members = retainedOptions(context, context.compileValue(site), site);
     const baseEngine = context.requireEngine(base, site);
     let rt: string | undefined;
-    let rst = "bbl::RenderTargetHandle{}";
+    let rst: string | undefined;
     for (const member of members) {
         if (member.name !== "rt" && member.name !== "rst")
             return context.fail(
@@ -422,7 +422,7 @@ export function compileOverlayTargets(
             site,
             "Overlay options require a color target (rt).",
         );
-    return `bbl::OverlayTargets{${rt}, ${rst}}`;
+    return overlayTargetsCpp(rt, rst);
 }
 
 export function compileEngineIntrinsic(

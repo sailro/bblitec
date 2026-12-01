@@ -227,6 +227,15 @@ export interface EngineOperand {
     readonly handle?: EngineObjectKind;
     /** An object literal operand's field, spelled when asked. */
     readonly field?: (name: string) => EngineOperand | undefined;
+    /**
+     * A record a local holds, no literal, every object of which literals of
+     * one shape made (`recordShape`): its field names in that shape's order
+     * and its fields read off it, which an options bag takes (`spelledField`).
+     */
+    readonly record?: {
+        readonly names: readonly string[];
+        readonly field: (name: string) => EngineOperand | undefined;
+    };
     /** An array literal operand's elements, spelled when asked. */
     readonly elements?: () => readonly EngineOperand[];
     /**
@@ -1480,12 +1489,15 @@ function engineCallResult(
 }
 
 function spelledField(operand: EngineOperand, operation: string): SpelledField {
-    const { field, elements, lanes } = operand;
+    const { elements, lanes } = operand;
+    const field = operand.field ?? operand.record?.field;
     const object = unview(operand.expression);
     return {
         ...(object.kind === "object"
             ? { names: object.layout.fields.map((each) => each.name) }
-            : {}),
+            : operand.record
+              ? { names: operand.record.names }
+              : {}),
         get cpp() {
             return operand.cpp;
         },

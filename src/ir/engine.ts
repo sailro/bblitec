@@ -158,6 +158,7 @@ export function engineStage(
         reactionsAtOnce.set(checker, (call) =>
             reactionOrderIsUnobservable(order, call),
         );
+    dropUncalledDeclarations(program);
     let engine = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
@@ -184,9 +185,12 @@ export function engineStage(
     }
     if (search !== undefined) foldPageSearch(program, search);
     foldPinnedConstants(program, checker);
-    // Before the awaits settle: a fetch it folds awaits nothing any more.
+    hoistEngineArguments(program);
+    // Before the awaits settle: a fetch it folds awaits nothing any more,
+    // nor does a branch generation does not take (a debug import).
     recordLocalInitializers(program);
     foldPackagedFetches(program);
+    pruneSettledBranches(program);
     const helpers = settleAwaitedHelpers(program, checker);
     // A top-level await settles in the entry itself.
     const topLevel = program.entry.async
@@ -221,6 +225,21 @@ export function engineStage(
         realm,
         new Set([...canvases, ...surfaces]),
     );
+    const canvasReadyGate = realm && writesCanvasReady(program, canvases);
+    // A window realm's capture waits for its canvas's `data-ready`; one the
+    // program never raises is taken at the window's first frame, before the
+    // asynchronous entry draws (the entry compiler runs such a program as a
+    // plain engine program, its frame yields after startEngine as start
+    // continuations).
+    if (realm && !canvasReadyGate) {
+        const kept = program.functions.find(
+            (fn) => fn.async && !generationOnly.has(fn),
+        )!;
+        refuse(
+            unsettledAwait(kept, checker)?.node ?? kept.declaration,
+            "An engine program kept asynchronous past an await the IR does not settle, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
+        );
+    }
     return {
         engine,
         entryWrapper: wrapper?.function,
@@ -238,7 +257,7 @@ export function engineStage(
                   (message) => refuse(canvas.sourceFile, message),
               )
             : [],
-        canvasReadyGate: realm && writesCanvasReady(program, canvases),
+        canvasReadyGate,
         engineLocal: engine_,
         surfaceCanvases: surfaces,
         realmCanvases: realm ? canvases : new Set(),
@@ -1931,6 +1950,96 @@ export function engineConstantName(
  * not (a realm program creates its engine behind one); refuses a second
  * engine.
  */
+/**
+ * The engine a call of a program function creates as its first argument
+ * (`run(await createEngine(canvas))`), held in a local of its own declared
+ * just before the call, as `engineLocal` finds the program's engine: the
+ * callee is a function, so nothing runs between the two.
+ */
+function hoistEngineArguments(program: IrProgram): void {
+    let next =
+        Math.max(
+            -1,
+            ...program.functions.flatMap((fn) => [
+                ...fn.locals.map((local) => local.id),
+                ...fn.parameters.map((parameter) => parameter.local.id),
+            ]),
+        ) + 1;
+    for (const fn of program.functions) {
+        const hoist = (block: IrBlock): void => {
+            const statements = block.statements;
+            for (let at = 0; at < statements.length; at++) {
+                const statement = statements[at]!;
+                for (const nested of nestedBlocks(statement)) hoist(nested);
+                const value =
+                    statement.kind === "declare"
+                        ? statement.initializer
+                        : statement.kind === "expression" ||
+                            statement.kind === "return"
+                          ? statement.value
+                          : undefined;
+                const awaited = value?.kind === "await" ? value : undefined;
+                const call = awaited?.value ?? value;
+                const created = call?.kind === "call" ? call.arguments[0] : undefined;
+                if (
+                    call?.kind !== "call" ||
+                    call.callee.kind !== "function" ||
+                    !created ||
+                    created.spread
+                )
+                    continue;
+                const creation = unview(created.value);
+                if (
+                    engineCallName(
+                        creation.kind === "await"
+                            ? unview(creation.value)
+                            : creation,
+                    ) !== "createEngine"
+                )
+                    continue;
+                const local: IrLocal = {
+                    id: next++,
+                    name: "engine",
+                    type: created.value.type,
+                    declaration: created.value.node,
+                    function: fn,
+                    captured: false,
+                    reassigned: false,
+                };
+                fn.locals.push(local);
+                const hoisted: IrExpression = {
+                    ...call,
+                    arguments: [
+                        {
+                            ...created,
+                            value: {
+                                kind: "local",
+                                local,
+                                node: created.value.node,
+                                type: created.value.type,
+                            },
+                        },
+                        ...call.arguments.slice(1),
+                    ],
+                };
+                const replaced = awaited ? { ...awaited, value: hoisted } : hoisted;
+                statements.splice(
+                    at,
+                    1,
+                    { kind: "declare", local, initializer: created.value },
+                    statement.kind === "declare"
+                        ? { ...statement, initializer: replaced }
+                        : statement.kind === "return"
+                          ? { ...statement, value: replaced }
+                          : { kind: "expression", value: replaced },
+                );
+                at++;
+            }
+        };
+        hoist(fn.body);
+    }
+}
+
 function engineLocal(program: IrProgram): IrLocal | undefined {
     let found: IrLocal | undefined;
     for (const fn of program.functions)
@@ -2265,6 +2374,33 @@ function settleEntryWrapper(
         return { function: fn, settled };
     }
     return undefined;
+}
+
+/**
+ * Removes the function declarations nothing calls or reads (a shared
+ * module's export the entry does not use) and the functions within them:
+ * only a call by name or a read as a value (`referencedFunction`) runs a
+ * declared function, so none of theirs ever runs. Every other function (the
+ * entry, a method, an arrow) stands for itself.
+ */
+function dropUncalledDeclarations(program: IrProgram): void {
+    const declarations = program.functions.filter(
+        (fn) => fn !== program.entry && ts.isFunctionDeclaration(fn.declaration),
+    );
+    const within = (inner: IrFunction, outer: IrFunction): boolean =>
+        inner !== outer &&
+        inner.declaration.getSourceFile() === outer.declaration.getSourceFile() &&
+        inner.declaration.pos >= outer.declaration.pos &&
+        inner.declaration.end <= outer.declaration.end;
+    const live = reachedFunctions(
+        program.functions.filter(
+            (fn) =>
+                !declarations.includes(fn) &&
+                !declarations.some((declaration) => within(fn, declaration)),
+        ),
+    );
+    if (live.size !== program.functions.length)
+        program.functions = program.functions.filter((fn) => live.has(fn));
 }
 
 /**
