@@ -7298,3 +7298,31 @@ await startEngine(engine);
         /createBox's size takes a number generation knows here\./,
     );
 });
+
+test("reads a tuple each call passes a function where its reach needs the value", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, setPbrUnlit, startEngine } from "babylon-lite";
+import type { EngineContext, Mesh } from "babylon-lite";
+type ColorTuple = [number, number, number];
+function createUnlitPbr(engine: EngineContext, color: ColorTuple) {
+    const mat = createPbrMaterial({ baseColorTexture: createSolidTexture2D(engine, color[0], color[1], color[2]), metallicFactor: 0 });
+    setPbrUnlit(mat, color);
+    return mat;
+}
+function helper(engine: EngineContext, color: ColorTuple): Mesh {
+    const box = createBox(engine, 1);
+    box.material = createUnlitPbr(engine, color);
+    return box;
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+addToScene(scene, helper(engine, [1, 0.5, 0]));
+addToScene(scene, helper(engine, [0, 0.5, 1]));
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "unlit-per-call.ts" },
+    );
+    assert.match(cpp, /bbl::set_pbr_unlit\(/);
+});

@@ -7436,7 +7436,9 @@ export function engineReach(
      * the function the block is the body of (the parameter itself, or a
      * creation a case split selects by it, `splitCreationCases`): a
      * material each call names, which only the walk of that call knows
-     * (the entry compiler's call inlined).
+     * (the entry compiler's call inlined). So does an engine call passing
+     * such a parameter where its reach reads the value generation knows (a
+     * `color3` parameter `known`, `setPbrUnlit`'s tint).
      */
     const needsRunOrder = (
         block: IrBlock,
@@ -7451,15 +7453,24 @@ export function engineReach(
                 value.target.kind === "property" &&
                 value.target.name === "material" &&
                 pinnedHandleKind(value.target.object.type) === "mesh"
-            ) {
-                walker((read) => {
-                    if (read.kind === "local" && parameters.has(read.local))
-                        needs = true;
-                }).expression(value.value);
-            }
+            )
+                if (readsAny(value.value, parameters)) needs = true;
             const name = engineCallName(value);
             const reached = name !== undefined && engineOperation(name);
             if (reached && !outOfOrderReach(name, value, reached)) needs = true;
+            // An argument whose generation value the reach reads, passed a
+            // parameter: what each call passes, which only its walk knows.
+            if (reached && value.kind === "call")
+                reached.parameters.forEach((parameter, index) => {
+                    const passed = value.arguments[index]?.value;
+                    if (
+                        parameter.kind === "color3" &&
+                        parameter.known &&
+                        passed &&
+                        readsAny(passed, parameters)
+                    )
+                        needs = true;
+                });
             if (joinedStore(value)) needs = true;
             const fn = name === undefined ? programCallee(value) : undefined;
             if (fn && engineFunctions.running.has(fn) && !seen.has(fn)) {
@@ -7469,6 +7480,17 @@ export function engineReach(
             }
         }).block(block);
         return needs;
+    };
+    /** Whether an expression reads one of `locals`. */
+    const readsAny = (
+        expression: IrExpression,
+        locals: ReadonlySet<IrLocal>,
+    ): boolean => {
+        let reads = false;
+        walker((read) => {
+            if (read.kind === "local" && locals.has(read.local)) reads = true;
+        }).expression(expression);
+        return reads;
     };
     /** The locals a function's parameters bind. */
     const parametersOf = (fn: IrFunction): ReadonlySet<IrLocal> =>
