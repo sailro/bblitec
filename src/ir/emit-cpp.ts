@@ -959,6 +959,7 @@ class ProgramEmitter {
         scope: Scope,
         bindings?: EngineBinding[],
         bindEffects = false,
+        propertyObject = false,
     ): EngineOperand {
         const object = unview(expression);
         const spell = () => this.spell(expression, scope).cpp;
@@ -1045,7 +1046,7 @@ class ProgramEmitter {
             });
             return (spelledOnce = { ...spelled, cpp: held });
         };
-        const handle = this.engineTypeOf(expression);
+        const handle = this.engineTypeOf(expression, propertyObject);
         // A render texture a task publishes, read where a slot takes it.
         const renderTexture = (): string | undefined => {
             const read = unview(expression);
@@ -1243,6 +1244,14 @@ class ProgramEmitter {
         };
     }
 
+    /** The object whose property an engine read or store takes (`engineOperand`'s `propertyObject`). */
+    private propertyObjectOperand(
+        expression: IrExpression,
+        scope: Scope,
+    ): EngineOperand {
+        return this.engineOperand(expression, scope, undefined, false, true);
+    }
+
     /**
      * The engine object an expression is: its handle as storage holds it,
      * or, held in a dynamic place, the one its type names (storage's
@@ -1253,17 +1262,20 @@ class ProgramEmitter {
      */
     private engineTypeOf(
         expression: IrExpression,
+        propertyObject = false,
     ): EngineObjectKind | undefined {
         const read = unview(expression);
         // An engine object's property a helper reads as another engine
         // object (`engine._device`, the GPU device).
         const owner =
             read.kind === "property"
-                ? this.engineTypeOf(read.object)
+                ? this.engineTypeOf(read.object, true)
                 : undefined;
-        // A DOM element that may be absent: a read of its property unboxes
-        // it checked, a TypeError for null as JavaScript's.
+        // Where a property of it is read or stored (`propertyObject`), a
+        // DOM element that may be absent, unboxed checked (a TypeError for
+        // null, as JavaScript's), or an element's view.
         const element = (value: IrExpression): EngineObjectKind | undefined => {
+            if (!propertyObject) return undefined;
             const representation = this.storage.representation(value);
             return representation.kind === "handle" &&
                 representation.handle === "ui-element"
@@ -1277,7 +1289,8 @@ class ProgramEmitter {
             engineHandleKind(expression.type) ??
             engineHandleKind(read.type) ??
             // An element's view: its class list, style or dataset.
-            (owner === "ui-element" &&
+            (propertyObject &&
+            owner === "ui-element" &&
             read.kind === "property" &&
             ["classList", "style", "dataset"].includes(read.name)
                 ? "ui-element"
@@ -1479,10 +1492,10 @@ class ProgramEmitter {
         if (
             value.kind !== "assign" ||
             value.target.kind !== "property" ||
-            !this.engineTypeOf(value.target.object)
+            !this.engineTypeOf(value.target.object, true)
         )
             return undefined;
-        const object = this.engineOperand(value.target.object, scope);
+        const object = this.propertyObjectOperand(value.target.object, scope);
         return this.engine(value.node, scope).write(
             object,
             value.target.name,
@@ -1507,7 +1520,7 @@ class ProgramEmitter {
         if (
             expression.operator !== undefined ||
             target.kind !== "property" ||
-            !this.engineTypeOf(target.object)
+            !this.engineTypeOf(target.object, true)
         )
             return undefined;
         const node = expression.node;
@@ -1524,7 +1537,7 @@ class ProgramEmitter {
             );
         const stored = this.temporary();
         const write = this.engine(node, scope).write(
-            this.engineOperand(target.object, scope),
+            this.propertyObjectOperand(target.object, scope),
             target.name,
             { ...value, cpp: stored },
             node,
@@ -1576,10 +1589,13 @@ class ProgramEmitter {
         scope: Scope,
     ): Spelled | undefined {
         const vector = expression.object;
-        if (vector.kind !== "property" || !this.engineTypeOf(vector.object))
+        if (
+            vector.kind !== "property" ||
+            !this.engineTypeOf(vector.object, true)
+        )
             return undefined;
         const read = this.engine(expression.node, scope).vectorComponentRead(
-            this.engineOperand(vector.object, scope),
+            this.propertyObjectOperand(vector.object, scope),
             vector.name,
             expression.name,
         );
@@ -1602,10 +1618,13 @@ class ProgramEmitter {
             return undefined;
         // Through a view of the member (`material._anisotropy!.intensity`).
         const vector = unview(value.target.object);
-        if (vector.kind !== "property" || !this.engineTypeOf(vector.object))
+        if (
+            vector.kind !== "property" ||
+            !this.engineTypeOf(vector.object, true)
+        )
             return undefined;
         return this.engine(value.node, scope).vectorComponentWrite(
-            this.engineOperand(vector.object, scope),
+            this.propertyObjectOperand(vector.object, scope),
             vector.name,
             value.target.name,
             this.engineOperand(value.value, scope),
@@ -3209,10 +3228,13 @@ class ProgramEmitter {
                 const target = this.renderTaskTargetRead(expression, scope);
                 if (target) return target;
                 // An engine object's property is the engine's.
-                if (this.engineTypeOf(expression.object))
+                if (this.engineTypeOf(expression.object, true))
                     return this.engineResult(
                         this.engine(node, scope).read(
-                            this.engineOperand(expression.object, scope),
+                            this.propertyObjectOperand(
+                                expression.object,
+                                scope,
+                            ),
                             expression.name,
                             node,
                         ),
