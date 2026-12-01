@@ -4785,9 +4785,18 @@ export function engineReach(
                 return undefined;
             }
             // A light leaves the scene's light topology; a node reaches the
-            // node transforms, as the entry compiler's removal does.
+            // node transforms, as the entry compiler's removal does. A
+            // mesh, whichever builder made it, records nothing: its type
+            // says so (`outOfOrderReach`'s rule).
             case "removeFromScene": {
                 const [scene, resource] = args;
+                const removed = argument(call, 1);
+                if (
+                    resource === undefined &&
+                    removed &&
+                    pinnedHandleKind(removed.type) === "mesh"
+                )
+                    return undefined;
                 if (resource?.kind === "light") {
                     if (scene?.kind !== "scene")
                         return refuse(

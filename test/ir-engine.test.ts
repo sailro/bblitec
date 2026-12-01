@@ -7623,6 +7623,25 @@ if (Math.random() > 0.5) removeFromScene(scene, box);
             ),
         /records per call, where the engine reach does not walk it once in run order/,
     );
+    // In run order, a mesh whichever builder made it, which the reach
+    // need not know: its type says it is one.
+    const unknown = compileIrSource(
+        source("").replace(
+            "addToScene(scene, light);",
+            `addToScene(scene, light);
+const meshes: Mesh[] = [];
+meshes.push(Math.random() > 0.5 ? createBox(engine) : box);
+removeFromScene(scene, meshes[0]!);`,
+        ).replace(
+            'from "babylon-lite";',
+            'from "babylon-lite";\nimport type { Mesh } from "babylon-lite";',
+        ),
+        { fileName: "remove-unknown-mesh.ts" },
+    );
+    assert.match(
+        unknown.cpp,
+        /bbl::remove_from_scene\([^;]*, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\([^;]*, 0\.0\), "a mesh"\)\)/,
+    );
 });
 
 test("enables a geometry task's velocity and sizes a box per call at run time", () => {
