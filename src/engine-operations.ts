@@ -1205,6 +1205,11 @@ export interface EngineOperation {
     /** The handle kind of its result; undefined for none. */
     readonly result?: EngineObjectKind;
     /**
+     * The operand its result clones, by index: a mesh's clone is a mesh of
+     * its own (`recordMeshClone`), whatever node `result` names.
+     */
+    readonly cloneOf?: number;
+    /**
      * How the result's handle storage holds the native result, when that is
      * not of the handle's type (a solid texture, held as a file one).
      */
@@ -6369,6 +6374,7 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [node]) => `bbl::clone_scene_node(${engine}, ${node})`,
         result: "scene-node",
+        cloneOf: 0,
         synchronous: true,
     },
     /**

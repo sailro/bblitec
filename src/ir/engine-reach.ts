@@ -2742,6 +2742,17 @@ function reachOnce(
                 ),
             );
         }
+        // A scene mesh's clone, in run order, a mesh of its own
+        // (`EngineOperation.cloneOf`, the entry compiler's rule).
+        const cloned =
+            reached.cloneOf === undefined ? undefined : args[reached.cloneOf];
+        if (!atRunTime && cloned?.kind === "mesh")
+            return {
+                kind: "mesh",
+                sceneMeshIndex: sceneManifest.recordMeshClone(
+                    cloned.sceneMeshIndex,
+                ),
+            };
         if (reached.sceneMesh !== undefined)
             return {
                 kind: "mesh",

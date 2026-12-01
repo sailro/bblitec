@@ -3438,15 +3438,15 @@ main().catch(console.error);
 test("clones a scene node whichever node it is at run time, its lanes set whole", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, createTransformNode, registerScene, startEngine } from "babylon-lite";
-import type { Mesh } from "babylon-lite";
+import type { Mesh, SceneNode } from "babylon-lite";
 const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
 const scene = createSceneContext(engine);
 scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
 const holder = createTransformNode("holder", 0, 1, 0, 0, 0, 0, 1, 1, 1, 1);
-const meshes: Mesh[] = [createBox(engine, 1), createSphere(engine)];
-for (const mesh of meshes) {
-    addToScene(scene, mesh);
-    const clone = cloneTransformNode(mesh) as Mesh;
+const nodes: SceneNode[] = [createBox(engine, 1), createSphere(engine)];
+for (const node of nodes) {
+    addToScene(scene, node as Mesh);
+    const clone = cloneTransformNode(node);
     clone.position.set(2, 0, 0);
     clone.scaling.set(0.5, 0.5, 0.5);
     clone.parent = holder;
@@ -3614,6 +3614,35 @@ await startEngine(engine);
     );
     // Iterating the list leaves it as it is: its length is generation's.
     assert.match(cpp, /bbl::create_box\(\w+, bbl::BoxOptions\{3\.0f, 3\.0f, 3\.0f\}\)/);
+});
+
+test("clones a mesh into a mesh of its own, its name and material stored on it", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+addToScene(scene, box);
+const material = createStandardMaterial();
+material.diffuseColor = [1, 0, 0];
+const copy = cloneTransformNode(box) as Mesh;
+copy.name = "copy";
+copy.material = material;
+copy.position.set(2, 0, 0);
+addToScene(scene, copy);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "clone-mesh.ts" },
+    );
+    // The clone viewed as a Mesh is held as one (`unitedSceneNode`), its scene
+    // mesh its own (`recordMeshClone`, the entry compiler's rule).
+    assert.match(cpp, /bbl::ir::Binding<bbl::MeshHandle> \w+_copy;/);
+    assert.match(cpp, /bbl::set_mesh_material\(\w+, \w+_copy\.ref\("copy"\), /);
+    assert.match(cpp, /\.name = std::string\("copy"\);/);
+    assert.ok(manifest.features.includes("mesh:clone"));
 });
 
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
