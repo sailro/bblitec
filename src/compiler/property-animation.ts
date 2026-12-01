@@ -717,15 +717,6 @@ export function propertyAnimationGroupCpp(
     return `bbl::create_property_animation_group(${manager}, ${engine}, ${targets}, ${clip}, ${options})`;
 }
 
-/** `goToFrame(group, frame)` on a property group: the frame a double, divided by the clip's rate as JavaScript does. */
-export function propertyGoToFrameCpp(
-    group: string,
-    engine: string,
-    frame: string,
-): string {
-    return `bbl::go_to_frame(${group}, ${engine}, ${frame})`;
-}
-
 /** A key's value: a number, or an array of the lane's components, padded to the native key's four. */
 function propertyAnimationKeyValue(
     value: AnimationDocument,

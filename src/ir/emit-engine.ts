@@ -80,6 +80,7 @@ import {
     SPLAT_DATA_UPDATE,
     LIGHT_PARENT_KINDS,
     lightParentCpp,
+    propertyGroupCurrentTimeCpp,
     rectAreaLightEmissionCpp,
     unprocessedAreaLightImageCpp,
     type EngineArgument,
@@ -695,6 +696,20 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // nowhere, as the entry compiler's.
             if (object.handle === "light" && name === "name")
                 return `static_cast<void>(${value.cpp});`;
+            // A property group's time, the field its manager's next tick reads.
+            if (
+                object.handle === "property-animation-group" &&
+                name === "currentTime" &&
+                operator === undefined
+            )
+                return propertyGroupCurrentTimeCpp(
+                    object.cpp,
+                    spellArgument(
+                        { kind: "number", precision: "double" },
+                        value,
+                        name,
+                    ),
+                );
             // A rect area light's emission: the image the reach processed
             // (`storeSpellings`), null, or another texture, unprocessed.
             if (object.handle === "light" && name === "emissionTexture") {

@@ -82,6 +82,9 @@ import {
     SPLAT_DATA_UPDATE,
     standardEmissiveTexture,
     processedAreaLightImageCpp,
+    PROPERTY_GROUP_OPERATIONS,
+    animationFadeTargetCpp,
+    crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
     rectAreaLightingCpp,
     rectAreaLtcTables,
@@ -147,7 +150,6 @@ import {
     propertyAnimationGroupCpp,
     propertyAnimationGroupOptions,
     propertyAnimationHandleTargetsCpp,
-    propertyGoToFrameCpp,
     type AnimationDocument,
     type PropertyAnimationClip,
 } from "../compiler/property-animation.js";
@@ -1795,13 +1797,28 @@ export function engineReach(
     ): Reached | undefined => {
         const reached = engineOperation(name);
         if (!reached) return refuseUnknownOperation(name, call);
-        // A property group's seek is its manager's runtime, not the glTF
-        // groups' the operation's row names.
-        const propertySeek =
-            name === "goToFrame" &&
-            args[0]?.kind === "property-animation-group";
-        for (const feature of propertySeek ? [] : reached.features)
+        // A group operation on a property group runs the property one in
+        // place of the glTF one its row spells (`PROPERTY_GROUP_OPERATIONS`).
+        const propertyVariant =
+            args[0]?.kind === "property-animation-group"
+                ? PROPERTY_GROUP_OPERATIONS[name]
+                : undefined;
+        for (const feature of propertyVariant?.features ?? reached.features)
             reachFeature(feature, call.node);
+        if (propertyVariant)
+            preparedCalls.set(call, (engine, [group, ...operands]) =>
+                propertyVariant.spell(engine, [
+                    group?.cpp ?? refuse(call.node, `${name} takes its group.`),
+                    ...operands.map(
+                        (operand) =>
+                            operand.number?.() ??
+                            refuse(
+                                call.node,
+                                `${name}'s operand is a number here.`,
+                            ),
+                    ),
+                ]),
+            );
         reachCallbacks(name, call, reached);
         // A height map's packaged texture, which the ground displaces by.
         if (name === "createGroundFromHeightMap") {
@@ -2477,29 +2494,85 @@ export function engineReach(
             case "playAnimation":
             case "pauseAnimation":
             case "stopAnimation":
-                // A property group's seek, as the entry compiler spells it.
-                if (
-                    name === "goToFrame" &&
-                    args[0]?.kind === "property-animation-group" &&
-                    argument(call, 2) === undefined
-                ) {
-                    preparedCalls.set(call, (engine, [group, frame]) =>
-                        propertyGoToFrameCpp(
-                            group?.cpp ??
-                                refuse(call.node, "goToFrame takes its group."),
-                            engine,
-                            frame?.number?.() ??
-                                refuse(call.node, "goToFrame takes its frame."),
-                        ),
-                    );
-                    return undefined;
-                }
+                // A property group's (`PROPERTY_GROUP_OPERATIONS`), its seek
+                // taking no engine argument.
+                if (args[0]?.kind === "property-animation-group")
+                    return argument(call, 2) === undefined
+                        ? undefined
+                        : refuse(
+                              call.node,
+                              "goToFrame on a property-animation group takes no engine argument.",
+                          );
                 if (propertyGroups)
                     refuse(
                         call.node,
                         `${name} in a program with property animation groups is not reached yet.`,
                     );
                 return undefined;
+            // Each group's fade target by its kind; the fade's duration and
+            // weight spelled from its options.
+            case "crossFadeAnimationGroups": {
+                const [, from, to] = args;
+                const options = argument(call, 3);
+                const fields = options && unview(options);
+                if (
+                    fields?.kind !== "object" ||
+                    fields.layout.fields.some(
+                        (field) =>
+                            field.name !== "durationMs" &&
+                            field.name !== "toWeight",
+                    )
+                )
+                    return refuse(
+                        options?.node ?? call.node,
+                        "Cross-fade options support durationMs and toWeight.",
+                    );
+                if (!objectField(fields, "durationMs"))
+                    return refuse(
+                        fields.node,
+                        "crossFadeAnimationGroups requires durationMs.",
+                    );
+                const property = (group: Reached | undefined) =>
+                    group?.kind === "property-animation-group";
+                if (!property(from) || !property(to))
+                    reachFeature("animation:gltf-groups", call.node);
+                preparedCalls.set(
+                    call,
+                    (engine, [manager, fromGroup, toGroup, spelled]) => {
+                        const number = (field: string) =>
+                            spelled?.field?.(field)?.number?.();
+                        const group = (each: SpelledField | undefined) =>
+                            each?.cpp ??
+                            refuse(
+                                call.node,
+                                "crossFadeAnimationGroups takes its groups.",
+                            );
+                        return crossFadeAnimationGroupsCpp(
+                            manager?.cpp ??
+                                refuse(
+                                    call.node,
+                                    "crossFadeAnimationGroups takes its manager.",
+                                ),
+                            engine,
+                            animationFadeTargetCpp(
+                                group(fromGroup),
+                                property(from),
+                            ),
+                            animationFadeTargetCpp(
+                                group(toGroup),
+                                property(to),
+                            ),
+                            number("durationMs") ??
+                                refuse(
+                                    call.node,
+                                    "A cross-fade's durationMs is a number here.",
+                                ),
+                            number("toWeight"),
+                        );
+                    },
+                );
+                return undefined;
+            }
             // A clip's tracks and keys, as generation knows them; its
             // groups spell it (`propertyAnimationClip`).
             case "createPropertyAnimationClip": {

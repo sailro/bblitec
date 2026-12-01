@@ -2246,6 +2246,56 @@ main().catch(console.error);
     assert.ok(!manifest.features.includes("animation:gltf-groups"));
 });
 
+test("blends weighted property groups, seeks, pauses and cross-fades them", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createAnimationManager, createArcRotateCamera, createBox, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, crossFadeAnimationGroups, enablePropertyAnimationBlending, pauseAnimation, registerScene, setAnimationWeight, startAnimationManager, startEngine, updateAnimationManager } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    addToScene(scene, box);
+    const manager = createAnimationManager();
+    const rightSlide = createPropertyAnimationClip("right", [{ path: "position.x", keys: [{ frame: 0, value: 0 }, { frame: 60, value: 2 }] }]);
+    const leftSlide = createPropertyAnimationClip("left", [{ path: "position.x", keys: [{ frame: 0, value: 0 }, { frame: 60, value: -2 }] }]);
+    const right = createPropertyAnimationGroup(manager, box, rightSlide, { loop: true });
+    const left = createPropertyAnimationGroup(manager, box, leftSlide, { loop: true });
+    enablePropertyAnimationBlending(manager);
+    setAnimationWeight(right, 0.7);
+    setAnimationWeight(left, 0.3);
+    right.currentTime = 0.5;
+    pauseAnimation(left);
+    updateAnimationManager(manager, 0);
+    setTimeout(() => {
+        crossFadeAnimationGroups(manager, right, left, { durationMs: 500 });
+    }, 1000);
+    startAnimationManager(manager);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "property-blending.ts" },
+    );
+    assert.match(cpp, /bbl::enable_property_animation_blending\(/);
+    assert.match(cpp, /bbl::set_animation_weight\([^,]+, 0\.7\)/);
+    assert.match(cpp, /->current_time = 0\.5/);
+    assert.match(cpp, /bbl::pause_animation\([^,)]+\)/);
+    assert.match(cpp, /bbl::update_animation_manager\(/);
+    assert.match(
+        cpp,
+        /bbl::cross_fade_animation_groups\(.*from_property.*from_property.*500(?:\.0)?, 1\.0\)/,
+    );
+    for (const feature of [
+        "animation:property-blending",
+        "animation:weight-fades",
+        "animation:managed-groups",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    assert.ok(!manifest.features.includes("animation:gltf-groups"));
+});
+
 test("reads a camera's world matrix and its target's lanes", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

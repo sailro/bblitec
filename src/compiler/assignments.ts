@@ -2375,7 +2375,7 @@ export function emitPropertyAssignment(
         if (group.animationGroupSource === "property") {
             context.emit({
                 kind: "expression",
-                code: `${group.cpp}->current_time = ${value.cpp};`,
+                code: propertyGroupCurrentTimeCpp(group.cpp, value.cpp),
             });
             return;
         }
@@ -3072,6 +3072,7 @@ import {
     LIGHT_PARENT_KINDS,
     lightParentCpp,
     postProcessParamCpp,
+    propertyGroupCurrentTimeCpp,
     rectAreaLightEmissionCpp,
     unprocessedAreaLightImageCpp,
 } from "../engine-operations.js";

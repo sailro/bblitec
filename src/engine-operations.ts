@@ -1498,6 +1498,74 @@ export function gltfGroupOperationCpp(
     return `bbl::${ANIMATION_GROUP_NATIVES[operation]}(${engine}, ${group})`;
 }
 
+/**
+ * The group operations a property group runs in place of a glTF group's
+ * (their rows spell the glTF one): over the group's record and its other
+ * operands spelled, and the features they reach.
+ */
+export const PROPERTY_GROUP_OPERATIONS: Readonly<
+    Record<
+        string,
+        {
+            readonly features: readonly Feature[];
+            readonly spell: (engine: string, args: readonly string[]) => string;
+        }
+    >
+> = {
+    ...Object.fromEntries(
+        Object.entries(ANIMATION_GROUP_NATIVES).map(([name, native]) => [
+            name,
+            {
+                features: ["animation:property"] as const,
+                spell: (_engine: string, [group]: readonly string[]) =>
+                    `bbl::${native}(${group})`,
+            },
+        ]),
+    ),
+    // The frame a double, divided by the clip's rate as JavaScript does.
+    goToFrame: {
+        features: [],
+        spell: (engine, [group, frame]) =>
+            `bbl::go_to_frame(${group}, ${engine}, ${frame})`,
+    },
+    // A property group carries its own weight.
+    setAnimationWeight: {
+        features: ["animation:property-blending"],
+        spell: (_engine, [group, weight]) =>
+            `bbl::set_animation_weight(${group}, ${weight})`,
+    },
+};
+
+/** `group.currentTime = time` on a property group: the public field its manager's next tick reads. */
+export function propertyGroupCurrentTimeCpp(
+    group: string,
+    time: string,
+): string {
+    return `${group}->current_time = ${time};`;
+}
+
+/** A cross-fade's group, as the weight fade takes a property or a glTF one. */
+export function animationFadeTargetCpp(
+    group: string,
+    property: boolean,
+): string {
+    return property
+        ? `bbl::AnimationWeightFadeTarget::from_property(${group})`
+        : `bbl::AnimationWeightFadeTarget::from_gltf(${group})`;
+}
+
+/** `crossFadeAnimationGroups(manager, from, to, { durationMs, toWeight })` over its spelled parts. */
+export function crossFadeAnimationGroupsCpp(
+    manager: string,
+    engine: string,
+    from: string,
+    to: string,
+    duration: string,
+    toWeight: string | undefined,
+): string {
+    return `bbl::cross_fade_animation_groups(${manager}, ${engine}, ${from}, ${to}, ${duration}, ${toWeight ?? "1.0"})`;
+}
+
 const gltfGroupOperation = (
     operation: AnimationGroupOperation,
 ): EngineOperation => ({
@@ -3359,6 +3427,53 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: () => "",
         result: "property-animation-group",
+        synchronous: true,
+    },
+    /** A glTF group's weight, engine state the weighted skeleton mixer reads; a property group's is `PROPERTY_GROUP_OPERATIONS`'. */
+    setAnimationWeight: {
+        features: ["animation:gltf-groups"],
+        parameters: [
+            handle("animation-group"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [group, weight]) =>
+            `bbl::set_animation_weight(${engine}, ${group}, ${weight})`,
+        synchronous: true,
+    },
+    enablePropertyAnimationBlending: {
+        features: ["animation:property-blending"],
+        parameters: [handle("animation-manager")],
+        required: 1,
+        spell: (_engine, [manager]) =>
+            `bbl::enable_property_animation_blending(${manager})`,
+        synchronous: true,
+    },
+    updateAnimationManager: {
+        features: ["animation:managed-groups"],
+        parameters: [
+            handle("animation-manager"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [manager, delta]) =>
+            `bbl::update_animation_manager(${manager}, ${engine}, ${delta})`,
+        synchronous: true,
+    },
+    /**
+     * The engine reach spells it whole from its operands, wherever it runs
+     * (`crossFadeAnimationGroupsCpp`), each group's fade target by its kind.
+     */
+    crossFadeAnimationGroups: {
+        features: ["animation:property", "animation:weight-fades"],
+        parameters: [
+            handle("animation-manager"),
+            { kind: "prepared", anywhere: true },
+            { kind: "prepared", anywhere: true },
+            { kind: "prepared", anywhere: true },
+        ],
+        required: 4,
+        spell: () => "",
         synchronous: true,
     },
     startAnimationManager: {
