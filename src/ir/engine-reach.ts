@@ -164,7 +164,10 @@ import {
     compressedTextureLoadCpp,
     defaultTexture2DLoadSettings,
     ddsEnvironmentBackgroundOptionsCpp,
+    ddsEnvironmentLoad,
     environmentLoad,
+    hdrEnvironmentLoad,
+    hdrEnvironmentRefusal,
     KTX_SUFFIXES_LITERAL,
     ktxContainerCandidates,
     imageSkyboxFacesCpp,
@@ -211,6 +214,9 @@ import {
 import {
     DDS_ENVIRONMENT_BACKGROUND_OPTIONS,
     ENVIRONMENT_OPTION_NAMES,
+    HDR_ENVIRONMENT_OPTION_NAMES,
+    NO_HDR_ENVIRONMENT_OPTIONS,
+    type HdrEnvironmentLoadOptions,
 } from "../compiler/intrinsics/asset-options.js";
 import {
     FRAME_GRAPH_TRANSMISSION,
@@ -4426,6 +4432,39 @@ export function engineReach(
                                 : DDS_ENVIRONMENT_BACKGROUND_OPTIONS.enableNoise,
                     }),
                 );
+                return undefined;
+            }
+            case "loadHdrEnvironment": {
+                const { value, url } = knownString(call, 1, name);
+                const options = argument(call, 2);
+                const known = hdrEnvironmentOptions(options, call.node);
+                const refusal = hdrEnvironmentRefusal(known);
+                if (refusal)
+                    refuse(
+                        (refusal.site === "faceSize" && options
+                            ? objectField(options, "faceSize")
+                            : undefined
+                        )?.node ??
+                            options?.node ??
+                            call.node,
+                        refusal.message,
+                    );
+                const load = hdrEnvironmentLoad(assetRegistry, url, known);
+                for (const feature of load.features)
+                    reachFeature(feature, call.node);
+                prepared.set(value, load.options);
+                return undefined;
+            }
+            case "loadDdsEnvironment": {
+                const { value, url } = knownString(call, 1, name);
+                const load = ddsEnvironmentLoad(
+                    assetRegistry,
+                    url,
+                    ddsEnvironmentBrdfUrl(argument(call, 2), call.node),
+                );
+                for (const feature of load.features)
+                    reachFeature(feature, call.node);
+                prepared.set(value, load.options);
                 return undefined;
             }
             case "loadEnvironment": {
@@ -9427,6 +9466,86 @@ function isKnownRecord(
 }
 
 /** `loadEnvironment`'s options, as generation knows them; refuses others. */
+/**
+ * `loadHdrEnvironment`'s options generation knows, each the pin's default
+ * where omitted (`hdrEnvironmentRefusal` judges them).
+ */
+function hdrEnvironmentOptions(
+    value: IrExpression | undefined,
+    site: ts.Node,
+): HdrEnvironmentLoadOptions {
+    if (!value) return NO_HDR_ENVIRONMENT_OPTIONS;
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return refuse(
+            value.node,
+            "loadHdrEnvironment's options are not an object generation knows here.",
+        );
+    for (const name of Object.keys(known))
+        if (!HDR_ENVIRONMENT_OPTION_NAMES.includes(name))
+            refuse(site, `loadHdrEnvironment has no option ${name}.`);
+    const number = (name: string): number | undefined => {
+        const field = known[name];
+        if (field !== undefined && typeof field !== "number")
+            refuse(site, `loadHdrEnvironment's ${name} takes a number.`);
+        return field;
+    };
+    const flag = (name: string): boolean => {
+        const field = known[name];
+        if (field !== undefined && typeof field !== "boolean")
+            refuse(site, `loadHdrEnvironment's ${name} takes a boolean.`);
+        return field ?? false;
+    };
+    const size = number("skyboxSize");
+    const position = known.skyboxPosition;
+    const lanes = position === undefined ? undefined : vectorLanes(position);
+    if (position !== undefined && !lanes)
+        refuse(
+            site,
+            "loadHdrEnvironment's skyboxPosition takes three numbers.",
+        );
+    return {
+        faceSize: number("faceSize") ?? NO_HDR_ENVIRONMENT_OPTIONS.faceSize,
+        useCubemapSkybox: flag("useCubemapSkybox"),
+        skipGround: flag("skipGround"),
+        ...(size === undefined ? {} : { skyboxSize: doubleLiteral(size) }),
+        ...(lanes
+            ? {
+                  skyboxPosition: `bbl::Vec3d{${lanes.map(doubleLiteral).join(", ")}}`,
+              }
+            : {}),
+    };
+}
+
+/**
+ * `loadDdsEnvironment`'s options generation knows: its `brdfUrl`, and the
+ * skip flags the pin accepts and never acts on.
+ */
+function ddsEnvironmentBrdfUrl(
+    value: IrExpression | undefined,
+    site: ts.Node,
+): string {
+    if (!value) return "";
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return refuse(
+            value.node,
+            "loadDdsEnvironment's options are not an object generation knows here.",
+        );
+    for (const [name, field] of Object.entries(known))
+        if (
+            name === "brdfUrl"
+                ? typeof field !== "string"
+                : !["skipSkybox", "skipGround"].includes(name) ||
+                  typeof field !== "boolean"
+        )
+            refuse(
+                site,
+                `loadDdsEnvironment's ${name} is not an option it takes so.`,
+            );
+    return typeof known.brdfUrl === "string" ? known.brdfUrl : "";
+}
+
 function environmentOptions(
     value: IrExpression | undefined,
     site: ts.Node,

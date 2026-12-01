@@ -3512,6 +3512,32 @@ export const ENGINE_OPERATIONS = operations({
         result: "asset",
         synchronous: true,
     },
+    /** Its features and the options value are `hdrEnvironmentLoad`'s. */
+    loadHdrEnvironment: {
+        features: [],
+        parameters: [
+            handle("scene"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: (_engine, [scene, options]) =>
+            `bbl::load_hdr_environment(${scene}, ${options})`,
+        synchronous: true,
+    },
+    /** Its features and the options value are `ddsEnvironmentLoad`'s. */
+    loadDdsEnvironment: {
+        features: [],
+        parameters: [
+            handle("scene"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: (_engine, [scene, options]) =>
+            `bbl::load_dds_environment(${scene}, ${options})`,
+        synchronous: true,
+    },
     /** Its features and the options struct are `environmentLoad`'s. */
     loadEnvironment: {
         features: [],

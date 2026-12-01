@@ -1507,6 +1507,101 @@ main().catch(console.error);
     );
 });
 
+test("packages a DDS environment and its BRDF table as the entry compiler does", () => {
+    const source = (
+        options: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, loadDdsEnvironment, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await loadDdsEnvironment(scene, "https://playground.babylonjs.com/textures/environment.dds", ${options});
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (options: string) =>
+        compileIrSource(source(options), {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "dds.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const { cpp, manifest } = compile(
+        '{ brdfUrl: "/brdf-lut.png", skipSkybox: true, skipGround: true }',
+    );
+    assert.match(
+        cpp,
+        /bbl::load_dds_environment\(\w+, bbl::DdsEnvironmentOptions\{bbl::asset_path\("[^"]+"\), bbl::asset_path\("[^"]+"\)\}\)/,
+    );
+    for (const feature of ["environment:ibl", "environment:dds"])
+        assert.ok(manifest.features.includes(feature), feature);
+    assert.throws(
+        () => compile('{ brdfUrl: "/brdf-lut.png", skyboxSize: 100 }'),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "loadDdsEnvironment's skyboxSize is not an option it takes so.",
+    );
+});
+
+test("packages an HDR environment as the entry compiler does, and refuses what it refuses", () => {
+    const source = (
+        options: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, loadHdrEnvironment, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await loadHdrEnvironment(scene, "https://playground.babylonjs.com/textures/room.hdr", ${options});
+    addToScene(scene, createSphere(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (options: string) =>
+        compileIrSource(source(options), {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "hdr.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const { cpp, manifest } = compile(
+        "{ faceSize: 512, useCubemapSkybox: true, skipGround: true, skyboxSize: 400, skyboxPosition: [0, -40, 0] }",
+    );
+    assert.match(
+        cpp,
+        /bbl::load_hdr_environment\(\w+, bbl::HdrEnvironmentOptions\{bbl::asset_path\("[^"]+"\), bbl::asset_path\("[^"]+"\), true, 400\.0, bbl::Vec3d\{0\.0, -40\.0, 0\.0\}\}\)/,
+    );
+    for (const feature of [
+        "environment:ibl",
+        "environment:hdr",
+        "background:skybox",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+    for (const [options, refusal] of [
+        [
+            "{ faceSize: 300, skipGround: true }",
+            "HDR faceSize must be a power of two no larger than 2048.",
+        ],
+        [
+            "{ useCubemapSkybox: true, skipGround: true, skyboxSize: 400 }",
+            "Reached HDR cubemap skyboxes require explicit skyboxSize and skyboxPosition.",
+        ],
+        [
+            "{ faceSize: 512 }",
+            "Reached HDR environment lowering currently requires skipGround: true.",
+        ],
+    ] as const)
+        assert.throws(
+            () => compile(options),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === refusal,
+            options,
+        );
+});
+
 test("knows a set-only map's value at a key generation knows", () => {
     const source = (
         extra: string,

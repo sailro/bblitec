@@ -31,6 +31,31 @@ export interface AssetOptionContext
             | "compileVec3"
         > {}
 
+/** `loadHdrEnvironment`'s options; its skybox's size and position as C++ where given. */
+export interface HdrEnvironmentLoadOptions {
+    readonly faceSize: number;
+    readonly useCubemapSkybox: boolean;
+    readonly skipGround: boolean;
+    readonly skyboxSize?: string;
+    readonly skyboxPosition?: string;
+}
+
+/** The option names `loadHdrEnvironment` takes. */
+export const HDR_ENVIRONMENT_OPTION_NAMES: readonly string[] = [
+    "faceSize",
+    "useCubemapSkybox",
+    "skipGround",
+    "skyboxSize",
+    "skyboxPosition",
+];
+
+/** `loadHdrEnvironment` without options: the pin's defaults. */
+export const NO_HDR_ENVIRONMENT_OPTIONS: HdrEnvironmentLoadOptions = {
+    faceSize: 256,
+    useCubemapSkybox: false,
+    skipGround: false,
+};
+
 /** The options `loadEnvironment` takes. */
 export const ENVIRONMENT_OPTION_NAMES: readonly string[] = [
     "groundTextureUrl",
@@ -184,27 +209,22 @@ export function compileDdsEnvironmentOptions(
     return brdfUrl ? context.compileStringLiteral(brdfUrl) : "";
 }
 
+/**
+ * `loadHdrEnvironment`'s options as `hdrEnvironmentRefusal` judges them,
+ * and the face size's expression, which its refusal names.
+ */
 export function compileHdrEnvironmentOptions(
     context: AssetOptionContext,
     expression: ts.Expression,
 ): {
-    faceSize: number;
-    useCubemapSkybox: boolean;
-    skipGround: boolean;
-    skyboxSize: string;
-    skyboxPosition: string;
+    readonly options: HdrEnvironmentLoadOptions;
+    readonly faceSize: ts.Expression | undefined;
 } {
     const object = context.expectObjectLiteral(expression);
     validateObjectProperties(
         context,
         object,
-        [
-            "faceSize",
-            "useCubemapSkybox",
-            "skipGround",
-            "skyboxSize",
-            "skyboxPosition",
-        ],
+        HDR_ENVIRONMENT_OPTION_NAMES,
         "HDR environment options support faceSize, cubemap skybox, ground skipping, skybox size, and skybox position.",
     );
     const faceSizeExpression = context.objectProperty(object, "faceSize");
@@ -212,13 +232,7 @@ export function compileHdrEnvironmentOptions(
         ? Number(
               compilePositiveInteger(context, faceSizeExpression).slice(0, -1),
           )
-        : 256;
-    if ((faceSize & (faceSize - 1)) !== 0 || faceSize > 2048) {
-        context.fail(
-            faceSizeExpression ?? object,
-            "HDR faceSize must be a power of two no larger than 2048.",
-        );
-    }
+        : NO_HDR_ENVIRONMENT_OPTIONS.faceSize;
     const useCubemapSkybox = compileOptionalStaticBoolean(
         context,
         context.objectProperty(object, "useCubemapSkybox"),
@@ -231,21 +245,23 @@ export function compileHdrEnvironmentOptions(
     );
     const skyboxSize = context.objectProperty(object, "skyboxSize");
     const skyboxPosition = context.objectProperty(object, "skyboxPosition");
-    if (useCubemapSkybox && (!skyboxSize || !skyboxPosition)) {
-        context.fail(
-            object,
-            "Reached HDR cubemap skyboxes require explicit skyboxSize and skyboxPosition.",
-        );
-    }
     return {
-        faceSize,
-        useCubemapSkybox,
-        skipGround,
-        skyboxSize: skyboxSize
-            ? context.compileNumber(skyboxSize, "double")
-            : "0.0",
-        skyboxPosition: skyboxPosition
-            ? context.compileVec3(skyboxPosition, "double")
-            : "bbl::Vec3d{}",
+        options: {
+            faceSize,
+            useCubemapSkybox,
+            skipGround,
+            ...(skyboxSize
+                ? { skyboxSize: context.compileNumber(skyboxSize, "double") }
+                : {}),
+            ...(skyboxPosition
+                ? {
+                      skyboxPosition: context.compileVec3(
+                          skyboxPosition,
+                          "double",
+                      ),
+                  }
+                : {}),
+        },
+        faceSize: faceSizeExpression,
     };
 }
