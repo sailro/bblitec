@@ -144,17 +144,20 @@ function gltfNodeHierarchyCpp(): string {
         };
         const auto& root = required(hierarchy, "root").as_object();
         {
-            // The root edit starts as the pin's __root__, so the edit and
-            // the node it drives agree from the first frame.
+            // The root edit starts as the pin's __root__ the plan carries
+            // (its scaling the build's handedness's), so the edit and the
+            // node it drives agree from the first frame.
             const auto translation = lanes(root, "translation", 3);
             const auto rotation = lanes(root, "rotation", 4);
             const auto scaling = lanes(root, "scaling", 3);
-            if (translation[0] != asset.root_position.x || translation[1] != asset.root_position.y ||
-                translation[2] != asset.root_position.z || rotation[0] != asset.root_rotation_quaternion.x ||
-                rotation[1] != asset.root_rotation_quaternion.y || rotation[2] != asset.root_rotation_quaternion.z ||
-                rotation[3] != asset.root_rotation_quaternion.w || scaling[0] != asset.root_scaling.x ||
-                scaling[1] != asset.root_scaling.y || scaling[2] != asset.root_scaling.z)
-                throw std::runtime_error("The glTF __root__ differs from the imported root's initial edit.");
+            asset.root_position = Vec3d{translation[0], translation[1], translation[2]};
+            asset.root_scaling = Vec3d{scaling[0], scaling[1], scaling[2]};
+            const Vec4d quaternion{rotation[0], rotation[1], rotation[2], rotation[3]};
+            if (quaternion.x != asset.root_rotation_quaternion.x || quaternion.y != asset.root_rotation_quaternion.y ||
+                quaternion.z != asset.root_rotation_quaternion.z || quaternion.w != asset.root_rotation_quaternion.w) {
+                asset.root_rotation_quaternion = quaternion;
+                ++asset.root_quaternion_version;
+            }
         }
         asset.root_node = create_node(root, "__root__");
         const auto& planned_nodes = required(hierarchy, "nodes").as_array();

@@ -9,7 +9,7 @@ import { CompileError } from "../src/compiler/compile-error.js";
 import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
-import { probeError, rightHandedProbes } from "./right-handed-process.js";
+import { probeValue, rightHandedProbes } from "./right-handed-process.js";
 import {
     engineCallName,
     engineStage,
@@ -3946,7 +3946,7 @@ main().catch(console.error);
 });
 
 
-test("refuses a right-handed program's container entities as scene nodes, whose native root edit starts left-handed", () => {
+test("spells a right-handed program's container entities as scene nodes, its root edit the pin's unmirrored __root__", () => {
     const source = `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
 import type { SceneNode } from "babylon-lite";
 async function main(): Promise<void> {
@@ -3971,8 +3971,8 @@ main().catch(console.error);
         { probe: "irCompile", argument: JSON.stringify({ source, asset }) },
     ]);
     assert.match(
-        probeError(outcome),
-        /A right-handed program's container entities as scene nodes are not reached yet: the native loader's root edit starts as the left-handed __root__\./,
+        String(probeValue(outcome)),
+        /bbl::set_scene_node_position_component\([^;]*bbl::ir::asset_entities\(/,
     );
 });
 

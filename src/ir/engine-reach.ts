@@ -1,5 +1,4 @@
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
-import { sharedUpstreamStore } from "../upstream-source.js";
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
@@ -6148,14 +6147,6 @@ export function engineReach(
             refuse(read.node, ENTITIES_LIST_REFUSALS.container);
         if (gltfEntitiesSoleRoot(gltf, read.node, owner.asset) !== true)
             refuse(read.node, ENTITIES_LIST_REFUSALS.lights);
-        // The native loader's root edit starts as the left-handed pin's
-        // `__root__` (`AssetRecord::root_scaling`), which the node
-        // hierarchy checks its right-handed one against.
-        if (sharedUpstreamStore().rightHanded())
-            refuse(
-                read.node,
-                "A right-handed program's container entities as scene nodes are not reached yet: the native loader's root edit starts as the left-handed __root__.",
-            );
         if (!followedEntitiesRead(read))
             refuse(
                 read.node,
