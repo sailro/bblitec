@@ -6242,15 +6242,24 @@ export function engineReach(
             (IrExpression & { kind: "assign" })["target"],
             { kind: "property" }
         >,
-        owner: Reached | undefined,
+        reachedOwner: Reached | undefined,
         value: Reached | undefined,
         ordered: boolean,
     ): void => {
         const name = target.name;
+        const object = checker.getNonNullableType(unview(target.object).type);
+        // A mesh no scene record names, where the program makes no mesh of
+        // its own (`makesOwnMeshes`): a loaded asset's, which takes its
+        // material as a mesh generation does not know.
+        const loadedMesh: Reached = { kind: "runtime-mesh" };
+        const owner =
+            reachedOwner ??
+            (name === "material" &&
+            engineHandleKind(object) === "mesh" &&
+            !makesOwnMeshes()
+                ? loadedMesh
+                : undefined);
         if (!owner) {
-            const object = checker.getNonNullableType(
-                unview(target.object).type,
-            );
             if (
                 !(object.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) &&
                 !engineHandleKind(object)
@@ -7823,13 +7832,23 @@ export function engineReach(
         return jumps;
     };
     /**
-     * A counted loop (`countedLoop`) the reach walks once per iteration
-     * (`iterable`); whether it was. Any other loop is walked out of run
-     * order.
+     * A counted loop (`countedLoop`) the reach walks once per iteration:
+     * one whose body needs run order (`iterable`), or gives a mesh a
+     * material its counter chooses (`choosesMaterialBy`, the entry
+     * compiler's per-iteration specialization), left by no jump; whether
+     * it was. Any other loop is walked out of run order.
      */
     const iterate = (loop: IrStatement & { kind: "loop" }): boolean => {
-        const counted = iterable(loop.body) ? countedLoop(loop) : undefined;
-        if (!counted) return false;
+        const counted = countedLoop(loop);
+        if (
+            !counted ||
+            !(
+                iterable(loop.body) ||
+                (!leavesEarly(loop.body) &&
+                    choosesMaterialBy(counted.counter, loop.body))
+            )
+        )
+            return false;
         walkIterations(loop, counted);
         return true;
     };
@@ -7860,7 +7879,7 @@ export function engineReach(
                     ? [[loop.local, elements[index]!] as const]
                     : [],
             );
-        const chooses = choosesMaterialBy(loop);
+        const chooses = choosesMaterialBy(loop.local, loop.body);
         if (elements && chooses) {
             walkPaths(
                 loop.iterable.node,
@@ -7898,15 +7917,14 @@ export function engineReach(
     };
     /**
      * Whether a loop body stores a mesh's material whose value, or sets a
-     * map (`mappedValueOf`) at a key that, reads the loop's local, or a
-     * local the current path holds at a value, through the initializers of
-     * the locals it reads.
+     * map (`mappedValueOf`) at a key that, reads the loop's own local (a
+     * `for...of`'s element, a counted loop's counter), or a local the
+     * current path holds at a value, through the initializers of the
+     * locals it reads.
      */
-    const choosesMaterialBy = (
-        loop: IrStatement & { kind: "for-of" },
-    ): boolean => {
+    const choosesMaterialBy = (own: IrLocal, body: IrBlock): boolean => {
         const chosen = (local: IrLocal): boolean =>
-            local === loop.local || holdsPathValue(local);
+            local === own || holdsPathValue(local);
         const reads = (value: IrExpression, seen: Set<IrLocal>): boolean => {
             let found = false;
             walker((each) => {
@@ -7932,7 +7950,7 @@ export function engineReach(
                 (key && reads(key, new Set()))
             )
                 chooses = true;
-        }).block(loop.body);
+        }).block(body);
         return chooses;
     };
     /** The values a `for...of` takes where generation knows them (`knownLoopElements`). */
@@ -8691,7 +8709,9 @@ export function engineReach(
             pushedValues.set(push, values);
         }
         // A store records as in run order, on what the reach knows of its
-        // object and value (`recordedStore`).
+        // object and value (`recordedStore`); an SSAO setting's
+        // (`ssaoMember`) only on an SSAO record the reach knows, another
+        // task's member being emission's.
         for (const stored of stores)
             reach(stored, () => {
                 if (
@@ -8699,10 +8719,16 @@ export function engineReach(
                     stored.target.kind !== "property"
                 )
                     return;
+                const owner = runtimeValue(stored.target.object);
+                if (
+                    !RECORDED_STORES.includes(stored.target.name) &&
+                    !ssaoReachedRecord(owner)
+                )
+                    return;
                 recordedStore(
                     stored,
                     stored.target,
-                    runtimeValue(stored.target.object),
+                    owner,
                     runtimeValue(stored.value),
                     false,
                 );
