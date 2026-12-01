@@ -6652,3 +6652,21 @@ await startEngine(engine);
     );
     assert.match(cpp, /bbl::ir::box_engine<bbl::StoredTexture>\(bbl::load_file_texture\(/);
 });
+
+test("names a subpath export the entry re-exports as the entry's operation", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import { createMeshFromData } from "babylon-lite/mesh/mesh-factories.js";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const mesh = createMeshFromData(engine, "tri", new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]), new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), new Uint32Array([0, 1, 2]));
+mesh.material = createStandardMaterial();
+addToScene(scene, mesh);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "subpath-mesh.ts" },
+    );
+    assert.match(cpp, /bbl::create_retained_mesh_from_data\(/);
+    assert.match(cpp, /bbl::set_mesh_material\(/);
+});

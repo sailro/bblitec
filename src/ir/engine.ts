@@ -322,11 +322,8 @@ const loopIterables = new WeakMap<IrLocal, IrExpression>();
 export function loopIterable(local: IrLocal): IrExpression | undefined {
     return loopIterables.get(local);
 }
-/** The pin's `wgsl` tag, through the package entry or its own module. */
-const PINNED_WGSL_TAG: readonly string[] = [
-    `${PINNED_PACKAGE}#wgsl`,
-    "src/shader/wgsl.ts#wgsl",
-];
+/** The pin's `wgsl` tag, through the package entry or its own module (`pinnedApiName`). */
+const PINNED_WGSL_TAG = `${PINNED_PACKAGE}#wgsl`;
 
 /**
  * The arguments each call site passes a parameter of a function the program
@@ -968,7 +965,7 @@ export function generationValue(
                     : read?.kind === "global"
                       ? read.name
                       : undefined;
-            if (tag === undefined || !PINNED_WGSL_TAG.includes(tag))
+            if (tag !== PINNED_WGSL_TAG)
                 return UNKNOWN_AT_GENERATION;
             return generationTemplate(expression.strings, expression.values);
         }
