@@ -63,7 +63,7 @@ import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
     engineCallName,
     generationValue,
-    objectField,
+    objectFields,
     unview,
     type EngineFacts,
 } from "./engine.js";
@@ -950,14 +950,15 @@ class ProgramEmitter {
                         ),
                     ),
             };
-        if (object.kind === "object") {
+        const fields = objectFields(object);
+        if (fields) {
             return {
                 get cpp() {
                     return spell();
                 },
                 expression,
                 field: (name: string) => {
-                    const value = objectField(object, name);
+                    const value = fields.get(name);
                     return (
                         value &&
                         this.engineOperand(value, scope, bindings, bindEffects)
@@ -1078,10 +1079,21 @@ class ProgramEmitter {
                 renderTexture,
                 numberList: (count) =>
                     `bbl::ir::tuple_numbers(${this.boxed(spelledValue(), expression.node)}, ${count})`,
+                // Read once per field; an operand whose read runs code is
+                // bound once, before the call, where the call binds.
                 numberFields: (keys) => {
-                    if (hasEffects(expression, this.accessorsDefined))
-                        return undefined;
-                    const object = this.boxed(spelledValue(), expression.node);
+                    let object = this.boxed(spelledValue(), expression.node);
+                    if (hasEffects(expression, this.accessorsDefined)) {
+                        if (!bindings) return undefined;
+                        const bound = this.temporary();
+                        bindings.push({
+                            expression,
+                            statements: [
+                                `const bbl::ir::Value ${bound} = ${object};`,
+                            ],
+                        });
+                        object = bound;
+                    }
                     return keys.map(
                         (key) =>
                             `bbl::ir::to_number(${typeof key === "number" ? `bbl::ir::element(${object}, ${numberLiteral(key)})` : `bbl::ir::get(${object}, ${stringLiteral(key)}, ${this.cache("PropertyCache")})`})`,

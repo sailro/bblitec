@@ -3,8 +3,38 @@
  * emission (operand order) and the engine stage (generation-time folds)
  * decide with.
  */
+import { unionMembers, valueKindOf } from "../compiler/type-facts.js";
 import type { IrExpression, IrProgram } from "./model.js";
+import { PURE_STRING_METHODS } from "./string-methods.js";
 import { walker, walkFunction } from "./walk.js";
+
+/** Whether a value is a primitive: no conversion of it runs program code. */
+function primitive(value: IrExpression): boolean {
+    return unionMembers(value.type).every((member) =>
+        ["number", "string", "boolean", "null", "undefined"].includes(
+            valueKindOf(member),
+        ),
+    );
+}
+
+/** A call of a pure string method (`PURE_STRING_METHODS`) on a primitive string, its arguments primitives. */
+function pureStringCall(value: IrExpression): boolean {
+    return (
+        value.kind === "call" &&
+        value.callee.kind === "intrinsic" &&
+        value.callee.name.startsWith("String.prototype.") &&
+        PURE_STRING_METHODS.has(
+            value.callee.name.slice("String.prototype.".length),
+        ) &&
+        value.callee.receiver !== undefined &&
+        unionMembers(value.callee.receiver.type).every(
+            (member) => valueKindOf(member) === "string",
+        ) &&
+        value.arguments.every(
+            (argument) => !argument.spread && primitive(argument.value),
+        )
+    );
+}
 
 /**
  * Whether the program defines accessors (an object literal's or a
@@ -35,7 +65,7 @@ export function hasEffects(expression: IrExpression, reads: boolean): boolean {
     let effects = false;
     walker((value) => {
         if (
-            [
+            ([
                 "call",
                 "new",
                 "new-intrinsic",
@@ -48,7 +78,8 @@ export function hasEffects(expression: IrExpression, reads: boolean): boolean {
                 "tagged-template",
                 // A module's evaluation runs its top level.
                 "dynamic-import",
-            ].includes(value.kind) ||
+            ].includes(value.kind) &&
+                !pureStringCall(value)) ||
             (reads &&
                 ["property", "element", "super-property"].includes(value.kind))
         )

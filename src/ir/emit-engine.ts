@@ -107,7 +107,7 @@ import {
     callbackFunction,
     engineConstantName,
     generationValue,
-    unview,
+    objectFields,
     UNKNOWN_AT_GENERATION,
     type GenerationValue,
 } from "./engine.js";
@@ -282,8 +282,9 @@ export interface EngineOperand {
     readonly asNumber?: () => string;
     /**
      * An object's or an array's fields at run time (a name is a property,
-     * a number an element), each ToNumber; undefined where reading the
-     * operand more than once runs code (`hasEffects`).
+     * a number an element), each ToNumber: an operand whose read runs code
+     * (`hasEffects`) bound once before the call, or undefined where the
+     * call binds nothing.
      */
     readonly numberFields?: (
         keys: readonly (string | number)[],
@@ -1491,13 +1492,10 @@ function engineCallResult(
 function spelledField(operand: EngineOperand, operation: string): SpelledField {
     const { elements, lanes } = operand;
     const field = operand.field ?? operand.record?.field;
-    const object = unview(operand.expression);
+    const fields = objectFields(operand.expression);
+    const names = fields ? [...fields.keys()] : operand.record?.names;
     return {
-        ...(object.kind === "object"
-            ? { names: object.layout.fields.map((each) => each.name) }
-            : operand.record
-              ? { names: operand.record.names }
-              : {}),
+        ...(names ? { names } : {}),
         get cpp() {
             return operand.cpp;
         },

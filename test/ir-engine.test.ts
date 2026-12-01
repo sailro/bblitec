@@ -5990,3 +5990,179 @@ await startEngine(engine);
         /A host page's loader module or startup scripts are not lowered by the IR pipeline yet\./,
     );
 });
+
+test("splits a creation whose props generation knows per element of a loop over known rows", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createPbrMaterial, createPlane, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const ROWS = [
+    { name: "plain", y: 0, color: [0.1, 0.2, 0.3] },
+    { name: "opaque", y: 1, color: [0.4, 0.5, 0.6] },
+] as const;
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+for (const row of ROWS) {
+    const material = createPbrMaterial({
+        baseColorFactor: [...row.color, 1],
+        metallicFactor: 0,
+        ...(row.name.startsWith("opaque") ? { alphaBlend: false } : {}),
+    });
+    const mesh = createPlane(engine, { width: 1, height: 1 });
+    mesh.position.set(0, row.y, 0);
+    mesh.material = material;
+    addToScene(scene, mesh);
+}
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "rows.ts" },
+    );
+    const selected = cpp
+        .split("\n")
+        .find((line) => line.includes("l4_material = "));
+    assert.ok(selected, cpp);
+    // One creation per row, selected by the row's name at run time.
+    assert.ok(
+        selected.includes(
+            '(bbl::ir::get(l3_row, "name", cache_0) == bbl::ir::box(std::string("plain"))) ? bbl::create_pbr_material(',
+        ),
+        selected,
+    );
+    assert.equal(selected.split("bbl::create_pbr_material(").length - 1, 2);
+    assert.ok(selected.includes("bbl::Color4{0.1f, 0.2f, 0.3f, 1.0f}"), selected);
+    assert.ok(selected.includes("bbl::Color4{0.4f, 0.5f, 0.6f, 1.0f}"), selected);
+});
+
+test("splits a creation whose props generation knows per call of its function", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createPbrMaterial, createPlane, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function panel(engine: EngineContext, scene: SceneContext, roughness: number): void {
+    const mesh = createPlane(engine, { width: 1, height: 1 });
+    mesh.material = createPbrMaterial({ roughnessFactor: roughness });
+    addToScene(scene, mesh);
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+panel(engine, scene, 0.25);
+panel(engine, scene, 0.75);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "calls.ts" },
+    );
+    const selected = cpp
+        .split("\n")
+        .find(
+            (line) =>
+                line.includes("== 0.25") &&
+                line.includes("bbl::create_pbr_material("),
+        );
+    assert.ok(selected, cpp);
+    assert.equal(selected.split("bbl::create_pbr_material(").length - 1, 2);
+});
+
+test("splits the calls taking a creation split per call, each over its arm", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createRectAreaLight, createSceneContext, createStandardMaterial, enableRectAreaLights, loadTexture2D, processAreaLightTexture, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+async function emitter(scene: SceneContext, engine: EngineContext, asset: string): Promise<void> {
+    const light = createRectAreaLight([0, 0, 0], 2, 2);
+    const source = await loadTexture2D(engine, \`https://example.com/\${asset}\`, { srgb: false });
+    light.emissionTexture = await processAreaLightTexture(engine, source);
+    const material = createStandardMaterial();
+    setStandardEmissiveTexture(material, source);
+    addToScene(scene, light);
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await emitter(scene, engine, "a.png");
+    await emitter(scene, engine, "b.png");
+    enableRectAreaLights(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "emitters.ts" },
+    );
+    const processed = cpp
+        .split("\n")
+        .find((line) => line.includes("bbl::process_area_light_texture("));
+    assert.ok(processed, cpp);
+    assert.match(processed, /_asset == std::string\("a\.png"\)\) \? bbl::process_area_light_texture\(/);
+    assert.equal(
+        processed.split("bbl::process_area_light_texture(").length - 1,
+        2,
+    );
+});
+
+test("reaches a geospatial camera, its orientation and its controls", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { attachGeospatialControls, createEngine, createGeospatialCamera, createSceneContext, registerScene, setGeospatialOrientation, startEngine } from "babylon-lite";
+function ecef(lat: number, r: number): { x: number; y: number; z: number } {
+    return { x: r * Math.cos(lat), y: 0, z: r * Math.sin(lat) };
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+const cam = createGeospatialCamera({ planetRadius: 6378137 });
+cam.nearPlane = 1;
+setGeospatialOrientation(cam, { center: ecef(0.5, 6378137), radius: 2000, pitch: 0.7 });
+scene.camera = cam;
+attachGeospatialControls(cam, canvas, scene);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "geospatial.ts" },
+    );
+    assert.match(cpp, /bbl::create_geospatial_camera\(.*, 6378137\.0\)/);
+    // yaw omitted: pitch, radius and center present.
+    assert.match(
+        cpp,
+        /bbl::set_geospatial_orientation\(.*, 14u, 0\.0, 0\.7, 2000\.0, bbl::Vec3d\{bbl::ir::to_number\(bbl::ir::get\(/,
+    );
+    assert.match(cpp, /record\.controls_enabled = true; record\.controls_scene = /);
+    assert.ok(manifest.features.includes("camera:geospatial"));
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { attachGeospatialControls, createEngine, createFreeCamera, createSceneContext } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+attachGeospatialControls(createFreeCamera({ x: 0, y: 0, z: -5 }, { x: 0, y: 0, z: 0 }) as never, canvas, scene);
+`,
+                { fileName: "geospatial-free.ts" },
+            ),
+        /attachGeospatialControls requires a GeospatialCamera\./,
+    );
+});
+
+test("binds the run-time props of each arm of a split creation", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createPbrMaterial, createPlane, createSceneContext, loadTexture2D, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext, Texture2D } from "babylon-lite";
+function panel(engine: EngineContext, scene: SceneContext, textured: boolean, texture: Texture2D): void {
+    const mesh = createPlane(engine, { width: 1, height: 1 });
+    mesh.material = createPbrMaterial({ roughnessFactor: 0.5, ...(textured ? { baseColorTexture: texture } : {}) });
+    addToScene(scene, mesh);
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const texture = await loadTexture2D(engine, "https://example.com/a.png");
+panel(engine, scene, true, texture);
+panel(engine, scene, false, texture);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "arm-props.ts" },
+    );
+    const bound = /const auto& (pbr_props_\d+_baseColorTexture) = /.exec(cpp);
+    assert.ok(bound, cpp);
+    assert.match(
+        cpp,
+        new RegExp(`bbl::MaterialTextureSlot::base_color, ${bound[1]}[)]`),
+    );
+});
