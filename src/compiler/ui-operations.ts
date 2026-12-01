@@ -290,6 +290,30 @@ export function uiClassCpp(
     return `bbl::${native}(${engine}, ${element}, ${token}${enabled === undefined ? "" : `, ${enabled}`})`;
 }
 
+/** `input.checked`: an input element's checkedness. */
+export function uiCheckedCpp(engine: string, element: string): string {
+    return `bbl::ui_get_checked(${engine}, ${element})`;
+}
+
+/** `option.selected`: an option element's selectedness. */
+export function uiSelectedCpp(engine: string, element: string): string {
+    return `bbl::ui_get_selected(${engine}, ${element})`;
+}
+
+/** The elements whose `value` is their form value (`uiFormValueCpp`). */
+export const UI_FORM_VALUE_TAGS: readonly string[] = [
+    "textarea",
+    "input",
+    "select",
+    "option",
+    "output",
+];
+
+/** A form control's `value` (`UI_FORM_VALUE_TAGS`), a fresh string. */
+export function uiFormValueCpp(engine: string, element: string): string {
+    return `bbl::ui_get_form_value(${engine}, ${element})`;
+}
+
 /** String IDL attributes reflecting one content attribute. */
 export interface UiReflectedAttribute {
     attribute: string;

@@ -2029,6 +2029,36 @@ main().catch(console.error);
     );
 });
 
+test("stores a camera's viewport as the entry compiler does, its lanes fractions generation knows", () => {
+    const source = (viewport: string) =>
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    scene.camera.viewport = ${viewport};
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source("{ x: 0.5, y: 0, width: 0.5, height: 1 }"),
+        { fileName: "camera-viewport.ts" },
+    );
+    assert.match(
+        cpp,
+        /\.viewport = bbl::NormalizedViewport\{0\.5, 0(?:\.0)?, 0\.5, 1(?:\.0)?\};/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source("{ x: 0, y: 0, width: 1.5, height: 1 }"), {
+                fileName: "camera-viewport-out.ts",
+            }),
+        /A camera viewport 'width' must be a generation-known fraction inside \[0, 1\]/,
+    );
+});
+
 test("pairs a node material's shadow generators with their lights' slots", () => {
     const source = (indices: string) =>
         `import { addToScene, createArcRotateCamera, createDirectionalLight, createEngine, createEsmDirectionalShadowGenerator, createGround, createHemisphericLight, createSceneContext, parseNodeMaterialFromSnippet, registerSceneWithShadowSupport, startEngine } from "babylon-lite";

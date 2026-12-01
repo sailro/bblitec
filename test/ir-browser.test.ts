@@ -143,6 +143,41 @@ test("refuses the element operations the entry compiler lowers by what it knows 
         );
 });
 
+test("reads a form control's checkedness, selectedness and value through the entry compiler's UI operations", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const toggle = document.getElementById("toggle") as HTMLInputElement;
+    const quality = document.getElementById("quality") as HTMLSelectElement;
+    const option = document.getElementById("high") as HTMLOptionElement;
+    console.log(toggle.checked, option.selected, Number(quality.value));`),
+        { fileName: "dom-form-reads.ts" },
+    );
+    for (const pattern of [
+        /bbl::ui_get_checked\(\w+, \w+toggle\)/,
+        /bbl::ui_get_selected\(\w+, \w+option\)/,
+        /bbl::ui_get_form_value\(\w+, \w+quality\)/,
+    ])
+        assert.match(cpp, pattern);
+    for (const [body, message] of [
+        [
+            'const box = document.createElement("div");\n    console.log((box as unknown as HTMLInputElement).checked);',
+            "UI checked requires an input element.",
+        ],
+        [
+            'const input = document.createElement("input");\n    console.log(input.value);',
+            "A created form control's value is not spelled yet.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(engineProgram(`    ${body}`), {
+                    fileName: "dom-form-refusals.ts",
+                }),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.endsWith(message),
+            body,
+        );
+});
+
 test("groups an element property the IR does not spell as browser work", () => {
     let refused: IrRefusals | undefined;
     try {

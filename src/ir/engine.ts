@@ -1209,7 +1209,7 @@ export function isGenerationList(
 }
 
 /** A record's own property generation knows. */
-function recordMember(
+export function recordMember(
     record: GenerationValue | typeof UNKNOWN_AT_GENERATION,
     name: string,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
