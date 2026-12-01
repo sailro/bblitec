@@ -2555,6 +2555,13 @@ template <typename T> [[nodiscard]] Value typed_of(std::initializer_list<Value> 
     return make_typed<T>(Value(Array<Value>(values)));
 }
 
+/** A GPU `uncapturederror` event as the program reads it: `{ error: { message } }`. */
+[[nodiscard]] inline Value gpu_error_event(const std::string& message) {
+    static const Shape& error = Shape::literal({"message"});
+    static const Shape& event = Shape::literal({"error"});
+    return make_object(event, {make_object(error, {box(message)})});
+}
+
 /** A typed array a native call made fresh (`composeMat4`'s), as the program's value, not copied. */
 template <typename T> [[nodiscard]] Value typed_value(js::TypedArray<T> typed) {
     return detail::make_typed_object(detail::TypedClass<T>::table, std::move(typed));

@@ -3556,6 +3556,45 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
+test("registers a GPU uncapturederror listener on the engine's device, its event the record the program reads", () => {
+    const source = (
+        event: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    engine._device.addEventListener("${event}", (event) => {
+        canvas.dataset.gpuError = (event as GPUUncapturedErrorEvent).error.message;
+    });
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine, 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (event: string) =>
+        compileIrSource(source(event), { fileName: "gpu-error.ts" });
+    const { cpp, manifest } = compile("uncapturederror");
+    assert.match(
+        cpp,
+        /bbl::add_gpu_error_listener\([^;]*bbl::gpu_device_identity\(\w+\)[^;]*, bbl::ir::event_callback<std::string>\(/,
+    );
+    assert.match(
+        cpp,
+        /\[\]\(const std::string& message\) \{ return bbl::ir::gpu_error_event\(message\); \}/,
+    );
+    assert.doesNotMatch(cpp, /call_method\([^;]*"addEventListener"/);
+    assert.ok(manifest.features.includes("engine:device-recovery"));
+    assert.throws(
+        () => compile("lost"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail === "Only GPU uncapturederror listeners are represented.",
+    );
+});
+
 test("reads a mesh's transform vector held in a local as the mesh's own, where nothing can change which mesh", () => {
     const source = (
         body: string,
@@ -3765,13 +3804,18 @@ main().catch(console.error);
         );
 });
 
-test("spells a physics aggregate's run-time option lanes as numbers, never boxed values", () => {
+test("spells a physics aggregate's run-time option lanes and body setters as numbers, never boxed values", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
-import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, PhysicsMotionType, PhysicsPrestepType, PhysicsShapeType, registerScene, setPhysicsBodyMotionType, setPhysicsBodyPrestepType, setPhysicsBodyPreStep, startEngine } from "babylon-lite";
 import type { Mesh, PhysicsWorld } from "babylon-lite";
+const MOTIONS = [PhysicsMotionType.STATIC, PhysicsMotionType.DYNAMIC];
+const PRESTEPS = [PhysicsPrestepType.TELEPORT, PhysicsPrestepType.ACTION];
 function aggregate(world: PhysicsWorld, mesh: Mesh, mass: number): void {
-    createPhysicsAggregate(world, mesh, PhysicsShapeType.BOX, { mass, restitution: mass / 2, extents: { x: mesh.scaling.x, y: mesh.scaling.y, z: mesh.scaling.z } });
+    const created = createPhysicsAggregate(world, mesh, PhysicsShapeType.BOX, { mass, restitution: mass / 2, extents: { x: mesh.scaling.x, y: mesh.scaling.y, z: mesh.scaling.z } });
+    setPhysicsBodyMotionType(world, created.body, MOTIONS[mass]!);
+    setPhysicsBodyPrestepType(created.body, PRESTEPS[mass]!);
+    setPhysicsBodyPreStep(created.body, mass > 0);
 }
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -3794,6 +3838,11 @@ main().catch(console.error);
     assert.match(cpp, /bbl::upstream::create_physics_aggregate\(/);
     assert.doesNotMatch(cpp, /bbl::Vec3d\{bbl::ir::box\(/);
     assert.doesNotMatch(cpp, /Nullable<double>\{bbl::ir::box\(/);
+    for (const enumName of ["PhysicsMotionType", "PhysicsPrestepType"])
+        assert.match(
+            cpp,
+            new RegExp(`static_cast<bbl::upstream::${enumName}>\\(bbl::ir::unbox<double>\\(`),
+        );
 });
 
 test("reaches a physics collision handler through the runtime's event callback", () => {

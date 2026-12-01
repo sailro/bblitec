@@ -93,6 +93,7 @@ import {
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
     SPLAT_DATA_UPDATE,
+    GPU_ERROR_LISTENER,
     LIGHT_PARENT_KINDS,
     lightParentCpp,
     animationGroupMaskCpp,
@@ -1363,7 +1364,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         },
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>
-            object.handle === "task" &&
+            object.handle === "gpu-device" && method === "addEventListener"
+                ? gpuErrorListenerCpp(object, args, node)
+                : object.handle === "task" &&
             method === "updateUniforms" &&
             args.length === 0
                 ? postProcessUniformsUpdateCpp(options.engine, object.cpp)
@@ -1386,6 +1389,30 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
                     ),
     };
+}
+
+/**
+ * The engine's GPU device's `uncapturederror` listener (`GPU_ERROR_LISTENER`):
+ * the program's function, called with each error as the event record it
+ * reads (`bbl::ir::gpu_error_event`).
+ */
+function gpuErrorListenerCpp(
+    device: EngineOperand,
+    args: readonly EngineOperand[],
+    node: ts.Node,
+): string {
+    const [event, listener] = args;
+    if (
+        args.length !== 2 ||
+        !event ||
+        !listener ||
+        generationValue(event.expression) !== GPU_ERROR_LISTENER.event
+    )
+        return refuse(node, GPU_ERROR_LISTENER.refusal);
+    return `${GPU_ERROR_LISTENER.cpp(
+        device.cpp,
+        `bbl::ir::event_callback<std::string>(${listener.cpp}, [](const std::string& message) { return bbl::ir::gpu_error_event(message); })`,
+    )};`;
 }
 
 /** A compound store's arithmetic operator; refuses another. */

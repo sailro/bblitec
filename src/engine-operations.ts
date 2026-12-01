@@ -110,6 +110,20 @@ export interface SpelledField {
 }
 
 /**
+ * `device.addEventListener("uncapturederror", listener)` on the engine's
+ * GPU device: the one event the native device reports, its feature, and
+ * the native registration over a `std::function<void(const std::string&)>`
+ * listener of the error's message.
+ */
+export const GPU_ERROR_LISTENER = {
+    event: "uncapturederror",
+    feature: "engine:device-recovery",
+    refusal: "Only GPU uncapturederror listeners are represented.",
+    cpp: (device: string, listener: string): string =>
+        `bbl::add_gpu_error_listener(${device}, ${listener})`,
+} as const;
+
+/**
  * The pinned matrix factories (src/math), each a fresh `js::F32Array` the
  * `math:mat4-create` header lowers from its pinned body: their native
  * functions and arities.
@@ -1734,6 +1748,16 @@ export function runtimeUniformValueCpp(
     );
 }
 
+/** A spelled operand as a double, however the operand holds it; refuses another. */
+export function spelledNumber(field: SpelledField, what: string): string {
+    return field.number?.() ?? field.fail(`${what} is a number here.`);
+}
+
+/** A spelled operand as a bool, however the operand holds it; refuses another. */
+export function spelledBoolean(field: SpelledField, what: string): string {
+    return field.boolean?.() ?? field.fail(`${what} is a boolean here.`);
+}
+
 /** A literal list of numeric lanes, as the native uniform writers read one. */
 export function uniformLanesCpp(lanes: readonly string[]): string {
     return `std::array<double, ${lanes.length}>{${lanes.join(", ")}}`;
@@ -3029,9 +3053,9 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "bag",
                 spell: (value) =>
-                    physicsEnumValueCpp("PhysicsMotionType", value.cpp),
+                    physicsEnumValueCpp("PhysicsMotionType", spelledNumber(value, "A motion type")),
             },
-            { kind: "bag", spell: (flag) => flag.cpp },
+            { kind: "bag", spell: (flag) => spelledBoolean(flag, "A flag") },
         ],
         required: 3,
         spell: (_engine, [world, node, motion, startsAsleep]) =>
@@ -3047,7 +3071,10 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "bag",
                 spell: (value) =>
-                    physicsEnumValueCpp("PhysicsMotionType", value.cpp),
+                    physicsEnumValueCpp(
+                        "PhysicsMotionType",
+                        spelledNumber(value, "A motion type"),
+                    ),
             },
         ],
         required: 3,
@@ -3060,7 +3087,7 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [
             handle("physics-body"),
-            { kind: "bag", spell: (flag) => flag.cpp },
+            { kind: "bag", spell: (flag) => spelledBoolean(flag, "A flag") },
         ],
         required: 2,
         spell: (_engine, [body, enabled]) =>
@@ -3074,7 +3101,7 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "bag",
                 spell: (value) =>
-                    physicsEnumValueCpp("PhysicsPrestepType", value.cpp),
+                    physicsEnumValueCpp("PhysicsPrestepType", spelledNumber(value, "A pre-step type")),
             },
         ],
         required: 2,
@@ -3133,7 +3160,7 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [
             handle("physics-world"),
             handle("physics-shape"),
-            { kind: "bag", spell: (flag) => flag.cpp },
+            { kind: "bag", spell: (flag) => spelledBoolean(flag, "A flag") },
         ],
         required: 3,
         spell: (_engine, [world, shape, trigger]) =>
@@ -3145,7 +3172,7 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [
             handle("physics-world"),
             handle("physics-body"),
-            { kind: "bag", spell: (flag) => flag.cpp },
+            { kind: "bag", spell: (flag) => spelledBoolean(flag, "A flag") },
         ],
         required: 3,
         spell: (_engine, [world, body, enabled]) =>
@@ -4928,7 +4955,11 @@ function shaderUniformWrite(): EngineOperation {
                 spell: (value) => {
                     const lanes = value.elements?.();
                     return lanes
-                        ? uniformLanesCpp(lanes.map((lane) => lane.cpp))
+                        ? uniformLanesCpp(
+                              lanes.map((lane) =>
+                                  spelledNumber(lane, "A uniform lane"),
+                              ),
+                          )
                         : value.cpp;
                 },
             },

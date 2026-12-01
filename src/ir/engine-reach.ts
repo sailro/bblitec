@@ -106,6 +106,8 @@ import {
     sceneContextCreationCpp,
     thinInstanceGpuCullingDefault,
     SPLAT_DATA_UPDATE,
+    GPU_ERROR_LISTENER,
+    spelledNumber,
     retainedMeshFromDataCpp,
     standardEmissiveTexture,
     processedAreaLightImageCpp,
@@ -5368,6 +5370,16 @@ export function engineReach(
      * (`engine.scRT`, `splat.splatsData`), a splat cloud's `updateData`'s,
      * a light's `parent`'s.
      */
+    /** The engine object a helper reads off an engine object (`engine._device`). */
+    const helperHandleKind = (read: IrExpression) => {
+        const owner =
+            read.kind === "property"
+                ? engineHandleKind(read.object.type)
+                : undefined;
+        return owner && read.kind === "property"
+            ? helperHandleRead(owner, read.name, "", "")?.handle
+            : undefined;
+    };
     const reachMemberFeature = (value: IrExpression): void => {
         if (value.kind === "property") {
             const owner = engineHandleKind(value.object.type);
@@ -5383,6 +5395,13 @@ export function engineReach(
             engineHandleKind(value.callee.receiver.type) === "splat-mesh"
         )
             reachFeature(SPLAT_DATA_UPDATE.feature, value.node);
+        else if (
+            value.kind === "call" &&
+            value.callee.kind === "method" &&
+            value.callee.name === "addEventListener" &&
+            helperHandleKind(unview(value.callee.receiver)) === "gpu-device"
+        )
+            reachFeature(GPU_ERROR_LISTENER.feature, value.node);
         else if (
             value.kind === "assign" &&
             value.target.kind === "property" &&
@@ -9318,14 +9337,14 @@ function physicsAggregateOptionsFromBag(bag: SpelledField): string {
         const field = bag.field?.(name);
         return nullablePhysicsLaneCpp(
             "number",
-            field && physicsNumberCpp(field, name),
+            field && spelledNumber(field, name),
         );
     };
     const mass = bag.field?.("mass");
     const asleep = bag.field?.("startAsleep");
     return physicsAggregateOptionsCpp({
         mass: mass
-            ? physicsNumberCpp(mass, "mass")
+            ? spelledNumber(mass, "mass")
             : bag.fail("createPhysicsAggregate's options name its mass."),
         friction: number("friction"),
         restitution: number("restitution"),
@@ -9335,11 +9354,6 @@ function physicsAggregateOptionsFromBag(bag: SpelledField): string {
               asleep.fail("startAsleep is a boolean here."))
             : "false",
     });
-}
-
-/** A physics option's number as a double, however the operand holds it. */
-function physicsNumberCpp(field: SpelledField, name: string): string {
-    return field.number?.() ?? field.fail(`${name} is a number here.`);
 }
 
 /**
@@ -9353,13 +9367,13 @@ function physicsGeometryLanes(bag: SpelledField | undefined): string[] {
         if (!field || shape === "number")
             return nullablePhysicsLaneCpp(
                 shape,
-                field && physicsNumberCpp(field, pinned),
+                field && spelledNumber(field, pinned),
             );
         const lanes = ["x", "y", "z"].map((lane) => {
             const component =
                 field.field?.(lane) ??
                 field.fail(`${pinned} is an { x, y, z } object literal here.`);
-            return physicsNumberCpp(component, `${pinned}.${lane}`);
+            return spelledNumber(component, `${pinned}.${lane}`);
         });
         return nullablePhysicsLaneCpp(shape, `bbl::Vec3d{${lanes.join(", ")}}`);
     });

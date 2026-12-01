@@ -19,6 +19,7 @@ import {
     unrepresentedComputedStyle,
 } from "./properties.js";
 import { compileSyntheticEventDispatch } from "./synthetic-events.js";
+import { GPU_ERROR_LISTENER } from "../engine-operations.js";
 import { assetPathCpp, registerUiImageAsset } from "./assets.js";
 import {
     bakeCanvasReadback,
@@ -564,13 +565,10 @@ export class PlatformCalls {
                 this.context.expectArgumentCount(call, 2, 2);
                 if (
                     this.context.compileStringLiteral(argumentAt(call, 0)) !==
-                    "uncapturederror"
+                    GPU_ERROR_LISTENER.event
                 )
-                    this.context.fail(
-                        call,
-                        "Only GPU uncapturederror listeners are represented.",
-                    );
-                this.context.reachFeature("engine:device-recovery", call);
+                    this.context.fail(call, GPU_ERROR_LISTENER.refusal);
+                this.context.reachFeature(GPU_ERROR_LISTENER.feature, call);
                 const message =
                     this.context.allocateTemporaryCppName("gpu_error");
                 const value: Value = {
@@ -600,7 +598,7 @@ export class PlatformCalls {
                 );
                 return {
                     kind: "void",
-                    cpp: `bbl::add_gpu_error_listener(${owner.cpp}, ${callback.cpp})`,
+                    cpp: GPU_ERROR_LISTENER.cpp(owner.cpp, callback.cpp),
                 };
             }
         }

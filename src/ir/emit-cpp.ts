@@ -87,6 +87,7 @@ import { definesAccessors, hasEffects } from "./effects.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
+import { helperHandleRead } from "../compiler/properties.js";
 
 /**
  * What emission takes of an engine program: the engine stage's facts, the
@@ -1158,11 +1159,21 @@ class ProgramEmitter {
     private engineTypeOf(
         expression: IrExpression,
     ): EngineObjectKind | undefined {
+        const read = unview(expression);
+        // An engine object's property a helper reads as another engine
+        // object (`engine._device`, the GPU device).
+        const owner =
+            read.kind === "property"
+                ? this.engineTypeOf(read.object)
+                : undefined;
         return (
             handleOf(held(this.storage.representation(expression))) ??
-            handleOf(held(this.storage.representation(unview(expression)))) ??
+            handleOf(held(this.storage.representation(read))) ??
             engineHandleKind(expression.type) ??
-            engineHandleKind(unview(expression).type)
+            engineHandleKind(read.type) ??
+            (owner && read.kind === "property"
+                ? helperHandleRead(owner, read.name, "", "")?.handle
+                : undefined)
         );
     }
 
