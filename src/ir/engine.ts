@@ -4,6 +4,7 @@ import {
     PINNED_SUBPATH_OPERATIONS,
 } from "../engine-operations.js";
 import { moduleRelativeUrl } from "../compiler/deployment.js";
+import { CACHE_MODES } from "../compiler/http.js";
 import {
     isImportMetaUrlSyntax,
     moduleRelativeAssetHelper,
@@ -183,6 +184,9 @@ export function engineStage(
     }
     if (search !== undefined) foldPageSearch(program, search);
     foldPinnedConstants(program, checker);
+    // Before the awaits settle: a fetch it folds awaits nothing any more.
+    recordLocalInitializers(program);
+    foldPackagedFetches(program);
     const helpers = settleAwaitedHelpers(program, checker);
     // A top-level await settles in the entry itself.
     const topLevel = program.entry.async
@@ -1360,6 +1364,171 @@ function foldModuleRelativeAssets(
                       value: folded,
                   };
         });
+}
+
+/** The `loadGltf` arguments a packaged fetch's bytes fold to (`foldPackagedFetches`). */
+const fetchedGltfData = new WeakSet<IrExpression>();
+
+/**
+ * Whether a `loadGltf` argument is a packaged fetch's bytes folded to the
+ * fetch's URL (`foldPackagedFetches`): raw data the pin parses with no
+ * base URL.
+ */
+export function isFetchedGltfData(expression: IrExpression): boolean {
+    return fetchedGltfData.has(expression);
+}
+
+/**
+ * A fetch of a URL generation knows, with at most a cache mode, whose
+ * response the program reads only through `ok` and one `arrayBuffer()`
+ * that `loadGltf` parses: the entry compiler's generation-time response
+ * (`compileStaticFetch`). `ok` folds to true, the bytes to the URL
+ * (`isFetchedGltfData`), and the fetch and its response go; the engine
+ * reach packages the file, refusing one it cannot read or that needs a
+ * base URL. Any other fetch stays, which emission refuses.
+ */
+function foldPackagedFetches(program: IrProgram): void {
+    const reads = definesAccessors(program);
+    const declared: [IrLocal, IrExpression][] = [];
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind === "declare" && statement.initializer)
+                declared.push([statement.local, statement.initializer]);
+            return undefined;
+        });
+    const urls = new Map<IrLocal, IrExpression>();
+    // An await the entry wrapper settled is its value already.
+    const awaitedValue = (value: IrExpression): IrExpression => {
+        const read = unview(value);
+        return read.kind === "await" ? unview(read.value) : read;
+    };
+    for (const [local, initializer] of declared) {
+        const call = awaitedValue(initializer);
+        if (
+            local.reassigned ||
+            call.kind !== "call" ||
+            call.callee.kind !== "intrinsic" ||
+            call.callee.name !== "fetch" ||
+            call.arguments.length < 1 ||
+            call.arguments.length > 2 ||
+            call.arguments.some((argument) => argument.spread)
+        )
+            continue;
+        const [url, options] = call.arguments;
+        if (
+            typeof generationValue(url!.value) !== "string" ||
+            hasEffects(url!.value, reads)
+        )
+            continue;
+        if (options) {
+            const object = unview(options.value);
+            const mode = objectField(options.value, "cache");
+            const known = mode && generationValue(mode);
+            if (
+                object.kind !== "object" ||
+                object.layout.fields.length !== 1 ||
+                typeof known !== "string" ||
+                !CACHE_MODES.has(known)
+            )
+                continue;
+        }
+        urls.set(local, url!.value);
+    }
+    if (urls.size === 0) return;
+    // Each response's reads: every one an `ok` or the one parsed body.
+    const uses = new Map<IrLocal, number>();
+    const allowed = new Map<IrLocal, { ok: number; bytes: number }>();
+    const responseOf = (value: IrExpression): IrLocal | undefined => {
+        const read = unview(value);
+        return read.kind === "local" && urls.has(read.local)
+            ? read.local
+            : undefined;
+    };
+    const parsedBody = (argument: IrExpression): IrLocal | undefined => {
+        const call = awaitedValue(argument);
+        return call.kind === "call" &&
+            call.callee.kind === "intrinsic" &&
+            call.callee.name === "Body.prototype.arrayBuffer" &&
+            call.callee.receiver &&
+            call.arguments.length === 0
+            ? responseOf(call.callee.receiver)
+            : undefined;
+    };
+    const count = (local: IrLocal, use: "ok" | "bytes"): void => {
+        const each = allowed.get(local) ?? { ok: 0, bytes: 0 };
+        each[use]++;
+        allowed.set(local, each);
+    };
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local" && urls.has(expression.local))
+                uses.set(expression.local, (uses.get(expression.local) ?? 0) + 1);
+            const ok =
+                expression.kind === "property" && expression.name === "ok"
+                    ? responseOf(expression.object)
+                    : undefined;
+            if (ok) count(ok, "ok");
+            const bytes =
+                engineCallName(expression) === "loadGltf" &&
+                expression.kind === "call"
+                    ? expression.arguments[1] &&
+                      parsedBody(expression.arguments[1].value)
+                    : undefined;
+            if (bytes) count(bytes, "bytes");
+        });
+    const folded = new Set(
+        [...urls.keys()].filter((local) => {
+            const each = allowed.get(local);
+            return (
+                each?.bytes === 1 && each.ok + each.bytes === uses.get(local)
+            );
+        }),
+    );
+    if (folded.size === 0) return;
+    for (const fn of program.functions) {
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind === "property" &&
+                expression.name === "ok" &&
+                folded.has(responseOf(expression.object)!)
+            )
+                return {
+                    node: expression.node,
+                    type: expression.type,
+                    kind: "constant",
+                    value: true,
+                };
+            if (
+                expression.kind !== "call" ||
+                engineCallName(expression) !== "loadGltf"
+            )
+                return undefined;
+            const bytes = expression.arguments[1];
+            const response = bytes && parsedBody(bytes.value);
+            if (!bytes || !response || !folded.has(response)) return undefined;
+            const url = urls.get(response)!;
+            const data: IrExpression = {
+                node: bytes.value.node,
+                type: url.type,
+                kind: "constant",
+                value: generationValue(url) as string,
+            };
+            fetchedGltfData.add(data);
+            return {
+                ...expression,
+                arguments: expression.arguments.map((each) =>
+                    each === bytes ? { ...each, value: data } : each,
+                ),
+            };
+        });
+        rewriteBlocks(fn.body, (statement) =>
+            statement.kind === "declare" && folded.has(statement.local)
+                ? null
+                : undefined,
+        );
+        const kept = fn.captures.filter((local) => !folded.has(local));
+        fn.captures.splice(0, fn.captures.length, ...kept);
+    }
 }
 
 /**

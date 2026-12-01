@@ -5,6 +5,7 @@ import { holdsOnly, isNullable } from "../compiler/type-facts.js";
 import {
     assetPathCpp,
     executedModuleReference,
+    resolveBundledAsset,
     splatContainerByLoader,
     type ExecutedModuleReferenceContext,
 } from "../compiler/assets.js";
@@ -117,6 +118,7 @@ import {
     unchangedLocal,
     rewriteBlocks,
     programCallee,
+    isFetchedGltfData,
     settledTest,
     withPathValues,
     withoutPathValues,
@@ -156,6 +158,8 @@ import {
     registerBabylonLoad,
     gltfEntitiesSoleRoot,
     registerGltfContainer,
+    rawGltfDataRefusal,
+    rawGltfExternalResource,
     sceneSplatFragmentManifest,
     SPLAT_FRAGMENT_STRINGS,
     texture2DLoadSpelling,
@@ -2121,9 +2125,18 @@ export function engineReach(
                         "A glTF container whose cameras the program enables is not reached yet.",
                     );
                 const { value, url } = knownString(call, 1, name);
-                const { asset } = readingAsset(call.node, () =>
-                    registerGltfContainer(gltf, call.node, url),
-                );
+                const { asset } = readingAsset(call.node, () => {
+                    if (!isFetchedGltfData(value))
+                        return registerGltfContainer(gltf, call.node, url);
+                    // A packaged fetch's bytes: the file, parsed as raw
+                    // data with no base URL, as the entry compiler's
+                    // `fetchedGltfSource`.
+                    const source = resolveBundledAsset(url, fileName, options);
+                    const external = rawGltfExternalResource(source, fileName);
+                    if (external !== undefined)
+                        refuse(value.node, rawGltfDataRefusal(external));
+                    return registerGltfContainer(gltf, call.node, source);
+                });
                 prepared.set(value, assetPathCpp(asset.output));
                 return { kind: "asset", asset };
             }

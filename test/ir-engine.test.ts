@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
 import { nativeModuleUrl } from "../src/compiler/deployment.js";
@@ -2532,6 +2532,54 @@ main().catch(console.error);
                 { fileName: "tracked-early.ts" },
             ),
         /without installPbrTracking after its layer's setter/,
+    );
+});
+
+test("loads a packaged fetch's bytes as raw glTF data, folding the response away", () => {
+    const output = resolve("artifacts/ir-gltf-raw-data");
+    mkdirSync(output, { recursive: true });
+    copyFileSync(
+        resolve("examples/assets/regression/gltf-uv-sets.gltf"),
+        resolve(output, "embedded.gltf"),
+    );
+    writeFileSync(
+        resolve(output, "external.gltf"),
+        JSON.stringify({
+            asset: { version: "2.0" },
+            buffers: [{ uri: "external.bin", byteLength: 4 }],
+        }),
+    );
+    const source = (url: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const response = await fetch("${url}", { cache: "no-store" });
+    if (!response.ok) throw new Error("The packaged glTF is missing.");
+    addToScene(scene, await loadGltf(engine, await response.arrayBuffer()));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source("embedded.gltf"), {
+        fileName: resolve(output, "input.ts"),
+    });
+    assert.deepEqual(
+        manifest.assets.map(({ kind }) => kind),
+        ["gltf"],
+    );
+    assert.match(cpp, /bbl::load_gltf\(.*bbl::asset_path\(/);
+    assert.doesNotMatch(cpp, /fetch|packaged glTF is missing/);
+    // The fetch awaited nothing at run time: the entry's awaits settle.
+    assert.doesNotMatch(cpp, /start_realm_engine/);
+    assert.throws(
+        () =>
+            compileIrSource(source("external.gltf"), {
+                fileName: resolve(output, "input.ts"),
+            }),
+        /no base URL to resolve 'external\.bin'/,
     );
 });
 

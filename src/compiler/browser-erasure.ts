@@ -6,6 +6,7 @@ import { hasDomLowering } from "./dom-lowerings.js";
 import { hostAccessorValue } from "./host-globals.js";
 import { windowViewportDimension } from "./canvas.js";
 import { gpuValue } from "./gpu-value.js";
+import { PERFORMANCE_TIME_ORIGIN_CPP } from "./clocks.js";
 import {
     emissionArray,
     EmissionSet,
@@ -654,7 +655,7 @@ export function browserEnvironmentValue(
                 },
                 timeOrigin: {
                     kind: "number",
-                    cpp: "bbl::pal::performance_time_origin()",
+                    cpp: PERFORMANCE_TIME_ORIGIN_CPP,
                 },
             },
         };
