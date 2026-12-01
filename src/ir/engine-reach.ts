@@ -1,4 +1,5 @@
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
+import { navMeshBuildArm } from "../navigation-shapes.js";
 import { sharedUpstreamStore } from "../upstream-source.js";
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
@@ -2181,6 +2182,37 @@ export function engineReach(
                     engineCreation = reached.creation;
                 }
                 return { kind: "engine" };
+            }
+            // The build arm its options' gates select (`navMeshBuildArm`):
+            // a gate generation does not know leaves the arm to the run.
+            case "createNavMesh": {
+                const options = argument(call, 2);
+                const fields =
+                    (options && objectFields(options)) ??
+                    refuse(
+                        call.node,
+                        "createNavMesh's options are an object literal here.",
+                    );
+                const gate = (name: string): number | undefined => {
+                    const value = fields.get(name);
+                    if (!value) return 0;
+                    const known = generationValue(value);
+                    return typeof known === "number" ? known : undefined;
+                };
+                const arm = navMeshBuildArm({
+                    obstacles: gate("maxObstacles"),
+                    tiles: gate("tileSize"),
+                    tileSize: fields.has("tileSize"),
+                    connections: () => fields.has("offMeshConnections"),
+                });
+                if ("refusal" in arm)
+                    refuse(
+                        (fields.get(arm.at) ?? options ?? call).node,
+                        arm.refusal,
+                    );
+                for (const feature of arm.features)
+                    reachFeature(feature, call.node);
+                return undefined;
             }
             case "createSceneContext": {
                 const choice = sceneDefaultRenderTask(argument(call, 1));

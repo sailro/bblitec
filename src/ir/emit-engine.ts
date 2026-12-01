@@ -276,6 +276,8 @@ export interface EngineOperand {
      * the operand evaluated once; undefined when it is not held as a value.
      */
     readonly numberList?: (count: number) => string | undefined;
+    /** The operand as a `bbl::ir::Value`, boxed from the form it is held in. */
+    readonly boxed?: () => string;
     /**
      * An ArrayBuffer operand as the native `js::ArrayBuffer`, sharing its
      * bytes, checked at run time to be one (a TypeError naming `what`);
@@ -1773,6 +1775,7 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
             : {}),
         ...(lanes ? { lanes } : {}),
         ...(operand.numberList ? { numberList: operand.numberList } : {}),
+        ...(operand.boxed ? { boxed: operand.boxed } : {}),
         ...(field
             ? {
                   field: (name: string) => {

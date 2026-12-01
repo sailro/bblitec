@@ -84,6 +84,7 @@ import {
 } from "../compiler/syntax.js";
 import { isRuntimeImport } from "../module-imports.js";
 import { BrowserHelperErasure } from "./browser-helpers.js";
+import { walkFunction } from "./walk.js";
 import type {
     IrAccessor,
     IrArgument,
@@ -311,6 +312,7 @@ class Frontend {
                     this.statement(statement, out);
         });
         this.finish(state);
+        carryCalleeCaptures(this.functions, this.enclosing);
         for (const { local, node } of this.loopHeadLocals)
             if (local.captured && local.reassigned)
                 refusalUnit(
@@ -467,10 +469,14 @@ class Frontend {
         return ir;
     }
 
+    /** Each function's enclosing one, where it has one. */
+    private readonly enclosing = new Map<IrFunction, IrFunction>();
+
     private state(
         ir: Mutable<IrFunction>,
         parent: FunctionState | undefined,
     ): FunctionState {
+        if (parent) this.enclosing.set(ir, parent.ir);
         return { ir, parent, pending: [], thisLocal: undefined, thisAt: 0 };
     }
 
@@ -3306,6 +3312,51 @@ class Frontend {
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
     ? Omit<T, K>
     : never;
+
+/**
+ * A direct call of a declared function builds the callee's environment
+ * where it is called, and a closure where it is created: so a function
+ * captures what each function it calls or creates captures from its own
+ * enclosing functions, until no function adds one. A local of a function
+ * not enclosing the caller stays uncaptured (emission refuses that call).
+ */
+function carryCalleeCaptures(
+    functions: readonly IrFunction[],
+    parent: ReadonlyMap<IrFunction, IrFunction>,
+): void {
+    const reached = new Map<IrFunction, Set<IrFunction>>();
+    for (const fn of functions) {
+        const targets = new Set<IrFunction>();
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "closure") targets.add(expression.function);
+            else if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function"
+            )
+                targets.add(expression.callee.function);
+        });
+        reached.set(fn, targets);
+    }
+    const encloses = (outer: IrFunction, inner: IrFunction): boolean => {
+        for (let at = parent.get(inner); at; at = parent.get(at))
+            if (at === outer) return true;
+        return false;
+    };
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const [fn, targets] of reached)
+            for (const target of targets)
+                for (const local of target.captures)
+                    if (
+                        local.function !== fn &&
+                        !fn.captures.includes(local) &&
+                        encloses(local.function, fn)
+                    ) {
+                        fn.captures.push(local);
+                        changed = true;
+                    }
+    }
+}
 
 function labelled(label: string | undefined): { label?: string } {
     return label === undefined ? {} : { label };

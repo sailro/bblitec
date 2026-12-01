@@ -297,6 +297,10 @@ const resourceValues = {
     },
     surface: { cppType: "bbl::Surface", pinnedType: "SurfaceContext" },
     "gpu-picker": { cppType: "bbl::GpuPickerHandle", pinnedType: "GpuPicker" },
+    "navigation-crowd": {
+        cppType: "bbl::pal::NavCrowdHandle",
+        pinnedType: "NavCrowd",
+    },
     "axis-drag-gizmo": {
         cppType: "bbl::EditGizmoHandle",
         pinnedType: "AxisDragGizmo",

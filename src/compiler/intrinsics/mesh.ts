@@ -14,6 +14,9 @@ import {
     PLANE_OPTIONS,
     thinInstanceGpuCullingDefault,
     mat4FactoryCpp,
+    defaultOptionFields,
+    MESH_DATA_CPP,
+    TUBE,
 } from "../../engine-operations.js";
 import {
     EmissionSet,
@@ -2723,10 +2726,13 @@ const boxData: MeshDataFactory = {
     label: "box_data",
     feature: "mesh:box",
     data: (context, options) =>
-        `bbl::create_box_data(${(options
-            ? context.intrinsicOptions.compileBoxOptions(options, "double")
-            : ["1.0", "1.0", "1.0"]
-        ).join(", ")})`,
+        MESH_DATA_CPP.box(
+            options
+                ? context.intrinsicOptions
+                      .compileBoxOptions(options, "double")
+                      .join(", ")
+                : defaultOptionFields(BOX_OPTIONS, "double"),
+        ),
     counts: true,
 };
 
@@ -2734,10 +2740,13 @@ const sphereData: MeshDataFactory = {
     label: "sphere_data",
     feature: "mesh:sphere",
     data: (context, options) =>
-        `bbl::create_sphere_data(bbl::SphereOptions{${(options
-            ? context.intrinsicOptions.compileSphereOptions(options)
-            : ["32u", "1.0", "1.0", "1.0"]
-        ).join(", ")}})`,
+        MESH_DATA_CPP.sphere(
+            options
+                ? context.intrinsicOptions
+                      .compileSphereOptions(options)
+                      .join(", ")
+                : defaultOptionFields(SPHERE_OPTIONS, "double"),
+        ),
     counts: true,
 };
 
@@ -2925,17 +2934,14 @@ function compileCreateTube(
     validateObjectProperties(
         context,
         options,
-        ["path", "radius", "tessellation"],
-        "Reached tubes name their path, radius and tessellation; cap, arc and radiusFunction are not lowered.",
+        TUBE.options,
+        TUBE.optionsRefusal,
     );
     const pathExpression = context.objectProperty(options, "path");
     const radius = context.objectProperty(options, "radius");
     const tessellation = context.objectProperty(options, "tessellation");
     if (!pathExpression || !radius || !tessellation) {
-        context.fail(
-            argumentAt(call, 1),
-            "Reached tubes name their path, radius and tessellation explicitly.",
-        );
+        context.fail(argumentAt(call, 1), TUBE.requiredRefusal);
     }
     // The path arrives in one of three spellings: a compile-time
     // tuple of Vec3 records whose lanes may be runtime reads (a
@@ -2943,16 +2949,16 @@ function compileCreateTube(
     // list a loop grew under a `Vec3[]` annotation -- which the
     // data model materializes as the scene's own record type.
     const points = compileVec3Path(context, pathExpression);
-    context.reachFeature("mesh:tube", call);
-    context.reachFeature("mesh:from-data", call);
+    for (const feature of TUBE.features) context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp:
-            `bbl::create_tube(${engine.cpp}, ` +
+        cpp: TUBE.cpp(
+            engine.cpp,
             `${points}, ` +
-            `${context.compileNumber(radius, "double")}, ` +
-            `${context.compileNumber(tessellation, "double")})`,
+                `${context.compileNumber(radius, "double")}, ` +
+                `${context.compileNumber(tessellation, "double")}`,
+        ),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
 }

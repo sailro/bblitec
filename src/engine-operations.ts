@@ -15,6 +15,23 @@ import {
 } from "./compiler/data-types/handles.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
 import {
+    AGENT_FLOAT_PARAMS,
+    AGENT_PARAM_REFUSAL,
+    AGENT_REACH_RADIUS_REFUSAL,
+    agentByteParamCpp,
+    agentFloatParamCpp,
+    agentParamNames,
+    agentParamRequiredRefusal,
+    NAV_MESH_PARAM_NAMES,
+    NAV_MESH_PARAM_REFUSAL,
+    NAV_MESH_WINDING_REFUSAL,
+    NAVIGATION_CPP,
+    NAVIGATION_CROWD_FEATURE,
+    NAVIGATION_FEATURE,
+} from "./navigation-shapes.js";
+import { NAV_MESH_BUILD_PARAM_FIELDS } from "./lowering/navigation-build-plan.js";
+import { pinnedAgentParamDefaults } from "./lowering/navigation-lowerer.js";
+import {
     BOUNDING_BOX_GIZMO,
     canvasPointerDispatcherCpp,
     COMPOSITE_GIZMO_CPP,
@@ -128,6 +145,8 @@ export interface SpelledField {
     readonly field?: (name: string) => SpelledField | undefined;
     /** The value's first `count` number lanes, read once (`EngineOperand.numberList`). */
     readonly numberList?: (count: number) => string | undefined;
+    /** The value as a `bbl::ir::Value` (`EngineOperand.boxed`). */
+    readonly boxed?: () => string;
     /** An object literal's field names, in source order. */
     readonly names?: readonly string[];
     /** Whether generation knows the value is null. */
@@ -399,6 +418,30 @@ export const SET_PARENT = {
         return SET_PARENT.mesh(engine, child.cpp, parentCpp);
     },
 } as const;
+
+/**
+ * `createTube(engine, { path, radius, tessellation })`: the reached subset
+ * names all three (the pinned cap, arc and radiusFunction arms are outside
+ * it, and requiring radius and tessellation keeps their defaults
+ * unduplicated). It records a mesh made from data.
+ */
+export const TUBE = {
+    features: ["mesh:tube", "mesh:from-data"],
+    options: ["path", "radius", "tessellation"],
+    optionsRefusal:
+        "Reached tubes name their path, radius and tessellation; cap, arc and radiusFunction are not lowered.",
+    requiredRefusal:
+        "Reached tubes name their path, radius and tessellation explicitly.",
+    /** Its arguments past the engine: the points, the radius, the tessellation. */
+    cpp: (engine: string, args: string): string =>
+        `bbl::create_tube(${engine}, ${args})`,
+} as const satisfies {
+    readonly features: readonly Feature[];
+    readonly options: readonly string[];
+    readonly optionsRefusal: string;
+    readonly requiredRefusal: string;
+    readonly cpp: (engine: string, args: string) => string;
+};
 
 /** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
 export type ParentStoreKind = "mesh" | "transform-node" | "light";
@@ -913,6 +956,13 @@ export const BOX_OPTIONS: EngineOptions<[string, string, string]> = {
     },
     initializer: joinedFields,
 };
+
+/** The pinned mesh-data factories' native calls, over their options' fields (`BOX_OPTIONS`, `SPHERE_OPTIONS`). */
+export const MESH_DATA_CPP = {
+    box: (fields: string): string => `bbl::create_box_data(${fields})`,
+    sphere: (fields: string): string =>
+        `bbl::create_sphere_data(bbl::SphereOptions{${fields}})`,
+} as const;
 
 /**
  * `SphereOptions`: 32 segments, each axis's diameter defaulting to
@@ -2511,6 +2561,75 @@ function editGizmoArgumentsFromBag(
     ];
 }
 
+/**
+ * `createNavMesh`'s build parameters as a fresh `bbl::pal::NavMeshBuildParams`:
+ * each field the program names set (`NAV_MESH_BUILD_PARAM_FIELDS`), the
+ * rest left absent for the generated plan's own defaults.
+ */
+function navMeshBuildParamsFromBag(options: SpelledField): string {
+    const names = options.names ?? [];
+    for (const name of names) {
+        if (!NAV_MESH_PARAM_NAMES.includes(name))
+            options.fail(NAV_MESH_PARAM_REFUSAL);
+        if (name === "doNotReverseIndices")
+            options.fail(NAV_MESH_WINDING_REFUSAL);
+        if (name === "offMeshConnections")
+            options.fail(
+                "createNavMesh's offMeshConnections are not spelled by the IR pipeline yet.",
+            );
+    }
+    const stores = [...NAV_MESH_BUILD_PARAM_FIELDS].flatMap(([name, field]) => {
+        if (!names.includes(name)) return [];
+        const value =
+            options.field?.(name) ??
+            options.fail(
+                `createNavMesh's ${name} is a value generation knows here.`,
+            );
+        return [
+            `parameters.${field} = ${value.number?.() ?? value.fail(`createNavMesh's ${name} is a number here.`)};`,
+        ];
+    });
+    return `[&] { bbl::pal::NavMeshBuildParams parameters{}; ${stores.join(" ")} return parameters; }()`;
+}
+
+/**
+ * `addAgent`'s parameters as a fresh `bbl::pal::NavAgentParams`: the float
+ * fields the caller must supply, then the bytes the pin defaults with
+ * `?? N` (`pinnedAgentParamDefaults`).
+ */
+function agentParamsFromBag(options: SpelledField): string {
+    const names = agentParamNames();
+    for (const name of options.names ?? []) {
+        if (!names.includes(name)) options.fail(AGENT_PARAM_REFUSAL);
+        if (name === "reachRadius") options.fail(AGENT_REACH_RADIUS_REFUSAL);
+    }
+    const number = (name: string): string | undefined => {
+        const value = options.field?.(name);
+        return (
+            value &&
+            (value.number?.() ??
+                value.fail(`addAgent's ${name} is a number here.`))
+        );
+    };
+    const stores = [
+        ...AGENT_FLOAT_PARAMS.map(([name, field]) =>
+            agentFloatParamCpp(
+                "parameters",
+                field,
+                number(name) ?? options.fail(agentParamRequiredRefusal(name)),
+            ),
+        ),
+        ...pinnedAgentParamDefaults().map(([name, field, fallback]) =>
+            agentByteParamCpp(
+                "parameters",
+                field,
+                number(name) ?? String(fallback),
+            ),
+        ),
+    ];
+    return `[&] { bbl::pal::NavAgentParams parameters{}; ${stores.join(" ")} return parameters; }()`;
+}
+
 /** A gizmo's optional members as its native factory takes them (`gizmoOptionCpp`), from its options bag, if passed. */
 function gizmoOptionsFromBag(
     factory: string,
@@ -3174,6 +3293,282 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [camera, , scene, options]) =>
             attachControlCpp(engine, camera ?? "", scene ?? "", options),
+        synchronous: true,
+    },
+    /** Its options (`locateFile`) name a browser concern and carry nothing (`NAVIGATION_CPP.plugin`). */
+    createNavigationPluginAsync: {
+        features: [NAVIGATION_FEATURE],
+        parameters: [
+            {
+                kind: "bag",
+                spell: (options) => {
+                    for (const name of options.names ?? [])
+                        if (name !== "locateFile")
+                            options.fail(
+                                "createNavigationPluginAsync's options name locateFile only.",
+                            );
+                    return "";
+                },
+            },
+        ],
+        required: 0,
+        spell: () => NAVIGATION_CPP.plugin(),
+        result: "navigation",
+        synchronous: true,
+    },
+    /** Its build arm the engine reach decides (`navMeshBuildArm`), in run order. */
+    createNavMesh: {
+        ordered: true,
+        features: [],
+        parameters: [
+            handle("navigation"),
+            {
+                kind: "bag",
+                spell: (meshes) =>
+                    (
+                        meshes.elements?.() ??
+                        meshes.fail(
+                            "createNavMesh's meshes are an array literal here.",
+                        )
+                    )
+                        .map((mesh) =>
+                            mesh.handle === "mesh"
+                                ? mesh.cpp
+                                : mesh.fail(
+                                      "createNavMesh builds over meshes.",
+                                  ),
+                        )
+                        .join(", "),
+            },
+            { kind: "bag", spell: navMeshBuildParamsFromBag },
+        ],
+        required: 3,
+        spell: (engine, [plugin, meshes, parameters]) =>
+            NAVIGATION_CPP.navMesh(
+                engine,
+                plugin ?? "",
+                meshes ? [meshes] : [],
+                parameters ?? "",
+            ),
+        synchronous: true,
+    },
+    createDebugNavMeshGeometry: {
+        features: [],
+        parameters: [handle("navigation")],
+        required: 1,
+        spell: (_engine, [plugin]) =>
+            `bbl::ir::nav_debug_geometry_value(${NAVIGATION_CPP.debugGeometry(plugin ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    raycast: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [plugin, start, end]) =>
+            `bbl::ir::nav_raycast_value(${NAVIGATION_CPP.raycast(plugin ?? "", start ?? "", end ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    getClosestPoint: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [plugin, position]) =>
+            `bbl::ir::vec3_value(${NAVIGATION_CPP.closestPoint(plugin ?? "", position ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    createNavCrowd: {
+        features: [NAVIGATION_CROWD_FEATURE],
+        parameters: [
+            handle("navigation"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [plugin, maxAgents, maxAgentRadius]) =>
+            NAVIGATION_CPP.crowd(
+                plugin ?? "",
+                maxAgents ?? "",
+                maxAgentRadius ?? "",
+            ),
+        result: "navigation-crowd",
+        synchronous: true,
+    },
+    /** Its index, a number. */
+    addAgent: {
+        features: [],
+        parameters: [
+            handle("navigation-crowd"),
+            { kind: "vec3", precision: "double" },
+            { kind: "bag", spell: agentParamsFromBag },
+        ],
+        required: 3,
+        spell: (_engine, [crowd, position, parameters]) =>
+            `bbl::ir::Value(static_cast<double>(${NAVIGATION_CPP.addAgent(crowd ?? "", position ?? "", parameters ?? "")}))`,
+        value: true,
+        synchronous: true,
+    },
+    getAgentPosition: {
+        features: [],
+        parameters: [
+            handle("navigation-crowd"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [crowd, index]) =>
+            `bbl::ir::vec3_value(${NAVIGATION_CPP.agentPosition(crowd ?? "", index ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    agentGoto: {
+        features: [],
+        parameters: [
+            handle("navigation-crowd"),
+            { kind: "number", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [crowd, index, destination]) =>
+            NAVIGATION_CPP.agentGoto(
+                crowd ?? "",
+                index ?? "",
+                destination ?? "",
+            ),
+        synchronous: true,
+    },
+    updateNavCrowd: {
+        features: [],
+        parameters: [
+            handle("navigation-crowd"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [crowd, delta]) =>
+            NAVIGATION_CPP.updateCrowd(crowd ?? "", delta ?? ""),
+        synchronous: true,
+    },
+    /** The path's corners, a fresh array of `{ x, y, z }`. */
+    computePath: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [plugin, start, end]) =>
+            `bbl::ir::vec3_list_value(${NAVIGATION_CPP.computePath(plugin ?? "", start ?? "", end ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    addBoxObstacle: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 4,
+        spell: (_engine, [plugin, position, halfExtents, angle]) =>
+            NAVIGATION_CPP.addObstacle(
+                "box",
+                plugin ?? "",
+                position ?? "",
+                halfExtents ?? "",
+                angle ?? "",
+            ),
+        result: "navigation-obstacle",
+        synchronous: true,
+    },
+    addCylinderObstacle: {
+        features: [],
+        parameters: [
+            handle("navigation"),
+            { kind: "vec3", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 4,
+        spell: (_engine, [plugin, position, radius, height]) =>
+            NAVIGATION_CPP.addObstacle(
+                "cylinder",
+                plugin ?? "",
+                position ?? "",
+                radius ?? "",
+                height ?? "",
+            ),
+        result: "navigation-obstacle",
+        synchronous: true,
+    },
+    removeObstacle: {
+        features: [],
+        parameters: [handle("navigation"), handle("navigation-obstacle")],
+        required: 2,
+        spell: (_engine, [plugin, obstacle]) =>
+            NAVIGATION_CPP.removeObstacle(plugin ?? "", obstacle ?? ""),
+        synchronous: true,
+    },
+    updateNavMeshObstacles: {
+        features: [],
+        parameters: [handle("navigation")],
+        required: 1,
+        spell: (_engine, [plugin]) =>
+            NAVIGATION_CPP.updateObstacles(plugin ?? ""),
+        synchronous: true,
+    },
+    /** Its path's points read at run time, each a three-lane record (`TUBE`). */
+    createTube: {
+        features: TUBE.features,
+        parameters: [
+            handle("engine"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    for (const name of options.names ?? [])
+                        if (!TUBE.options.some((option) => option === name))
+                            options.fail(TUBE.optionsRefusal);
+                    const [path, radius, tessellation] = TUBE.options.map(
+                        (name) =>
+                            options.field?.(name) ??
+                            options.fail(TUBE.requiredRefusal),
+                    );
+                    // An array literal's points each, else the run's array
+                    // of records.
+                    const literal = path?.elements?.();
+                    const points = literal
+                        ? `std::vector<bbl::Vec3d>{${literal.map((point) => vec3dFromField(point, "createTube's path point")).join(", ")}}`
+                        : `bbl::ir::vec3_list<bbl::Vec3d>(${path?.boxed?.() ?? options.fail("createTube's path is not held as a value here.")})`;
+                    const number = (value: SpelledField | undefined): string =>
+                        value?.number?.() ??
+                        options.fail(
+                            "createTube's radius and tessellation are numbers here.",
+                        );
+                    return [points, number(radius), number(tessellation)].join(
+                        ", ",
+                    );
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [engine, options]) =>
+            TUBE.cpp(engine ?? "", options ?? ""),
+        result: "mesh",
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
         synchronous: true,
     },
     ...Object.fromEntries(
@@ -5118,7 +5513,19 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 0,
         spell: (_engine, [options]) =>
-            `bbl::ir::mesh_data_value(bbl::create_sphere_data(bbl::SphereOptions{${options ?? defaultOptionFields(SPHERE_OPTIONS, "double")}}))`,
+            `bbl::ir::mesh_data_value(${MESH_DATA_CPP.sphere(options ?? defaultOptionFields(SPHERE_OPTIONS, "double"))})`,
+        value: true,
+        synchronous: true,
+    },
+    /** A box's streams and counts, a fresh object of typed arrays (`bbl::ir::mesh_data_value`). */
+    createBoxData: {
+        features: ["mesh:box"],
+        parameters: [
+            { kind: "options", options: boxOptions, precision: "double" },
+        ],
+        required: 0,
+        spell: (_engine, [options]) =>
+            `bbl::ir::mesh_data_value(${MESH_DATA_CPP.box(options ?? defaultOptionFields(BOX_OPTIONS, "double"))})`,
         value: true,
         synchronous: true,
     },
