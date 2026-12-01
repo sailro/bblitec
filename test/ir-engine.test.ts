@@ -2432,6 +2432,14 @@ main().catch(console.error);
         ordered,
         /\[&\]\(\) \{ const auto t\d+ = [^;]*f\d+_next\(\)[^;]*; const auto t\d+ = f\d+_tint\(0\.5\);/,
     );
+    // A frame the run reads off a record is unboxed as a number.
+    const read = compileIrSource(
+        source(
+            "{ position: [0, 0, 0], sizeWorld: [1, 1], frame: (JSON.parse(\"{\\\"frame\\\": 3}\") as { frame: number }).frame }",
+        ),
+        { fileName: "lanes.ts" },
+    ).cpp;
+    assert.match(read, /bbl::add_billboard_sprite_index\([^\n]*bbl::ir::unbox<double>\(bbl::ir::get\(/);
 });
 
 test("writes a shader uniform generation resolves to its slot, in order and in a loop", () => {
@@ -3369,6 +3377,42 @@ await startEngine(engine);
     assert.match(cpp, /bbl::set_mesh_material\(/);
 });
 
+test("walks a function called in run order and out of it out of run order at every call", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function tinted(color: [number, number, number]) {
+    const material = createStandardMaterial();
+    material.diffuseColor = color;
+    return material;
+}
+function row(engine: EngineContext, scene: SceneContext, color: [number, number, number]): void {
+    const count = Math.floor(Math.random() * 3) + 1;
+    for (let i = 0; i < count; i++) {
+        const box = createBox(engine);
+        box.material = tinted(color);
+        addToScene(scene, box);
+    }
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+row(engine, scene, [1, 0, 0]);
+const colors: [number, number, number][] = [[0, 1, 0], [0, 0, 1]];
+const picked = colors.filter(() => Math.random() > 0.5);
+for (const color of picked) row(engine, scene, color);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "mixed-run-order.ts" },
+    );
+    // `row`'s material reads its parameter (a walk per call), but the loop
+    // over a run-time list calls it out of run order: every call reaches
+    // it out of order, its box and material through their profiles.
+    assert.match(cpp, /begin_scene_mesh_profile/);
+    assert.match(cpp, /bbl::set_mesh_material\(/);
+});
+
 test("rotates a scene's environment, refused with a visible textured skybox either side of it", () => {
     const source = (
         load: string,
@@ -3422,15 +3466,15 @@ main().catch(console.error);
 test("clones a scene node whichever node it is at run time, its lanes set whole", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, createTransformNode, registerScene, startEngine } from "babylon-lite";
-import type { Mesh } from "babylon-lite";
+import type { Mesh, SceneNode } from "babylon-lite";
 const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
 const scene = createSceneContext(engine);
 scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
 const holder = createTransformNode("holder", 0, 1, 0, 0, 0, 0, 1, 1, 1, 1);
-const meshes: Mesh[] = [createBox(engine, 1), createSphere(engine)];
-for (const mesh of meshes) {
-    addToScene(scene, mesh);
-    const clone = cloneTransformNode(mesh) as Mesh;
+const nodes: SceneNode[] = [createBox(engine, 1), createSphere(engine)];
+for (const node of nodes) {
+    addToScene(scene, node as Mesh);
+    const clone = cloneTransformNode(node);
     clone.position.set(2, 0, 0);
     clone.scaling.set(0.5, 0.5, 0.5);
     clone.parent = holder;
@@ -3454,6 +3498,182 @@ await startEngine(engine);
     );
     assert.ok(manifest.features.includes("mesh:clone"));
     assert.ok(manifest.features.includes("scene:node-transforms"));
+});
+
+test("adds a clone or a transform node to a scene out of run order, as a mesh is", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createTransformNode, onBeforeRender, registerScene, removeFromScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+addToScene(scene, box);
+const clone = cloneTransformNode(box);
+clone.position.set(0, 2, 0);
+const holder = createTransformNode("holder", 0, 0, 0, 0, 0, 0, 1, 1, 1, 1);
+let frame = 0;
+onBeforeRender(scene, () => {
+    if (++frame === 10) {
+        removeFromScene(scene, box);
+        addToScene(scene, clone);
+        addToScene(scene, holder);
+    }
+});
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "clone-added-later.ts" },
+    );
+    // A scene node handle holds no light: adding it records nothing per call.
+    assert.equal(cpp.match(/bbl::add_to_scene\(/g)?.length, 3, cpp);
+});
+
+test("follows a class constructor at its one new in run order, its instance's fields read by its methods", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createBox, createEngine, createFreeCamera, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, FreeCamera, Mesh, SceneContext } from "babylon-lite";
+class Rig {
+    private readonly camera: FreeCamera;
+    private readonly box: Mesh;
+    private frame = 0;
+    constructor(engine: EngineContext, scene: SceneContext) {
+        this.camera = createFreeCamera({ x: 0, y: 1, z: -5 }, { x: 0, y: 0, z: 0 });
+        this.camera.nearPlane = 0.1;
+        scene.camera = this.camera;
+        this.box = createBox(engine, 1);
+        addToScene(scene, this.box);
+    }
+    step(): void {
+        this.frame++;
+        this.box.position.set(0, Math.sin(this.frame / 30), 0);
+    }
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const rig = new Rig(engine, scene);
+onBeforeRender(scene, () => rig.step());
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "class-rig.ts" },
+    );
+    // The camera, a factory without a runtime profile, is made in run order
+    // in the constructor; the method run each frame reads the instance's box.
+    assert.equal(cpp.match(/bbl::create_free_camera\(/g)?.length, 1, cpp);
+    assert.match(cpp, /\.near_plane = 0\.1;/);
+    assert.equal(cpp.match(/bbl::create_box\(/g)?.length, 1, cpp);
+    assert.match(cpp, /\.position = bbl::Vec3d\{0\.0, /);
+});
+
+test("reparents a container's root or a scene node the run finds under a transform node, a moved root's later write refused", () => {
+    const source = (after: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createTransformNode, loadGltf, registerScene, setParent, startEngine } from "babylon-lite";
+import type { SceneNode } from "babylon-lite";
+function findNode(root: SceneNode, name: string): SceneNode | undefined {
+    if (root.name === name) return root;
+    for (const child of root.children) {
+        const hit = findNode(child, name);
+        if (hit) return hit;
+    }
+    return undefined;
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const first = await loadGltf(engine, "https://example.com/model.gltf");
+const second = await loadGltf(engine, "https://example.com/model.gltf");
+const firstRoot = first.entities[0] as SceneNode;
+const secondRoot = second.entities[0] as SceneNode;
+setParent(firstRoot, createTransformNode("parent"));
+secondRoot.position.set(1, 2, 3);
+${after}
+addToScene(scene, first);
+addToScene(scene, second);
+await registerScene(scene);
+await startEngine(engine);
+`;
+    const options = {
+        fileName: "reparent.ts",
+        readAssetBytes: () =>
+            new TextEncoder().encode(
+                JSON.stringify({
+                    asset: { version: "2.0" },
+                    scenes: [{ nodes: [0] }],
+                    nodes: [{ name: "root", children: [1] }, { name: "inner" }],
+                }),
+            ),
+    };
+    // The second load's root is its own: its write stays.
+    const { cpp } = compileIrSource(
+        source(`setParent(findNode(secondRoot, "inner")!, createTransformNode("puller"));`),
+        options,
+    );
+    assert.match(cpp, /std::visit\(\[&\]\(const auto& node\) \{ using Node = std::decay_t<decltype\(node\)>; if constexpr \(std::is_same_v<Node, bbl::AssetHandle>\) bbl::set_asset_root_parent\(/);
+    // A write through the moved root, or through any root once a node the
+    // run picks moved, follows a stale hierarchy (the entry compiler's rule).
+    for (const after of [
+        "firstRoot.position.set(0, 1, 0);",
+        `setParent(findNode(secondRoot, "inner")!, createTransformNode("puller"));
+secondRoot.position.x = 2;`,
+    ])
+        assert.throws(
+            () => compileIrSource(source(after), options),
+            /Writing an imported root after setParent is not lowered/,
+        );
+});
+
+test("knows a literal a for...of iterates, its loop local taking each element", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+export const ITEMS: { x: number; size: number }[] = [
+    { x: -2, size: 1 },
+    { x: 0, size: 0.5 },
+    { x: 2, size: 0.75 },
+];
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+addToScene(scene, createBox(engine, ITEMS.length));
+for (const item of ITEMS) {
+    const box = createBox(engine, item.size);
+    box.position.set(item.x, 0, 0);
+    addToScene(scene, box);
+}
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "loop-literal.ts" },
+    );
+    // Iterating the list leaves it as it is: its length is generation's.
+    assert.match(cpp, /bbl::create_box\(\w+, bbl::BoxOptions\{3\.0f, 3\.0f, 3\.0f\}\)/);
+});
+
+test("clones a mesh into a mesh of its own, its name and material stored on it", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+addToScene(scene, box);
+const material = createStandardMaterial();
+material.diffuseColor = [1, 0, 0];
+const copy = cloneTransformNode(box) as Mesh;
+copy.name = "copy";
+copy.material = material;
+copy.position.set(2, 0, 0);
+addToScene(scene, copy);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "clone-mesh.ts" },
+    );
+    // The clone viewed as a Mesh is held as one (`unitedSceneNode`), its scene
+    // mesh its own (`recordMeshClone`, the entry compiler's rule).
+    assert.match(cpp, /bbl::ir::Binding<bbl::MeshHandle> \w+_copy;/);
+    assert.match(cpp, /bbl::set_mesh_material\(\w+, \w+_copy\.ref\("copy"\), /);
+    assert.match(cpp, /\.name = std::string\("copy"\);/);
+    assert.ok(manifest.features.includes("mesh:clone"));
 });
 
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
@@ -5225,11 +5445,12 @@ main().catch(console.error);
         addToScene(scene, await loadGltf(engine, "https://example.com/model" + i + ".glb"));`,
             /spelled differently on them/,
         ],
-        // A call out of run order reaches the function through none of them.
+        // A call out of run order walks the function out of run order at
+        // every call: its light, a factory without a runtime profile, refuses.
         [
             `lamp(scene);
     onBeforeRender(scene, () => lamp(scene));`,
-            /called in run order and out of it/,
+            /call-paths\.ts:7:5: An engine operation that records per call, where the engine reach does not walk it once in run order/,
         ],
     ] as const)
         assert.throws(
@@ -5974,9 +6195,9 @@ main().catch(console.error);
 });
 
 test("reaches a physics collision handler through the runtime's event callback", () => {
-    const { cpp } = compileIrSource(
+    const { cpp, manifest } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
-import { addToScene, createArcRotateCamera, createEngine, createHavokWorld, createSceneContext, createSphere, onPhysicsCollision, registerScene, startEngine } from "babylon-lite";
+import { addToScene, createArcRotateCamera, createEngine, createHavokWorld, createSceneContext, createSphere, onPhysicsCollision, onPhysicsTrigger, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -5987,6 +6208,9 @@ async function main(): Promise<void> {
     const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
     onPhysicsCollision(world, (info) => {
         console.log(info.type, info.impulse);
+    });
+    onPhysicsTrigger(world, (info) => {
+        if (info.type === "ENTERED") console.log("entered");
     });
     await registerScene(scene);
     await startEngine(engine);
@@ -5999,12 +6223,18 @@ main().catch(console.error);
         cpp,
         /bbl::upstream::on_physics_collision\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsCollisionInfo>\(.+, \[\]\(const bbl::upstream::PhysicsCollisionInfo& record\) \{ return bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"type", "point"/,
     );
+    // A trigger's record is its type alone (`PHYSICS_EVENT_INFO`).
+    assert.match(
+        cpp,
+        /bbl::upstream::on_physics_trigger\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsTriggerInfo>\(.+, \[\]\(const bbl::upstream::PhysicsTriggerInfo& record\) \{ return bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"type"\}\), \{bbl::ir::box\(std::string\(bbl::upstream::physics_trigger_type_name\(record\.type\)\)\)\}\)/,
+    );
+    assert.ok(manifest.features.includes("physics:trigger"));
 });
 
 test("reaches physics shapes, bodies and aggregates wherever they run, their options spelled at run time", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
-import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, physicsRaycast, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeFilterCollideMask, setPhysicsShapeFilterMembershipMask, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas, { useHighPrecisionMatrix: true, useFloatingOrigin: true });
@@ -6016,6 +6246,10 @@ async function main(): Promise<void> {
     const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
     const shape = createPhysicsShape(world, { type: PhysicsShapeType.BOX, parameters: { extents: { x: 4, y: 0.1, z: 4 } } });
     setPhysicsShapeMaterial(world, shape, 0.5, 0.2);
+    setPhysicsShapeFilterMembershipMask(world, shape, 2);
+    setPhysicsShapeFilterCollideMask(world, shape, 1 | 4);
+    const hit = physicsRaycast(world, { x: 0, y: 5, z: 0 }, { x: 0, y: -5, z: 0 }, { collideWith: 2 });
+    if (hit.hasHit) ground.position.set(0, hit.hitPoint.y, 0);
     const body = createPhysicsBody(world, ground, PhysicsMotionType.STATIC);
     setPhysicsBodyShape(world, body, shape);
     const motions = [PhysicsMotionType.DYNAMIC, PhysicsMotionType.ANIMATED];
@@ -6033,6 +6267,11 @@ main().catch(console.error);
     for (const pattern of [
         /bbl::upstream::create_physics_primitive_shape\(\w+, bbl::upstream::PhysicsShapeType::BOX, bbl::upstream::PhysicsShapeParameters\{\.center = bbl::js::Nullable<bbl::Vec3d>\{\}, .*\.extents = bbl::js::Nullable<bbl::Vec3d>\{bbl::Vec3d\{4\.0, 0\.1, 4\.0\}\}\}\)/,
         /bbl::upstream::set_physics_shape_material\(\w+, \w+, 0\.5, 0\.2, bbl::js::Nullable<double>\{\}\)/,
+        // A filter mask, a uint32 the pin hands the back end (`PHYSICS_SHAPE_FILTER_MASKS`).
+        /bbl::upstream::set_physics_shape_filter_membership_mask\(\w+, \w+, bbl::js::to_uint32\(2\.0\)\)/,
+        /bbl::upstream::set_physics_shape_filter_collide_mask\(\w+, \w+, bbl::js::to_uint32\(/,
+        // A raycast's filter option, the others at their defaults (`PHYSICS_RAYCAST.filter`).
+        /bbl::upstream::physics_raycast\([^;]*bbl::Vec3d\{0\.0, -5\.0, 0\.0\}, 0xffffffffu, bbl::js::to_uint32\(2\.0\), false\)/,
         /bbl::upstream::create_physics_body\(\w+, bbl::upstream::physics_node\(\w+\), static_cast<bbl::upstream::PhysicsMotionType>\(/,
         // In the loop, the aggregate's mass and extents are the run's own.
         /bbl::upstream::create_physics_aggregate\(\w+, \w+, bbl::upstream::PhysicsShapeType::BOX, bbl::upstream::PhysicsAggregateOptions\{\w+, /,

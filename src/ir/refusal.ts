@@ -86,6 +86,16 @@ let collecting: RecordedRefusal[] | undefined;
  */
 export function collectRefusals<T>(run: () => T): CollectedRefusals<T> {
     if (collecting) throw new Error("IR refusals are already being collected.");
+    return trialRefusals(run);
+}
+
+/**
+ * Runs `run` in collect mode with a collection of its own, whether or not
+ * one runs: a stage's attempt it may run again, its refusals kept only
+ * when it commits them (`commitRefusals`).
+ */
+export function trialRefusals<T>(run: () => T): CollectedRefusals<T> {
+    const outer = collecting;
     const refusals: RecordedRefusal[] = [];
     collecting = refusals;
     try {
@@ -94,8 +104,20 @@ export function collectRefusals<T>(run: () => T): CollectedRefusals<T> {
         if (!(error instanceof IrRefusal)) throw error;
         return { value: undefined, refusals, stopped: error };
     } finally {
-        collecting = undefined;
+        collecting = outer;
     }
+}
+
+/**
+ * A trial's value, its refusals committed as the run would have raised
+ * them: into the running collection, else the first thrown.
+ */
+export function commitRefusals<T>(trial: CollectedRefusals<T>): T | undefined {
+    const first = collecting ? undefined : trial.refusals[0]?.refusal;
+    collecting?.push(...trial.refusals);
+    if (first) throw first;
+    if (trial.stopped) throw trial.stopped;
+    return trial.value;
 }
 
 /**

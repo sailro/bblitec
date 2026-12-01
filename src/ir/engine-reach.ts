@@ -175,6 +175,7 @@ import {
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
     PARENT_STORE,
+    SET_PARENT,
     CHILD_PUSH,
     SCENE_REMOVAL,
     SCENE_SKELETON,
@@ -204,6 +205,7 @@ import {
     loopIterable,
     unchangedField,
     unwrittenField,
+    constructorField,
     unchangedLocal,
     rewriteBlocks,
     programCallee,
@@ -495,6 +497,7 @@ import {
 } from "../pbr-layer-setters.js";
 import type {
     IrBlock,
+    IrClass,
     IrExpression,
     IrFunction,
     IrLocal,
@@ -502,7 +505,14 @@ import type {
     IrProgram,
     IrStatement,
 } from "./model.js";
-import { IrRefusal, refuse, refusalUnit, statementUnit } from "./refusal.js";
+import {
+    commitRefusals,
+    IrRefusal,
+    refuse,
+    refusalUnit,
+    statementUnit,
+    trialRefusals,
+} from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
 import { liftedUniformName } from "./shader-builders.js";
 import { engineHandleKind } from "./storage.js";
@@ -861,10 +871,11 @@ type Reached =
           readonly set: number;
           readonly system: number;
       }
-    /** A glTF container's `entities`, and one of them, by its container's asset. */
+    /** A glTF container's `entities`, and one of them, by its container's asset and load (`container`). */
     | {
           readonly kind: "asset-entities" | "asset-entity";
           readonly asset?: CompileAsset;
+          readonly container?: number;
       }
     /** A font `loadFont` loaded at generation (`loadTextFont`). */
     | {
@@ -879,6 +890,15 @@ type Reached =
     /** An object literal's fields, by name. */
     | {
           readonly kind: "record";
+          readonly fields: ReadonlyMap<string, Reached | undefined>;
+      }
+    /**
+     * The one instance of a program class its constructor, followed in
+     * run order, made: the fields that constructor stored, by name.
+     */
+    | {
+          readonly kind: "instance";
+          readonly owner: IrClass;
           readonly fields: ReadonlyMap<string, Reached | undefined>;
       };
 
@@ -1210,6 +1230,12 @@ function reachInnerMarkup(
         });
 }
 
+/**
+ * What the engine reach records of a program. A function it follows per
+ * call that the program also calls out of run order (`mixed`) is walked
+ * out of run order at every call: the reach runs again with it
+ * `unordered`, the refusals of the attempt dropped.
+ */
 export function engineReach(
     program: IrProgram,
     facts: EngineFacts,
@@ -1217,6 +1243,40 @@ export function engineReach(
     options: IrEntryOptions,
     checker: ts.TypeChecker,
     compilerProgram: ts.Program,
+): EngineReach {
+    const unorderedFunctions = new Set<IrFunction>();
+    for (;;) {
+        const mixed: IrFunction[] = [];
+        const trial = trialRefusals(() =>
+            reachOnce(
+                program,
+                facts,
+                sourceFile,
+                options,
+                checker,
+                compilerProgram,
+                unorderedFunctions,
+                mixed,
+            ),
+        );
+        if (mixed.length === 0) {
+            const reach = commitRefusals(trial);
+            if (!reach) throw new Error("The engine reach stopped unrefused.");
+            return reach;
+        }
+        for (const fn of mixed) unorderedFunctions.add(fn);
+    }
+}
+
+function reachOnce(
+    program: IrProgram,
+    facts: EngineFacts,
+    sourceFile: ts.SourceFile,
+    options: IrEntryOptions,
+    checker: ts.TypeChecker,
+    compilerProgram: ts.Program,
+    unorderedFunctions: ReadonlySet<IrFunction>,
+    mixed: IrFunction[],
 ): EngineReach {
     const fileName = options.fileName;
     const features = new Set<Feature>(["core"]);
@@ -2683,6 +2743,17 @@ export function engineReach(
                 ),
             );
         }
+        // A scene mesh's clone, in run order, a mesh of its own
+        // (`EngineOperation.cloneOf`, the entry compiler's rule).
+        const cloned =
+            reached.cloneOf === undefined ? undefined : args[reached.cloneOf];
+        if (!atRunTime && cloned?.kind === "mesh")
+            return {
+                kind: "mesh",
+                sceneMeshIndex: sceneManifest.recordMeshClone(
+                    cloned.sceneMeshIndex,
+                ),
+            };
         if (reached.sceneMesh !== undefined)
             return {
                 kind: "mesh",
@@ -4093,6 +4164,20 @@ export function engineReach(
             }
             // A body enum argument, a value of its pinned enum, narrows at
             // the generated enum boundary; a body binds to a scene node.
+            // A scene node `setParent` moves that may be an imported root:
+            // later writes through that root are stale (`assetRootWrite`).
+            case "setParent": {
+                const node = argument(call, 0);
+                if (node && !sceneNodeKind(node)) {
+                    if (atRunTime)
+                        return refuse(
+                            call.node,
+                            "A setParent of a scene node that may be an imported root, out of run order, is not reached yet: the writes through the root it makes stale are run order's.",
+                        );
+                    reparentRoot(args[0]);
+                }
+                return undefined;
+            }
             case "createPhysicsBody":
             case "setPhysicsBodyMotionType":
             case "setPhysicsBodyPrestepType": {
@@ -6784,6 +6869,10 @@ export function engineReach(
     ): Reached | undefined =>
         owner?.kind === "record"
             ? recordField(owner, name)
+            : owner?.kind === "instance"
+              ? constructorField(program, owner.owner, name)
+                  ? owner.fields.get(name)
+                  : undefined
             : owner?.kind === "ssao-task" && name === "temporal"
               ? { kind: "ssao-temporal", manifest: owner.manifest }
               : owner?.kind === "mesh" && name === "material"
@@ -6792,6 +6881,9 @@ export function engineReach(
                   ? {
                         kind: "asset-entities",
                         ...(owner.asset ? { asset: owner.asset } : {}),
+                        ...(owner.container === undefined
+                            ? {}
+                            : { container: owner.container }),
                     }
                   : owner?.kind === "particle-set" && name === "systems"
                     ? { kind: "particle-systems", set: owner.set }
@@ -6864,6 +6956,77 @@ export function engineReach(
         return owner && read.kind === "property"
             ? helperHandleRead(owner, read.name, "", "")?.handle
             : undefined;
+    };
+    /**
+     * The imported roots `setParent` moved in run order, by asset and
+     * container, or every one (`undefined` in the set) where it moved a
+     * scene node only the run knows: a later write through one is stale
+     * (`SET_PARENT.staleRootRefusal`, the entry compiler's rule).
+     */
+    const reparentedRoots = new Map<
+        CompileAsset | undefined,
+        Set<number | undefined>
+    >();
+    let everyRootReparented = false;
+    /** Whether the program calls `setParent` on a scene node that may be an imported root. */
+    let rootReparenting: boolean | undefined;
+    const reparentsRoots = (): boolean =>
+        (rootReparenting ??= program.functions.some((fn) => {
+            let moves = false;
+            walkFunction(fn, (each) => {
+                const child =
+                    engineCallName(each) === "setParent"
+                        ? argument(each, 0)
+                        : undefined;
+                if (child && !sceneNodeKind(child)) moves = true;
+            });
+            return moves;
+        }));
+    /** Records an imported root's move by `setParent` (`reparentedRoots`). */
+    const reparentRoot = (child: Reached | undefined): void => {
+        if (child?.kind !== "asset-entity") {
+            everyRootReparented = true;
+            return;
+        }
+        reparentedRoots.set(
+            child.asset,
+            (reparentedRoots.get(child.asset) ?? new Set()).add(
+                child.container,
+            ),
+        );
+    };
+    /**
+     * A write of a scene node's transform lane through an imported root:
+     * refused after `setParent` moved it in run order, and, out of run
+     * order, in a program that moves one.
+     */
+    const assetRootWrite = (value: IrExpression, ordered: boolean): void => {
+        const lane = (place: IrExpression): IrExpression | undefined => {
+            const read = unview(place);
+            return read.kind === "property" &&
+                sceneNodeTransformDescriptor(read.name)
+                ? read.object
+                : undefined;
+        };
+        const node =
+            value.kind === "call" && value.callee.kind === "method"
+                ? lane(value.callee.receiver)
+                : (value.kind === "assign" || value.kind === "update") &&
+                    value.target.kind === "property"
+                  ? (lane(value.target.object) ??
+                    (sceneNodeTransformDescriptor(value.target.name)
+                        ? value.target.object
+                        : undefined))
+                  : undefined;
+        const root = node && boundValue(node);
+        if (root?.kind !== "asset-entity") return;
+        if (
+            ordered
+                ? everyRootReparented ||
+                  reparentedRoots.get(root.asset)?.has(root.container) === true
+                : reparentsRoots()
+        )
+            refuse(value.node, SET_PARENT.staleRootRefusal);
     };
     const reachMemberFeature = (value: IrExpression): void => {
         // A mesh's boolean record field (`meshRecordField`).
@@ -7664,6 +7827,8 @@ export function engineReach(
             }
             case "local":
                 return bound(value.local);
+            case "this":
+                return thisInstance(value);
             case "property": {
                 const owner = expression(value.object);
                 ssaoRead(owner, value.node, value.name);
@@ -7693,6 +7858,7 @@ export function engineReach(
                     );
                 const name = engineCallName(value);
                 reachMemberFeature(value);
+                assetRootWrite(value, true);
                 // A push onto a local array: what it pushes, as this walk
                 // reaches it (`pushedElementOf`).
                 const pushed = name === undefined ? pushCall(value) : undefined;
@@ -7840,7 +8006,8 @@ export function engineReach(
                         if (
                             !literal &&
                             !calledOnce(fn) &&
-                            ((referenced.has(fn) && !calledDirectly.has(fn)) ||
+                            (unorderedFunctions.has(fn) ||
+                                (referenced.has(fn) && !calledDirectly.has(fn)) ||
                                 !needsRunOrder(fn.body, parametersOf(fn)))
                         )
                             return bindAtRunTime(fn, args);
@@ -7957,6 +8124,7 @@ export function engineReach(
             }
             case "assign": {
                 reachMemberFeature(value);
+                assetRootWrite(value, true);
                 if (
                     ts.isBinaryExpression(value.node) &&
                     frameGraphTransmissionStore(
@@ -7996,6 +8164,19 @@ export function engineReach(
                     value.target.kind === "property"
                         ? expression(value.target.object)
                         : undefined;
+                // A field the constructor run order follows stores on its
+                // instance (`constructorField`).
+                const target = value.target;
+                const storedOn =
+                    target.kind === "property" && value.operator === undefined
+                        ? thisOwners.get(unview(target.object))
+                        : undefined;
+                if (
+                    target.kind === "property" &&
+                    storedOn &&
+                    constructing.at(-1) === storedOn
+                )
+                    instances.get(storedOn)?.set(target.name, stored);
                 if (value.target.kind !== "local")
                     cameraWrite(
                         value.target,
@@ -8066,6 +8247,43 @@ export function engineReach(
                 else if (value.target.kind === "local" && stored)
                     values.set(value.target.local, stored);
                 return stored;
+            }
+            // A program class's constructor running engine operations,
+            // at its one `new` in run order: followed as a call is, its
+            // `this` the one instance (`instances`).
+            case "new": {
+                const fn = value.class.construct;
+                if (
+                    !fn ||
+                    !engineFunctions.running.has(fn) ||
+                    !calledOnce(fn) ||
+                    value.arguments.some((argument) => argument.spread)
+                ) {
+                    reachUnordered(value);
+                    return undefined;
+                }
+                const args = value.arguments.map((argument) =>
+                    expression(argument.value),
+                );
+                if (instances.has(value.class))
+                    severalInstances.add(value.class);
+                const fields = new Map<string, Reached | undefined>();
+                instances.set(value.class, fields);
+                followedCalls.add(value);
+                constructing.push(value.class);
+                try {
+                    follow(
+                        fn,
+                        value.arguments.map((argument) => argument.value),
+                        args,
+                        value.node,
+                    );
+                } finally {
+                    constructing.pop();
+                }
+                return severalInstances.has(value.class)
+                    ? undefined
+                    : { kind: "instance", owner: value.class, fields };
             }
             default:
                 reachUnordered(value);
@@ -8828,6 +9046,32 @@ export function engineReach(
      */
     const atRunTime = new Map<IrExpression, Reached | undefined>();
     /**
+     * The fields of the one instance of each program class whose
+     * constructor run order followed (`new` at its one site), as it
+     * stores them; a class followed again holds no one instance.
+     */
+    const instances = new Map<IrClass, Map<string, Reached | undefined>>();
+    const severalInstances = new Set<IrClass>();
+    /** The classes whose constructor run order follows now, innermost last. */
+    const constructing: IrClass[] = [];
+    /** Each `this` of a class's method or constructor, by that class. */
+    const thisOwners = new Map<IrExpression, IrClass>();
+    for (const fn of program.functions)
+        if (fn.owner) {
+            const owner = fn.owner;
+            walkFunction(fn, (each) => {
+                if (each.kind === "this") thisOwners.set(each, owner);
+            });
+        }
+    /** The one instance a `this` is, its class's (`instances`). */
+    const thisInstance = (read: IrExpression): Reached | undefined => {
+        const owner = thisOwners.get(read);
+        const fields = owner && instances.get(owner);
+        return owner && fields && !severalInstances.has(owner)
+            ? { kind: "instance", owner, fields }
+            : undefined;
+    };
+    /**
      * What run order bound a value to, read without reaching anything: a
      * local's bound value, else its initializer's, else, for a `for...of`
      * binding, an element of its iterable's (`elementOf`); a member of those.
@@ -8836,6 +9080,7 @@ export function engineReach(
         const read = unview(value);
         if (read.kind === "property")
             return member(boundValue(read.object), read.name);
+        if (read.kind === "this") return thisInstance(read);
         if (read.kind !== "local") return undefined;
         if (values.has(read.local) || read.local.reassigned)
             return bound(read.local);
@@ -8859,20 +9104,25 @@ export function engineReach(
     ): "whole" | "profile" | undefined => {
         // A mesh added to a scene or removed from it records nothing, nor
         // does an entity of a glTF container whose entities are its root
-        // alone (`gltfEntitiesSoleRoot`); a light joins or leaves the
+        // alone (`gltfEntitiesSoleRoot`), nor a node added (a scene node
+        // handle, a clone's, holds no light); a light joins or leaves the
         // scene's lights, which run order counts. A caster list the run
         // builds makes its generator's casters dynamic, at every call
         // alike (`recordShadowTaskCasters`).
         const added = argument(call, 1);
         const entity = added && boundValue(added);
+        const addedKind = added && pinnedHandleKind(added.type);
         if (
             recordsNothingPerCall(operation) ||
             (name === "setShadowTaskCasterMeshes" &&
                 added !== undefined &&
                 unview(added).kind !== "array") ||
+            (name === "addToScene" &&
+                (addedKind === "transform-node" ||
+                    addedKind === "scene-node")) ||
             ((name === "addToScene" || name === "removeFromScene") &&
                 added !== undefined &&
-                (pinnedHandleKind(added.type) === "mesh" ||
+                (addedKind === "mesh" ||
                     (entity?.kind === "asset-entity" &&
                         entity.asset !== undefined &&
                         gltfEntitiesSoleRoot(gltf, call.node, entity.asset) ===
@@ -9101,6 +9351,7 @@ export function engineReach(
         const visit = (value: IrExpression): void => {
             if (writesCameraType(value)) unorderedCameraWrite(value.node);
             reachMemberFeature(value);
+            assetRootWrite(value, false);
             if (value.kind === "property" && value.name === "entities")
                 for (const owner of entityOwners(value.object))
                     entitiesList(owner, value);
@@ -9239,16 +9490,18 @@ export function engineReach(
                     childrenWrites.push(expression);
                 if (expression.kind === "closure")
                     referenced.add(expression.function);
-                if (
+                // A `new` calls its class's constructor.
+                const callee =
                     expression.kind === "call" &&
                     expression.callee.kind === "function"
-                ) {
-                    callers.set(expression.callee.function, [
-                        ...(callers.get(expression.callee.function) ?? []),
-                        fn,
-                    ]);
-                    callSites.set(expression.callee.function, [
-                        ...(callSites.get(expression.callee.function) ?? []),
+                        ? expression.callee.function
+                        : expression.kind === "new"
+                          ? expression.class.construct
+                          : undefined;
+                if (callee) {
+                    callers.set(callee, [...(callers.get(callee) ?? []), fn]);
+                    callSites.set(callee, [
+                        ...(callSites.get(callee) ?? []),
                         expression,
                     ]);
                 }
@@ -9345,20 +9598,14 @@ export function engineReach(
             );
     body(program.entry);
     // A function followed per call path ran in order at each call it
-    // followed; one also called out of run order would reach that call
-    // through what run order recorded.
+    // followed; one also called out of run order is walked out of run
+    // order at every call (`engineReach` runs again).
     for (const fn of followed)
-        for (const call of calledOnce(fn) ? [] : (callSites.get(fn) ?? []))
-            if (!followedCalls.has(call))
-                refusalUnit(
-                    undefined,
-                    () =>
-                        refuse(
-                            call.node,
-                            "A function running engine operations that record per call, called in run order and out of it, is not reached yet.",
-                        ),
-                    () => undefined,
-                );
+        if (
+            !calledOnce(fn) &&
+            (callSites.get(fn) ?? []).some((call) => !followedCalls.has(call))
+        )
+            mixed.push(fn);
     // The functions run order did not follow, each after the callers
     // whose call sites bind its parameters. A function no run reaches
     // (`runningFunctions`: a module's export the program does not use)
@@ -12176,6 +12423,8 @@ function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
                 expression.callee.kind === "function"
             )
                 called.add(expression.callee.function);
+            else if (expression.kind === "new" && expression.class.construct)
+                called.add(expression.class.construct);
         });
         callees.set(fn, called);
     }

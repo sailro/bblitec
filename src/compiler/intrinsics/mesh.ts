@@ -1249,10 +1249,11 @@ function compileSetParent(
         );
         return {
             kind: "void",
-            cpp:
-                `bbl::set_asset_root_parent(` +
-                `${context.requireEngine(child, call)}, ${child.cpp}, ` +
-                `${parent.cpp})`,
+            cpp: SET_PARENT.assetRoot(
+                context.requireEngine(child, call),
+                child.cpp,
+                parent.cpp,
+            ),
         };
     }
     return {
@@ -1285,17 +1286,10 @@ function compileCloneTransformNode(
     if (source.kind === "mesh") {
         context.reachFeature("mesh:clone", call);
         // The pin's own `"_gpu" in src` arm: a mesh routes to
-        // cloneMeshNode. The clone is a second wrapper over the
-        // source's geometry, so it needs a scene-mesh identity of
-        // its own -- everything a scene later writes to it (its
-        // name, its material, its transform) must land on the
-        // clone rather than on the mesh it was taken from.
+        // cloneMeshNode (`recordMeshClone`).
         const engine = context.requireEngine(source, call);
-        const sceneMeshIndex =
-            context.sceneManifest.recordSceneMesh("mesh-clone");
-        context.sceneManifest.recordClonedThinInstanceMesh(
-            source,
-            sceneMeshIndex,
+        const sceneMeshIndex = context.sceneManifest.recordMeshClone(
+            source.sceneMeshIndex ?? source.sceneMeshProfileIndex,
         );
         return {
             kind: "mesh",

@@ -49,8 +49,14 @@ import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 function producedHandle(value: IrExpression): HandleKind | undefined {
     const read = unview(value);
     const name = engineCallName(read);
-    const result =
-        name === undefined ? undefined : engineOperation(name)?.result;
+    const operation = name === undefined ? undefined : engineOperation(name);
+    // A mesh's clone is a mesh (`EngineOperation.cloneOf`).
+    const cloned =
+        operation?.cloneOf !== undefined && read.kind === "call"
+            ? read.arguments[operation.cloneOf]?.value
+            : undefined;
+    if (cloned && engineHandleKind(cloned.type) === "mesh") return "mesh";
+    const result = operation?.result;
     return result !== undefined && isHandleKind(result) ? result : undefined;
 }
 

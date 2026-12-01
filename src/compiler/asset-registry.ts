@@ -20,6 +20,7 @@ import { isKtx2 } from "../compressed-texture-package.js";
 import { contentKey } from "../content-key.js";
 import { isZip, packagedFiles, ZIP_MINIMUM_BYTES } from "../zip-archive.js";
 import { localAssetPath, readFilePrefix, urlFilePath } from "../asset-source.js";
+import { SET_PARENT } from "../engine-operations.js";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AssetDecoderConfiguration } from "../asset-decoders.js";
@@ -247,11 +248,7 @@ export class AssetRegistry {
      */
     public assertAssetRootWritable(root: Value, node: ts.Node): void {
         if (assetRootMutationStates(root).some((state) => state.reparented)) {
-            this.context.fail(
-                node,
-                "Writing an imported root after setParent is not lowered; " +
-                    "the hierarchy now follows its new TransformNode parent.",
-            );
+            this.context.fail(node, SET_PARENT.staleRootRefusal);
         }
     }
 
