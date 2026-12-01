@@ -45,6 +45,7 @@ import type {
     IrCallee,
     IrClass,
     IrExpression,
+    IrField,
     IrFunction,
     IrLayout,
     IrLocal,
@@ -62,6 +63,7 @@ import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
     engineCallName,
     generationValue,
+    isFrameYieldStatement,
     objectFields,
     unview,
     type EngineFacts,
@@ -77,6 +79,7 @@ import {
     engineTimeoutCpp,
 } from "../compiler/schedulers.js";
 import { startContinuationHead } from "../compiler/engine-lifecycle.js";
+import { renderTaskTargetsCpp } from "../engine-operations.js";
 import type {
     EngineEmission,
     EngineOperand,
@@ -392,6 +395,26 @@ function commonAncestor(operands: readonly Operand[]): ts.Node {
 
 function indent(lines: readonly string[]): string[] {
     return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
+}
+
+/** An engine object kind as an unbox's TypeError names it ("a mesh", "an asset"). */
+function engineObjectLabel(kind: EngineObjectKind): string {
+    return `${/^[aeiou]/.test(kind) ? "an" : "a"} ${kind}`;
+}
+
+/** Whether `statement` reads or assigns `local`, the functions it holds aside. */
+function readsLocal(statement: IrStatement, local: IrLocal): boolean {
+    let reads = false;
+    walker((expression) => {
+        if (
+            (expression.kind === "local" && expression.local === local) ||
+            (expression.kind === "assign" &&
+                expression.target.kind === "local" &&
+                expression.target.local === local)
+        )
+            reads = true;
+    }).block({ statements: [statement] });
+    return reads;
 }
 
 /** The constant an expression is, seen through views. */
@@ -897,6 +920,30 @@ class ProgramEmitter {
     }
 
     /**
+     * The fields of a record `value` holds, where every object it can be
+     * is a literal's and every such literal has the same fields in the same
+     * order (`IrStorage.layouts`), never absent: undefined otherwise.
+     */
+    private recordShape(value: IrExpression): readonly IrField[] | undefined {
+        const held = this.storage.representation(value);
+        if (held.kind !== "object" || held.absent !== "none") return undefined;
+        const [first, ...others] = this.storage.layouts(value);
+        if (
+            !first ||
+            [first, ...others].some((layout) => layout.kind !== "literal") ||
+            others.some(
+                (layout) =>
+                    layout.fields.length !== first.fields.length ||
+                    layout.fields.some(
+                        (field, index) => field.name !== first.fields[index]!.name,
+                    ),
+            )
+        )
+            return undefined;
+        return first.fields;
+    }
+
+    /**
      * An operand of an engine operation: its C++ as held, its IR, its
      * handle. An object or array literal's (an options bag, a tuple) is
      * spelled whole, field by field or element by element, when engine
@@ -942,6 +989,32 @@ class ProgramEmitter {
                 },
             };
         }
+        // A record a local holds (options a parameter takes), every object
+        // of which literals of one shape made: an options bag reads its
+        // fields off it.
+        const shape =
+            object.kind === "local" ? this.recordShape(expression) : undefined;
+        const record: EngineOperand["record"] = shape && {
+            names: shape.map((field) => field.name),
+            field: (name: string) => {
+                const field = shape.find((each) => each.name === name);
+                return (
+                    field &&
+                    this.engineOperand(
+                        {
+                            kind: "property",
+                            object: expression,
+                            name,
+                            optional: false,
+                            node: expression.node,
+                            type: field.type,
+                        },
+                        scope,
+                        bindings,
+                    )
+                );
+            },
+        };
         // Spelled once, where engine emission spells the operand: one it reads
         // only at generation (a pinned constant's name) refuses nothing. With
         // `bindEffects`, one that runs code is bound before the call, in
@@ -980,6 +1053,7 @@ class ProgramEmitter {
                     return spelledValue().cpp;
                 },
                 expression,
+                ...(record ? { record } : {}),
                 typedArray: (element, what) => {
                     const spelled = spelledValue();
                     return spelled.held === "value"
@@ -1065,6 +1139,17 @@ class ProgramEmitter {
                         `handle:${kind}`,
                         expression.node,
                     );
+                },
+                asOptionalHandle: (kind) => {
+                    const spelled = spelledValue();
+                    return spelled.held === "value"
+                        ? `bbl::ir::unbox_engine_or_none<${this.heldType(`handle:${kind}`, expression.node)}>(${spelled.cpp}, ${stringLiteral(engineObjectLabel(kind))})`
+                        : this.convert(
+                              spelled.cpp,
+                              spelled.held,
+                              `handle:${kind}`,
+                              expression.node,
+                          );
                 },
                 // An array value read lane by lane: bound once, before the call.
                 ...(bindings
@@ -1374,6 +1459,40 @@ class ProgramEmitter {
         };
     }
 
+    /**
+     * A render target a task's config holds (`task.config.rt`, `.rst`),
+     * read off the task (`renderTaskTargetsCpp`); a resolve target the task
+     * has none of boxes to undefined, as the pin's config holds none.
+     * Undefined for another read.
+     */
+    private renderTaskTargetRead(
+        expression: IrExpression & { kind: "property" },
+        scope: Scope,
+    ): Spelled | undefined {
+        const config = unview(expression.object);
+        if (
+            (expression.name !== "rt" && expression.name !== "rst") ||
+            config.kind !== "property" ||
+            config.name !== "config" ||
+            this.engineTypeOf(config.object) !== "task"
+        )
+            return undefined;
+        const engineLocal = this.engineProgram?.facts.engineLocal;
+        if (!engineLocal)
+            return refuseEngine(
+                expression.node,
+                "A render task's targets in a program without createEngine are not spelled.",
+            );
+        const targets = renderTaskTargetsCpp(
+            this.engineReference(engineLocal, scope),
+            this.engineOperand(config.object, scope).cpp,
+        );
+        return {
+            cpp: `${targets}.${expression.name}`,
+            held: "handle:render-target",
+        };
+    }
+
     /** `object.<vector>.<component>` read on a handle-held object, held as storage holds it; undefined for another read. */
     private engineVectorComponentRead(
         expression: IrExpression & { kind: "property" },
@@ -1529,7 +1648,7 @@ class ProgramEmitter {
             if (fromHandle && to === "value")
                 return `bbl::ir::box_engine<${this.heldType(from, node)}>(${cpp})`;
             if (toHandle && from === "value")
-                return `bbl::ir::unbox_engine<${this.heldType(to, node)}>(${cpp}, ${stringLiteral(`${/^[aeiou]/.test(toHandle) ? "an" : "a"} ${toHandle}`)})`;
+                return `bbl::ir::unbox_engine<${this.heldType(to, node)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
             return refuseEngine(
                 node,
                 `An engine object (${from}) is used as a ${to}.`,
@@ -2116,20 +2235,49 @@ class ProgramEmitter {
                     : scope.function.declaration,
                 "A startEngine inside a nested block is not spelled yet.",
             );
-        const after = block.statements.slice(start + 1);
-        return [
-            ...cells,
-            ...spelled(block.statements.slice(0, start)),
-            ...(after.length > 0
-                ? [
+        // A frame yield before the loop exists is no wait: that frame's work
+        // is done before the statement after it runs. After it, each one
+        // cuts the continuation: the rest runs at the next frame's drain.
+        const before = block.statements
+            .slice(0, start)
+            .filter((statement) => !isFrameYieldStatement(statement));
+        const segments: IrStatement[][] = [[]];
+        for (const statement of block.statements.slice(start + 1))
+            if (isFrameYieldStatement(statement)) segments.push([]);
+            else segments.at(-1)!.push(statement);
+        // A continuation's locals end with it, before the next one runs.
+        segments.slice(0, -1).forEach((segment, index) => {
+            const later = segments.slice(index + 1).flat();
+            for (const statement of segment)
+                if (
+                    statement.kind === "declare" &&
+                    (statement.local.captured ||
+                        later.some((each) => readsLocal(each, statement.local)))
+                )
+                    refuse(
+                        statement.local.declaration,
+                        "A local declared after startEngine and read past the next frame yield is not spelled yet.",
+                    );
+        });
+        const continuation = (index: number): string[] =>
+            index === segments.length ||
+            (index === segments.length - 1 && segments[index]!.length === 0)
+                ? []
+                : [
                       startContinuationHead(
                           this.engineReference(engineLocal, scope),
                           "[&]",
                       ),
-                      ...indent(spelled(after)),
+                      ...indent([
+                          ...spelled(segments[index]!),
+                          ...continuation(index + 1),
+                      ]),
                       "});",
-                  ]
-                : []),
+                  ];
+        return [
+            ...cells,
+            ...spelled(before),
+            ...continuation(0),
             ...spelled([block.statements[start]!]),
         ];
     }
@@ -2139,6 +2287,12 @@ class ProgramEmitter {
     }
 
     private statement(statement: IrStatement, scope: Scope): string[] {
+        // One the entry's own body places (`block`) is spelled there.
+        if (statement.kind === "expression" && isFrameYieldStatement(statement))
+            return refuse(
+                statement.value.node,
+                "A frame yield other than in the body that runs startEngine, at its top level, is not spelled yet.",
+            );
         switch (statement.kind) {
             case "expression": {
                 const store = this.engineStore(statement.value, scope);
@@ -2977,6 +3131,8 @@ class ProgramEmitter {
                 // A lane's component of an engine object (`mesh.position.y`).
                 const lane = this.engineVectorComponentRead(expression, scope);
                 if (lane) return lane;
+                const target = this.renderTaskTargetRead(expression, scope);
+                if (target) return target;
                 // An engine object's property is the engine's.
                 if (this.engineTypeOf(expression.object))
                     return this.engineResult(

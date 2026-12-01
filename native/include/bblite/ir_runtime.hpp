@@ -875,6 +875,15 @@ template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const cha
 }
 
 /**
+ * An optional engine object a dynamic place holds (`T | undefined`): its
+ * handle, or the handle type's default, which names none, for undefined
+ * (`box_engine`'s inverse); a TypeError for another value.
+ */
+template <typename T> [[nodiscard]] T unbox_engine_or_none(const Value& value, const char* kind) {
+    return value.is<Undefined>() ? T{} : unbox_engine<T>(value, kind);
+}
+
+/**
  * The engine object a dynamic place holds, as a `T`: one held as a `T`, or one held as a `From`
  * that `widen` makes a `T` of (a render target as its own texture); a TypeError for another value.
  */
@@ -4789,12 +4798,13 @@ inline const Class promise_class{"Promise",
 }
 
 /**
- * A native promise of nothing (a realm engine's start) as a promise value:
- * fulfilled with undefined, or rejected with its error.
+ * A native promise of nothing (a realm engine's start), or one whose result
+ * the program never reads (one it awaits as a statement), as a promise
+ * value: fulfilled with undefined, or rejected with its error.
  */
-[[nodiscard]] inline Value promise_void(const js::Promise<js::PromiseVoid>& source) {
+template <typename T> [[nodiscard]] Value promise_void(const js::Promise<T>& source) {
     js::Promise<Value> promise;
-    source.observe([promise](const js::PromiseVoid&) { promise.resolve(Value()); },
+    source.observe([promise](const T&) { promise.resolve(Value()); },
                    [promise](std::exception_ptr error) { promise.reject(error); });
     return promise_object(std::move(promise));
 }
