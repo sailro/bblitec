@@ -34,7 +34,6 @@ import type { NativeCaptureBinding } from "../closure-captures.js";
 // are. A native build links a solver through `pal_physics_*.cpp` and never
 // sees the WASM the browser loaded.
 import ts from "typescript";
-import { jsToUint32Call } from "../../lowering/pinned-operators.js";
 import { argumentAt, unwrapExpression } from "../syntax.js";
 import { characterVectorValue } from "./character-controller.js";
 import { vec3Record } from "./mesh.js";
@@ -58,7 +57,10 @@ import {
     ENGINE_OPERATIONS,
     havokWorldCpp,
     physicsContainerShapeCpp,
-    PHYSICS_COLLISION_INFO_FIELDS,
+    PHYSICS_EVENT_INFO,
+    PHYSICS_SHAPE_FILTER_MASKS,
+    physicsShapeFilterMaskCpp,
+    type PhysicsInfoField,
     PHYSICS_CONSTRAINT_LIMIT,
     PHYSICS_CONSTRAINT_OPTIONS,
     PHYSICS_CONSTRAINT_REFUSALS,
@@ -453,10 +455,9 @@ function compileShapeParameters(
 export function physicsEventInfoType(
     event: "collision" | "trigger" | "character",
 ): string {
-    if (event === "character") return "bbl::character::CharacterCollisionEvent";
-    return event === "collision"
-        ? "bbl::upstream::PhysicsCollisionInfo"
-        : "bbl::upstream::PhysicsTriggerInfo";
+    return event === "character"
+        ? "bbl::character::CharacterCollisionEvent"
+        : PHYSICS_EVENT_INFO[event].type;
 }
 
 /**
@@ -495,23 +496,13 @@ export function physicsEventInfoValue(
                 impulsePosition: characterVectorValue(`${cpp}.impulsePosition`),
             },
         });
-    const type = (name: string): Value => ({
-        kind: "data",
-        cpp: `std::string(bbl::upstream::${name}(${cpp}.type))`,
-        dataType: { kind: "string" },
-    });
-    if (event === "trigger") {
-        return retained({
-            kind: "record",
-            cpp: "",
-            recordProperties: { type: type("physics_trigger_type_name") },
-        });
-    }
+    const fields: readonly PhysicsInfoField[] =
+        PHYSICS_EVENT_INFO[event].fields;
     return retained({
         kind: "record",
         cpp: "",
         recordProperties: Object.fromEntries(
-            PHYSICS_COLLISION_INFO_FIELDS.map(
+            fields.map(
                 ([name, kind, member]): [string, Value] => {
                     const field = member(cpp);
                     return [
@@ -1633,23 +1624,27 @@ function compileSetPhysicsBodyMassProperties(
     };
 }
 
-function compileSetPhysicsShapeFilterMembershipMask(
-    context: PhysicsIntrinsicContext,
-    call: ts.CallExpression,
-): Value | undefined {
-    context.expectArgumentCount(call, 3, 3);
-    const world = context.compileValue(argumentAt(call, 0));
-    const shape = context.compileValue(argumentAt(call, 1));
-    context.expectKind(world, "physics-world", argumentAt(call, 0));
-    context.expectKind(shape, "physics-shape", argumentAt(call, 1));
-    context.expectSameEngine(world, shape, call);
-    context.reachJsData();
-    return {
-        kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_shape_filter_membership_mask(` +
-            `${world.cpp}, ${shape.cpp}, ` +
-            `${jsToUint32Call(context.compileNumber(argumentAt(call, 2), "double"))})`,
+/** A physics shape's filter mask setter (`PHYSICS_SHAPE_FILTER_MASKS`). */
+function compileSetPhysicsShapeFilterMask(
+    name: keyof typeof PHYSICS_SHAPE_FILTER_MASKS,
+): (context: PhysicsIntrinsicContext, call: ts.CallExpression) => Value {
+    return (context, call) => {
+        context.expectArgumentCount(call, 3, 3);
+        const world = context.compileValue(argumentAt(call, 0));
+        const shape = context.compileValue(argumentAt(call, 1));
+        context.expectKind(world, "physics-world", argumentAt(call, 0));
+        context.expectKind(shape, "physics-shape", argumentAt(call, 1));
+        context.expectSameEngine(world, shape, call);
+        context.reachJsData();
+        return {
+            kind: "void",
+            cpp: physicsShapeFilterMaskCpp(
+                name,
+                world.cpp,
+                shape.cpp,
+                context.compileNumber(argumentAt(call, 2), "double"),
+            ),
+        };
     };
 }
 
@@ -1689,26 +1684,6 @@ function compileSetPhysicsBodyPrestepType(
             body.cpp,
             compileBodyEnum(context, call, 1, "PhysicsPrestepType"),
         ]),
-    };
-}
-
-function compileSetPhysicsShapeFilterCollideMask(
-    context: PhysicsIntrinsicContext,
-    call: ts.CallExpression,
-): Value | undefined {
-    context.expectArgumentCount(call, 3, 3);
-    const world = context.compileValue(argumentAt(call, 0));
-    const shape = context.compileValue(argumentAt(call, 1));
-    context.expectKind(world, "physics-world", argumentAt(call, 0));
-    context.expectKind(shape, "physics-shape", argumentAt(call, 1));
-    context.expectSameEngine(world, shape, call);
-    context.reachJsData();
-    return {
-        kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_shape_filter_collide_mask(` +
-            `${world.cpp}, ${shape.cpp}, ` +
-            `${jsToUint32Call(context.compileNumber(argumentAt(call, 2), "double"))})`,
     };
 }
 
@@ -1963,17 +1938,17 @@ function compilePhysicsRaycast(
     });
     const from = compileRayPointArgument(context, argumentAt(call, 1));
     const to = compileRayPointArgument(context, argumentAt(call, 2));
-    let membership = "0xffffffffu";
-    let collideWith = "0xffffffffu";
-    let shouldHitTriggers = "false";
+    let membership: string | undefined;
+    let collideWith: string | undefined;
+    let shouldHitTriggers: string | undefined;
     if (call.arguments[3]) {
         const argument = context.unwrap(call.arguments[3]);
         const options = context.expectObjectLiteral(argument);
         validateObjectProperties(
             context,
             options,
-            ["membership", "collideWith", "shouldHitTriggers"],
-            "A physics raycast option outside the reached filter slice.",
+            PHYSICS_RAYCAST.options,
+            PHYSICS_RAYCAST.optionRefusal,
         );
         // Resolution supplies the accepted shape, but an alias already ran
         // its initializer. Read the captured object instead of running it again.
@@ -1995,10 +1970,7 @@ function compilePhysicsRaycast(
                 !ts.isPropertyAssignment(property) &&
                 !ts.isShorthandPropertyAssignment(property)
             ) {
-                context.fail(
-                    property,
-                    "A physics raycast option outside the reached filter slice.",
-                );
+                context.fail(property, PHYSICS_RAYCAST.optionRefusal);
             }
             const expression = ts.isPropertyAssignment(property)
                 ? property.initializer
@@ -2046,9 +2018,8 @@ function compilePhysicsRaycast(
             if (name === "shouldHitTriggers") shouldHitTriggers = snapshot;
             else {
                 context.reachJsData();
-                if (name === "membership")
-                    membership = jsToUint32Call(snapshot);
-                else collideWith = jsToUint32Call(snapshot);
+                if (name === "membership") membership = snapshot;
+                else collideWith = snapshot;
             }
         }
     }
@@ -2061,9 +2032,7 @@ function compilePhysicsRaycast(
             worldCpp,
             from,
             to,
-            membership,
-            collideWith,
-            shouldHitTriggers,
+            PHYSICS_RAYCAST.filter(membership, collideWith, shouldHitTriggers),
         ),
     });
     return {
@@ -2295,13 +2264,13 @@ const physicsIntrinsicHandlers = new EmissionMap<
     ["setPhysicsBodyMassProperties", compileSetPhysicsBodyMassProperties],
     [
         "setPhysicsShapeFilterMembershipMask",
-        compileSetPhysicsShapeFilterMembershipMask,
+        compileSetPhysicsShapeFilterMask("setPhysicsShapeFilterMembershipMask"),
     ],
     ["setPhysicsBodyPreStep", compileSetPhysicsBodyPreStep],
     ["setPhysicsBodyPrestepType", compileSetPhysicsBodyPrestepType],
     [
         "setPhysicsShapeFilterCollideMask",
-        compileSetPhysicsShapeFilterCollideMask,
+        compileSetPhysicsShapeFilterMask("setPhysicsShapeFilterCollideMask"),
     ],
     ["getPhysicsBodyLinearVelocity", compileGetPhysicsBodyVelocity],
     [

@@ -65,6 +65,7 @@ import {
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "./cpp-literals.js";
+import { jsToUint32Call } from "./lowering/pinned-operators.js";
 import { sharedPinnedContext } from "./lowering/context.js";
 import { clusteredOptionFields } from "./lowering/clustered-light-lowerer.js";
 import { pinnedTransmissionGrabSize } from "./lowering/pinned-texture.js";
@@ -428,15 +429,23 @@ function orthographicBoundsFromBag(bounds: SpelledField): string {
 /**
  * `setParent(child, parent)` as both pipelines spell it: a transform node
  * under another or none, a mesh under a mesh, a transform node or none (no
- * parent the handle's null state). An imported root's arm is the entry
- * compiler's own (`set_asset_root_parent`).
+ * parent the handle's null state), an imported root under a transform
+ * node; a scene node only the run knows the kind of, under a transform
+ * node, by the arm of what it is.
  */
 export const SET_PARENT = {
     feature: "mesh:parenting",
+    /** A write through an imported root after `setParent` moved its hierarchy. */
+    staleRootRefusal:
+        "Writing an imported root after setParent is not lowered; the hierarchy now follows its new TransformNode parent.",
     transformNode: (engine: string, child: string, parent?: string): string =>
         `bbl::reparent_transform_node(${engine}, ${child}, ${parent ?? `${engineObjectCppType("transform-node")}{}`})`,
     mesh: (engine: string, child: string, parent?: string): string =>
         `bbl::set_mesh_parent(${engine}, ${child}, ${parent ?? `${engineObjectCppType("mesh")}{}`})`,
+    assetRoot: (engine: string, child: string, parent: string): string =>
+        `bbl::set_asset_root_parent(${engine}, ${child}, ${parent})`,
+    sceneNode: (engine: string, child: string, parent: string): string =>
+        `std::visit([&](const auto& node) { using Node = std::decay_t<decltype(node)>; if constexpr (std::is_same_v<Node, bbl::AssetHandle>) ${SET_PARENT.assetRoot(engine, "node", parent)}; else if constexpr (std::is_same_v<Node, bbl::MeshHandle>) ${SET_PARENT.mesh(engine, "node", parent)}; else ${SET_PARENT.transformNode(engine, "node", parent)}; }, ${child})`,
     /** The IR's call, by the operands' engine objects. */
     operands: (
         engine: string,
@@ -454,6 +463,13 @@ export const SET_PARENT = {
                     "a transform node's parent is a transform node or null.",
                 );
             return SET_PARENT.transformNode(engine, child.cpp, parentCpp);
+        }
+        if (child.handle === "scene-node") {
+            if (parent.handle !== "transform-node" || parentCpp === undefined)
+                return parent.fail(
+                    "a scene node's parent the run picks the arm of is a transform node.",
+                );
+            return SET_PARENT.sceneNode(engine, child.cpp, parentCpp);
         }
         if (child.handle !== "mesh")
             return child.fail(
@@ -671,16 +687,31 @@ export const VEC3_MATH = {
  * generated query over its two points and its filter (every membership and
  * every collision group, triggers missed, where the query names none).
  */
+/** A physics raycast's filter arguments: each mask a uint32 (ToUint32), every group and no trigger by default. */
+function physicsRaycastFilter(
+    membership?: string,
+    collideWith?: string,
+    shouldHitTriggers = "false",
+): string {
+    return [
+        membership === undefined ? "0xffffffffu" : jsToUint32Call(membership),
+        collideWith === undefined ? "0xffffffffu" : jsToUint32Call(collideWith),
+        shouldHitTriggers,
+    ].join(", ");
+}
+
 export const PHYSICS_RAYCAST = {
+    /** The options of the reached filter slice. */
+    options: ["membership", "collideWith", "shouldHitTriggers"],
+    optionRefusal: "A physics raycast option outside the reached filter slice.",
+    filter: physicsRaycastFilter,
     cpp: (
         world: string,
         from: string,
         to: string,
-        membership = "0xffffffffu",
-        collideWith = "0xffffffffu",
-        shouldHitTriggers = "false",
+        filter = physicsRaycastFilter(),
     ): string =>
-        `bbl::upstream::physics_raycast(${world}, ${from}, ${to}, ${membership}, ${collideWith}, ${shouldHitTriggers})`,
+        `bbl::upstream::physics_raycast(${world}, ${from}, ${to}, ${filter})`,
 } as const;
 
 /** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
@@ -1181,6 +1212,11 @@ export interface EngineOperation {
     ) => string;
     /** The handle kind of its result; undefined for none. */
     readonly result?: EngineObjectKind;
+    /**
+     * The operand its result clones, by index: a mesh's clone is a mesh of
+     * its own (`recordMeshClone`), whatever node `result` names.
+     */
+    readonly cloneOf?: number;
     /**
      * How the result's handle storage holds the native result, when that is
      * not of the handle's type (a solid texture, held as a file one).
@@ -2499,9 +2535,12 @@ function billboardPropsFromBag(props: SpelledField, operation: string): string {
     };
     const number = (name: string) => {
         const field = props.field?.(name);
-        return field && `static_cast<double>(${field.cpp})`;
+        return field && spelledNumber(field, `A billboard ${name}`);
     };
-    const flag = (name: string) => props.field?.(name)?.cpp;
+    const flag = (name: string) => {
+        const field = props.field?.(name);
+        return field && spelledBoolean(field, `A billboard ${name}`);
+    };
     const position = vector("position");
     const sizeWorld = vector("sizeWorld");
     if (!position) props.fail(`${operation}: position required.`);
@@ -3938,10 +3977,55 @@ export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * A physics shape's collision filter masks, by the pin's setter: the mask
+ * the pin hands the back end as a uint32 (ToUint32), as both pipelines
+ * spell it.
+ */
+export const PHYSICS_SHAPE_FILTER_MASKS = {
+    setPhysicsShapeFilterMembershipMask:
+        "bbl::upstream::set_physics_shape_filter_membership_mask",
+    setPhysicsShapeFilterCollideMask:
+        "bbl::upstream::set_physics_shape_filter_collide_mask",
+} as const;
+
+export function physicsShapeFilterMaskCpp(
+    name: keyof typeof PHYSICS_SHAPE_FILTER_MASKS,
+    world: string,
+    shape: string,
+    mask: string,
+): string {
+    return `${PHYSICS_SHAPE_FILTER_MASKS[name]}(${world}, ${shape}, ${jsToUint32Call(mask)})`;
+}
+
+function physicsShapeFilterMaskOperation(
+    name: keyof typeof PHYSICS_SHAPE_FILTER_MASKS,
+): EngineOperation {
+    return {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-shape"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [world, shape, mask]) =>
+            physicsShapeFilterMaskCpp(name, world ?? "", shape ?? "", mask ?? ""),
+        synchronous: true,
+    };
+}
+
+/** A field of a pinned physics event record: its name, what it holds, its C++ on the generated record. */
+export type PhysicsInfoField = readonly [
+    string,
+    "string" | "vec3" | "number" | "physics-body",
+    (info: string) => string,
+];
+
+/**
  * The pinned `PhysicsCollisionInfo` a collision handler receives, field by
  * field: its name, what it holds, and its C++ on the generated record.
  */
-export const PHYSICS_COLLISION_INFO_FIELDS = [
+const PHYSICS_COLLISION_INFO_FIELDS = [
     [
         "type",
         "string",
@@ -3964,19 +4048,48 @@ export const PHYSICS_COLLISION_INFO_FIELDS = [
         (info: string) => `${info}.collided_against_index`,
     ],
     ["distance", "number", (info: string) => `${info}.distance`],
-] as const;
+] as const satisfies readonly PhysicsInfoField[];
 
 /**
- * A `PhysicsCollisionInfo` as the IR's program value
- * (`PHYSICS_COLLISION_INFO_FIELDS`): an object of its fields, a vector an
+ * The record each pinned physics event stream hands its handler: its
+ * generated type and its fields. A trigger's has its type alone (its
+ * bodies are `onPhysicsTriggerBodies`', which is not reached).
+ */
+export const PHYSICS_EVENT_INFO = {
+    collision: {
+        type: "bbl::upstream::PhysicsCollisionInfo",
+        fields: PHYSICS_COLLISION_INFO_FIELDS,
+    },
+    trigger: {
+        type: "bbl::upstream::PhysicsTriggerInfo",
+        fields: [
+            [
+                "type",
+                "string",
+                (info: string) =>
+                    `std::string(bbl::upstream::physics_trigger_type_name(${info}.type))`,
+            ],
+        ],
+    },
+} as const satisfies Record<
+    string,
+    { type: string; fields: readonly PhysicsInfoField[] }
+>;
+
+/**
+ * A physics event record as the IR's program value
+ * (`PHYSICS_EVENT_INFO`): an object of its fields, a vector an
  * `{ x, y, z }` object, a body its boxed handle.
  */
-export function physicsCollisionInfoValueCpp(info: string): string {
+function physicsInfoValueCpp(
+    fields: readonly PhysicsInfoField[],
+    info: string,
+): string {
     const object = (keys: readonly string[], values: readonly string[]) =>
         `bbl::ir::make_object(bbl::ir::Shape::literal({${keys.map((key) => `"${key}"`).join(", ")}}), {${values.join(", ")}})`;
     return object(
-        PHYSICS_COLLISION_INFO_FIELDS.map(([name]) => name),
-        PHYSICS_COLLISION_INFO_FIELDS.map(([, kind, member]) => {
+        fields.map(([name]) => name),
+        fields.map(([, kind, member]) => {
             const field = member(info);
             return kind === "vec3"
                 ? object(
@@ -4528,11 +4641,34 @@ export const ENGINE_OPERATIONS = operations({
             handle("physics-world"),
             { kind: "vec3", precision: "double" },
             { kind: "vec3", precision: "double" },
-            { kind: "unspelled" },
+            {
+                kind: "bag",
+                spell: (options) => {
+                    if (
+                        (options.names ?? []).some(
+                            (name) =>
+                                !(
+                                    PHYSICS_RAYCAST.options as readonly string[]
+                                ).includes(name),
+                        )
+                    )
+                        return options.fail(PHYSICS_RAYCAST.optionRefusal);
+                    const mask = (name: string): string | undefined => {
+                        const field = options.field?.(name);
+                        return field && spelledNumber(field, "A raycast mask");
+                    };
+                    const triggers = options.field?.("shouldHitTriggers");
+                    return PHYSICS_RAYCAST.filter(
+                        mask("membership"),
+                        mask("collideWith"),
+                        triggers && spelledBoolean(triggers, "A flag"),
+                    );
+                },
+            },
         ],
         required: 3,
-        spell: (_engine, [world, from, to]) =>
-            `bbl::ir::physics_raycast_value(${PHYSICS_RAYCAST.cpp(world ?? "", from ?? "", to ?? "")})`,
+        spell: (_engine, [world, from, to, filter]) =>
+            `bbl::ir::physics_raycast_value(${PHYSICS_RAYCAST.cpp(world ?? "", from ?? "", to ?? "", filter)})`,
         value: true,
         synchronous: true,
     },
@@ -4854,20 +4990,44 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine]) => `bbl::stop_engine(${engine})`,
         synchronous: true,
     },
-    /** Its handler takes each `PhysicsCollisionInfo` (`physicsCollisionInfoValueCpp`). */
+    /** Its handler takes each `PhysicsCollisionInfo` (`PHYSICS_EVENT_INFO`). */
     onPhysicsCollision: {
         features: [],
         parameters: [
             handle("physics-world"),
             {
                 kind: "event-callback",
-                event: "bbl::upstream::PhysicsCollisionInfo",
-                value: (record) => physicsCollisionInfoValueCpp(record),
+                event: PHYSICS_EVENT_INFO.collision.type,
+                value: (record) =>
+                    physicsInfoValueCpp(
+                        PHYSICS_EVENT_INFO.collision.fields,
+                        record,
+                    ),
             },
         ],
         required: 2,
         spell: (_engine, [world, callback]) =>
             `bbl::upstream::on_physics_collision(${world}, ${callback})`,
+        synchronous: true,
+    },
+    /**
+     * Its handler takes each `PhysicsTriggerInfo` (`PHYSICS_EVENT_INFO`);
+     * the disposer the pin returns is not reached.
+     */
+    onPhysicsTrigger: {
+        features: ["physics:trigger"],
+        parameters: [
+            handle("physics-world"),
+            {
+                kind: "event-callback",
+                event: PHYSICS_EVENT_INFO.trigger.type,
+                value: (record) =>
+                    physicsInfoValueCpp(PHYSICS_EVENT_INFO.trigger.fields, record),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [world, callback]) =>
+            `bbl::upstream::on_physics_trigger(${world}, ${callback})`,
         synchronous: true,
     },
     onPhysicsAfterStep: {
@@ -5442,6 +5602,12 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::upstream::set_physics_shape_material(${world}, ${shape}, ${friction}, ${restitution}, ${staticFriction ?? nullablePhysicsLaneCpp("number", undefined)})`,
         synchronous: true,
     },
+    setPhysicsShapeFilterMembershipMask: physicsShapeFilterMaskOperation(
+        "setPhysicsShapeFilterMembershipMask",
+    ),
+    setPhysicsShapeFilterCollideMask: physicsShapeFilterMaskOperation(
+        "setPhysicsShapeFilterCollideMask",
+    ),
     setPhysicsShapeIsTrigger: {
         features: ["physics:trigger"],
         parameters: [
@@ -6456,6 +6622,7 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [node]) => `bbl::clone_scene_node(${engine}, ${node})`,
         result: "scene-node",
+        cloneOf: 0,
         synchronous: true,
     },
     /**

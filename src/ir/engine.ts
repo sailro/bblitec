@@ -47,6 +47,7 @@ import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import type {
     IrArgument,
     IrBlock,
+    IrClass,
     IrExpression,
     IrFunction,
     IrLocal,
@@ -382,6 +383,82 @@ function engineObjectStore(object: IrExpression): boolean {
 export function unwrittenField(program: IrProgram, name: string): boolean {
     const written = programFields.get(program)?.written;
     return written !== undefined && !written.has(name);
+}
+/** Each class's fields its constructor alone writes (`constructorField`). */
+const constructorFields = new WeakMap<
+    IrProgram,
+    ReadonlyMap<IrClass, ReadonlySet<string>>
+>();
+/**
+ * Whether the program writes a property named `name` only where `owner`'s
+ * constructor stores it on its instance, a statement of its body itself
+ * (`this.name = value`): what each read of the field on an instance sees
+ * once the constructor has run.
+ */
+export function constructorField(
+    program: IrProgram,
+    owner: IrClass,
+    name: string,
+): boolean {
+    let fields = constructorFields.get(program);
+    if (!fields) {
+        const own = new Map<IrClass, Set<string>>();
+        const stores = new Set<IrExpression>();
+        for (const fn of program.functions) {
+            const cls = fn.owner;
+            if (!cls || cls.construct !== fn) continue;
+            for (const statement of fn.body.statements) {
+                const store =
+                    statement.kind === "expression"
+                        ? statement.value
+                        : undefined;
+                if (
+                    store?.kind === "assign" &&
+                    store.operator === undefined &&
+                    store.target.kind === "property" &&
+                    store.target.object.kind === "this"
+                ) {
+                    stores.add(store);
+                    own.set(
+                        cls,
+                        (own.get(cls) ?? new Set()).add(store.target.name),
+                    );
+                }
+            }
+        }
+        // A name written anywhere else, on any object, is no constructor's.
+        const elsewhere = new Set<string>();
+        let assignsAny = false;
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                if (
+                    (expression.kind === "assign" ||
+                        expression.kind === "delete" ||
+                        expression.kind === "update") &&
+                    expression.target.kind === "property" &&
+                    !stores.has(expression)
+                )
+                    elsewhere.add(expression.target.name);
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic" &&
+                    expression.callee.name === "Object.assign"
+                )
+                    assignsAny = true;
+            });
+        fields = new Map(
+            [...own].map(([cls, names]) => [
+                cls,
+                new Set(
+                    assignsAny
+                        ? []
+                        : [...names].filter((each) => !elsewhere.has(each)),
+                ),
+            ]),
+        );
+        constructorFields.set(program, fields);
+    }
+    return fields.get(owner)?.has(name) === true;
 }
 /** Whether nothing writes a property named `name` and every read of one leaves it as it is (`programFields`). */
 export function unchangedField(program: IrProgram, name: string): boolean {
@@ -913,10 +990,13 @@ function recordLocalInitializers(program: IrProgram): void {
                         statement.initializer,
                     );
                 else if (statement.kind === "for-of") {
-                    // Iterating a value leaves it as it is.
+                    // Iterating a value leaves it as it is; its local takes
+                    // each element, as a declaration of one does.
                     unchanging(statement.iterable);
-                    if (!statement.local.reassigned)
+                    if (!statement.local.reassigned) {
                         loopIterables.set(statement.local, statement.iterable);
+                        takenBy(statement.iterable, statement.local);
+                    }
                 }
             },
         );

@@ -1692,17 +1692,20 @@ export class SceneManifestRecorder {
         }
     }
 
-    /** cloneMeshNode spreads the source's current thin-instance owner. */
-    public recordClonedThinInstanceMesh(
-        source: Value,
-        cloneIndex: number,
-    ): void {
-        const sourceIndex =
-            source.sceneMeshIndex ?? source.sceneMeshProfileIndex;
+    /**
+     * A mesh's clone (the pin's cloneMeshNode): a second wrapper over the
+     * source's geometry with a scene-mesh identity of its own, so what a
+     * scene later writes to it (its name, its material, its transform)
+     * lands on the clone; it spreads the source's current thin-instance
+     * owner (any, where the source's scene mesh is unknown). Both
+     * pipelines record it; its index.
+     */
+    public recordMeshClone(sourceIndex: number | undefined): number {
+        const cloneIndex = this.recordSceneMesh("mesh-clone");
         const clone = this.sceneMeshes[cloneIndex]!;
         if (sourceIndex === undefined) {
             writable(clone).thinInstances = "possible";
-            return;
+            return cloneIndex;
         }
         const profile = this.sceneMeshes[sourceIndex];
         if (profile?.thinInstances !== undefined)
@@ -1711,6 +1714,7 @@ export class SceneManifestRecorder {
             writable(clone).thinInstanceColors = true;
         if (profile?.thinInstanceGpuCulling)
             writable(clone).thinInstanceGpuCulling = true;
+        return cloneIndex;
     }
 
     /**
