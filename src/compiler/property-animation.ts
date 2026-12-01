@@ -22,7 +22,7 @@ import { renderClosure } from "./closure-captures.js";
 import { knownCondition } from "./values/model.js";
 import { tableEntryOr, type TableOption } from "./table-options.js";
 
-const trackInterpolation: TableOption = {
+export const trackInterpolation: TableOption = {
     table: {
         linear: "bbl::PropertyAnimationInterpolation::linear",
         step: "bbl::PropertyAnimationInterpolation::step",
@@ -288,7 +288,7 @@ export class PropertyAnimationTargetLowerer {
     }
 }
 
-type PropertyAnimationTargetKind = "mesh" | "camera" | "record";
+export type PropertyAnimationTargetKind = "mesh" | "camera" | "record";
 
 interface PropertyAnimationLane {
     /** The native `PropertyAnimationPath` enumerator this lane lowers to. */
@@ -400,7 +400,7 @@ export function laneComponents(lane: PropertyAnimationLane): readonly string[] {
         : propertyAnimationComponents.slice(0, lane.components);
 }
 
-interface ResolvedPropertyAnimationPath {
+export interface ResolvedPropertyAnimationPath {
     lane: PropertyAnimationLane;
     /** The native `PropertyAnimationComponent` enumerator. */
     component: string;
@@ -415,7 +415,7 @@ interface ResolvedPropertyAnimationPath {
  * static property names use scalar callback tracks; group construction
  * validates the actual target's path and retains its resolved owner.
  */
-function resolvePropertyAnimationPath(
+export function resolvePropertyAnimationPath(
     path: string,
 ): ResolvedPropertyAnimationPath | undefined {
     const whole = propertyAnimationLanes.get(path);
@@ -538,6 +538,72 @@ export interface PropertyAnimationClip {
     readonly paths: readonly string[];
 }
 
+/** One key: its time, a float, and its value's lanes padded to the native four. */
+export function propertyAnimationKeyCpp(
+    time: string,
+    values: readonly string[],
+): string {
+    const lanes = [...values];
+    while (lanes.length < 4) lanes.push("0.0f");
+    return `bbl::PropertyAnimationKey{${time}, std::array<float, 4>{${lanes.join(", ")}}}`;
+}
+
+/** One track over the path its binding resolved (`resolvePropertyAnimationPath`). */
+export function propertyAnimationTrackCpp(
+    binding: ResolvedPropertyAnimationPath,
+    interpolation: string,
+    keys: readonly string[],
+): string {
+    return `bbl::PropertyAnimationTrack{bbl::PropertyAnimationPath::${binding.lane.native}, bbl::PropertyAnimationComponent::${binding.component}, ${interpolation}, ${binding.quaternion}, {${keys.join(", ")}}}`;
+}
+
+/** A clip: its name (a C++ string), its tracks, its frame rate. */
+export function propertyAnimationClipCpp(
+    name: string,
+    tracks: readonly string[],
+    frameRate: string,
+): string {
+    return `bbl::create_property_animation_clip(${name}, {${tracks.join(", ")}}, ${frameRate})`;
+}
+
+/** A group's range, speed and loop (`compilePropertyAnimationGroupOptions`). */
+export function propertyAnimationGroupOptionsCpp(
+    from: string,
+    to: string,
+    speedRatio: string,
+    loop: string,
+): string {
+    return `bbl::PropertyAnimationGroupOptions{${from}, ${to}, ${speedRatio}, ${loop}}`;
+}
+
+/** A group's one target per path, a mesh's handle or a camera's id (`targetKind`). */
+export function propertyAnimationTargetsCpp(
+    targetKind: PropertyAnimationTargetKind,
+    target: string,
+    paths: number,
+): string {
+    return `{${Array.from(
+        { length: paths },
+        () =>
+            `bbl::PropertyAnimationTarget{` +
+            `bbl::PropertyAnimationTargetKind::${targetKind}, ` +
+            (targetKind === "mesh"
+                ? `${target}, 0u, {}}`
+                : `{}, ${target}.value, {}}`),
+    ).join(", ")}}`;
+}
+
+/** `createPropertyAnimationGroup`: its manager, engine, targets, clip and options. */
+export function propertyAnimationGroupCpp(
+    manager: string,
+    engine: string,
+    targets: string,
+    clip: string,
+    options: string,
+): string {
+    return `bbl::create_property_animation_group(${manager}, ${engine}, ${targets}, ${clip}, ${options})`;
+}
+
 export function compilePropertyAnimationClip(
     context: PropertyAnimationContext,
     nameExpression: ts.Expression,
@@ -614,7 +680,7 @@ export function propertyAnimationClip(
         targets.add(binding.lane.target);
         // `createPropertyAnimationClip` derives the rotation channel as
         // `track.quaternion === true || <the two path arms>`, and
-        // `evaluateSampler` then slerps on it whatever the stride is —
+        // `evaluateSampler` then slerps on it whatever the stride is -
         // reading four components out of a three-wide output, which is a
         // read past the key this port's own four-wide key cannot
         // reproduce. So an explicit opt-in that the path does not already
@@ -667,15 +733,22 @@ export function propertyAnimationClip(
             const seconds = time
                 ? time.number("float")
                 : `static_cast<float>(${frame!.number("double")} / ${trackFrameRate})`;
-            return `bbl::PropertyAnimationKey{${seconds}, ${propertyAnimationKeyValue(value.resolved(), binding.stride)}}`;
+            return propertyAnimationKeyCpp(
+                seconds,
+                propertyAnimationKeyValue(value.resolved(), binding.stride),
+            );
         });
-        return `bbl::PropertyAnimationTrack{bbl::PropertyAnimationPath::${binding.lane.native}, bbl::PropertyAnimationComponent::${binding.component}, ${interpolation}, ${binding.quaternion}, {${compiledKeys.join(", ")}}}`;
+        return propertyAnimationTrackCpp(binding, interpolation, compiledKeys);
     });
     const name = nameDocument.knownString(
         "A property animation clip's name is a string generation knows.",
     );
     return {
-        cpp: `bbl::create_property_animation_clip(${cppString(name)}, {${compiledTracks.join(", ")}}, ${frameRate})`,
+        cpp: propertyAnimationClipCpp(
+            cppString(name),
+            compiledTracks,
+            frameRate,
+        ),
         frameRate,
         duration: "0.0f",
         // A plain object may have scalar fields named by several native
@@ -685,43 +758,11 @@ export function propertyAnimationClip(
     };
 }
 
-/**
- * A group's targets where the target is an engine object of `kind` (a
- * mesh or a camera) held as `target`: one per animated path.
- */
-export function propertyAnimationHandleTargetsCpp(
-    kind: PropertyAnimationTargetKind,
-    target: string,
-    paths: readonly string[],
-): string {
-    return `{${paths
-        .map(
-            () =>
-                `bbl::PropertyAnimationTarget{` +
-                `bbl::PropertyAnimationTargetKind::${kind}, ` +
-                (kind === "mesh"
-                    ? `${target}, 0u, {}}`
-                    : `{}, ${target}.value, {}}`),
-        )
-        .join(", ")}}`;
-}
-
-/** `createPropertyAnimationGroup(manager, target, clip, options)` over its spelled parts. */
-export function propertyAnimationGroupCpp(
-    manager: string,
-    engine: string,
-    targets: string,
-    clip: string,
-    options: string,
-): string {
-    return `bbl::create_property_animation_group(${manager}, ${engine}, ${targets}, ${clip}, ${options})`;
-}
-
-/** A key's value: a number, or an array of the lane's components, padded to the native key's four. */
+/** A key's value: a number, or an array of the lane's components (`propertyAnimationKeyCpp` pads them to the native four). */
 function propertyAnimationKeyValue(
     value: AnimationDocument,
     components: number,
-): string {
+): string[] {
     const values =
         components === 1
             ? [value.number("float")]
@@ -731,8 +772,7 @@ function propertyAnimationKeyValue(
             `Property animation value requires ${components} components.`,
         );
     }
-    while (values.length < 4) values.push("0.0f");
-    return `std::array<float, 4>{${values.join(", ")}}`;
+    return values;
 }
 
 export function compilePropertyAnimationGroupOptions(
@@ -769,9 +809,8 @@ export function propertyAnimationGroupOptions(
     const duration =
         clip.duration ??
         fail("Property animation clip duration is unavailable.");
-    if (!options) {
-        return `bbl::PropertyAnimationGroupOptions{0.0, ${duration}, 1.0, true}`;
-    }
+    if (!options)
+        return propertyAnimationGroupOptionsCpp("0.0", duration, "1.0", "true");
     const fromTime = options.field("fromTime");
     const fromFrame = options.field("fromFrame");
     const toTime = options.field("toTime");
@@ -798,5 +837,10 @@ export function propertyAnimationGroupOptions(
           : duration;
     const speedRatio = options.field("speedRatio");
     const loop = options.field("loop");
-    return `bbl::PropertyAnimationGroupOptions{${from}, ${to}, ${speedRatio ? speedRatio.number("double") : "1.0"}, ${loop ? loop.boolean() : "true"}}`;
+    return propertyAnimationGroupOptionsCpp(
+        from,
+        to,
+        speedRatio ? speedRatio.number("double") : "1.0",
+        loop ? loop.boolean() : "true",
+    );
 }

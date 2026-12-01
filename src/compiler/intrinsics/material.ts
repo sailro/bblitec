@@ -9,6 +9,9 @@ import {
     uniformLanesCpp,
     alphaToCoverageCpp,
     alphaToCoverageTarget,
+    PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
+    PBR_UNLIT_TINT_REFUSAL,
+    recordPbrAlphaCutoff,
     scenePbrMaterialIndexOf,
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
@@ -1672,10 +1675,6 @@ function compileSetPbrAlphaCutoff(
     context: MaterialIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    // src/material/pbr/set-alpha-cutoff.ts stamps `mat._alphaCutOff` and
-    // registers the alpha-test extension, whose `detect` turns a positive
-    // cutoff into PBR_HAS_ALPHA_TEST. The stamp is read when the scene first
-    // builds the material, so the call composes only ahead of registration.
     context.expectArgumentCount(call, 2, 2);
     const material = context.compileValue(argumentAt(call, 0));
     context.expectKind(material, "material", argumentAt(call, 0));
@@ -1684,35 +1683,28 @@ function compileSetPbrAlphaCutoff(
         context.hasRegisteredScene() ||
         context.isRuntimeResourceConstruction()
     )
-        context.fail(
-            call,
-            "setPbrAlphaCutoff composes the alpha-test arm, so it requires unconditional construction before scene registration.",
-        );
+        context.fail(call, PBR_ALPHA_CUTOFF_ORDER_REFUSAL);
     const cutoff = compileStaticNumber(
         context,
         argumentAt(call, 1),
         "setPbrAlphaCutoff's cutoff",
     );
-    if (!Number.isFinite(cutoff))
-        context.fail(
-            argumentAt(call, 1),
-            "setPbrAlphaCutoff's cutoff must be a finite number.",
-        );
-    const entry = context.sceneManifest.recordScenePbrAlphaCutoff(
+    recordPbrAlphaCutoff(
+        context.sceneManifest,
         scenePbrMaterialAt(context, call, material),
         cutoff,
+        (message, at) =>
+            context.fail(at === "cutoff" ? argumentAt(call, 1) : call, message),
     );
-    // The record keeps one authored alpha mode, blend or mask: a blended
-    // material that also tests its alpha has no row to compose under.
-    if (entry.alphaBlend)
-        context.fail(
-            call,
-            "setPbrAlphaCutoff on an alphaBlend material is not supported: the material record holds one authored alpha mode.",
-        );
-    context.reachFeature("material:pbr-alpha-cutoff", call);
+    const operation = ENGINE_OPERATIONS.setPbrAlphaCutoff;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp: `bbl::set_pbr_alpha_cutoff(${context.requireEngine(material, call)}, ${material.cpp}, ${doubleLiteral(cutoff)})`,
+        cpp: operation.spell(context.requireEngine(material, call), [
+            material.cpp,
+            doubleLiteral(cutoff),
+        ]),
     };
 }
 
@@ -1774,25 +1766,15 @@ function compileSetPbrUnlit(
     context: MaterialIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    // src/material/pbr/set-unlit.ts: an opt-in setter that flags the
-    // material after creation, registers its fragment extension, and
-    // stores the linear-RGB tint that fragment multiplies the base
-    // colour by - the pin guarding that store, so an omitted tint
-    // leaves whatever the material already carries.
     context.expectArgumentCount(call, 1, 2);
     const material = context.compileValue(argumentAt(call, 0));
     context.expectKind(material, "material", argumentAt(call, 0));
-    // The setters are emitted into the PBR material factory's own
-    // translation unit, so a scene that only stamps a loaded
-    // material - never creating one - still needs that unit.
-    context.reachFeature("material:pbr", call);
+    const operation = ENGINE_OPERATIONS.setPbrUnlit;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     const tintExpression = call.arguments[1];
     const tint = tintExpression
-        ? requiredStaticColor3(
-              context,
-              tintExpression,
-              "setPbrUnlit's tint must be a static linear RGB colour: it is written into the material UBO the fragment reads.",
-          )
+        ? requiredStaticColor3(context, tintExpression, PBR_UNLIT_TINT_REFUSAL)
         : undefined;
     // A material read off a loaded mesh has no scene-side record to
     // stamp: its unlit arm is composed from the document. The fact
@@ -1814,12 +1796,10 @@ function compileSetPbrUnlit(
     }
     return {
         kind: "void",
-        cpp:
-            "bbl::set_pbr_unlit(" +
-            `${context.requireEngine(material, call)}, ` +
-            material.cpp +
-            (tint ? `, ${tint.cpp}` : "") +
-            ")",
+        cpp: operation.spell(context.requireEngine(material, call), [
+            material.cpp,
+            tint?.cpp,
+        ]),
     };
 }
 
@@ -1909,14 +1889,10 @@ function compileSetPbrSubsurface(
     );
     return {
         kind: "void",
-        cpp:
-            `bbl::set_pbr_subsurface(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${subsurface.intensity}, ` +
-            `${subsurface.color}, ${subsurface.diffusionDistance}, ` +
-            `${subsurface.minimumThickness}, ` +
-            `${subsurface.maximumThickness}, ` +
-            `${subsurface.thicknessTexture?.cpp ?? "bbl::FileTexture{}"})`,
+        cpp: subsurface.spell(
+            context.requireEngine(material, call),
+            material.cpp,
+        ),
     };
 }
 
@@ -1940,17 +1916,28 @@ function compileSetPbrLayer(
     setter.record(
         context.sceneManifest,
         scenePbrMaterialAt(context, call, material),
-        knownCondition(layer.enabled) === true,
         layer.known,
     );
+    const engine = context.requireEngine(material, call);
     for (const feature of ENGINE_OPERATIONS[name].features)
         context.reachFeature(feature, call);
+    for (const each of setter.switches ?? [])
+        if (layer.known.switched(each.name))
+            context.reachFeature(each.feature, call);
+    if (setter.texture && layer.texture) {
+        const texture = context.compileValue(layer.texture);
+        context.expectKind(texture, "texture", layer.texture);
+        context.emit({
+            kind: "expression",
+            code: `${setter.texture.spell(engine, material.cpp, texture.cpp)};`,
+        });
+    }
     return {
         kind: "void",
-        cpp: ENGINE_OPERATIONS[name].spell(
-            context.requireEngine(material, call),
-            [material.cpp, layer.arguments],
-        ),
+        cpp: ENGINE_OPERATIONS[name].spell(engine, [
+            material.cpp,
+            layer.arguments,
+        ]),
     };
 }
 
@@ -2121,40 +2108,6 @@ function compileSetPbrLightmap(
     };
 }
 
-function compileSetPbrAnisotropy(
-    context: MaterialIntrinsicContext,
-    call: ts.CallExpression,
-): Value | undefined {
-    // src/material/pbr/set-anisotropy.ts, the same opt-in shape as
-    // its three siblings: the props land on the material and the
-    // fragment extension registers unconditionally, so the call
-    // reaches the feature and the `isEnabled` guard stays where the
-    // pin keeps it, in the UBO writer. The layer carries no
-    // capability define because it declares no binding and no
-    // texture slot -- its whole arm rides the composed variant --
-    // and `KHR_materials_anisotropy` reaches the same extension
-    // from an asset, which no corpus asset does today.
-    context.expectArgumentCount(call, 2, 2);
-    const material = context.compileValue(argumentAt(call, 0));
-    context.expectKind(material, "material", argumentAt(call, 0));
-    const anisotropy = context.intrinsicOptions.compileAnisotropyOptions(
-        argumentAt(call, 1),
-    );
-    context.sceneManifest.recordScenePbrAnisotropy(
-        anisotropy.manifest,
-        scenePbrMaterialAt(context, call, material),
-    );
-    context.reachFeature("material:anisotropy", call);
-    return {
-        kind: "void",
-        cpp:
-            `bbl::set_pbr_anisotropy(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${anisotropy.enabled}, ` +
-            `${anisotropy.intensity}, ${anisotropy.direction})`,
-    };
-}
-
 function compileInstallPbrTracking(
     context: MaterialIntrinsicContext,
     call: ts.CallExpression,
@@ -2235,49 +2188,6 @@ function compileEnableMaterialTracking(
         cpp: `${tracking}(${context.requireEngine(material, call)}, ${material.cpp})`,
         promiseType: "bbl::js::PromiseVoid",
         promiseResult: { kind: "void", cpp: "" },
-    };
-}
-
-function compileSetPbrSheen(
-    context: MaterialIntrinsicContext,
-    call: ts.CallExpression,
-): Value | undefined {
-    // src/material/pbr/set-sheen.ts, the same opt-in shape as
-    // set-clearcoat.ts beside it: the props land on the material and
-    // the fragment extension registers unconditionally, so the call
-    // reaches the feature and the isEnabled guard stays in the
-    // pinned UBO writer.
-    context.expectArgumentCount(call, 2, 2);
-    const material = context.compileValue(argumentAt(call, 0));
-    context.expectKind(material, "material", argumentAt(call, 0));
-    const sheen = context.intrinsicOptions.compileSheenOptions(
-        argumentAt(call, 1),
-    );
-    context.sceneManifest.recordScenePbrSheen(
-        sheen.manifest,
-        scenePbrMaterialAt(context, call, material),
-    );
-    const engine = context.requireEngine(material, call);
-    context.reachFeature("material:sheen", call);
-    if (sheen.albedoScaling) {
-        context.reachFeature("material:sheen-albedo-scaling", call);
-    }
-    if (sheen.texture) {
-        const texture = context.compileValue(sheen.texture);
-        context.expectKind(texture, "texture", sheen.texture);
-        context.emit({
-            kind: "expression",
-            code:
-                `bbl::set_pbr_sheen_texture(` +
-                `${engine}, ${material.cpp}, ${texture.cpp});`,
-        });
-    }
-    return {
-        kind: "void",
-        cpp:
-            `bbl::set_pbr_sheen(${engine}, ${material.cpp}, ` +
-            `${sheen.enabled}, ${sheen.color}, ` +
-            `${sheen.roughness}, ${sheen.intensity})`,
     };
 }
 
@@ -2617,7 +2527,11 @@ const materialIntrinsicHandlers = new EmissionMap<
     ["enablePbrLightmap", compileEnablePbrLightmap],
     ["setPbrLightmap", compileSetPbrLightmap],
     ["enableBentNormals", compileEnableBentNormals],
-    ["setPbrAnisotropy", compileSetPbrAnisotropy],
+    [
+        "setPbrAnisotropy",
+        (context, call) =>
+            compileSetPbrLayer(context, call, "setPbrAnisotropy"),
+    ],
     ["installPbrTracking", compileInstallPbrTracking],
     ["installStdTracking", compileInstallPbrTracking],
     ["enableMaterialTracking", compileEnableMaterialTracking],
@@ -2625,7 +2539,10 @@ const materialIntrinsicHandlers = new EmissionMap<
         "prepareShaderMaterialPipelineForTask",
         compilePrepareShaderMaterialPipelineForTask,
     ],
-    ["setPbrSheen", compileSetPbrSheen],
+    [
+        "setPbrSheen",
+        (context, call) => compileSetPbrLayer(context, call, "setPbrSheen"),
+    ],
     ["setAlphaToCoverage", compileSetAlphaToCoverage],
     ["createStandardMaterial", compileCreateStandardMaterial],
     [

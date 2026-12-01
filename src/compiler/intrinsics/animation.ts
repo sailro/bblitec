@@ -12,15 +12,15 @@ import {
     PROPERTY_GROUP_OPERATIONS,
 } from "../../engine-operations.js";
 import {
-    propertyAnimationGroupCpp,
-    propertyAnimationHandleTargetsCpp,
-} from "../property-animation.js";
-import {
     pinnedEnumMemberName,
     staticNumberValue,
     validateObjectProperties,
 } from "../option-helpers.js";
 import type { Value } from "../types.js";
+import {
+    propertyAnimationGroupCpp,
+    propertyAnimationTargetsCpp,
+} from "../property-animation.js";
 import type { IntrinsicCallContext } from "./context.js";
 
 export interface AnimationIntrinsicContext
@@ -72,8 +72,8 @@ function maskModeInclude(
 }
 
 /**
- * The two group factories produce different native things — a loader
- * handle and the shared record a property clip is bound into — and every
+ * The two group factories produce different native things - a loader
+ * handle and the shared record a property clip is bound into - and every
  * group operation lowered by name serves the loader handle, so each states
  * that rather than emitting a call whose argument would not compile. A
  * property animation group is driven by its manager instead.
@@ -278,10 +278,10 @@ export function compileAnimationIntrinsic(
             } else {
                 context.expectKind(target, targetKind, argumentAt(call, 1));
                 engine = context.requireEngine(target, call);
-                targetsCpp = propertyAnimationHandleTargetsCpp(
+                targetsCpp = propertyAnimationTargetsCpp(
                     targetKind,
                     target.cpp,
-                    paths,
+                    paths.length,
                 );
                 context.expectSameEngine(manager, target, call);
             }
@@ -418,7 +418,7 @@ export function compileAnimationIntrinsic(
             // src/animation/weighted-gltf-mixer.ts: the group gains its
             // additive reference (`group._additive = { referenceTime }`)
             // and, when a manager already owns it, blending is enabled on
-            // that owner — both emitted at the call site. The options
+            // that owner - both emitted at the call site. The options
             // resolve at generation exactly where the pin resolves them:
             // the mutual exclusion and the finite/non-negative reference
             // refuse here as the pin throws, and the frame-to-time
@@ -437,7 +437,7 @@ export function compileAnimationIntrinsic(
             context.reachFeature("animation:gltf-groups", call);
             context.reachFeature("animation:gltf-additive", call);
             // The pin's setter reaches the mixer module and, through the
-            // owner, the manager machinery — reaching the intrinsic
+            // owner, the manager machinery - reaching the intrinsic
             // composes both, the way `enableAnimationBlending` does.
             context.reachFeature("animation:gltf-blending", call);
             context.reachFeature("animation:managed-groups", call);
@@ -471,7 +471,7 @@ export function compileAnimationIntrinsic(
             if (frameExpression && timeExpression) {
                 context.fail(
                     options,
-                    "Additive animation reference must use either referenceFrame or referenceTime, not both — the pinned setter throws on the pair.",
+                    "Additive animation reference must use either referenceFrame or referenceTime, not both - the pinned setter throws on the pair.",
                 );
             }
             const selected = timeExpression ?? frameExpression;

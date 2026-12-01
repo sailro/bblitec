@@ -25,13 +25,15 @@ import {
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "./cpp-literals.js";
-import { SPLAT_CONTAINERS, type SplatContainer } from "./compiler/assets.js";
 import { sharedPinnedContext } from "./lowering/context.js";
+import { pinnedTransmissionGrabSize } from "./lowering/pinned-texture.js";
 import {
     areaLightLtcSources,
     rectAreaLightDefaultIntensity,
 } from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
+import { splatContainerByLoader } from "./compiler/assets.js";
+import { PARTICLE_REGISTRATION_FEATURES } from "./compiler/intrinsics/particle.js";
 import { isPbrMaterialValue } from "./compiler/values/model.js";
 import { PBR_LAYER_SETTERS, type PbrLayerSetter } from "./pbr-layer-setters.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
@@ -114,6 +116,53 @@ export const SPLAT_DATA_UPDATE = {
 } as const satisfies {
     readonly feature: Feature;
     readonly spell: (engine: string, cloud: string, buffer: string) => string;
+};
+
+/**
+ * `enableRenderTaskTransmission(task, engine, options)` in the pin's raw
+ * mode, as both pipelines spell it: `applyTransmissionOptions` stores each
+ * given option on the task (an omitted one `std::nullopt`) and the grab's
+ * reads stay live. The linear arm retargets the task to an offscreen HDR
+ * target with a trailing tone-map pass, which is not lowered. A target not
+ * proven single-sample also reaches the multisampled grab arms
+ * (`multisampledFeature`).
+ */
+export const RENDER_TASK_TRANSMISSION = {
+    options: [
+        "linear",
+        "copyCount",
+        "generateMipmaps",
+        "mipLevelCount",
+        "grabDepth",
+    ],
+    optionsRefusal:
+        "Render-task transmission supports linear, copyCount, generateMipmaps, mipLevelCount, and grabDepth.",
+    linearRefusal:
+        "Render-task transmission requires linear: false; the linear offscreen retarget and its tone-map pass are not lowered.",
+    renderTaskRefusal: "enableRenderTaskTransmission requires a render task.",
+    features: [
+        "renderer:scene",
+        "renderer:geometry-output",
+        "frame-graph:render-task-transmission",
+    ],
+    multisampledFeature: "frame-graph:multisampled-task-transmission",
+    optionsCpp: (options: {
+        readonly copyCount?: string | undefined;
+        readonly generateMipmaps?: string | undefined;
+        readonly mipLevelCount?: string | undefined;
+        readonly grabDepth?: string | undefined;
+    }): string =>
+        `bbl::RenderTaskTransmission{${pinnedTransmissionGrabSize(sharedPinnedContext())}u, ` +
+        `${options.copyCount ?? "std::nullopt"}, ` +
+        `${options.generateMipmaps ?? "std::nullopt"}, ` +
+        `${options.mipLevelCount ?? "std::nullopt"}, ` +
+        `${options.grabDepth ?? "std::nullopt"}}`,
+    cpp: (engine: string, task: string, options: string): string =>
+        `bbl::enable_render_task_transmission(${engine}, ${task}, ${options})`,
+} as const satisfies {
+    readonly features: readonly Feature[];
+    readonly multisampledFeature: Feature;
+    readonly [key: string]: unknown;
 };
 
 /**
@@ -1329,13 +1378,16 @@ export function uniformComponentsFromBag(
     value: SpelledField,
     count: number,
 ): string[] {
-    if (count === 1) return [`static_cast<float>(${value.cpp})`];
+    // Each lane converted from the form it is held in (`canvas.width` boxed).
+    const lane = (field: SpelledField): string =>
+        `static_cast<float>(${field.number?.() ?? field.fail("A shader uniform lane is a number.")})`;
+    if (count === 1) return [lane(value)];
     const lanes = value.elements?.();
     if (!lanes || lanes.length !== count)
         return value.fail(
             `A ${count}-lane shader uniform value is spelled from an array literal of its lanes only.`,
         );
-    return lanes.map((lane) => `static_cast<float>(${lane.cpp})`);
+    return lanes.map(lane);
 }
 
 /**
@@ -1624,25 +1676,6 @@ export function retainedMeshFromDataCpp(
     return `bbl::create_retained_mesh_from_data(${engine}, ${name}, ${positions}, ${normals}, ${indices}, ${optional.join(", ")})`;
 }
 
-/**
- * `loadSPZ(scene, url)` and `loadSOG(scene, url)`: generation runs the
- * container's loader over the fetched bytes (`src/splat-packager.ts`), so
- * the call is the registration `loadSplat` performs, through the
- * container's own entry point, at the packaged path the reach prepared.
- */
-function splatContainerLoad(kind: SplatContainer["kind"]): EngineOperation {
-    const container = SPLAT_CONTAINERS.get(kind)!;
-    return {
-        features: ["loader:splat", container.feature, "renderer:scene"],
-        parameters: [handle("scene"), { kind: "prepared" }],
-        required: 2,
-        spell: (_engine, [scene, path]) =>
-            `bbl::${container.entryPoint}(${scene}, ${path})`,
-        result: "splat-mesh",
-        synchronous: true,
-    };
-}
-
 /** A Standard material opt-in generation consumes, reaching `feature`. */
 function standardOptIn(feature: Feature): EngineOperation {
     return {
@@ -1687,6 +1720,20 @@ const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
 });
+
+/** A container loader's call over its scene and the asset path the reach prepared, by its row (`splatContainerByLoader`). */
+function splatContainerLoad(loader: string): EngineOperation {
+    const row = splatContainerByLoader(loader)!;
+    return {
+        features: ["loader:splat", row.feature, "renderer:scene"],
+        parameters: [handle("scene"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [scene, path]) =>
+            `bbl::${row.entryPoint}(${scene}, ${path})`,
+        result: "splat-mesh",
+        synchronous: true,
+    };
+}
 
 /**
  * `createTransformNode`'s numbers after its name, in order, each at its
@@ -1866,6 +1913,99 @@ export function renderTextureFieldCpp(texture: SpelledField): string {
         texture.renderTexture?.() ??
         `bbl::render_target_texture(${texture.cpp})`
     );
+}
+
+/**
+ * A render texture a task publishes, held in a dynamic place (a record's
+ * field): the engine object its reference is, one task's attachment.
+ */
+export function publishedTextureValueCpp(texture: string): string {
+    return `bbl::ir::box_engine(${texture})`;
+}
+
+/**
+ * A render texture slot's value a dynamic place holds: a texture a task
+ * publishes (`publishedTextureValueCpp`), or a render target, its own
+ * facade (`renderTextureFieldCpp`); a TypeError for another value.
+ */
+export function renderTextureValueCpp(value: string): string {
+    return `bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>(${value}, "a render texture", [](bbl::RenderTargetHandle target) { return bbl::render_target_texture(target); })`;
+}
+
+/**
+ * `Mesh.id`, the join key `lightAffectsMesh` reads against a light's
+ * `includedOnlyMeshIds` (src/render/mesh-light-selection.ts): each mesh's
+ * latest id, in the order of its latest write. A program that restricts a
+ * light at run time keeps them here (`meshIdWriteDefinition`,
+ * `includedMeshesDefinition`); the engine reach refuses an id written
+ * after a light's set resolved against it, which the pin's per-frame join
+ * would see.
+ */
+export function meshIdsDefinition(name: string): NativeLines {
+    const table = "std::vector<std::pair<bbl::MeshHandle, std::string>>";
+    return {
+        prototype: `${table}& ${name}();`,
+        lines: [
+            `${table}& ${name}() {`,
+            `    static ${table} ids;`,
+            "    return ids;",
+            "}",
+        ],
+    };
+}
+
+/** `mesh.id = id`: the mesh's entry moves to the end of the ids (`meshIdsDefinition`, `table`). */
+export function meshIdWriteDefinition(
+    name: string,
+    table: string,
+): NativeLines {
+    return {
+        prototype: `void ${name}(bbl::MeshHandle mesh, std::string id);`,
+        lines: [
+            `void ${name}(bbl::MeshHandle mesh, std::string id) {`,
+            `    auto& ids = ${table}();`,
+            "    std::erase_if(ids, [&](const auto& entry) { return entry.first == mesh; });",
+            "    ids.emplace_back(mesh, std::move(id));",
+            "}",
+        ],
+    };
+}
+
+/**
+ * The meshes a light's `includedOnlyMeshIds` set names when it is stored,
+ * in the set's order, each once (`table`). The pin gates on the set being
+ * non-empty, so one naming no mesh lights nothing: the invalid handle,
+ * which no mesh matches, keeps the list non-empty.
+ */
+export function includedMeshesDefinition(
+    name: string,
+    table: string,
+): NativeLines {
+    return {
+        prototype: `std::vector<bbl::MeshHandle> ${name}(const bbl::ir::Value& set);`,
+        lines: [
+            `std::vector<bbl::MeshHandle> ${name}(const bbl::ir::Value& set) {`,
+            "    std::vector<bbl::MeshHandle> meshes;",
+            "    bool named = false;",
+            "    for (const auto& id : bbl::ir::collect(set)) {",
+            "        named = true;",
+            "        const auto* text = id.get_if<std::string>();",
+            "        if (!text) continue;",
+            `        for (const auto& [mesh, carried] : ${table}())`,
+            "            if (carried == *text && std::find(meshes.begin(), meshes.end(), mesh) == meshes.end())",
+            "                meshes.push_back(mesh);",
+            "    }",
+            "    if (named && meshes.empty()) meshes.push_back(bbl::MeshHandle{});",
+            "    return meshes;",
+            "}",
+        ],
+    };
+}
+
+/** A generated native function: its prototype, then its lines. */
+interface NativeLines {
+    readonly prototype: string;
+    readonly lines: readonly string[];
 }
 
 /** A copy task's creation from its options (`decideCopyTask`). */
@@ -2154,10 +2294,65 @@ export const ENGINE_OPERATIONS = operations({
     parseNodeParticleSource: generationStep(1),
     buildNodeParticleSet: generationStep(4, 3),
     buildNodeParticleSetWithBlendModes: generationStep(4, 3),
+    buildNodeParticleSetWithFlowMaps: generationStep(4, 3),
     buildNodeParticleSetWithNoiseTextures: generationStep(4, 3),
+    enableNodeParticleBlendModes: generationStep(1),
     startParticleSystem: generationStep(1),
     stopParticleSystem: generationStep(1),
     animateParticleSystem: generationStep(2),
+    /**
+     * The splat containers' loaders, as `loadSplat`: the cloud's asset the
+     * reach registers and prepares, the native entry point and feature
+     * the container's row names (`SPLAT_CONTAINERS`).
+     */
+    loadSPZ: splatContainerLoad("loadSPZ"),
+    loadSOG: splatContainerLoad("loadSOG"),
+    /**
+     * The text family's static path: generation loads the font and shapes
+     * each default text data (`recordTextData`), which native creates by
+     * its row (`textDataCreationCpp`); a renderable and its attachment the
+     * reach spells whole.
+     */
+    loadFont: generationStep(1),
+    createDefaultTextData: {
+        features: ["text:data"],
+        parameters: Array.from({ length: 5 }, (): EngineArgument => ({
+            kind: "absorbed",
+        })),
+        required: 3,
+        spell: () => "",
+        result: "text-data",
+        synchronous: true,
+    },
+    createTextRenderable: {
+        features: ["text:data", "text:renderable", "renderer:scene"],
+        parameters: [handle("text-data"), { kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        result: "text-renderable",
+        synchronous: true,
+    },
+    addTextRenderableToScene: {
+        features: ["text:data", "text:renderable", "renderer:scene"],
+        parameters: [handle("scene"), handle("text-renderable")],
+        required: 2,
+        spell: (_engine, [scene, renderable]) =>
+            `bbl::add_text_renderable_to_scene(${scene}, ${renderable})`,
+        synchronous: true,
+    },
+
+    /** A set's registration, its request the reach's (`particleRegistrationCpp`). */
+    registerNodeParticleSet: {
+        features: [...PARTICLE_REGISTRATION_FEATURES],
+        parameters: [
+            handle("scene"),
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
     /** A frozen system's billboard, its set and system the reach's (`particleBillboardCpp`). */
     createParticleBillboard: {
         features: ["sprite:billboard", "particle:node"],
@@ -2278,6 +2473,52 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (_engine, [scene]) => scene ?? "",
         result: "frame-graph",
+        synchronous: true,
+    },
+    /**
+     * A render task's own scene-colour grab, its options a bag
+     * (`RENDER_TASK_TRANSMISSION`); the engine reach checks the raw mode
+     * and reaches the multisampled arms a target not proven single-sample
+     * takes.
+     */
+    enableRenderTaskTransmission: {
+        features: RENDER_TASK_TRANSMISSION.features,
+        parameters: [
+            handle("task"),
+            handle("engine"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    const spelled = (
+                        name: string,
+                        form: "number" | "boolean",
+                    ): string | undefined => {
+                        const field = options.field?.(name);
+                        return (
+                            field &&
+                            (field[form]?.() ??
+                                options.fail(
+                                    `Render-task transmission's ${name} is a ${form} here.`,
+                                ))
+                        );
+                    };
+                    return RENDER_TASK_TRANSMISSION.optionsCpp({
+                        copyCount: spelled("copyCount", "number"),
+                        generateMipmaps: spelled("generateMipmaps", "boolean"),
+                        mipLevelCount: spelled("mipLevelCount", "number"),
+                        grabDepth: spelled("grabDepth", "boolean"),
+                    });
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [task, engine, options]) =>
+            RENDER_TASK_TRANSMISSION.cpp(
+                engine ?? "",
+                task ?? "",
+                options ?? RENDER_TASK_TRANSMISSION.optionsCpp({}),
+            ),
+        result: "transmission-grab",
         synchronous: true,
     },
     /**
@@ -3067,9 +3308,6 @@ export const ENGINE_OPERATIONS = operations({
         result: "splat-mesh",
         synchronous: true,
     },
-    // The pin's other two splat entry points, one row per container.
-    loadSPZ: splatContainerLoad("spz"),
-    loadSOG: splatContainerLoad("sog"),
     /**
      * `bakeCurrentTransformIntoVertices(splat)`: the cloud's rows through
      * its world matrix, its TRS reset; reaching it keeps the row buffer.
@@ -3201,6 +3439,52 @@ export const ENGINE_OPERATIONS = operations({
     setPbrIridescence: pbrLayerOperation(
         "bbl::set_pbr_iridescence",
         PBR_LAYER_SETTERS.setPbrIridescence,
+    ),
+    /**
+     * src/material/pbr/set-unlit.ts: the flag, the fragment extension and,
+     * where the call passes one, the linear-RGB tint the fragment
+     * multiplies the base colour by (the pin guards that store). The
+     * setters are emitted into the PBR material factory's own unit, so a
+     * scene that only stamps a loaded material still reaches it.
+     */
+    setPbrUnlit: {
+        features: ["material:pbr"],
+        parameters: [handle("material"), { kind: "color3" }],
+        required: 1,
+        spell: (engine, [material, tint]) =>
+            `bbl::set_pbr_unlit(${engine}, ${material}${tint ? `, ${tint}` : ""})`,
+        synchronous: true,
+    },
+    /**
+     * src/material/pbr/set-alpha-cutoff.ts: stamps `mat._alphaCutOff` and
+     * registers the alpha-test extension (`recordPbrAlphaCutoff`).
+     */
+    setPbrAlphaCutoff: {
+        features: ["material:pbr-alpha-cutoff"],
+        parameters: [
+            handle("material"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [material, cutoff]) =>
+            `bbl::set_pbr_alpha_cutoff(${engine}, ${material}, ${cutoff})`,
+        synchronous: true,
+    },
+    /** Its call is `pbrSubsurfaceCall`'s, which the engine reach prepares. */
+    setPbrSubsurface: {
+        features: [],
+        parameters: [handle("material"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    setPbrSheen: pbrLayerOperation(
+        "bbl::set_pbr_sheen",
+        PBR_LAYER_SETTERS.setPbrSheen,
+    ),
+    setPbrAnisotropy: pbrLayerOperation(
+        "bbl::set_pbr_anisotropy",
+        PBR_LAYER_SETTERS.setPbrAnisotropy,
     ),
     /**
      * The target's spelling (`alphaToCoverageCpp`), which the engine reach
@@ -3878,6 +4162,39 @@ export function scenePbrMaterialIndexOf(
     );
 }
 
+/** `setPbrUnlit`'s tint is written into the material UBO its fragment reads. */
+export const PBR_UNLIT_TINT_REFUSAL =
+    "setPbrUnlit's tint must be a static linear RGB colour: it is written into the material UBO the fragment reads.";
+
+/**
+ * `setPbrAlphaCutoff`'s stamp is read when the scene first builds the
+ * material, so the call composes only ahead of registration, run once in
+ * run order.
+ */
+export const PBR_ALPHA_CUTOFF_ORDER_REFUSAL =
+    "setPbrAlphaCutoff composes the alpha-test arm, so it requires unconditional construction before scene registration.";
+
+/**
+ * Records `setPbrAlphaCutoff` on scene-code PBR material `index`: the
+ * alpha-test extension's `detect` turns a positive cutoff into
+ * PBR_HAS_ALPHA_TEST. The record keeps one authored alpha mode, blend or
+ * mask, so a blended material that also tests its alpha refuses.
+ */
+export function recordPbrAlphaCutoff(
+    manifest: Pick<SceneManifestRecorder, "recordScenePbrAlphaCutoff">,
+    index: number,
+    cutoff: number,
+    fail: (message: string, at: "cutoff" | "call") => never,
+): void {
+    if (!Number.isFinite(cutoff))
+        fail("setPbrAlphaCutoff's cutoff must be a finite number.", "cutoff");
+    if (manifest.recordScenePbrAlphaCutoff(index, cutoff).alphaBlend)
+        fail(
+            "setPbrAlphaCutoff on an alphaBlend material is not supported: the material record holds one authored alpha mode.",
+            "call",
+        );
+}
+
 /**
  * A PBR layer setter (`PBR_LAYER_SETTERS`): the material, then the
  * arguments its options spell (`pbrLayerArguments`), which the engine
@@ -3928,7 +4245,7 @@ export function alphaToCoverageTarget(
  * `alphaToCoverageTarget` answers, a billboard system or a Sprite2D layer.
  */
 export function alphaToCoverageCpp(
-    target: "shader" | "record" | "billboard" | "sprite-layer",
+    target: "shader" | "record" | "billboard" | "sprite-layer" | "text",
     engine: string,
     object: string,
     enabled: string,
@@ -3942,6 +4259,9 @@ export function alphaToCoverageCpp(
             return `bbl::set_billboard_alpha_to_coverage(${engine}, ${object}, ${enabled})`;
         case "sprite-layer":
             return `bbl::set_sprite_2d_alpha_to_coverage(${engine}, ${object}, ${enabled})`;
+        // A text renderable carries its own pipeline state.
+        case "text":
+            return `bbl::set_alpha_to_coverage(${object}, ${enabled})`;
     }
 }
 

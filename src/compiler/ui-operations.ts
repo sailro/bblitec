@@ -90,6 +90,25 @@ export function uiSetDeclaredAttributeCpp(
     return `bbl::ui_set_declared_attribute(${engine}, ${element}, {${tags.join(", ")}}, ${property}, ${attribute}, ${value})`;
 }
 
+/** A canvas element's backing `width` or `height`, a retained UI canvas's (the primary canvas's included). */
+export function uiCanvasSizeCpp(
+    engine: string,
+    element: string,
+    axis: "width" | "height",
+): string {
+    return `bbl::ui_canvas_${axis}(${engine}, ${element})`;
+}
+
+/** `canvas.width = value` or `canvas.height = value` on a retained UI canvas (`uiCanvasSizeCpp`). */
+export function uiCanvasSizeWriteCpp(
+    engine: string,
+    element: string,
+    axis: "width" | "height",
+    value: string,
+): string {
+    return `bbl::ui_canvas_set_${axis}(${engine}, ${element}, ${value})`;
+}
+
 /** `element.textContent = text`: its children replaced by the text. */
 export function uiSetTextCpp(
     engine: string,

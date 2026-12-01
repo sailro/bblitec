@@ -113,6 +113,8 @@ export interface TaskSpellings {
     task(name: string): string;
     /** A boolean property's condition. */
     condition(name: string): string;
+    /** A string property's value at run time, which generation folds to `known` on the path it walks. */
+    string(name: string, known: string): string;
     /** The number `field` of an object property, as a `double`. */
     number(name: string, field: string): string;
     /** A render attachment's sample count property, as the native count (`4u`). */
@@ -542,6 +544,8 @@ export function compilerTaskSpellings(
         },
         task: (name) => context.compileValue(value(name)).cpp,
         condition: (name) => context.compileBoolean(value(name)),
+        // The entry compiler spells each call it folds on its own.
+        string: (_name, known) => stringLiteral(known),
         number: (name, field) =>
             requiredObjectNumber(
                 context,

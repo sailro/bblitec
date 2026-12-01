@@ -1278,6 +1278,8 @@ struct RenderTextureRef {
      */
     std::optional<TextureSamplerState> record_sampler{};
     std::uint64_t record_sampler_object = 0;
+    /** One texture is one reference: a program value held in a dynamic place keeps its identity. */
+    [[nodiscard]] bool operator==(const RenderTextureRef&) const = default;
 };
 
 /** `enableRenderTaskTransmission`'s raw-mode settings, stored on the render task. */

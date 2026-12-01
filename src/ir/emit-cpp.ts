@@ -846,9 +846,25 @@ class ProgramEmitter {
     ): Spelled | undefined {
         const facts = this.engineProgram?.facts;
         const owner = unview(expression.object);
-        if (owner.kind !== "local" || !facts?.surfaceCanvases.has(owner.local))
-            return undefined;
+        if (owner.kind !== "local" || !facts) return undefined;
         const property = canvasSizeAxis(expression.name);
+        // A realm's canvas is a retained UI canvas, which owns its backing
+        // extent; its client box is the engine surface's.
+        if (facts.realmCanvases.has(owner.local)) {
+            if (!property?.client || !facts.engineLocal) return undefined;
+            return {
+                cpp: canvasSizeCpp(
+                    this.hostEngineReference(
+                        facts.engineLocal,
+                        scope,
+                        expression.node,
+                    ),
+                    property,
+                ),
+                held: "number",
+            };
+        }
+        if (!facts.surfaceCanvases.has(owner.local)) return undefined;
         if (!property || !facts.engineLocal)
             return refuseEngine(
                 expression.node,
@@ -1056,18 +1072,29 @@ class ProgramEmitter {
                 handle,
                 renderTexture: () => texture,
             };
-        const spelled = spelledValue();
+        // A render target a dynamic place holds (a record's field) may be a
+        // texture a task publishes: a texture slot takes either, from the
+        // value as it is held (`heldTexture`).
+        const spelled =
+            handle === "render-target"
+                ? this.unconverted(expression, scope)
+                : spelledValue();
         const cpp = this.convert(
             spelled.cpp,
             spelled.held,
             `handle:${handle}`,
             expression.node,
         );
+        const held =
+            spelled.held === "value" && handle === "render-target"
+                ? this.engine(expression.node, scope).heldTexture(spelled.cpp)
+                : undefined;
         // An engine value is a `bbl::StoredEngine`; an operation takes the engine.
         return {
             cpp: handle === "engine" ? `(*${cpp})` : cpp,
             expression,
             handle,
+            ...(held === undefined ? {} : { renderTexture: () => held }),
         };
     }
 
@@ -1217,6 +1244,50 @@ class ProgramEmitter {
             value.node,
             value.operator,
         );
+    }
+
+    /**
+     * `object.name = <engine object>` whose value is read
+     * (`const camera = (scene.camera = createArcRotateCamera(...))`): the
+     * value bound once, stored through the engine spelling, and yielded;
+     * undefined for another assignment.
+     */
+    private engineHandleStore(
+        expression: IrExpression & { kind: "assign" },
+        kind: Held,
+        scope: Scope,
+    ): Spelled | undefined {
+        const target = expression.target;
+        if (
+            expression.operator !== undefined ||
+            target.kind !== "property" ||
+            !this.engineTypeOf(target.object)
+        )
+            return undefined;
+        const node = expression.node;
+        if (hasEffects(target.object, this.accessorsDefined))
+            refuseEngine(
+                node,
+                "A store on an engine object whose receiver runs code, read as a value, is not spelled yet.",
+            );
+        const value = this.engineOperand(expression.value, scope);
+        if (!value.handle)
+            refuseEngine(
+                node,
+                "A store on an engine object read as a value is spelled only for an engine object value.",
+            );
+        const stored = this.temporary();
+        const write = this.engine(node, scope).write(
+            this.engineOperand(target.object, scope),
+            target.name,
+            { ...value, cpp: stored },
+            node,
+            undefined,
+        );
+        return {
+            cpp: `[&]() { auto ${stored} = ${value.cpp}; ${write} return ${this.convert(stored, `handle:${value.handle}`, kind, node)}; }()`,
+            held: kind,
+        };
     }
 
     /** `object.<vector>.<component>` read on a handle-held object, held as storage holds it; undefined for another read. */
@@ -3186,6 +3257,8 @@ class ProgramEmitter {
     ): Spelled {
         const node = expression.node;
         const operator = expression.operator;
+        const handleStore = this.engineHandleStore(expression, kind, scope);
+        if (handleStore) return handleStore;
         const place = this.place(expression.target, scope, node);
         const store = (value: Spelled): string =>
             `${place.write(this.convert(value.cpp, value.held, place.held, node))} return ${this.convert(value.cpp, value.held, kind, node)};`;
