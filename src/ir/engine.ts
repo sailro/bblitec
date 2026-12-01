@@ -571,7 +571,8 @@ function primitiveElements(local: IrLocal, seen = new Set<IrLocal>()): boolean {
 
 /**
  * A primitive a read-only literal holds (`literalOf`): an array's
- * `length`, an object's field; undefined for a field that holds an
+ * `length`, an object's field, undefined for a field it lacks that no
+ * object has (`Object.prototype`'s); unknown for a field that holds an
  * object, which the literal does not keep from change.
  */
 function literalProperty(
@@ -586,7 +587,9 @@ function literalProperty(
     const index = literal.layout.fields.findIndex(
         (field) => field.name === name,
     );
-    const field = index < 0 ? undefined : literal.fields[index];
+    if (index < 0)
+        return name in Object.prototype ? UNKNOWN_AT_GENERATION : undefined;
+    const field = literal.fields[index];
     const value = field ? generationValue(field) : UNKNOWN_AT_GENERATION;
     return typeof value === "object" && value !== null
         ? UNKNOWN_AT_GENERATION

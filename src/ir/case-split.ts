@@ -138,10 +138,12 @@ export function selectsPerCallSite(expression: IrExpression): boolean {
 /**
  * A function making a material at run time that it returns, called at
  * several sites, where an engine call outside it takes one call's result
- * as its material (a setter): the entry compiler inlines each call, so
- * each result is a material of its own, which the setter stamps alone. The
- * function takes its call site's index as a parameter of its own, and each
- * creation it returns becomes one per site, selected by that index.
+ * as its material (a setter), or a setter in it takes the material with
+ * what each call passes (a prepared argument reading its parameters): the
+ * entry compiler inlines each call, so each result is a material of its
+ * own, which a setter stamps alone. The function takes its call site's
+ * index as a parameter of its own, and each creation it returns, and each
+ * setter in it taking one, becomes one per site, selected by that index.
  */
 function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
     const sites = new Map([
@@ -163,7 +165,6 @@ function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
             fn.generator ||
             calls.length < 2 ||
             calls.length > MAX_ARMS ||
-            !calls.some((call) => taken.has(call)) ||
             fn.parameters.some((each) => each.rest || each.initializer) ||
             calls.some(
                 (call) =>
@@ -175,6 +176,12 @@ function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
             continue;
         const creations = returnedCreations(fn);
         if (creations.length === 0) continue;
+        const setters = materialSetters(fn, creations);
+        if (
+            !calls.some((call) => taken.has(call)) &&
+            !setters.some((setter) => readsParameters(setter, fn))
+        )
+            continue;
         const number = checker.getNumberType();
         const site: IrLocal = {
             id: next++,
@@ -234,7 +241,8 @@ function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
             });
         fn.parameters.push({ local: site, rest: false });
         rewriteFunction(fn, (expression) => {
-            if (!creations.includes(expression)) return undefined;
+            if (!creations.includes(expression) && !setters.includes(expression))
+                return undefined;
             const selected = selection(
                 expression,
                 arms,
@@ -284,6 +292,62 @@ function takenAsMaterial(program: IrProgram): Set<IrExpression> {
             return call?.kind === "call" ? [call] : [];
         }),
     );
+}
+
+/** The engine calls of a function taking one of `creations` as their material (a setter's first argument), directly or through a local declared with it. */
+function materialSetters(
+    fn: IrFunction,
+    creations: readonly IrExpression[],
+): IrExpression[] {
+    const declaredWith = new Map<IrLocal, IrExpression>();
+    const setters: IrExpression[] = [];
+    walker(
+        (expression) => {
+            const first = engineOperation(engineCallName(expression) ?? "")
+                ?.parameters[0];
+            const argument =
+                expression.kind === "call" ? expression.arguments[0] : undefined;
+            if (
+                first?.kind !== "handle" ||
+                first.handle !== "material" ||
+                !argument ||
+                argument.spread
+            )
+                return;
+            const material = unview(argument.value);
+            const created =
+                material.kind === "local"
+                    ? declaredWith.get(material.local)
+                    : material;
+            if (created && creations.includes(created)) setters.push(expression);
+        },
+        (statement) => {
+            if (
+                statement.kind === "declare" &&
+                statement.initializer &&
+                !statement.local.reassigned
+            )
+                declaredWith.set(statement.local, unview(statement.initializer));
+        },
+    ).block(fn.body);
+    return setters;
+}
+
+/** Whether an engine call's prepared arguments read a parameter of `fn`: what each call passes. */
+function readsParameters(call: IrExpression, fn: IrFunction): boolean {
+    if (call.kind !== "call") return false;
+    const parameters = new Set(fn.parameters.map((each) => each.local));
+    const prepared = preparedIndices(engineCallName(call) ?? "");
+    let reads = false;
+    for (const index of prepared) {
+        const argument = call.arguments[index];
+        if (argument)
+            walker((expression) => {
+                if (expression.kind === "local" && parameters.has(expression.local))
+                    reads = true;
+            }).expression(argument.value);
+    }
+    return reads;
 }
 
 /** The creations of a material at run time a function returns, directly or through a local of its own never reassigned. */
