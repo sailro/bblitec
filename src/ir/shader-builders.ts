@@ -23,7 +23,10 @@ import {
     type ShaderSourceRun,
 } from "../compiler/shader-source-builder.js";
 import { CompilerSymbols } from "../compiler/symbols.js";
-import { variableKind, type SupportedFunction } from "../compiler/syntax.js";
+import {
+    variableKind,
+    type SupportedFunction,
+} from "../compiler/syntax.js";
 import { valueKindOf } from "../compiler/type-facts.js";
 import type { ShaderStage } from "../shader-ir.js";
 import {
@@ -52,6 +55,7 @@ const STAGE_SOURCES: readonly (readonly [ShaderStage, string])[] = [
     ["vertex", "vertexSource"],
     ["fragment", "fragmentSource"],
 ];
+
 
 /** The lifted uniform each value a lifted stage's creation writes is, by the value (`liftShaderSourceBuilders`). */
 const liftedUniforms = new WeakMap<IrExpression, string>();
@@ -232,10 +236,7 @@ export function shaderSourceValue(
     const key = JSON.stringify(args);
     let runs = builderRuns.get(builder.declaration);
     if (!runs)
-        builderRuns.set(
-            builder.declaration,
-            (runs = new Map<string, string>()),
-        );
+        builderRuns.set(builder.declaration, (runs = new Map<string, string>()));
     let text = runs.get(key);
     if (text === undefined) {
         text = builtText(

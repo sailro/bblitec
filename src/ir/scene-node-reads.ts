@@ -33,9 +33,7 @@ const MUTATING_ARRAY_METHODS: readonly string[] = [
  */
 function childrenOwner(value: IrExpression): IrExpression | undefined {
     const read = unview(value);
-    return read.kind === "property" &&
-        read.name === "children" &&
-        !read.optional
+    return read.kind === "property" && read.name === "children" && !read.optional
         ? unview(read.object)
         : undefined;
 }

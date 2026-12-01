@@ -26,7 +26,10 @@ export function helperDataValue(
         return `bbl::ir::nullable_tuple(${data.cpp})`;
     if (type.inner.kind === "handle")
         return `bbl::ir::nullable_engine(${data.cpp})`;
-    if (type.inner.kind === "vector" && type.inner.element.kind === "number")
+    if (
+        type.inner.kind === "vector" &&
+        type.inner.element.kind === "number"
+    )
         return `bbl::ir::optional_number_array(${data.cpp})`;
     return undefined;
 }

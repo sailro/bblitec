@@ -138,7 +138,8 @@ export function materialPluginFold(
         compileValue: (expression) => refuse(expression, UNFOLDED),
         withRecordScopes: (_owner, _work, method) =>
             refuse(method ?? store, UNFOLDED),
-        compileStoredDataFunction: (expression) => refuse(expression, UNFOLDED),
+        compileStoredDataFunction: (expression) =>
+            refuse(expression, UNFOLDED),
         dataValue: () => refuse(store, UNFOLDED),
         runGenerationFunction: (declaration, args, label) =>
             executeApplicationFunction(
@@ -155,7 +156,8 @@ export function materialPluginFold(
                     : refuse(parameters[0]!.name, UNFOLDED),
         },
         dataLowerer: {
-            fixedTupleElement: (_value, _index, node) => refuse(node, UNFOLDED),
+            fixedTupleElement: (_value, _index, node) =>
+                refuse(node, UNFOLDED),
         },
     };
 }

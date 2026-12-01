@@ -214,8 +214,7 @@ function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
                 const at = index.get(expression);
                 if (at === undefined || expression.kind !== "call")
                     return undefined;
-                const omitted =
-                    fn.parameters.length - expression.arguments.length;
+                const omitted = fn.parameters.length - expression.arguments.length;
                 return {
                     ...expression,
                     arguments: [
@@ -243,10 +242,7 @@ function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
             });
         fn.parameters.push({ local: site, rest: false });
         rewriteFunction(fn, (expression) => {
-            if (
-                !creations.includes(expression) &&
-                !setters.includes(expression)
-            )
+            if (!creations.includes(expression) && !setters.includes(expression))
                 return undefined;
             const selected = selection(
                 expression,
@@ -270,9 +266,7 @@ function takenAsMaterial(program: IrProgram): Set<IrExpression> {
                 const name = engineCallName(expression);
                 const first = engineOperation(name ?? "")?.parameters[0];
                 const argument =
-                    expression.kind === "call"
-                        ? expression.arguments[0]
-                        : undefined;
+                    expression.kind === "call" ? expression.arguments[0] : undefined;
                 if (
                     first?.kind === "handle" &&
                     first.handle === "material" &&
@@ -287,10 +281,7 @@ function takenAsMaterial(program: IrProgram): Set<IrExpression> {
                     statement.initializer &&
                     !statement.local.reassigned
                 )
-                    declaredWith.set(
-                        statement.local,
-                        unview(statement.initializer),
-                    );
+                    declaredWith.set(statement.local, unview(statement.initializer));
             },
         ).block(fn.body);
     return new Set(
@@ -316,9 +307,7 @@ function materialSetters(
             const first = engineOperation(engineCallName(expression) ?? "")
                 ?.parameters[0];
             const argument =
-                expression.kind === "call"
-                    ? expression.arguments[0]
-                    : undefined;
+                expression.kind === "call" ? expression.arguments[0] : undefined;
             if (
                 first?.kind !== "handle" ||
                 first.handle !== "material" ||
@@ -331,8 +320,7 @@ function materialSetters(
                 material.kind === "local"
                     ? declaredWith.get(material.local)
                     : material;
-            if (created && creations.includes(created))
-                setters.push(expression);
+            if (created && creations.includes(created)) setters.push(expression);
         },
         (statement) => {
             if (
@@ -340,10 +328,7 @@ function materialSetters(
                 statement.initializer &&
                 !statement.local.reassigned
             )
-                declaredWith.set(
-                    statement.local,
-                    unview(statement.initializer),
-                );
+                declaredWith.set(statement.local, unview(statement.initializer));
         },
     ).block(fn.body);
     return setters;
@@ -359,10 +344,7 @@ function readsParameters(call: IrExpression, fn: IrFunction): boolean {
         const argument = call.arguments[index];
         if (argument)
             walker((expression) => {
-                if (
-                    expression.kind === "local" &&
-                    parameters.has(expression.local)
-                )
+                if (expression.kind === "local" && parameters.has(expression.local))
                     reads = true;
             }).expression(argument.value);
     }
@@ -381,10 +363,7 @@ function returnedCreations(fn: IrFunction): IrExpression[] {
                 statement.initializer &&
                 !statement.local.reassigned
             )
-                declaredWith.set(
-                    statement.local,
-                    unview(statement.initializer),
-                );
+                declaredWith.set(statement.local, unview(statement.initializer));
             if (statement.kind === "return" && statement.value)
                 returned.push(unview(statement.value));
         },
@@ -457,8 +436,7 @@ function splitCreation(
     const [argument] = call.arguments;
     if (!argument || argument.spread) return undefined;
     const options = unview(argument.value);
-    if (options.kind !== "object" || composedKnown(options, checker))
-        return undefined;
+    if (options.kind !== "object" || composedKnown(options, checker)) return undefined;
     const selectors = parameterSelectors(fn, checker);
     const arms = outcomeCombinations(selectors);
     if (arms.length < 2 || arms.length > MAX_ARMS) return undefined;
@@ -1181,12 +1159,7 @@ function residualOptions(
         const known = generationValue(part);
         fields.push(
             isPrimitive(known) && part.kind !== "constant"
-                ? {
-                      node: part.node,
-                      type: part.type,
-                      kind: "constant",
-                      value: known,
-                  }
+                ? { node: part.node, type: part.type, kind: "constant", value: known }
                 : part,
         );
     }

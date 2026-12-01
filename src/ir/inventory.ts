@@ -107,10 +107,7 @@ export interface RefusedEntry {
         readonly group: RefusalGroup;
     };
     /** Each module the entry runs and its lines; absent where the frontend stopped before it knew them. */
-    readonly modules?: readonly {
-        readonly file: string;
-        readonly lines: number;
-    }[];
+    readonly modules?: readonly { readonly file: string; readonly lines: number }[];
 }
 
 export interface InventoryReport {
@@ -168,8 +165,7 @@ export class RefusalInventory {
             refusals: refusals.map((record, index) => {
                 indices.set(record, index);
                 const { refusal, unit } = record;
-                const cause =
-                    refusal.cascadeOf && indices.get(refusal.cascadeOf);
+                const cause = refusal.cascadeOf && indices.get(refusal.cascadeOf);
                 return {
                     site: this.site(refusal),
                     construct: refusal.construct,
@@ -245,9 +241,7 @@ export class RefusalInventory {
             entry,
             lines: lines(
                 modules &&
-                    new Map(
-                        modules.map((module) => [module.file, module.lines]),
-                    ),
+                    new Map(modules.map((module) => [module.file, module.lines])),
                 entrySkipped,
             ),
             modules: (modules ?? []).map((module) => ({
