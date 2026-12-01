@@ -11,6 +11,7 @@ import {
 import { SCENE_NODE_TRANSFORMS } from "../scene-node-transform-descriptor.js";
 import { recordAt } from "../compiler/record-access.js";
 import { sameSource } from "../compiler/syntax.js";
+import { pinnedRootScaling } from "./gltf/shared.js";
 
 /**
  * Public synthetic-root TRS: the outer transform of the loader's flattened,
@@ -24,6 +25,10 @@ export function assetRootTransformSource(
     lightChildren = false,
 ): string {
     const scalar = (cpp: string): PinnedBinding => ({ cpp, type: "scalar" });
+    // The glTF root the build folds, which a root edit starts as.
+    const rootScaling = pinnedRootScaling(
+        context.sourceFile("src/loader-gltf/gltf-parser.ts"),
+    );
     let observables = "";
     for (const descriptor of SCENE_NODE_TRANSFORMS.filter(
         (d) => d.nativeField !== "rotation",
@@ -122,9 +127,9 @@ void publish_asset_root_transform(Engine& engine, const AssetRecord& root) {${
         auto& record = ${recordAt("engine.meshes", "mesh")};
         record.outer_position = root.root_position;
         record.outer_rotation = root.root_rotation;
-        // Native imported worlds already contain the initial root (-1,1,1).
+        // Native imported worlds already contain the initial root (${rootScaling.join(",")}).
         // The outer transform replaces that root: newRoot * inverse(initialRoot).
-        record.outer_scaling = {-root.root_scaling.x, root.root_scaling.y, root.root_scaling.z};
+        record.outer_scaling = {${(["x", "y", "z"] as const).map((lane, index) => `${rootScaling[index] === -1 ? "-" : ""}root.root_scaling.${lane}`).join(", ")}};
         record.outer_rotation_quaternion = root.root_rotation_quaternion;
         record.outer_has_rotation_quaternion = true;
         mark_mesh_dirty(engine, mesh);

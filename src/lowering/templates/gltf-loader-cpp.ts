@@ -93,6 +93,8 @@ interface GltfLoaderLoweredSegments {
      * hierarchy root.
      */
     rootedWorld: string;
+    /** The record's root edit set to the pin's root where it is not the record's default (`pinnedRootScaling`). */
+    rootEditStart: string;
     /**
      * The glTF `camera` node property (`_camera` feature), lowered from
      * `src/loader-gltf/gltf-feature-camera.ts#applyAsset`: the fold that
@@ -418,7 +420,7 @@ ${
 }    const auto parents = build_gltf_parents(document);
     validate_gltf_parents(parents);
 
-    AssetRecord asset;
+    AssetRecord asset;${lowered.rootEditStart}
     js::Callback<void(Scene&)> ibl_scene_setup;${gaussianSplats ? "\n    js::Callback<void(Scene&)> gaussian_splat_setup;" : ""}${interactivity ? "\n    js::Callback<void(Scene&)> interactivity_scene_setup;" : ""}${
         interactivity || animationPointer
             ? `

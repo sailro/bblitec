@@ -9,7 +9,7 @@ import type { LoweringServices } from "../lowering-services.js";
 // and the answers are expected to match the browser reference.
 import ts from "typescript";
 import { argumentAt } from "../syntax.js";
-import { handleCppType, isTypedArrayType } from "../data-types.js";
+import { isTypedArrayType } from "../data-types.js";
 import type { Value } from "../types.js";
 import type { NativeCaptureBinding } from "../closure-captures.js";
 import type { IntrinsicCallContext } from "./context.js";
@@ -20,10 +20,23 @@ import {
     type PositiveIntegerContext,
 } from "../option-helpers.js";
 import { pinnedAgentParamDefaults } from "../../lowering/navigation-lowerer.js";
+import { NAV_MESH_BUILD_PARAM_FIELDS } from "../../lowering/navigation-build-plan.js";
 import {
-    NAV_MESH_ARM_REFUSALS,
-    NAV_MESH_BUILD_PARAM_FIELDS,
-} from "../../lowering/navigation-build-plan.js";
+    AGENT_FLOAT_PARAMS,
+    AGENT_PARAM_REFUSAL,
+    AGENT_REACH_RADIUS_REFUSAL,
+    agentParamNames,
+    agentParamRequiredRefusal,
+    agentByteParamCpp,
+    agentFloatParamCpp,
+    NAVIGATION_CPP,
+    NAVIGATION_CROWD_FEATURE,
+    NAVIGATION_FEATURE,
+    NAV_MESH_PARAM_NAMES,
+    NAV_MESH_PARAM_REFUSAL,
+    NAV_MESH_WINDING_REFUSAL,
+    navMeshBuildArm,
+} from "../../navigation-shapes.js";
 import {
     emitPresentOption,
     emitScalarOption,
@@ -58,20 +71,6 @@ export interface NavigationIntrinsicContext
             | "vec3FromRecord"
             | "castNumber"
         > {}
-
-/**
- * The build parameters a reached `createNavMesh` may name: the numbers
- * the generated build plan reads (`NAV_MESH_BUILD_PARAM_FIELDS`), then the
- * rest. `keepIntermediates` is accepted and discarded — it only decides
- * whether the wrapper frees Recast intermediates, which the native build
- * frees unconditionally; nothing reached reads them.
- */
-const NAV_MESH_PARAM_NAMES = [
-    ...NAV_MESH_BUILD_PARAM_FIELDS.keys(),
-    "keepIntermediates",
-    "doNotReverseIndices",
-    "offMeshConnections",
-];
 
 /**
  * `offMeshConnections`, packed the way the wrapper's own
@@ -230,8 +229,8 @@ export function compileNavigationIntrinsic(
                 if (!member || member.value?.kind === "json-null") return 0;
                 return member.value?.staticNumber;
             };
-            context.reachFeature("navigation:recast", call);
-            navMeshBuildArm(
+            context.reachFeature(NAVIGATION_FEATURE, call);
+            reachNavMeshBuildArm(
                 context,
                 call,
                 {
@@ -366,10 +365,10 @@ export function compileNavigationIntrinsic(
             if (call.arguments[0]) {
                 context.expectObjectLiteral(call.arguments[0]);
             }
-            context.reachFeature("navigation:recast", call);
+            context.reachFeature(NAVIGATION_FEATURE, call);
             return {
                 kind: "navigation",
-                cpp: "bbl::upstream::create_navigation_plugin()",
+                cpp: NAVIGATION_CPP.plugin(),
             };
         }
 
@@ -405,7 +404,7 @@ export function compileNavigationIntrinsic(
                 options,
                 "offMeshConnections",
             );
-            navMeshBuildArm(
+            reachNavMeshBuildArm(
                 context,
                 call,
                 {
@@ -429,13 +428,12 @@ export function compileNavigationIntrinsic(
             );
             return {
                 kind: "void",
-                cpp:
-                    `bbl::upstream::create_nav_mesh(${engine}, ` +
-                    `${plugin.cpp}, ` +
-                    `std::vector<${handleCppType("mesh")}>{${meshes
-                        .map((mesh) => mesh.cpp)
-                        .join(", ")}}, ` +
-                    `${parameters})`,
+                cpp: NAVIGATION_CPP.navMesh(
+                    engine,
+                    plugin.cpp,
+                    meshes.map((mesh) => mesh.cpp),
+                    parameters,
+                ),
             };
         }
 
@@ -456,10 +454,13 @@ export function compileNavigationIntrinsic(
             const third = context.compileNumber(argumentAt(call, 3), "double");
             return {
                 kind: "navigation-obstacle",
-                cpp:
-                    `bbl::upstream::add_${box ? "box" : "cylinder"}` +
-                    `_obstacle(${plugin.cpp}, ${position}, ` +
-                    `${second}, ${third})`,
+                cpp: NAVIGATION_CPP.addObstacle(
+                    box ? "box" : "cylinder",
+                    plugin.cpp,
+                    position,
+                    second,
+                    third,
+                ),
             };
         }
 
@@ -475,9 +476,7 @@ export function compileNavigationIntrinsic(
             );
             return {
                 kind: "void",
-                cpp:
-                    `bbl::upstream::remove_obstacle(` +
-                    `${plugin.cpp}, ${obstacle.cpp})`,
+                cpp: NAVIGATION_CPP.removeObstacle(plugin.cpp, obstacle.cpp),
             };
         }
 
@@ -492,9 +491,7 @@ export function compileNavigationIntrinsic(
             context.expectKind(plugin, "navigation", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp:
-                    `bbl::upstream::update_nav_mesh_obstacles(` +
-                    `${plugin.cpp})`,
+                cpp: NAVIGATION_CPP.updateObstacles(plugin.cpp),
             };
         }
 
@@ -509,7 +506,7 @@ export function compileNavigationIntrinsic(
                 kind: "declaration",
                 type: "const std::vector<bbl::Vec3d>",
                 name: path,
-                initializer: `bbl::upstream::nav_compute_path(${plugin.cpp}, ${start}, ${end})`,
+                initializer: NAVIGATION_CPP.computePath(plugin.cpp, start, end),
             });
             // The element struct is the scene's own `Vec3`, so its fields
             // are filled by name rather than by position -- the pinned
@@ -533,9 +530,7 @@ export function compileNavigationIntrinsic(
             );
             return {
                 kind: "void",
-                cpp:
-                    `bbl::upstream::agent_goto(` +
-                    `${crowd.cpp}, ${index}, ${destination})`,
+                cpp: NAVIGATION_CPP.agentGoto(crowd.cpp, index, destination),
             };
         }
 
@@ -546,9 +541,7 @@ export function compileNavigationIntrinsic(
             const delta = context.compileNumber(argumentAt(call, 1), "double");
             return {
                 kind: "void",
-                cpp:
-                    `bbl::upstream::update_nav_crowd(` +
-                    `${crowd.cpp}, ${delta})`,
+                cpp: NAVIGATION_CPP.updateCrowd(crowd.cpp, delta),
             };
         }
 
@@ -561,7 +554,7 @@ export function compileNavigationIntrinsic(
                 kind: "declaration",
                 type: "const bbl::pal::NavDebugGeometry",
                 name: temporary,
-                initializer: `bbl::upstream::create_debug_nav_mesh_geometry(${plugin.cpp})`,
+                initializer: NAVIGATION_CPP.debugGeometry(plugin.cpp),
             });
             return {
                 kind: "record",
@@ -601,7 +594,7 @@ export function compileNavigationIntrinsic(
                 kind: "declaration",
                 type: "const bbl::upstream::NavRaycastResult",
                 name: temporary,
-                initializer: `bbl::upstream::nav_raycast(${plugin.cpp}, ${start}, ${end})`,
+                initializer: NAVIGATION_CPP.raycast(plugin.cpp, start, end),
             });
             const owner = context.registerNativeBinding(temporary);
             // `hitPoint` is present exactly when `hit` is true upstream;
@@ -635,12 +628,12 @@ export function compileNavigationIntrinsic(
             return navVec3Record(
                 context,
                 "nav_closest",
-                `bbl::upstream::nav_closest_point(${plugin.cpp}, ${position})`,
+                NAVIGATION_CPP.closestPoint(plugin.cpp, position),
             );
         }
 
         case "createNavCrowd": {
-            context.reachFeature("navigation:crowd", call);
+            context.reachFeature(NAVIGATION_CROWD_FEATURE, call);
             context.expectArgumentCount(call, 3, 3);
             const plugin = context.compileValue(argumentAt(call, 0));
             context.expectKind(plugin, "navigation", argumentAt(call, 0));
@@ -657,7 +650,11 @@ export function compileNavigationIntrinsic(
                 kind: "declaration",
                 type: "bbl::pal::NavCrowdHandle",
                 name: crowd,
-                initializer: `bbl::upstream::create_nav_crowd(${plugin.cpp}, ${maxAgents}, ${maxAgentRadius})`,
+                initializer: NAVIGATION_CPP.crowd(
+                    plugin.cpp,
+                    maxAgents,
+                    maxAgentRadius,
+                ),
             });
             context.registerNativeTemporary(crowd);
             return { kind: "navigation-crowd", cpp: crowd };
@@ -673,18 +670,14 @@ export function compileNavigationIntrinsic(
                 context,
                 options,
                 agentParamNames(),
-                "Reached crowd agents name the pinned dtCrowdAgentParams fields.",
+                AGENT_PARAM_REFUSAL,
             );
             // `reachRadius` is the one `AgentParameters` field the pinned
             // `addAgent` never forwards, so upstream drops it silently.
             // Refusing by name says so rather than compiling a scene
             // whose author expects it to reach the agent.
             if (context.objectProperty(options, "reachRadius")) {
-                context.fail(
-                    argumentAt(call, 2),
-                    "addAgent's reachRadius is declared but never " +
-                        "forwarded to the crowd by the pinned module.",
-                );
+                context.fail(argumentAt(call, 2), AGENT_REACH_RADIUS_REFUSAL);
             }
             const parameters = context.allocateTemporaryCppName("agent_params");
             context.emit({
@@ -699,15 +692,16 @@ export function compileNavigationIntrinsic(
                 if (!value) {
                     context.fail(
                         argumentAt(call, 2),
-                        `addAgent requires '${name}'; the pinned ` +
-                            "parameters carry no default for it.",
+                        agentParamRequiredRefusal(name),
                     );
                 }
                 context.emit({
                     kind: "expression",
-                    code:
-                        `${parameters}.${field} = static_cast<float>(` +
-                        `${context.compileNumber(value, "double")});`,
+                    code: agentFloatParamCpp(
+                        parameters,
+                        field,
+                        context.compileNumber(value, "double"),
+                    ),
                 });
             }
             // The pin's own `?? N` defaults, resolved here so the
@@ -720,16 +714,12 @@ export function compileNavigationIntrinsic(
                     : String(fallback);
                 context.emit({
                     kind: "expression",
-                    code:
-                        `${parameters}.${field} = ` +
-                        `static_cast<unsigned char>(${resolved});`,
+                    code: agentByteParamCpp(parameters, field, resolved),
                 });
             }
             return {
                 kind: "number",
-                cpp:
-                    `bbl::upstream::add_agent(${crowd.cpp}, ` +
-                    `${position}, ${parameters})`,
+                cpp: NAVIGATION_CPP.addAgent(crowd.cpp, position, parameters),
             };
         }
 
@@ -741,7 +731,7 @@ export function compileNavigationIntrinsic(
             return navVec3Record(
                 context,
                 "agent_pos",
-                `bbl::upstream::get_agent_position(${crowd.cpp}, ${index})`,
+                NAVIGATION_CPP.agentPosition(crowd.cpp, index),
             );
         }
 
@@ -906,30 +896,6 @@ function emitNavMeshSources(
 }
 
 /**
- * The `AgentParameters` fields the pinned `addAgent` forwards and the
- * caller must supply. The three it defaults with `?? N` are read off it
- * (`pinnedAgentParamDefaults`); `reachRadius` is declared upstream and
- * forwarded nowhere, so it is refused at the call site instead.
- */
-const AGENT_FLOAT_PARAMS: readonly (readonly [string, string])[] = [
-    ["radius", "radius"],
-    ["height", "height"],
-    ["maxAcceleration", "max_acceleration"],
-    ["maxSpeed", "max_speed"],
-    ["collisionQueryRange", "collision_query_range"],
-    ["pathOptimizationRange", "path_optimization_range"],
-    ["separationWeight", "separation_weight"],
-];
-
-function agentParamNames(): string[] {
-    return [
-        ...AGENT_FLOAT_PARAMS.map(([name]) => name),
-        ...pinnedAgentParamDefaults().map(([name]) => name),
-        "reachRadius",
-    ];
-}
-
-/**
  * The three lanes of a native vector, as a record the scene reads at run
  * time. Every navigation query answers in one, whether the vector is the
  * whole result or a member of it.
@@ -973,15 +939,10 @@ function validateNavMeshParams(
         context,
         options,
         NAV_MESH_PARAM_NAMES,
-        "Reached navmesh builds support the solo and tile-cache Recast " +
-            "config keys.",
+        NAV_MESH_PARAM_REFUSAL,
     );
     if (context.objectProperty(options, "doNotReverseIndices")) {
-        context.fail(
-            options,
-            "createNavMesh's doNotReverseIndices is not lowered; the " +
-                "reached merge carries the pin's reversed winding.",
-        );
+        context.fail(options, NAV_MESH_WINDING_REFUSAL);
     }
 }
 
@@ -1008,51 +969,14 @@ function buildGate(
     return value === undefined ? 0 : staticNumberValue(context, value);
 }
 
-/**
- * The arm the pin's `_createNavMeshFromMerged` dispatches a build to, on
- * `maxObstacles` first and `tileSize` second, reached as the features that
- * carry it to the emitted dispatch, the PAL half compiled and the library
- * linked:
- *
- *   obstacles  tiles      arm
- *   0          0          solo
- *   0          > 0        tiled -- not lowered, refused
- *   > 0        > 0        tile cache
- *   > 0        absent     tile cache at the pin's own `?? 32`
- *   > 0        0          a cache of zero-cell tiles, refused
- *
- * A gate only the run time knows leaves the arm to it: both arms are
- * emitted behind the pin's own test, which throws the refusals there.
- * `connections` answers whether the build may hand non-empty off-mesh
- * connections, which the tile-cache arm's mesh process is not lowered for;
- * only that arm asks.
- */
-function navMeshBuildArm(
+/** Reaches the build arm a navmesh build takes (`navMeshBuildArm`), or refuses it at the option it names. */
+function reachNavMeshBuildArm(
     context: NavigationIntrinsicContext,
     call: ts.CallExpression,
-    gates: {
-        readonly obstacles: number | undefined;
-        readonly tiles: number | undefined;
-        readonly tileSize: boolean;
-        readonly connections: () => boolean;
-    },
+    gates: Parameters<typeof navMeshBuildArm>[0],
     site: (property: "tileSize" | "offMeshConnections") => ts.Node,
 ): void {
-    const { obstacles, tiles } = gates;
-    if (obstacles === undefined || tiles === undefined) {
-        context.reachFeature("navigation:tile-cache", call);
-        context.reachFeature("navigation:arm-dispatch", call);
-        return;
-    }
-    if (obstacles <= 0 && tiles > 0)
-        context.fail(site("tileSize"), NAV_MESH_ARM_REFUSALS.tiled);
-    if (obstacles <= 0) return;
-    if (gates.tileSize && tiles === 0)
-        context.fail(site("tileSize"), NAV_MESH_ARM_REFUSALS.zeroTiles);
-    if (gates.connections())
-        context.fail(
-            site("offMeshConnections"),
-            NAV_MESH_ARM_REFUSALS.connections,
-        );
-    context.reachFeature("navigation:tile-cache", call);
+    const arm = navMeshBuildArm(gates);
+    if ("refusal" in arm) context.fail(site(arm.at), arm.refusal);
+    for (const feature of arm.features) context.reachFeature(feature, call);
 }

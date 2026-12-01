@@ -4,6 +4,7 @@ import { argumentAt } from "./syntax.js";
 import { renderClosure } from "./closure-captures.js";
 import type { Value } from "./types.js";
 import type { GizmoIntrinsicContext } from "./intrinsics/gizmo.js";
+import { canvasPointerDispatcherCpp } from "../gizmo-shapes.js";
 
 // Structural canvas aliases share their property table. The generated state
 // belongs to that runtime object, not to a source spelling or to the engine's
@@ -26,7 +27,7 @@ export function pointerDispatcherCpp(
             "Pointer drag requires a canvas or a structural canvas event proxy.",
         );
     }
-    return `${context.requireDefaultEngine(site)}.canvas_pointer_dispatcher.lock()`;
+    return canvasPointerDispatcherCpp(context.requireDefaultEngine(site));
 }
 
 export function compilePointerDragRegistration(

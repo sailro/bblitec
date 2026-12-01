@@ -100,6 +100,135 @@ export const EDIT_GIZMOS: readonly EditGizmoShape[] = [
 ];
 
 /**
+ * One composite gizmo, as its three entry points need to see it.
+ *
+ * The pin declares all three in one module and builds each from the four
+ * editing widgets (`EDIT_GIZMOS`), so what differs between them is the option bag the
+ * factory takes, which widgets its body reaches, and the value kind that
+ * keeps one composite's setter from accepting another's handle.
+ */
+export interface CompositeGizmoShape {
+    readonly factory: string;
+    readonly attach: string;
+    readonly dispose: string;
+    /** The pinned coordinate-mode fan-out, where the pin declares one. */
+    readonly setLocal: string;
+    readonly kind: ResourceKind;
+    readonly cppFactory: string;
+    readonly feature: Feature;
+    /**
+     * The options the pinned factory defaults through a `??`, in the
+     * order the generated factory takes them. Each travels as the pin's
+     * own optional so the default stays in the generated body.
+     */
+    readonly options: readonly GizmoOption[];
+    /** Every feature the pinned body's own factory calls reach. */
+    readonly reached: readonly Feature[];
+}
+
+export const COMPOSITE_GIZMOS: readonly CompositeGizmoShape[] = [
+    {
+        factory: "createPositionGizmo",
+        attach: "attachPositionGizmoToNode",
+        dispose: "disposePositionGizmo",
+        setLocal: "setPositionGizmoLocalCoordinates",
+        kind: "position-gizmo",
+        cppFactory: "bbl::create_position_gizmo",
+        feature: "gizmo:position",
+        options: [
+            { name: "planarEnabled", kind: "boolean" },
+            { name: "thickness", kind: "number" },
+        ],
+        // The pinned body imports and calls both widget factories
+        // unconditionally -- `planarEnabled` is a run-time ternary inside
+        // it, not an import guard -- so both are reached where the pin
+        // reaches them.
+        reached: [
+            "gizmo:axis-drag",
+            "gizmo:plane-drag",
+            "mesh:cylinder",
+            "mesh:plane",
+        ],
+    },
+    {
+        factory: "createRotationGizmo",
+        attach: "attachRotationGizmoToNode",
+        dispose: "disposeRotationGizmo",
+        setLocal: "setRotationGizmoLocalCoordinates",
+        kind: "rotation-gizmo",
+        cppFactory: "bbl::create_rotation_gizmo",
+        feature: "gizmo:rotation",
+        options: [
+            { name: "tessellation", kind: "number" },
+            { name: "thickness", kind: "number" },
+        ],
+        reached: ["gizmo:plane-rotation", "mesh:torus"],
+    },
+    {
+        factory: "createScaleGizmo",
+        attach: "attachScaleGizmoToNode",
+        dispose: "disposeScaleGizmo",
+        setLocal: "setScaleGizmoLocalCoordinates",
+        kind: "scale-gizmo",
+        cppFactory: "bbl::create_scale_gizmo",
+        feature: "gizmo:scale",
+        options: [{ name: "thickness", kind: "number" }],
+        // The central uniform handle is `buildScaleArrow`'s `centered`
+        // arm, whose octahedron is a `createPolyhedron` -- so a scale
+        // composite reaches one mesh family the single widget does not.
+        reached: [
+            "gizmo:axis-scale",
+            "mesh:box",
+            "mesh:cylinder",
+            "mesh:polyhedron",
+        ],
+    },
+];
+
+/**
+ * Every feature a composite's factory reaches: its own, what its widgets'
+ * factories reach, the rotation composite's pointer drag and picking, and
+ * the transform nodes every sub-widget hangs off.
+ */
+export function compositeGizmoFeatures(
+    shape: CompositeGizmoShape,
+): readonly Feature[] {
+    return [
+        shape.feature,
+        ...shape.reached,
+        ...(shape.feature === "gizmo:rotation"
+            ? (["gizmo:pointer-drag", "picking:gpu"] as const)
+            : []),
+        "mesh:transform-node",
+        "mesh:parenting",
+    ];
+}
+
+/** A composite's options bag naming another member refuses with this. */
+export function compositeGizmoOptionsRefusal(
+    shape: CompositeGizmoShape,
+): string {
+    return `${shape.factory} options support ${shape.options.map(({ name }) => name).join(" and ")}: those are the members the pinned factory declares.`;
+}
+
+/** A composite's native calls: its factory (its arguments past the layer each option, `gizmoOptionCpp`), its attach, coordinate mode and disposal. */
+export const COMPOSITE_GIZMO_CPP = {
+    factory: (
+        shape: CompositeGizmoShape,
+        engine: string,
+        layer: string,
+        options: readonly string[],
+    ): string =>
+        `${shape.cppFactory}(${[engine, layer, ...options].join(", ")})`,
+    attach: (engine: string, gizmo: string, node: string): string =>
+        `bbl::attach_composite_gizmo_to_node(${engine}, ${gizmo}, ${node})`,
+    setLocal: (engine: string, gizmo: string, useLocal: string): string =>
+        `bbl::set_composite_gizmo_local_coordinates(${engine}, ${gizmo}, ${useLocal})`,
+    dispose: (engine: string, gizmo: string, layer: string): string =>
+        `bbl::dispose_composite_gizmo(${engine}, ${gizmo}, ${layer})`,
+} as const;
+
+/**
  * Every feature an editing widget's factory reaches: its own, the plane
  * rotation's pointer drag and picking, the transform node every widget
  * hangs off (parented under nothing, carrying the meshes below it), and
@@ -156,6 +285,70 @@ export function editGizmoAttachCpp(
     node: string,
 ): string {
     return `bbl::attach_gizmo_to_node(${engine}, ${gizmo}, ${node})`;
+}
+
+/**
+ * The bounding-box gizmo: `createBoundingBoxGizmo(engine, layer, options?)`
+ * and `attachBoundingBoxGizmoToNode(gizmo, node)`.
+ */
+export const BOUNDING_BOX_GIZMO = {
+    factory: "createBoundingBoxGizmo",
+    attach: "attachBoundingBoxGizmoToNode",
+    /**
+     * The options in the order the generated factory takes them. All four
+     * are members the pinned factory defaults through a `??` and all four
+     * change what the cage draws: the material colour, the wireframe tube
+     * diameter, the corner arm size (which the pin also multiplies into the
+     * arm length) and the rotation bar length (which sets its thickness).
+     */
+    options: [
+        { name: "color", kind: "number" },
+        { name: "edgeThickness", kind: "number" },
+        { name: "scaleBoxSize", kind: "number" },
+        { name: "rotationAnchorSize", kind: "number" },
+    ] as const satisfies readonly GizmoOption[],
+    /** An option bag naming another member refuses with this. */
+    optionsRefusal:
+        "createBoundingBoxGizmo options support color, edgeThickness, scaleBoxSize, rotationAnchorSize: those are the members the pinned BoundingBoxGizmoOptions declares.",
+    /**
+     * Its own feature, then what the pinned body's own factory calls
+     * build: the wireframe edges are cylinders, and every handle (corner
+     * arms, rotation bars, face cubes, the invisible body) is a box; and
+     * the cage's own root, which stands in for the pin's invisible
+     * zero-extent cylinder the way every other widget's root does.
+     */
+    features: [
+        "gizmo:bounding-box",
+        "mesh:box",
+        "mesh:cylinder",
+        "mesh:transform-node",
+    ] as const satisfies readonly Feature[],
+    /** The factory, its arguments past the layer each option (`gizmoOptionCpp`). */
+    cpp: (engine: string, layer: string, options: readonly string[]): string =>
+        `bbl::create_bounding_box_gizmo(${[engine, layer, ...options].join(", ")})`,
+    /** The attach, its node a transform node's handle. */
+    attachCpp: (engine: string, gizmo: string, node: string): string =>
+        `bbl::attach_bounding_box_gizmo_to_node(${engine}, ${gizmo}, ${node})`,
+} as const;
+
+/** The pointer-drag dispatcher of the engine's own canvas. */
+export function canvasPointerDispatcherCpp(engine: string): string {
+    return `${engine}.canvas_pointer_dispatcher.lock()`;
+}
+
+/** `isGizmoDragging`, `isGizmoPickPending` and `isGizmoInteracting(canvas)`, by the dispatcher state each reads. */
+export const GIZMO_POINTER_QUERIES = [
+    "isGizmoDragging",
+    "isGizmoPickPending",
+    "isGizmoInteracting",
+] as const;
+
+/** One of `GIZMO_POINTER_QUERIES` read off a pointer-drag dispatcher, a `bool`. */
+export function gizmoPointerStateCpp(
+    dispatcher: string,
+    query: (typeof GIZMO_POINTER_QUERIES)[number],
+): string {
+    return `bbl::pointer_drag_state(${dispatcher}, ${GIZMO_POINTER_QUERIES.indexOf(query)}u)`;
 }
 
 /** `createUtilityLayer(scene, targets)`'s own features past an overlay's. */

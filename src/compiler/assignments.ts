@@ -1,5 +1,6 @@
 import {
     meshMaterialAssignmentCpp,
+    PARENT_STORE,
     recordMeshMaterial,
     SCENE_SKELETON,
     sceneCameraAssignmentCpp,
@@ -5049,9 +5050,7 @@ export function runsForEveryRenderable(
 }
 
 /** The native slot a PBR texture prop fills and when its write is admitted (`PBR_TEXTURE_SLOT_PROPS`). */
-export function pbrTextureSlotProp(
-    property: string,
-):
+export function pbrTextureSlotProp(property: string):
     | {
           readonly slot: PbrTextureSlot;
           readonly setup: "registration" | "definite" | "live" | "rebuilt";
@@ -5516,47 +5515,32 @@ function emitParentAssignment(
             emitUnionParent(context, state, parent);
             return true;
         }
-        const nullParent = parent.kind === "json-null";
-        const meshParent = mesh && parent.kind === "mesh";
         if (mesh && parent.kind === "data") {
             emitWorldMatrixProviderParent(context, state, parent);
             return true;
         }
-        if (mesh && parent.kind === "light") {
-            // A light is a tagged-host SceneNode upstream, and the light
-            // record composes its world live (`light_world_matrix`), so the
-            // child takes the light lane: its world reads the light's as it
-            // is now, and the light's writes push the invalidation.
+        // A light is a tagged-host SceneNode upstream, and the light record
+        // composes its world live (`light_world_matrix`), so a mesh child
+        // takes the light lane: its world reads the light's as it is now,
+        // and the light's writes push the invalidation.
+        const kind = PARENT_STORE.takes(target.kind).find(
+            (taken) => taken === parent.kind,
+        );
+        if (parent.kind !== "json-null") {
+            if (!kind)
+                context.expectKind(parent, "transform-node", expression.right);
             context.expectSameEngine(target, parent, expression);
-            context.reachFeature("light:hierarchy", expression);
-            context.reachFeature("mesh:parenting", expression);
-            context.emit({
-                kind: "expression",
-                code: `bbl::set_mesh_light_parent(${context.requireEngine(target, expression)}, ${target.cpp}, ${parent.cpp});`,
-            });
-            return true;
         }
-        if (!meshParent && !nullParent) {
-            context.expectKind(parent, "transform-node", expression.right);
-        }
-        if (!nullParent) {
-            context.expectSameEngine(target, parent, expression);
-        } else {
-            context.reachFeature("mesh:transform-node", expression);
-        }
-        if (meshParent) {
-            context.reachFeature("mesh:parenting", expression);
-        }
+        for (const feature of PARENT_STORE.features(kind))
+            context.reachFeature(feature, expression);
         context.emit({
             kind: "expression",
-            code:
-                `bbl::${
-                    mesh
-                        ? "set_mesh_transform_parent"
-                        : "set_transform_node_parent"
-                }(` +
-                `${context.requireEngine(target, expression)}, ` +
-                `${target.cpp}, ${nullParent ? "bbl::TransformNodeHandle{}" : parent.cpp});`,
+            code: PARENT_STORE.cpp(
+                context.requireEngine(target, expression),
+                target.kind,
+                target.cpp,
+                kind && { kind, cpp: parent.cpp },
+            ),
         });
         return true;
     }
