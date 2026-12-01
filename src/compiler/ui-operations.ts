@@ -37,6 +37,11 @@ export function uiCreateElementCpp(
     return `bbl::ui_create_${svg ? "svg_" : ""}element(${engine}, ${tag})`;
 }
 
+/** `parent.replaceChildren()`: every child removed. */
+export function uiReplaceChildrenCpp(engine: string, parent: string): string {
+    return `bbl::ui_replace_children(${engine}, ${parent})`;
+}
+
 /** `parent.appendChild(child)`: the child. */
 export function uiAppendChildCpp(
     engine: string,

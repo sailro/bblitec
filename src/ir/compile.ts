@@ -387,7 +387,7 @@ function engineOriginated(
                 styleSheet: styleSheetOf(options.storeSpellings.get(node)),
                 auditedStyle:
                     options.storeSpellings.get(node)?.kind === "audited-style",
-                markup: markupOf(options.storeSpellings.get(node)),
+                lowered: loweredOf(options.storeSpellings.get(node)),
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
@@ -441,11 +441,11 @@ function styleSheetOf(
     return spelling?.kind === "style-sheet" ? spelling.statements : undefined;
 }
 
-/** The markups of an `innerHTML` store and their RML, where the reach lowered them. */
-function markupOf(
+/** The strings a store may store and their lowerings, where the reach lowered them. */
+function loweredOf(
     spelling: StoreSpelling | undefined,
-): UiElementStore["markup"] {
-    return spelling?.kind === "inner-markup"
+): UiElementStore["lowered"] {
+    return spelling?.kind === "lowered-alternatives"
         ? spelling.alternatives
         : undefined;
 }

@@ -196,9 +196,11 @@ export function engineStage(
     // A page without an engine runs on the window's document: as the entry
     // compiler's, a program holding one of its elements is a realm program.
     // What generation reads of its locals (a created element's tag, a
-    // style sheet's text) is their initializers.
+    // style sheet's text) is their initializers, and of its parameters
+    // what each call site passes.
     if (!engine) {
         recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
         return {
             engine,
             entryWrapper: undefined,

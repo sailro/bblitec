@@ -7713,7 +7713,9 @@ main().catch(console.error);
 });
 
 test("folds a material's plugin list at generation and attaches it, a plugin constant read elsewhere refusing", (t) => {
-    const source = (use: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSphere, createStandardMaterial, enableMaterialPlugins, registerScene, startEngine } from "babylon-lite";
+    const source = (
+        use: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSphere, createStandardMaterial, enableMaterialPlugins, registerScene, startEngine } from "babylon-lite";
 import type { MaterialPlugin } from "babylon-lite";
 const grey: MaterialPlugin = {
     name: "Grey",
@@ -10642,7 +10644,7 @@ panel(${stack});
     });
     // Each markup the store may set, a superset of the run's: a reassigned
     // local holds any value written to it.
-    const arms = [...cpp.matchAll(/if \(markup == "([^;]*?)"\) return "/g)].map(
+    const arms = [...cpp.matchAll(/if \(stored == "([^;]*?)"\) return "/g)].map(
         (match) => match[1]!.replace(/\\"/g, '"'),
     );
     assert.ok(
@@ -10658,7 +10660,7 @@ panel(${stack});
     assert.equal(arms.length, 16);
     assert.match(
         cpp,
-        /bbl::ui_set_inner_rml\([^;]*\[\]\(const std::string& markup\) -> std::string \{ if \(markup == /,
+        /bbl::ui_set_inner_rml\([^;]*\[\]\(const std::string& stored\) -> std::string \{ if \(stored == /,
     );
     // The query tests every alternative's elements at run time.
     assert.match(
@@ -10676,6 +10678,57 @@ panel(${stack});
                 { fileName: "markup-unknown.ts" },
             ),
         /An innerHTML store of markup generation does not know, or of more than 32 markups it knows, is not reached yet/,
+    );
+});
+
+test("creates SVG elements of the tags a parameter passes, stores cssText by its known strings, and replaces children", () => {
+    const source = (
+        tag: string,
+    ) => `const panel = document.createElement("div");
+document.body.append(panel);
+function element(tag: string): SVGElement {
+    return document.createElementNS("http://www.w3.org/2000/svg", tag);
+}
+function icon(left: string): SVGElement {
+    const svg = element("svg");
+    svg.style.cssText = \`position:absolute;left:\${left};top:80px\`;
+    panel.append(svg);
+    return svg;
+}
+const first = icon("80px");
+const second = icon("280px");
+const shape = element(${tag});
+first.append(shape);
+requestAnimationFrame(() => second.replaceChildren(shape));
+`;
+    const { cpp, manifest } = compileIrSource(source('"circle"'), {
+        fileName: "retained-svg.ts",
+    });
+    // The tag read at run time: the call sites pass "svg" and "circle".
+    assert.match(cpp, /bbl::ui_create_svg_element\([^;]*, (?!")/);
+    assert.ok(manifest.features.includes("ui:inline-svg"));
+    assert.ok(!manifest.features.includes("ui:svg-image"));
+    // One lowering per string the store may store, chosen at run time.
+    assert.match(
+        cpp,
+        /bbl::ui_set_attribute\([^;]*"style", \[\]\(const std::string& stored\) -> std::string \{ if \(stored == "position:absolute;left:80px;top:80px"\)/,
+    );
+    assert.match(
+        cpp,
+        /static_cast<void>\(bbl::ui_replace_children\([^;]*parent\)\); static_cast<void>\(bbl::ui_append_child\(/,
+    );
+    // An image created at run time reaches the SVG image feature.
+    assert.ok(
+        compileIrSource(source('"image"'), {
+            fileName: "retained-svg-image.ts",
+        }).manifest.features.includes("ui:svg-image"),
+    );
+    assert.throws(
+        () =>
+            compileIrSource(source('"div"'), {
+                fileName: "retained-svg-outside.ts",
+            }),
+        /Native SVG element 'div' is outside the bounded svg\/shape\/text\/image subset/,
     );
 });
 

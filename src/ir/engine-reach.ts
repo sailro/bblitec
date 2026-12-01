@@ -16,9 +16,9 @@ import {
     type UiStaticMarkupNode,
 } from "../compiler/ui-static-markup.js";
 import {
-    markupAlternatives,
-    UI_MARKUP_ALTERNATIVE_LIMIT,
-} from "./markup-alternatives.js";
+    stringAlternatives,
+    STRING_ALTERNATIVE_LIMIT,
+} from "./string-alternatives.js";
 import { CompilerSymbols } from "../compiler/symbols.js";
 import {
     pinnedHandleKind,
@@ -543,7 +543,7 @@ import { liftedUniformName } from "./shader-builders.js";
 import { engineHandleKind } from "./storage.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
-import { INTRINSIC_FEATURES } from "./intrinsics.js";
+import { INTRINSIC_FEATURES, intrinsicCallFeatures } from "./intrinsics.js";
 import type {
     NodeParticleCamera,
     NodeParticleGraphSource,
@@ -1031,13 +1031,15 @@ export type StoreSpelling =
     /** `registerScene` of a scene presenting into an additional surface (`SURFACE_SCENE_REGISTRATION`). */
     | { readonly kind: "surface-scene-registration" }
     /**
-     * An `innerHTML` store of markup generation knows: each markup it may
-     * store and its RML (`lowerUiStaticMarkup`), the one its run stores
-     * chosen at run time where there are several (`markupAlternatives`).
+     * A store of strings generation knows, lowered at generation (an
+     * `innerHTML`'s markup, `lowerUiStaticMarkup`; a style's `cssText`,
+     * `lowerUiAttributeLiteral`): each string it may store and its
+     * lowering, the one its run stores chosen at run time where there are
+     * several (`stringAlternatives`).
      */
     | {
-          readonly kind: "inner-markup";
-          readonly alternatives: readonly UiMarkupAlternative[];
+          readonly kind: "lowered-alternatives";
+          readonly alternatives: readonly LoweredAlternative[];
       }
     /**
      * A query of an element's known markup: the lowered elements it finds,
@@ -1056,10 +1058,10 @@ export type MarkupQuerySpelling = Extract<
     { kind: "markup-query" }
 >;
 
-/** A markup an `innerHTML` store may store, and its RML. */
-export interface UiMarkupAlternative {
-    readonly html: string;
-    readonly rml: string;
+/** A string a store may store, and its lowering. */
+export interface LoweredAlternative {
+    readonly source: string;
+    readonly lowered: string;
 }
 
 /** The library operations that change an element's children: its markup is then not all it holds. */
@@ -1135,8 +1137,8 @@ function reachInnerMarkup(
         });
     if (stores.length === 0) return;
     // Each store's markup: the one generation knows, else every markup it
-    // may store (`markupAlternatives`).
-    const alternativesOf = markupAlternatives(program);
+    // may store (`stringAlternatives`).
+    const alternativesOf = stringAlternatives(program);
     const markups = new Map(
         stores.map((store) => {
             const markup = generationValue(store.value);
@@ -1179,7 +1181,7 @@ function reachInnerMarkup(
                     markups.get(store) ??
                     refuse(
                         store.value.node,
-                        `An innerHTML store of markup generation does not know, or of more than ${UI_MARKUP_ALTERNATIVE_LIMIT} markups it knows, is not reached yet.`,
+                        `An innerHTML store of markup generation does not know, or of more than ${STRING_ALTERNATIVE_LIMIT} markups it knows, is not reached yet.`,
                     );
                 const owner = ownerOf(store.target.object);
                 const known = owner && owners.get(owner);
@@ -1193,7 +1195,7 @@ function reachInnerMarkup(
                     );
                     nextId = lowered.nextId;
                     roots.push(...lowered.roots);
-                    return { html, rml: lowered.rml };
+                    return { source: html, lowered: lowered.rml };
                 });
                 if (owner)
                     owners.set(owner, {
@@ -1203,7 +1205,7 @@ function reachInnerMarkup(
                         chosen: alternatives.length > 1,
                     });
                 storeSpellings.set(store.node, {
-                    kind: "inner-markup",
+                    kind: "lowered-alternatives",
                     alternatives,
                 });
             },
@@ -9936,6 +9938,12 @@ function reachOnce(
                             INTRINSIC_FEATURES.get(name)) ||
                             [])
                             reachFeature(feature, expression.node);
+                        if (name !== undefined && expression.kind === "call")
+                            for (const feature of intrinsicCallFeatures(
+                                name,
+                                expression.arguments,
+                            ))
+                                reachFeature(feature, expression.node);
                     },
                     () => undefined,
                 );
@@ -10080,6 +10088,7 @@ function reachOnce(
     // as the entry compiler lowers it (`UiStyleLowering`): the element held
     // in a local from its creation, which its text's stores name.
     const heldCreations = new Set<IrExpression>();
+    let alternativesOf: ReturnType<typeof stringAlternatives> | undefined;
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -10150,6 +10159,29 @@ function reachOnce(
                 expression.target.kind !== "property"
             )
                 return;
+            // A style's `cssText`, the element's style attribute: each string
+            // generation knows it may store, lowered as a known one is.
+            if (
+                domViewOf(expression.target.object) === "style" &&
+                expression.target.name === "cssText" &&
+                expression.operator === undefined
+            ) {
+                const sources = (alternativesOf ??=
+                    stringAlternatives(program))(expression.value);
+                if (sources)
+                    storeSpellings.set(expression.node, {
+                        kind: "lowered-alternatives",
+                        alternatives: sources.map((source) => ({
+                            source,
+                            lowered: uiStyles.lowerUiAttributeLiteral(
+                                "style",
+                                source,
+                                expression.value.node,
+                            ),
+                        })),
+                    });
+                return;
+            }
             // A known value of a style property the entry compiler audits
             // at generation (`auditsUiStyleValue`), audited here too.
             if (domViewOf(expression.target.object) === "style") {

@@ -57,6 +57,7 @@ import {
     uiQueryElementCpp,
     uiQueryElementsCpp,
     uiRemoveChildCpp,
+    uiReplaceChildrenCpp,
     uiRemoveCpp,
     uiSetAttributeCpp,
 } from "./ui-operations.js";
@@ -81,7 +82,10 @@ import { compileFullscreenCall } from "./fullscreen.js";
 import { compileCanvasCaptureStream } from "./media-streams.js";
 import { timerCancellation } from "./workers.js";
 import { isDocumentReceiver } from "./dom-targets.js";
-import { RETAINED_SVG_TAGS } from "./ui-authored-markup.js";
+import {
+    svgCreationFeatures,
+    svgCreationRefusal,
+} from "./ui-authored-markup.js";
 import {
     isPinnedType,
     platformHandleKind,
@@ -1695,24 +1699,16 @@ export class PlatformCalls {
             );
             const svg = callee.name === "createElementNS";
             this.context.expectArgumentCount(call, svg ? 2 : 1, svg ? 2 : 1);
-            if (
-                svg &&
-                this.context.compileStringLiteral(argumentAt(call, 0)) !==
-                    "http://www.w3.org/2000/svg"
-            )
-                this.context.fail(
-                    call,
-                    "Native UI createElementNS supports only the SVG namespace.",
-                );
+            const namespace = svg
+                ? this.context.compileStringLiteral(argumentAt(call, 0))
+                : undefined;
             const tag = this.context.compileStringLiteral(
                 argumentAt(call, svg ? 1 : 0),
             );
             const normalizedTag = svg ? tag : tag.toLowerCase();
-            if (svg && !RETAINED_SVG_TAGS.has(tag))
-                this.context.fail(
-                    call,
-                    `Native SVG element '${tag}' is outside the bounded svg/shape/text/image subset.`,
-                );
+            const svgRefusal =
+                namespace !== undefined && svgCreationRefusal(namespace, tag);
+            if (svgRefusal) this.context.fail(call, svgRefusal);
             const tagRefusal = uiElementTagRefusal(tag, "Native UI element");
             if (tagRefusal) this.context.fail(argumentAt(call, 0), tagRefusal);
             if (!svg && normalizedTag === "video")
@@ -1720,9 +1716,9 @@ export class PlatformCalls {
             if (!svg && normalizedTag === "caption")
                 this.context.fail(call, CAPTION_ELEMENT_REFUSAL);
             this.context.reachFeature("ui:rml", call);
-            if (svg) this.context.reachFeature("ui:inline-svg", call);
-            if (svg && tag === "image")
-                this.context.reachFeature("ui:svg-image", call);
+            if (svg)
+                for (const feature of svgCreationFeatures(tag))
+                    this.context.reachFeature(feature, call);
             const uiStaticId = this.ui.createUiStaticElement(normalizedTag);
             this.ui.uiStaticIdsByCreation.set(call, uiStaticId);
             return {
@@ -2755,9 +2751,7 @@ export class PlatformCalls {
             const operations: string[] = [];
             if (replace) {
                 this.ui.recordUiStaticReplaceChildren(receiver);
-                operations.push(
-                    `bbl::ui_replace_children(${engine}, ${receiver.cpp})`,
-                );
+                operations.push(uiReplaceChildrenCpp(engine, receiver.cpp));
             }
             for (const value of children) {
                 if (!("spread" in value)) {
@@ -2792,7 +2786,7 @@ export class PlatformCalls {
             this.ui.recordUiStaticReplaceChildren(element);
             return {
                 kind: "void",
-                cpp: `bbl::ui_replace_children(${engine}, ${element.cpp})`,
+                cpp: uiReplaceChildrenCpp(engine, element.cpp),
             };
         }
         if (element && callee.name === "removeChild") {

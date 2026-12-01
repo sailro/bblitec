@@ -1,24 +1,24 @@
 /**
- * The strings a markup expression may evaluate to, where generation knows
- * them all: what an `innerHTML` store of markup chosen at run time lowers
- * to, one RML per alternative (the entry compiler's closed markup
- * alternatives).
+ * The strings an expression may evaluate to, where generation knows them
+ * all: what a store lowered at generation (an `innerHTML`'s markup, a
+ * style's `cssText`) lowers, one lowering per alternative chosen at run
+ * time (the entry compiler's closed markup alternatives).
  */
 import { generationValue, passedArguments, unview } from "./engine.js";
 import type { IrExpression, IrLocal, IrProgram } from "./model.js";
 import { walkFunction } from "./walk.js";
 
-/** The most alternatives one store's markup lowers to (the entry compiler's bound). */
-export const UI_MARKUP_ALTERNATIVE_LIMIT = 32;
+/** The most alternatives one store lowers (the entry compiler's bound). */
+export const STRING_ALTERNATIVE_LIMIT = 32;
 
 /**
- * A program's markup alternatives: for an expression, every string it may
- * evaluate to, at most `UI_MARKUP_ALTERNATIVE_LIMIT`; undefined where one
+ * A program's string alternatives: for an expression, every string it may
+ * evaluate to, at most `STRING_ALTERNATIVE_LIMIT`; undefined where one
  * is not a string generation knows. A local may hold any value written to
  * it (its initializer, its whole stores, what each call site passes a
  * parameter): the set is never smaller than what a run evaluates.
  */
-export function markupAlternatives(
+export function stringAlternatives(
     program: IrProgram,
 ): (expression: IrExpression) => readonly string[] | undefined {
     // Each local's writes; undefined for one written another way, or
@@ -149,7 +149,7 @@ function union(
 ): readonly string[] | undefined {
     if (sets.some((set) => set === undefined)) return undefined;
     const all = [...new Set(sets.flatMap((set) => set ?? []))];
-    return all.length <= UI_MARKUP_ALTERNATIVE_LIMIT ? all : undefined;
+    return all.length <= STRING_ALTERNATIVE_LIMIT ? all : undefined;
 }
 
 /** Every concatenation of one string of each set, in order, each once; undefined past the bound. */
@@ -162,7 +162,7 @@ function product(
         all = [
             ...new Set(all.flatMap((head) => set.map((tail) => head + tail))),
         ];
-        if (all.length > UI_MARKUP_ALTERNATIVE_LIMIT) return undefined;
+        if (all.length > STRING_ALTERNATIVE_LIMIT) return undefined;
     }
     return all;
 }

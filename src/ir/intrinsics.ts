@@ -7,10 +7,15 @@
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
     type GenerationValue,
+    possibleValues,
     recordMember,
     UNKNOWN_AT_GENERATION,
 } from "./engine.js";
-import type { IrExpression, IrFunction } from "./model.js";
+import type { IrArgument, IrExpression, IrFunction } from "./model.js";
+import {
+    svgCreationFeatures,
+    svgCreationRefusal,
+} from "../compiler/ui-authored-markup.js";
 import { walkFunction } from "./walk.js";
 import {
     eventParameterUse,
@@ -65,6 +70,7 @@ import {
     uiQueryElementsCpp,
     uiRemoveChildCpp,
     uiRemoveCpp,
+    uiReplaceChildrenCpp,
     uiSetAttributeCpp,
 } from "../compiler/ui-operations.js";
 import { uiQuerySelectorList, uiSelectorListCpp } from "../ui-selector.js";
@@ -134,6 +140,8 @@ export interface IntrinsicOperand {
     readonly eventUse?: EventParameterUse;
     /** Its whole value where it is an object or array generation knows (an options literal). */
     readonly known?: GenerationValue;
+    /** Every value generation knows it may hold wherever the call runs (`possibleValues`); undefined where one is unknown. */
+    readonly possible?: () => readonly GenerationValue[] | undefined;
 }
 
 export interface IntrinsicCall {
@@ -451,6 +459,83 @@ function uiRows(): [string, Speller][] {
             held: "handle:ui-element",
         };
     };
+    /**
+     * A retained SVG element (`svgCreationRefusal`): its tag one generation
+     * knows, or read at run time where every tag a run may pass is one.
+     */
+    const createElementNS: Speller = (call, spelling) => {
+        const [namespace, tag] = plainArguments(call, spelling, 2, 2);
+        const space = known(
+            namespace,
+            spelling,
+            "A created element's namespace",
+        );
+        const tags = tag?.possible?.() ?? [];
+        if (tags.length === 0)
+            spelling.refuse(
+                "A created SVG element's tag is a string generation knows, or one of strings it knows.",
+            );
+        for (const each of tags)
+            if (typeof each !== "string")
+                spelling.refuse("A created SVG element's tag is a string.");
+            else {
+                const refusal = svgCreationRefusal(space, each);
+                if (refusal) spelling.refuse(refusal);
+            }
+        const [only] = tags;
+        return {
+            cpp: uiCreateElementCpp(
+                engine(spelling),
+                tags.length === 1 && typeof only === "string"
+                    ? cppStringLiteral(only)
+                    : spelling.convert(tag!, "string"),
+                true,
+            ),
+            held: "handle:ui-element",
+        };
+    };
+    /**
+     * `append`, or `replaceChildren` (`replace`): the parent once, its
+     * children removed first where it replaces them, then its new nodes in
+     * order. Spread nodes come as one array of values: each a string, a
+     * text node's, or an element, unboxed checked.
+     */
+    const appendNodes =
+        (replace: boolean): Speller =>
+        (call, spelling) => {
+            const parent = element(
+                call.receiver,
+                spelling,
+                `${replace ? "replaceChildren" : "append"}'s parent`,
+            );
+            const native = engine(spelling);
+            const cleared = replace
+                ? `static_cast<void>(${uiReplaceChildrenCpp(native, "parent")}); `
+                : "";
+            if (call.arguments.some((argument) => argument.spread))
+                return {
+                    cpp: `[&](const bbl::UiElementHandle parent) { ${cleared}for (const auto& node : ${spelling.array(call.arguments)}) { if (const auto* text = node.get_if<std::string>()) ${uiAppendTextCpp(native, "parent", "*text")}; else static_cast<void>(${uiAppendChildCpp(native, "parent", 'bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")')}); } }(${parent})`,
+                    held: "void",
+                };
+            const nodes = plainArguments(
+                call,
+                spelling,
+                0,
+                Number.POSITIVE_INFINITY,
+            ).map((node) =>
+                node.held === "string"
+                    ? uiAppendTextCpp(native, "parent", node.cpp)
+                    : uiAppendChildCpp(
+                          native,
+                          "parent",
+                          element(node, spelling, "An appended node"),
+                      ),
+            );
+            return {
+                cpp: `[&](const bbl::UiElementHandle parent) { ${cleared}${nodes.map((node) => `static_cast<void>(${node});`).join(" ")} }(${parent})`,
+                held: "void",
+            };
+        };
     const classList =
         (method: "add" | "remove" | "toggle"): Speller =>
         (call, spelling) => {
@@ -679,6 +764,8 @@ function uiRows(): [string, Speller][] {
         ],
         ["document.createElement", createElement],
         ["Document.prototype.createElement", createElement],
+        ["document.createElementNS", createElementNS],
+        ["Document.prototype.createElementNS", createElementNS],
         ["document.getElementById", getElementById],
         ["Document.prototype.getElementById", getElementById],
         [
@@ -699,43 +786,8 @@ function uiRows(): [string, Speller][] {
                 };
             },
         ],
-        [
-            "ParentNode.prototype.append",
-            (call, spelling) => {
-                const parent = element(
-                    call.receiver,
-                    spelling,
-                    "append's parent",
-                );
-                const native = engine(spelling);
-                // Spread nodes come as one array of values: each a string,
-                // a text node's, or an element, unboxed checked.
-                if (call.arguments.some((argument) => argument.spread))
-                    return {
-                        cpp: `[&](const bbl::UiElementHandle parent) { for (const auto& node : ${spelling.array(call.arguments)}) { if (const auto* text = node.get_if<std::string>()) ${uiAppendTextCpp(native, "parent", "*text")}; else static_cast<void>(${uiAppendChildCpp(native, "parent", 'bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")')}); } }(${parent})`,
-                        held: "void",
-                    };
-                const nodes = plainArguments(
-                    call,
-                    spelling,
-                    0,
-                    Number.POSITIVE_INFINITY,
-                ).map((node) =>
-                    node.held === "string"
-                        ? uiAppendTextCpp(native, "parent", node.cpp)
-                        : uiAppendChildCpp(
-                              native,
-                              "parent",
-                              element(node, spelling, "An appended node"),
-                          ),
-                );
-                // The parent once, then its new nodes in order.
-                return {
-                    cpp: `[&](const bbl::UiElementHandle parent) { ${nodes.map((node) => `static_cast<void>(${node});`).join(" ")} }(${parent})`,
-                    held: "void",
-                };
-            },
-        ],
+        ["ParentNode.prototype.append", appendNodes(false)],
+        ["ParentNode.prototype.replaceChildren", appendNodes(true)],
         [
             "ParentNode.prototype.prepend",
             (call, spelling) => {
@@ -1400,6 +1452,31 @@ function windowObjectRows(): [string, Speller][] {
                 };
             },
         ],
+    ];
+}
+
+/**
+ * The features one call of an intrinsic needs beyond its name's
+ * (`INTRINSIC_FEATURES`): a created SVG element's, by each tag it may
+ * create (`svgCreationFeatures`).
+ */
+export function intrinsicCallFeatures(
+    name: string,
+    args: readonly IrArgument[],
+): readonly Feature[] {
+    if (
+        name !== "document.createElementNS" &&
+        name !== "Document.prototype.createElementNS"
+    )
+        return [];
+    const tag = args[1];
+    const tags = tag && !tag.spread ? possibleValues(tag.value) : undefined;
+    return [
+        ...new Set(
+            (tags ?? []).flatMap((each) =>
+                typeof each === "string" ? svgCreationFeatures(each) : [],
+            ),
+        ),
     ];
 }
 

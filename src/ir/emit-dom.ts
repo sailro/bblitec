@@ -40,7 +40,8 @@ import { holdsOnly, isNullable, unionMembers } from "../compiler/type-facts.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
-import type { UiMarkupAlternative } from "./engine-reach.js";
+import type { LoweredAlternative } from "./engine-reach.js";
+import { STRING_ALTERNATIVE_LIMIT } from "./string-alternatives.js";
 import { generationValue, localInitializer, unview } from "./engine.js";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
 import { refuse, refusalOrigin } from "./refusal.js";
@@ -262,30 +263,30 @@ export interface UiElementStore {
     /** Where the store is a style declaration's, whether generation audited its known value (the reach's). */
     readonly auditedStyle: boolean;
     /**
-     * Where the store is an `innerHTML` of markup generation knows, each
-     * markup it may store and its RML (the reach's).
+     * Where the store is an `innerHTML` or a style's `cssText` of strings
+     * generation knows, each it may store and its lowering (the reach's).
      */
-    readonly markup: readonly UiMarkupAlternative[] | undefined;
+    readonly lowered: readonly LoweredAlternative[] | undefined;
 }
 
 /**
- * The RML an `innerHTML` store sets: its one markup's, or the one whose
- * markup the run stores (`text`). The alternatives hold every markup the
- * run may store, so no other is reached.
+ * What a store lowered at generation sets: its one string's lowering, or
+ * the one of the string the run stores (`text`). The alternatives hold
+ * every string the run may store, so no other is reached.
  */
-function chosenMarkupCpp(
-    alternatives: readonly UiMarkupAlternative[],
+function chosenLoweringCpp(
+    alternatives: readonly LoweredAlternative[],
     text: () => string,
 ): string {
     const [only] = alternatives;
-    if (only && alternatives.length === 1) return stringLiteral(only.rml);
+    if (only && alternatives.length === 1) return stringLiteral(only.lowered);
     const arms = alternatives
         .map(
-            ({ html, rml }) =>
-                `if (markup == ${stringLiteral(html)}) return ${stringLiteral(rml)};`,
+            ({ source, lowered }) =>
+                `if (stored == ${stringLiteral(source)}) return ${stringLiteral(lowered)};`,
         )
         .join(" ");
-    return `[](const std::string& markup) -> std::string { ${arms} throw std::logic_error("An innerHTML store's markup is outside the alternatives generation found."); }(${text()})`;
+    return `[](const std::string& stored) -> std::string { ${arms} throw std::logic_error("A stored string is outside the alternatives generation found."); }(${text()})`;
 }
 
 /**
@@ -323,6 +324,14 @@ export function uiElementWrite(store: UiElementStore): string | false {
                   );
     const view = viewOf(object);
     const written = unview(value.expression);
+    // `cssText` is the element's style attribute (the entry compiler's
+    // `compileUiStyleString`).
+    if (view === "style" && name === "cssText")
+        return store.lowered
+            ? `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("style"), chosenLoweringCpp(store.lowered, text))};`
+            : refused(
+                  `A cssText of strings generation does not know, or of more than ${STRING_ALTERNATIVE_LIMIT} it knows, is not spelled yet.`,
+              );
     if (view === "style")
         return uiStyleWrite({
             engine,
@@ -398,8 +407,8 @@ export function uiElementWrite(store: UiElementStore): string | false {
                     )
         };`;
     }
-    if (name === "innerHTML" && store.markup !== undefined)
-        return `${uiSetInnerRmlCpp(engine, object.cpp, chosenMarkupCpp(store.markup, text))};`;
+    if (name === "innerHTML" && store.lowered !== undefined)
+        return `${uiSetInnerRmlCpp(engine, object.cpp, chosenLoweringCpp(store.lowered, text))};`;
     if (name === "textContent" || name === "innerText")
         return [
             ...(store.styleSheet?.(engine, object.cpp) ?? []),

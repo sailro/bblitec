@@ -70,6 +70,7 @@ import {
     callbackFunction,
     engineCallName,
     generationValue,
+    possibleValues,
     UNKNOWN_AT_GENERATION,
     isDecodedDocument,
     isFrameYieldStatement,
@@ -5592,6 +5593,9 @@ class ProgramEmitter {
                     ? { functionParameters: called.parameters.length }
                     : {}),
                 ...(eventUse ? { eventUse } : {}),
+                ...(argument
+                    ? { possible: () => possibleValues(argument.value) }
+                    : {}),
             };
         };
         return this.sequenced(
