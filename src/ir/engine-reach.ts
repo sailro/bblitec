@@ -7571,7 +7571,8 @@ export function engineReach(
     /**
      * How an engine operation reaches out of run order: `whole`, as in run
      * order, where it records nothing per call (`recordsNothingPerCall`, a
-     * mesh's `addToScene`); `profile` where a factory with a runtime
+     * mesh's `addToScene`) or the same at every call (a caster list the
+     * run builds); `profile` where a factory with a runtime
      * profile constructs (`constructAtRunTime`); undefined where it does
      * not reach there.
      */
@@ -7583,11 +7584,16 @@ export function engineReach(
         // A mesh added to a scene or removed from it records nothing, nor
         // does an entity of a glTF container whose entities are its root
         // alone (`gltfEntitiesSoleRoot`); a light joins or leaves the
-        // scene's lights, which run order counts.
+        // scene's lights, which run order counts. A caster list the run
+        // builds makes its generator's casters dynamic, at every call
+        // alike (`recordShadowTaskCasters`).
         const added = argument(call, 1);
         const entity = added && boundValue(added);
         if (
             recordsNothingPerCall(operation) ||
+            (name === "setShadowTaskCasterMeshes" &&
+                added !== undefined &&
+                unview(added).kind !== "array") ||
             ((name === "addToScene" || name === "removeFromScene") &&
                 added !== undefined &&
                 (pinnedHandleKind(added.type) === "mesh" ||

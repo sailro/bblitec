@@ -5004,6 +5004,31 @@ main().catch(console.error);
         ),
         /"dynamicCasters":true/,
     );
+    // Out of run order, a list the run builds records the same dynamic
+    // casters at every call; an array literal names each call's meshes.
+    const perFrame = (list: string) =>
+        source(
+            `const shadows = light.shadowGenerator;
+    setShadowTaskCasterMeshes(shadows, [box]);
+    onBeforeRender(scene, () => {
+        ${list}
+        setShadowTaskCasterMeshes(shadows, next);
+    });`,
+        ).replace("registerSceneWithShadowSupport,", "onBeforeRender, registerSceneWithShadowSupport,");
+    const dynamic = lowerIrSource(
+        perFrame(
+            "const next: (typeof box)[] = []; if (Math.random() > 0.5) next.push(box);",
+        ),
+        { fileName: "per-frame-casters.ts" },
+    ).parts.records([]);
+    assert.match(JSON.stringify(dynamic), /"dynamicCasters":true/);
+    assert.throws(
+        () =>
+            compileIrSource(perFrame("const next = 0;").replace("shadows, next", "shadows, [box]"), {
+                fileName: "per-frame-literal.ts",
+            }),
+        /records per call, where the engine reach does not walk it once in run order/,
+    );
 });
 
 test("restricts lights to the meshes their ids name, joined where each set is stored, and refuses an id written after", () => {
