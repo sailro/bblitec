@@ -6890,6 +6890,122 @@ main().catch(console.error);
         );
 });
 
+test("emits an object literal's getter and passes a scene a field holds to its operations", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import type { Mesh, SceneContext } from "babylon-lite";
+class Spawner {
+    private readonly scene: SceneContext;
+    constructor(scene: SceneContext) {
+        this.scene = scene;
+    }
+    spawn(mesh: Mesh): void {
+        addToScene(this.scene, mesh);
+    }
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    function counter() {
+        let count = 0;
+        function bump(): void { count++; }
+        return { bump, get value() { return count; } };
+    }
+    const ticks = counter();
+    const spawner = new Spawner(scene);
+    const late = createBox(engine, 1);
+    onBeforeRender(scene, () => {
+        ticks.bump();
+        if (ticks.value === 2) spawner.spawn(late);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "getter-scene-field.ts" },
+    );
+    // The getter is a function of the program, defined as well as named.
+    const getter = /(?:double|bbl::ir::Value) (f\d+_value)\(/.exec(cpp)?.[1];
+    assert.ok(getter, "the getter's function");
+    assert.match(cpp, new RegExp(`${getter}\\([^;]*\\) \\{`));
+    // The scene the field holds, unboxed, as the lvalue addToScene takes.
+    assert.match(
+        cpp,
+        /bbl::add_to_scene\(bbl::ir::as_lvalue\(bbl::ir::unbox_engine<bbl::Scene>\(/,
+    );
+    // The field's definition stores undefined, its value: never unboxed as
+    // the scene the field declares, which would throw.
+    assert.match(
+        cpp,
+        /-> bbl::ir::Value \{ const bbl::ir::Value t\d+ = self; auto (t\d+) = bbl::ir::Value\(\); bbl::ir::set\([^;]*"scene", \1, [^;]*\); return \1; \}/,
+    );
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/getter-scene-field");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("updates a thin-instance pool's count and publishes its matrices each frame", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, flushThinInstances, onBeforeRender, registerScene, setThinInstanceCount, setThinInstances, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    const matrices = new Float32Array(16 * 4);
+    for (let i = 0; i < 4; i++) matrices.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, i, 0, 0, 1], i * 16);
+    setThinInstances(box, matrices, 4);
+    addToScene(scene, box);
+    let frame = 0;
+    onBeforeRender(scene, () => {
+        frame++;
+        matrices[12] = frame * 0.01;
+        flushThinInstances(box);
+        setThinInstanceCount(box, 1 + (frame % 4));
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "thin-instance-updates.ts" },
+    );
+    assert.match(cpp, /bbl::flush_thin_instances\([^;]*l\d+_box[^;]*\)/);
+    assert.match(cpp, /bbl::set_thin_instance_count\([^;]*l\d+_box[^;]*, /);
+    for (const feature of [
+        "mesh:thin-instances",
+        "mesh:thin-instances-dynamic",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/thin-instance-updates");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
 test("refreshes a render task's meshes and awaits a CSM static cache whose rejection is the promise's", (t) => {
     const source = (cache: string, refresh = "enableRenderTaskMeshRefresh(task);") =>
         `import { addMeshToTask, addTaskAtStart, addToScene, createArcRotateCamera, createBox, createCsmDirectionalShadowGenerator, createDirectionalLight, createEngine, createRenderTargetTexture, createRenderTask, createSceneContext, enableCsmStaticCache, enableRenderTaskMeshRefresh, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";

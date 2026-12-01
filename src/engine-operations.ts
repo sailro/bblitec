@@ -1677,6 +1677,28 @@ function animationManagerFromBag(bag: SpelledField): string {
 }
 
 /**
+ * A thin-instance pool's updates after it is attached: its visible count
+ * (`setThinInstanceCount`, or its draw count alone) and its matrices
+ * published (`flushThinInstances`), each recording the mesh's pool
+ * (`recordThinInstanceMesh`).
+ */
+export const THIN_INSTANCE_UPDATES = {
+    features: [
+        "mesh:thin-instances",
+        "mesh:thin-instances-dynamic",
+    ] satisfies Feature[],
+    countCpp: (
+        engine: string,
+        mesh: string,
+        count: string,
+        drawOnly = false,
+    ): string =>
+        `bbl::${drawOnly ? "set_thin_instance_draw_count" : "set_thin_instance_count"}(${engine}, ${mesh}, ${count})`,
+    flushCpp: (engine: string, mesh: string): string =>
+        `bbl::flush_thin_instances(${engine}, ${mesh})`,
+} as const;
+
+/**
  * `enableRenderTaskMeshRefresh(task)`
  * (src/frame-graph/render-task-mesh-refresh.ts): a retained render task
  * follows its meshes' bindings as they change.
@@ -5026,6 +5048,24 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [mesh, matrices, count]) =>
             `bbl::set_thin_instances(${engine}, ${mesh}, ${matrices}, ${count})`,
+        synchronous: true,
+    },
+    /** A pool's visible count (`THIN_INSTANCE_UPDATES`). */
+    setThinInstanceCount: {
+        features: THIN_INSTANCE_UPDATES.features,
+        parameters: [handle("mesh"), { kind: "number", precision: "double" }],
+        required: 2,
+        spell: (engine, [mesh, count]) =>
+            THIN_INSTANCE_UPDATES.countCpp(engine, mesh ?? "", count ?? ""),
+        synchronous: true,
+    },
+    /** A pool's matrices published (`THIN_INSTANCE_UPDATES`). */
+    flushThinInstances: {
+        features: THIN_INSTANCE_UPDATES.features,
+        parameters: [handle("mesh")],
+        required: 1,
+        spell: (engine, [mesh]) =>
+            THIN_INSTANCE_UPDATES.flushCpp(engine, mesh ?? ""),
         synchronous: true,
     },
     /** The per-instance RGBA stream, a Float32Array; the mesh's record notes it (`recordThinInstanceColorMesh`). */

@@ -4029,6 +4029,8 @@ export function engineReach(
             // is not reached yet.
             case "setThinInstances":
             case "setThinInstanceColors":
+            case "setThinInstanceCount":
+            case "flushThinInstances":
             case "enableThinInstanceGpuCulling": {
                 const mesh = args[0];
                 // A mesh the reach does not know, in a program making no
@@ -4056,6 +4058,13 @@ export function engineReach(
                     sceneManifest.recordThinInstanceColorMesh(
                         mesh.sceneMeshIndex,
                     );
+                // A pool's count or its matrices' publication, wherever
+                // the run updates it (`THIN_INSTANCE_UPDATES`).
+                else if (
+                    name === "setThinInstanceCount" ||
+                    name === "flushThinInstances"
+                )
+                    sceneManifest.recordThinInstanceMesh(mesh.sceneMeshIndex);
                 else {
                     const flag = argument(call, 1);
                     const known = flag

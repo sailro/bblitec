@@ -1795,8 +1795,14 @@ class ProgramEmitter {
         if (fromHandle || toHandle) {
             if (fromHandle && to === "value")
                 return `bbl::ir::box_engine<${this.heldType(from)}>(${cpp})`;
-            if (toHandle && from === "value")
-                return `bbl::ir::unbox_engine<${this.heldType(to)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
+            if (toHandle && from === "value") {
+                const unboxed = `bbl::ir::unbox_engine<${this.heldType(to)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
+                // A scene's operations take it by reference: the unboxed view
+                // of its shared state as an lvalue (`as_lvalue`).
+                return toHandle === "scene"
+                    ? `bbl::ir::as_lvalue(${unboxed})`
+                    : unboxed;
+            }
             // A scene node and a node handle it unites, either way (a type
             // guard's narrowing): through its engine object, checked.
             const united = (kind: EngineObjectKind | undefined): boolean =>
