@@ -2413,6 +2413,14 @@ main().catch(console.error);
         ordered,
         /\[&\]\(\) \{ const auto t\d+ = [^;]*f\d+_next\(\)[^;]*; const auto t\d+ = f\d+_tint\(0\.5\);/,
     );
+    // A frame the run reads off a record is unboxed as a number.
+    const read = compileIrSource(
+        source(
+            "{ position: [0, 0, 0], sizeWorld: [1, 1], frame: (JSON.parse(\"{\\\"frame\\\": 3}\") as { frame: number }).frame }",
+        ),
+        { fileName: "lanes.ts" },
+    ).cpp;
+    assert.match(read, /bbl::add_billboard_sprite_index\([^\n]*bbl::ir::unbox<double>\(bbl::ir::get\(/);
 });
 
 test("writes a shader uniform generation resolves to its slot, in order and in a loop", () => {

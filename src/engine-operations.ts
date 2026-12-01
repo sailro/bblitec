@@ -2408,9 +2408,12 @@ function billboardPropsFromBag(props: SpelledField, operation: string): string {
     };
     const number = (name: string) => {
         const field = props.field?.(name);
-        return field && `static_cast<double>(${field.cpp})`;
+        return field && spelledNumber(field, `A billboard ${name}`);
     };
-    const flag = (name: string) => props.field?.(name)?.cpp;
+    const flag = (name: string) => {
+        const field = props.field?.(name);
+        return field && spelledBoolean(field, `A billboard ${name}`);
+    };
     const position = vector("position");
     const sizeWorld = vector("sizeWorld");
     if (!position) props.fail(`${operation}: position required.`);
