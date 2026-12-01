@@ -26,6 +26,10 @@ import {
 } from "../compiler/properties.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
 import {
+    nodeMaterialInputsCpp,
+    setNodeInputTextureCpp,
+} from "../compiler/node-input-surface.js";
+import {
     CAMERA_VIEWPORT_LANES,
     cameraViewportLaneRefusal,
     cameraViewportStoreCpp,
@@ -706,6 +710,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: ssaoTemporalCpp(object.cpp),
                     handle: "ssao-temporal",
                 };
+            // A node material's public inputs, the pin's plain object of
+            // their handles by name, made at each read as the entry
+            // compiler's map is.
+            if (object.handle === "material" && name === "inputs")
+                return {
+                    cpp: `[&](const auto& inputs) { bbl::ir::Value object = bbl::ir::make_literal(); bbl::ir::PropertyCache cache; for (const auto& [key, input] : inputs) bbl::ir::set(object, key, bbl::ir::box_engine(input), cache); return object; }(${nodeMaterialInputsCpp(options.engine, object.cpp)})`,
+                    value: true,
+                };
             // A bake's clip rows, the pin's plain object (`vat_clips`).
             if (object.handle === "vat-bake" && name === "clips")
                 return {
@@ -1133,6 +1145,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         "mesh.material",
                     ),
                 );
+            // A texture2d node input's texture (the reach checked the store).
+            if (object.handle === "node-input" && name === "texture")
+                return `${setNodeInputTextureCpp(
+                    object.cpp,
+                    spellArgument(
+                        { kind: "handle", handle: "texture" },
+                        value,
+                        "a node input's texture",
+                    ),
+                )};`;
             // The pin's `NormalizedViewport`, its lanes fractions generation
             // knows (the entry compiler's `emitCameraViewportAssignment`).
             if (object.handle === "camera" && name === "viewport") {

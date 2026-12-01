@@ -6,6 +6,29 @@ import { isAssignmentExpression, isUpdateExpression } from "./syntax.js";
 import type { Value } from "./types.js";
 import { libraryStaticMember } from "./symbols.js";
 
+/** The feature a node material's public inputs reach. */
+export const NODE_INPUTS_FEATURE = "material:node-inputs";
+
+/** `material.inputs`: its public inputs by name, a fresh map of their handles. */
+export function nodeMaterialInputsCpp(
+    engine: string,
+    material: string,
+): string {
+    return `bbl::node_material_inputs(${engine}, ${material})`;
+}
+
+/** `input.texture = texture` on a texture2d node input; it yields the texture. */
+export function setNodeInputTextureCpp(input: string, texture: string): string {
+    return `bbl::set_node_input_texture(${input}, ${texture})`;
+}
+
+/** Why a node input store refuses: a computed one, or one after scene registration. */
+export const NODE_INPUT_REFUSALS = {
+    computed:
+        "Node inputs support direct texture or scalar value assignment only; computed mutation is not represented.",
+    order: "Node input texture changes require setup before scene registration; captured bind-group replacement is not represented.",
+} as const;
+
 const textureType: DataType = {
     kind: "optional",
     inner: { kind: "handle", handle: "texture" },
@@ -34,11 +57,11 @@ export function readNodeInputProperty(
     site: ts.Node,
 ): Value | undefined {
     if (owner.kind === "material" && name === "inputs") {
-        context.reachFeature("material:node-inputs", site);
+        context.reachFeature(NODE_INPUTS_FEATURE, site);
         context.reachJsData();
         return {
             kind: "data",
-            cpp: `bbl::node_material_inputs(${owner.engineCpp}, ${owner.cpp})`,
+            cpp: nodeMaterialInputsCpp(owner.engineCpp ?? "", owner.cpp),
             dataType: {
                 kind: "map",
                 key: { kind: "string" },
@@ -48,7 +71,7 @@ export function readNodeInputProperty(
         };
     }
     if (owner.kind !== "node-input") return undefined;
-    context.reachFeature("material:node-inputs", site);
+    context.reachFeature(NODE_INPUTS_FEATURE, site);
     context.reachJsData();
     if (name === "texture")
         return {
@@ -166,14 +189,11 @@ export function compileNodeInputMutation(
         !ts.isPropertyAccessExpression(left) ||
         !["texture", "value"].includes(left.name.text)
     ) {
-        context.fail(
-            left,
-            "Node inputs support direct texture or scalar value assignment only; computed mutation is not represented.",
-        );
+        context.fail(left, NODE_INPUT_REFUSALS.computed);
     }
     if (left.name.text === "texture")
         context.admissions.assertNodeInputMutable(node);
-    context.reachFeature("material:node-inputs", node);
+    context.reachFeature(NODE_INPUTS_FEATURE, node);
     context.reachJsData();
     const owner = context.allocateTemporaryCppName("node_input");
     context.emit({
@@ -205,7 +225,7 @@ export function compileNodeInputMutation(
     );
     return {
         kind: "data",
-        cpp: `bbl::set_node_input_texture(${owner}, ${texture})`,
+        cpp: setNodeInputTextureCpp(owner, texture),
         dataType: textureType,
         freshData: true,
     };

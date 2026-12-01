@@ -177,6 +177,10 @@ import {
     DEFAULT_RENDER_TASK_READ,
 } from "../engine-operations.js";
 import {
+    NODE_INPUT_REFUSALS,
+    NODE_INPUTS_FEATURE,
+} from "../compiler/node-input-surface.js";
+import {
     engineCallName,
     generationValue,
     callbackFunction,
@@ -2451,7 +2455,8 @@ export function engineReach(
             made?.kind === "material"
                 ? made.value.scenePbrMaterialIndex
                 : undefined;
-        const runs = index === undefined ? undefined : profiledPbrMaterials.get(index);
+        const runs =
+            index === undefined ? undefined : profiledPbrMaterials.get(index);
         if (!made || !runs) return made;
         const where = runsWhere(call);
         runs.add(where);
@@ -6383,6 +6388,29 @@ export function engineReach(
                 `A store to a node-particle system's ${name} is not reached yet.`,
             );
     };
+    /**
+     * `material.inputs.name.texture = texture` (the entry compiler's
+     * `compileNodeInputMutation`): a plain store, before scene registration
+     * and the engine's start, in run order or where an in-place block
+     * stands (`runsInPlace`), which the material's binding then holds.
+     */
+    const isNodeInputTextureStore = (
+        target: IrPlace & { kind: "property" },
+    ): boolean =>
+        target.name === "texture" &&
+        engineHandleKind(
+            checker.getNonNullableType(unview(target.object).type),
+        ) === "node-input";
+    const nodeInputTextureStore = (
+        store: IrExpression & { kind: "assign" },
+        ordered: boolean,
+    ): void => {
+        if (store.operator !== undefined)
+            refuse(store.node, NODE_INPUT_REFUSALS.computed);
+        if ((!ordered && !runsInPlace(store)) || registered || started)
+            refuse(store.node, NODE_INPUT_REFUSALS.order);
+        reachFeature(NODE_INPUTS_FEATURE, store.node);
+    };
     /** The mesh id stores and light include-set stores reached, each whether in run order. */
     const idStores: boolean[] = [];
     const includeStores: boolean[] = [];
@@ -6663,6 +6691,8 @@ export function engineReach(
             if (helper?.feature) reachFeature(helper.feature, value.node);
             if (owner === "scene-node" && value.name === "name")
                 storeSpellings.set(value.node, { kind: "scene-node-name" });
+            if (owner === "material" && value.name === "inputs")
+                reachFeature(NODE_INPUTS_FEATURE, value.node);
             if (owner === "scene" && value.name === "defaultRenderTask")
                 for (const feature of DEFAULT_RENDER_TASK_READ.features)
                     reachFeature(feature, value.node);
@@ -7798,6 +7828,11 @@ export function engineReach(
                     RECORDED_STORES.includes(value.target.name)
                 )
                     recordedStore(value, value.target, owner, stored, true);
+                else if (
+                    value.target.kind === "property" &&
+                    isNodeInputTextureStore(value.target)
+                )
+                    nodeInputTextureStore(value, true);
                 else if (value.target.kind === "property")
                     store(
                         owner,
@@ -8406,11 +8441,8 @@ export function engineReach(
         followed.add(fn);
         try {
             const repeated = (callSites.get(fn)?.length ?? 0) > 1;
-            const walk = () =>
-                withPathValues(onPath, () => body(fn), literals);
-            return onPaths(repeated, () =>
-                repeated ? inWalk(walk) : walk(),
-            );
+            const walk = () => withPathValues(onPath, () => body(fn), literals);
+            return onPaths(repeated, () => (repeated ? inWalk(walk) : walk()));
         } finally {
             following.delete(fn);
         }
@@ -8828,7 +8860,9 @@ export function engineReach(
         withoutPathValues(() =>
             inWalk(
                 () => reachUnorderedOnce(at),
-                "node" in at ? { statements: [{ kind: "expression", value: at }] } : at,
+                "node" in at
+                    ? { statements: [{ kind: "expression", value: at }] }
+                    : at,
             ),
         );
     const reachUnorderedOnce = (at: IrExpression | IrBlock): void => {
@@ -8855,7 +8889,8 @@ export function engineReach(
                 value.kind === "assign" &&
                 value.target.kind === "property" &&
                 (RECORDED_STORES.includes(value.target.name) ||
-                    ssaoMember(value.target))
+                    ssaoMember(value.target) ||
+                    isNodeInputTextureStore(value.target))
             )
                 stores.push(value);
         };
@@ -8922,6 +8957,8 @@ export function engineReach(
                     stored.target.kind !== "property"
                 )
                     return;
+                if (isNodeInputTextureStore(stored.target))
+                    return nodeInputTextureStore(stored, false);
                 const owner = runtimeValue(stored.target.object);
                 if (
                     !RECORDED_STORES.includes(stored.target.name) &&
