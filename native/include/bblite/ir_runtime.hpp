@@ -942,6 +942,14 @@ template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const cha
 }
 
 /**
+ * A temporary as the lvalue an operation taking it by reference needs, alive
+ * to the end of the full expression: an unboxed scene, a view of the scene's
+ * shared state (`unbox_engine<Scene>`), which `add_to_scene` and the other
+ * scene operations take as `Scene&`.
+ */
+template <typename T> [[nodiscard]] T& as_lvalue(T&& value) { return value; }
+
+/**
  * An optional engine object a dynamic place holds (`T | undefined`): its
  * handle, or the handle type's default, which names none, for undefined
  * (`box_engine`'s inverse); a TypeError for another value.

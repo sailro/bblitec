@@ -3037,7 +3037,7 @@ function settleEntryWrapper(
 /**
  * Removes the function declarations nothing calls or reads (a shared
  * module's export the entry does not use): only a call by name or a read
- * as a value (`referencedFunction`) runs a declared function. Every other
+ * as a value (`referencedFunctions`) runs a declared function. Every other
  * function (the entry, a method, an accessor, an arrow) stands for itself,
  * and keeps what it reaches.
  */
@@ -3066,8 +3066,7 @@ export function dropUnreachedFunctions(
     const kept = reachedFunctions(programRoots(program));
     const handlers: IrFunction[] = [];
     const walk = walker((expression) => {
-        const target = referencedFunction(expression);
-        if (target) handlers.push(target);
+        handlers.push(...referencedFunctions(expression));
     });
     if ("statements" in dropped) walk.block(dropped);
     else walk.expression(dropped);
@@ -3082,15 +3081,24 @@ export function programRoots(program: IrProgram): IrFunction[] {
     return [program.entry, ...program.startup];
 }
 
-/** The function a call by name or a closure references, if it is one. */
-export function referencedFunction(
-    expression: IrExpression,
-): IrFunction | undefined {
-    return expression.kind === "closure"
-        ? expression.function
-        : expression.kind === "call" && expression.callee.kind === "function"
-          ? expression.callee.function
-          : undefined;
+/**
+ * The functions an expression references: a call by name's, a closure's,
+ * and an object literal's accessor halves (`get k() {}`, which a read of
+ * the object runs).
+ */
+export function referencedFunctions(expression: IrExpression): IrFunction[] {
+    if (expression.kind === "closure") return [expression.function];
+    if (expression.kind === "call" && expression.callee.kind === "function")
+        return [expression.callee.function];
+    if (expression.kind === "object-members")
+        return expression.members.flatMap((member) =>
+            member.kind === "accessor"
+                ? [member.get, member.set].filter(
+                      (half): half is IrFunction => half !== undefined,
+                  )
+                : [],
+        );
+    return [];
 }
 
 /**
@@ -3109,8 +3117,8 @@ export function reachedFunctions(
         reached.add(fn);
         walkFunction(fn, (expression) => {
             if (skipped?.(expression)) return;
-            const target = referencedFunction(expression);
-            if (target && !reached.has(target)) pending.push(target);
+            for (const target of referencedFunctions(expression))
+                if (!reached.has(target)) pending.push(target);
         });
     }
     return reached;

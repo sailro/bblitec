@@ -2236,7 +2236,9 @@ class Frontend {
             object: this.initializerThis(node),
             name,
         };
-        return this.at(node, { kind: "assign", target, value });
+        // A store's value is what it stores: a field defined without an
+        // initializer stores undefined, whatever type the field declares.
+        return this.at(node, { kind: "assign", target, value }, value.type);
     }
 
     /**
