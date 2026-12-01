@@ -965,6 +965,25 @@ main().catch(console.error);
     );
     // Both writes reach their slots, none the run-time lookup by name.
     assert.doesNotMatch(cpp, /bbl::set_shader_uniform\(/);
+    // A value typed as a tuple of the uniform's lanes is read lane by lane
+    // at run time; an array of any length is not.
+    const runtime = compileIrSource(
+        source(
+            'const color: readonly [number, number, number] = [canvas.width % 2, 0.5, 0.25];\n    setShaderVector3(material, "color", color);',
+        ),
+        { fileName: "shader-uniform-tuple.ts" },
+    ).cpp;
+    assert.match(runtime, /bbl::ir::tuple_number\(t\d+, 2\)/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    'const color: number[] = [canvas.width % 2, 0.5, 0.25];\n    setShaderVector3(material, "color", color);',
+                ),
+                { fileName: "shader-uniform-array.ts" },
+            ),
+        (error: unknown) => error instanceof CompileError,
+    );
     // A setter's width is its own: a scalar setter on a three-lane uniform refuses.
     assert.throws(
         () =>

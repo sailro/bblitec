@@ -1,7 +1,11 @@
 import ts from "typescript";
 import { CompilerSymbols } from "../compiler/symbols.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
-import { holdsOnly, isNullable } from "../compiler/type-facts.js";
+import {
+    fixedTupleElements,
+    holdsOnly,
+    isNullable,
+} from "../compiler/type-facts.js";
 import {
     assetPathCpp,
     executedModuleReference,
@@ -873,6 +877,13 @@ export function engineReach(
             knownValue.every((lane) => typeof lane === "number")
                 ? knownValue.map((lane) => floatLiteral(Number(lane)))
                 : undefined;
+        // A value typed as a tuple of exactly the uniform's lanes, read lane
+        // by lane at run time.
+        const typedLanes =
+            slot.count > 1 &&
+            given !== undefined &&
+            fixedTupleElements(checker, checker.getNonNullableType(given.type))
+                ?.length === slot.count;
         preparedCalls.set(call, (engine, [target, , value]) =>
             shaderUniformSlotWriteCpp(
                 engine,
@@ -881,7 +892,14 @@ export function engineReach(
                 slot.offset,
                 lanes ??
                     (value
-                        ? uniformComponentsFromBag(value, slot.count)
+                        ? typedLanes && !value.elements
+                            ? (
+                                  value.lanes?.(slot.count) ??
+                                  value.fail(
+                                      `${setter}'s value is not held as an array here.`,
+                                  )
+                              ).map((lane) => `static_cast<float>(${lane})`)
+                            : uniformComponentsFromBag(value, slot.count)
                         : refuse(call.node, `${setter} takes a value.`)),
             ),
         );
