@@ -497,7 +497,14 @@ import type {
     IrProgram,
     IrStatement,
 } from "./model.js";
-import { IrRefusal, refuse, refusalUnit, statementUnit } from "./refusal.js";
+import {
+    commitRefusals,
+    IrRefusal,
+    refuse,
+    refusalUnit,
+    statementUnit,
+    trialRefusals,
+} from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
 import { liftedUniformName } from "./shader-builders.js";
 import { engineHandleKind } from "./storage.js";
@@ -1205,6 +1212,12 @@ function reachInnerMarkup(
         });
 }
 
+/**
+ * What the engine reach records of a program. A function it follows per
+ * call that the program also calls out of run order (`mixed`) is walked
+ * out of run order at every call: the reach runs again with it
+ * `unordered`, the refusals of the attempt dropped.
+ */
 export function engineReach(
     program: IrProgram,
     facts: EngineFacts,
@@ -1212,6 +1225,40 @@ export function engineReach(
     options: IrEntryOptions,
     checker: ts.TypeChecker,
     compilerProgram: ts.Program,
+): EngineReach {
+    const unorderedFunctions = new Set<IrFunction>();
+    for (;;) {
+        const mixed: IrFunction[] = [];
+        const trial = trialRefusals(() =>
+            reachOnce(
+                program,
+                facts,
+                sourceFile,
+                options,
+                checker,
+                compilerProgram,
+                unorderedFunctions,
+                mixed,
+            ),
+        );
+        if (mixed.length === 0) {
+            const reach = commitRefusals(trial);
+            if (!reach) throw new Error("The engine reach stopped unrefused.");
+            return reach;
+        }
+        for (const fn of mixed) unorderedFunctions.add(fn);
+    }
+}
+
+function reachOnce(
+    program: IrProgram,
+    facts: EngineFacts,
+    sourceFile: ts.SourceFile,
+    options: IrEntryOptions,
+    checker: ts.TypeChecker,
+    compilerProgram: ts.Program,
+    unorderedFunctions: ReadonlySet<IrFunction>,
+    mixed: IrFunction[],
 ): EngineReach {
     const fileName = options.fileName;
     const features = new Set<Feature>(["core"]);
@@ -7710,7 +7757,8 @@ export function engineReach(
                         if (
                             !literal &&
                             !calledOnce(fn) &&
-                            ((referenced.has(fn) && !calledDirectly.has(fn)) ||
+                            (unorderedFunctions.has(fn) ||
+                                (referenced.has(fn) && !calledDirectly.has(fn)) ||
                                 !needsRunOrder(fn.body, parametersOf(fn)))
                         )
                             return bindAtRunTime(fn, args);
@@ -9230,20 +9278,14 @@ export function engineReach(
             );
     body(program.entry);
     // A function followed per call path ran in order at each call it
-    // followed; one also called out of run order would reach that call
-    // through what run order recorded.
+    // followed; one also called out of run order is walked out of run
+    // order at every call (`engineReach` runs again).
     for (const fn of followed)
-        for (const call of calledOnce(fn) ? [] : (callSites.get(fn) ?? []))
-            if (!followedCalls.has(call))
-                refusalUnit(
-                    undefined,
-                    () =>
-                        refuse(
-                            call.node,
-                            "A function running engine operations that record per call, called in run order and out of it, is not reached yet.",
-                        ),
-                    () => undefined,
-                );
+        if (
+            !calledOnce(fn) &&
+            (callSites.get(fn) ?? []).some((call) => !followedCalls.has(call))
+        )
+            mixed.push(fn);
     // The functions run order did not follow, each after the callers
     // whose call sites bind its parameters. A function no run reaches
     // (`runningFunctions`: a module's export the program does not use)

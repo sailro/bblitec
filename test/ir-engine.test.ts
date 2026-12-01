@@ -3309,6 +3309,42 @@ await startEngine(engine);
     assert.match(cpp, /bbl::set_mesh_material\(/);
 });
 
+test("walks a function called in run order and out of it out of run order at every call", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function tinted(color: [number, number, number]) {
+    const material = createStandardMaterial();
+    material.diffuseColor = color;
+    return material;
+}
+function row(engine: EngineContext, scene: SceneContext, color: [number, number, number]): void {
+    const count = Math.floor(Math.random() * 3) + 1;
+    for (let i = 0; i < count; i++) {
+        const box = createBox(engine);
+        box.material = tinted(color);
+        addToScene(scene, box);
+    }
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+row(engine, scene, [1, 0, 0]);
+const colors: [number, number, number][] = [[0, 1, 0], [0, 0, 1]];
+const picked = colors.filter(() => Math.random() > 0.5);
+for (const color of picked) row(engine, scene, color);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "mixed-run-order.ts" },
+    );
+    // `row`'s material reads its parameter (a walk per call), but the loop
+    // over a run-time list calls it out of run order: every call reaches
+    // it out of order, its box and material through their profiles.
+    assert.match(cpp, /begin_scene_mesh_profile/);
+    assert.match(cpp, /bbl::set_mesh_material\(/);
+});
+
 test("rotates a scene's environment, refused with a visible textured skybox either side of it", () => {
     const source = (
         load: string,
@@ -5143,11 +5179,12 @@ main().catch(console.error);
         addToScene(scene, await loadGltf(engine, "https://example.com/model" + i + ".glb"));`,
             /spelled differently on them/,
         ],
-        // A call out of run order reaches the function through none of them.
+        // A call out of run order walks the function out of run order at
+        // every call: its light, a factory without a runtime profile, refuses.
         [
             `lamp(scene);
     onBeforeRender(scene, () => lamp(scene));`,
-            /called in run order and out of it/,
+            /call-paths\.ts:7:5: An engine operation that records per call, where the engine reach does not walk it once in run order/,
         ],
     ] as const)
         assert.throws(
