@@ -13,6 +13,10 @@ import {
     validateObjectProperties,
 } from "../option-helpers.js";
 import type { Value } from "../types.js";
+import {
+    propertyAnimationGroupCpp,
+    propertyAnimationTargetsCpp,
+} from "../property-animation.js";
 import type { IntrinsicCallContext } from "./context.js";
 
 export interface AnimationIntrinsicContext
@@ -271,16 +275,11 @@ export function compileAnimationIntrinsic(
             } else {
                 context.expectKind(target, targetKind, argumentAt(call, 1));
                 engine = context.requireEngine(target, call);
-                targetsCpp = `{${paths
-                    .map(
-                        () =>
-                            `bbl::PropertyAnimationTarget{` +
-                            `bbl::PropertyAnimationTargetKind::${targetKind}, ` +
-                            (targetKind === "mesh"
-                                ? `${target.cpp}, 0u, {}}`
-                                : `{}, ${target.cpp}.value, {}}`),
-                    )
-                    .join(", ")}}`;
+                targetsCpp = propertyAnimationTargetsCpp(
+                    targetKind,
+                    target.cpp,
+                    paths.length,
+                );
                 context.expectSameEngine(manager, target, call);
             }
             const options =
@@ -301,11 +300,13 @@ export function compileAnimationIntrinsic(
                     kind: "handle",
                     handle: "property-animation-group",
                 },
-                cpp:
-                    `bbl::create_property_animation_group(` +
-                    `${manager.cpp}, ${engine}, ` +
-                    `${targetsCpp}, ` +
-                    `${clip.cpp}, ${options})`,
+                cpp: propertyAnimationGroupCpp(
+                    manager.cpp,
+                    engine,
+                    targetsCpp,
+                    clip.cpp,
+                    options,
+                ),
                 engineCpp: engine,
             };
         }
