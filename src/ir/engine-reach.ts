@@ -350,6 +350,8 @@ import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     PBR_LAYER_SETTERS,
     PBR_SUBSURFACE,
+    PBR_TRACKED_LAYER_FIELDS,
+    type PbrLayerSetterName,
     pbrSubsurfaceCall,
     type Color3Lanes,
     type Vec2Lanes,
@@ -653,6 +655,8 @@ type Reached =
     | { readonly kind: "animation-clip"; readonly clip: PropertyAnimationClip }
     /** A property animation group. */
     | { readonly kind: "property-animation-group" }
+    /** `createMorphTargets`' result, which a mesh's `morphTargets` store attaches. */
+    | { readonly kind: "morph-targets" }
     /** An animation group mask generation folded: its target names and mode. */
     | {
           readonly kind: "animation-group-mask";
@@ -755,6 +759,8 @@ export type StoreSpelling =
       }
     /** A rect area light's `emissionTexture` store of the image `processAreaLightTexture` made. */
     | { readonly kind: "area-light-emission" }
+    /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
+    | { readonly kind: "tracked-layer-field"; readonly field: string }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
     | { readonly kind: "style-attribute"; readonly declarations: string }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
@@ -795,6 +801,13 @@ export function engineReach(
         (node) => node,
         (spelling) => JSON.stringify(spelling),
     );
+    /** The PBR layer setters run on each material, in run order. */
+    const materialLayers = new WeakMap<Reached, Set<PbrLayerSetterName>>();
+    /** The layers `installPbrTracking` wrapped on each material it tracked: those set before it. */
+    const trackedMaterials = new WeakMap<
+        Reached,
+        ReadonlySet<PbrLayerSetterName>
+    >();
     const taskTextures = new Map<ts.Node, GeometryTaskTexture>();
     const taskTargets = new Map<ts.Node, TaskTarget>();
     let engineMsaaSamples: 1 | 4 | undefined;
@@ -2015,6 +2028,19 @@ export function engineReach(
         if (postProcessEffect(name) || postProcessComposite(name))
             return postProcessCall(name, call);
         switch (name) {
+            case "createMorphTargets":
+                return { kind: "morph-targets" };
+            case "installPbrTracking":
+                if (args[0]?.kind !== "material")
+                    return refuse(
+                        call.node,
+                        "installPbrTracking takes a material the engine reach knows.",
+                    );
+                trackedMaterials.set(
+                    args[0],
+                    new Set(materialLayers.get(args[0])),
+                );
+                return undefined;
             case "createEngine": {
                 const options = argument(call, 1);
                 if (options) {
@@ -2294,6 +2320,11 @@ export function engineReach(
             case "setPbrSheen":
             case "setPbrAnisotropy": {
                 const setter = PBR_LAYER_SETTERS[name];
+                if (args[0])
+                    materialLayers.set(
+                        args[0],
+                        new Set([...(materialLayers.get(args[0]) ?? []), name]),
+                    );
                 const index = scenePbrMaterialOf(name, call, args);
                 const options = argument(call, 1);
                 const object = options && unview(options);
@@ -4405,6 +4436,27 @@ export function engineReach(
             );
             return;
         }
+        // A morph attachment on a scene mesh, which composition reads
+        // (`recordSceneMeshDeformation`), before the engine starts.
+        if (name === "morphTargets") {
+            if (owner?.kind !== "mesh" || value?.kind !== "morph-targets")
+                return refuse(
+                    node,
+                    "A morph attachment other than createMorphTargets' result on a scene mesh is not reached yet.",
+                );
+            if (!plain || started)
+                return refuse(
+                    node,
+                    "A mesh's morph targets take a plain store before startEngine.",
+                );
+            sceneManifest.recordSceneMeshDeformation(
+                owner.sceneMeshIndex,
+                "morphTargets",
+                node,
+            );
+            reachFeature("mesh:morph-targets", node);
+            return;
+        }
         if (owner?.kind === "mesh" && name === "receiveShadows") {
             if (!plain)
                 refuse(node, "A mesh's receiveShadows takes a plain store.");
@@ -4747,6 +4799,11 @@ export function engineReach(
                 stored.node,
                 "A mesh material stored out of run order, on one of several paths the reach walks, is not reached yet.",
             );
+        if (!ordered && name === "morphTargets")
+            refuse(
+                stored.node,
+                "A mesh's morph targets attached out of run order are not reached yet: composition reads the attachment.",
+            );
         if (!ordered && name === "camera")
             refuse(
                 stored.node,
@@ -4929,6 +4986,31 @@ export function engineReach(
             engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
+        else if (value.kind === "assign" && value.target.kind === "property") {
+            // A PBR layer's field a tracked material re-uploads at once.
+            const layer = unview(value.target.object);
+            const tracked =
+                layer.kind === "property" &&
+                engineHandleKind(layer.object.type) === "material"
+                    ? PBR_TRACKED_LAYER_FIELDS[layer.name]
+                    : undefined;
+            const field = tracked?.fields[value.target.name];
+            if (!tracked || field === undefined || layer.kind !== "property")
+                return;
+            const material = boundValue(layer.object);
+            if (
+                !material ||
+                !trackedMaterials.get(material)?.has(tracked.setter)
+            )
+                refuse(
+                    value.node,
+                    "A PBR layer field written on a material without installPbrTracking after its layer's setter, whose UBO the pin re-uploads only at a later dirty mark, is not reached.",
+                );
+            storeSpellings.set(value.node, {
+                kind: "tracked-layer-field",
+                field,
+            });
+        }
     };
     /**
      * The shader plugins a `loadSplat` call's third argument lists, an
@@ -8903,6 +8985,7 @@ const RECORDED_STORES: readonly string[] = [
     "toneMappingEnabled",
     "toneMapping",
     "receiveShadows",
+    "morphTargets",
     "id",
     "includedOnlyMeshIds",
     ...MATERIAL_COMPOSITION_STORES,

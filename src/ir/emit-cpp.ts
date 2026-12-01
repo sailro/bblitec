@@ -1103,13 +1103,15 @@ class ProgramEmitter {
      * or, held in a dynamic place, the one its type names (storage's
      * `engineHandleKind`), which a read unboxes checked: a type assertion's
      * (`scene.camera as FreeCamera`, where the read's own type is a union),
-     * else the type under it.
+     * else the type under it. A view of another type (`mesh as { material?:
+     * unknown }`) keeps the engine object its operand holds.
      */
     private engineTypeOf(
         expression: IrExpression,
     ): EngineObjectKind | undefined {
         return (
             handleOf(held(this.storage.representation(expression))) ??
+            handleOf(held(this.storage.representation(unview(expression)))) ??
             engineHandleKind(expression.type) ??
             engineHandleKind(unview(expression).type)
         );
@@ -1318,14 +1320,12 @@ class ProgramEmitter {
         value: IrExpression,
         scope: Scope,
     ): readonly string[] | undefined {
-        if (
-            value.kind !== "assign" ||
-            value.target.kind !== "property" ||
-            value.target.object.kind !== "property" ||
-            !this.engineTypeOf(value.target.object.object)
-        )
+        if (value.kind !== "assign" || value.target.kind !== "property")
             return undefined;
-        const vector = value.target.object;
+        // Through a view of the member (`material._anisotropy!.intensity`).
+        const vector = unview(value.target.object);
+        if (vector.kind !== "property" || !this.engineTypeOf(vector.object))
+            return undefined;
         return this.engine(value.node, scope).vectorComponentWrite(
             this.engineOperand(vector.object, scope),
             vector.name,

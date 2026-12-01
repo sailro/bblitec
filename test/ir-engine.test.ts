@@ -2397,6 +2397,141 @@ main().catch(console.error);
         assert.ok(manifest.features.includes(feature), feature);
 });
 
+test("attaches morph targets built from a sphere's data and drives their weights each frame", () => {
+    const source = (attach: string) => `import { addToScene, createArcRotateCamera, createEngine, createMorphTargets, createSceneContext, createSphere, createSphereData, createStandardMaterial, onBeforeRender, registerScene, setMorphTargetWeights, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const data = createSphereData({ segments: 16 });
+    const deltas = new Float32Array(data.vertexCount * 3);
+    for (let i = 0; i < data.vertexCount; i++) deltas[i * 3 + 1] = data.positions[i * 3 + 1]!;
+    const sphere = createSphere(engine, { segments: 16 }) as Mesh & { morphTargets?: unknown };
+    const morph = createMorphTargets(engine, [{ positions: deltas, normals: null }], data.vertexCount, [0.5]);
+    ${attach}
+    (sphere as { material?: unknown }).material = createStandardMaterial();
+    addToScene(scene, sphere);
+    const weights = new Float32Array([0]);
+    onBeforeRender(scene, () => {
+        weights[0] = 1;
+        setMorphTargetWeights(engine, morph, weights);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("sphere.morphTargets = morph;"),
+        { fileName: "morph.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::mesh_data_value\(bbl::create_sphere_data\(bbl::SphereOptions\{16/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_morph_targets\(bbl::ir::typed_array<float>\(.*std::vector<float>\{\}, .*static_cast<float>\(0\.5\)\)/,
+    );
+    assert.match(cpp, /bbl::attach_morph_targets\(/);
+    // A mesh typed as an intersection, and stored through a view of
+    // another type, is still the engine's mesh.
+    assert.match(cpp, /bbl::set_mesh_material\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::set\([^;]*"(?:morphTargets|material)"/);
+    assert.match(cpp, /bbl::set_morph_target_weights\(.*bbl::ir::typed_array<float>\(/);
+    assert.ok(manifest.features.includes("mesh:morph-targets"));
+    assert.ok(manifest.sceneMeshes?.some((mesh) => mesh.morphTargets));
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("setTimeout(() => { sphere.morphTargets = morph; }, 0);"),
+                { fileName: "late-morph.ts" },
+            ),
+        /morph targets attached out of run order/,
+    );
+});
+
+test("parents meshes in chains over a run-time list, and refuses a parent of another kind", () => {
+    const source = (parent: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, setParent, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const meshes: Mesh[] = [];
+    for (let i = 0; i < 6; i++) meshes.push(createBox(engine));
+    for (let i = 1; i < meshes.length; i++) if (i % 3 !== 0) setParent(meshes[i]!, ${parent});
+    setParent(meshes[0]!, null);
+    for (const mesh of meshes) addToScene(scene, mesh);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source("meshes[i - 1]!"), {
+        fileName: "parents.ts",
+    });
+    assert.match(cpp, /bbl::set_mesh_parent\(.*bbl::ir::/);
+    assert.match(cpp, /bbl::set_mesh_parent\([^;]*bbl::MeshHandle\{\}\)/);
+    assert.ok(manifest.features.includes("mesh:parenting"));
+    assert.throws(
+        () => compileIrSource(source("scene.camera"), { fileName: "camera-parent.ts" }),
+        /setParent: a mesh's parent is a mesh, a transform node or null/,
+    );
+});
+
+test("writes a tracked PBR material's anisotropy intensity each frame, and refuses it untracked", () => {
+    const source = (tracking: string) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, onBeforeRender, registerScene, setPbrAnisotropy, startEngine } from "babylon-lite";
+import { installPbrTracking } from "babylon-lite/material/tracking/pbr-tracking";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createPbrMaterial({});
+    setPbrAnisotropy(material, { isEnabled: true, intensity: 0.5, direction: [1, 0] });
+    ${tracking}
+    const sphere = createSphere(engine);
+    sphere.material = material;
+    addToScene(scene, sphere);
+    let a = 0;
+    onBeforeRender(scene, () => {
+        a += 0.01;
+        material._anisotropy!.intensity = Math.cos(a);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("installPbrTracking(material);"),
+        { fileName: "tracked.ts" },
+    );
+    assert.match(cpp, /\.anisotropy_intensity = static_cast<float>\(/);
+    assert.doesNotMatch(cpp, /installPbrTracking|install_pbr_tracking/);
+    assert.ok(manifest.features.includes("material:tracking"));
+    assert.throws(
+        () => compileIrSource(source(""), { fileName: "untracked.ts" }),
+        /without installPbrTracking/,
+    );
+    // Installed before the layer's setter, tracking does not wrap the layer.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("installPbrTracking(material);").replace(
+                    /( {4}setPbrAnisotropy\([^\n]*\n)( {4}installPbrTracking\(material\);\n)/,
+                    "$2$1",
+                ),
+                { fileName: "tracked-early.ts" },
+            ),
+        /without installPbrTracking after its layer's setter/,
+    );
+});
+
 test("stores a processed area-light image as a rect area light's emission", () => {
     const source = (stored: string) => `import { addToScene, createArcRotateCamera, createEngine, createRectAreaLight, createSceneContext, createStandardMaterial, enableRectAreaLights, loadTexture2D, processAreaLightTexture, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
 async function main(): Promise<void> {

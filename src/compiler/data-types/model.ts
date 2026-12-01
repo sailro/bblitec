@@ -54,6 +54,7 @@ export type HandleKind =
     | "audio-context"
     | "camera"
     | "property-animation-group"
+    | "morph-targets"
     | "ui-element"
     | "utility-layer"
     | "pointer-drag"
