@@ -292,6 +292,12 @@ export interface EngineOperand {
         readonly names: readonly string[];
         readonly field: (name: string) => EngineOperand | undefined;
     };
+    /**
+     * A dictionary a local holds (`Record<string, T>`, no named property):
+     * its value at a key, read at run time, which only a key the engine
+     * reach knows set may ask (a node material's textures).
+     */
+    readonly entry?: (name: string) => EngineOperand | undefined;
     /** An array literal operand's elements, spelled when asked. */
     readonly elements?: () => readonly EngineOperand[];
     /**
@@ -2226,7 +2232,7 @@ function engineCallResult(
 }
 
 function spelledField(operand: EngineOperand, operation: string): SpelledField {
-    const { elements, lanes } = operand;
+    const { elements, lanes, entry } = operand;
     const field = operand.field ?? operand.record?.field;
     const fields = objectFields(operand.expression);
     const names = fields ? [...fields.keys()] : operand.record?.names;
@@ -2270,6 +2276,14 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
                           generationValue(named.expression) !== undefined
                           ? spelledField(named, operation)
                           : undefined;
+                  },
+              }
+            : {}),
+        ...(entry
+            ? {
+                  entry: (name: string) => {
+                      const named = entry(name);
+                      return named && spelledField(named, operation);
                   },
               }
             : {}),

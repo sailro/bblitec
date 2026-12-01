@@ -234,6 +234,29 @@ export function rewriteFunction(
     fn: IrFunction,
     replace: (expression: IrExpression) => IrExpression | undefined,
 ): void {
+    const { expression, block } = rewriter(replace);
+    fn.parameters.forEach((parameter, index) => {
+        const initializer =
+            parameter.initializer && expression(parameter.initializer);
+        if (initializer !== parameter.initializer)
+            fn.parameters[index] = {
+                ...parameter,
+                ...(initializer && { initializer }),
+            };
+    });
+    block(fn.body);
+}
+
+/**
+ * `rewriteFunction`'s rewrite of one expression (rebuilt where `replace`
+ * answers for one it holds, else itself) and of one block, in place.
+ */
+export function rewriter(
+    replace: (expression: IrExpression) => IrExpression | undefined,
+): {
+    readonly expression: (value: IrExpression) => IrExpression;
+    readonly block: (value: IrBlock) => void;
+} {
     /** `values` each mapped, or `values` itself when none changed. */
     function each<T>(values: readonly T[], map: (value: T) => T): readonly T[] {
         const mapped = values.map(map);
@@ -554,13 +577,5 @@ export function rewriteFunction(
             value.statements[index] = statement(child);
         });
     };
-    fn.parameters.forEach((parameter, index) => {
-        const initializer = optional(parameter.initializer);
-        if (initializer !== parameter.initializer)
-            fn.parameters[index] = {
-                ...parameter,
-                ...(initializer && { initializer }),
-            };
-    });
-    block(fn.body);
+    return { expression, block };
 }

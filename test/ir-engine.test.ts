@@ -2475,6 +2475,143 @@ test("refuses a run-time read of a compressed graph generation decoded", () => {
     );
 });
 
+/**
+ * A node-material scene loading the textures its compressed graph's blocks
+ * name, in a loop over the decoded blocks (`continue` past the others, a
+ * `try` around each load), into a record; `textures` the material takes.
+ */
+const graphTexturesSource = (textures: string): string =>
+    `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createSolidTexture2D, loadTexture2D, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+import type { Texture2D } from "babylon-lite";
+const GRAPH = "${gzipSync(
+        JSON.stringify({
+            blocks: [
+                { id: 1, customType: "BABYLON.InputBlock", name: "a" },
+                {
+                    id: 2,
+                    customType: "BABYLON.TextureBlock",
+                    name: "Bump texture",
+                    texture: { url: "/textures/bump.png", invertY: false },
+                },
+                {
+                    id: 3,
+                    customType: "BABYLON.TextureBlock",
+                    name: "Albedo texture",
+                    texture: { url: "" },
+                },
+                {
+                    id: 4,
+                    customType: "BABYLON.TextureBlock",
+                    name: "Albedo texture",
+                    texture: { url: "/textures/albedo.png" },
+                },
+            ],
+        }),
+    ).toString("base64")}";
+async function decode<T>(encoded: string): Promise<T> {
+    const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return (await new Response(stream).json()) as T;
+}
+function sanitize(name: string): string {
+    return name.replace(/[^A-Za-z0-9_]/g, "_");
+}
+async function loadGraphTextures(engine: Parameters<typeof loadTexture2D>[0], json: unknown): Promise<Record<string, Texture2D>> {
+    const blocks = (json as { blocks?: Array<Record<string, unknown>> }).blocks ?? [];
+    const out: Record<string, Texture2D> = {};
+    for (const b of blocks) {
+        if (b.customType !== "BABYLON.TextureBlock") continue;
+        const tex = b.texture as { url?: string; invertY?: boolean } | undefined;
+        const url = tex?.url && tex.url.length > 0 ? tex.url : undefined;
+        if (!url) continue;
+        const key = sanitize(b.name as string);
+        try {
+            out[key] = await loadTexture2D(engine, url, { invertY: tex?.invertY ?? true });
+        } catch (e) {
+            console.warn("failed to load", key, e);
+        }
+    }
+    return out;
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const json = await decode<Record<string, unknown>>(GRAPH);
+    const loaded = await loadGraphTextures(engine, json);
+    const white = createSolidTexture2D(engine, 1, 1, 1, 1);
+    const fallback: Record<string, Texture2D> = { Bump_texture: white, Albedo_texture: white };
+    const textures = ${textures};
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json, textures });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+
+test("unrolls a loop over a decoded graph's blocks at generation, one load per texture block", () => {
+    const { cpp, manifest } = compileIrSource(
+        graphTexturesSource("{ ...fallback, ...loaded }"),
+        { fileName: "node-graph-textures.ts", publicUrl: pinnedLabPublicUrl() },
+    );
+    assert.doesNotMatch(cpp, /customType|sanitize|BABYLON/);
+    assert.equal(cpp.match(/bbl::load_file_texture\(/g)?.length, 2);
+    for (const name of ["Bump_texture", "Albedo_texture"]) {
+        assert.match(cpp, new RegExp(`bbl::ir::box\\(std::string\\("${name}"\\)\\)`));
+        assert.match(
+            cpp,
+            new RegExp(
+                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::get\\(l\\d+_textures, "${name}"`,
+            ),
+        );
+    }
+    assert.deepEqual(manifest.nodeMaterials?.[0]?.textureNames, [
+        "Bump_texture",
+        "Albedo_texture",
+    ]);
+});
+
+test("refuses a node material's texture a load in a try may leave unset", () => {
+    assert.throws(
+        () =>
+            compileIrSource(graphTexturesSource("loaded"), {
+                fileName: "node-graph-textures-unset.ts",
+                publicUrl: pinnedLabPublicUrl(),
+            }),
+        /A node material's texture 'Bump_texture' a run may leave unset/,
+    );
+});
+
+test("refuses a node material's textures record a store at a key generation does not know fills", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createSolidTexture2D, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+import type { Texture2D } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const textures: Record<string, Texture2D> = {};
+    textures[location.hash] = createSolidTexture2D(engine, 1, 1, 1, 1);
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, textures });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+                { fileName: "node-open-textures.ts" },
+            ),
+        /A node material's textures record a store at a key generation does not know fills/,
+    );
+});
+
 test("erases a store of an engine object's member its pinned type does not declare, which nothing reads", () => {
     const source = (read: string) =>
         `import { addToScene, createArcRotateCamera, createEngine, createGround, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
