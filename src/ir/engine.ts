@@ -19,6 +19,7 @@ import {
 import { opensCanvasReadyGate } from "../compiler/ui-operations.js";
 import {
     CompilerSymbols,
+    declaredIn,
     libraryGlobal,
     libraryName,
     pinnedConstantProperty,
@@ -65,6 +66,12 @@ import {
     producedGltfDocument,
 } from "../compiler/executed-gltf-function.js";
 import { executeApplicationFunction } from "../compiler/executed-application-function.js";
+import {
+    decodedGzipBase64Json,
+    isGzipBase64JsonDecoder,
+    isInputNameAliasRestorer,
+    restoreInputNameAliases,
+} from "../compiler/compressed-json.js";
 
 /**
  * The generation stage of an engine program, between the frontend and
@@ -205,6 +212,7 @@ export function engineStage(
     // nor does a branch generation does not take (a debug import).
     recordLocalInitializers(program);
     foldGltfProducers(program, checker);
+    foldCompressedJson(program, checker);
     foldPackagedFetches(program);
     pruneSettledBranches(program);
     const helpers = pageRealm ? [] : settleAwaitedHelpers(program, checker);
@@ -229,6 +237,7 @@ export function engineStage(
     // The folds replaced initializers: what follows reads the folded ones.
     recordLocalInitializers(program);
     foldQueries(program);
+    eraseUnreadHandleExpandos(program, checker);
     pruneSettledBranches(program);
     flattenLiteralSpreads(program);
     splitCreationCases(program, checker);
@@ -356,7 +365,9 @@ const programFields = new WeakMap<
  * which no object literal holds.
  */
 function engineObjectStore(object: IrExpression): boolean {
-    return object.kind !== "view" && engineHandleKind(object.type) !== undefined;
+    return (
+        object.kind !== "view" && engineHandleKind(object.type) !== undefined
+    );
 }
 /** Whether nothing writes a property named `name` (`programFields`). */
 export function unwrittenField(program: IrProgram, name: string): boolean {
@@ -973,7 +984,9 @@ export function generationValue(
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     switch (expression.kind) {
         case "constant":
-            return expression.value;
+            return decodedDocuments.has(expression)
+                ? decodedDocuments.get(expression)
+                : expression.value;
         case "view":
             return generationValue(expression.value);
         case "local": {
@@ -1673,6 +1686,168 @@ function foldGltfProducers(program: IrProgram, checker: ts.TypeChecker): void {
             };
         });
     for (const call of folded) dropUnreachedFunctions(program, call);
+}
+
+/** The JSON documents awaits of compressed documents fold to (`foldCompressedJson`). */
+const decodedDocuments = new WeakMap<IrExpression, GenerationValue>();
+
+/**
+ * Whether a value is a JSON document generation decoded
+ * (`foldCompressedJson`): only generation reads it, a run never.
+ */
+export function isDecodedDocument(expression: IrExpression): boolean {
+    return decodedDocuments.has(expression);
+}
+
+/**
+ * An await of a compressed JSON document, decoded at generation as the
+ * entry compiler's `compileCompressedJsonCall` decodes it: a call of a
+ * gzip/base64 JSON decoder (`isGzipBase64JsonDecoder`) over a string
+ * generation knows, its `then` of an input-name alias restorer
+ * (`isInputNameAliasRestorer`), or a call without arguments of a function
+ * returning one. The await becomes the document (`isDecodedDocument`);
+ * a function no other call reaches goes, and so does the declaration of a
+ * local only what went read (the encoded text, the restorer's binding),
+ * its initializer running no code.
+ */
+function foldCompressedJson(program: IrProgram, checker: ts.TypeChecker): void {
+    const readBefore = localReads(program);
+    const folded: IrExpression[] = [];
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (expression.kind !== "await") return undefined;
+            const document = settledDocument(checker, expression.value);
+            if (document === undefined) return undefined;
+            folded.push(expression.value);
+            const value: IrExpression = {
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value: undefined,
+            };
+            decodedDocuments.set(value, document);
+            return value;
+        });
+    if (folded.length === 0) return;
+    for (const awaited of folded) dropUnreachedFunctions(program, awaited);
+    const readAfter = localReads(program);
+    const accessors = definesAccessors(program);
+    const dropped = new Map<IrLocal, IrExpression | undefined>();
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (
+                statement.kind !== "declare" ||
+                !readBefore.has(statement.local) ||
+                readAfter.has(statement.local) ||
+                (statement.initializer &&
+                    hasEffects(statement.initializer, accessors))
+            )
+                return undefined;
+            dropped.set(statement.local, statement.initializer);
+            return null;
+        });
+    // A closure captures a dropped local no more.
+    for (const fn of program.functions) {
+        const kept = fn.captures.filter((local) => !dropped.has(local));
+        fn.captures.splice(0, fn.captures.length, ...kept);
+    }
+    for (const initializer of dropped.values())
+        if (initializer) dropUnreachedFunctions(program, initializer);
+}
+
+/** The document a promise of a compressed JSON document settles with (`foldCompressedJson`). */
+function settledDocument(
+    checker: ts.TypeChecker,
+    expression: IrExpression,
+    visiting = new Set<IrFunction>(),
+): GenerationValue | undefined {
+    const call = unview(expression);
+    if (call.kind !== "call" || call.arguments.some((each) => each.spread))
+        return undefined;
+    if (
+        call.callee.kind === "intrinsic" &&
+        call.callee.name === "Promise.prototype.then" &&
+        call.callee.receiver &&
+        call.arguments.length === 1
+    ) {
+        const restorer = callbackFunction(call.arguments[0]!.value);
+        const settled =
+            restorer &&
+            ts.isFunctionDeclaration(restorer.declaration) &&
+            isInputNameAliasRestorer(checker, restorer.declaration)
+                ? settledDocument(checker, call.callee.receiver, visiting)
+                : undefined;
+        return settled === undefined
+            ? undefined
+            : jsonDocument(restoreInputNameAliases(settled), call.node);
+    }
+    if (call.callee.kind !== "function") return undefined;
+    const fn = call.callee.function;
+    if (
+        ts.isFunctionDeclaration(fn.declaration) &&
+        isGzipBase64JsonDecoder(checker, fn.declaration)
+    ) {
+        const [encoded] = call.arguments;
+        const text =
+            encoded && call.arguments.length === 1
+                ? generationValue(encoded.value)
+                : undefined;
+        if (typeof text !== "string")
+            return refuse(
+                call.node,
+                "A gzip/base64 JSON decoder's argument is one string generation knows.",
+            );
+        let decoded: unknown;
+        try {
+            decoded = decodedGzipBase64Json(text);
+        } catch (error) {
+            return refuse(
+                call.node,
+                `Unable to decode the static gzip/base64 JSON: ${String(error)}`,
+            );
+        }
+        return jsonDocument(decoded, call.node);
+    }
+    const [only] = fn.body.statements;
+    if (
+        call.arguments.length !== 0 ||
+        fn.parameters.length !== 0 ||
+        fn.async ||
+        fn.generator ||
+        fn.owner ||
+        fn.body.statements.length !== 1 ||
+        only?.kind !== "return" ||
+        !only.value ||
+        visiting.has(fn)
+    )
+        return undefined;
+    visiting.add(fn);
+    try {
+        return settledDocument(checker, only.value, visiting);
+    } finally {
+        visiting.delete(fn);
+    }
+}
+
+/** A `JSON.parse` result, as the generation value it is. */
+function jsonDocument(json: unknown, site: ts.Node): GenerationValue {
+    if (
+        json === null ||
+        typeof json === "string" ||
+        typeof json === "number" ||
+        typeof json === "boolean"
+    )
+        return json;
+    if (Array.isArray(json))
+        return json.map((each: unknown) => jsonDocument(each, site));
+    if (typeof json === "object")
+        return Object.fromEntries(
+            Object.entries(json).map(([key, each]) => [
+                key,
+                jsonDocument(each, site),
+            ]),
+        );
+    return refuse(site, "A JSON document holds a value JSON cannot represent.");
 }
 
 /**
@@ -2620,7 +2795,9 @@ function onlyAwaited(program: IrProgram, fn: IrFunction): boolean {
                 calls = Number.POSITIVE_INFINITY;
             if (callsFn(expression)) calls++;
             const operand =
-                expression.kind === "await" ? unview(expression.value) : undefined;
+                expression.kind === "await"
+                    ? unview(expression.value)
+                    : undefined;
             if (operand && callsFn(operand)) awaited++;
             const list =
                 operand?.kind === "call" &&
@@ -3861,6 +4038,65 @@ function isUnreadGlobalExpando(
         isGlobalObject(value.target.object) &&
         !reads.has(value.target.name)
     );
+}
+
+/**
+ * `(mesh as Mesh & { layerMask?: number }).layerMask = 1`: an own property
+ * stored on an engine object that its pinned type does not declare, which
+ * only a type of the program declares, under a name no read of the program
+ * names, its value running no code. Neither the pin nor the program reads
+ * it: the store is erased. A program reading
+ * an engine object's member under a key generation does not know keeps it.
+ */
+function eraseUnreadHandleExpandos(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    const stores = new Set<IrPlace | IrExpression>();
+    const reads = new Set<string>();
+    let keyedHandleRead = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "assign") stores.add(expression.target);
+        });
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (stores.has(expression)) return;
+            if (expression.kind === "property") reads.add(expression.name);
+            else if (expression.kind === "element") {
+                const key = generationValue(expression.index);
+                if (typeof key === "string") reads.add(key);
+                else if (engineHandleKind(unview(expression.object).type))
+                    keyedHandleRead = true;
+            }
+        });
+    if (keyedHandleRead) return;
+    const accessors = definesAccessors(program);
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "expression") return undefined;
+            const store = statement.value;
+            if (
+                store.kind !== "assign" ||
+                store.operator !== undefined ||
+                store.target.kind !== "property" ||
+                reads.has(store.target.name) ||
+                hasEffects(store.value, accessors)
+            )
+                return undefined;
+            const owner = unview(store.target.object);
+            const viewed = checker.getPropertyOfType(
+                store.target.object.type,
+                store.target.name,
+            );
+            return owner.kind === "local" &&
+                engineHandleKind(owner.type) !== undefined &&
+                !checker.getPropertyOfType(owner.type, store.target.name) &&
+                viewed &&
+                !declaredIn(viewed, "babylon")
+                ? null
+                : undefined;
+        });
 }
 
 /** `canvas.dataset` of a canvas the PAL surface stands in for. */
