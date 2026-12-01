@@ -7237,3 +7237,36 @@ console.log(info.hit ? (info.pickedMesh?.name ?? "") : "miss");
     );
     assert.ok(manifest.features.includes("mesh:visible"));
 });
+
+test("removes a mesh from its scene wherever it runs, and a light in run order", () => {
+    const source = (late: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createSceneContext, registerScene, removeFromScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+addToScene(scene, box);
+const light = createHemisphericLight([0, 1, 0]);
+addToScene(scene, light);
+${late}
+await registerScene(scene);
+await startEngine(engine);
+if (Math.random() > 0.5) removeFromScene(scene, box);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("removeFromScene(scene, light);"),
+        { fileName: "remove.ts" },
+    );
+    assert.equal(cpp.split("bbl::remove_from_scene(").length - 1, 2);
+    assert.ok(manifest.features.includes("scene:remove"));
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("").replace(
+                    "removeFromScene(scene, box);",
+                    "removeFromScene(scene, light);",
+                ),
+                { fileName: "remove-late-light.ts" },
+            ),
+        /records per call, where the engine reach does not walk it once in run order/,
+    );
+});

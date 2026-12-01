@@ -439,6 +439,21 @@ export const MORPH_TARGETS = {
 } as const;
 
 /**
+ * `removeFromScene(scene, resource)` (src/scene/scene-core.ts) as both
+ * pipelines spell it: a mesh, a light or a scene node, which the native
+ * removal dispatches by handle; a transform node or an imported root also
+ * reaches the node transforms.
+ */
+export const SCENE_REMOVAL = {
+    feature: "scene:remove",
+    nodeFeature: "scene:node-transforms",
+    /** The node kinds whose removal reaches `nodeFeature`. */
+    nodeKinds: ["scene-node", "transform-node", "asset-root"],
+    cpp: (scene: string, resource: string): string =>
+        `bbl::remove_from_scene(${scene}, ${resource})`,
+} as const;
+
+/**
  * GPU picking (src/picking/gpu-picker.ts, detailed-picking.ts) as both
  * pipelines spell it: the picker a scene owns, a pick (ready when it
  * returns: the readback waits on submitted work), the detailed pipeline's
@@ -3751,6 +3766,16 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [scene, resource]) =>
             `bbl::add_to_scene(${scene}, ${resource})`,
+        synchronous: true,
+    },
+    /** A light's removal and a node's feature are the engine reach's. */
+    removeFromScene: {
+        ordered: true,
+        features: [SCENE_REMOVAL.feature],
+        parameters: [handle("scene"), handle("scene-node")],
+        required: 2,
+        spell: (_engine, [scene, resource]) =>
+            SCENE_REMOVAL.cpp(scene ?? "", resource ?? ""),
         synchronous: true,
     },
     createSphere: {

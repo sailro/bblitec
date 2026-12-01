@@ -127,6 +127,7 @@ import {
     animationFadeTargetCpp,
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
+    SCENE_REMOVAL,
     SCENE_SKELETON,
     rectAreaLightingCpp,
     rectAreaLtcTables,
@@ -4688,6 +4689,29 @@ export function engineReach(
                 recordSceneLight(sceneManifest, scene.value, resource.value);
                 return undefined;
             }
+            // A light leaves the scene's light topology; a node reaches the
+            // node transforms, as the entry compiler's removal does.
+            case "removeFromScene": {
+                const [scene, resource] = args;
+                if (resource?.kind === "light") {
+                    if (scene?.kind !== "scene")
+                        return refuse(
+                            call.node,
+                            "A light removed from a scene the engine reach does not know.",
+                        );
+                    sceneManifest.removeSceneLight(scene.value, resource.value);
+                } else if (resource?.kind === "asset")
+                    reachFeature(SCENE_REMOVAL.nodeFeature, call.node);
+                else if (
+                    resource?.kind !== "mesh" &&
+                    resource?.kind !== "runtime-mesh"
+                )
+                    return refuse(
+                        call.node,
+                        "removeFromScene takes a mesh, a light or an imported root the engine reach knows here.",
+                    );
+                return undefined;
+            }
             case "createGeometryRendererTask": {
                 const options =
                     argument(call, 0) ??
@@ -7337,15 +7361,15 @@ export function engineReach(
         call: IrExpression,
         operation: EngineOperation,
     ): "whole" | "profile" | undefined => {
-        // A mesh added to a scene records nothing, nor does an entity of a
-        // glTF container whose entities are its root alone
-        // (`gltfEntitiesSoleRoot`); a light adds to the scene's lights,
-        // which run order counts.
+        // A mesh added to a scene or removed from it records nothing, nor
+        // does an entity of a glTF container whose entities are its root
+        // alone (`gltfEntitiesSoleRoot`); a light joins or leaves the
+        // scene's lights, which run order counts.
         const added = argument(call, 1);
         const entity = added && boundValue(added);
         if (
             recordsNothingPerCall(operation) ||
-            (name === "addToScene" &&
+            ((name === "addToScene" || name === "removeFromScene") &&
                 added !== undefined &&
                 (pinnedHandleKind(added.type) === "mesh" ||
                     (entity?.kind === "asset-entity" &&
