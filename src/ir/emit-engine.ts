@@ -108,6 +108,7 @@ import {
     optionalRenderTextureValueCpp,
     postProcessUniformsUpdateCpp,
     retainedRenderTextureCpp,
+    renderTextureSamplerCpp,
     sceneCameraAssignmentCpp,
     SPLAT_DATA_UPDATE,
     GPU_ERROR_LISTENER,
@@ -832,6 +833,20 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             return primitive ? { cpp: location, primitive } : { cpp: location };
         },
         write: (object, name, value, node, operator) => {
+            // A render target's texture's sampler (`renderTextureSamplerCpp`),
+            // the texture's target found, and checked, at run time.
+            if (object.handle === "texture" && name === "sampler")
+                return operator === undefined
+                    ? renderTextureSamplerCpp(
+                          options.engine,
+                          object.cpp,
+                          spellArgument(
+                              { kind: "handle", handle: "gpu-sampler" },
+                              value,
+                              name,
+                          ),
+                      )
+                    : refuse(node, "A texture's sampler is stored whole.");
             // A camera scalar's write versions the camera on a change.
             const cameraField =
                 object.handle === "camera" &&
@@ -1495,13 +1510,20 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 ];
             }
             const transform = sceneNodeTransformDescriptor(vector);
-            // A scene node's lane component, through its generated setter
-            // (the reach reached `scene:node-transforms`); a compound one
-            // reads the lane first.
+            // A scene node's lane component, or a transform node's as the
+            // scene node it is, through its generated setter (the reach
+            // reached `scene:node-transforms`); a compound one reads the
+            // lane first.
             const axis_ =
                 transform?.components.findIndex((each) => each === component) ??
                 -1;
-            if (object.handle === "scene-node" && transform && axis_ >= 0) {
+            const node_ =
+                object.handle === "scene-node"
+                    ? object.cpp
+                    : object.handle === "transform-node"
+                      ? `bbl::SceneNodeHandle(${object.cpp})`
+                      : undefined;
+            if (node_ !== undefined && transform && axis_ >= 0) {
                 const number = spellArgument(
                     { kind: "number", precision: "double" },
                     value,
@@ -1510,12 +1532,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 const result =
                     operator === undefined
                         ? number
-                        : `(static_cast<double>(bbl::scene_node_${transform.nativeField}(${options.engine}, ${object.cpp}).${component}) ${arithmetic(operator, node)} ${number})`;
+                        : `(static_cast<double>(bbl::scene_node_${transform.nativeField}(${options.engine}, ${node_}).${component}) ${arithmetic(operator, node)} ${number})`;
                 return [
                     sceneNodeComponentCpp(
                         transform,
                         options.engine,
-                        object.cpp,
+                        node_,
                         axis_,
                         transform.precision === "float"
                             ? `static_cast<float>(${result})`

@@ -66,6 +66,10 @@ import {
 } from "./lowering/pinned-factory-defaults.js";
 import { doubleLiteral, floatLiteral, stringLiteral } from "./cpp-literals.js";
 import { jsToUint32Call } from "./lowering/pinned-operators.js";
+import {
+    pooledSamplerCpp,
+    pooledSamplerStateCpp,
+} from "./compiler/intrinsics/sampler.js";
 import { sharedPinnedContext } from "./lowering/context.js";
 import { clusteredOptionFields } from "./lowering/clustered-light-lowerer.js";
 import { pinnedTransmissionGrabSize } from "./lowering/pinned-texture.js";
@@ -4093,6 +4097,19 @@ export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
     "src/skeleton/update-skeleton-bone-matrices.ts#updateSkeletonBoneMatrices",
 ]);
 
+/**
+ * `texture.sampler = sampler` on a render target's texture or depth
+ * facade: the sampler a material binds it through from then on, as both
+ * pipelines spell it.
+ */
+export function renderTextureSamplerCpp(
+    engine: string,
+    reference: string,
+    sampler: string,
+): string {
+    return `bbl::set_render_texture_sampler(${engine}, ${reference}, ${sampler});`;
+}
+
 /** `getPhysicsBodyInstanceCount`: how many native bodies a (thin-instanced) body holds, as both pipelines spell it. */
 export function physicsBodyInstanceCountCpp(body: string): string {
     return `bbl::upstream::get_physics_body_instance_count(${body})`;
@@ -5811,6 +5828,19 @@ export const ENGINE_OPERATIONS = operations({
             [world, shape, friction, restitution, staticFriction],
         ) =>
             `bbl::upstream::set_physics_shape_material(${world}, ${shape}, ${friction}, ${restitution}, ${staticFriction ?? nullablePhysicsLaneCpp("number", undefined)})`,
+        synchronous: true,
+    },
+    /** The pool's sampler for a descriptor generation knows, prepared by the engine reach. */
+    getOrCreateSampler: {
+        features: [],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 1,
+        spell: (_engine, [engine, state]) =>
+            pooledSamplerCpp(
+                engine ?? "",
+                state ?? pooledSamplerStateCpp(new Map()),
+            ),
+        result: "gpu-sampler",
         synchronous: true,
     },
     getPhysicsBodyInstanceCount: {

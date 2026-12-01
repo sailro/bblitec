@@ -2290,6 +2290,44 @@ main().catch(console.error);
     ]);
 });
 
+test("takes the pin's geometry block loader whole, and stores a transform node's lanes as the scene node it is", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createTransformNode, loadNodeBlockEmitterWithGeometry, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, blockLoader: loadNodeBlockEmitterWithGeometry });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    const holder = createTransformNode("holder");
+    holder.position.y = 1;
+    holder.rotation.z = -0.2;
+    holder.scaling.x += 0.5;
+    plane.parent = holder;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-pinned-loader.ts" },
+    );
+    // The pin's loader owns its registry fallback (`PINNED_GEOMETRY_BLOCK_LOADER`).
+    assert.equal(manifest.nodeMaterials?.[0]?.pinnedBlockLoader, "geometry");
+    assert.doesNotMatch(cpp, /loadNodeBlockEmitterWithGeometry/);
+    // A transform node's lane, whole or compound, through the scene node setter.
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_position_component\(\w+, bbl::SceneNodeHandle\(\w+_holder\), 1u, 1\.0\);/,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_scaling_component\(\w+, bbl::SceneNodeHandle\(\w+_holder\), 0u, static_cast<float>\(\(static_cast<double>\(bbl::scene_node_scaling\(\w+, bbl::SceneNodeHandle\(\w+_holder\)\)\.x\) \+ 0\.5\)\)\);/,
+    );
+});
+
 /** A node-material scene whose graph is a compressed document a shared helper decodes, `use` reading its `json`. */
 const compressedGraphSource = (use: string): string =>
     `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
@@ -3886,6 +3924,36 @@ await startEngine(engine);
     // walked per call (`THIN_INSTANCE_OPERATIONS`), one spelling for both.
     assert.equal(cpp.match(/bbl::set_thin_instances\(/g)?.length, 1, cpp);
     assert.ok(manifest.features.includes("mesh:thin-instances"));
+});
+
+test("splits a helper's effect per name it is called with, and samples a render target through a pooled sampler", () => {
+    const { cpp } = compileIrSource(
+        `import { addTaskAtStart, createEffectRenderTask, createEffectWrapper, createEngine, createRenderTargetTexture, createSceneContext, getOrCreateSampler, registerScene, startEngine } from "babylon-lite";
+const FILL = "@fragment fn effectFragment(input:EffectVertexOutput)->@location(0) vec4<f32>{return vec4<f32>(input.vUV, 0.0, 1.0);}";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const filled = (name: string) => {
+    const target = createRenderTargetTexture(engine, { lbl: name, format: "rgba8unorm", samples: 1, size: { width: 4, height: 4 } });
+    const effect = createEffectWrapper(engine, { name, fragmentWGSL: FILL });
+    addTaskAtStart(scene, createEffectRenderTask({ name, effect, target: target.rt, clear: true }, engine, scene));
+    return target;
+};
+filled("smooth");
+const sharp = filled("sharp");
+sharp.texture.sampler = getOrCreateSampler(engine, { magFilter: "nearest", minFilter: "nearest" });
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "sampler.ts" },
+    );
+    // One effect descriptor per name the calls pass (`callSelectors`).
+    assert.equal(cpp.match(/bbl::create_effect_wrapper\(/g)?.length, 2, cpp);
+    // The pool's sampler, its key's members the descriptor's or the pool's,
+    // set on the render target the texture keeps (`renderTextureSamplerCpp`).
+    assert.match(
+        cpp,
+        /bbl::set_render_texture_sampler\(\w+, bbl::StoredTexture\{[^\n]*\.mag_filter = std::string\("nearest"\), \.min_filter = std::string\("nearest"\)/,
+    );
 });
 
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
@@ -9933,6 +10001,23 @@ test("copies a render target and a geometry task's texture, over a viewport, aft
         /bbl::CopyTaskOptions\{"copy-task", bbl::render_target_texture\(\w+_color\), bbl::swapchain_render_target\(\w+\), bbl::RenderTargetHandle\{\}, false, bbl::NormalizedViewport\{\}\}/,
     );
     assert.ok(manifest.features.includes("renderer:geometry-output"));
+});
+
+test("copies the geometry textures an array holds, each element read as the texture it is", () => {
+    const { cpp } = compileIrSource(
+        geometryTaskProgram(
+            `const tiles = [geometry.geometryNormalizedViewDepthTexture!, color];
+    for (let i = 0; i < tiles.length; ++i)
+        addTask(scene, createCopyToTextureTask({ name: "tile", sourceTexture: tiles[i]!, targetTexture: color, viewport: { x: i / 2, y: 0, width: 0.5, height: 0.25 } }, engine, scene));`,
+        ).replace("createBox,", "createBox, createCopyToTextureTask,"),
+        { fileName: "tiles.ts" },
+    );
+    // An element of a dynamic array may be a texture a task publishes: read
+    // as the value it holds, a render texture either way.
+    assert.match(
+        cpp,
+        /bbl::CopyTaskOptions\{"tile", bbl::ir::unbox_engine_widened<bbl::RenderTextureRef, bbl::RenderTargetHandle>\(bbl::ir::element\(/,
+    );
 });
 
 test("copies the geometry textures records hold, a loop over each strip of them in a function called per strip, and a branch on the engine's sample count", () => {

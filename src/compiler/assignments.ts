@@ -2,6 +2,7 @@ import {
     meshMaterialAssignmentCpp,
     PARENT_STORE,
     recordMeshMaterial,
+    renderTextureSamplerCpp,
     SCENE_SKELETON,
     sceneCameraAssignmentCpp,
 } from "../engine-operations.js";
@@ -4773,7 +4774,11 @@ function emitSamplerAssignment(
     context.expectSameEngine(target, sampler, expression);
     context.emit({
         kind: "expression",
-        code: `bbl::set_render_texture_sampler(${context.requireEngine(target, expression)}, ${target.cpp}, ${sampler.cpp});`,
+        code: renderTextureSamplerCpp(
+            context.requireEngine(target, expression),
+            target.cpp,
+            sampler.cpp,
+        ),
     });
     return true;
 }

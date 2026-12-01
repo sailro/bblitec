@@ -794,7 +794,11 @@ function recordParameterArguments(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): void {
-    for (const [fn, list] of directCalls(program)) {
+    // A function a local holds, called only through it, as a declared one.
+    for (const [fn, list] of [
+        ...directCalls(program),
+        ...localCalledFunctions(program),
+    ]) {
         const declaration = fn.declaration;
         if (!isEffectFunction(declaration)) continue;
         fn.parameters.forEach((parameter, index) => {

@@ -124,6 +124,9 @@ export function selectedBlockEmitters(
     return emitters;
 }
 
+/** The pin's geometry block loader, which owns its registry fallback: a node material's `blockLoader` both pipelines take whole. */
+export const PINNED_GEOMETRY_BLOCK_LOADER = "loadNodeBlockEmitterWithGeometry";
+
 /**
  * Resolve the pinned geometry loader or the closed custom-loader shape.
  *
@@ -211,7 +214,7 @@ export function compileBlockLoader(
     if (
         ts.isIdentifier(loader) &&
         context.symbols.babylonImportName(loader) ===
-            "loadNodeBlockEmitterWithGeometry"
+            PINNED_GEOMETRY_BLOCK_LOADER
     ) {
         // The pin owns both its geometry case and the registry fallback. Do
         // not turn that delegation into a scene-authored closed switch.

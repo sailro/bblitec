@@ -67,6 +67,7 @@ import {
 } from "../compiler/linear-depth-material.js";
 import {
     closedSwitchBlockEmitters,
+    PINNED_GEOMETRY_BLOCK_LOADER,
     nodeShadowLight,
     registerNodeMaterial,
     selectedBlockEmitters,
@@ -250,6 +251,11 @@ import { engineCanvasIds } from "../compiler/browser-erasure.js";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import { configureDecoderBase } from "../compiler/asset-decoders.js";
 import { GEOMETRY_VELOCITY } from "../compiler/intrinsics/geometry-velocity.js";
+import {
+    pooledSamplerStateCpp,
+    SAMPLER_DESCRIPTOR_REFUSAL,
+} from "../compiler/intrinsics/sampler.js";
+import { gpuSamplerDescriptorMembers } from "../lowering/gpu-schema.js";
 import {
     BABYLON_LOAD_OPTIONS,
     BABYLON_LOAD_OPTIONS_REFUSAL,
@@ -2309,7 +2315,10 @@ function reachOnce(
             );
         let json: IrExpression | undefined;
         let hasInstances: boolean | undefined;
-        let blockEmitters: CompiledNodeMaterial["blockEmitters"];
+        let blockLoader: Pick<
+            CompiledNodeMaterial,
+            "blockEmitters" | "pinnedBlockLoader"
+        > = {};
         let shadowGenerators: IrExpression | undefined;
         let shadowLightIndices: IrExpression | undefined;
         const textureNames: string[] = [];
@@ -2320,7 +2329,7 @@ function reachOnce(
             else if (field.name === "textures")
                 textureNames.push(...nodeMaterialTextureNames(value));
             else if (field.name === "blockLoader") {
-                blockEmitters = nodeBlockEmitters(value);
+                blockLoader = nodeBlockLoader(value);
                 consumedOptions.add(value);
             } else if (field.name === "shadowGenerators")
                 shadowGenerators = value;
@@ -2351,7 +2360,7 @@ function reachOnce(
                 shadowGenerators,
                 shadowLightIndices,
             ),
-            ...(blockEmitters ? { blockEmitters } : {}),
+            ...blockLoader,
             ...(hasInstances === undefined ? {} : { hasInstances }),
         };
         const document = generationDocument(json);
@@ -2438,23 +2447,37 @@ function reachOnce(
         });
     };
     /**
-     * A node material's `blockLoader`: a selection
-     * `createNodeMaterialBlockLoader` made, or a program function that is a
-     * closed switch over pinned block modules (`closedSwitchBlockEmitters`).
+     * A node material's `blockLoader`: the pin's geometry loader
+     * (`PINNED_GEOMETRY_BLOCK_LOADER`, which owns its registry fallback), a
+     * selection `createNodeMaterialBlockLoader` made, or a program function
+     * that is a closed switch over pinned block modules
+     * (`closedSwitchBlockEmitters`), as the entry compiler reads it.
      */
-    const nodeBlockEmitters = (
+    const nodeBlockLoader = (
         loader: IrExpression,
-    ): NonNullable<CompiledNodeMaterial["blockEmitters"]> => {
+    ): Pick<CompiledNodeMaterial, "blockEmitters" | "pinnedBlockLoader"> => {
+        if (
+            ts.isIdentifier(loader.node) &&
+            moduleReferences.symbols.babylonImportName(loader.node) ===
+                PINNED_GEOMETRY_BLOCK_LOADER
+        )
+            return { pinnedBlockLoader: "geometry" };
         const selection = runtimeValue(loader);
         if (selection?.kind === "node-block-loader")
-            return selection.blockEmitters;
+            return { blockEmitters: selection.blockEmitters };
         const declaration = callbackFunction(loader)?.declaration;
         if (declaration && isSupportedFunction(declaration)) {
             // The local a function declaration binds goes with it: only
             // generation reads it (`eraseGenerated`).
             const read = unview(loader);
             if (read.kind === "local") generationLocals.add(read.local);
-            return closedSwitchBlockEmitters(checker, declaration, refuse);
+            return {
+                blockEmitters: closedSwitchBlockEmitters(
+                    checker,
+                    declaration,
+                    refuse,
+                ),
+            };
         }
         return refuse(
             loader.node,
@@ -4847,6 +4870,37 @@ function reachOnce(
                     effectWrapperDescriptor(options),
                 );
                 prepared.set(options, `${index}u`);
+                return undefined;
+            }
+            // The pool's sampler: its descriptor generation knows, each
+            // member a GPUSamplerDescriptor's, as the entry compiler reads it.
+            case "getOrCreateSampler": {
+                const descriptor = argument(call, 1);
+                if (!descriptor) return undefined;
+                const known = generationValue(descriptor);
+                if (!isKnownRecord(known))
+                    return refuse(
+                        descriptor.node,
+                        SAMPLER_DESCRIPTOR_REFUSAL.unknown,
+                    );
+                const given = new Map<string, string | number>();
+                for (const [member, value] of Object.entries(known)) {
+                    if (value === undefined) continue;
+                    const kind = gpuSamplerDescriptorMembers.get(member)?.kind;
+                    if (!kind)
+                        return refuse(
+                            descriptor.node,
+                            SAMPLER_DESCRIPTOR_REFUSAL.member(member),
+                        );
+                    if (typeof value !== kind)
+                        return refuse(
+                            descriptor.node,
+                            SAMPLER_DESCRIPTOR_REFUSAL.kind(member, kind),
+                        );
+                    if (typeof value === "string" || typeof value === "number")
+                        given.set(member, value);
+                }
+                prepared.set(descriptor, pooledSamplerStateCpp(given));
                 return undefined;
             }
             case "createEffectRenderer": {
@@ -7274,7 +7328,10 @@ function reachOnce(
             value.target.kind === "property" &&
             value.target.object.kind === "property" &&
             sceneNodeTransformDescriptor(value.target.object.name) &&
-            engineHandleKind(value.target.object.object.type) === "scene-node"
+            (engineHandleKind(value.target.object.object.type) ===
+                "scene-node" ||
+                engineHandleKind(value.target.object.object.type) ===
+                    "transform-node")
         )
             reachFeature("scene:node-transforms", value.node);
         else if (value.kind === "assign" && value.target.kind === "property") {
