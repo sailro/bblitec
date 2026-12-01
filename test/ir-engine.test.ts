@@ -6315,17 +6315,13 @@ main().catch(console.error);
         { fileName: "parameter-argument.ts" },
     );
     assert.match(cpp, /bbl::BoxOptions\{2\.0f, 2\.0f, 2\.0f\}/);
-    // Call sites passing different values leave the parameter a run-time one.
-    assert.throws(
-        () =>
-            compileIrSource(
-                program(
-                    "    addBox(engine, scene, 2);\n    addBox(engine, scene, 3);",
-                ),
-                { fileName: "parameter-arguments.ts" },
-            ),
-        /generation knows/,
+    // Call sites passing different values leave the parameter a run-time
+    // one, which the options read at run time.
+    const { cpp: varying } = compileIrSource(
+        program("    addBox(engine, scene, 2);\n    addBox(engine, scene, 3);"),
+        { fileName: "parameter-arguments.ts" },
     );
+    assert.match(varying, /bbl::BoxOptions\{static_cast<float>\(\w+_size\), /);
 });
 
 test("folds a module-relative asset through a parameter only where every call site passes import.meta.url", () => {
