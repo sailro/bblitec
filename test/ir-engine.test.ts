@@ -8009,6 +8009,79 @@ main().catch(console.error);
     );
 });
 
+test("hides a loaded skeleton's bone by name after bone control, and composes a shadow-only PBR material", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-bones-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "bot.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "bot" }],
+        }),
+    );
+    const source = (before: string, after: string) => `import { addToScene, createArcRotateCamera, createEngine, createGround, createPbrMaterial, createSceneContext, enableBoneControl, getBoneByName, loadGltf, registerScene, setBoneVisible, setShadowOnly, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${before}
+    const bot = await loadGltf(engine, "bot.glb");
+    ${after}
+    addToScene(scene, bot);
+    const skeleton = bot.skeletons?.[0];
+    const arm = skeleton ? getBoneByName(skeleton, "arm") : undefined;
+    if (skeleton && arm) setBoneVisible(skeleton, arm, false);
+    const ground = createGround(engine, { width: 4, height: 4 });
+    ground.material = createPbrMaterial({});
+    setShadowOnly(ground.material, { color: [0, 0, 0], opacity: 0.5 });
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (before: string, after: string) =>
+        compileIrSource(source(before, after), {
+            fileName: join(directory, "main.ts"),
+            readAssetBytes: readAssetBytesSync,
+        });
+    const { cpp, manifest } = compile("enableBoneControl();", "");
+    // A miss is undefined: the invalid handle boxes as none.
+    assert.match(cpp, /bbl::ir::box_engine\(bbl::get_bone_by_name\(/);
+    assert.match(cpp, /bbl::set_bone_visible\([^;]*, false\)/);
+    assert.match(
+        cpp,
+        /\.shadow_only = true; [^;]*\.shadow_only_color = \{0\.0f, 0\.0f, 0\.0f\}; [^;]*\.shadow_only_opacity = 0\.5f; [^;]*\.shadow_only_falloff = 1\.0f;/,
+    );
+    assert.ok(manifest.features.includes("loader:gltf-bone-control"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/bone-control");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A load before the opt-in carries no skeletons.
+    assert.throws(
+        () => compile("", "enableBoneControl();"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith(
+                "enableBoneControl installs the pin's builder hook",
+            ) === true,
+    );
+});
+
 test("clips a scene by a plane and makes a mesh whose optional streams the run settles", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createMeshFromData, createSceneContext, registerScene, setClipPlane, startEngine } from "babylon-lite";

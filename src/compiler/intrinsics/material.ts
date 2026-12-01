@@ -14,6 +14,7 @@ import {
     STANDARD_LIGHTMAP_REFUSALS,
     PBR_LIGHTMAP_REFUSALS,
     pbrLightmapCpp,
+    SHADOW_ONLY,
     BENT_NORMALS_ORDER_REFUSAL,
     recordPbrAlphaCutoff,
     SHADER_UNIFORM_WRITE_LANES,
@@ -49,11 +50,7 @@ import {
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { argumentAt } from "../syntax.js";
-import {
-    doubleLiteral,
-    float32Literal,
-    floatLiteral,
-} from "../../cpp-literals.js";
+import { doubleLiteral, float32Literal } from "../../cpp-literals.js";
 import {
     compileLocalCubemapIntrinsic,
     type LocalCubemapIntrinsicContext,
@@ -1518,10 +1515,7 @@ function compileSetShadowOnly(
         context.hasRegisteredScene() ||
         context.isRuntimeResourceConstruction()
     )
-        context.fail(
-            call,
-            "Shadow-only composition requires unconditional construction before scene registration.",
-        );
+        context.fail(call, SHADOW_ONLY.order);
     const options = call.arguments[1]
         ? context.expectObjectLiteral(call.arguments[1])
         : undefined;
@@ -1529,7 +1523,7 @@ function compileSetShadowOnly(
         validateObjectProperties(
             context,
             options,
-            ["color", "opacity", "falloff"],
+            SHADOW_ONLY.options,
             "setShadowOnly",
         );
     const colorValue = options && context.objectProperty(options, "color");
@@ -1545,18 +1539,18 @@ function compileSetShadowOnly(
     const falloff = falloffValue
         ? compileStaticNumber(context, falloffValue, "Shadow-only falloff")
         : 1;
+    const shadowOnly = { color, opacity, falloff };
     context.sceneManifest.recordScenePbrShadowOnly(
         scenePbrMaterialAt(context, call, material),
-        {
-            color,
-            opacity,
-            falloff,
-        },
+        shadowOnly,
     );
-    const record = `${recordAt(`${context.requireEngine(material, call)}.materials`, material.cpp)}`;
     return {
         kind: "void",
-        cpp: `${record}.shadow_only = true; ${record}.shadow_only_color = {${color.map(floatLiteral).join(", ")}}; ${record}.shadow_only_opacity = ${floatLiteral(opacity)}; ${record}.shadow_only_falloff = ${floatLiteral(falloff)}; ${record}.alpha_mode = bbl::MaterialAlphaMode::blend`,
+        cpp: SHADOW_ONLY.statements(
+            context.requireEngine(material, call),
+            material.cpp,
+            shadowOnly,
+        ),
     };
 }
 

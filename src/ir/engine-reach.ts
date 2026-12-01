@@ -148,6 +148,8 @@ import {
     SHADER_UNIFORM_WRITE_LANES,
     STANDARD_LIGHTMAP_REFUSALS,
     PBR_LIGHTMAP_REFUSALS,
+    SHADOW_ONLY,
+    BONE_CONTROL,
     BENT_NORMALS_ORDER_REFUSAL,
     SPRITE_CUSTOM_SHADER_FAMILIES,
     spriteCustomShaderCpp,
@@ -3103,6 +3105,12 @@ function reachOnce(
                     );
                 return undefined;
             }
+            // The loader's bone-control chunk, which a load before it would
+            // not take (`BONE_CONTROL.order`).
+            case "enableBoneControl":
+                if (atRunTime || assetRegistry.gltfAlreadyLoaded())
+                    refuse(call.node, BONE_CONTROL.order);
+                return undefined;
             // The loader's camera activation, in run order as the entry
             // compiler records it; the call spells nothing.
             case "enableGltfCameras":
@@ -3546,6 +3554,59 @@ function reachOnce(
                 );
                 return undefined;
             }
+            // The shadow-only composition of the scene-code PBR material the
+            // reach knows, its options generation knows, in run order before
+            // registration; the call writes the material's record.
+            case "setShadowOnly": {
+                if (atRunTime || registered || started)
+                    return refuse(call.node, SHADOW_ONLY.order);
+                const bag = argument(call, 1);
+                const fields = bag
+                    ? (objectFields(bag) ??
+                      refuse(
+                          bag.node,
+                          "setShadowOnly's options are reached as an object literal only.",
+                      ))
+                    : new Map<string, IrExpression>();
+                const number = (key: string): number => {
+                    const field = fields.get(key);
+                    const value = field && generationValue(field);
+                    if (!field) return 1;
+                    return typeof value === "number"
+                        ? value
+                        : refuse(
+                              field.node,
+                              `Shadow-only ${key} is a number generation knows.`,
+                          );
+                };
+                for (const [key, value] of fields)
+                    if (!(SHADOW_ONLY.options as readonly string[]).includes(key))
+                        refuse(
+                            value.node,
+                            `setShadowOnly's option '${key}' is not reached.`,
+                        );
+                const colorField = fields.get("color");
+                const shadowOnly = {
+                    color: colorField
+                        ? (knownColor3(colorField) ??
+                          refuse(
+                              colorField.node,
+                              "Shadow-only color is a colour generation knows.",
+                          ))
+                        : ([0, 0, 0] as const),
+                    opacity: number("opacity"),
+                    falloff: number("falloff"),
+                };
+                sceneManifest.recordScenePbrShadowOnly(
+                    scenePbrMaterialOf(name, call, args),
+                    shadowOnly,
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return `[&](const auto& material) { ${SHADOW_ONLY.statements(engine, "material", shadowOnly)}; }(${at(0).cpp})`;
+                });
+                return undefined;
+            }
             // The lightmap extension's registration (`setPbrLightmap` reads it).
             case "enablePbrLightmap":
                 pbrLightmapEnabled = true;
@@ -3782,13 +3843,6 @@ function reachOnce(
                 const property = (field: PbrSubsurfaceField) =>
                     groups.get(field.group)?.get(field.name);
                 const texture = groups.get("thickness")?.get("texture");
-                const textureCpp =
-                    texture &&
-                    storedTexture(
-                        texture,
-                        "file",
-                        PBR_SUBSURFACE.textureRefusal,
-                    );
                 const resolve = {
                     number: (field: PbrSubsurfaceField) => {
                         const option = property(field);
@@ -3818,10 +3872,18 @@ function reachOnce(
                               );
                     },
                 };
+                // The values refuse first, then the thickness map.
                 const subsurface = pbrSubsurfaceCall(
                     resolve,
                     texture !== undefined,
                 );
+                const textureCpp =
+                    texture &&
+                    storedTexture(
+                        texture,
+                        "file",
+                        PBR_SUBSURFACE.textureRefusal,
+                    );
                 sceneManifest.recordScenePbrSubsurface(
                     subsurface.manifest,
                     index,
