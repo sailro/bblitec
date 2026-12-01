@@ -6116,9 +6116,9 @@ main().catch(console.error);
 });
 
 test("reaches a physics collision handler through the runtime's event callback", () => {
-    const { cpp } = compileIrSource(
+    const { cpp, manifest } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
-import { addToScene, createArcRotateCamera, createEngine, createHavokWorld, createSceneContext, createSphere, onPhysicsCollision, registerScene, startEngine } from "babylon-lite";
+import { addToScene, createArcRotateCamera, createEngine, createHavokWorld, createSceneContext, createSphere, onPhysicsCollision, onPhysicsTrigger, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -6129,6 +6129,9 @@ async function main(): Promise<void> {
     const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
     onPhysicsCollision(world, (info) => {
         console.log(info.type, info.impulse);
+    });
+    onPhysicsTrigger(world, (info) => {
+        if (info.type === "ENTERED") console.log("entered");
     });
     await registerScene(scene);
     await startEngine(engine);
@@ -6141,6 +6144,12 @@ main().catch(console.error);
         cpp,
         /bbl::upstream::on_physics_collision\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsCollisionInfo>\(.+, \[\]\(const bbl::upstream::PhysicsCollisionInfo& record\) \{ return bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"type", "point"/,
     );
+    // A trigger's record is its type alone (`PHYSICS_EVENT_INFO`).
+    assert.match(
+        cpp,
+        /bbl::upstream::on_physics_trigger\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsTriggerInfo>\(.+, \[\]\(const bbl::upstream::PhysicsTriggerInfo& record\) \{ return bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"type"\}\), \{bbl::ir::box\(std::string\(bbl::upstream::physics_trigger_type_name\(record\.type\)\)\)\}\)/,
+    );
+    assert.ok(manifest.features.includes("physics:trigger"));
 });
 
 test("reaches physics shapes, bodies and aggregates wherever they run, their options spelled at run time", () => {

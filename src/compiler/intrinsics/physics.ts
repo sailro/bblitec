@@ -58,7 +58,8 @@ import {
     ENGINE_OPERATIONS,
     havokWorldCpp,
     physicsContainerShapeCpp,
-    PHYSICS_COLLISION_INFO_FIELDS,
+    PHYSICS_EVENT_INFO,
+    type PhysicsInfoField,
     PHYSICS_CONSTRAINT_LIMIT,
     PHYSICS_CONSTRAINT_OPTIONS,
     PHYSICS_CONSTRAINT_REFUSALS,
@@ -453,10 +454,9 @@ function compileShapeParameters(
 export function physicsEventInfoType(
     event: "collision" | "trigger" | "character",
 ): string {
-    if (event === "character") return "bbl::character::CharacterCollisionEvent";
-    return event === "collision"
-        ? "bbl::upstream::PhysicsCollisionInfo"
-        : "bbl::upstream::PhysicsTriggerInfo";
+    return event === "character"
+        ? "bbl::character::CharacterCollisionEvent"
+        : PHYSICS_EVENT_INFO[event].type;
 }
 
 /**
@@ -495,23 +495,13 @@ export function physicsEventInfoValue(
                 impulsePosition: characterVectorValue(`${cpp}.impulsePosition`),
             },
         });
-    const type = (name: string): Value => ({
-        kind: "data",
-        cpp: `std::string(bbl::upstream::${name}(${cpp}.type))`,
-        dataType: { kind: "string" },
-    });
-    if (event === "trigger") {
-        return retained({
-            kind: "record",
-            cpp: "",
-            recordProperties: { type: type("physics_trigger_type_name") },
-        });
-    }
+    const fields: readonly PhysicsInfoField[] =
+        PHYSICS_EVENT_INFO[event].fields;
     return retained({
         kind: "record",
         cpp: "",
         recordProperties: Object.fromEntries(
-            PHYSICS_COLLISION_INFO_FIELDS.map(
+            fields.map(
                 ([name, kind, member]): [string, Value] => {
                     const field = member(cpp);
                     return [

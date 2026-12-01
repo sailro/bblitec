@@ -3769,11 +3769,18 @@ export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
     "src/skeleton/update-skeleton-bone-matrices.ts#updateSkeletonBoneMatrices",
 ]);
 
+/** A field of a pinned physics event record: its name, what it holds, its C++ on the generated record. */
+export type PhysicsInfoField = readonly [
+    string,
+    "string" | "vec3" | "number" | "physics-body",
+    (info: string) => string,
+];
+
 /**
  * The pinned `PhysicsCollisionInfo` a collision handler receives, field by
  * field: its name, what it holds, and its C++ on the generated record.
  */
-export const PHYSICS_COLLISION_INFO_FIELDS = [
+const PHYSICS_COLLISION_INFO_FIELDS = [
     [
         "type",
         "string",
@@ -3796,19 +3803,48 @@ export const PHYSICS_COLLISION_INFO_FIELDS = [
         (info: string) => `${info}.collided_against_index`,
     ],
     ["distance", "number", (info: string) => `${info}.distance`],
-] as const;
+] as const satisfies readonly PhysicsInfoField[];
 
 /**
- * A `PhysicsCollisionInfo` as the IR's program value
- * (`PHYSICS_COLLISION_INFO_FIELDS`): an object of its fields, a vector an
+ * The record each pinned physics event stream hands its handler: its
+ * generated type and its fields. A trigger's has its type alone (its
+ * bodies are `onPhysicsTriggerBodies`', which is not reached).
+ */
+export const PHYSICS_EVENT_INFO = {
+    collision: {
+        type: "bbl::upstream::PhysicsCollisionInfo",
+        fields: PHYSICS_COLLISION_INFO_FIELDS,
+    },
+    trigger: {
+        type: "bbl::upstream::PhysicsTriggerInfo",
+        fields: [
+            [
+                "type",
+                "string",
+                (info: string) =>
+                    `std::string(bbl::upstream::physics_trigger_type_name(${info}.type))`,
+            ],
+        ],
+    },
+} as const satisfies Record<
+    string,
+    { type: string; fields: readonly PhysicsInfoField[] }
+>;
+
+/**
+ * A physics event record as the IR's program value
+ * (`PHYSICS_EVENT_INFO`): an object of its fields, a vector an
  * `{ x, y, z }` object, a body its boxed handle.
  */
-export function physicsCollisionInfoValueCpp(info: string): string {
+function physicsInfoValueCpp(
+    fields: readonly PhysicsInfoField[],
+    info: string,
+): string {
     const object = (keys: readonly string[], values: readonly string[]) =>
         `bbl::ir::make_object(bbl::ir::Shape::literal({${keys.map((key) => `"${key}"`).join(", ")}}), {${values.join(", ")}})`;
     return object(
-        PHYSICS_COLLISION_INFO_FIELDS.map(([name]) => name),
-        PHYSICS_COLLISION_INFO_FIELDS.map(([, kind, member]) => {
+        fields.map(([name]) => name),
+        fields.map(([, kind, member]) => {
             const field = member(info);
             return kind === "vec3"
                 ? object(
@@ -4632,20 +4668,44 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine]) => `bbl::stop_engine(${engine})`,
         synchronous: true,
     },
-    /** Its handler takes each `PhysicsCollisionInfo` (`physicsCollisionInfoValueCpp`). */
+    /** Its handler takes each `PhysicsCollisionInfo` (`PHYSICS_EVENT_INFO`). */
     onPhysicsCollision: {
         features: [],
         parameters: [
             handle("physics-world"),
             {
                 kind: "event-callback",
-                event: "bbl::upstream::PhysicsCollisionInfo",
-                value: (record) => physicsCollisionInfoValueCpp(record),
+                event: PHYSICS_EVENT_INFO.collision.type,
+                value: (record) =>
+                    physicsInfoValueCpp(
+                        PHYSICS_EVENT_INFO.collision.fields,
+                        record,
+                    ),
             },
         ],
         required: 2,
         spell: (_engine, [world, callback]) =>
             `bbl::upstream::on_physics_collision(${world}, ${callback})`,
+        synchronous: true,
+    },
+    /**
+     * Its handler takes each `PhysicsTriggerInfo` (`PHYSICS_EVENT_INFO`);
+     * the disposer the pin returns is not reached.
+     */
+    onPhysicsTrigger: {
+        features: ["physics:trigger"],
+        parameters: [
+            handle("physics-world"),
+            {
+                kind: "event-callback",
+                event: PHYSICS_EVENT_INFO.trigger.type,
+                value: (record) =>
+                    physicsInfoValueCpp(PHYSICS_EVENT_INFO.trigger.fields, record),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [world, callback]) =>
+            `bbl::upstream::on_physics_trigger(${world}, ${callback})`,
         synchronous: true,
     },
     onPhysicsAfterStep: {
