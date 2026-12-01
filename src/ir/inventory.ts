@@ -89,6 +89,27 @@ export interface InventoryEntry {
     readonly stopped?: InventorySite & { readonly construct: string };
 }
 
+/** An entry's refusals as plain data (`RefusalInventory.refused`). */
+export interface RefusedEntry {
+    readonly refusals: readonly {
+        readonly site: InventorySite;
+        readonly construct: string;
+        readonly group: RefusalGroup;
+        /** The skipped unit's file and its first and last lines. */
+        readonly file: string;
+        readonly unit: readonly [number, number];
+        /** The index of the refusal this one follows from. */
+        readonly cascadeOf?: number;
+    }[];
+    readonly stopped?: {
+        readonly site: InventorySite;
+        readonly construct: string;
+        readonly group: RefusalGroup;
+    };
+    /** Each module the entry runs and its lines; absent where the frontend stopped before it knew them. */
+    readonly modules?: readonly { readonly file: string; readonly lines: number }[];
+}
+
 export interface InventoryReport {
     /** Every entry's reached modules together, each line counted once. */
     readonly lines: InventoryLines;
@@ -129,79 +150,110 @@ export class RefusalInventory {
 
     /** Adds the refusals of an entry, named `entry` (a path or a scene id). */
     public add(entry: string, refused: IrRefusals): void {
+        this.addRefused(entry, this.refused(refused));
+    }
+
+    /**
+     * An entry's refusals as plain data, which an inventory of another
+     * process tallies (`addRefused`): a registry scene compiles under its
+     * own import conditions, in a process of its own.
+     */
+    public refused(refused: IrRefusals): RefusedEntry {
         const { checker, modules, refusals, stopped } = refused;
-        const entrySkipped = new Map<string, Set<number>>();
         const indices = new Map<RecordedRefusal, number>();
-        const roots = new Map<RecordedRefusal, ClassTally>();
-        const recorded = refusals.map((record, index): InventoryRefusal => {
-            indices.set(record, index);
-            const { refusal, unit } = record;
-            const site = this.site(refusal);
-            const group = refusalGroup(checker, refusal);
-            const tally = this.tally(refusal.construct, group);
+        return {
+            refusals: refusals.map((record, index) => {
+                indices.set(record, index);
+                const { refusal, unit } = record;
+                const cause = refusal.cascadeOf && indices.get(refusal.cascadeOf);
+                return {
+                    site: this.site(refusal),
+                    construct: refusal.construct,
+                    group: refusalGroup(checker, refusal),
+                    file: unit.getSourceFile().fileName,
+                    unit: unitLines(unit),
+                    ...(cause === undefined ? {} : { cascadeOf: cause }),
+                };
+            }),
+            ...(stopped
+                ? {
+                      stopped: {
+                          site: this.site(stopped),
+                          construct: stopped.construct,
+                          group: refusalGroup(checker, stopped),
+                      },
+                  }
+                : {}),
+            ...(modules
+                ? {
+                      modules: modules.map((module) => ({
+                          file: module.fileName,
+                          lines: module.getLineStarts().length,
+                      })),
+                  }
+                : {}),
+        };
+    }
+
+    /** Tallies an entry's refusals (`refused`), named `entry`. */
+    public addRefused(entry: string, refused: RefusedEntry): void {
+        const { modules, refusals, stopped } = refused;
+        const entrySkipped = new Map<string, Set<number>>();
+        const roots: ClassTally[] = [];
+        const recorded = refusals.map((refusal, index): InventoryRefusal => {
+            const { site, construct, group, file, unit, cascadeOf } = refusal;
+            const tally = this.tally(construct, group);
             tally.occurrences++;
             tally.entries.add(entry);
             if (index === 0) tally.blocks++;
             const key = `${site.file}:${site.line}:${site.column}`;
             if (!tally.sites.has(key)) tally.sites.set(key, site);
-            const cause = refusal.cascadeOf;
-            const root = (cause && roots.get(cause)) ?? tally;
-            roots.set(record, root);
-            const [first, last] = unitLines(unit);
-            const file = unit.getSourceFile().fileName;
+            const root =
+                (cascadeOf === undefined ? undefined : roots[cascadeOf]) ??
+                tally;
+            roots.push(root);
+            const [first, last] = unit;
             const weight = countNew(this.skipped, file, first, last);
             countNew(entrySkipped, file, first, last);
             root.weight += weight;
-            const causeIndex = cause && indices.get(cause);
             return {
                 ...site,
-                construct: refusal.construct,
+                construct,
                 group,
-                unit: [first, last],
+                unit,
                 weight,
-                ...(causeIndex === undefined ? {} : { cascadeOf: causeIndex }),
+                ...(cascadeOf === undefined ? {} : { cascadeOf }),
             };
         });
         // A refusal no unit enclosed stopped the stages: it blocks the entry
         // where no refusal came before it.
         if (stopped) {
-            const tally = this.tally(
-                stopped.construct,
-                refusalGroup(checker, stopped),
-            );
+            const tally = this.tally(stopped.construct, stopped.group);
             tally.occurrences++;
             tally.entries.add(entry);
             if (refusals.length === 0) tally.blocks++;
         }
         if (modules)
             for (const module of modules)
-                this.reached.set(
-                    module.fileName,
-                    module.getLineStarts().length,
-                );
+                this.reached.set(module.file, module.lines);
         else this.unknownReach = true;
         this.entries.push({
             entry,
             lines: lines(
                 modules &&
-                    new Map(
-                        modules.map((module) => [
-                            module.fileName,
-                            module.getLineStarts().length,
-                        ]),
-                    ),
+                    new Map(modules.map((module) => [module.file, module.lines])),
                 entrySkipped,
             ),
             modules: (modules ?? []).map((module) => ({
-                file: this.name(module.fileName),
-                lines: module.getLineStarts().length,
-                skipped: entrySkipped.get(module.fileName)?.size ?? 0,
+                file: this.name(module.file),
+                lines: module.lines,
+                skipped: entrySkipped.get(module.file)?.size ?? 0,
             })),
             refusals: recorded,
             ...(stopped
                 ? {
                       stopped: {
-                          ...this.site(stopped),
+                          ...stopped.site,
                           construct: stopped.construct,
                       },
                   }
