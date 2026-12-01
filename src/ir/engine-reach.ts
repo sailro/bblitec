@@ -113,6 +113,7 @@ import {
     type EngineCreationOptions,
     type SpelledField,
     RENDER_TASK_TRANSMISSION,
+    SURFACE_SCENE_REGISTRATION,
 } from "../engine-operations.js";
 import {
     engineCallName,
@@ -138,12 +139,21 @@ import {
     unsettledAwait,
     unview,
     UNKNOWN_AT_GENERATION,
+    irPrimaryCanvasContext,
     type EngineFacts,
     type GenerationValue,
+    type IrEntryOptions,
 } from "./engine.js";
+import { STORED_ENGINE_CPP } from "./emit-cpp.js";
+import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
+import {
+    hostUiCpp,
+    hostUiTags,
+    surfaceCanvasBindingCpp,
+} from "../compiler/host-ui.js";
+import { engineCanvasIds } from "../compiler/browser-erasure.js";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import { configureDecoderBase } from "../compiler/asset-decoders.js";
-import type { EntryOptions } from "../compiler/entry-options.js";
 import {
     BABYLON_LOAD_OPTIONS,
     BABYLON_LOAD_OPTIONS_REFUSAL,
@@ -362,6 +372,8 @@ import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     PBR_LAYER_SETTERS,
     PBR_SUBSURFACE,
+    PBR_TRACKED_LAYER_FIELDS,
+    type PbrLayerSetterName,
     pbrSubsurfaceCall,
     type Color3Lanes,
     type Vec2Lanes,
@@ -494,6 +506,13 @@ export interface EngineReach {
     readonly engineMsaaSamples: 1 | 4 | undefined;
     /** What `createEngine`'s options set of the native engine's creation. */
     readonly engineCreation: EngineCreationOptions;
+    /**
+     * The host page's markup and surface binding (`hostUiCpp`): a realm's,
+     * before its entry; a scene engine's, once it is created.
+     */
+    readonly hostUi: readonly string[];
+    /** Whether the engine's surface is a canvas element of its host page. */
+    readonly pageSurface: boolean;
     /** The functions only prepared arguments reach (`absorbedFunctions`), which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The program's adaptations for its ordered features. */
@@ -670,6 +689,8 @@ type Reached =
     | { readonly kind: "animation-clip"; readonly clip: PropertyAnimationClip }
     /** A property animation group. */
     | { readonly kind: "property-animation-group" }
+    /** `createMorphTargets`' result, which a mesh's `morphTargets` store attaches. */
+    | { readonly kind: "morph-targets" }
     /** An animation group mask generation folded: its target names and mode. */
     | {
           readonly kind: "animation-group-mask";
@@ -772,6 +793,8 @@ export type StoreSpelling =
       }
     /** A rect area light's `emissionTexture` store of the image `processAreaLightTexture` made. */
     | { readonly kind: "area-light-emission" }
+    /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
+    | { readonly kind: "tracked-layer-field"; readonly field: string }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
     | { readonly kind: "style-attribute"; readonly declarations: string }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
@@ -787,7 +810,7 @@ export function engineReach(
     program: IrProgram,
     facts: EngineFacts,
     sourceFile: ts.SourceFile,
-    options: EntryOptions,
+    options: IrEntryOptions,
     checker: ts.TypeChecker,
     compilerProgram: ts.Program,
 ): EngineReach {
@@ -812,6 +835,13 @@ export function engineReach(
         (node) => node,
         (spelling) => JSON.stringify(spelling),
     );
+    /** The PBR layer setters run on each material, in run order. */
+    const materialLayers = new WeakMap<Reached, Set<PbrLayerSetterName>>();
+    /** The layers `installPbrTracking` wrapped on each material it tracked: those set before it. */
+    const trackedMaterials = new WeakMap<
+        Reached,
+        ReadonlySet<PbrLayerSetterName>
+    >();
     const taskTextures = new Map<ts.Node, GeometryTaskTexture>();
     const taskTargets = new Map<ts.Node, TaskTarget>();
     let engineMsaaSamples: 1 | 4 | undefined;
@@ -963,6 +993,8 @@ export function engineReach(
         );
     };
     let registered = false;
+    /** The `registerScene` calls, which a page canvas surface registers through the default render task. */
+    const sceneRegistrations: ts.Node[] = [];
     let started = false;
     /** What the node-particle bake's records read: the IR decides run order itself. */
     const particleBake = {
@@ -1127,13 +1159,12 @@ export function engineReach(
     /** The retained style lowering the entry compiler's UI lowers with (`UiStyleLowering`). */
     const uiStyles = new UiStyleLowering({
         assetRegistry,
-        // The IR takes no host page: no sheet of its file, no URL its
-        // document resolves.
+        // A refusal of the host page's markup is the entry's.
         attributeRefusalsTo: (_site, materialize) => materialize(),
         cppString: stringLiteral,
         fail,
         failAtFile: (message) => refuse(sourceFile, message),
-        options: {},
+        options: options.hostPage ? { hostPage: options.hostPage } : {},
         reachFeature,
         sourceFile,
     });
@@ -2048,6 +2079,19 @@ export function engineReach(
         if (postProcessEffect(name) || postProcessComposite(name))
             return postProcessCall(name, call);
         switch (name) {
+            case "createMorphTargets":
+                return { kind: "morph-targets" };
+            case "installPbrTracking":
+                if (args[0]?.kind !== "material")
+                    return refuse(
+                        call.node,
+                        "installPbrTracking takes a material the engine reach knows.",
+                    );
+                trackedMaterials.set(
+                    args[0],
+                    new Set(materialLayers.get(args[0])),
+                );
+                return undefined;
             case "createEngine": {
                 const options = argument(call, 1);
                 if (options) {
@@ -2327,6 +2371,11 @@ export function engineReach(
             case "setPbrSheen":
             case "setPbrAnisotropy": {
                 const setter = PBR_LAYER_SETTERS[name];
+                if (args[0])
+                    materialLayers.set(
+                        args[0],
+                        new Set([...(materialLayers.get(args[0]) ?? []), name]),
+                    );
                 const index = scenePbrMaterialOf(name, call, args);
                 const options = argument(call, 1);
                 const object = options && unview(options);
@@ -4495,6 +4544,9 @@ export function engineReach(
                 return undefined;
             }
             case "registerScene":
+                sceneRegistrations.push(call.node);
+                registered = true;
+                return undefined;
             case "registerSceneWithShadowSupport":
                 registered = true;
                 return undefined;
@@ -4607,6 +4659,27 @@ export function engineReach(
                     : undefined,
                 plain,
             );
+            return;
+        }
+        // A morph attachment on a scene mesh, which composition reads
+        // (`recordSceneMeshDeformation`), before the engine starts.
+        if (name === "morphTargets") {
+            if (owner?.kind !== "mesh" || value?.kind !== "morph-targets")
+                return refuse(
+                    node,
+                    "A morph attachment other than createMorphTargets' result on a scene mesh is not reached yet.",
+                );
+            if (!plain || started)
+                return refuse(
+                    node,
+                    "A mesh's morph targets take a plain store before startEngine.",
+                );
+            sceneManifest.recordSceneMeshDeformation(
+                owner.sceneMeshIndex,
+                "morphTargets",
+                node,
+            );
+            reachFeature("mesh:morph-targets", node);
             return;
         }
         if (owner?.kind === "mesh" && name === "receiveShadows") {
@@ -4951,6 +5024,11 @@ export function engineReach(
                 stored.node,
                 "A mesh material stored out of run order, on one of several paths the reach walks, is not reached yet.",
             );
+        if (!ordered && name === "morphTargets")
+            refuse(
+                stored.node,
+                "A mesh's morph targets attached out of run order are not reached yet: composition reads the attachment.",
+            );
         if (!ordered && name === "camera")
             refuse(
                 stored.node,
@@ -5133,6 +5211,31 @@ export function engineReach(
             engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
+        else if (value.kind === "assign" && value.target.kind === "property") {
+            // A PBR layer's field a tracked material re-uploads at once.
+            const layer = unview(value.target.object);
+            const tracked =
+                layer.kind === "property" &&
+                engineHandleKind(layer.object.type) === "material"
+                    ? PBR_TRACKED_LAYER_FIELDS[layer.name]
+                    : undefined;
+            const field = tracked?.fields[value.target.name];
+            if (!tracked || field === undefined || layer.kind !== "property")
+                return;
+            const material = boundValue(layer.object);
+            if (
+                !material ||
+                !trackedMaterials.get(material)?.has(tracked.setter)
+            )
+                refuse(
+                    value.node,
+                    "A PBR layer field written on a material without installPbrTracking after its layer's setter, whose UBO the pin re-uploads only at a later dirty mark, is not reached.",
+                );
+            storeSpellings.set(value.node, {
+                kind: "tracked-layer-field",
+                field,
+            });
+        }
     };
     /**
      * The shader plugins a `loadSplat` call's third argument lists, an
@@ -7118,6 +7221,98 @@ export function engineReach(
             });
         });
 
+    /**
+     * The host page's markup (`hostUiCpp`, as the entry compiler lowers it)
+     * on its engine's document: a realm's is the window's, made before the
+     * entry runs, under the ids it looks its primary canvas up by; the scene
+     * engine's is made once the engine is created, which binds its surface
+     * to the page's canvas its createEngine looks up.
+     */
+    const page = options.hostPage;
+    const hostPage = (): { lines: string[]; surface: boolean } => {
+        if (page?.loader || page?.startup?.length)
+            refuse(
+                sourceFile,
+                "A host page's loader module or startup scripts are not lowered by the IR pipeline yet.",
+            );
+        if (page?.hostUi && !facts.realm && !facts.engine)
+            refuse(
+                sourceFile,
+                "A host page's markup in a program without an engine or a document realm is not lowered by the IR pipeline yet.",
+            );
+        if (!page?.hostUi && !(facts.realm && facts.primaryCanvasIds.length))
+            return { lines: [], surface: false };
+        const engine = facts.realm
+            ? WINDOW_DOCUMENT_ENGINE_CPP
+            : STORED_ENGINE_CPP;
+        if (page?.hostUi) reachFeature("ui:rml", sourceFile);
+        let temporaries = 0;
+        const lines = hostUiCpp({
+            page,
+            engine,
+            primaryIds: facts.realm ? facts.primaryCanvasIds : [],
+            styles: uiStyles,
+            cppString: stringLiteral,
+            allocateTemporaryCppName: (label) => `${label}_${++temporaries}`,
+            failAtFile: (message) => refuse(sourceFile, message),
+            registerImageSource: (source) =>
+                assetRegistry.registerImageSource(source),
+            requireRetainedVideo: () =>
+                refuse(
+                    sourceFile,
+                    "A host page's video element is not lowered by the IR pipeline yet.",
+                ),
+            linkNavigationCpp: () =>
+                refuse(
+                    sourceFile,
+                    "A host page's link navigating its own browsing context is not lowered by the IR pipeline yet.",
+                ),
+            startup: undefined,
+        }).map((line) => line.trimStart());
+        const tags = hostUiTags(page?.hostUi);
+        if (facts.realm || ![...tags.values()].includes("canvas"))
+            return { lines, surface: false };
+        const hosted = [
+            ...engineCanvasIds(
+                irPrimaryCanvasContext(
+                    compilerProgram,
+                    checker,
+                    sourceFile,
+                    page,
+                ),
+            ),
+        ].filter((id) => tags.has(id));
+        const [id, ...others] = hosted;
+        if (id === undefined) return { lines, surface: false };
+        if (others.length > 0)
+            refuse(
+                sourceFile,
+                "An engine surface looked up among several host page elements is not lowered by the IR pipeline yet.",
+            );
+        if (tags.get(id) !== "canvas")
+            refuse(
+                sourceFile,
+                "An engine surface requires a retained canvas element.",
+            );
+        reachFeature("renderer:surface", sourceFile);
+        for (const site of sceneRegistrations)
+            for (const feature of SURFACE_SCENE_REGISTRATION.features)
+                reachFeature(feature, site);
+        const canvas = "host_ui_surface";
+        return {
+            lines: [
+                ...lines,
+                `const auto ${canvas} = bbl::ui_get_element_by_id(${engine}, ${stringLiteral(id)});`,
+                ...surfaceCanvasBindingCpp(engine, canvas),
+            ],
+            surface: true,
+        };
+    };
+    const hostPageMarkup = refusalUnit(sourceFile, hostPage, () => ({
+        lines: [],
+        surface: false,
+    }));
+
     for (const call of unstoredAreaLightImages)
         refuse(
             call.node,
@@ -7143,6 +7338,8 @@ export function engineReach(
         taskTargets,
         engineMsaaSamples,
         engineCreation,
+        hostUi: hostPageMarkup.lines,
+        pageSurface: hostPageMarkup.surface,
         absorbed: absorbedFunctions(program, [
             ...prepared.keys(),
             ...consumedOptions,
@@ -9325,6 +9522,7 @@ const RECORDED_STORES: readonly string[] = [
     "toneMappingEnabled",
     "toneMapping",
     "receiveShadows",
+    "morphTargets",
     "id",
     "includedOnlyMeshIds",
     ...MATERIAL_COMPOSITION_STORES,

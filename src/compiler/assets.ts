@@ -256,7 +256,7 @@ export function registerContentAsset(
  * choice while still resolving beside the native executable.
  */
 export function registerUiImageAsset(
-    context: AssetRegistryContext,
+    context: AssetRecordContext,
     source: string,
     logicalPath: string,
 ): CompileAsset {

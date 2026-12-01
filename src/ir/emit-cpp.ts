@@ -100,6 +100,10 @@ export interface EngineProgram {
     /** The native functions its operations reached, defined at namespace scope. */
     readonly native: NativeDefinitions;
     readonly emission: (engine: string) => EngineEmission;
+    /** What runs once the engine is created (`EngineReach.engineCreated`): its host page's markup, its surface bound. */
+    readonly engineCreated: readonly string[];
+    /** Whether the engine's surface is a canvas element of its host page (`EngineReach.pageSurface`). */
+    readonly pageSurface: boolean;
     readonly frame: {
         /** What precedes the IR runtime: the includes and the scene registration wrapper. */
         readonly head: string;
@@ -360,6 +364,9 @@ const PROPERTY_READING_INTRINSICS: ReadonlySet<string> = new Set([
 
 /** The program's `bbl::StoredEngine`, through which a function not owning the engine reaches it (`engineReference`). */
 const storedEngine = "stored_engine";
+
+/** The program's engine through its stored engine, which any function reaches once the engine is created. */
+export const STORED_ENGINE_CPP = `(*${storedEngine})`;
 
 /** A C++ condition: an operand's outer parentheses removed (`if ((a == b))` warns). */
 function condition(cpp: string): string {
@@ -865,6 +872,11 @@ class ProgramEmitter {
             };
         }
         if (!facts.surfaceCanvases.has(owner.local)) return undefined;
+        if (this.engineProgram?.pageSurface)
+            return refuseEngine(
+                expression.node,
+                `The ${expression.name} of a host page canvas that is the engine's surface is not spelled yet.`,
+            );
         if (!property || !facts.engineLocal)
             return refuseEngine(
                 expression.node,
@@ -1128,13 +1140,15 @@ class ProgramEmitter {
      * or, held in a dynamic place, the one its type names (storage's
      * `engineHandleKind`), which a read unboxes checked: a type assertion's
      * (`scene.camera as FreeCamera`, where the read's own type is a union),
-     * else the type under it.
+     * else the type under it. A view of another type (`mesh as { material?:
+     * unknown }`) keeps the engine object its operand holds.
      */
     private engineTypeOf(
         expression: IrExpression,
     ): EngineObjectKind | undefined {
         return (
             handleOf(held(this.storage.representation(expression))) ??
+            handleOf(held(this.storage.representation(unview(expression)))) ??
             engineHandleKind(expression.type) ??
             engineHandleKind(unview(expression).type)
         );
@@ -1365,14 +1379,12 @@ class ProgramEmitter {
         value: IrExpression,
         scope: Scope,
     ): readonly string[] | undefined {
-        if (
-            value.kind !== "assign" ||
-            value.target.kind !== "property" ||
-            value.target.object.kind !== "property" ||
-            !this.engineTypeOf(value.target.object.object)
-        )
+        if (value.kind !== "assign" || value.target.kind !== "property")
             return undefined;
-        const vector = value.target.object;
+        // Through a view of the member (`material._anisotropy!.intensity`).
+        const vector = unview(value.target.object);
+        if (vector.kind !== "property" || !this.engineTypeOf(vector.object))
+            return undefined;
         return this.engine(value.node, scope).vectorComponentWrite(
             this.engineOperand(vector.object, scope),
             vector.name,
@@ -2153,7 +2165,12 @@ class ProgramEmitter {
                     return [
                         `${this.localName(local)}->init(${value ?? `${this.heldType(this.localHeld(local), local.declaration)}{}`});`,
                     ];
-                return [this.declaration(local, value)];
+                return [
+                    this.declaration(local, value),
+                    ...(local === this.engineProgram?.facts.engineLocal
+                        ? this.engineProgram.engineCreated
+                        : []),
+                ];
             }
             case "block":
                 return this.braced(this.block(statement.body, scope));

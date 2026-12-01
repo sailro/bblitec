@@ -211,6 +211,7 @@ import {
 } from "./compiler/browser-erasure.js";
 import { isCanvasElement } from "./compiler/browser-helper-call.js";
 import {
+    DEFAULT_RENDER_TASK_FEATURES,
     DEFAULT_RENDER_TASK_FUNCTION,
     defaultRenderTaskFunction,
 } from "./compiler/default-render-task.js";
@@ -490,7 +491,7 @@ import { VarBindings } from "./compiler/var-bindings.js";
 import { PlatformCalls } from "./compiler/platform-calls.js";
 import { emitSharedCell } from "./compiler/shared-cells.js";
 import { UiProjection } from "./compiler/ui-projection.js";
-import { recordAt } from "./compiler/record-access.js";
+import { surfaceCanvasBindingCpp } from "./compiler/host-ui.js";
 
 export type {
     CompileAsset,
@@ -5481,14 +5482,11 @@ class Compiler implements LoweringServices {
                         argumentAt(call, 0),
                         "An engine surface requires a retained canvas element.",
                     );
-                this.emit({
-                    kind: "expression",
-                    code: `${engineCpp}.surface_canvas = ${canvas.cpp};`,
-                });
-                this.emit({
-                    kind: "expression",
-                    code: `${recordAt(`${engineCpp}.ui_elements`, canvas.cpp)}.client_rect_requested = true;`,
-                });
+                for (const code of surfaceCanvasBindingCpp(
+                    engineCpp,
+                    canvas.cpp,
+                ))
+                    this.emit({ kind: "expression", code });
                 surfaceCanvas = true;
                 this.reachFeature("renderer:surface", call);
             }
@@ -12504,10 +12502,8 @@ class Compiler implements LoweringServices {
         scene: Value,
         node: ts.Node,
     ): DefaultRenderTaskEmission {
-        this.reachFeature("renderer:scene", node);
-        this.reachFeature("renderer:geometry-output", node);
-        this.reachFeature("frame-graph:resources", node);
-        this.reachFeature("frame-graph:target-disposal", node);
+        for (const feature of DEFAULT_RENDER_TASK_FEATURES)
+            this.reachFeature(feature, node);
         if (!this.defaultRenderTaskAdapted) {
             const { prototype, lines } = defaultRenderTaskFunction();
             this.nativeEmission.registerNativeFunction(prototype, lines);

@@ -26,6 +26,7 @@ import { printProgram } from "../src/ir/print.js";
 import { representationOf } from "../src/ir/storage.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { pinnedLabPublicUrl } from "../src/pinned-lab-public.js";
+import { hostUiOptions } from "./host-page-fixture.js";
 
 /** Scene 2 of the registry (Directional Light Sphere), as the lab writes it. */
 const scene2 = `import {
@@ -315,6 +316,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         taskTextures: new Map(),
         taskTargets: new Map(),
         engineCreation: {},
+        pageSurface: false,
         engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
@@ -1964,6 +1966,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         taskTextures: new Map(),
         taskTargets: new Map(),
         engineCreation: {},
+        pageSurface: false,
         engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
@@ -2678,6 +2681,141 @@ main().catch(console.error);
         "material:pbr-gamma-albedo",
     ] as const)
         assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("attaches morph targets built from a sphere's data and drives their weights each frame", () => {
+    const source = (attach: string) => `import { addToScene, createArcRotateCamera, createEngine, createMorphTargets, createSceneContext, createSphere, createSphereData, createStandardMaterial, onBeforeRender, registerScene, setMorphTargetWeights, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const data = createSphereData({ segments: 16 });
+    const deltas = new Float32Array(data.vertexCount * 3);
+    for (let i = 0; i < data.vertexCount; i++) deltas[i * 3 + 1] = data.positions[i * 3 + 1]!;
+    const sphere = createSphere(engine, { segments: 16 }) as Mesh & { morphTargets?: unknown };
+    const morph = createMorphTargets(engine, [{ positions: deltas, normals: null }], data.vertexCount, [0.5]);
+    ${attach}
+    (sphere as { material?: unknown }).material = createStandardMaterial();
+    addToScene(scene, sphere);
+    const weights = new Float32Array([0]);
+    onBeforeRender(scene, () => {
+        weights[0] = 1;
+        setMorphTargetWeights(engine, morph, weights);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("sphere.morphTargets = morph;"),
+        { fileName: "morph.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::mesh_data_value\(bbl::create_sphere_data\(bbl::SphereOptions\{16/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_morph_targets\(bbl::ir::typed_array<float>\(.*std::vector<float>\{\}, .*static_cast<float>\(0\.5\)\)/,
+    );
+    assert.match(cpp, /bbl::attach_morph_targets\(/);
+    // A mesh typed as an intersection, and stored through a view of
+    // another type, is still the engine's mesh.
+    assert.match(cpp, /bbl::set_mesh_material\(/);
+    assert.doesNotMatch(cpp, /bbl::ir::set\([^;]*"(?:morphTargets|material)"/);
+    assert.match(cpp, /bbl::set_morph_target_weights\(.*bbl::ir::typed_array<float>\(/);
+    assert.ok(manifest.features.includes("mesh:morph-targets"));
+    assert.ok(manifest.sceneMeshes?.some((mesh) => mesh.morphTargets));
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("setTimeout(() => { sphere.morphTargets = morph; }, 0);"),
+                { fileName: "late-morph.ts" },
+            ),
+        /morph targets attached out of run order/,
+    );
+});
+
+test("parents meshes in chains over a run-time list, and refuses a parent of another kind", () => {
+    const source = (parent: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, setParent, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const meshes: Mesh[] = [];
+    for (let i = 0; i < 6; i++) meshes.push(createBox(engine));
+    for (let i = 1; i < meshes.length; i++) if (i % 3 !== 0) setParent(meshes[i]!, ${parent});
+    setParent(meshes[0]!, null);
+    for (const mesh of meshes) addToScene(scene, mesh);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source("meshes[i - 1]!"), {
+        fileName: "parents.ts",
+    });
+    assert.match(cpp, /bbl::set_mesh_parent\(.*bbl::ir::/);
+    assert.match(cpp, /bbl::set_mesh_parent\([^;]*bbl::MeshHandle\{\}\)/);
+    assert.ok(manifest.features.includes("mesh:parenting"));
+    assert.throws(
+        () => compileIrSource(source("scene.camera"), { fileName: "camera-parent.ts" }),
+        /setParent: a mesh's parent is a mesh, a transform node or null/,
+    );
+});
+
+test("writes a tracked PBR material's anisotropy intensity each frame, and refuses it untracked", () => {
+    const source = (tracking: string) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, onBeforeRender, registerScene, setPbrAnisotropy, startEngine } from "babylon-lite";
+import { installPbrTracking } from "babylon-lite/material/tracking/pbr-tracking";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createPbrMaterial({});
+    setPbrAnisotropy(material, { isEnabled: true, intensity: 0.5, direction: [1, 0] });
+    ${tracking}
+    const sphere = createSphere(engine);
+    sphere.material = material;
+    addToScene(scene, sphere);
+    let a = 0;
+    onBeforeRender(scene, () => {
+        a += 0.01;
+        material._anisotropy!.intensity = Math.cos(a);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("installPbrTracking(material);"),
+        { fileName: "tracked.ts" },
+    );
+    assert.match(cpp, /\.anisotropy_intensity = static_cast<float>\(/);
+    assert.doesNotMatch(cpp, /installPbrTracking|install_pbr_tracking/);
+    assert.ok(manifest.features.includes("material:tracking"));
+    assert.throws(
+        () => compileIrSource(source(""), { fileName: "untracked.ts" }),
+        /without installPbrTracking/,
+    );
+    // Installed before the layer's setter, tracking does not wrap the layer.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("installPbrTracking(material);").replace(
+                    /( {4}setPbrAnisotropy\([^\n]*\n)( {4}installPbrTracking\(material\);\n)/,
+                    "$2$1",
+                ),
+                { fileName: "tracked-early.ts" },
+            ),
+        /without installPbrTracking after its layer's setter/,
+    );
 });
 
 test("stores a processed area-light image as a rect area light's emission", () => {
@@ -5632,5 +5770,105 @@ test("refuses a geometry task's texture it was not asked for, its depth sampled 
                 { fileName: "geometry.ts" },
             ),
         /The engine property geometryDepthTexture of a task is not spelled yet\./,
+    );
+});
+
+test("makes a host page's markup on the engine once it is created and presents into the page's canvas", () => {
+    const page = (source: string) =>
+        compileIrSource(
+            `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function run(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+${source}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void run();
+`,
+            hostUiOptions(
+                {
+                    styleSheets: [
+                        { text: "canvas { width: 640px; height: 360px; }", line: 3 },
+                    ],
+                    htmlAttributes: { lang: "en" },
+                    elements: [
+                        {
+                            tag: "div",
+                            attributes: { id: "frame" },
+                            children: [
+                                { tag: "canvas", attributes: { id: "renderCanvas" } },
+                            ],
+                        },
+                    ],
+                },
+                { fileName: "page.ts" },
+            ),
+        );
+    const { cpp, manifest } = page("");
+    const lines = cpp.split("\n").map((line) => line.trim());
+    const created = lines.findIndex((line) =>
+        line.includes("stored_engine = bbl::StoredEngine("),
+    );
+    const expected = [
+        'const auto host_ui_style_1 = bbl::ui_create_element((*stored_engine), "style");',
+        'bbl::ui_set_attribute((*stored_engine), bbl::ui_document_root((*stored_engine), bbl::UiDocumentPart::Html), "lang", "en");',
+        'const auto host_ui_element_2 = bbl::ui_create_element((*stored_engine), "div");',
+        'const auto host_ui_element_3 = bbl::ui_create_element((*stored_engine), "canvas");',
+        "bbl::ui_append_child((*stored_engine), host_ui_element_2, host_ui_element_3);",
+        "bbl::ui_append_to_root((*stored_engine), host_ui_element_2);",
+        'const auto host_ui_surface = bbl::ui_get_element_by_id((*stored_engine), "renderCanvas");',
+        "(*stored_engine).surface_canvas = host_ui_surface;",
+        "bbl::handle_at((*stored_engine).ui_elements, host_ui_surface).client_rect_requested = true;",
+    ];
+    let at = created;
+    for (const line of expected) {
+        const found = lines.indexOf(line, at + 1);
+        assert.ok(found > at, `missing in order after line ${at}:\n${line}\nin:\n${cpp}`);
+        at = found;
+    }
+    // The scene presents into the canvas through its default render task.
+    assert.ok(
+        lines.some((line) =>
+            line.includes(
+                "bbl_ensure_default_render_task(default_scene); bbl::register_scene(default_scene);",
+            ),
+        ),
+        cpp,
+    );
+    for (const feature of [
+        "ui:rml",
+        "renderer:surface",
+        "frame-graph:resources",
+        "frame-graph:target-disposal",
+        "renderer:geometry-output",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+    // The canvas's size is its element's, which the IR does not read yet.
+    assert.throws(
+        () => page("    const width = canvas.width;\n    console.log(width);"),
+        /The width of a host page canvas that is the engine's surface is not spelled yet\./,
+    );
+});
+
+test("refuses a host page's startup scripts", () => {
+    const options = hostUiOptions({ elements: [] }, { fileName: "page.ts" });
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+await startEngine(engine);
+`,
+                {
+                    ...options,
+                    hostPage: {
+                        ...options.hostPage!,
+                        startup: [{ fileName: "start.js", source: "void 0;" }],
+                    },
+                },
+            ),
+        /A host page's loader module or startup scripts are not lowered by the IR pipeline yet\./,
     );
 });

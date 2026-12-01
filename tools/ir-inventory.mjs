@@ -28,7 +28,6 @@ import {
 import { pinnedLabPublicUrl } from "../dist/src/pinned-lab-public.js";
 import {
     registrySceneCompileOptions,
-    sceneReferencePage,
     scenes,
 } from "../dist/src/scene-registry.js";
 import { RefusalInventory } from "../dist/src/ir/inventory.js";
@@ -74,9 +73,9 @@ const targets = values.registry
           return {
               entry: scene.id,
               file,
-              // A page's public directory is its scene's, which the page
-              // options the IR does not take would carry; root-relative
-              // assets resolve on the lab's public URL, as `scene` compiles.
+              // Root-relative assets resolve on the lab's public URL and the
+              // scene's public directory (a page's is its own), as `scene`
+              // compiles.
               options: () => ({
                   publicUrl: pinnedLabPublicUrl(),
                   ...Object.fromEntries(
@@ -84,9 +83,9 @@ const targets = values.registry
                           TAKEN_OPTIONS.has(option),
                       ),
                   ),
-                  ...(sceneReferencePage(scene).publicDir === undefined
+                  ...(scene.publicDir === undefined
                       ? {}
-                      : { publicDir: sceneReferencePage(scene).publicDir }),
+                      : { publicDir: scene.publicDir }),
                   readAssetBytes: readAssetBytesSync,
               }),
               dropped: () =>

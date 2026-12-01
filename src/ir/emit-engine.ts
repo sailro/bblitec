@@ -95,10 +95,13 @@ import {
     propertyGroupCurrentTimeCpp,
     rectAreaLightEmissionCpp,
     unprocessedAreaLightImageCpp,
+    MORPH_TARGETS,
     type EngineArgument,
+    type EngineOperation,
     type PreparedCall,
     type PreparedSpelling,
     type SpelledField,
+    SURFACE_SCENE_REGISTRATION,
 } from "../engine-operations.js";
 import {
     callbackFunction,
@@ -353,6 +356,8 @@ export interface EngineEmissionOptions {
     readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
     readonly engineCreation: EngineCreationOptions;
+    /** Whether the engine's surface is a canvas element of its host page (`EngineReach.pageSurface`). */
+    readonly pageSurface: boolean;
     /** The engine's sample count (`knownEngineSampleCount`), which `engine.msaaSamples` reads. */
     readonly engineSamples: 1 | 4 | undefined;
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
@@ -409,6 +414,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     handle: "engine",
                 };
             }
+            // A scene presenting into its page's canvas registers through
+            // its default render task.
+            if (options.pageSurface && name === "registerScene" && args[0]) {
+                options.native.define(
+                    SURFACE_SCENE_REGISTRATION.native.name,
+                    SURFACE_SCENE_REGISTRATION.native.lower,
+                );
+                return { cpp: SURFACE_SCENE_REGISTRATION.cpp(args[0].cpp) };
+            }
             // A realm engine's start is a promise of its first frame, awaited.
             if (options.realm && name === "startEngine" && args[0])
                 return {
@@ -433,7 +447,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           `The engine operation ${name} spells nothing: generation consumes it, and the engine reach did not erase this call.`,
                       )
                     : cpp;
-            const preparedCall = options.preparedCalls.get(expression);
+            const preparedCall =
+                options.preparedCalls.get(expression) ??
+                operation.spellOperands;
             if (preparedCall)
                 return {
                     cpp: spelledCall(
@@ -442,7 +458,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             args.map((operand) => spelledField(operand, name)),
                         ),
                     ),
-                    ...(operation.result ? { handle: operation.result } : {}),
+                    ...engineCallResult(operation),
                 };
             const spelled = operation.parameters.map((parameter, index) => {
                 const operand = args[index];
@@ -501,7 +517,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     : runtimeMeshCreationCpp(engine, profile, cpp);
             return {
                 cpp: operation.held ? operation.held(finished) : finished,
-                ...(operation.result ? { handle: operation.result } : {}),
+                ...engineCallResult(operation),
             };
         },
         read: (object, name, node) => {
@@ -814,6 +830,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                               ),
                 );
             }
+            // A mesh's morph targets, which the reach recorded on its scene
+            // mesh profile in run order.
+            if (object.handle === "mesh" && name === "morphTargets")
+                return MORPH_TARGETS.attach(
+                    options.engine,
+                    object.cpp,
+                    spellArgument(
+                        { kind: "handle", handle: "morph-targets" },
+                        value,
+                        name,
+                    ),
+                );
             // A light's parent, a scene node or null (the reach reached
             // `LIGHT_PARENT_FEATURE`).
             if (object.handle === "light" && name === "parent")
@@ -1014,6 +1042,19 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             node,
             operator,
         ) => {
+            // A tracked material's PBR layer field, its record's float,
+            // which the material's UBO writer reads.
+            const layer = options.storeSpellings.get(node);
+            if (object.handle === "material" && layer?.kind === "tracked-layer-field") {
+                if (operator !== undefined)
+                    return refuse(
+                        node,
+                        "A compound store to a PBR layer field is not spelled yet.",
+                    );
+                return [
+                    `${recordAt(`${options.engine}.materials`, object.cpp)}.${layer.field} = static_cast<float>(${spellArgument({ kind: "number", precision: "double" }, value, component)});`,
+                ];
+            }
             // A camera's vector component, through its generated setter,
             // which versions the camera on a change.
             const cameraVector =
@@ -1386,6 +1427,16 @@ function spellArgument(
         case "bag":
             return parameter.spell(spelledField(operand, operation));
         case "typed-array":
+            // A typed array of another class, or a list, which an
+            // `ArrayLike` parameter of the pin also takes, is not spelled.
+            if (
+                operand.expression.type.symbol?.getName() !==
+                (parameter.element === "f32" ? "Float32Array" : "Uint32Array")
+            )
+                return refuse(
+                    node,
+                    `${operation}'s argument is a ${parameter.element === "f32" ? "Float32Array" : "Uint32Array"} here.`,
+                );
             return (
                 operand.typedArray?.(parameter.element, operation) ??
                 refuse(
@@ -1417,6 +1468,17 @@ function spellArgument(
  * An operand as an options bag spelled at run time sees it; a field the
  * program writes as `undefined` is unnamed.
  */
+/** What an engine operation's call yields: its engine object's handle, or a plain value it builds. */
+function engineCallResult(
+    operation: EngineOperation,
+): Pick<EngineSpelled, "handle" | "value"> {
+    return operation.result
+        ? { handle: operation.result }
+        : operation.value
+          ? { value: true }
+          : {};
+}
+
 function spelledField(operand: EngineOperand, operation: string): SpelledField {
     const { field, elements, lanes } = operand;
     const object = unview(operand.expression);
@@ -1427,6 +1489,10 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         get cpp() {
             return operand.cpp;
         },
+        ...(generationValue(operand.expression) === null
+            ? { isNull: true as const }
+            : {}),
+        ...(operand.handle ? { handle: operand.handle } : {}),
         ...(operand.asNumber ? { number: operand.asNumber } : {}),
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
         ...(operand.text ? { text: operand.text } : {}),

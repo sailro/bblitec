@@ -38,6 +38,7 @@ import { isPbrMaterialValue } from "./compiler/values/model.js";
 import { PBR_LAYER_SETTERS, type PbrLayerSetter } from "./pbr-layer-setters.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
 import {
+    DEFAULT_RENDER_TASK_FEATURES,
     DEFAULT_RENDER_TASK_FUNCTION,
     defaultRenderTaskFunction,
 } from "./compiler/default-render-task.js";
@@ -101,8 +102,86 @@ export interface SpelledField {
     readonly numberList?: (count: number) => string | undefined;
     /** An object literal's field names, in source order. */
     readonly names?: readonly string[];
+    /** Whether generation knows the value is null. */
+    readonly isNull?: true;
+    /** The engine object it is, whose handle `cpp` spells (`EngineOperand.handle`). */
+    readonly handle?: EngineObjectKind;
     readonly fail: (message: string) => never;
 }
+
+/**
+ * `setParent(child, parent)` as both pipelines spell it: a transform node
+ * under another or none, a mesh under a mesh, a transform node or none (no
+ * parent the handle's null state). An imported root's arm is the entry
+ * compiler's own (`set_asset_root_parent`).
+ */
+export const SET_PARENT = {
+    feature: "mesh:parenting",
+    transformNode: (engine: string, child: string, parent?: string): string =>
+        `bbl::reparent_transform_node(${engine}, ${child}, ${parent ?? `${engineObjectCppType("transform-node")}{}`})`,
+    mesh: (engine: string, child: string, parent?: string): string =>
+        `bbl::set_mesh_parent(${engine}, ${child}, ${parent ?? `${engineObjectCppType("mesh")}{}`})`,
+    /** The IR's call, by the operands' engine objects. */
+    operands: (engine: string, [child, parent]: readonly SpelledField[]): string => {
+        if (!child || !parent) return "";
+        const parentCpp = parent.isNull ? undefined : parent.cpp;
+        if (!parent.isNull && parent.handle === undefined)
+            return parent.fail("a parent other than an engine object or null is not spelled.");
+        if (child.handle === "transform-node") {
+            if (!parent.isNull && parent.handle !== "transform-node")
+                return parent.fail("a transform node's parent is a transform node or null.");
+            return SET_PARENT.transformNode(engine, child.cpp, parentCpp);
+        }
+        if (child.handle !== "mesh")
+            return child.fail("a child other than a mesh or a transform node is not spelled yet.");
+        if (!parent.isNull && parent.handle !== "mesh" && parent.handle !== "transform-node")
+            return parent.fail("a mesh's parent is a mesh, a transform node or null.");
+        return SET_PARENT.mesh(engine, child.cpp, parentCpp);
+    },
+} as const;
+
+/**
+ * `createMorphTargets`' one target and initial weight, and the
+ * `mesh.morphTargets` store attaching it, over the native
+ * `bbl::MorphTargets`, which holds one target.
+ */
+export const MORPH_TARGETS = {
+    target: (targets: SpelledField): string => {
+        const elements =
+            targets.elements?.() ??
+            targets.fail("its targets are an array literal here.");
+        if (elements.length !== 1)
+            return targets.fail("a target list other than one target is not spelled yet.");
+        const target = elements[0]!;
+        const names =
+            target.names ?? target.fail("a target is an object literal here.");
+        const other = names.find(
+            (name) => name !== "positions" && name !== "normals",
+        );
+        if (other !== undefined)
+            target.fail(`a target's ${other} is not spelled: it holds positions and normals.`);
+        const stream = (name: string): string | undefined => {
+            const field = target.field?.(name);
+            return field && !field.isNull
+                ? (field.typedArray?.("f32", `createMorphTargets' ${name}`) ??
+                      field.fail(`a target's ${name} is a Float32Array held as a value here.`))
+                : undefined;
+        };
+        return `${stream("positions") ?? target.fail("a target has its positions.")}, ${stream("normals") ?? "std::vector<float>{}"}`;
+    },
+    weight: (weights: SpelledField): string => {
+        if (weights.isNull) return "0.0f";
+        const first = (
+            weights.elements?.() ??
+            weights.fail("its weights are an array literal or null here.")
+        )[0];
+        return first
+            ? `static_cast<float>(${first.number?.() ?? first.fail("a weight is a number here.")})`
+            : "0.0f";
+    },
+    attach: (engine: string, mesh: string, morph: string): string =>
+        `bbl::attach_morph_targets(${engine}, ${mesh}, ${morph});`,
+} as const;
 
 /**
  * A splat cloud's `updateData(buffer)`: its rows replaced by the buffer's,
@@ -357,6 +436,13 @@ export interface EngineOperation {
      * not of the handle's type (a solid texture, held as a file one).
      */
     readonly held?: (result: string) => string;
+    /** Whether its result is a plain JavaScript value its spelling builds (`bbl::ir::Value`), not an engine object. */
+    readonly value?: true;
+    /**
+     * The call over its operands as run-time spellings, in place of
+     * `spell`: one whose native call the operands' engine objects choose.
+     */
+    readonly spellOperands?: PreparedCall;
     /** The features a call reaches, in order (`reachFeatureIn`). */
     readonly features: readonly Feature[];
     /** Whether generation consumes a call whole (a bake's build or step): it spells nothing. */
@@ -1487,6 +1573,23 @@ export function sceneRegistrationCpp(scene: string): string {
 }
 
 /**
+ * `registerScene` of a scene presenting into a canvas element of its page
+ * (its engine's surface bound to it, `surfaceCanvasBindingCpp`): its
+ * default render task built first (`defaultRenderTaskFunction`), which
+ * presents into the canvas's box, then the scene registered, as the entry
+ * compiler registers it.
+ */
+export const SURFACE_SCENE_REGISTRATION = {
+    features: DEFAULT_RENDER_TASK_FEATURES,
+    native: {
+        name: DEFAULT_RENDER_TASK_FUNCTION,
+        lower: defaultRenderTaskFunction,
+    },
+    cpp: (scene: string): string =>
+        `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); bbl::register_scene(default_scene); }(${scene})`,
+};
+
+/**
  * The registration wrapper `sceneRegistrationCpp` calls (in `bblscene`):
  * its prototype and its definition; `task` is the default render task a
  * timed scene sets up first.
@@ -2076,13 +2179,7 @@ export function retainedRenderTextureCpp(
 function sceneTaskAdd(atStart: boolean): EngineOperation {
     return {
         ordered: true,
-        features: [
-            "renderer:scene",
-            "renderer:geometry-output",
-            "frame-graph:resources",
-            "frame-graph:target-disposal",
-            "frame-graph:live-task-add",
-        ],
+        features: [...DEFAULT_RENDER_TASK_FEATURES, "frame-graph:live-task-add"],
         parameters: [handle("scene"), handle("task")],
         required: 2,
         spell: (_engine, [scene, task]) =>
@@ -2121,6 +2218,7 @@ function shadowGeneratorFactory(name: string): EngineOperation {
  */
 export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
     "src/material/pbr/background-dds-environment.ts#addDdsEnvironmentBackground",
+    "src/material/tracking/pbr-tracking.ts#installPbrTracking",
 ]);
 
 /**
@@ -3497,6 +3595,18 @@ export const ENGINE_OPERATIONS = operations({
         "bbl::set_pbr_sheen",
         PBR_LAYER_SETTERS.setPbrSheen,
     ),
+    /**
+     * Its setters' one effect is `markMaterialUboDirty`, which generation
+     * settles for every write it knows: a step it consumes whole.
+     */
+    installPbrTracking: {
+        features: ["material:tracking"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: () => "",
+        generation: true,
+        synchronous: true,
+    },
     setPbrAnisotropy: pbrLayerOperation(
         "bbl::set_pbr_anisotropy",
         PBR_LAYER_SETTERS.setPbrAnisotropy,
@@ -3954,6 +4064,61 @@ export const ENGINE_OPERATIONS = operations({
         required: 5,
         spell: () => "",
         result: "mesh",
+        synchronous: true,
+    },
+    // Its operands, spelled at run time, whose engine objects choose the call.
+    setParent: {
+        features: [SET_PARENT.feature],
+        parameters: [
+            { kind: "bag", spell: (child) => child.cpp },
+            { kind: "bag", spell: (parent) => parent.cpp },
+        ],
+        required: 2,
+        spell: () => "",
+        spellOperands: SET_PARENT.operands,
+        synchronous: true,
+    },
+    /** A sphere's streams and counts, a fresh object of typed arrays (`bbl::ir::mesh_data_value`). */
+    createSphereData: {
+        features: ["mesh:sphere"],
+        parameters: [
+            { kind: "options", options: sphereOptions, precision: "double" },
+        ],
+        required: 0,
+        spell: (_engine, [options]) =>
+            `bbl::ir::mesh_data_value(bbl::create_sphere_data(bbl::SphereOptions{${options ?? defaultOptionFields(SPHERE_OPTIONS, "double")}}))`,
+        value: true,
+        synchronous: true,
+    },
+    /**
+     * One target's position deltas and optional normal deltas, over a
+     * vertex count, at its initial weight (`MORPH_TARGETS`); a mesh's
+     * `morphTargets` store attaches it.
+     */
+    createMorphTargets: {
+        features: ["mesh:morph-targets"],
+        parameters: [
+            handle("engine"),
+            { kind: "bag", spell: (targets) => MORPH_TARGETS.target(targets) },
+            { kind: "number", precision: "double" },
+            { kind: "bag", spell: (weights) => MORPH_TARGETS.weight(weights) },
+        ],
+        required: 4,
+        spell: (_engine, [, target, vertexCount, weight]) =>
+            `bbl::create_morph_targets(${target}, ${vertexCount}, ${weight})`,
+        result: "morph-targets",
+        synchronous: true,
+    },
+    setMorphTargetWeights: {
+        features: ["mesh:morph-targets"],
+        parameters: [
+            handle("engine"),
+            handle("morph-targets"),
+            { kind: "typed-array", element: "f32" },
+        ],
+        required: 3,
+        spell: (_engine, [engine, morph, weights]) =>
+            `bbl::set_morph_target_weights(${engine}, ${morph}, ${weights})`,
         synchronous: true,
     },
     // The Standard material's global opt-ins: each installs its fragment

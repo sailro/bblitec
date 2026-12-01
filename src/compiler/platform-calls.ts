@@ -2443,7 +2443,7 @@ export class PlatformCalls {
                     (element.uiTag === "image" && name === "href")) &&
                 staticValue !== undefined
             )
-                this.ui.registerImageSource(staticValue);
+                this.context.assetRegistry.registerImageSource(staticValue);
             const value =
                 staticValue !== undefined
                     ? this.context.cppString(

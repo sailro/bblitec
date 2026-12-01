@@ -64,6 +64,7 @@ const handleCppTypes: Record<HandleKind, string> = {
     "media-stream-track": "std::shared_ptr<bbl::pal::MediaStreamTrack>",
     camera: "bbl::CameraHandle",
     "property-animation-group": "bbl::PropertyAnimationGroup",
+    "morph-targets": "bbl::MorphTargets",
     "ui-element": "bbl::UiElementHandle",
     "utility-layer": "bbl::UtilityLayerHandle",
     "pointer-drag": "bbl::PointerDragHandle",

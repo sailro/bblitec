@@ -1,5 +1,6 @@
 import { isUiTreeRead } from "./properties.js";
 import { UiStyleLowering } from "./ui-style-lowering.js";
+import { hostUiCpp, hostUiTags, linksThisContext } from "./host-ui.js";
 import {
     DEGRADED_UI_STYLE_PROPERTIES,
     INERT_UI_STYLE_PROPERTIES,
@@ -20,13 +21,9 @@ import {
     UI_REFLECTED_ATTRIBUTES,
     type UiIdlAttribute,
     type UiReflectedAttribute,
-    uiAppendChildCpp,
-    uiAppendTextCpp,
-    uiCreateElementCpp,
     uiDatasetAttribute,
     opensCanvasReadyGate,
     uiDocumentRootCpp,
-    uiElementTagRefusal,
     uiSetAttributeCpp,
     uiSetDeclaredAttributeCpp,
     uiSetTextCpp,
@@ -58,7 +55,6 @@ import {
     writable,
 } from "./emission-transaction.js";
 import ts from "typescript";
-import { doubleLiteral } from "../cpp-literals.js";
 import {
     deferredUiStyleCapability,
     visitUiStyleSheetDeclarations,
@@ -99,12 +95,8 @@ import {
     isDocumentReceiver,
     isDomReceiver,
 } from "./dom-targets.js";
-import {
-    documentAssetSource,
-    registerUiImageAsset,
-    resolveBundledAsset,
-} from "./assets.js";
-import { packagedUrlAssets, readablePackagedAsset } from "./static-fetch.js";
+import { registerUiImageAsset } from "./assets.js";
+import { packagedUrlAssets } from "./static-fetch.js";
 import {
     canvasContextIds,
     engineCanvasIds,
@@ -153,7 +145,7 @@ import {
 import { stringConcatPart } from "./expressions.js";
 import { isJsonValue } from "./json-bridge.js";
 import { stringDomain } from "./string-domain.js";
-import type { NativeHostUiNode, Value } from "./types.js";
+import type { Value } from "./types.js";
 import {
     dataTypeMayHoldUiElement,
     typeMayMapToUiElement,
@@ -165,7 +157,6 @@ import {
     unionMembers,
 } from "./type-facts.js";
 import { knownCondition } from "./values/model.js";
-import { urlFilePath } from "../asset-source.js";
 
 /**
  * What a store into a retained element writes: an assignment's right side
@@ -529,16 +520,6 @@ const UI_TYPE_KEYWORDS: ReadonlyMap<string, readonly string[]> = new Map([
     ["button", ["submit", "reset", "button"]],
 ]);
 
-/** A link's `target` names this browsing context: absent, empty, `_self`, `_parent` or `_top`. */
-function linksThisContext(
-    attributes: Readonly<Record<string, string>>,
-): boolean {
-    const target = attributes.target?.toLowerCase();
-    return (
-        target === undefined ||
-        ["", "_self", "_parent", "_top"].includes(target)
-    );
-}
 
 export class UiProjection {
     /** The retained style lowering: declaration lists, style sheets, their refusals and records. */
@@ -577,25 +558,6 @@ export class UiProjection {
             uiTag: "img",
             uiStaticId: this.createUiStaticElement("img"),
         };
-    }
-
-    /**
-     * A generation-known img source packages its file; a source no file
-     * holds packages nothing and fails to load, as the browser's does.
-     */
-    public registerImageSource(source: string): void {
-        if (
-            source &&
-            readablePackagedAsset(
-                this.context,
-                resolveBundledAsset(
-                    documentAssetSource(this.context, urlFilePath(source)),
-                    this.context.options.fileName,
-                    this.context.options,
-                ),
-            )
-        )
-            registerUiImageAsset(this.context, source, source);
     }
 
     /**
@@ -2935,7 +2897,7 @@ export class UiProjection {
                     }
                     if (tag === "img" && lowerName === "src") {
                         if (!imageHole)
-                            this.registerImageSource(attributeValue);
+                            this.context.assetRegistry.registerImageSource(attributeValue);
                     } else if (
                         tag === "img" &&
                         (lowerName === "width" || lowerName === "height") &&
@@ -3055,7 +3017,7 @@ export class UiProjection {
                             fail(
                                 "<image> href requires a packaged PNG or JPEG path.",
                             );
-                        this.registerImageSource(attributeValue);
+                        this.context.assetRegistry.registerImageSource(attributeValue);
                     }
                     if (
                         (tag === "image" || tag === "svg") &&
@@ -3491,7 +3453,7 @@ export class UiProjection {
                     attribute.name === "href" &&
                     !value.includes(UI_MARKUP_HOLE_PREFIX)
                 )
-                    this.registerImageSource(value);
+                    this.context.assetRegistry.registerImageSource(value);
                 if (attribute.name === "class" || attribute.name === "id")
                     this.recordUiStaticAttribute(
                         element,
@@ -4897,7 +4859,7 @@ export class UiProjection {
             });
             return;
         }
-        for (const source of sources) this.registerImageSource(source);
+        for (const source of sources) this.context.assetRegistry.registerImageSource(source);
         const fixed = this.tryUiStaticString(right);
         this.context.emit({
             kind: "expression",
@@ -5237,13 +5199,9 @@ export class UiProjection {
 
     public nativeHostUiTags(): ReadonlyMap<string, string> {
         if (this.nativeHostUiTagsCache) return this.nativeHostUiTagsCache;
-        const tags = new EmissionMap<string, string>();
-        for (const element of nativeHostUiElements(
-            this.context.options.hostPage?.hostUi?.elements ?? [],
-        )) {
-            const id = element.attributes?.id;
-            if (id !== undefined) tags.set(id, element.tag.toLowerCase());
-        }
+        const tags = new EmissionMap<string, string>(
+            hostUiTags(this.context.options.hostPage?.hostUi),
+        );
         this.nativeHostUiTagsCache = tags;
         return tags;
     }
@@ -5379,154 +5337,24 @@ export class UiProjection {
             "ui:rml",
             page?.hostUi ? `${page.path} (host page)` : this.context.sourceFile,
         );
-        const indent = "    ".repeat(2);
-        const emitted = primaryIds.map(
-            (id) =>
-                `${indent}static_cast<void>(${uiPrimaryCanvasCpp(engine, this.context.cppString(id))});`,
-        );
-        const ids = new EmissionSet<string>(primaryIds);
-
-        // The document's own sheets precede its markup, as a page's head does.
-        const sheets = page?.hostUi
-            ? (page.hostUi.styleSheets ?? []).map((sheet) => ({
-                  text: sheet.text,
-                  origin: { file: sheet.file ?? page.path, line: sheet.line },
-              }))
-            : [];
-        for (const { text, origin } of sheets) {
-            const handle =
-                this.context.allocateTemporaryCppName("host_ui_style");
-            emitted.push(
-                `${indent}const auto ${handle} = ${uiCreateElementCpp(engine, '"style"')};`,
-                ...this.styles
-                    .uiStyleSheetRuleStatements(
-                        engine,
-                        handle,
-                        text,
-                        undefined,
-                        undefined,
-                        origin,
-                    )
-                    .map((statement) => indent + statement),
-                `${indent}${uiAppendChildCpp(engine, uiDocumentRootCpp(engine, "Head"), handle)};`,
-            );
-        }
-        if (hostUi?.viewportFitCover)
-            emitted.push(`${indent}${engine}.ui_viewport_fit_cover = true;`);
-        for (const [part, attributes] of [
-            ["Html", hostUi?.htmlAttributes],
-            ["Body", hostUi?.bodyAttributes],
-        ] as const) {
-            for (const [name, value] of Object.entries(attributes ?? {}))
-                emitted.push(
-                    `${indent}${uiSetAttributeCpp(engine, uiDocumentRootCpp(engine, part), this.context.cppString(name), this.context.cppString(this.styles.lowerUiAttributeLiteral(name, value)))};`,
-                );
-        }
-
-        let linkNavigation = false;
-        const appendElement = (element: NativeHostUiNode, parent?: string) => {
-            if (element.tag === undefined) {
-                emitted.push(
-                    `${indent}${uiAppendTextCpp(engine, parent ?? "{}", this.context.cppString(element.text))};`,
-                );
-                return;
-            }
-            const normalizedTag = element.tag.toLowerCase();
-            const tagRefusal = uiElementTagRefusal(
-                element.tag,
-                "Native host UI element",
-            );
-            if (tagRefusal) this.context.failAtFile(tagRefusal);
-            if (normalizedTag === "video") this.requireRetainedVideo();
-            const handle =
-                this.context.allocateTemporaryCppName("host_ui_element");
-            if (element.startupScript && normalizedTag !== "script")
-                this.context.failAtFile(
-                    "A checked page startup program requires a script element.",
-                );
-            emitted.push(
-                `${indent}const auto ${handle} = ` +
-                    (element.startupScript
-                        ? `bbl::ui_create_compiled_script(${engine});`
-                        : `${uiCreateElementCpp(engine, this.context.cppString(normalizedTag))};`),
-            );
-            if (element.text !== undefined) {
-                emitted.push(
-                    `${indent}bbl::ui_set_text(${engine}, ${handle}, ` +
-                        `${this.context.cppString(element.text)});`,
-                );
-            }
-            for (const [name, sourceValue] of Object.entries(
-                element.attributes ?? {},
-            )) {
-                if (name === "id") {
-                    if (ids.has(sourceValue)) {
-                        this.context.failAtFile(
-                            `Native host UI element id '${sourceValue}' is duplicated.`,
-                        );
-                    }
-                    ids.add(sourceValue);
-                }
-                const value = this.styles.lowerUiAttributeLiteral(
-                    name,
-                    sourceValue,
-                );
-                if (element.tag === "img" && name === "src")
-                    this.registerImageSource(value);
-                if (
-                    normalizedTag === "a" &&
-                    name === "href" &&
-                    linksThisContext(element.attributes ?? {}) &&
-                    !linkNavigation
-                ) {
-                    linkNavigation = true;
-                    emitted.push(
-                        `${indent}${linkNavigationCpp(this.context, engine, this.context.sourceFile)};`,
-                    );
-                }
-                emitted.push(
-                    `${indent}${uiSetAttributeCpp(engine, handle, this.context.cppString(name), this.context.cppString(value))};`,
-                );
-                // A canvas's width and height attributes are its backing
-                // store's size, parsed as HTML non-negative integers; an
-                // unparsable one keeps the default.
-                const size = /^[\t\n\f\r ]*\+?(\d+)/.exec(sourceValue)?.[1];
-                if (
-                    normalizedTag === "canvas" &&
-                    (name === "width" || name === "height") &&
-                    size !== undefined
-                )
-                    emitted.push(
-                        `${indent}bbl::ui_canvas_set_${name}(${engine}, ${handle}, ${doubleLiteral(Number(size))});`,
-                    );
-            }
-            const attach = parent
-                ? `${indent}${uiAppendChildCpp(engine, parent, handle)};`
-                : `${indent}bbl::ui_append_to_root(${engine}, ${handle});`;
-            if (startup) emitted.push(attach);
-            for (const child of element.children ?? []) {
-                appendElement(child, handle);
-            }
-            if (!startup) emitted.push(attach);
-            if (element.startupScript) {
-                if (!startup)
-                    this.context.failAtFile(
-                        "A host script requires a checked page startup program.",
-                    );
-                emitted.push(
-                    `${indent}bbl::pal::EventLoop::current().dispatch_callback([&] {`,
-                    ...startup(element.startupScript).map(
-                        (line) => indent + "    " + line,
-                    ),
-                    `${indent}});`,
-                );
-            }
-        };
-        for (const element of hostUi?.elements ?? []) {
-            appendElement(element);
-        }
+        const emitted = hostUiCpp({
+            page,
+            engine,
+            primaryIds,
+            styles: this.styles,
+            cppString: (text) => this.context.cppString(text),
+            allocateTemporaryCppName: (label) =>
+                this.context.allocateTemporaryCppName(label),
+            failAtFile: (message) => this.context.failAtFile(message),
+            registerImageSource: (source) =>
+                this.context.assetRegistry.registerImageSource(source),
+            requireRetainedVideo: () => this.requireRetainedVideo(),
+            linkNavigationCpp: () =>
+                linkNavigationCpp(this.context, engine, this.context.sourceFile),
+            startup,
+        });
         if (this.context.options.workers)
-            emitted.push(`${indent}${UPDATE_WINDOW_DOCUMENT_CPP}`);
+            emitted.push(`        ${UPDATE_WINDOW_DOCUMENT_CPP}`);
         return emitted;
     }
 }

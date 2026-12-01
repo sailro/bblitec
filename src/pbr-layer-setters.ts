@@ -261,6 +261,28 @@ export const PBR_LAYER_SETTERS: Readonly<
     },
 };
 
+/**
+ * The layer fields `installPbrTracking` re-uploads when written
+ * (src/material/tracking/pbr-tracking.ts), by the layer's material
+ * property: the setter that made the layer, which must run before the
+ * install wraps it, and each field over the native record's float field;
+ * the reached ones.
+ */
+export const PBR_TRACKED_LAYER_FIELDS: Readonly<
+    Record<
+        string,
+        {
+            readonly setter: PbrLayerSetterName;
+            readonly fields: Readonly<Record<string, string>>;
+        }
+    >
+> = {
+    _anisotropy: {
+        setter: "setPbrAnisotropy",
+        fields: { intensity: "anisotropy_intensity" },
+    },
+};
+
 /** The option names a layer setter reaches: the flag, its values, its texture and its switches. */
 export function pbrLayerOptionNames(setter: PbrLayerSetter): string[] {
     return [

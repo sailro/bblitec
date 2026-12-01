@@ -16,6 +16,7 @@ import {
     variableKind,
 } from "../compiler/syntax.js";
 import { unionMembers } from "../compiler/type-facts.js";
+import type { NativeHostUi } from "../compiler/types.js";
 
 /**
  * The browser-only helper calls the IR erases, as the entry compiler
@@ -44,12 +45,13 @@ export class BrowserHelperErasure {
         private readonly checker: ts.TypeChecker,
         program: ts.Program,
         modules: readonly ts.SourceFile[],
+        hostUi: NativeHostUi | undefined,
     ) {
         const symbols = new CompilerSymbols(checker);
         this.facts = {
             checker,
             sourceFiles: program.getSourceFiles(),
-            hostUi: undefined,
+            hostUi,
             unwrap: unwrapExpression,
             libraryGlobal: (expression) => libraryGlobal(checker, expression),
             valueSymbol: (identifier) => symbols.valueSymbol(identifier),

@@ -8397,6 +8397,43 @@ MeshData create_cylinder_data(CylinderOptions options);
 void attach_morph_target(Engine& engine, MeshHandle mesh, const std::vector<float>& positions,
                          const std::vector<float>& normals, double vertex_count, float weight);
 void set_morph_target_weights(Engine& engine, MeshHandle mesh, const std::vector<float>& weights);
+
+/**
+ * The pin's `MorphTargetData` (`createMorphTargets`) with one target: its
+ * deltas, its weight and the meshes `mesh.morphTargets` attached it to,
+ * which share its weights as the pin's meshes share its weights buffer.
+ */
+struct MorphTargetData {
+    std::vector<float> positions;
+    std::vector<float> normals;
+    double vertex_count = 0.0;
+    float weight = 0.0f;
+    std::vector<MeshHandle> meshes;
+};
+using MorphTargets = std::shared_ptr<MorphTargetData>;
+
+[[nodiscard]] inline MorphTargets create_morph_targets(std::vector<float> positions,
+                                                       std::vector<float> normals,
+                                                       double vertex_count, float weight) {
+    return std::make_shared<MorphTargetData>(
+        MorphTargetData{std::move(positions), std::move(normals), vertex_count, weight, {}});
+}
+
+/** `mesh.morphTargets = morph`: the mesh deforms by the morph's deltas at its current weight. */
+inline void attach_morph_targets(Engine& engine, MeshHandle mesh, const MorphTargets& morph) {
+    attach_morph_target(engine, mesh, morph->positions, morph->normals, morph->vertex_count,
+                        morph->weight);
+    morph->meshes.push_back(mesh);
+}
+
+/** `setMorphTargetWeights(engine, morph, weights)`: a missing weight is 0, as the pin fills it. */
+inline void set_morph_target_weights(Engine& engine, const MorphTargets& morph,
+                                     const std::vector<float>& weights) {
+    morph->weight = weights.empty() ? 0.0f : weights[0];
+    for (const MeshHandle mesh : morph->meshes)
+        set_morph_target_weights(engine, mesh, weights);
+}
+
 MeshHandle create_torus(Engine& engine, TorusOptions options);
 MeshHandle create_torus_knot(Engine& engine, TorusKnotOptions options);
 MeshHandle create_disc(Engine& engine, DiscOptions options);
