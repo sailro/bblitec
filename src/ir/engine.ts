@@ -4096,18 +4096,21 @@ function eraseBrowserHost(
     // closure only an erased expando held, `displayOffsets`, runs never);
     // a closure that captured one (for an erased write) captures it no more.
     const gone = new Set<IrLocal>();
+    const accessors = definesAccessors(program);
     for (let erasing = true; erasing;) {
         erasing = false;
         const reads = localReads(program);
         for (const fn of program.functions)
             rewriteBlocks(fn.body, (statement) => {
                 // A test of instrumentation whose branches the erasures
-                // emptied (`if (globalThis.fetch === wrapped) {}`).
+                // emptied (`if (globalThis.fetch === wrapped) {}`), where
+                // evaluating it runs no code (a read no getter answers).
                 if (
                     statement.kind === "if" &&
                     statement.then.statements.length === 0 &&
                     (statement.otherwise?.statements.length ?? 0) === 0 &&
-                    isInstrumentation(statement.test)
+                    isInstrumentation(statement.test) &&
+                    !hasEffects(statement.test, accessors)
                 ) {
                     erasing = true;
                     return null;
