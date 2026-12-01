@@ -3560,9 +3560,13 @@ function inlineEngineAliases(program: IrProgram): void {
             )
                 pure = false;
             if (
-                ["new", "new-intrinsic", "construct", "await", "yield"].includes(
-                    expression.kind,
-                )
+                [
+                    "new",
+                    "new-intrinsic",
+                    "construct",
+                    "await",
+                    "yield",
+                ].includes(expression.kind)
             )
                 pure = false;
             if (expression.kind !== "call") return;
@@ -3643,7 +3647,9 @@ function inlineEngineAliases(program: IrProgram): void {
                 const viewed = statement.initializer;
                 const held = unview(viewed);
                 const heldKind =
-                    held.kind === "local" ? engineHandleKind(held.type) : undefined;
+                    held.kind === "local"
+                        ? engineHandleKind(held.type)
+                        : undefined;
                 const viewKind = engineHandleKind(viewed.type);
                 if (
                     viewed.kind === "view" &&
@@ -3656,7 +3662,8 @@ function inlineEngineAliases(program: IrProgram): void {
                     statements.splice(at--, 1);
                     fn.locals.splice(fn.locals.indexOf(alias), 1);
                     rewriteFunction(fn, (expression) =>
-                        expression.kind === "local" && expression.local === alias
+                        expression.kind === "local" &&
+                        expression.local === alias
                             ? viewed
                             : undefined,
                     );
@@ -3861,6 +3868,8 @@ function eraseBrowserHost(
     const expandoReads = globalExpandoReads(program);
     const datasetRead = readsCanvasDataset(program, canvases);
     const erased: ts.Node[] = [];
+    // What the erasures dropped, whose functions no longer run.
+    const dropped: IrExpression[] = [];
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind === "expression") {
@@ -3874,20 +3883,24 @@ function eraseBrowserHost(
                     isUnreadGlobalExpando(statement.value, expandoReads)
                 ) {
                     erased.push(statement.value.node);
+                    dropped.push(statement.value);
                     return null;
                 }
             }
             return undefined;
         });
+    for (const value of dropped.splice(0))
+        dropUnreachedFunctions(program, value);
     // An engine operation's surface, wherever the operation is (a
     // statement, an initializer, an argument of a call).
     for (const fn of program.functions)
         rewriteFunction(fn, (expression) =>
             withoutSurface(expression, canvases, checker, realm),
         );
-    // The canvas and the timings, once nothing reads them (an alias of the
-    // canvas's dataset erased first frees the canvas); a closure that
-    // captured one (for an erased write) captures it no more.
+    // The canvas, the timings and the closures, once nothing reads them (an
+    // alias of the canvas's dataset erased first frees the canvas; a
+    // closure only an erased expando held, `displayOffsets`, runs never);
+    // a closure that captured one (for an erased write) captures it no more.
     const gone = new Set<IrLocal>();
     for (let erasing = true; erasing;) {
         erasing = false;
@@ -3902,13 +3915,19 @@ function eraseBrowserHost(
                 } else if (
                     statement.initializer === undefined ||
                     statement.local.reassigned ||
-                    !isInstrumentation(statement.initializer)
+                    !(
+                        isInstrumentation(statement.initializer) ||
+                        unview(statement.initializer).kind === "closure"
+                    )
                 )
                     return undefined;
                 gone.add(statement.local);
+                if (statement.initializer) dropped.push(statement.initializer);
                 erasing = true;
                 return null;
             });
+        for (const value of dropped.splice(0))
+            dropUnreachedFunctions(program, value);
     }
     for (const fn of program.functions) {
         const kept = fn.captures.filter((local) => !gone.has(local));

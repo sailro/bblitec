@@ -1329,6 +1329,36 @@ console.log(n);
     await check(t, "loops", b);
 });
 
+test("an awaited first operand of a logical expression runs in the coroutine, before its lambda", () => {
+    const source = (
+        initializer: string,
+    ) => `async function main(): Promise<void> {
+    const pending: Promise<number[] | undefined> = Promise.resolve(undefined);
+    const xs = ${initializer};
+    console.log(xs.length);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("(await pending) ?? []"), {
+        fileName: "await-logical.ts",
+    });
+    assert.match(
+        cpp,
+        /\[&\]\(auto (\w+)\) -> [^{]*\{ if \(!\(bbl::ir::is_nullish\(\1\)\)\) return [^;]*; return [^;]*; \}\([^;]*co_await /,
+    );
+    // An await past the first operand would suspend inside the lambda.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "(Math.random() > 2 ? undefined : [1]) ?? (await pending) ?? []",
+                ),
+                { fileName: "await-logical.ts" },
+            ),
+        /`&&`\/`\|\|`\/`\?\?` past its first operand/,
+    );
+});
+
 test("private names stay out of keys and JSON, and check the objects they are read on", (t) => {
     const source = `
 class Account {

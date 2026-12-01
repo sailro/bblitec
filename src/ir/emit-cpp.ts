@@ -2380,13 +2380,23 @@ class ProgramEmitter {
      * An expression made of statements: an immediately invoked lambda. A
      * coroutine cannot suspend inside it, so an `await` in `body` refuses.
      */
-    private immediate(type: string | undefined, body: string): string {
+    private immediate(
+        type: string | undefined,
+        body: string,
+        parameter: {
+            readonly declaration: string;
+            readonly argument: string;
+        } = {
+            declaration: "",
+            argument: "",
+        },
+    ): string {
         if (body.includes("co_await "))
             refuse(
                 this.lastAwait!,
-                "An await inside an expression spelled as a lambda (a sequence of operands with effects, a compound assignment, `&&`/`||`/`??`, an optional chain, an object literal with members, an array spread, a construction) is not spelled yet.",
+                "An await inside an expression spelled as a lambda (a sequence of operands with effects, a compound assignment, `&&`/`||`/`??` past its first operand, an optional chain, an object literal with members, an array spread, a construction) is not spelled yet.",
             );
-        return `[&]()${type ? ` -> ${type}` : ""} { ${body} }()`;
+        return `[&](${parameter.declaration})${type ? ` -> ${type}` : ""} { ${body} }(${parameter.argument})`;
     }
 
     // ── statements ────────────────────────────────────────────────────
@@ -4092,10 +4102,22 @@ class ProgramEmitter {
                 : operator === "||"
                   ? this.truthy(holder)
                   : `!(${this.nullish(holder, "nullish")})`;
+        const decided = `if (${keep}) return ${this.convert(name, left.held, kind, node)}; return ${this.convert(right.cpp, right.held, kind, node)};`;
+        // A left operand that awaits (`(await p) ?? []`) is the lambda's
+        // argument: it runs first, as it does inside, in the coroutine,
+        // which cannot suspend inside the lambda.
+        if (left.cpp.includes("co_await "))
+            return {
+                cpp: this.immediate(this.heldType(kind), decided, {
+                    declaration: `auto ${name}`,
+                    argument: left.cpp,
+                }),
+                held: kind,
+            };
         return {
             cpp: this.immediate(
                 this.heldType(kind),
-                `auto ${name} = ${left.cpp}; if (${keep}) return ${this.convert(name, left.held, kind, node)}; return ${this.convert(right.cpp, right.held, kind, node)};`,
+                `auto ${name} = ${left.cpp}; ${decided}`,
             ),
             held: kind,
         };
