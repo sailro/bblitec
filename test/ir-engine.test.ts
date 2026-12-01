@@ -6027,3 +6027,72 @@ main().catch(console.error);
         2,
     );
 });
+
+test("reaches a geospatial camera, its orientation and its controls", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { attachGeospatialControls, createEngine, createGeospatialCamera, createSceneContext, registerScene, setGeospatialOrientation, startEngine } from "babylon-lite";
+function ecef(lat: number, r: number): { x: number; y: number; z: number } {
+    return { x: r * Math.cos(lat), y: 0, z: r * Math.sin(lat) };
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+const cam = createGeospatialCamera({ planetRadius: 6378137 });
+cam.nearPlane = 1;
+setGeospatialOrientation(cam, { center: ecef(0.5, 6378137), radius: 2000, pitch: 0.7 });
+scene.camera = cam;
+attachGeospatialControls(cam, canvas, scene);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "geospatial.ts" },
+    );
+    assert.match(cpp, /bbl::create_geospatial_camera\(.*, 6378137\.0\)/);
+    // yaw omitted: pitch, radius and center present.
+    assert.match(
+        cpp,
+        /bbl::set_geospatial_orientation\(.*, 14u, 0\.0, 0\.7, 2000\.0, bbl::Vec3d\{bbl::ir::to_number\(bbl::ir::get\(/,
+    );
+    assert.match(cpp, /record\.controls_enabled = true; record\.controls_scene = /);
+    assert.ok(manifest.features.includes("camera:geospatial"));
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { attachGeospatialControls, createEngine, createFreeCamera, createSceneContext } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+attachGeospatialControls(createFreeCamera({ x: 0, y: 0, z: -5 }, { x: 0, y: 0, z: 0 }) as never, canvas, scene);
+`,
+                { fileName: "geospatial-free.ts" },
+            ),
+        /attachGeospatialControls requires a GeospatialCamera\./,
+    );
+});
+
+test("binds the run-time props of each arm of a split creation", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createEngine, createPbrMaterial, createPlane, createSceneContext, loadTexture2D, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext, Texture2D } from "babylon-lite";
+function panel(engine: EngineContext, scene: SceneContext, textured: boolean, texture: Texture2D): void {
+    const mesh = createPlane(engine, { width: 1, height: 1 });
+    mesh.material = createPbrMaterial({ roughnessFactor: 0.5, ...(textured ? { baseColorTexture: texture } : {}) });
+    addToScene(scene, mesh);
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const texture = await loadTexture2D(engine, "https://example.com/a.png");
+panel(engine, scene, true, texture);
+panel(engine, scene, false, texture);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "arm-props.ts" },
+    );
+    const bound = /const auto& (pbr_props_\d+_baseColorTexture) = /.exec(cpp);
+    assert.ok(bound, cpp);
+    assert.match(
+        cpp,
+        new RegExp(`bbl::MaterialTextureSlot::base_color, ${bound[1]}[)]`),
+    );
+});

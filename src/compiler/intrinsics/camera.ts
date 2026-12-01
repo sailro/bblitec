@@ -1,4 +1,4 @@
-import { ENGINE_OPERATIONS } from "../../engine-operations.js";
+import { ENGINE_OPERATIONS, GEOSPATIAL_CAMERA } from "../../engine-operations.js";
 import { EmissionSet, writable } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -256,20 +256,19 @@ export function compileCameraIntrinsic(
                     "createGeospatialCamera requires a planetRadius.",
                 );
             }
-            context.reachFeature("camera:geospatial", call);
+            context.reachFeature(GEOSPATIAL_CAMERA.feature, call);
             return {
                 kind: "camera",
-                cpp:
-                    `bbl::create_geospatial_camera(${engine}, ` +
-                    `${context.compileNumber(planetRadius, "double")})`,
+                cpp: GEOSPATIAL_CAMERA.create(
+                    engine,
+                    context.compileNumber(planetRadius, "double"),
+                ),
                 engineCpp: engine,
                 cameraKind: "geospatial",
             };
         }
 
-        // The pin's own four-field delta: an omitted field keeps the
-        // camera's live value, which the generated setter resolves through
-        // the same present mask `setCameraLimits` uses.
+        // The pin's own four-field delta (`GEOSPATIAL_CAMERA.orientationDelta`).
         case "setGeospatialOrientation": {
             context.expectArgumentCount(call, 2, 2);
             const camera = context.compileValue(argumentAt(call, 0));
@@ -283,25 +282,29 @@ export function compileCameraIntrinsic(
             const orientation = context.expectObjectLiteral(
                 argumentAt(call, 1),
             );
-            const scalars = ["yaw", "pitch", "radius"] as const;
-            let presentMask = 0;
-            const values = scalars.map((field, index) => {
+            const scalar = (field: "yaw" | "pitch" | "radius") => {
                 const value = context.objectProperty(orientation, field);
-                if (!value) return "0.0";
-                presentMask |= 1 << index;
-                return context.compileNumber(value, "double");
-            });
+                return value && context.compileNumber(value, "double");
+            };
+            const yaw = scalar("yaw");
+            const pitch = scalar("pitch");
+            const radius = scalar("radius");
             const center = context.objectProperty(orientation, "center");
-            if (center) presentMask |= 1 << scalars.length;
-            context.reachFeature("camera:geospatial", call);
+            context.reachFeature(GEOSPATIAL_CAMERA.feature, call);
             const engine = context.requireEngine(camera, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::set_geospatial_orientation(${engine}, ` +
-                    `${camera.cpp}, ${presentMask}u, ` +
-                    `${values.join(", ")}, ` +
-                    `${center ? compileVec3Argument(context, center) : "bbl::Vec3d{}"})`,
+                cpp: GEOSPATIAL_CAMERA.orientation(
+                    engine,
+                    camera.cpp,
+                    GEOSPATIAL_CAMERA.orientationDelta({
+                        yaw,
+                        pitch,
+                        radius,
+                        center:
+                            center && compileVec3Argument(context, center),
+                    }),
+                ),
             };
         }
 
@@ -323,18 +326,15 @@ export function compileCameraIntrinsic(
             const scene = context.compileValue(argumentAt(call, 2));
             context.expectKind(scene, "scene", argumentAt(call, 2));
             context.expectSameEngine(camera, scene, call);
-            context.reachFeature("camera:geospatial", call);
+            context.reachFeature(GEOSPATIAL_CAMERA.feature, call);
             const engine = context.requireEngine(camera, call);
-            context.emit({
-                kind: "expression",
-                code: `{ auto& record = ${recordAt(`${engine}.cameras`, camera.cpp)}; record.controls_enabled = true; record.controls_scene = ${scene.cpp}.state; }`,
-            });
             return {
                 kind: "data",
-                cpp:
-                    // An init-capture names an engine spelled as an expression.
-                    `std::function<void()>{[&camera_engine = ${engine}, camera = ${camera.cpp}]() { ` +
-                    `${recordAt("camera_engine.cameras", "camera")}.controls_enabled = false; }}`,
+                cpp: GEOSPATIAL_CAMERA.attachControls(
+                    engine,
+                    camera.cpp,
+                    scene.cpp,
+                ),
                 dataType: { kind: "function", parameters: [] },
             };
         }

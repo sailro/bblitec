@@ -2147,11 +2147,25 @@ export function engineReach(
             }
             case "createArcRotateCamera":
             case "createFreeCamera":
-            case "createDefaultCamera": {
+            case "createDefaultCamera":
+            case "createGeospatialCamera": {
                 const camera: Reached = { kind: "camera", factory: name };
                 if (name === "createArcRotateCamera")
                     cameraPrograms.set(camera, arcRotateProgram(call) ?? null);
                 return camera;
+            }
+            case "setGeospatialOrientation":
+            case "attachGeospatialControls": {
+                const [camera] = args;
+                if (
+                    camera?.kind !== "camera" ||
+                    camera.factory !== "createGeospatialCamera"
+                )
+                    return refuse(
+                        call.node,
+                        `${name} requires a GeospatialCamera.`,
+                    );
+                return undefined;
             }
             case "loadGltf": {
                 if (features.has("loader:gltf-cameras"))
@@ -8799,7 +8813,12 @@ function createdPbrMaterialCpp(
             textures.orm === undefined ? PBR_WHITE_FALLBACK_CPP : undefined,
         ),
     );
-    const bindings = (props.names ?? []).flatMap((name) =>
+    const names =
+        runTime.bindings.length === 0
+            ? []
+            : (props.names ??
+              props.fail("createPbrMaterial's props are not an object literal here."));
+    const bindings = names.flatMap((name) =>
         runTime.bindings
             .filter((binding) => binding.field === name)
             .map((binding) =>
