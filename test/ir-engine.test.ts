@@ -3482,6 +3482,16 @@ main().catch(console.error);
     ])
         assert.ok(features.has(feature), feature);
     assert.ok(!features.has("navigation:tile-cache"));
+    // Off-mesh connections, packed at run time as the wrapper reads them.
+    assert.match(
+        compileIrSource(
+            source(
+                "{ cs: 0.2, offMeshConnections: [{ startPosition: { x: -1, y: 0, z: -1 }, endPosition: { x: 1, y: 0, z: 1 }, radius: 0.1, bidirectional: true, area: null }] }",
+            ),
+            { fileName: "navigation-connections.ts" },
+        ).cpp,
+        /parameters\.cs = 0\.2; parameters\.off_mesh_connections = bbl::ir::off_mesh_connections<bbl::pal::NavOffMeshConnection>\(/,
+    );
     // The tile-cache arm by its gates; a tiled build without obstacles refuses as the pin's.
     const cache = compileIrSource(
         source("{ cs: 0.2, ch: 0.2, tileSize: 32, maxObstacles: 8 }"),

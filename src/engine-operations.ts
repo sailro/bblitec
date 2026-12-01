@@ -2620,7 +2620,8 @@ function editGizmoArgumentsFromBag(
 /**
  * `createNavMesh`'s build parameters as a fresh `bbl::pal::NavMeshBuildParams`:
  * each field the program names set (`NAV_MESH_BUILD_PARAM_FIELDS`), the
- * rest left absent for the generated plan's own defaults.
+ * rest left absent for the generated plan's own defaults, and the
+ * off-mesh connections packed at run time (`bbl::ir::off_mesh_connections`).
  */
 function navMeshBuildParamsFromBag(options: SpelledField): string {
     const names = options.names ?? [];
@@ -2629,22 +2630,24 @@ function navMeshBuildParamsFromBag(options: SpelledField): string {
             options.fail(NAV_MESH_PARAM_REFUSAL);
         if (name === "doNotReverseIndices")
             options.fail(NAV_MESH_WINDING_REFUSAL);
-        if (name === "offMeshConnections")
-            options.fail(
-                "createNavMesh's offMeshConnections are not spelled by the IR pipeline yet.",
-            );
     }
+    const valueOf = (name: string): SpelledField =>
+        options.field?.(name) ??
+        options.fail(`createNavMesh's ${name} has no value here.`);
     const stores = [...NAV_MESH_BUILD_PARAM_FIELDS].flatMap(([name, field]) => {
         if (!names.includes(name)) return [];
-        const value =
-            options.field?.(name) ??
-            options.fail(
-                `createNavMesh's ${name} is a value generation knows here.`,
-            );
+        const value = valueOf(name);
         return [
             `parameters.${field} = ${value.number?.() ?? value.fail(`createNavMesh's ${name} is a number here.`)};`,
         ];
     });
+    const connections = names.includes("offMeshConnections")
+        ? valueOf("offMeshConnections")
+        : undefined;
+    if (connections && !connections.isNull)
+        stores.push(
+            `parameters.off_mesh_connections = bbl::ir::off_mesh_connections<bbl::pal::NavOffMeshConnection>(${connections.boxed?.() ?? connections.fail("createNavMesh's offMeshConnections are not held as a value here.")});`,
+        );
     return `[&] { bbl::pal::NavMeshBuildParams parameters{}; ${stores.join(" ")} return parameters; }()`;
 }
 
@@ -3689,7 +3692,9 @@ export const ENGINE_OPERATIONS = operations({
                 kind: "bag",
                 spell: (world) =>
                     world.boolean?.() ??
-                    world.fail("getPickedNormal's world flag is a boolean here."),
+                    world.fail(
+                        "getPickedNormal's world flag is a boolean here.",
+                    ),
             },
         ],
         required: 1,
@@ -3701,10 +3706,10 @@ export const ENGINE_OPERATIONS = operations({
     /** A plain value: the normalized triple's lanes (`bbl::ir::tuple_value`). */
     normalizeVec3TupleOrUp: {
         features: [NORMALIZE_VEC3.feature],
-        parameters: Array.from(
-            { length: 4 },
-            (): EngineArgument => ({ kind: "number", precision: "double" }),
-        ),
+        parameters: Array.from({ length: 4 }, (): EngineArgument => ({
+            kind: "number",
+            precision: "double",
+        })),
         required: 3,
         spell: (_engine, lanes) =>
             `bbl::ir::tuple_value(${NORMALIZE_VEC3.tuple(lanes.filter((lane) => lane !== undefined))})`,

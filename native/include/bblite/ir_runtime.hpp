@@ -2699,6 +2699,44 @@ template <typename Vector> [[nodiscard]] std::vector<Vector> vec3_list(const Val
     return vectors;
 }
 
+/**
+ * `createNavMesh`'s run-time `offMeshConnections`, each record packed as
+ * the wrapper's `setOffMeshConnections` reads it: its endpoints, radius
+ * and direction, and `area`, `flags` and `userId` where present (null or
+ * absent leaves the wrapper's own defaults, which the packer resolves).
+ */
+template <typename Connection>
+[[nodiscard]] std::vector<Connection> off_mesh_connections(const Value& list) {
+    const auto* values = list.get_if<Array<Value>>();
+    if (!values)
+        throw js::NamedError("TypeError", type_of(list) + " is not an array of connections");
+    static PropertyCache start_cache, end_cache, radius_cache, direction_cache, area_cache,
+        flags_cache, id_cache, x_cache, y_cache, z_cache;
+    const auto point = [](const Value& record) {
+        return decltype(Connection{}.start){static_cast<float>(to_number(get(record, "x", x_cache))),
+                                            static_cast<float>(to_number(get(record, "y", y_cache))),
+                                            static_cast<float>(to_number(get(record, "z", z_cache)))};
+    };
+    const auto optional = [](const Value& value) {
+        return is_nullish(value) ? std::optional<double>() : std::optional<double>(to_number(value));
+    };
+    std::vector<Connection> connections;
+    connections.reserve(values->size());
+    for (std::size_t index = 0; index < values->size(); ++index) {
+        const Value record = element(list, static_cast<double>(index));
+        Connection connection;
+        connection.start = point(get(record, "startPosition", start_cache));
+        connection.end = point(get(record, "endPosition", end_cache));
+        connection.radius = static_cast<float>(to_number(get(record, "radius", radius_cache)));
+        connection.bidirectional = truthy(get(record, "bidirectional", direction_cache));
+        connection.area = optional(get(record, "area", area_cache));
+        connection.flags = optional(get(record, "flags", flags_cache));
+        connection.user_id = optional(get(record, "userId", id_cache));
+        connections.push_back(std::move(connection));
+    }
+    return connections;
+}
+
 /** A native list of three-lane vectors as a fresh array of `{ x, y, z }` (`computePath`'s). */
 template <typename Vectors> [[nodiscard]] Value vec3_list_value(const Vectors& vectors) {
     Array<Value> values;
