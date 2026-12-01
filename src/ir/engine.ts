@@ -335,7 +335,8 @@ export function unchangedLocal(local: IrLocal): boolean {
 }
 /**
  * Per program, the property names no store, `delete` or `Object.assign`
- * writes (`unwritten`): what run order bound to such a field of an object
+ * writes (`unwritten`), a store through an engine object aside (its
+ * engine's, no object literal's): what run order bound to such a field of an object
  * literal is what each read of it sees; and those of them every read of
  * which also leaves the value as it is (`unchanged`, `unchangedLocals`'
  * reads), which an array literal held there needs.
@@ -349,6 +350,14 @@ const programFields = new WeakMap<
         readonly changing: ReadonlySet<string>;
     }
 >();
+/**
+ * Whether a store's object is an engine object by its own type, no view
+ * of another value (`x as unknown as Mesh`): its field is the engine's,
+ * which no object literal holds.
+ */
+function engineObjectStore(object: IrExpression): boolean {
+    return object.kind !== "view" && engineHandleKind(object.type) !== undefined;
+}
 /** Whether nothing writes a property named `name` (`programFields`). */
 export function unwrittenField(program: IrProgram, name: string): boolean {
     const written = programFields.get(program)?.written;
@@ -389,6 +398,18 @@ const readingLocals = new Set<IrLocal>();
 type PathValue =
     { readonly value: GenerationValue } | { readonly literal: IrExpression };
 const pathValues = new Map<IrLocal, PathValue>();
+
+/**
+ * What the walk of the current path holds a local at (`pathValues`), or a
+ * local never reassigned declared as an alias of one, which holds the same.
+ */
+function pathHeld(local: IrLocal): PathValue | undefined {
+    const held = pathValues.get(local);
+    if (held || local.reassigned) return held;
+    const initializer = localInitializers.get(local);
+    const alias = initializer && unview(initializer);
+    return alias?.kind === "local" ? pathHeld(alias.local) : undefined;
+}
 
 /** The literal the walk of the current path holds a parameter at (`pathValues`). */
 function literalBound(local: IrLocal): IrExpression | undefined {
@@ -704,7 +725,8 @@ function recordLocalInitializers(program: IrProgram): void {
                 else if (
                     (expression.kind === "assign" ||
                         expression.kind === "delete") &&
-                    expression.target.kind === "property"
+                    expression.target.kind === "property" &&
+                    !engineObjectStore(expression.target.object)
                 )
                     writtenFields.add(expression.target.name);
                 else if (
@@ -970,11 +992,10 @@ export function generationValue(
         }
         case "element": {
             const object = unview(expression.object);
-            // An element of an array a path holds a local at.
+            // An element of an array a path holds a local at, or an alias
+            // of one (a destructured loop head's `tmp = element`).
             const held =
-                object.kind === "local"
-                    ? pathValues.get(object.local)
-                    : undefined;
+                object.kind === "local" ? pathHeld(object.local) : undefined;
             if (held && "value" in held) {
                 const index = generationValue(expression.index);
                 const array = held.value;
@@ -1083,6 +1104,8 @@ export function generationValue(
                     return left * right;
                 case "/":
                     return left / right;
+                case "%":
+                    return left % right;
                 case "<":
                     return left < right;
                 case "<=":

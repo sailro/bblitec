@@ -3894,6 +3894,75 @@ main().catch(console.error);
     );
 });
 
+test("knows a mesh material a loop element, a counter or a loaded mesh store chooses", () => {
+    const { manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Mesh, StandardMaterialProps } from "babylon-lite";
+function unlit(r: number): StandardMaterialProps { const m = createStandardMaterial(); m.diffuseColor = [r, r, r]; return m; }
+function bar(engine: EngineContext, material: StandardMaterialProps, x: number): Mesh { const b = createBox(engine, 1); b.position.x = x; b.material = material; return b; }
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const white = unlit(1);
+    const cyan = unlit(0.5);
+    for (const each of [{ x: 1, material: white }, { x: 2, material: cyan }]) addToScene(scene, bar(engine, each.material, each.x));
+    for (let i = 0; i < 3; i++) addToScene(scene, bar(engine, i % 3 === 0 ? cyan : white, i));
+    const rows: readonly (readonly [number, "standard" | "pbr"])[] = [[-1, "standard"], [1, "pbr"]];
+    for (const [x, family] of rows) {
+        const mesh = createBox(engine, 1);
+        mesh.position.x = x;
+        mesh.material = family === "standard" ? createStandardMaterial() : createPbrMaterial({ metallicFactor: 0 });
+        addToScene(scene, mesh);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "material-paths.ts" },
+    );
+    assert.equal(manifest.sceneMeshes.length, 7);
+    assert.equal(
+        manifest.sceneMeshes.filter((mesh) => mesh.standardMaterial).length,
+        6,
+    );
+    assert.equal(manifest.scenePbrMaterials.length, 1);
+    const loaded = (own: string) =>
+        compileIrSource(
+            `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, getContainerMeshes, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "https://example.com/model.glb");
+    const groups = new Map<string, Mesh[]>();
+    for (const mesh of getContainerMeshes(container)) {
+        const key = mesh.name.length > 3 ? "long" : "short";
+        let list = groups.get(key);
+        if (!list) { list = []; groups.set(key, list); }
+        list.push(mesh);
+    }
+    const material = createStandardMaterial();
+    for (const [, meshes] of groups) for (const mesh of meshes) mesh.material = material;
+    addToScene(scene, container);${own}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "loaded-material.ts" },
+        );
+    assert.match(loaded("").cpp, /bbl::set_mesh_material\(/);
+    assert.throws(
+        () => loaded("\n    addToScene(scene, createBox(engine, 1));"),
+        /A store the engine reach records, on an object it does not know or where run order settles it/,
+    );
+});
+
 test("runs a glTF producer at generation and loads the document it built", () => {
     const compile = (call: string) =>
         compileIrSource(
@@ -4647,12 +4716,18 @@ main().catch(console.error);
     const asset = walked.manifest.assets?.find((each) => each.kind === "gltf");
     assert.deepEqual(asset?.meshWalks, [0]);
     assert.deepEqual(asset?.sceneUnlit, { tint: [0.5, 0.5, 0.5] });
-    // A list the program may change past the fill knows no mesh.
+    // A list the program may change past the fill knows no mesh: a store
+    // that needs the mesh's record refuses (a material store takes a mesh
+    // of a program that makes none of its own as a loaded one).
     refuses(
         "A store the engine reach records, on an engine object it does not know, is not reached yet.",
-        `${filled}
+        `    const meshes: Mesh[] = [];
+    for (const entity of container.entities) {
+        visit(entity, meshes);
+    }
     const alias = meshes;
-    alias.reverse();`,
+    alias.reverse();
+    meshes[0]!.receiveShadows = true;`,
     );
     // A stamp a branch may skip, or on a list a loop does not walk whole.
     const stamp =
