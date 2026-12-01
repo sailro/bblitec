@@ -579,7 +579,12 @@ const NULLABLE_RESOURCE_TYPES = new EmissionMap<
 const NULLABLE_VAT_RESOURCE_TYPES = new EmissionMap<
     string,
     { kind: ValueKind; cppType: string }
->([["VatHandle", { kind: "vat-handle", cppType: "bbl::VatHandle" }]]);
+>([
+    [
+        "VatHandle",
+        { kind: "vat-handle", cppType: resourceValueCppType("vat-handle")! },
+    ],
+]);
 
 /** The closure key for a callback the program evaluates once, at module scope. */
 const unownedCallbackScope: object = {};

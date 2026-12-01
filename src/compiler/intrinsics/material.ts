@@ -22,6 +22,7 @@ import { creationSideTables } from "../shader-side-tables.js";
 import { isPbrMaterialValue } from "../values/model.js";
 import {
     PBR_LAYER_SETTERS,
+    PBR_METALLIC_REFLECTANCE,
     type PbrLayerSetterName,
 } from "../../pbr-layer-setters.js";
 import {
@@ -1888,17 +1889,16 @@ function compileSetPbrMetallicReflectance(
         reflectance.manifest,
         scenePbrMaterialAt(context, call, material),
     );
-    context.reachFeature("material:metallic-reflectance", call);
-    const engine = context.requireEngine(material, call);
+    context.reachFeature(PBR_METALLIC_REFLECTANCE.feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::set_pbr_metallic_reflectance(` +
-            `${engine}, ${material.cpp}, ` +
-            `${reflectance.colorCpp ? "true" : "false"}, ` +
-            `${reflectance.colorCpp ?? "bbl::Color3{}"}, ` +
-            `${reflectance.texture?.cpp ?? "bbl::FileTexture{}"}, ` +
-            `${reflectance.reflectanceTexture?.cpp ?? "bbl::FileTexture{}"})`,
+        cpp: PBR_METALLIC_REFLECTANCE.spell(
+            context.requireEngine(material, call),
+            material.cpp,
+            reflectance.colorCpp,
+            reflectance.texture?.cpp,
+            reflectance.reflectanceTexture?.cpp,
+        ),
     };
 }
 

@@ -835,7 +835,11 @@ export function analyzeStorage(
                 ? producedLocals.get(value.local)
                 : producedHandle(value),
         );
-        return unboxed(checked) && mayBeUnchecked(value)
+        // A handle local given other engine objects is read as it is held.
+        return (unboxed(checked) && mayBeUnchecked(value)) ||
+            (checked.kind === "handle" &&
+                value.kind === "local" &&
+                unchecked.has(value.local))
             ? { kind: "dynamic" }
             : checked;
     };
@@ -930,6 +934,19 @@ export function analyzeStorage(
         }
     };
 
+    /** Whether `value` holds an engine object other than the handle `into` holds. */
+    const otherEngineObject = (
+        into: IrRepresentation,
+        value: IrExpression,
+    ): boolean => {
+        const from = representation(value);
+        return (
+            into.kind === "handle" &&
+            (from.kind === "resource" ||
+                (from.kind === "handle" && from.handle !== into.handle))
+        );
+    };
+
     // The locals an unchecked value may be stored in, to a fixed point.
     const unchecked = new Set<IrLocal>();
     const stores: [IrLocal, IrExpression][] = [];
@@ -958,11 +975,15 @@ export function analyzeStorage(
             // An unboxed local holds an unchecked value dynamic; any other but
             // an engine handle (a Value either way) passes its absence on
             // (`last && same(last)` with `last = data[data.length - 1]`).
+            // A handle local given another engine object, which a cast
+            // (`node as unknown as Mesh`) does not convert, holds it dynamic.
             if (
                 unboxed(representationOf(checker, local.type))
                     ? representation(value).kind === "dynamic" &&
                       unboxed(representationOf(checker, value.type))
-                    : held !== "handle" && mayBeUnchecked(value)
+                    : held === "handle"
+                      ? otherEngineObject(representation(local), value)
+                      : mayBeUnchecked(value)
             ) {
                 unchecked.add(local);
                 changed = true;

@@ -5,6 +5,7 @@ import type { NamedMember } from "../symbols.js";
 import { presenceFlagCpp, type Value } from "../types.js";
 import type { DataStructField, DataType } from "../data-types.js";
 import type { IntrinsicCallContext } from "./context.js";
+import { ENGINE_OPERATIONS, VAT_HANDLE } from "../../engine-operations.js";
 
 /** What the handle's own methods need. The expression compiler satisfies it. */
 interface VatMethodContext extends Pick<
@@ -95,20 +96,19 @@ export function compileVatIntrinsic(
                     "bakeVat takes the container's own animation-group collection; the bake reads each clip's posed palette frame by frame.",
                 );
             }
-            context.reachFeature("mesh:vat", call);
-            // The baker's own imports: upstream `vat-baker.ts` pulls
-            // `stopAnimation` from `animation/animation-group.ts` and
-            // carries a CPU-only copy of its `goToFrame`. The bake is
-            // exactly those two operations per frame, so reaching the
-            // baker reaches the group module -- a scene need not have
-            // driven a clip itself.
-            context.reachFeature("animation:gltf-groups", call);
+            const operation = ENGINE_OPERATIONS.bakeVat;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             const baked = context.allocateTemporaryCppName("vat_bake");
             context.emit({
                 kind: "declaration",
                 type: "const bbl::VatBake",
                 name: baked,
-                initializer: `bbl::bake_vat(${engine.cpp}, ${mesh.cpp}, ${groups.handleCollection.containerCpp})`,
+                initializer: operation.spell(engine.cpp, [
+                    engine.cpp,
+                    mesh.cpp,
+                    groups.handleCollection.containerCpp,
+                ]),
             });
             return {
                 kind: "vat-bake",
@@ -147,13 +147,20 @@ export function compileVatIntrinsic(
                       inner: { kind: "string" },
                   })
                 : "std::nullopt";
-            context.reachFeature("mesh:vat", call);
+            const operation = ENGINE_OPERATIONS.attachVat;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             const handle = context.allocateTemporaryCppName("vat_handle");
             context.emit({
                 kind: "declaration",
                 type: "const bbl::VatHandle",
                 name: handle,
-                initializer: `bbl::attach_vat(${engine.cpp}, ${mesh.cpp}, ${baked.cpp}, ${clip})`,
+                initializer: operation.spell(engine.cpp, [
+                    engine.cpp,
+                    mesh.cpp,
+                    baked.cpp,
+                    clip,
+                ]),
             });
             return {
                 kind: "vat-handle",
@@ -173,11 +180,16 @@ export function compileVatIntrinsic(
                 argumentAt(call, 2),
                 "double",
             );
-            context.reachFeature("mesh:vat", call);
-            context.reachFeature("mesh:vat-time", call);
+            const operation = ENGINE_OPERATIONS.setVatTime;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp: `bbl::set_vat_time(${engine.cpp}, ${mesh.cpp}, ${seconds})`,
+                cpp: operation.spell(engine.cpp, [
+                    engine.cpp,
+                    mesh.cpp,
+                    seconds,
+                ]),
             };
         }
 
@@ -429,12 +441,8 @@ export function compileVatMethodCall(
     const receiver = context.bindings.lookupOptional(receiverExpression);
     if (!receiver || receiver.kind !== "vat-handle") return undefined;
     const method = callee.name;
-    if (!["play", "update", "setInstances"].includes(method)) {
-        context.fail(
-            callee.key,
-            `A VatHandle carries play, update and setInstances; '${method}' is not lowered.`,
-        );
-    }
+    if (!(VAT_HANDLE.methods as readonly string[]).includes(method))
+        context.fail(callee.key, VAT_HANDLE.refusal(method));
     const engine = context.requireEngine(receiver, call);
     // `a?.f(x)` never evaluates `x` when `a` is null, so the arguments are
     // compiled inside the guard rather than before it.
@@ -455,17 +463,20 @@ export function compileVatMethodCall(
                 : { offset: undefined, fps: undefined };
             context.emit({
                 kind: "expression",
-                code:
-                    `bbl::vat_play(${engine}, ${receiver.cpp}, ${clip}, ` +
-                    `${optionalDouble(options.offset)}, ` +
-                    `${optionalDouble(options.fps)});`,
+                code: VAT_HANDLE.play(
+                    engine,
+                    receiver.cpp,
+                    clip,
+                    options.offset,
+                    options.fps,
+                ),
             });
         } else if (method === "update") {
             context.expectArgumentCount(call, 1, 1);
             const delta = context.compileNumber(argumentAt(call, 0), "double");
             context.emit({
                 kind: "expression",
-                code: `bbl::vat_update(${engine}, ${receiver.cpp}, ${delta});`,
+                code: VAT_HANDLE.update(engine, receiver.cpp, delta),
             });
         } else {
             context.expectArgumentCount(call, 1, 1);
@@ -479,12 +490,10 @@ export function compileVatMethodCall(
                     "VatHandle.setInstances takes the per-instance Float32Array the pin uploads to the params texture.",
                 );
             }
-            context.reachFeature("mesh:vat-instances", call);
+            context.reachFeature(VAT_HANDLE.instancesFeature, call);
             context.emit({
                 kind: "expression",
-                code:
-                    `bbl::vat_set_instances(${engine}, ${receiver.cpp}, ` +
-                    `${params.cpp});`,
+                code: VAT_HANDLE.setInstances(engine, receiver.cpp, params.cpp),
             });
         }
     } finally {
@@ -494,12 +503,6 @@ export function compileVatMethodCall(
         }
     }
     return { kind: "void", cpp: "" };
-}
-
-function optionalDouble(value: string | undefined): string {
-    return value === undefined
-        ? "std::optional<double>{}"
-        : `std::optional<double>{${value}}`;
 }
 
 /**
@@ -540,7 +543,7 @@ function vatPlayOptions(
         } else {
             context.fail(
                 property.name,
-                `VatHandle.play carries offset and fps; '${property.name.text}' is not lowered.`,
+                VAT_HANDLE.playOptionRefusal(property.name.text),
             );
         }
     }
