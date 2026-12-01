@@ -55,6 +55,7 @@ const pinnedHandleTypes: Record<string, HandleKind> = {
     BillboardSpriteSystem: "billboard-system",
     Camera: "camera",
     BankedFreeCamera: "camera",
+    OrthographicBounds: "camera-ortho",
     UtilityLayer: "utility-layer",
     PointerDrag: "pointer-drag",
     SceneContext: "scene",

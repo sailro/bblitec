@@ -26,6 +26,10 @@ import {
     gltfLoadCpp,
 } from "../../engine-operations.js";
 import { stringLiteral } from "../../cpp-literals.js";
+import {
+    NO_HDR_ENVIRONMENT_OPTIONS,
+    type HdrEnvironmentLoadOptions,
+} from "./asset-options.js";
 import type { IntrinsicCallContext } from "./context.js";
 import { assetPathCpp, splatContainerByLoader } from "../assets.js";
 import { compressedTextureUrls } from "../compressed-texture.js";
@@ -166,6 +170,127 @@ export const NO_ENVIRONMENT_OPTIONS: EnvironmentLoadOptions = {
     skipSkybox: false,
     skipGround: false,
 };
+
+/**
+ * Why `loadHdrEnvironment`'s options are not lowered, and what the refusal
+ * names (the face size, the options, the call), in the order both
+ * pipelines check; undefined for options they lower.
+ */
+export function hdrEnvironmentRefusal(
+    options: HdrEnvironmentLoadOptions,
+):
+    | {
+          readonly site: "faceSize" | "options" | "call";
+          readonly message: string;
+      }
+    | undefined {
+    const { faceSize } = options;
+    if (
+        !Number.isInteger(faceSize) ||
+        faceSize <= 0 ||
+        (faceSize & (faceSize - 1)) !== 0 ||
+        faceSize > 2048
+    )
+        return {
+            site: "faceSize",
+            message: "HDR faceSize must be a power of two no larger than 2048.",
+        };
+    if (
+        options.useCubemapSkybox &&
+        (options.skyboxSize === undefined ||
+            options.skyboxPosition === undefined)
+    )
+        return {
+            site: "options",
+            message:
+                "Reached HDR cubemap skyboxes require explicit skyboxSize and skyboxPosition.",
+        };
+    if (!options.skipGround)
+        return {
+            site: "call",
+            message:
+                "Reached HDR environment lowering currently requires skipGround: true.",
+        };
+    return undefined;
+}
+
+/**
+ * What `loadHdrEnvironment(scene, url, options)` packages, reaches and
+ * calls, for options `hdrEnvironmentRefusal` admits: the one owner of its
+ * rules, for the entry compiler and the IR's engine reach.
+ */
+export function hdrEnvironmentLoad(
+    registry: Pick<AssetRegistry, "registerAsset">,
+    environmentUrl: string,
+    options: HdrEnvironmentLoadOptions,
+): {
+    readonly features: readonly Feature[];
+    /** The `bbl::HdrEnvironmentOptions` value. */
+    readonly options: string;
+} {
+    const environmentAsset = registry.registerAsset(
+        environmentUrl,
+        "hdr-environment",
+        options.faceSize,
+    );
+    // Pinned load-hdr generates its 256x256 rgba16f BRDF LUT
+    // with a compute pass instead of loading the bundled PNG.
+    const brdfAsset = registry.registerAsset(
+        "generated:pinned-ibl-brdf-lut",
+        "texture",
+    );
+    return {
+        features: [
+            "environment:ibl",
+            "environment:hdr",
+            ...(options.useCubemapSkybox
+                ? (["background:skybox"] as const)
+                : []),
+        ],
+        options:
+            `bbl::HdrEnvironmentOptions{` +
+            `${assetPathCpp(environmentAsset.output)}, ` +
+            `${assetPathCpp(brdfAsset.output)}, ` +
+            `${options.useCubemapSkybox ? "true" : "false"}, ` +
+            `${options.skyboxSize ?? "0.0"}, ` +
+            `${options.skyboxPosition ?? "bbl::Vec3d{}"}}`,
+    };
+}
+
+/**
+ * What `loadDdsEnvironment(scene, url, { brdfUrl })` packages, reaches and
+ * calls (src/loader-env/load-dds-env.ts): the prefiltered cubemap, which is
+ * the IBL source itself, and the BRDF lookup table; the pin accepts
+ * `skipSkybox` and `skipGround` and creates neither. The one owner of its
+ * rules, for the entry compiler and the IR's engine reach.
+ */
+export function ddsEnvironmentLoad(
+    registry: Pick<AssetRegistry, "registerAsset" | "resolveBundledAsset">,
+    environmentUrl: string,
+    brdfUrl: string,
+): {
+    readonly features: readonly Feature[];
+    /** The `bbl::DdsEnvironmentOptions` value. */
+    readonly options: string;
+} {
+    const environmentAsset = registry.registerAsset(
+        environmentUrl,
+        "dds-environment",
+    );
+    const brdfAsset = brdfUrl
+        ? registry.registerAsset(
+              registry.resolveBundledAsset(brdfUrl),
+              "texture",
+          )
+        : undefined;
+    return {
+        features: ["environment:ibl", "environment:dds"],
+        options:
+            `bbl::DdsEnvironmentOptions{` +
+            `${assetPathCpp(environmentAsset.output)}, ` +
+            `${brdfAsset ? assetPathCpp(brdfAsset.output) : stringLiteral("")}}`,
+    };
+}
 
 /**
  * What `loadEnvironment(scene, url, options)` packages, reaches and
@@ -1569,13 +1694,9 @@ function compileLoadDdsEnvironment(
     context: AssetIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    // src/loader-env/load-dds-env.ts: a prefiltered DDS cubemap is
-    // the IBL source itself, uploaded mip for mip, with the
-    // irradiance harmonics projected out of mip 0. Both halves are
-    // settled by the asset, so both are compiled into the package
-    // the runtime reads. The pinned loader takes no skybox or
-    // ground of its own — `skipSkybox`/`skipGround` are accepted
-    // but deliberately ignored by both the pin and this adapter.
+    // The cubemap is uploaded mip for mip, with the irradiance
+    // harmonics projected out of mip 0: both settled by the asset, so
+    // both are compiled into the package the runtime reads.
     context.expectArgumentCount(call, 2, 3);
     const scene = context.compileValue(argumentAt(call, 0));
     context.expectKind(scene, "scene", argumentAt(call, 0));
@@ -1585,25 +1706,14 @@ function compileLoadDdsEnvironment(
               call.arguments[2],
           )
         : "";
-    const environmentAsset = context.assetRegistry.registerAsset(
-        source,
-        "dds-environment",
-    );
-    const brdfAsset = brdfUrl
-        ? context.assetRegistry.registerAsset(
-              context.assetRegistry.resolveBundledAsset(brdfUrl),
-              "texture",
-          )
-        : undefined;
-    context.reachFeature("environment:ibl", call);
-    context.reachFeature("environment:dds", call);
+    const load = ddsEnvironmentLoad(context.assetRegistry, source, brdfUrl);
+    for (const feature of load.features) context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::load_dds_environment(${scene.cpp}, ` +
-            `bbl::DdsEnvironmentOptions{` +
-            `${assetPathCpp(environmentAsset.output)}, ` +
-            `${brdfAsset ? `${assetPathCpp(brdfAsset.output)}` : context.cppString("")}})`,
+        cpp: ENGINE_OPERATIONS.loadDdsEnvironment.spell(scene.cpp, [
+            scene.cpp,
+            load.options,
+        ]),
     };
 }
 
@@ -1615,23 +1725,20 @@ function compileLoadHdrEnvironment(
     const scene = context.compileValue(argumentAt(call, 0));
     context.expectKind(scene, "scene", argumentAt(call, 0));
     const source = context.compileStringLiteral(argumentAt(call, 1));
-    const options = call.arguments[2]
+    const compiled = call.arguments[2]
         ? context.intrinsicOptions.compileHdrEnvironmentOptions(
               call.arguments[2],
           )
-        : {
-              faceSize: 256,
-              useCubemapSkybox: false,
-              skipGround: false,
-              skyboxSize: "0.0",
-              skyboxPosition: "bbl::Vec3d{}",
-          };
-    if (!options.skipGround) {
+        : { options: NO_HDR_ENVIRONMENT_OPTIONS, faceSize: undefined };
+    const { options } = compiled;
+    const refusal = hdrEnvironmentRefusal(options);
+    if (refusal)
         context.fail(
-            call.arguments[2] ?? call,
-            "Reached HDR environment lowering currently requires skipGround: true.",
+            (refusal.site === "faceSize" ? compiled.faceSize : undefined) ??
+                call.arguments[2] ??
+                call,
+            refusal.message,
         );
-    }
     if (options.useCubemapSkybox && scene.sceneEnvironmentState!.rotationSet) {
         context.fail(
             call,
@@ -1640,32 +1747,14 @@ function compileLoadHdrEnvironment(
     }
     writable(scene.sceneEnvironmentState!).hasTexturedSkybox ||=
         options.useCubemapSkybox;
-    const environmentAsset = context.assetRegistry.registerAsset(
-        source,
-        "hdr-environment",
-        options.faceSize,
-    );
-    // Pinned load-hdr generates its 256x256 rgba16f BRDF LUT
-    // with a compute pass instead of loading the bundled PNG.
-    const brdfAsset = context.assetRegistry.registerAsset(
-        "generated:pinned-ibl-brdf-lut",
-        "texture",
-    );
-    context.reachFeature("environment:ibl", call);
-    context.reachFeature("environment:hdr", call);
-    if (options.useCubemapSkybox) {
-        context.reachFeature("background:skybox", call);
-    }
+    const load = hdrEnvironmentLoad(context.assetRegistry, source, options);
+    for (const feature of load.features) context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::load_hdr_environment(${scene.cpp}, ` +
-            `bbl::HdrEnvironmentOptions{` +
-            `${assetPathCpp(environmentAsset.output)}, ` +
-            `${assetPathCpp(brdfAsset.output)}, ` +
-            `${options.useCubemapSkybox ? "true" : "false"}, ` +
-            `${options.skyboxSize}, ` +
-            `${options.skyboxPosition}})`,
+        cpp: ENGINE_OPERATIONS.loadHdrEnvironment.spell(scene.cpp, [
+            scene.cpp,
+            load.options,
+        ]),
     };
 }
 

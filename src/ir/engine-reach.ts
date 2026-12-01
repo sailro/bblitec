@@ -5,6 +5,7 @@ import {
     fixedTupleElements,
     holdsOnly,
     isNullable,
+    valueKindOf,
 } from "../compiler/type-facts.js";
 import {
     assetPathCpp,
@@ -94,12 +95,19 @@ import {
     frameGraphTaskFeatures,
     geometryRendererTaskCpp,
     renderTextureFieldCpp,
-    taskClearColorCpp,
+    clearColorCpp,
+    ORTHOGRAPHIC_PLANES,
+    PHYSICS_CONSTRAINT_LIMIT,
+    PHYSICS_CONSTRAINT_OPTIONS,
+    PHYSICS_CONSTRAINT_REFUSALS,
+    PHYSICS_CONSTRAINT_VECTORS,
     postProcessCompositeCpp,
     postProcessTaskCpp,
     sceneContextCreationCpp,
     thinInstanceGpuCullingDefault,
     SPLAT_DATA_UPDATE,
+    GPU_ERROR_LISTENER,
+    spelledNumber,
     retainedMeshFromDataCpp,
     standardEmissiveTexture,
     processedAreaLightImageCpp,
@@ -165,7 +173,10 @@ import {
     compressedTextureLoadCpp,
     defaultTexture2DLoadSettings,
     ddsEnvironmentBackgroundOptionsCpp,
+    ddsEnvironmentLoad,
     environmentLoad,
+    hdrEnvironmentLoad,
+    hdrEnvironmentRefusal,
     KTX_SUFFIXES_LITERAL,
     ktxContainerCandidates,
     imageSkyboxFacesCpp,
@@ -212,6 +223,9 @@ import {
 import {
     DDS_ENVIRONMENT_BACKGROUND_OPTIONS,
     ENVIRONMENT_OPTION_NAMES,
+    HDR_ENVIRONMENT_OPTION_NAMES,
+    NO_HDR_ENVIRONMENT_OPTIONS,
+    type HdrEnvironmentLoadOptions,
 } from "../compiler/intrinsics/asset-options.js";
 import {
     FRAME_GRAPH_TRANSMISSION,
@@ -228,6 +242,8 @@ import {
     materialTypeFamily,
     standardDiffuseTexture,
     storedDiffuseOperand,
+    LIGHT_VECTOR_COMPONENT_FEATURE,
+    lightVectorAxis,
 } from "../compiler/assignments.js";
 import {
     carriedMaterialFacts,
@@ -3048,6 +3064,82 @@ export function engineReach(
                 });
                 return undefined;
             }
+            // A constraint between two bodies: its pinned type (each arm of
+            // a conditional), options of anchor vectors written as
+            // `{ x, y, z }` and limits of whole rows, all spelled at run time.
+            case "createPhysicsConstraint": {
+                const type = argument(call, 3);
+                if (!type)
+                    return refuse(
+                        call.node,
+                        "createPhysicsConstraint takes its constraint type.",
+                    );
+                const arms = (value: IrExpression): IrExpression[] => {
+                    const read = unview(value);
+                    return read.kind === "conditional"
+                        ? [...arms(read.then), ...arms(read.otherwise)]
+                        : [value];
+                };
+                for (const arm of arms(type))
+                    if (!pinnedEnumArgument(arm, "PhysicsConstraintType"))
+                        refuse(
+                            arm.node,
+                            "A constraint type other than a PhysicsConstraintType member is not reached.",
+                        );
+                const options = argument(call, 4);
+                const object = options && unview(options);
+                if (
+                    object &&
+                    (object.kind !== "object" ||
+                        object.layout.fields.some(
+                            (field) =>
+                                !PHYSICS_CONSTRAINT_OPTIONS.includes(
+                                    field.name,
+                                ),
+                        ))
+                )
+                    refuse(object.node, PHYSICS_CONSTRAINT_REFUSALS.options);
+                for (const [vector] of PHYSICS_CONSTRAINT_VECTORS)
+                    if (options) checkVectorLiteral(options, vector);
+                const limits = argument(call, 5);
+                const rows = limits && unview(limits);
+                if (rows && rows.kind !== "array")
+                    refuse(rows.node, PHYSICS_CONSTRAINT_REFUSALS.limits);
+                for (const row of rows?.kind === "array" ? rows.elements : []) {
+                    const limit = unview(row.value);
+                    if (
+                        row.spread ||
+                        limit.kind !== "object" ||
+                        limit.layout.fields.some(
+                            (field) =>
+                                !PHYSICS_CONSTRAINT_LIMIT.includes(field.name),
+                        )
+                    )
+                        refuse(
+                            row.value.node,
+                            PHYSICS_CONSTRAINT_REFUSALS.limitFields,
+                        );
+                    if (
+                        !PHYSICS_CONSTRAINT_LIMIT.every((name) =>
+                            objectField(row.value, name),
+                        )
+                    )
+                        refuse(
+                            row.value.node,
+                            PHYSICS_CONSTRAINT_REFUSALS.limitBounds,
+                        );
+                    const axis = objectField(row.value, "axis");
+                    if (
+                        axis &&
+                        !pinnedEnumArgument(axis, "PhysicsConstraintAxis")
+                    )
+                        refuse(
+                            axis.node,
+                            "A limit axis other than a PhysicsConstraintAxis member is not reached.",
+                        );
+                }
+                return undefined;
+            }
             // A physics shape by its pinned type's arm, its geometry or
             // mesh spelled at run time.
             case "createPhysicsShape": {
@@ -3950,28 +4042,55 @@ export function engineReach(
                             'SpriteRenderer layers require depth: "none"; attach depth-enabled layers to a scene.',
                         );
                 }
-                const clearValue = objectField(options, "clearValue");
-                const color = clearValue && generationValue(clearValue);
-                // A colour other than an object literal is read channel by
-                // channel at run time: generation knows all four.
-                const literal =
-                    clearValue && unview(clearValue).kind === "object";
+                // The entry compiler spells a literal colour the program
+                // retains with a reader: generation knows its channels too.
+                retainedClearColor(
+                    objectField(options, "clearValue"),
+                    true,
+                    "A sprite clear colour generation does not know is not reached yet.",
+                );
+                sceneManifest.recordPureSpriteVertex();
+                return undefined;
+            }
+            case "createEffectRenderTask": {
+                const options = argument(call, 0);
+                retainedClearColor(
+                    options && objectField(options, "clearColor"),
+                    false,
+                    "An effect render task's clear colour generation does not know is not reached yet.",
+                );
+                return undefined;
+            }
+            // A plane emission reads at run time could be null, which the
+            // pin derives and a number conversion would not; an omitted
+            // half height takes the pin's default, never NaN.
+            case "enableOrthographicCamera": {
+                const bounds = argument(call, 1);
+                if (!bounds) return undefined;
+                if (unview(bounds).kind !== "object")
+                    return refuse(
+                        bounds.node,
+                        "enableOrthographicCamera's bounds are an object literal here.",
+                    );
+                for (const plane of ORTHOGRAPHIC_PLANES) {
+                    const value = objectField(bounds, plane);
+                    const known = value && generationValue(value);
+                    if (value && known !== null && typeof known !== "number")
+                        refuse(
+                            value.node,
+                            "An orthographic plane generation does not know as a number or null is not reached yet.",
+                        );
+                }
+                const halfHeight = objectField(bounds, "halfHeight");
                 if (
-                    clearValue &&
-                    (!isKnownRecord(color) ||
-                        !Object.values(color).every(
-                            (channel) => typeof channel === "number",
-                        ) ||
-                        (!literal &&
-                            !["r", "g", "b", "a"].every(
-                                (channel) => typeof color[channel] === "number",
-                            )))
+                    halfHeight &&
+                    typeof generationValue(halfHeight) !== "number" &&
+                    valueKindOf(halfHeight.type) !== "number"
                 )
                     refuse(
-                        clearValue.node,
-                        "A sprite clear colour generation does not know is not reached yet.",
+                        halfHeight.node,
+                        "An orthographic half height that may be undefined is not reached yet.",
                     );
-                sceneManifest.recordPureSpriteVertex();
                 return undefined;
             }
             case "createFacingBillboardSystem":
@@ -4433,6 +4552,39 @@ export function engineReach(
                                 : DDS_ENVIRONMENT_BACKGROUND_OPTIONS.enableNoise,
                     }),
                 );
+                return undefined;
+            }
+            case "loadHdrEnvironment": {
+                const { value, url } = knownString(call, 1, name);
+                const options = argument(call, 2);
+                const known = hdrEnvironmentOptions(options, call.node);
+                const refusal = hdrEnvironmentRefusal(known);
+                if (refusal)
+                    refuse(
+                        (refusal.site === "faceSize" && options
+                            ? objectField(options, "faceSize")
+                            : undefined
+                        )?.node ??
+                            options?.node ??
+                            call.node,
+                        refusal.message,
+                    );
+                const load = hdrEnvironmentLoad(assetRegistry, url, known);
+                for (const feature of load.features)
+                    reachFeature(feature, call.node);
+                prepared.set(value, load.options);
+                return undefined;
+            }
+            case "loadDdsEnvironment": {
+                const { value, url } = knownString(call, 1, name);
+                const load = ddsEnvironmentLoad(
+                    assetRegistry,
+                    url,
+                    ddsEnvironmentBrdfUrl(argument(call, 2), call.node),
+                );
+                for (const feature of load.features)
+                    reachFeature(feature, call.node);
+                prepared.set(value, load.options);
                 return undefined;
             }
             case "loadEnvironment": {
@@ -5238,6 +5390,16 @@ export function engineReach(
      * (`engine.scRT`, `splat.splatsData`), a splat cloud's `updateData`'s,
      * a light's `parent`'s.
      */
+    /** The engine object a helper reads off an engine object (`engine._device`). */
+    const helperHandleKind = (read: IrExpression) => {
+        const owner =
+            read.kind === "property"
+                ? engineHandleKind(read.object.type)
+                : undefined;
+        return owner && read.kind === "property"
+            ? helperHandleRead(owner, read.name, "", "")?.handle
+            : undefined;
+    };
     const reachMemberFeature = (value: IrExpression): void => {
         if (value.kind === "property") {
             const owner = engineHandleKind(value.object.type);
@@ -5257,12 +5419,27 @@ export function engineReach(
         )
             reachFeature(SPLAT_DATA_UPDATE.feature, value.node);
         else if (
+            value.kind === "call" &&
+            value.callee.kind === "method" &&
+            value.callee.name === "addEventListener" &&
+            helperHandleKind(unview(value.callee.receiver)) === "gpu-device"
+        )
+            reachFeature(GPU_ERROR_LISTENER.feature, value.node);
+        else if (
             value.kind === "assign" &&
             value.target.kind === "property" &&
             value.target.name === "parent" &&
             engineHandleKind(value.target.object.type) === "light"
         )
             reachFeature(LIGHT_PARENT_FEATURE, value.node);
+        else if (
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            lightVectorAxis(value.target.name) !== undefined &&
+            value.target.object.kind === "property" &&
+            engineHandleKind(value.target.object.object.type) === "light"
+        )
+            reachFeature(LIGHT_VECTOR_COMPONENT_FEATURE, value.node);
         else if (value.kind === "assign" && value.target.kind === "property") {
             // A PBR layer's field a tracked material re-uploads at once.
             const layer = unview(value.target.object);
@@ -8506,7 +8683,7 @@ function spelledTaskDescriptor(
             known.sampleCount ??
             ((name) =>
                 bag.fail(`The task's ${name} is a count generation knows.`)),
-        color4: (name) => taskClearColorCpp(field(name)),
+        color4: (name) => clearColorCpp(field(name)),
     };
 }
 
@@ -9187,16 +9364,26 @@ function checkVectorLiteral(options: IrExpression, name: string): void {
 
 /** `createPhysicsAggregate`'s options at run time (`physicsAggregateOptionsCpp`). */
 function physicsAggregateOptionsFromBag(bag: SpelledField): string {
-    const number = (name: string) =>
-        nullablePhysicsLaneCpp("number", bag.field?.(name)?.cpp);
+    const number = (name: string) => {
+        const field = bag.field?.(name);
+        return nullablePhysicsLaneCpp(
+            "number",
+            field && spelledNumber(field, name),
+        );
+    };
+    const mass = bag.field?.("mass");
+    const asleep = bag.field?.("startAsleep");
     return physicsAggregateOptionsCpp({
-        mass:
-            bag.field?.("mass")?.cpp ??
-            bag.fail("createPhysicsAggregate's options name its mass."),
+        mass: mass
+            ? spelledNumber(mass, "mass")
+            : bag.fail("createPhysicsAggregate's options name its mass."),
         friction: number("friction"),
         restitution: number("restitution"),
         geometry: physicsGeometryLanes(bag),
-        startAsleep: bag.field?.("startAsleep")?.cpp ?? "false",
+        startAsleep: asleep
+            ? (asleep.boolean?.() ??
+              asleep.fail("startAsleep is a boolean here."))
+            : "false",
     });
 }
 
@@ -9209,12 +9396,16 @@ function physicsGeometryLanes(bag: SpelledField | undefined): string[] {
     return SHAPE_PARAMETERS.map(([pinned, , shape]) => {
         const field = bag?.field?.(pinned);
         if (!field || shape === "number")
-            return nullablePhysicsLaneCpp(shape, field?.cpp);
-        const lanes = ["x", "y", "z"].map(
-            (lane) =>
-                field.field?.(lane)?.cpp ??
-                field.fail(`${pinned} is an { x, y, z } object literal here.`),
-        );
+            return nullablePhysicsLaneCpp(
+                shape,
+                field && spelledNumber(field, pinned),
+            );
+        const lanes = ["x", "y", "z"].map((lane) => {
+            const component =
+                field.field?.(lane) ??
+                field.fail(`${pinned} is an { x, y, z } object literal here.`);
+            return spelledNumber(component, `${pinned}.${lane}`);
+        });
         return nullablePhysicsLaneCpp(shape, `bbl::Vec3d{${lanes.join(", ")}}`);
     });
 }
@@ -9438,6 +9629,86 @@ function isKnownRecord(
 }
 
 /** `loadEnvironment`'s options, as generation knows them; refuses others. */
+/**
+ * `loadHdrEnvironment`'s options generation knows, each the pin's default
+ * where omitted (`hdrEnvironmentRefusal` judges them).
+ */
+function hdrEnvironmentOptions(
+    value: IrExpression | undefined,
+    site: ts.Node,
+): HdrEnvironmentLoadOptions {
+    if (!value) return NO_HDR_ENVIRONMENT_OPTIONS;
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return refuse(
+            value.node,
+            "loadHdrEnvironment's options are not an object generation knows here.",
+        );
+    for (const name of Object.keys(known))
+        if (!HDR_ENVIRONMENT_OPTION_NAMES.includes(name))
+            refuse(site, `loadHdrEnvironment has no option ${name}.`);
+    const number = (name: string): number | undefined => {
+        const field = known[name];
+        if (field !== undefined && typeof field !== "number")
+            refuse(site, `loadHdrEnvironment's ${name} takes a number.`);
+        return field;
+    };
+    const flag = (name: string): boolean => {
+        const field = known[name];
+        if (field !== undefined && typeof field !== "boolean")
+            refuse(site, `loadHdrEnvironment's ${name} takes a boolean.`);
+        return field ?? false;
+    };
+    const size = number("skyboxSize");
+    const position = known.skyboxPosition;
+    const lanes = position === undefined ? undefined : vectorLanes(position);
+    if (position !== undefined && !lanes)
+        refuse(
+            site,
+            "loadHdrEnvironment's skyboxPosition takes three numbers.",
+        );
+    return {
+        faceSize: number("faceSize") ?? NO_HDR_ENVIRONMENT_OPTIONS.faceSize,
+        useCubemapSkybox: flag("useCubemapSkybox"),
+        skipGround: flag("skipGround"),
+        ...(size === undefined ? {} : { skyboxSize: doubleLiteral(size) }),
+        ...(lanes
+            ? {
+                  skyboxPosition: `bbl::Vec3d{${lanes.map(doubleLiteral).join(", ")}}`,
+              }
+            : {}),
+    };
+}
+
+/**
+ * `loadDdsEnvironment`'s options generation knows: its `brdfUrl`, and the
+ * skip flags the pin accepts and never acts on.
+ */
+function ddsEnvironmentBrdfUrl(
+    value: IrExpression | undefined,
+    site: ts.Node,
+): string {
+    if (!value) return "";
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return refuse(
+            value.node,
+            "loadDdsEnvironment's options are not an object generation knows here.",
+        );
+    for (const [name, field] of Object.entries(known))
+        if (
+            name === "brdfUrl"
+                ? typeof field !== "string"
+                : !["skipSkybox", "skipGround"].includes(name) ||
+                  typeof field !== "boolean"
+        )
+            refuse(
+                site,
+                `loadDdsEnvironment's ${name} is not an option it takes so.`,
+            );
+    return typeof known.brdfUrl === "string" ? known.brdfUrl : "";
+}
+
 function environmentOptions(
     value: IrExpression | undefined,
     site: ts.Node,
@@ -9662,6 +9933,32 @@ function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
             }
     }
     return running;
+}
+
+/**
+ * A clear colour an engine object retains and reads each frame (a sprite
+ * renderer's `clearValue`, an effect task's `clearColor`): an object
+ * literal, each absent channel the pin's default, else a colour whose four
+ * channels generation knows, so no write changes it after emission reads
+ * them at run time (`clearColorCpp`). `knownLiteral` requires a
+ * literal's channels known too.
+ */
+function retainedClearColor(
+    color: IrExpression | undefined,
+    knownLiteral: boolean,
+    refusal: string,
+): void {
+    if (!color) return;
+    const known = generationValue(color);
+    const literal = unview(color).kind === "object";
+    // Its channels `names` (all it has by default), each a number.
+    const numbers = (names?: readonly string[]): boolean =>
+        isKnownRecord(known) &&
+        (names ?? Object.keys(known)).every(
+            (name) => typeof known[name] === "number",
+        );
+    if (literal ? knownLiteral && !numbers() : !numbers(["r", "g", "b", "a"]))
+        refuse(color.node, refusal);
 }
 
 function refuseUnknownOperation(name: string, call: IrExpression): never {

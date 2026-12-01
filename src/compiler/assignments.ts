@@ -806,8 +806,8 @@ function emitLightVectorComponentAssignment(
             left.expression,
             `A ${owner.lightKind ?? "generic"} light has no '${vector}' to set.`,
         );
-    const axis = trsAxisIndex(left.name.text);
-    if (axis === undefined || axis > 2)
+    const axis = lightVectorAxis(left.name.text);
+    if (axis === undefined)
         context.fail(
             left.name,
             `Unsupported light vector axis '${left.name.text}'.`,
@@ -828,10 +828,10 @@ function emitLightVectorComponentAssignment(
         name: value,
         initializer: context.compileNumber(expression.right, "float"),
     });
-    context.reachFeature("light:parameters", expression);
+    context.reachFeature(LIGHT_VECTOR_COMPONENT_FEATURE, expression);
     context.emit({
         kind: "expression",
-        code: `bbl::set_light_${vector}_component(${engine}, ${light.cpp}, ${axis}u, ${value});`,
+        code: lightVectorComponentCpp(engine, light.cpp, vector, axis, value),
     });
 }
 
@@ -968,6 +968,30 @@ export function sceneLightListClearCpp(scene: string): string {
 /** The lane a TRS component name selects; `undefined` off the axes. */
 function trsAxisIndex(name: string): number | undefined {
     return { x: 0, y: 1, z: 2, w: 3 }[name as "x" | "y" | "z" | "w"];
+}
+
+/** The feature a light vector component store reaches (`lightVectorComponentCpp`). */
+export const LIGHT_VECTOR_COMPONENT_FEATURE: Feature = "light:parameters";
+
+/** The axis a light vector component names (x, y or z); undefined for another. */
+export function lightVectorAxis(component: string): number | undefined {
+    const axis = trsAxisIndex(component);
+    return axis === undefined || axis > 2 ? undefined : axis;
+}
+
+/**
+ * A light's `<vector>.<component> = value` (a vector `lightSetter` names,
+ * an axis `lightVectorAxis` gives), through the pin's ObservableVec3
+ * component setter, over the value as a float.
+ */
+export function lightVectorComponentCpp(
+    engine: string,
+    light: string,
+    vector: string,
+    axis: number,
+    value: string,
+): string {
+    return `bbl::set_light_${vector}_component(${engine}, ${light}, ${axis}u, ${value});`;
 }
 
 /**
@@ -4623,28 +4647,48 @@ export function recordMaterialDraw(
         context.sceneManifest.recordUnknownSceneMaterialAssignment(profile);
 }
 
+/** The side a mesh bound property overrides; undefined for another property. */
+export function meshBoundSide(property: string): "min" | "max" | undefined {
+    return property === "boundMin"
+        ? "min"
+        : property === "boundMax"
+          ? "max"
+          : undefined;
+}
+
+/**
+ * A mesh's `boundMin` or `boundMax` store (`meshBoundSide`): the record's
+ * override of that side, the value as a `bbl::Vec3`, and its flag.
+ */
+export function meshBoundOverrideCpp(
+    engine: string,
+    mesh: string,
+    side: "min" | "max",
+    value: string,
+): readonly [string, string] {
+    const record = recordAt(`${engine}.meshes`, mesh);
+    return [
+        `${record}.bounds_${side}_override = ${value};`,
+        `${record}.has_bounds_${side}_override = true;`,
+    ];
+}
+
 function emitBoundMinAssignment(
     context: AssignmentContext,
     state: TargetPropertyAssignment,
 ): boolean {
     const { expression, target, property } = state;
-    if (
-        target.kind === "mesh" &&
-        (property === "boundMin" || property === "boundMax")
-    ) {
+    const side = meshBoundSide(property);
+    if (target.kind === "mesh" && side) {
         requireSimpleAssignment(context, expression, `mesh ${property}`);
         const engine = context.requireEngine(target, expression);
-        const nativeProperty =
-            property === "boundMin" ? "bounds_min" : "bounds_max";
-        const side = property === "boundMin" ? "min" : "max";
-        context.emit({
-            kind: "expression",
-            code: `${recordAt(`${engine}.meshes`, target.cpp)}.${nativeProperty}_override = ${context.compileVec3(expression.right, "float")};`,
-        });
-        context.emit({
-            kind: "expression",
-            code: `${recordAt(`${engine}.meshes`, target.cpp)}.has_bounds_${side}_override = true;`,
-        });
+        for (const code of meshBoundOverrideCpp(
+            engine,
+            target.cpp,
+            side,
+            context.compileVec3(expression.right, "float"),
+        ))
+            context.emit({ kind: "expression", code });
         return true;
     }
     return false;

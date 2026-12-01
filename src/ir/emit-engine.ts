@@ -38,6 +38,10 @@ import {
     lightProperties,
     lightSetter,
     lightSetterCpp,
+    lightVectorAxis,
+    lightVectorComponentCpp,
+    meshBoundOverrideCpp,
+    meshBoundSide,
     materialColorArray,
     gltfAnimationSpeedRatioCpp,
     lightShadowGeneratorStoreCpp,
@@ -89,6 +93,7 @@ import {
     retainedRenderTextureCpp,
     sceneCameraAssignmentCpp,
     SPLAT_DATA_UPDATE,
+    GPU_ERROR_LISTENER,
     LIGHT_PARENT_KINDS,
     lightParentCpp,
     animationGroupMaskCpp,
@@ -110,6 +115,7 @@ import {
     generationValue,
     objectFields,
     UNKNOWN_AT_GENERATION,
+    unview,
     type GenerationValue,
 } from "./engine.js";
 import type {
@@ -487,11 +493,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             operand.expression.node,
                             `${name}'s callback is not one the engine reach walked.`,
                         );
+                    // The function value the runtime calls later with no argument.
                     if (parameter.kind === "callback")
-                        return refuse(
-                            operand.expression.node,
-                            "A callback is not spelled yet.",
-                        );
+                        return `bbl::ir::void_callback(${operand.cpp})`;
                     // The function value the runtime calls with each event
                     // record, as the program's value.
                     if (parameter.kind === "event-callback")
@@ -1012,6 +1016,27 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             ));
                 return `${record}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
             }
+            // A mesh's bound override: the pin keeps the array it is given,
+            // so only a fresh array literal or a value generation knows
+            // unchanged reads the same as the record's copy.
+            const side =
+                object.handle === "mesh" ? meshBoundSide(name) : undefined;
+            if (side) {
+                if (
+                    unview(value.expression).kind !== "array" &&
+                    !vectorLanes(generationValue(value.expression))
+                )
+                    return refuse(
+                        node,
+                        `A mesh's ${name} other than an array literal or a value generation knows is not spelled yet.`,
+                    );
+                return meshBoundOverrideCpp(
+                    options.engine,
+                    object.cpp,
+                    side,
+                    spellArgument({ kind: "vec3", precision: "float" }, value, name),
+                ).join(" ");
+            }
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -1105,6 +1130,41 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             : `${record}.${cameraVector}.${component} ${arithmetic(operator, node)} (${number})`,
                         true,
                     )};`,
+                ];
+            }
+            // A light's position or direction component, through the
+            // pin's ObservableVec3 setter.
+            const light =
+                object.handle === "light"
+                    ? lightKind(object.expression)
+                    : undefined;
+            const axis = lightVectorAxis(component);
+            if (
+                light &&
+                axis !== undefined &&
+                lightSetter(
+                    { kind: "light", cpp: object.cpp, lightKind: light },
+                    vector,
+                    "vector",
+                )
+            ) {
+                if (operator !== undefined)
+                    return refuse(
+                        node,
+                        "A compound store to a light vector component is not spelled yet.",
+                    );
+                return [
+                    lightVectorComponentCpp(
+                        options.engine,
+                        object.cpp,
+                        vector,
+                        axis,
+                        spellArgument(
+                            { kind: "number", precision: "float" },
+                            value,
+                            component,
+                        ),
+                    ),
                 ];
             }
             const transform = sceneNodeTransformDescriptor(vector);
@@ -1327,7 +1387,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         },
         // A post-process pass's own (the engine reach checks the task is one).
         method: (object, method, args, node) =>
-            object.handle === "task" &&
+            object.handle === "gpu-device" && method === "addEventListener"
+                ? gpuErrorListenerCpp(object, args, node)
+                : object.handle === "task" &&
             method === "updateUniforms" &&
             args.length === 0
                 ? postProcessUniformsUpdateCpp(options.engine, object.cpp)
@@ -1350,6 +1412,30 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
                     ),
     };
+}
+
+/**
+ * The engine's GPU device's `uncapturederror` listener (`GPU_ERROR_LISTENER`):
+ * the program's function, called with each error as the event record it
+ * reads (`bbl::ir::gpu_error_event`).
+ */
+function gpuErrorListenerCpp(
+    device: EngineOperand,
+    args: readonly EngineOperand[],
+    node: ts.Node,
+): string {
+    const [event, listener] = args;
+    if (
+        args.length !== 2 ||
+        !event ||
+        !listener ||
+        generationValue(event.expression) !== GPU_ERROR_LISTENER.event
+    )
+        return refuse(node, GPU_ERROR_LISTENER.refusal);
+    return `${GPU_ERROR_LISTENER.cpp(
+        device.cpp,
+        `bbl::ir::event_callback<std::string>(${listener.cpp}, [](const std::string& message) { return bbl::ir::gpu_error_event(message); })`,
+    )};`;
 }
 
 /** A compound store's arithmetic operator; refuses another. */
@@ -1422,29 +1508,44 @@ function spellArgument(
                 );
             return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;
         }
+        case "vec2":
         case "vec3":
         case "color3": {
             const float =
-                parameter.kind === "color3" || parameter.precision === "float";
+                parameter.kind !== "vec3" || parameter.precision === "float";
             const type =
                 parameter.kind === "color3"
                     ? "bbl::Color3"
-                    : float
-                      ? "bbl::Vec3"
-                      : "bbl::Vec3d";
+                    : parameter.kind === "vec2"
+                      ? "bbl::Vec2"
+                      : float
+                        ? "bbl::Vec3"
+                        : "bbl::Vec3d";
+            const count = parameter.kind === "vec2" ? 2 : 3;
             // The lanes generation knows, else the operand's at run time.
-            const known = vectorLanes(generationValue(operand.expression));
+            const value = generationValue(operand.expression);
+            const known =
+                count === 2
+                    ? value === UNKNOWN_AT_GENERATION
+                        ? undefined
+                        : vectorLanes2(value)
+                    : vectorLanes(value);
             const lanes =
                 known?.map((lane) =>
                     float ? floatLiteral(lane) : doubleLiteral(lane),
                 ) ??
-                runtimeLanes(operand, 3, ["x", "y", "z"], operation)?.map(
-                    (lane) => (float ? `static_cast<float>(${lane})` : lane),
+                runtimeLanes(
+                    operand,
+                    count,
+                    ["x", "y", "z"].slice(0, count),
+                    operation,
+                )?.map((lane) =>
+                    float ? `static_cast<float>(${lane})` : lane,
                 );
             if (!lanes)
                 return refuse(
                     node,
-                    `${operation} takes a three-lane value: one generation knows, a literal, or one whose type proves its lanes.`,
+                    `${operation} takes a ${count === 2 ? "two" : "three"}-lane value: one generation knows, a literal, or one whose type proves its lanes.`,
                 );
             return `${type}{${lanes.join(", ")}}`;
         }

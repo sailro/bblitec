@@ -32,7 +32,6 @@ import type { HostPage, ResolvedCompileOptions } from "../compiler/types.js";
 import { hostUiTags } from "../compiler/host-ui.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import { isFrameYield } from "../compiler/promise-executor.js";
-import { engineHandleKind } from "./storage.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import {
     implicitEngineCanvasIds,
@@ -52,6 +51,8 @@ import type {
     IrStatement,
 } from "./model.js";
 import { rewriteFunction, walkFunction, walker } from "./walk.js";
+import { engineHandleKind } from "./storage.js";
+import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import {
     foldedSearchParamGet,
     foldedSearchParamHas,
@@ -206,7 +207,7 @@ export function engineStage(
         if (promise) dropUnreachedFunctions(program, promise);
     }
     unpackDestructuredArrays(program);
-    foldRenderTaskConfigs(program);
+    inlineEngineAliases(program);
     recordLocalInitializers(program);
     recordParameterArguments(program, checker);
     const engine_ = engineLocal(program);
@@ -636,6 +637,8 @@ function recordLocalInitializers(program: IrProgram): void {
     const count = <K>(counts: Map<K, number>, key: K) =>
         counts.set(key, (counts.get(key) ?? 0) + 1);
     const calls: (IrExpression & { kind: "call" })[] = [];
+    // A local stored whole to an engine object's property, by that name.
+    const engineStores: { local: IrLocal; name: string }[] = [];
     const unchanging = (value: IrExpression): void => {
         const read = unview(value);
         if (read.kind === "local") count(unchangingReads, read.local);
@@ -720,6 +723,19 @@ function recordLocalInitializers(program: IrProgram): void {
                             }
                         }
                 } else if (expression.kind === "call") calls.push(expression);
+                else if (
+                    expression.kind === "assign" &&
+                    !expression.operator &&
+                    expression.target.kind === "property" &&
+                    engineHandleKind(unview(expression.target.object).type)
+                ) {
+                    const value = unview(expression.value);
+                    if (value.kind === "local")
+                        engineStores.push({
+                            local: value.local,
+                            name: expression.target.name,
+                        });
+                }
                 if (
                     expression.kind === "assign" ||
                     expression.kind === "update" ||
@@ -799,6 +815,14 @@ function recordLocalInitializers(program: IrProgram): void {
             ),
         ),
     });
+    // An engine object takes a stored value as an operation's operand
+    // does, where the program never reads that property back, so no read
+    // hands the stored literal out or writes through it.
+    for (const { local, name } of engineStores)
+        if (!fieldReads.has(name)) {
+            count(literalReads, local);
+            count(operandReads, local);
+        }
     for (const local of unchangingReads.keys())
         if (unchangedRead(local)) unchangedLocals.add(local);
     // The greatest set of locals whose every read reads a literal of them
@@ -1404,74 +1428,6 @@ function foldModuleRelativeAssets(
                       value: folded,
                   };
         });
-}
-
-/**
- * A local a render task's config is (`const { rt, rst } = task.config`,
- * the pattern's temporary) that the program reads only for its targets:
- * each read `task.config.rt` / `.rst` in its place, which emission reads
- * off the task (`renderTaskTargetRead`), the local gone. Its other fields
- * (the task's name, its clear colour) are not reached.
- */
-function foldRenderTaskConfigs(program: IrProgram): void {
-    for (const fn of program.functions) {
-        const configs = new Map<IrLocal, IrExpression>();
-        walkFunction(
-            fn,
-            () => undefined,
-            (statement) => {
-                if (
-                    statement.kind !== "declare" ||
-                    !statement.initializer ||
-                    statement.local.reassigned ||
-                    statement.local.captured
-                )
-                    return;
-                const config = unview(statement.initializer);
-                if (
-                    config.kind === "property" &&
-                    config.name === "config" &&
-                    engineHandleKind(config.object.type) === "task"
-                )
-                    configs.set(statement.local, statement.initializer);
-            },
-        );
-        if (configs.size === 0) continue;
-        const reads = new Map<IrLocal, number>();
-        const targetReads = new Map<IrLocal, number>();
-        walkFunction(fn, (expression) => {
-            if (expression.kind === "local" && configs.has(expression.local))
-                reads.set(expression.local, (reads.get(expression.local) ?? 0) + 1);
-            const object =
-                expression.kind === "property" ? unview(expression.object) : undefined;
-            if (
-                expression.kind === "property" &&
-                (expression.name === "rt" || expression.name === "rst") &&
-                object?.kind === "local" &&
-                configs.has(object.local)
-            )
-                targetReads.set(object.local, (targetReads.get(object.local) ?? 0) + 1);
-        });
-        for (const local of [...configs.keys()])
-            if (reads.get(local) !== targetReads.get(local)) configs.delete(local);
-        if (configs.size === 0) continue;
-        rewriteFunction(fn, (expression) => {
-            const object =
-                expression.kind === "property" ? unview(expression.object) : undefined;
-            const config = object?.kind === "local" ? configs.get(object.local) : undefined;
-            return config && expression.kind === "property"
-                ? { ...expression, object: config }
-                : undefined;
-        });
-        rewriteBlocks(fn.body, (statement) =>
-            statement.kind === "declare" && configs.has(statement.local) ? null : undefined,
-        );
-        fn.locals.splice(
-            0,
-            fn.locals.length,
-            ...fn.locals.filter((local) => !configs.has(local)),
-        );
-    }
 }
 
 /**
@@ -2855,6 +2811,192 @@ function unpackDestructuredArrays(program: IrProgram): void {
         };
         unpack(fn.body);
     }
+}
+
+/**
+ * A local that aliases an engine object's property, each read of it the
+ * property read itself:
+ * - `const p = mesh.position` (a scene node's transform vector, which the
+ *   pin hands out live), so `p.x`, `p.x = v` and `p.set(...)` reach the
+ *   engine object's vector as written in place. Only where the node
+ *   expression reads the same object at every use: locals, elements and
+ *   non-null views, whose locals nothing in the declaring block assigns,
+ *   writes through or mutates, in a block that calls nothing but engine
+ *   operations, engine objects' methods and intrinsics on other values.
+ * - `const { rt, rst } = task.config`'s temporary, read only for those
+ *   targets by the declarations right after it (the pattern's own), which
+ *   emission reads off the task (`renderTaskTargetRead`); the config's
+ *   other fields are not reached.
+ * Any other alias stays, and refuses.
+ */
+function inlineEngineAliases(program: IrProgram): void {
+    // A local's reads, the ones that read a component or call `set`, and
+    // the ones that read a task config's target.
+    const reads = new Map<IrLocal, number>();
+    const componentReads = new Map<IrLocal, number>();
+    const targetReads = new Map<IrLocal, number>();
+    const count = (counts: Map<IrLocal, number>, local: IrLocal): void => {
+        counts.set(local, (counts.get(local) ?? 0) + 1);
+    };
+    const aliasOf = (value: IrExpression): IrLocal | undefined => {
+        const read = unview(value);
+        return read.kind === "local" ? read.local : undefined;
+    };
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local") count(reads, expression.local);
+            const component =
+                expression.kind === "property" &&
+                ["x", "y", "z"].includes(expression.name)
+                    ? aliasOf(expression.object)
+                    : (expression.kind === "assign" ||
+                            expression.kind === "update") &&
+                        expression.target.kind === "property" &&
+                        ["x", "y", "z"].includes(expression.target.name)
+                      ? aliasOf(expression.target.object)
+                      : expression.kind === "call" &&
+                          expression.callee.kind === "method" &&
+                          expression.callee.name === "set"
+                        ? aliasOf(expression.callee.receiver)
+                        : undefined;
+            if (component) count(componentReads, component);
+            const target =
+                expression.kind === "property" &&
+                (expression.name === "rt" || expression.name === "rst")
+                    ? aliasOf(expression.object)
+                    : undefined;
+            if (target) count(targetReads, target);
+        });
+    // Whether the `count` statements after `at` are the declarations that
+    // read `alias`'s targets, one each: a destructuring's.
+    const destructured = (
+        statements: readonly IrStatement[],
+        at: number,
+        alias: IrLocal,
+        count: number,
+    ): boolean =>
+        count > 0 &&
+        statements.slice(at + 1, at + 1 + count).every((statement) => {
+            const read =
+                statement.kind === "declare" && statement.initializer
+                    ? unview(statement.initializer)
+                    : undefined;
+            return read?.kind === "property" && aliasOf(read.object) === alias;
+        });
+    // The locals a stable node expression reads, or undefined for another.
+    const stableLocals = (value: IrExpression): IrLocal[] | undefined => {
+        const read = unview(value);
+        if (read.kind === "local") return [read.local];
+        if (read.kind !== "element") return undefined;
+        const object = stableLocals(read.object);
+        const index = stableLocals(read.index);
+        return object && index ? [...object, ...index] : undefined;
+    };
+    // Whether a block leaves `locals` and what they hold as they are; a
+    // method of `alias` is the engine object's vector's own.
+    const settled = (
+        block: IrBlock,
+        locals: ReadonlySet<IrLocal>,
+        alias: IrLocal,
+    ): boolean => {
+        const rooted = (value: IrExpression): boolean => {
+            const root = rootObject(value);
+            return root.kind === "local" && locals.has(root.local);
+        };
+        let still = true;
+        walker((expression) => {
+            if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update" ||
+                    expression.kind === "delete") &&
+                (expression.target.kind === "local"
+                    ? locals.has(expression.target.local)
+                    : expression.target.kind === "property" ||
+                        expression.target.kind === "element"
+                      ? rooted(expression.target.object)
+                      : false)
+            )
+                still = false;
+            if (expression.kind !== "call" || engineCallName(expression))
+                return;
+            const callee = expression.callee;
+            if (
+                !(
+                    (callee.kind === "intrinsic" &&
+                        !(callee.receiver && rooted(callee.receiver))) ||
+                    (callee.kind === "method" &&
+                        (aliasOf(callee.receiver) === alias ||
+                            engineHandleKind(
+                                rootObject(callee.receiver).type,
+                            )))
+                )
+            )
+                still = false;
+        }).block(block);
+        return still;
+    };
+    for (const fn of program.functions) {
+        const inline = (block: IrBlock): void => {
+            const statements = block.statements;
+            for (let at = 0; at < statements.length; at++) {
+                const statement = statements[at]!;
+                for (const nested of nestedBlocks(statement)) inline(nested);
+                if (
+                    statement.kind !== "declare" ||
+                    statement.local.reassigned ||
+                    statement.local.captured ||
+                    !statement.initializer
+                )
+                    continue;
+                const vector = unview(statement.initializer);
+                if (vector.kind !== "property") continue;
+                const alias = statement.local;
+                const read = reads.get(alias) ?? 0;
+                // The task as written (`scene.defaultRenderTask!`'s non-null view).
+                if (
+                    vector.name === "config" &&
+                    engineHandleKind(vector.object.type) === "task"
+                ) {
+                    if (
+                        read !== (targetReads.get(alias) ?? 0) ||
+                        !destructured(statements, at, alias, read)
+                    )
+                        continue;
+                } else {
+                    if (
+                        !sceneNodeTransformDescriptor(vector.name) ||
+                        !engineHandleKind(unview(vector.object).type)
+                    )
+                        continue;
+                    const locals = stableLocals(vector.object);
+                    if (
+                        !locals ||
+                        locals.some((local) => local.captured && local.reassigned) ||
+                        read !== (componentReads.get(alias) ?? 0) ||
+                        !settled(block, new Set(locals), alias)
+                    )
+                        continue;
+                }
+                // The declaration reads only: it goes with the alias.
+                statements.splice(at--, 1);
+                fn.locals.splice(fn.locals.indexOf(alias), 1);
+                rewriteFunction(fn, (expression) =>
+                    expression.kind === "local" && expression.local === alias
+                        ? vector
+                        : undefined,
+                );
+            }
+        };
+        inline(fn.body);
+    }
+}
+
+/** The object a chain of property and element reads starts from. */
+function rootObject(value: IrExpression): IrExpression {
+    let at = unview(value);
+    while (at.kind === "property" || at.kind === "element")
+        at = unview(at.object);
+    return at;
 }
 
 /** The constant index of `value` when it is `local[index]`. */

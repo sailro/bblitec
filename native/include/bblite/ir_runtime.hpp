@@ -1168,6 +1168,11 @@ template <typename... Args> struct ProgramCallback {
     return js::Callback<void(double)>(ProgramCallback<double>{std::move(function)});
 }
 
+/** A callback the engine calls later with no argument (`onSceneDispose`'s). */
+[[nodiscard]] inline js::Callback<void()> void_callback(Value function) {
+    return js::Callback<void()>(ProgramCallback<>{std::move(function)});
+}
+
 /**
  * An event callback (`onPhysicsCollision`'s): called with each native event
  * record, which `convert` makes the value the program's function takes.
@@ -2559,6 +2564,18 @@ template <typename T> [[nodiscard]] Value typed_of(std::initializer_list<Value> 
     return make_typed<T>(Value(Array<Value>(values)));
 }
 
+/** A GPU `uncapturederror` event as the program reads it: `{ error: { message } }`. */
+[[nodiscard]] inline Value gpu_error_event(const std::string& message) {
+    static const Shape& error = Shape::literal({"message"});
+    static const Shape& event = Shape::literal({"error"});
+    return make_object(event, {make_object(error, {box(message)})});
+}
+
+/** A typed array a native call made fresh (`composeMat4`'s), as the program's value, not copied. */
+template <typename T> [[nodiscard]] Value typed_value(js::TypedArray<T> typed) {
+    return detail::make_typed_object(detail::TypedClass<T>::table, std::move(typed));
+}
+
 /**
  * A fresh typed array of a native array's numbers, of its element type (a
  * `float` one a Float32Array): an engine record's matrix read as the
@@ -2570,7 +2587,7 @@ template <typename Numbers> [[nodiscard]] Value typed_copy(const Numbers& number
     for (std::size_t index = 0; index < numbers.size(); ++index)
         js::typed_array_write(typed, static_cast<double>(index),
                               static_cast<double>(numbers[index]));
-    return detail::make_typed_object(detail::TypedClass<T>::table, std::move(typed));
+    return typed_value(std::move(typed));
 }
 
 /**

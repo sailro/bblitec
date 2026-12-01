@@ -53,6 +53,7 @@ export type HandleKind =
     | "audio-element"
     | "audio-context"
     | "camera"
+    | "camera-ortho"
     | "property-animation-group"
     | "morph-targets"
     | "ui-element"
