@@ -1509,12 +1509,14 @@ class ProgramEmitter {
             return refuse(node, `A value of no type is used as a ${to}.`);
         }
         // An engine object is its native handle; in a dynamic place, its handle
-        // boxed (`bbl::ir::EngineObject`), unboxed checked to be one of `to`.
+        // boxed (`bbl::ir::EngineObject`) as its held type (a loaded file
+        // texture as the stored texture a texture handle is), unboxed checked
+        // to be one of `to`.
         const fromHandle = handleOf(from);
         const toHandle = handleOf(to);
         if (fromHandle || toHandle) {
             if (fromHandle && to === "value")
-                return `bbl::ir::box_engine(${cpp})`;
+                return `bbl::ir::box_engine<${this.heldType(from, node)}>(${cpp})`;
             if (toHandle && from === "value")
                 return `bbl::ir::unbox_engine<${this.heldType(to, node)}>(${cpp}, ${stringLiteral(`${/^[aeiou]/.test(toHandle) ? "an" : "a"} ${toHandle}`)})`;
             return refuseEngine(

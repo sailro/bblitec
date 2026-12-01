@@ -748,7 +748,7 @@ main().catch(console.error);
     });
     const lines = cpp.split("\n").map((line) => line.trim());
     for (const expected of [
-        "[[maybe_unused]] bbl::ir::Value l4_meshes = bbl::ir::make_array({bbl::ir::box_engine(l3_sphere)});",
+        "[[maybe_unused]] bbl::ir::Value l4_meshes = bbl::ir::make_array({bbl::ir::box_engine<bbl::MeshHandle>(l3_sphere)});",
         // Read back from its dynamic place, it is unboxed checked, then written through the engine.
         'bbl::handle_at(l1_engine.meshes, bbl::ir::unbox_engine<bbl::MeshHandle>(bbl::ir::element(l4_meshes, 0.0), "a mesh")).position.x = 1.0;',
     ])
@@ -816,7 +816,7 @@ main().catch(console.error);
         // The material a helper returns, made at run time, on each mesh.
         /^bbl::set_mesh_material\(l\d+_engine, l\d+_mesh, \w+\(\)\);$/,
         // A mesh's material slot boxed: undefined where it holds none (`box_engine`).
-        /^\[\[maybe_unused\]\] bbl::ir::Value l\d+_mat = bbl::ir::box_engine\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
+        /^\[\[maybe_unused\]\] bbl::ir::Value l\d+_mat = bbl::ir::box_engine<bbl::MaterialHandle>\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
         /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(l\d+_mat, "a material"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
     ])
         assert.ok(
@@ -5424,7 +5424,7 @@ main().catch(console.error);
     );
     assert.ok(
         cpp.includes(
-            'bbl::attach_free_control(l1_engine, bbl::ir::unbox_engine<bbl::CameraHandle>(bbl::ir::box_engine(l2_scene.camera), "a camera"), l2_scene)',
+            'bbl::attach_free_control(l1_engine, bbl::ir::unbox_engine<bbl::CameraHandle>(bbl::ir::box_engine<bbl::CameraHandle>(l2_scene.camera), "a camera"), l2_scene)',
         ),
         cpp,
     );
@@ -6142,4 +6142,19 @@ await loadDdsEnvironment(scene, "https://example.com/environment.dds", { brdfUrl
             ),
         /loadDdsEnvironment has no option faceSize\./,
     );
+});
+
+test("boxes an engine object as its handle's held type", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, loadTexture2D, registerScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const [texture] = await Promise.all([loadTexture2D(engine, "https://example.com/a.png")]);
+console.log(texture === undefined);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "boxed-texture.ts" },
+    );
+    assert.match(cpp, /bbl::ir::box_engine<bbl::StoredTexture>\(bbl::load_file_texture\(/);
 });
