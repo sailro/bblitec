@@ -4072,6 +4072,11 @@ export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
     "src/skeleton/update-skeleton-bone-matrices.ts#updateSkeletonBoneMatrices",
 ]);
 
+/** `getPhysicsBodyInstanceCount`: how many native bodies a (thin-instanced) body holds, as both pipelines spell it. */
+export function physicsBodyInstanceCountCpp(body: string): string {
+    return `bbl::upstream::get_physics_body_instance_count(${body})`;
+}
+
 /**
  * An optional physics option a bag spells at run time, as the generated
  * setters take it: a nullable number, or a nullable `{ x, y, z }` vector;
@@ -5758,6 +5763,15 @@ export const ENGINE_OPERATIONS = operations({
             [world, shape, friction, restitution, staticFriction],
         ) =>
             `bbl::upstream::set_physics_shape_material(${world}, ${shape}, ${friction}, ${restitution}, ${staticFriction ?? nullablePhysicsLaneCpp("number", undefined)})`,
+        synchronous: true,
+    },
+    getPhysicsBodyInstanceCount: {
+        features: [],
+        parameters: [handle("physics-body")],
+        required: 1,
+        spell: (_engine, [body]) =>
+            `bbl::ir::box(${physicsBodyInstanceCountCpp(body ?? "")})`,
+        value: true,
         synchronous: true,
     },
     setPhysicsBodyMassProperties: {

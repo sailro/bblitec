@@ -3831,6 +3831,40 @@ await startEngine(engine);
     assert.doesNotMatch(cpp, /\w+_p = /);
 });
 
+test("follows a helper attaching thin instances per call, each call's mesh its own", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, registerScene, setThinInstances, startEngine } from "babylon-lite";
+import type { EngineContext, Mesh, SceneContext } from "babylon-lite";
+function spread(scene: SceneContext, mesh: Mesh, count: number): number {
+    const matrices = new Float32Array(count * 16);
+    for (let i = 0; i < count; i++) {
+        matrices[i * 16] = 1;
+        matrices[i * 16 + 5] = 1;
+        matrices[i * 16 + 10] = 1;
+        matrices[i * 16 + 12] = i * 2;
+        matrices[i * 16 + 15] = 1;
+    }
+    setThinInstances(mesh, matrices, count);
+    addToScene(scene, mesh);
+    return count;
+}
+const engine: EngineContext = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+let total = spread(scene, createBox(engine, 1), 2);
+total += spread(scene, createSphere(engine), 3);
+console.log(total);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "thin-helper.ts" },
+    );
+    // A thin-instance operation takes a mesh the reach knows: the helper is
+    // walked per call (`THIN_INSTANCE_OPERATIONS`), one spelling for both.
+    assert.equal(cpp.match(/bbl::set_thin_instances\(/g)?.length, 1, cpp);
+    assert.ok(manifest.features.includes("mesh:thin-instances"));
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,
@@ -6389,7 +6423,7 @@ main().catch(console.error);
 test("reaches physics shapes, bodies and aggregates wherever they run, their options spelled at run time", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
-import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, physicsRaycast, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMassProperties, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeFilterCollideMask, setPhysicsShapeFilterMembershipMask, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, getPhysicsBodyInstanceCount, createSceneContext, physicsRaycast, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyMassProperties, setPhysicsBodyMotionType, setPhysicsBodyShape, setPhysicsShapeFilterCollideMask, setPhysicsShapeFilterMembershipMask, setPhysicsShapeMaterial, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas, { useHighPrecisionMatrix: true, useFloatingOrigin: true });
@@ -6408,6 +6442,7 @@ async function main(): Promise<void> {
     const body = createPhysicsBody(world, ground, PhysicsMotionType.STATIC);
     setPhysicsBodyShape(world, body, shape);
     setPhysicsBodyMassProperties(world, body, { mass: 2, centerOfMass: { x: 0, y: 0.5, z: 0 } });
+    ground.position.y = getPhysicsBodyInstanceCount(body);
     const motions = [PhysicsMotionType.DYNAMIC, PhysicsMotionType.ANIMATED];
     for (let i = 0; i < motions.length; i++) {
         const aggregate = createPhysicsAggregate(world, ground, PhysicsShapeType.BOX, { mass: i, extents: { x: i + 1, y: 1, z: 1 } });
@@ -6426,6 +6461,8 @@ main().catch(console.error);
         // A filter mask, a uint32 the pin hands the back end (`PHYSICS_SHAPE_FILTER_MASKS`).
         /bbl::upstream::set_physics_shape_filter_membership_mask\(\w+, \w+, bbl::js::to_uint32\(2\.0\)\)/,
         /bbl::upstream::set_physics_shape_filter_collide_mask\(\w+, \w+, bbl::js::to_uint32\(/,
+        // A body's native body count, a number the run reads.
+        /bbl::ir::box\(bbl::upstream::get_physics_body_instance_count\(\w+\)\)/,
         // Mass overrides, the inertia left the shape's (`PHYSICS_MASS_PROPERTIES`).
         /bbl::upstream::set_physics_body_mass_properties\(\w+, \w+, bbl::upstream::PhysicsMassPropertyOverrides\{bbl::js::Nullable<bbl::Vec3d>\{bbl::Vec3d\{0\.0, 0\.5, 0\.0\}\}, bbl::js::Nullable<double>\{2\.0\}, bbl::js::Nullable<bbl::Vec3d>\{\}\}\)/,
         // A raycast's filter option, the others at their defaults (`PHYSICS_RAYCAST.filter`).

@@ -915,6 +915,15 @@ type Reached =
           readonly fields: ReadonlyMap<string, Reached | undefined>;
       };
 
+/** The operations on a mesh's thin-instance pool, which take a mesh the engine reach knows. */
+const THIN_INSTANCE_OPERATIONS: ReadonlySet<string> = new Set([
+    "setThinInstances",
+    "setThinInstanceColors",
+    "setThinInstanceCount",
+    "flushThinInstances",
+    "enableThinInstanceGpuCulling",
+]);
+
 /** The intrinsics creating an element of a tag. */
 const CREATE_ELEMENT: readonly string[] = [
     "document.createElement",
@@ -4147,10 +4156,10 @@ function reachOnce(
                 });
                 return undefined;
             }
-            // A mesh's thin-instance pool and its streams, as the entry
-            // compiler records them; a pool attached out of run order
-            // (whether a frame draws the mesh without it is the run's)
-            // is not reached yet.
+            // A mesh's thin-instance pool and its streams
+            // (`THIN_INSTANCE_OPERATIONS`), as the entry compiler records
+            // them; a pool attached out of run order (whether a frame draws
+            // the mesh without it is the run's) is not reached yet.
             case "setThinInstances":
             case "setThinInstanceColors":
             case "setThinInstanceCount":
@@ -9283,6 +9292,13 @@ function reachOnce(
             const name = engineCallName(value);
             const reached = name !== undefined && engineOperation(name);
             if (reached && !outOfOrderReach(name, value, reached)) needs = true;
+            // A thin-instance operation takes a mesh the reach knows: one a
+            // parameter passes, only the walk of each call knows.
+            const pooled =
+                name !== undefined && THIN_INSTANCE_OPERATIONS.has(name)
+                    ? argument(value, 0)
+                    : undefined;
+            if (pooled && readsAny(pooled, parameters)) needs = true;
             // An argument whose generation value the reach reads, passed a
             // parameter: what each call passes, which only its walk knows.
             if (reached && value.kind === "call")
