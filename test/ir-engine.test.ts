@@ -3894,6 +3894,46 @@ main().catch(console.error);
     );
 });
 
+test("runs a glTF producer at generation and loads the document it built", () => {
+    const compile = (call: string) =>
+        compileIrSource(
+            `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext } from "babylon-lite";
+function produce(engine: EngineContext) {
+    const names: string[] = [];
+    for (let i = 0; i < 2; i++) names.push(\`node\${i}\`);
+    const gltf = { asset: { version: "2.0" }, nodes: names.map((name) => ({ name })), scenes: [{ nodes: [0, 1] }], scene: 0 };
+    return loadGltf(engine, new Blob([JSON.stringify(gltf)], { type: "model/gltf+json" }));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await ${call};
+    addToScene(scene, container);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "producer.ts" },
+        );
+    const { cpp, assetPayloads } = compile("produce(engine)");
+    assert.doesNotMatch(cpp, /produce/);
+    assert.doesNotMatch(cpp, /Blob|JSON/);
+    assert.match(cpp, /bbl::load_gltf\w*\(/);
+    assert.ok(
+        [...assetPayloads.values()].some((payload) =>
+            payload.startsWith("data:model/gltf+json;base64,"),
+        ),
+    );
+    assert.throws(
+        () => compile("produce(engine, engine)"),
+        /'produce' takes the engine its glTF loads into, alone/,
+    );
+});
+
 test("bakes a skinned mesh a node walk finds into a VAT and plays it through its handle", () => {
     const compile = (extra: string) =>
         compileIrSource(

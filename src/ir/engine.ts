@@ -58,6 +58,13 @@ import {
     foldedSearchParamHas,
 } from "../compiler/search-params.js";
 import { refuse, refusalUnit } from "./refusal.js";
+import {
+    gltfProducerCallRefusal,
+    gltfProducerShape,
+    gltfProducerStandIn,
+    producedGltfDocument,
+} from "../compiler/executed-gltf-function.js";
+import { executeApplicationFunction } from "../compiler/executed-application-function.js";
 
 /**
  * The generation stage of an engine program, between the frontend and
@@ -193,6 +200,7 @@ export function engineStage(
     // Before the awaits settle: a fetch it folds awaits nothing any more,
     // nor does a branch generation does not take (a debug import).
     recordLocalInitializers(program);
+    foldGltfProducers(program, checker);
     foldPackagedFetches(program);
     pruneSettledBranches(program);
     const helpers = settleAwaitedHelpers(program, checker);
@@ -1552,6 +1560,87 @@ export function isFrameYieldStatement(statement: IrStatement): boolean {
 
 /** The `loadGltf` arguments a packaged fetch's bytes fold to (`foldPackagedFetches`). */
 const fetchedGltfData = new WeakSet<IrExpression>();
+
+/** The `loadGltf` documents a glTF producer's run built (`foldGltfProducers`). */
+const generatedGltfData = new WeakSet<IrExpression>();
+
+/**
+ * Whether a `loadGltf` argument is the `data:` URL of a document a glTF
+ * producer built at generation (`foldGltfProducers`): raw data the pin
+ * parses with no base URL.
+ */
+export function isGeneratedGltfData(expression: IrExpression): boolean {
+    return generatedGltfData.has(expression);
+}
+
+/**
+ * A call of a glTF producer (`gltfProducerShape`), run at generation as the
+ * entry compiler's `compileExecutedGltfFunctionCall` runs it, closed: the
+ * call is `loadGltf(engine, document)` over the `data:` URL its run built
+ * (`isGeneratedGltfData`), and a producer no other call reaches goes.
+ */
+function foldGltfProducers(program: IrProgram, checker: ts.TypeChecker): void {
+    const context = {
+        checker,
+        symbols: new CompilerSymbols(checker),
+        fail: (node: ts.Node, message: string): never => refuse(node, message),
+    };
+    const documents = new Map<IrFunction, string | null>();
+    const folded: IrExpression[] = [];
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "function"
+            )
+                return undefined;
+            const producer = expression.callee.function;
+            const shape = gltfProducerShape(context, producer.declaration);
+            if (!shape) return undefined;
+            const engine = expression.arguments[shape.engine];
+            if (!engine || engine.spread || expression.arguments.length !== 1)
+                return refuse(expression.node, gltfProducerCallRefusal(shape));
+            let document = documents.get(producer);
+            if (document === undefined) {
+                document = producedGltfDocument(
+                    shape,
+                    expression.node,
+                    context.fail,
+                    (label) =>
+                        executeApplicationFunction(
+                            {
+                                checker,
+                                fail: context.fail,
+                                foldEnclosing: () => undefined,
+                                pinnedStandIn: gltfProducerStandIn,
+                            },
+                            shape.declaration,
+                            [null],
+                            label,
+                        ),
+                );
+                documents.set(producer, document);
+            }
+            const data: IrExpression = {
+                node: expression.node,
+                type: checker.getStringType(),
+                kind: "constant",
+                value: document,
+            };
+            generatedGltfData.add(data);
+            folded.push(expression);
+            return {
+                ...expression,
+                callee: {
+                    kind: "intrinsic",
+                    name: `${PINNED_PACKAGE}#loadGltf`,
+                    optional: false,
+                },
+                arguments: [engine, { value: data, spread: false }],
+            };
+        });
+    for (const call of folded) dropUnreachedFunctions(program, call);
+}
 
 /**
  * Whether a `loadGltf` argument is a packaged fetch's bytes folded to the

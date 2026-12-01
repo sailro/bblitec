@@ -955,6 +955,14 @@ function gltfLoadValue(
         : result;
 }
 
+/** Why a document generation built that names an external resource is not lowered. */
+export function generatedGltfExternalRefusal(external: string): string {
+    return (
+        `The glTF document built at generation has no base URL to resolve '${external}'; ` +
+        "it must be a GLB or use data: URIs."
+    );
+}
+
 /**
  * `loadGltf(engine, blob)` over a document generation built (`data:` URL),
  * parsed as the pin parses raw data: with no base URL, so it must be
@@ -970,13 +978,8 @@ export function compileGeneratedGltfLoad(
         document,
         context.options.fileName,
     );
-    if (external !== undefined) {
-        context.fail(
-            call,
-            `The glTF document built at generation has no base URL to resolve '${external}'; ` +
-                "it must be a GLB or use data: URIs.",
-        );
-    }
+    if (external !== undefined)
+        context.fail(call, generatedGltfExternalRefusal(external));
     const identity = registerGltfContainer(context, call, document);
     return gltfLoadValue(
         context,

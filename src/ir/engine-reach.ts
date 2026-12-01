@@ -175,6 +175,7 @@ import {
     rewriteBlocks,
     programCallee,
     isFetchedGltfData,
+    isGeneratedGltfData,
     settledTest,
     withPathValues,
     withoutPathValues,
@@ -223,6 +224,7 @@ import {
     ENTITIES_LIST_REFUSALS,
     registerGltfContainer,
     rawGltfDataRefusal,
+    generatedGltfExternalRefusal,
     rawGltfExternalResource,
     sceneSplatFragmentManifest,
     SPLAT_FRAGMENT_STRINGS,
@@ -2395,6 +2397,21 @@ export function engineReach(
                 const { asset, assetContainer } = readingAsset(
                     call.node,
                     () => {
+                        // A document a producer built at generation, self-
+                        // contained as the entry compiler's
+                        // `compileGeneratedGltfLoad` requires.
+                        if (isGeneratedGltfData(value)) {
+                            const external = rawGltfExternalResource(
+                                url,
+                                fileName,
+                            );
+                            if (external !== undefined)
+                                refuse(
+                                    call.node,
+                                    generatedGltfExternalRefusal(external),
+                                );
+                            return registerGltfContainer(gltf, call.node, url);
+                        }
                         if (!isFetchedGltfData(value))
                             return registerGltfContainer(gltf, call.node, url);
                         // A packaged fetch's bytes: the file, parsed as raw
