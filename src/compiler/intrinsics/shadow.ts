@@ -2,10 +2,12 @@ import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { staticBooleanOf } from "../values/model.js";
 import { argumentAt, outermostWrapper } from "../syntax.js";
-import { rejectedWhenRefused } from "../promises.js";
 import type { Value } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
-import { ENGINE_OPERATIONS } from "../../engine-operations.js";
+import {
+    CSM_STATIC_CACHE,
+    ENGINE_OPERATIONS,
+} from "../../engine-operations.js";
 import {
     recordShadowTaskCasters,
     SHADOW_GENERATOR_FACTORIES,
@@ -52,14 +54,6 @@ export interface ShadowIntrinsicContext
             | "options"
             | "unwrap"
         > {}
-
-/** The options `enableCsmStaticCache` takes, in the native call's order. */
-const csmStaticCacheOptions = [
-    "refitAngle",
-    "refitMaxIntervalMs",
-    "staticCascadesPerFrame",
-    "cascadeCoveragePadding",
-] as const;
 
 /** One pinned generator factory call, against its own row. */
 function compileShadowGeneratorFactory(
@@ -242,32 +236,32 @@ export function compileShadowIntrinsic(
                     validateObjectProperties(
                         context,
                         options,
-                        csmStaticCacheOptions,
-                        "enableCsmStaticCache options are refitAngle, refitMaxIntervalMs, staticCascadesPerFrame and cascadeCoveragePadding.",
+                        CSM_STATIC_CACHE.options,
+                        CSM_STATIC_CACHE.optionsRefusal,
                     );
                     if (!context.objectProperty(options, "refitAngle"))
-                        context.fail(
-                            options,
-                            "enableCsmStaticCache requires refitAngle.",
-                        );
+                        context.fail(options, CSM_STATIC_CACHE.requiredRefusal);
                     return Object.fromEntries(
-                        csmStaticCacheOptions.map((name) => {
+                        CSM_STATIC_CACHE.options.map((name) => {
                             const value = context.objectProperty(options, name);
-                            if (!value) return [name, "std::nullopt"];
-                            const cpp = once(value, () =>
-                                context.compileNumber(value, "double"),
-                            );
                             return [
                                 name,
-                                name === "refitAngle"
-                                    ? cpp
-                                    : `std::optional<double>{${cpp}}`,
+                                CSM_STATIC_CACHE.optionCpp(
+                                    name,
+                                    value &&
+                                        once(value, () =>
+                                            context.compileNumber(
+                                                value,
+                                                "double",
+                                            ),
+                                        ),
+                                ),
                             ];
                         }),
                     );
                 },
             );
-            context.reachFeature("shadow:csm-static-cache", call);
+            context.reachFeature(CSM_STATIC_CACHE.feature, call);
             const rejection = context.allocateTemporaryCppName(
                 "csm_cache_rejection",
             );
@@ -275,16 +269,16 @@ export function compileShadowIntrinsic(
                 kind: "declaration",
                 type: "const auto",
                 name: rejection,
-                initializer: `bbl::enable_csm_static_cache(${engine.cpp}, ${generator.cpp}, ${csmStaticCacheOptions.map((name) => resolved[name]).join(", ")})`,
+                initializer: CSM_STATIC_CACHE.cpp(
+                    engine.cpp,
+                    generator.cpp,
+                    CSM_STATIC_CACHE.options.map((name) => resolved[name] ?? ""),
+                ),
             });
             if (context.options.workers)
                 return {
                     kind: "promise",
-                    cpp: rejectedWhenRefused(
-                        rejection,
-                        "bbl::js::PromiseVoid",
-                        "bbl::js::Promise<bbl::js::PromiseVoid>::resolved({})",
-                    ),
+                    cpp: CSM_STATIC_CACHE.promiseCpp(rejection),
                     promiseType: "bbl::js::PromiseVoid",
                     promiseResult: { kind: "void", cpp: "" },
                 };
