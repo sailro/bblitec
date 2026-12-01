@@ -38,6 +38,7 @@ import { canvasSizeAxis } from "../compiler/canvas.js";
 import { foldMathCall } from "../compiler/math-intrinsics.js";
 import { holdsOnly } from "../compiler/type-facts.js";
 import { fieldLocation, helperHandleRead } from "../compiler/properties.js";
+import { helperDataValue } from "./engine-data-reads.js";
 import {
     implicitEngineCanvasIds,
     type PrimaryCanvasContext,
@@ -3720,8 +3721,8 @@ function inlineEngineAliases(program: IrProgram): void {
 /**
  * Whether each of `count` reads of `alias` in `fn` is a read of a
  * property emission spells of an engine object of `kind`: a helper's
- * engine object (`helperHandleRead`) or a native field
- * (`fieldLocation`).
+ * engine object (`helperHandleRead`) or data (`helperDataValue`), or a
+ * native field (`fieldLocation`).
  */
 function engineAnsweredReads(
     fn: IrFunction,
@@ -3737,6 +3738,7 @@ function engineAnsweredReads(
             object.kind === "local" &&
             object.local === alias &&
             (helperHandleRead(kind, expression.name, "owner", "engine") ??
+                helperDataValue(kind, expression.name, "owner", "engine") ??
                 fieldLocation(kind, expression.name, "owner", "engine"))
         )
             answered++;

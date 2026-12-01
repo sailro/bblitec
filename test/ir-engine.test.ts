@@ -26,6 +26,9 @@ import {
 import { emitUpstreamGenerated } from "../src/upstream-lower.js";
 import { readAssetBytesSync } from "../src/compiler/asset-bytes-sync.js";
 import { buildGlb } from "./glb-fixture.js";
+import { nodeHierarchyFeatures } from "../src/compiler/output-projection.js";
+import { GenerationRefusal } from "../src/generation-refusal.js";
+import { packageGltfLoadPlan } from "../src/gltf-load-plan.js";
 import {
     engineCallName,
     engineStage,
@@ -1392,7 +1395,7 @@ main().catch(console.error);
     );
 });
 
-test("reads a glTF container's entities with the punctual lights its loader appends", (t) => {
+test("reads a glTF container's entities with the punctual lights its loader appends", async (t) => {
     const directory = mkdtempSync(join(tmpdir(), "bblite-ir-lights-"));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
     writeFileSync(
@@ -1451,6 +1454,26 @@ main().catch(console.error);
         "console.log(collectMeshes(loaded).length);",
     );
     assert.match(cpp, /bbl::ir::asset_entities\(/);
+    // The walk reads the loaded hierarchy and moves no node: the loader
+    // keeps the hierarchy beside the light it places as loaded, where a
+    // write of a node's transform refuses the light.
+    assert.ok(manifest.features.includes("scene:node-hierarchy"));
+    assert.ok(!manifest.features.includes("scene:node-transforms"));
+    const lamp = readFileSync(join(directory, "lamp.glb"));
+    await packageGltfLoadPlan(
+        lamp,
+        "lamp.glb",
+        nodeHierarchyFeatures(manifest.features),
+    );
+    await assert.rejects(
+        packageGltfLoadPlan(lamp, "lamp.glb", { nodeTransforms: true }),
+        (error: unknown) =>
+            error instanceof GenerationRefusal &&
+            error.unit === "scene:node-transforms" &&
+            error.message.startsWith(
+                "A scene that writes SceneNode transforms loads a glTF asset with punctual lights",
+            ),
+    );
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
         const output = resolve("artifacts/ir-engine-native/entities-lights");
@@ -7369,15 +7392,20 @@ main().catch(console.error);
         );
 });
 
-test("keeps a view of a material the run answers reads of dynamic, and inlines one the engine spells", () => {
-    const { cpp } = compileIrSource(
+test("inlines a view of a material or a scene where the engine spells each of its reads, and keeps one it does not dynamic", (t) => {
+    const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createSolidTexture2D, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
 import type { Material, Texture2D } from "babylon-lite";
 function albedo(engine: Parameters<typeof createSolidTexture2D>[0], mat: Material): Texture2D {
-    const m = mat as { baseColorTexture?: Texture2D; baseColorFactor?: readonly number[]; diffuseColor?: readonly number[] };
+    const m = mat as { baseColorTexture?: Texture2D; diffuseTexture?: Texture2D; baseColorFactor?: readonly number[]; diffuseColor?: readonly number[] };
     if (m.baseColorTexture) return m.baseColorTexture;
+    if (m.diffuseTexture) return m.diffuseTexture;
     const c = m.baseColorFactor ?? m.diffuseColor ?? [0.8, 0.8, 0.8];
     return createSolidTexture2D(engine, c[0] ?? 0.8, c[1] ?? 0.8, c[2] ?? 0.8, 1);
+}
+function tagged(mat: Material): boolean {
+    const m = mat as { baseColorFactor?: readonly number[]; tag?: string };
+    return m.tag !== undefined && m.baseColorFactor !== undefined;
 }
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -7389,6 +7417,7 @@ async function main(): Promise<void> {
     material.diffuseTexture = albedo(engine, material);
     box.material = material;
     addToScene(scene, box);
+    console.log(tagged(material));
     const internals = scene as unknown as { _rebuildHook?: unknown };
     console.log(internals._rebuildHook ? "pending" : "applied");
     await registerScene(scene);
@@ -7398,10 +7427,33 @@ main().catch(console.error);
 `,
         { fileName: "material-view.ts" },
     );
-    // The material's view stays the dynamic local the run answers reads of.
-    assert.match(cpp, /bbl::ir::get\([^;]*"baseColorFactor"/);
+    // A loaded material's albedo reads, each the engine's: its textures
+    // where it holds them, its colours undefined where its props gave none.
+    assert.match(cpp, /bbl::material_texture_present\([^;]*base_color\)/);
+    assert.ok(manifest.features.includes("material:source-texture-read"));
+    assert.match(
+        cpp,
+        /bbl::ir::optional_number_array\(bbl::material_color\([^;]*base_color_factor\)\)/,
+    );
+    // A view also read for a field the engine has not stays the dynamic
+    // local the run answers reads of.
+    assert.match(cpp, /bbl::ir::get\([^;]*"tag"/);
     // The scene's, read only for its native field, is the scene.
     assert.match(cpp, /\w+\.topology_rebuild_pending/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/material-view");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 
 test("clips a scene by a plane and makes a mesh whose optional streams the run settles", (t) => {

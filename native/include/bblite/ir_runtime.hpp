@@ -903,6 +903,21 @@ template <std::size_t N>
     return value.has_value() ? tuple_value(*value) : Value(Null{});
 }
 
+/**
+ * A native list of numbers a helper may not have (`material_color`'s, a
+ * loaded material's `baseColorFactor`): undefined, or a fresh array of
+ * its numbers.
+ */
+[[nodiscard]] inline Value optional_number_array(const js::Nullable<js::Array<double>>& value) {
+    if (!value.has_value())
+        return Value();
+    Array<Value> lanes;
+    lanes.reserve(value->size());
+    for (std::size_t index = 0; index < value->size(); ++index)
+        lanes.push_back(Value((*value)[index]));
+    return Value(std::move(lanes));
+}
+
 /** A native list of engine handles (`ui_query_elements`'s) as an array of boxed engine objects. */
 template <typename Handles> [[nodiscard]] Value engine_array(const Handles& handles) {
     Array<Value> values;

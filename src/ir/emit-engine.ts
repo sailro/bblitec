@@ -22,9 +22,9 @@ import {
     handleCollectionLocation,
     spriteRendererLayersCpp,
     fieldValueKind,
-    helperDataRead,
     helperHandleRead,
 } from "../compiler/properties.js";
+import { helperDataValue } from "./engine-data-reads.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
 import {
     nodeMaterialInputsCpp,
@@ -801,40 +801,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                 );
             if (helper) return { cpp: helper.cpp, handle: helper.handle };
-            // A helper's buffer (`splat.splatsData`), the object holding it.
+            // A helper's data (`splat.splatsData`, a pick's `pickedPoint`,
+            // a loaded material's `baseColorFactor`) as the program's value.
             const data =
                 object.handle &&
-                helperDataRead(object.handle, name, object.cpp, options.engine);
-            if (data?.dataType.kind === "arraybuffer")
-                return {
-                    cpp: `bbl::ir::array_buffer_value(${data.cpp})`,
-                    value: true,
-                };
-            // A tuple a helper builds (a pick's `pickedPoint`), or may not
-            // have: its lanes as a fresh array, or null.
-            if (data?.dataType.kind === "tuple")
-                return {
-                    cpp: `bbl::ir::tuple_value(${data.cpp})`,
-                    value: true,
-                };
-            if (
-                data?.dataType.kind === "optional" &&
-                data.dataType.inner.kind === "tuple"
-            )
-                return {
-                    cpp: `bbl::ir::nullable_tuple(${data.cpp})`,
-                    value: true,
-                };
-            // An engine object a helper may not have (a grab's texture
-            // before its task's frame graph built it): null, or boxed.
-            if (
-                data?.dataType.kind === "optional" &&
-                data.dataType.inner.kind === "handle"
-            )
-                return {
-                    cpp: `bbl::ir::nullable_engine(${data.cpp})`,
-                    value: true,
-                };
+                helperDataValue(
+                    object.handle,
+                    name,
+                    object.cpp,
+                    options.engine,
+                );
+            if (data) return { cpp: data, value: true };
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);

@@ -7166,7 +7166,11 @@ function reachOnce(
                 ? engineHandleKind(value.target.object.type)
                 : undefined;
         if (value.kind === "property") {
-            const owner = engineHandleKind(value.object.type);
+            // The engine object a view names, or the one it views (a view
+            // of a material the engine stage inlined).
+            const owner =
+                engineHandleKind(value.object.type) ??
+                engineHandleKind(unview(value.object).type);
             const helper =
                 owner &&
                 (helperHandleRead(owner, value.name, "", "") ??
@@ -7774,8 +7778,9 @@ function reachOnce(
      * A container's `entities` read as a list: a glTF container's, its
      * synthetic root, then each punctual light its loader appended, which
      * the program reaches only through what the IR runtime answers of a
-     * light (`followedEntitiesRead`); the program reaches its scene nodes
-     * (`scene:node-transforms`).
+     * light (`followedEntitiesRead`); the program reads the loaded node
+     * hierarchy (`scene:node-hierarchy`), which a write of a node's
+     * transform reaches beside it.
      */
     const entitiesList = (
         owner: Reached & { kind: "asset" },
@@ -7789,7 +7794,7 @@ function reachOnce(
                 read.node,
                 "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.",
             );
-        reachFeature("scene:node-transforms", read.node);
+        reachFeature("scene:node-hierarchy", read.node);
         storeSpellings.set(read.node, { kind: "asset-entities" });
         const owners = entitiesOwners.get(read.node) ?? [];
         if (!owners.includes(owner)) owners.push(owner);

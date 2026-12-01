@@ -98,7 +98,11 @@ import {
     repositoryRelativePath,
 } from "./upstream-source.js";
 import { GeneratedTree } from "./generated-tree.js";
-import { asFeatures, projectFeatures } from "./compiler/output-projection.js";
+import {
+    asFeatures,
+    nodeHierarchyFeatures,
+    projectFeatures,
+} from "./compiler/output-projection.js";
 import { downloadCached } from "./asset-download-cache.js";
 import { readAssetBytesSync } from "./compiler/asset-bytes-sync.js";
 import { specifierSourceName } from "./compiler/syntax.js";
@@ -189,7 +193,7 @@ async function materializeAsset(
     outputPath: string,
     assetPayloads: ReadonlyMap<string, string>,
     sourceTextureReads = false,
-    nodeTransforms = false,
+    nodes = { nodeTransforms: false, nodeHierarchy: false },
     meshWalks: NonNullable<CompileResult["manifest"]["meshWalks"]> = [],
     decoders: AssetDecoders = {},
     boneControl = false,
@@ -300,7 +304,8 @@ async function materializeAsset(
                 source,
                 {
                     cameras: asset.gltfCameras === true,
-                    nodeTransforms,
+                    nodeTransforms: nodes.nodeTransforms,
+                    nodeHierarchy: nodes.nodeHierarchy,
                     boneControl,
                     cpuGeometry,
                     cpuTangents,
@@ -417,7 +422,8 @@ async function materializeAsset(
                   source,
                   {
                       cameras: asset.gltfCameras === true,
-                      nodeTransforms,
+                      nodeTransforms: nodes.nodeTransforms,
+                      nodeHierarchy: nodes.nodeHierarchy,
                       boneControl,
                       cpuGeometry,
                       cpuTangents,
@@ -897,7 +903,7 @@ async function main(): Promise<void> {
                 result.manifest.features.includes(
                     "material:source-texture-read",
                 ),
-                result.manifest.features.includes("scene:node-transforms"),
+                nodeHierarchyFeatures(result.manifest.features),
                 result.manifest.meshWalks,
                 decodersFor(asset),
                 result.manifest.features.includes("loader:gltf-bone-control"),
@@ -1193,7 +1199,7 @@ async function main(): Promise<void> {
                 result.manifest.features.includes(
                     "material:source-texture-read",
                 ),
-                result.manifest.features.includes("scene:node-transforms"),
+                nodeHierarchyFeatures(result.manifest.features),
                 result.manifest.meshWalks,
                 {},
                 result.manifest.features.includes("loader:gltf-bone-control"),

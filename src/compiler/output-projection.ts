@@ -254,6 +254,7 @@ export const featureSources: Record<Feature, string[]> = {
     "gizmo:bounding-box": [],
     "scene:remove": [],
     "scene:node-transforms": [],
+    "scene:node-hierarchy": [],
     "scene:overlay": [],
     "shadow:esm": [],
     "shadow:pcf": [],
@@ -544,9 +545,11 @@ const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
         "compute:uniform-buffer",
     ],
     "compute:one-shot": ["compute:task", "engine:frame-post-submit"],
-    // A scene that writes SceneNode transforms loads each glTF asset with
-    // its node hierarchy, which the transform-node records carry.
+    // A scene that writes SceneNode transforms, or reads a loaded node
+    // hierarchy, loads each glTF asset with its node hierarchy, which the
+    // transform-node records carry.
     "scene:node-transforms": ["mesh:transform-node"],
+    "scene:node-hierarchy": ["mesh:transform-node"],
 };
 
 export function impliedFeatures(feature: Feature): readonly Feature[] {
@@ -560,6 +563,25 @@ export function impliedFeatures(feature: Feature): readonly Feature[] {
             : []),
         ...(featureImplications[feature] ?? []),
     ];
+}
+
+/**
+ * What a feature list asks of each glTF load's node hierarchy: SceneNode
+ * transforms the scene writes (`scene:node-transforms`), or a loaded
+ * hierarchy it only reads (`scene:node-hierarchy`); either retains it.
+ */
+export function nodeHierarchyFeatures(features: readonly string[]): {
+    nodeTransforms: boolean;
+    nodeHierarchy: boolean;
+    retained: boolean;
+} {
+    const nodeTransforms = features.includes("scene:node-transforms");
+    const nodeHierarchy = features.includes("scene:node-hierarchy");
+    return {
+        nodeTransforms,
+        nodeHierarchy,
+        retained: nodeTransforms || nodeHierarchy,
+    };
 }
 
 /**

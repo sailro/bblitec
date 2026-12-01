@@ -1128,6 +1128,10 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance: "src/scene/scene-node.ts + src/scene/transform-node.ts",
         consumers: CMAKE,
     },
+    "scene:node-hierarchy": {
+        provenance: "src/scene/scene-node.ts + src/scene/transform-node.ts",
+        consumers: CMAKE,
+    },
     // Overlay scenes and the registration that keeps each after its base.
     "scene:overlay": {
         provenance: "src/scene/overlay-scene.ts",
