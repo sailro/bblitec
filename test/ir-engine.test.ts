@@ -1745,6 +1745,78 @@ main().catch(console.error);
     );
 });
 
+test("looks a module's page element up once the function it calls has created the engine", () => {
+    const source = (
+        between: string,
+    ) => `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const input = document.getElementById("textInput") as HTMLTextAreaElement;
+${between}
+async function run(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    console.log(input.value);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void run();
+`;
+    const { cpp } = compileIrSource(source(""), {
+        fileName: "deferred-lookup.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::create_engine\([\s\S]*bbl::ui_find_element_by_id\(\w+, std::string\("textInput"\)\)/,
+    );
+    assert.doesNotMatch(cpp, /ui_find_element_by_id\(\(\*stored_engine\)/);
+    assert.throws(
+        () =>
+            compileIrSource(source("console.log(input.id);"), {
+                fileName: "deferred-lookup.ts",
+            }),
+        /A page element looked up before the function creating the engine runs, and read before the creation, is not reached yet/,
+    );
+});
+
+test("erases a test hook on the window with the closures only it holds", () => {
+    const source = (
+        read: string,
+    ) => `import { createEngine, createSceneContext, enableFlowGraphPointerPicking, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await enableFlowGraphPointerPicking(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+    const probe = (): unknown => document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    (window as unknown as { __hook?: unknown }).__hook = { probe: (): unknown => probe() };
+    ${read}
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(""), {
+        fileName: "window-hook.ts",
+    });
+    assert.doesNotMatch(cpp, /__hook|createElementNS/);
+    assert.match(cpp, /bbl::enable_flow_graph_pointer_picking\(/);
+    assert.ok(manifest.features.includes("flow-graph:interactivity"));
+    // A hook the program reads back stays.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "console.log(typeof (window as unknown as { __hook?: unknown }).__hook);",
+                ),
+                { fileName: "window-hook.ts" },
+            ),
+        /window\.__hook read as a value is not spelled yet/,
+    );
+});
+
 test("picks a billboard sprite as its hit record and reads a camera's position", () => {
     const source = `import { addBillboardSpriteIndex, addBillboardSystemToScene, createArcRotateCamera, createEngine, createFacingBillboardSystem, createSceneContext, getCameraPosition, loadSpriteAtlas, pickBillboardSprite, registerScene, startEngine, updateBillboardSpriteIndex } from "babylon-lite";
 import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
@@ -7657,7 +7729,9 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("light:hierarchy"));
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
-        const output = resolve("artifacts/ir-engine-native/light-quaternion-pbr-factors");
+        const output = resolve(
+            "artifacts/ir-engine-native/light-quaternion-pbr-factors",
+        );
         mkdirSync(output, { recursive: true });
         emitUpstreamGenerated(output, manifest.features);
         const file = resolve(output, "main.cpp");
@@ -8372,7 +8446,7 @@ main().catch(console.error);
 test("shapes default text data at generation and attaches its renderable, a pipeline change after the attachment refused", () => {
     const source = (
         after: string,
-    ) => `import { addTextRenderableToScene, createArcRotateCamera, createDefaultTextData, createEngine, createSceneContext, createTextRenderable, loadFont, registerScene, setAlphaToCoverage, startEngine } from "babylon-lite";
+    ) => `import { addTextRenderableToScene, createArcRotateCamera, createDefaultTextData, createEngine, createSceneContext, createTextRenderable, loadFont, registerScene, setAlphaToCoverage, startEngine, updateDefaultTextData } from "babylon-lite";
 const COLOR: readonly [number, number, number, number] = [1, 0.5, 0.25, 1];
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -8414,6 +8488,16 @@ main().catch(console.error);
         () => compile("setAlphaToCoverage(text, false);", "text-late.ts"),
         /Text pipeline\/order changes require definite initialization before text attachment/,
     );
+    // A text update lays the text out at run time: the data is live.
+    const updated = compile(
+        "updateDefaultTextData(data, String(Math.random()));",
+        "text-update.ts",
+    );
+    assert.match(
+        updated.cpp,
+        /bbl::update_default_text_data\(\w+(?:->ref\("data"\))?, /,
+    );
+    assert.ok(updated.manifest.features.includes("text:layout"));
 });
 test("stores the scene camera where its value is read and sets a text renderable's transform records", () => {
     const { cpp } = compileIrSource(

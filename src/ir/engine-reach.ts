@@ -555,6 +555,7 @@ import { pinnedDefaultFlag } from "../lowering/pinned-material-defaults.js";
 import {
     isTextLayoutNumber,
     loadTextFont,
+    promoteLiveTextData,
     recordTextData,
     staticTextLayoutOptions,
     textDataCreationCpp,
@@ -1648,11 +1649,13 @@ function reachOnce(
         runtimeControlFlowDepth: 0,
     });
     /** What the text records read of the compilation (`TextRecordContext`). */
+    // A font's URL resolves against the program's public root as a glTF's
+    // does: the options carry it.
     const textRecords = {
         assetRegistry,
         assetPayloads,
         sceneManifest,
-        options: { fileName },
+        options: { ...options, fileName },
     };
     const gltf: GltfContainerContext = {
         assetRegistry,
@@ -2229,7 +2232,10 @@ function reachOnce(
             const known = generationValue(value);
             if (typeof known === "number" && Number.isFinite(known))
                 return { cpp: floatLiteral(known), value: known };
-            if (known !== UNKNOWN_AT_GENERATION || !holdsOnly(value.type, ["number"]))
+            if (
+                known !== UNKNOWN_AT_GENERATION ||
+                !holdsOnly(value.type, ["number"])
+            )
                 return refuse(
                     value.node,
                     `createPbrMaterial's ${name} is a finite number here.`,
@@ -3944,6 +3950,11 @@ function reachOnce(
                 );
                 return undefined;
             }
+            // A text update lays the text out at run time: every text
+            // data is live, as the entry compiler makes it.
+            case "updateDefaultTextData":
+                promoteLiveTextData(textRecords);
+                return undefined;
             case "createTextRenderable":
                 preparedCalls.set(call, (_engine, operands) => {
                     const at = spelledOperand(call, name, operands);
@@ -4358,7 +4369,10 @@ function reachOnce(
                     );
                 if (name !== "addClusteredLightContainer") {
                     if (container.state.frozen)
-                        return refuse(call.node, CLUSTERED_LIGHTS.frozenRefusal);
+                        return refuse(
+                            call.node,
+                            CLUSTERED_LIGHTS.frozenRefusal,
+                        );
                     if (name === "createClusteredSpotLight")
                         container.state.hasSpots = true;
                     return undefined;
@@ -4369,9 +4383,15 @@ function reachOnce(
                         "addClusteredLightContainer out of run order is not reached yet: it bakes the layout the lights created before it decide.",
                     );
                 if (container.state.frozen)
-                    return refuse(call.node, CLUSTERED_LIGHTS.secondSceneRefusal);
+                    return refuse(
+                        call.node,
+                        CLUSTERED_LIGHTS.secondSceneRefusal,
+                    );
                 container.state.frozen = true;
-                sceneManifest.reachClusteredContainer(container.state, call.node);
+                sceneManifest.reachClusteredContainer(
+                    container.state,
+                    call.node,
+                );
                 return undefined;
             }
             // A polyhedron's table row by the type generation knows, its

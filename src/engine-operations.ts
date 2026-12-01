@@ -1757,7 +1757,10 @@ export const CLUSTERED_LIGHTS = {
     optionsCpp: (
         name: string,
         what: string,
-        spell: (field: { readonly name: string; readonly kind: "number" | "vec3" }) => string | undefined,
+        spell: (field: {
+            readonly name: string;
+            readonly kind: "number" | "vec3";
+        }) => string | undefined,
         fail: (message: string) => never,
     ): string => {
         const named = CLUSTERED_LIGHTS.fields(name).flatMap((field) => {
@@ -1792,7 +1795,8 @@ function clusteredOptionsFromBag(
     bag: SpelledField,
 ): string {
     const fields = CLUSTERED_LIGHTS.fields(name).map((field) => field.name);
-    for (const each of bag.names ?? bag.fail("its options are an object literal here."))
+    for (const each of bag.names ??
+        bag.fail("its options are an object literal here."))
         if (!fields.includes(each))
             bag.fail(CLUSTERED_LIGHTS.onlyRefusal(what, fields));
     return CLUSTERED_LIGHTS.optionsCpp(
@@ -1802,13 +1806,20 @@ function clusteredOptionsFromBag(
             const value = bag.field?.(field.name);
             if (!value) return undefined;
             if (field.kind === "number")
-                return value.number?.() ?? value.fail(`its ${field.name} is a number here.`);
+                return (
+                    value.number?.() ??
+                    value.fail(`its ${field.name} is a number here.`)
+                );
             const lanes =
-                value.elements?.().map(
-                    (lane) =>
-                        lane.number?.() ??
-                        lane.fail(`its ${field.name} lanes are numbers here.`),
-                ) ??
+                value
+                    .elements?.()
+                    .map(
+                        (lane) =>
+                            lane.number?.() ??
+                            lane.fail(
+                                `its ${field.name} lanes are numbers here.`,
+                            ),
+                    ) ??
                 value.lanes?.(3) ??
                 value.fail(`its ${field.name} is a three-number tuple here.`);
             if (lanes.length !== 3)
@@ -4126,7 +4137,10 @@ export function nullablePhysicsFieldCpp(
     what: string,
 ): string {
     if (!field || shape === "number")
-        return nullablePhysicsLaneCpp(shape, field && spelledNumber(field, what));
+        return nullablePhysicsLaneCpp(
+            shape,
+            field && spelledNumber(field, what),
+        );
     // An object literal's lanes, else those of an object the run holds.
     const components = ["x", "y", "z"].map((lane) => field.field?.(lane));
     const lanes = components.every((component) => component !== undefined)
@@ -5618,7 +5632,8 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("scene")],
         required: 1,
-        spell: (_engine, [scene]) => SCENE_REGISTRATION.unregisterCpp(scene ?? ""),
+        spell: (_engine, [scene]) =>
+            SCENE_REGISTRATION.unregisterCpp(scene ?? ""),
         synchronous: true,
     },
     rebuildSceneRenderables: {
@@ -5862,7 +5877,11 @@ export const ENGINE_OPERATIONS = operations({
                 spell: (overrides) => {
                     const known: readonly string[] =
                         PHYSICS_MASS_PROPERTIES.options.map(([name]) => name);
-                    if ((overrides.names ?? []).some((name) => !known.includes(name)))
+                    if (
+                        (overrides.names ?? []).some(
+                            (name) => !known.includes(name),
+                        )
+                    )
                         return overrides.fail(PHYSICS_MASS_PROPERTIES.refusal);
                     return PHYSICS_MASS_PROPERTIES.cpp(
                         PHYSICS_MASS_PROPERTIES.options.map(([name, shape]) =>
@@ -7156,6 +7175,40 @@ export const ENGINE_OPERATIONS = operations({
                 `bbl::pick_sprite_2d(${engine}, ${layers}, ${x}, ${y})`,
             ),
         value: true,
+        synchronous: true,
+    },
+    /**
+     * The canvas press bridge and the picker a pointer-receiving graph
+     * takes (`scene-flow-graph-pointer.ts`); awaited upstream, its value
+     * void.
+     */
+    enableFlowGraphPointerPicking: {
+        features: ["flow-graph:interactivity", "picking:gpu"],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) =>
+            `bbl::enable_flow_graph_pointer_picking(${scene})`,
+        synchronous: true,
+    },
+    /**
+     * A text data's new text, laid out at run time: the engine reach makes
+     * every text data live (`promoteLiveTextData`). Its colour form is
+     * not spelled yet.
+     */
+    updateDefaultTextData: {
+        features: ["text:layout"],
+        parameters: [
+            handle("text-data"),
+            {
+                kind: "bag",
+                spell: (text) =>
+                    text.text?.() ??
+                    text.fail("updateDefaultTextData's text is a string here."),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [data, text]) =>
+            `bbl::update_default_text_data(${data}, ${text})`,
         synchronous: true,
     },
     /** A plain value: null, or the hit's record (`BILLBOARD_SPRITE_HIT`). */

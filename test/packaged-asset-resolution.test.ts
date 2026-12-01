@@ -46,6 +46,23 @@ test("pinned public directories precede same-named source directories without be
         assert.equal(pinnedLabPublicAsset(resolve("."), path), undefined);
 });
 
+test("a pinned public file the committed public directory lacks resolves as without the directory", () => {
+    const font = "/fonts/Inter.ttf";
+    const options = {
+        publicUrl: pinnedLabPublicUrl(),
+        publicDir: resolve("corpus/babylon-lite/lab/public"),
+    };
+    assert.equal(
+        resolveBundledAsset(font, entry, options),
+        resolveBundledAsset(font, entry, { publicUrl: pinnedLabPublicUrl() }),
+    );
+    // One the directory holds stays its own.
+    assert.equal(
+        resolveBundledAsset("/loader.js", entry, options),
+        resolve("corpus/babylon-lite/lab/public/loader.js"),
+    );
+});
+
 for (const publicDir of [undefined, publicDirectory]) {
     test(`pinned audio startup packages readable sounds with ${publicDir ? "publicDir" : "publicUrl"}`, () => {
         // Compile only the pin's audio startup, retaining its callback-produced

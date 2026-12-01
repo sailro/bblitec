@@ -176,7 +176,11 @@ export function compileSceneIntrinsic(
             if (resource.kind === "light") {
                 context.sceneManifest.removeSceneLight(scene, resource);
             }
-            if ((SCENE_REMOVAL.nodeKinds as readonly string[]).includes(resource.kind))
+            if (
+                (SCENE_REMOVAL.nodeKinds as readonly string[]).includes(
+                    resource.kind,
+                )
+            )
                 context.reachFeature(SCENE_REMOVAL.nodeFeature, call);
             context.reachFeature(SCENE_REMOVAL.feature, call);
             return {
@@ -457,11 +461,12 @@ export function compileSceneIntrinsic(
             context.expectArgumentCount(call, 1, 1);
             const scene = context.compileValue(argumentAt(call, 0));
             context.expectKind(scene, "scene", argumentAt(call, 0));
-            context.reachFeature("flow-graph:interactivity", call);
-            context.reachFeature("picking:gpu", call);
+            const operation = ENGINE_OPERATIONS.enableFlowGraphPointerPicking;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp: `bbl::enable_flow_graph_pointer_picking(${scene.cpp})`,
+                cpp: operation.spell(scene.cpp, [scene.cpp]),
                 ...(scene.engineCpp ? { engineCpp: scene.engineCpp } : {}),
             };
         }
