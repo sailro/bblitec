@@ -5,7 +5,11 @@
  * refused at its call.
  */
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
-import type { GenerationValue } from "./engine.js";
+import {
+    type GenerationValue,
+    recordMember,
+    UNKNOWN_AT_GENERATION,
+} from "./engine.js";
 import type { IrExpression, IrFunction } from "./model.js";
 import { walkFunction } from "./walk.js";
 import {
@@ -1017,7 +1021,8 @@ export function servedEventMethodCalls(
  * `element.addEventListener(type, listener)` and `removeEventListener` on a
  * retained element, through the entry compiler's DOM listener families
  * (`dom-listeners.ts`): a type an element's family dispatches, generation
- * knowing it, no options, and a program function, its identity the
+ * knowing it, options it knows (`knownListenerOptions`), and a program
+ * function, its identity the
  * function's (one the call creates, or one a local holds). An added one
  * declares no parameter: the event it is called with is not passed to it.
  */
@@ -1025,7 +1030,12 @@ function domListenerRows(): [string, Speller][] {
     const listen =
         (removing: boolean): Speller =>
         (call, spelling) => {
-            const [type, listener] = plainArguments(call, spelling, 2, 2);
+            const [type, listener, options] = plainArguments(
+                call,
+                spelling,
+                2,
+                3,
+            );
             const known = type?.constant?.value;
             const name =
                 typeof known === "string"
@@ -1074,13 +1084,14 @@ function domListenerRows(): [string, Speller][] {
                 );
             const prefix = `${engine}, bbl::DomEventTarget::node(element.value), ${cppStringLiteral(name)}`;
             const identity = "bbl::ir::listener_identity(listener)";
+            const flags = knownListenerOptions(
+                options,
+                `bbl::dom_listener_passive_default(${prefix})`,
+                (message) => spelling.refuse(message),
+            );
             const change = removing
-                ? domListenerOffCpp(family, prefix, identity, "false")
-                : domListenerOnCpp(family, prefix, identity, callback, {
-                      capture: "false",
-                      once: "false",
-                      passive: `bbl::dom_listener_passive_default(${prefix})`,
-                  });
+                ? domListenerOffCpp(family, prefix, identity, flags.capture)
+                : domListenerOnCpp(family, prefix, identity, callback, flags);
             // The element and the listener evaluate once, in order.
             return {
                 cpp: `[&](const bbl::UiElementHandle element, const bbl::ir::Value listener) { static_cast<void>(${change}); }(${element}, ${spelling.convert(listener!, "value")})`,
@@ -1115,6 +1126,42 @@ function domListenerRows(): [string, Speller][] {
             method(name),
         ]),
     ];
+}
+
+/**
+ * A listener's options as the DOM flattens them (`listenerOptions`), known
+ * at generation: absent; a boolean, its capture; or an options literal, its
+ * capture, once and passive (each a boolean or undefined), passive
+ * undefined taking `passiveDefault`. A removal reads its capture alone. A
+ * signal is never known at generation: options carrying one refuse.
+ */
+function knownListenerOptions(
+    options: IntrinsicOperand | undefined,
+    passiveDefault: string,
+    refuse: (message: string) => never,
+): { capture: string; once: string; passive: string } {
+    const flags = { capture: "false", once: "false", passive: passiveDefault };
+    if (!options) return flags;
+    const constant = options.constant?.value;
+    if (typeof constant === "boolean")
+        return { ...flags, capture: String(constant) };
+    const known = options.known;
+    if (known === undefined || Array.isArray(known))
+        refuse(
+            "A DOM listener's options other than a boolean or an options literal generation knows are not spelled yet.",
+        );
+    // A member the literal lacks reads undefined.
+    const member = (name: string): GenerationValue => {
+        const value = recordMember(known, name);
+        return value === UNKNOWN_AT_GENERATION ? undefined : value;
+    };
+    for (const flag of ["capture", "once", "passive"] as const) {
+        const value = member(flag);
+        if (typeof value === "boolean") flags[flag] = String(value);
+        else if (value !== undefined)
+            refuse(`A DOM listener's ${flag} option is a boolean.`);
+    }
+    return flags;
 }
 
 /**

@@ -437,6 +437,49 @@ document.body.append(button);
         named.cpp,
         /bbl::off_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", bbl::ir::listener_identity\(listener\), false\)/,
     );
+    // Options generation knows: a boolean, its capture; a literal, its flags.
+    const optioned = compileIrSource(
+        page("").replace(
+            'button.addEventListener("click", () => {\n    button.textContent = "pressed";\n});',
+            'const press = (): void => {\n    button.textContent = "pressed";\n};\nbutton.addEventListener("wheel", press, { passive: true, once: true });\nbutton.addEventListener("click", press, true);\nbutton.removeEventListener("click", press, { capture: true });',
+        ),
+        { fileName: "dom-sheet-options.ts" },
+    );
+    assert.match(
+        optioned.cpp,
+        /bbl::on_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "wheel", bbl::ir::listener_identity\(listener\), bbl::ir::event_listener<.+?>\(listener\), false, true, true\)/,
+    );
+    assert.match(
+        optioned.cpp,
+        /"click", bbl::ir::listener_identity\(listener\), bbl::ir::event_listener<.+?>\(listener\), true, false, bbl::dom_listener_passive_default\(/,
+    );
+    assert.match(
+        optioned.cpp,
+        /bbl::off_dom_pointer\([^;]+"click", bbl::ir::listener_identity\(listener\), true\)/,
+    );
+    for (const [options, message] of [
+        [
+            "{ passive: Math.random() > 0.5 }",
+            "A DOM listener's options other than a boolean or an options literal generation knows are not spelled yet.",
+        ],
+        [
+            "{ once: 1 as unknown as boolean }",
+            "A DOM listener's once option is a boolean.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(
+                    page("").replace(
+                        'button.textContent = "pressed";\n});',
+                        `button.textContent = "pressed";\n}, ${options});`,
+                    ),
+                    { fileName: "dom-sheet-options.ts" },
+                ),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.endsWith(message),
+            options,
+        );
 });
 
 test("refuses the element writes the entry compiler lowers by what it knows of the element", () => {
