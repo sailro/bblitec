@@ -211,7 +211,7 @@ function lowerIr(
     return {
         ir,
         facts,
-        storage: analyzeStorage(ir, checker),
+        storage: analyzeStorage(ir, checker, facts.engine || facts.realm),
         parts: {
             features: reach.features,
             featureSites: reach.featureSites,
