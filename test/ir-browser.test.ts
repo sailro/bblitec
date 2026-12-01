@@ -249,10 +249,6 @@ test("refuses the element writes the entry compiler lowers by what it knows of t
             "A created <style> element held other than in a local from its creation is not reached yet.",
         ],
         [
-            'document.createElement("div").textContent = null;',
-            "A store of a value not held as a string, which may be null or undefined, to the DOM property textContent is not spelled yet.",
-        ],
-        [
             'const link = document.createElement("a");\n    link.href = "/next";',
             "A store to the DOM property href of an element is not spelled yet.",
         ],
@@ -287,10 +283,21 @@ test("stores a value's ToString to an element's DOMString property", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const label = document.createElement("span");
     const parts: (string | number)[] = ["a", 2];
-    label.textContent = parts[1]!;`),
+    label.className = parts[1]!;`),
         { fileName: "dom-tostring.ts" },
     );
     assert.match(cpp, /bbl::ir::to_string\(/);
+});
+
+test("stores null and undefined to textContent, a nullable DOMString, as empty text", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const label = document.createElement("span");
+    const parts: (string | null)[] = ["a", null];
+    label.textContent = parts[1]!;
+    label.textContent = null;`),
+        { fileName: "dom-nullable-text.ts" },
+    );
+    assert.match(cpp, /bbl::ui_set_text\([^;]*bbl::ir::nullable_dom_string\(/);
 });
 
 test("writes an element's style as the entry compiler's style rules write it", () => {

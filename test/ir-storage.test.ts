@@ -214,6 +214,7 @@ test("layouts flow through parameters, fields, array elements and callbacks", ()
         {
             entry,
             modules: [],
+            startup: [],
             functions: [entry, reader, mapper],
             classes: [],
             layouts: [layoutA, layoutB, layoutHolder],

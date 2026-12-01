@@ -5,6 +5,14 @@
  * refused at its call.
  */
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
+import type { GenerationValue } from "./engine.js";
+import {
+    createMutationObserverCpp,
+    MUTATION_OBSERVER_REFUSALS,
+    mutationDisconnectCpp,
+    mutationObservation,
+    mutationObserveCpp,
+} from "../mutation-observer-shapes.js";
 import {
     EPOCH_MILLISECONDS_CPP,
     PERFORMANCE_MILLISECONDS_CPP,
@@ -34,6 +42,9 @@ import {
     uiDocumentRootCpp,
     uiElementTagRefusal,
     uiFindElementByIdCpp,
+    uiFirstChildNodeCpp,
+    uiInsertChildCpp,
+    uiInsertTextCpp,
     uiMatchesElementCpp,
     uiQueryElementCpp,
     uiQueryElementsCpp,
@@ -42,6 +53,10 @@ import {
     uiSetAttributeCpp,
 } from "../compiler/ui-operations.js";
 import { uiQuerySelectorList, uiSelectorListCpp } from "../ui-selector.js";
+import {
+    uiQueryMarkupCpp,
+    type UiMarkupElement,
+} from "../compiler/ui-static-markup.js";
 import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
 import { regexpConstruction } from "../compiler/regexp-unicode.js";
 import {
@@ -84,6 +99,8 @@ export interface IntrinsicOperand {
     readonly constant: { readonly value: IntrinsicConstant } | undefined;
     /** Its function's parameter count where it is a closure the call creates. */
     readonly closureParameters?: number;
+    /** Its whole value where it is an object or array generation knows (an options literal). */
+    readonly known?: GenerationValue;
 }
 
 export interface IntrinsicCall {
@@ -109,6 +126,10 @@ export interface IntrinsicSpelling {
     styleAttribute(): string | undefined;
     /** The C++ naming the program's engine where the call is, or undefined in a program without one. */
     engine(): string | undefined;
+    /** Whether the program runs as a window application (an application realm). */
+    realm(): boolean;
+    /** The elements of known markup the call finds, where it is a query the reach resolved. */
+    markupQuery(): readonly UiMarkupElement[] | undefined;
 }
 
 /** An intrinsic's C++ and how its result is held. */
@@ -474,9 +495,32 @@ function uiRows(): [string, Speller][] {
             ? spelling.refuse(list.refusal)
             : uiSelectorListCpp(list, cppStringLiteral);
     };
-    /** The first element a query matches under `root` (the document's `{}`), or null, held boxed. */
+    /** An element of the receiver's known markup (`uiQueryMarkupCpp`). */
+    const markupElement = (
+        call: IntrinsicCall,
+        spelling: IntrinsicSpelling,
+        node: UiMarkupElement,
+    ): string =>
+        uiQueryMarkupCpp(
+            engine(spelling),
+            element(call.receiver, spelling, "A query's element"),
+            node,
+            cppStringLiteral,
+        );
+    /** The first element a query matches under `root` (the document's `{}`), or null, held boxed; in the receiver's known markup, its element. */
     const query =
         (root: "document" | "receiver", closest = false): Speller =>
+        (call, spelling) => {
+            const [found] = spelling.markupQuery() ?? [];
+            return found
+                ? {
+                      cpp: markupElement(call, spelling, found),
+                      held: "handle:ui-element",
+                  }
+                : unmarkedQuery(root, closest)(call, spelling);
+        };
+    const unmarkedQuery =
+        (root: "document" | "receiver", closest: boolean): Speller =>
         (call, spelling) => ({
             cpp: `bbl::ir::nullable_engine(${uiQueryElementCpp(
                 engine(spelling),
@@ -488,8 +532,19 @@ function uiRows(): [string, Speller][] {
             )})`,
             held: "value",
         });
-    /** Every element a query matches under `root`, as an array of them boxed. */
+    /** Every element a query matches under `root`, as an array of them boxed; in the receiver's known markup, its elements. */
     const queryAll =
+        (root: "document" | "receiver"): Speller =>
+        (call, spelling) => {
+            const found = spelling.markupQuery();
+            return found
+                ? {
+                      cpp: `bbl::ir::engine_array(bbl::js::Array<bbl::UiElementHandle>{${found.map((node) => markupElement(call, spelling, node)).join(", ")}})`,
+                      held: "value",
+                  }
+                : unmarkedQueryAll(root)(call, spelling);
+        };
+    const unmarkedQueryAll =
         (root: "document" | "receiver"): Speller =>
         (call, spelling) => ({
             cpp: `bbl::ir::engine_array(${uiQueryElementsCpp(
@@ -606,6 +661,54 @@ function uiRows(): [string, Speller][] {
                 // The parent once, then its new nodes in order.
                 return {
                     cpp: `[&](const bbl::UiElementHandle parent) { ${nodes.map((node) => `static_cast<void>(${node});`).join(" ")} }(${parent})`,
+                    held: "void",
+                };
+            },
+        ],
+        [
+            "ParentNode.prototype.prepend",
+            (call, spelling) => {
+                if (call.arguments.some((argument) => argument.spread))
+                    spelling.refuse(
+                        "Prepend requires individual nodes or text; spread lists are supported by append and replaceChildren.",
+                    );
+                const parent = element(
+                    call.receiver,
+                    spelling,
+                    "prepend's parent",
+                );
+                const native = engine(spelling);
+                // Each node once, in order, then each before the child that
+                // was first among the others.
+                const nodes = plainArguments(
+                    call,
+                    spelling,
+                    0,
+                    Number.POSITIVE_INFINITY,
+                ).map((node, index) =>
+                    node.held === "string"
+                        ? {
+                              text: true,
+                              name: `text_${index}`,
+                              cpp: `const std::string text_${index} = ${node.cpp};`,
+                          }
+                        : {
+                              text: false,
+                              name: `node_${index}`,
+                              cpp: `const bbl::UiElementHandle node_${index} = ${element(node, spelling, "A prepended node")};`,
+                          },
+                );
+                const reference = uiFirstChildNodeCpp(
+                    native,
+                    "parent",
+                    nodes.flatMap((node) => (node.text ? [] : [node.name])),
+                );
+                const inserted = nodes.map(
+                    (node) =>
+                        `static_cast<void>(${(node.text ? uiInsertTextCpp : uiInsertChildCpp)(native, "parent", node.name, "reference")});`,
+                );
+                return {
+                    cpp: `[&](const bbl::UiElementHandle parent) { ${nodes.map((node) => node.cpp).join(" ")} const auto reference = ${reference}; ${inserted.join(" ")} }(${parent})`,
                     held: "void",
                 };
             },
@@ -844,6 +947,188 @@ function domListenerRows(): [string, Speller][] {
     return [["EventTarget.prototype.addEventListener", add]];
 }
 
+/**
+ * `window.addEventListener(type, listener)` in an application realm: the
+ * window's error and rejection reports (`window_on_application_error`) and
+ * its custom events (`on_dom_custom`), each listener a function the call
+ * creates, called with its event as a record (`application_error_value`,
+ * `custom_event_value`), as the entry compiler's window listeners read it.
+ */
+function windowListenerRows(): [string, Speller][] {
+    const add: Speller = (call, spelling) => {
+        if (
+            call.arguments.length !== 2 ||
+            call.arguments.some((argument) => argument.spread)
+        )
+            spelling.refuse(
+                "A window listener with options is not spelled yet.",
+            );
+        const [type, listener] = call.arguments as [
+            IntrinsicOperand,
+            IntrinsicOperand,
+        ];
+        const known = type.constant?.value;
+        const name =
+            typeof known === "string"
+                ? known
+                : spelling.refuse(
+                      "A window listener's type is a string generation knows.",
+                  );
+        if (!spelling.realm())
+            spelling.refuse(
+                "A window listener outside an application realm is not spelled yet.",
+            );
+        if (
+            listener.closureParameters === undefined ||
+            listener.closureParameters > 1
+        )
+            spelling.refuse(
+                "A window listener other than a function the call creates, declaring at most its event, is not spelled yet.",
+            );
+        const engine =
+            spelling.engine() ??
+            spelling.refuse(
+                "A DOM operation in a program without its engine is not spelled yet.",
+            );
+        const identity = "bbl::ir::listener_identity(listener)";
+        let addition: string;
+        if (name === "error" || name === "unhandledrejection") {
+            const rejection = name === "unhandledrejection";
+            addition = `bbl::pal::window_on_application_error(${rejection}, ${identity}, bbl::ir::application_error_listener<bbl::pal::ApplicationErrorEvent>(listener, ${rejection}), false)`;
+        } else if (domListenerFamily(name) === "custom") {
+            const prefix = `${engine}, bbl::DomEventTarget::window(), ${cppStringLiteral(name)}`;
+            addition = domListenerOnCpp(
+                "custom",
+                prefix,
+                identity,
+                "bbl::ir::custom_event_listener<bbl::PlatformCustomEvent>(listener)",
+                {
+                    capture: "false",
+                    once: "false",
+                    passive: `bbl::dom_listener_passive_default(${prefix})`,
+                },
+            );
+        } else
+            return spelling.refuse(
+                `A window listener for '${name}' is not spelled yet.`,
+            );
+        return {
+            cpp: `[&](const bbl::ir::Value listener) { static_cast<void>(${addition}); }(${spelling.convert(listener, "value")})`,
+            held: "void",
+        };
+    };
+    return [["addEventListener", add]];
+}
+
+/**
+ * The Window realm's platform objects (`mutation-observer-shapes.ts`): an
+ * observer of attribute changes, its callback called with no argument.
+ */
+function windowObjectRows(): [string, Speller][] {
+    const observer = (
+        call: IntrinsicCall,
+        spelling: IntrinsicSpelling,
+    ): string =>
+        call.receiver?.held === "handle:worker-mutation-observer" ||
+        call.receiver?.held === "value"
+            ? spelling.convert(call.receiver, "handle:worker-mutation-observer")
+            : spelling.refuse(
+                  "A MutationObserver the IR does not hold as its handle is not spelled yet.",
+              );
+    return [
+        [
+            "MutationObserver",
+            (call, spelling) => {
+                if (!spelling.realm())
+                    spelling.refuse(
+                        "A MutationObserver outside an application realm is not spelled yet.",
+                    );
+                const [callback] = call.arguments;
+                if (
+                    !call.construct ||
+                    call.arguments.length !== 1 ||
+                    callback!.spread
+                )
+                    spelling.refuse(MUTATION_OBSERVER_REFUSALS.callback);
+                if (callback!.closureParameters !== 0)
+                    spelling.refuse(
+                        "A MutationObserver callback other than a function the call creates, declaring no parameter, is not spelled yet.",
+                    );
+                return {
+                    cpp: createMutationObserverCpp(
+                        `bbl::ir::void_callback(${spelling.convert(callback!, "value")})`,
+                    ),
+                    held: "handle:worker-mutation-observer",
+                };
+            },
+        ],
+        [
+            "MutationObserver.prototype.observe",
+            (call, spelling) => {
+                if (
+                    call.arguments.length !== 2 ||
+                    call.arguments.some((argument) => argument.spread)
+                )
+                    spelling.refuse(MUTATION_OBSERVER_REFUSALS.method);
+                const [element, options] = call.arguments as [
+                    IntrinsicOperand,
+                    IntrinsicOperand,
+                ];
+                const known = options.known;
+                if (
+                    known === undefined ||
+                    known === null ||
+                    typeof known !== "object" ||
+                    Array.isArray(known)
+                )
+                    return spelling.refuse(MUTATION_OBSERVER_REFUSALS.literal);
+                const observation = mutationObservation(
+                    Object.entries(known).map(([name, value]) => ({
+                        name,
+                        value:
+                            typeof value === "boolean"
+                                ? value
+                                : Array.isArray(value)
+                                  ? value.map((item) =>
+                                        typeof item === "string"
+                                            ? item
+                                            : undefined,
+                                    )
+                                  : undefined,
+                    })),
+                );
+                if ("refusal" in observation)
+                    return spelling.refuse(observation.refusal);
+                return {
+                    cpp: mutationObserveCpp(
+                        observer(call, spelling),
+                        element.held === "handle:ui-element" ||
+                            element.held === "value"
+                            ? spelling.convert(element, "handle:ui-element")
+                            : spelling.refuse(
+                                  MUTATION_OBSERVER_REFUSALS.element,
+                              ),
+                        observation,
+                        cppStringLiteral,
+                    ),
+                    held: "void",
+                };
+            },
+        ],
+        [
+            "MutationObserver.prototype.disconnect",
+            (call, spelling) => {
+                if (call.arguments.length !== 0)
+                    spelling.refuse(MUTATION_OBSERVER_REFUSALS.method);
+                return {
+                    cpp: mutationDisconnectCpp(observer(call, spelling)),
+                    held: "void",
+                };
+            },
+        ],
+    ];
+}
+
 /** The features an intrinsic's native operations need, reached where it is called. */
 export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
     new Map([
@@ -853,6 +1138,15 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
         ...domListenerRows().map(([name]): [string, readonly Feature[]] => [
             name,
             ["ui:rml", "input:dom"],
+        ]),
+        ...windowObjectRows().map(([name]): [string, readonly Feature[]] => [
+            name,
+            ["platform:window", "ui:rml"],
+        ]),
+        // A custom event's detail is JSON (the custom family's feature).
+        ...windowListenerRows().map(([name]): [string, readonly Feature[]] => [
+            name,
+            ["platform:window", "ui:rml", "input:dom", "data:json"],
         ]),
     ]);
 
@@ -1969,6 +2263,8 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...promiseRows(),
     ...uiRows(),
     ...domListenerRows(),
+    ...windowObjectRows(),
+    ...windowListenerRows(),
     ...collectionRows(),
     ...regexpRows(),
     ...dateRows(),

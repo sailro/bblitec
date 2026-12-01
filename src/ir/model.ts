@@ -18,6 +18,12 @@ export interface IrProgram {
     /** The program modules the entry runs, in run order: their top levels lower into `entry`. */
     readonly modules: readonly ts.SourceFile[];
     /**
+     * The host page's classic startup scripts (`PageStartupScript`), in
+     * page order: each one's top level, as a function with no parameters
+     * the page runs at the script's parser position.
+     */
+    readonly startup: readonly IrFunction[];
+    /**
      * Every function and method the program defines, the entry included.
      * The engine stage removes those only a browser handler it erased
      * reached (`src/ir/engine.ts`).

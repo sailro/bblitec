@@ -6663,12 +6663,12 @@ main().catch(console.error);
 `,
         { fileName: "pixels-cache.ts" },
     );
-    assert.match(
-        cpp,
-        /bbl::create_texture_2d_from_pixels\([^;]*\w+_gray\(/,
-    );
+    assert.match(cpp, /bbl::create_texture_2d_from_pixels\([^;]*\w+_gray\(/);
     assert.ok(manifest.features.includes("texture:pixels"));
-    assert.equal(manifest.assets?.some((asset) => asset.kind === "pixels") ?? false, false);
+    assert.equal(
+        manifest.assets?.some((asset) => asset.kind === "pixels") ?? false,
+        false,
+    );
 });
 
 test("walks a for...of once per element where its body records per call", () => {
@@ -7618,6 +7618,11 @@ main().catch(console.error);
     assert.ok(created >= 0 && lookup > created, cpp);
     assert.match(cpp, /bbl::create_surface\([^,]+, /);
     assert.match(cpp, /bbl::create_scene_context\([^)]*surface/i);
+    // Its scene presents into it through its default render task.
+    assert.match(
+        cpp,
+        /bbl_ensure_default_render_task\(default_scene\); bbl::register_scene\(default_scene\); \}\(l\d+_sceneB\)/,
+    );
     // The surface's engine is the program's, as an engine handle is held.
     assert.match(
         cpp,
@@ -7626,24 +7631,137 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("renderer:surface"));
 });
 
-test("refuses a host page's startup scripts", () => {
-    const options = hostUiOptions({ elements: [] }, { fileName: "page.ts" });
+/** A page whose canvas precedes `start.js`, a classic script of `source`. */
+function startupPageOptions(source: string): ReturnType<typeof hostUiOptions> {
+    const options = hostUiOptions(
+        {
+            elements: [
+                { tag: "canvas", attributes: { id: "renderCanvas" } },
+                {
+                    tag: "script",
+                    startupScript: "start.js",
+                    attributes: { src: "/start.js" },
+                },
+            ],
+        },
+        { fileName: "page.ts" },
+    );
+    return {
+        ...options,
+        hostPage: {
+            ...options.hostPage!,
+            startup: [{ fileName: "start.js", source }],
+        },
+    };
+}
+
+const STARTUP_ENTRY = `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+
+test("runs a host page's startup script at its script element, in a window application", () => {
+    const { cpp, manifest } = compileIrSource(
+        STARTUP_ENTRY,
+        startupPageOptions(`(function () {
+  var style = document.createElement('style');
+  style.textContent = '#overlay { color: red; }';
+  document.head.appendChild(style);
+  var overlay = document.createElement('div');
+  overlay.innerHTML = '<div class="ring"></div><div class="text">Loading</div>';
+  document.body.prepend(overlay);
+  var canvas = document.getElementById('renderCanvas');
+  if (canvas) {
+    var observer = new MutationObserver(function () { if (canvas.dataset.ready === 'true') observer.disconnect(); });
+    observer.observe(canvas, { attributes: true, attributeFilter: ['data-ready'] });
+  }
+  function fail(msg) {
+    var text = overlay.querySelector('.text');
+    text.textContent = msg;
+    text.style.display = 'block';
+    overlay.querySelector('.ring').innerHTML = '<span>Error</span>';
+  }
+  window.addEventListener('scene-load-error', function (e) { fail(e.detail); });
+  window.addEventListener('error', function (e) { fail(e.message || 'An error occurred'); });
+  window.addEventListener('unhandledrejection', function (e) { fail(String(e.reason)); });
+})();
+`),
+    );
+    // The script runs where the page's parser meets it, on the window
+    // realm's loop, before the entry.
+    assert.match(cpp, /bbl::pal::run_window_application/);
+    assert.match(
+        cpp,
+        /dispatch_callback\(\[&\] \{\s*bbl_program::f\d+_startup\(\);\s*\}\);/,
+    );
+    // Its style sheet, held in a var bound where it is declared.
+    assert.match(cpp, /bbl::ui_add_id_style\([^;]*"overlay", "color:red;"/);
+    // Its markup, numbered for the queries that find it at generation.
+    assert.match(
+        cpp,
+        /bbl::ui_set_inner_rml\([^;]*"<div class=\\"ring\\" data-bbl-node=\\"0\\"><\/div><div class=\\"text\\" data-bbl-node=\\"1\\">Loading<\/div>"\)/,
+    );
+    assert.match(cpp, /bbl::ui_query_markup\([^;]*1u, "div"\)/);
+    assert.match(cpp, /bbl::ui_query_markup\([^;]*0u, "div"\)/);
+    assert.match(
+        cpp,
+        /bbl::ui_set_inner_rml\([^;]*"<span data-bbl-node=\\"0\\">Error<\/span>"\)/,
+    );
+    assert.match(cpp, /bbl::ui_set_text\([^;]*bbl::ir::nullable_dom_string\(/);
+    assert.match(cpp, /bbl::ui_set_style_property\([^;]*"display", /);
+    // Prepended before the body's first other child.
+    assert.match(cpp, /bbl::ui_first_child_node\([^;]*\{node_0\}\)/);
+    assert.match(cpp, /bbl::ui_insert_child\([^;]*node_0, reference\)/);
+    // The observer and the window's listeners.
+    assert.match(
+        cpp,
+        /bbl::pal::create_mutation_observer\(bbl::ir::void_callback\(/,
+    );
+    assert.match(
+        cpp,
+        /->observe\([^;]*std::vector<std::string>\{"data-ready"\}, false\)/,
+    );
+    assert.match(cpp, /->disconnect\(\)/);
+    assert.match(
+        cpp,
+        /bbl::on_dom_custom\([^;]*bbl::DomEventTarget::window\(\), "scene-load-error"/,
+    );
+    assert.match(cpp, /bbl::pal::window_on_application_error\(false, /);
+    assert.match(cpp, /bbl::pal::window_on_application_error\(true, /);
+    assert.ok(manifest.features.includes("platform:window"));
+});
+
+test("refuses a startup script's top-level declaration, a global of the window", () => {
     assert.throws(
         () =>
             compileIrSource(
-                `import { createEngine, startEngine } from "babylon-lite";
-const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
-await startEngine(engine);
-`,
-                {
-                    ...options,
-                    hostPage: {
-                        ...options.hostPage!,
-                        startup: [{ fileName: "start.js", source: "void 0;" }],
-                    },
-                },
+                STARTUP_ENTRY,
+                startupPageOptions("var shared = 1;\n"),
             ),
-        /A host page's loader module or startup scripts are not lowered by the IR pipeline yet\./,
+        /a page startup script's top-level statement other than an expression statement \(syntax VariableStatement\)/,
+    );
+});
+
+test("refuses an element query that markup may answer other than at generation", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                STARTUP_ENTRY,
+                startupPageOptions(`(function () {
+  var overlay = document.createElement('div');
+  overlay.innerHTML = '<div class="ring"></div>';
+  document.body.appendChild(overlay);
+  document.body.querySelector('.ring').remove();
+})();
+`),
+            ),
+        /An element query in a program storing innerHTML markup, other than of the local holding an element created with known markup, is not reached yet/,
     );
 });
 
@@ -8039,16 +8157,18 @@ if (Math.random() > 0.5) removeFromScene(scene, box);
     // In run order, a mesh whichever builder made it, which the reach
     // need not know: its type says it is one.
     const unknown = compileIrSource(
-        source("").replace(
-            "addToScene(scene, light);",
-            `addToScene(scene, light);
+        source("")
+            .replace(
+                "addToScene(scene, light);",
+                `addToScene(scene, light);
 const meshes: Mesh[] = [];
 meshes.push(Math.random() > 0.5 ? createBox(engine) : box);
 removeFromScene(scene, meshes[0]!);`,
-        ).replace(
-            'from "babylon-lite";',
-            'from "babylon-lite";\nimport type { Mesh } from "babylon-lite";',
-        ),
+            )
+            .replace(
+                'from "babylon-lite";',
+                'from "babylon-lite";\nimport type { Mesh } from "babylon-lite";',
+            ),
         { fileName: "remove-unknown-mesh.ts" },
     );
     assert.match(

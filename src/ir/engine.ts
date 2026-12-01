@@ -163,6 +163,10 @@ export function engineStage(
             reactionOrderIsUnobservable(order, call),
         );
     dropUncalledDeclarations(program);
+    // A page running startup scripts is a window application, as the entry
+    // compiler compiles it (`ApplicationRealmRequired`): its scripts and
+    // its entry share the window realm's loop, where its awaits wait.
+    const pageRealm = program.startup.length > 0;
     let engine = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
@@ -177,7 +181,7 @@ export function engineStage(
         return {
             engine,
             entryWrapper: undefined,
-            realm: holdsDocumentElement(program),
+            realm: pageRealm || holdsDocumentElement(program),
             settledAwaits: [],
             erasedBrowser: program.erasedBrowser,
             primaryCanvasIds: [],
@@ -195,12 +199,13 @@ export function engineStage(
     recordLocalInitializers(program);
     foldPackagedFetches(program);
     pruneSettledBranches(program);
-    const helpers = settleAwaitedHelpers(program, checker);
+    const helpers = pageRealm ? [] : settleAwaitedHelpers(program, checker);
     // A top-level await settles in the entry itself.
-    const topLevel = program.entry.async
-        ? (settleAwaits(program.entry, checker) ?? [])
-        : [];
-    const wrapper = settleEntryWrapper(program, checker);
+    const topLevel =
+        program.entry.async && !pageRealm
+            ? (settleAwaits(program.entry, checker) ?? [])
+            : [];
+    const wrapper = settleEntryWrapper(program, checker, !pageRealm);
     // A settled frame yield's promise is gone: its executor's functions too.
     for (const node of [...helpers, ...topLevel, ...(wrapper?.settled ?? [])]) {
         const promise = frameYields.get(node);
@@ -220,9 +225,9 @@ export function engineStage(
     flattenLiteralSpreads(program);
     splitCreationCases(program, checker);
     const generationOnly = nodeBlockLoaderFunctions(program);
-    const realm = program.functions.some(
-        (fn) => fn.async && !generationOnly.has(fn),
-    );
+    const realm =
+        pageRealm ||
+        program.functions.some((fn) => fn.async && !generationOnly.has(fn));
     const canvases = canvasLocals(program);
     const surfaces = realm
         ? new Set<IrLocal>()
@@ -243,7 +248,12 @@ export function engineStage(
     if (realm && !canvasReadyGate) {
         const kept = program.functions.find(
             (fn) => fn.async && !generationOnly.has(fn),
-        )!;
+        );
+        if (!kept)
+            refuse(
+                canvas.sourceFile,
+                "An engine program on a page running startup scripts, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
+            );
         refuse(
             unsettledAwait(kept, checker)?.node ?? kept.declaration,
             "An engine program kept asynchronous past an await the IR does not settle, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
@@ -2575,13 +2585,14 @@ function settleAwaits(
 
 /**
  * `main().catch(handler)`, `main();` or `void main();` at the top level,
- * made synchronous when its awaits all settle; as the entry compiler's
- * `entryReporterPromise`, the entry may be a helper called with arguments
- * (`runScene(options).catch(handler)`), none spread.
+ * made synchronous when `settle` and its awaits all settle; as the entry
+ * compiler's `entryReporterPromise`, the entry may be a helper called with
+ * arguments (`runScene(options).catch(handler)`), none spread.
  */
 function settleEntryWrapper(
     program: IrProgram,
     checker: ts.TypeChecker,
+    settle: boolean,
 ): { function: IrFunction; settled: readonly ts.Node[] } | undefined {
     // A top-level call, or the one call a top-level test of the page's
     // canvas guards (`if (canvas) void scene(canvas);`): the native window
@@ -2621,7 +2632,7 @@ function settleEntryWrapper(
             continue;
         // Every await must settle, or none is: the function stays async,
         // its call as written (a realm program).
-        const settled = settleAwaits(fn, checker);
+        const settled = settle ? settleAwaits(fn, checker) : undefined;
         if (!settled) return { function: fn, settled: [] };
         // Its call yields what its promise held (`Promise<void>` is `void`).
         const awaited = checker.getAwaitedType(fn.returnType);
@@ -2669,7 +2680,7 @@ function dropUnreachedFunctions(
     program: IrProgram,
     dropped: IrExpression | IrBlock,
 ): void {
-    const kept = reachedFunctions([program.entry]);
+    const kept = reachedFunctions(programRoots(program));
     const handlers: IrFunction[] = [];
     const walk = walker((expression) => {
         const target = referencedFunction(expression);
@@ -2681,6 +2692,11 @@ function dropUnreachedFunctions(
     program.functions = program.functions.filter(
         (fn) => kept.has(fn) || !gone.has(fn),
     );
+}
+
+/** The functions a run starts at: the entry, and the page's startup scripts. */
+export function programRoots(program: IrProgram): IrFunction[] {
+    return [program.entry, ...program.startup];
 }
 
 /** The function a call by name or a closure references, if it is one. */

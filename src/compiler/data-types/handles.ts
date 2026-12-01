@@ -195,6 +195,15 @@ export function belongsToEntryEngine(kind: HandleKind): boolean {
     );
 }
 
+/** The DOM library interfaces whose values are platform objects, each held as its handle. */
+export const DOM_PLATFORM_HANDLES: ReadonlyMap<string, HandleKind> = new Map([
+    ["OffscreenCanvas", "offscreen-canvas"],
+    ["MutationObserver", "worker-mutation-observer"],
+    ["MediaQueryList", "worker-media-query"],
+    ["MessagePort", "message-port"],
+    ["MessageChannel", "message-channel"],
+]);
+
 /**
  * Window platform objects (`MediaQueryList`, `MutationObserver`): each is
  * one shared runtime object the Window realm owns, so a nullable binding
