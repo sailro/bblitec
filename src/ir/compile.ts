@@ -219,7 +219,7 @@ function lowerIr(
     return {
         ir,
         facts,
-        storage: analyzeStorage(ir, checker),
+        storage: analyzeStorage(ir, checker, facts.engine || facts.realm),
         parts: {
             features: reach.features,
             featureSites: reach.featureSites,
@@ -494,6 +494,13 @@ function engineProgram(
                         : {}),
                 }),
                 meshProfileFallbackCpp(includes),
+                // The engine's reads of the scene nodes a container's
+                // entities lead to (`bbl::ir::asset_entities`).
+                ...([...lowered.storeSpellings.values()].some(
+                    (spelling) => spelling.kind === "asset-entities",
+                )
+                    ? ["#include <bblite/ir_engine.hpp>"]
+                    : []),
                 ...(lowered.facts.engine
                     ? [
                           "namespace bblscene {",

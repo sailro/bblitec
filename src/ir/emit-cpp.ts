@@ -18,6 +18,7 @@ import {
     windowViewportAxis,
 } from "../compiler/canvas.js";
 import {
+    engineObjectCppType,
     isEngineObjectKind,
     type EngineObjectKind,
 } from "../compiler/data-types/handles.js";
@@ -385,15 +386,6 @@ function condition(cpp: string): string {
     return cpp.slice(1, -1);
 }
 
-/** The smallest source node holding every operand: the operation they are operands of. */
-function commonAncestor(operands: readonly Operand[]): ts.Node {
-    const [first, ...rest] = operands.map((operand) => operand.node);
-    if (!first) throw new Error("An operation without operands.");
-    const holds = (node: ts.Node): boolean =>
-        rest.every((each) => node.pos <= each.pos && each.end <= node.end);
-    return ts.findAncestor(first, holds) ?? first.getSourceFile();
-}
-
 function indent(lines: readonly string[]): string[] {
     return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
 }
@@ -591,8 +583,8 @@ class ProgramEmitter {
             ...[...this.globals].flatMap((local) =>
                 this.lines(local, () => [
                     this.statics.has(local)
-                        ? `${this.storedType(this.storage.representation(local), local.declaration)} ${this.localName(local)}{};`
-                        : `bbl::ir::Binding<${this.storedType(this.storage.representation(local), local.declaration)}> ${this.localName(local)};`,
+                        ? `${this.storedType(this.storage.representation(local))} ${this.localName(local)}{};`
+                        : `bbl::ir::Binding<${this.storedType(this.storage.representation(local))}> ${this.localName(local)};`,
                 ]),
             ),
             ...(this.engineProgram?.facts.engineLocal
@@ -936,7 +928,8 @@ class ProgramEmitter {
                 (layout) =>
                     layout.fields.length !== first.fields.length ||
                     layout.fields.some(
-                        (field, index) => field.name !== first.fields[index]!.name,
+                        (field, index) =>
+                            field.name !== first.fields[index]!.name,
                     ),
             )
         )
@@ -1144,7 +1137,7 @@ class ProgramEmitter {
                 asOptionalHandle: (kind) => {
                     const spelled = spelledValue();
                     return spelled.held === "value"
-                        ? `bbl::ir::unbox_engine_or_none<${this.heldType(`handle:${kind}`, expression.node)}>(${spelled.cpp}, ${stringLiteral(engineObjectLabel(kind))})`
+                        ? `bbl::ir::unbox_engine_or_none<${this.heldType(`handle:${kind}`)}>(${spelled.cpp}, ${stringLiteral(engineObjectLabel(kind))})`
                         : this.convert(
                               spelled.cpp,
                               spelled.held,
@@ -1615,20 +1608,22 @@ class ProgramEmitter {
      * local, parameter or function holding it): an engine handle's is the
      * engine spelling's.
      */
-    private heldType(kind: Held, site: ts.Node): string {
+    private heldType(kind: Held): string {
         // The engine anywhere but the local its creation is declared in is a
         // `bbl::StoredEngine` (its handle type), which an operation dereferences.
+        // Its type names no engine: a program reaching no engine operation
+        // holds engine objects too (a typed list of them).
         const handle = handleOf(kind);
-        if (handle) return this.engine(site).handleType(handle);
+        if (handle) return engineObjectCppType(handle);
         return kind === "void"
             ? "void"
             : (unboxedTypes.get(kind) ?? "bbl::ir::Value");
     }
 
     /** The C++ type of a stored value (a local, a parameter): `void` stores as a `Value`. */
-    private storedType(representation: Representation, site: ts.Node): string {
+    private storedType(representation: Representation): string {
         const kind = held(representation);
-        return this.heldType(kind === "void" ? "value" : kind, site);
+        return this.heldType(kind === "void" ? "value" : kind);
     }
 
     /** `cpp`, held as `from`, as `to`: boxed or unboxed at the boundary; no implicit JavaScript conversion. */
@@ -1647,9 +1642,9 @@ class ProgramEmitter {
         const toHandle = handleOf(to);
         if (fromHandle || toHandle) {
             if (fromHandle && to === "value")
-                return `bbl::ir::box_engine<${this.heldType(from, node)}>(${cpp})`;
+                return `bbl::ir::box_engine<${this.heldType(from)}>(${cpp})`;
             if (toHandle && from === "value")
-                return `bbl::ir::unbox_engine<${this.heldType(to, node)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
+                return `bbl::ir::unbox_engine<${this.heldType(to)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
             return refuseEngine(
                 node,
                 `An engine object (${from}) is used as a ${to}.`,
@@ -1657,7 +1652,7 @@ class ProgramEmitter {
         }
         if (to === "value") return `bbl::ir::box(${cpp})`;
         if (from === "value")
-            return `bbl::ir::unbox<${this.heldType(to, node)}>(${cpp})`;
+            return `bbl::ir::unbox<${this.heldType(to)}>(${cpp})`;
         return refuse(
             node,
             `A ${from} is used as a ${to}; the IR states no conversion.`,
@@ -1940,10 +1935,7 @@ class ProgramEmitter {
     private parameterType(parameter: IrParameter): string {
         const type = parameter.rest
             ? "bbl::ir::Value"
-            : this.heldType(
-                  this.localHeld(parameter.local),
-                  parameter.local.declaration,
-              );
+            : this.heldType(this.localHeld(parameter.local));
         return parameter.initializer ? `std::optional<${type}>` : type;
     }
 
@@ -1955,7 +1947,7 @@ class ProgramEmitter {
     }
 
     private cellType(local: IrLocal): string {
-        return `bbl::js::Ref<bbl::ir::Binding<${this.heldType(this.localHeld(local), local.declaration)}>>`;
+        return `bbl::js::Ref<bbl::ir::Binding<${this.heldType(this.localHeld(local))}>>`;
     }
 
     /**
@@ -1980,7 +1972,7 @@ class ProgramEmitter {
     }
 
     private functionHead(fn: IrFunction): string {
-        return `${this.heldType(held(this.resultRepresentation(fn)), fn.declaration)} ${this.functionNames.get(fn)!}(${this.parameterList(fn)})`;
+        return `${this.heldType(held(this.resultRepresentation(fn)))} ${this.functionNames.get(fn)!}(${this.parameterList(fn)})`;
     }
 
     private scopeOf(fn: IrFunction, result: Held): Scope {
@@ -2011,7 +2003,7 @@ class ProgramEmitter {
             const kind = parameter.rest ? "value" : this.localHeld(local);
             const input = this.parameterName(parameter);
             const value = parameter.initializer
-                ? `${input}.has_value() ? std::move(*${input}) : ${this.heldType(kind, local.declaration)}(${this.expression(parameter.initializer, kind, scope)})`
+                ? `${input}.has_value() ? std::move(*${input}) : ${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`
                 : `std::move(${input})`;
             return [this.declaration(local, value)];
         });
@@ -2037,7 +2029,7 @@ class ProgramEmitter {
             this.engineDeclared = true;
             return `auto ${name} = ${value}; ${storedEngine} = bbl::StoredEngine(${name});`;
         }
-        const type = this.heldType(this.localHeld(local), local.declaration);
+        const type = this.heldType(this.localHeld(local));
         if (this.globals.has(local))
             return this.statics.has(local)
                 ? `${name} = ${value ?? `${type}{}`};`
@@ -2149,7 +2141,6 @@ class ProgramEmitter {
                     ? this.cellType(local)
                     : this.heldType(
                           parameter.rest ? "value" : this.localHeld(local),
-                          local.declaration,
                       );
                 return `[[maybe_unused]] ${type} ${this.localName(local)}`;
             }),
@@ -2343,7 +2334,7 @@ class ProgramEmitter {
                 // A captured local's cell is its block's (`block`).
                 if (this.celled(local))
                     return [
-                        `${this.localName(local)}->init(${value ?? `${this.heldType(this.localHeld(local), local.declaration)}{}`});`,
+                        `${this.localName(local)}->init(${value ?? `${this.heldType(this.localHeld(local))}{}`});`,
                     ];
                 return [
                     this.declaration(local, value),
@@ -2826,9 +2817,7 @@ class ProgramEmitter {
             `std::exception_ptr ${pending};`,
             ...(completes ? [`int ${frame.completion} = 0;`] : []),
             ...(frame.returns && kind !== "void"
-                ? [
-                      `std::optional<${this.heldType(kind, scope.function.declaration)}> ${frame.returned};`,
-                  ]
+                ? [`std::optional<${this.heldType(kind)}> ${frame.returned};`]
                 : []),
             "try {",
             ...indent(inner),
@@ -2981,7 +2970,7 @@ class ProgramEmitter {
         const combined = combine(names);
         return {
             cpp: this.immediate(
-                this.heldType(combined.held, commonAncestor(operands)),
+                this.heldType(combined.held),
                 `${declarations.join(" ")} return ${combined.cpp};`,
             ),
             held: combined.held,
@@ -3467,7 +3456,7 @@ class ProgramEmitter {
                 return {
                     prelude: [
                         `const bbl::ir::Value ${holder} = ${this.expression(target.object, "value", scope)};`,
-                        `const ${this.heldType(keyHeld, node)} ${key} = ${this.convert(index.cpp, index.held, keyHeld, node)};`,
+                        `const ${this.heldType(keyHeld)} ${key} = ${this.convert(index.cpp, index.held, keyHeld, node)};`,
                     ],
                     read: `bbl::ir::element(${holder}, ${key})`,
                     write: (value) =>
@@ -3479,14 +3468,9 @@ class ProgramEmitter {
     }
 
     /** A place's operands, then `body`, as a lambda returning `kind`. */
-    private placeLambda(
-        place: SpelledPlace,
-        kind: Held,
-        node: ts.Node,
-        body: string,
-    ): string {
+    private placeLambda(place: SpelledPlace, kind: Held, body: string): string {
         return this.immediate(
-            this.heldType(kind, node),
+            this.heldType(kind),
             [...place.prelude, body].join(" "),
         );
     }
@@ -3521,7 +3505,6 @@ class ProgramEmitter {
                 cpp: this.placeLambda(
                     place,
                     kind,
-                    node,
                     `auto ${stored} = ${value.cpp}; ${store({ cpp: stored, held: value.held })}`,
                 ),
                 held: kind,
@@ -3549,7 +3532,6 @@ class ProgramEmitter {
                 cpp: this.placeLambda(
                     place,
                     kind,
-                    node,
                     `${read} if (${keep}) return ${this.convert(old, place.held, kind, node)}; auto ${right} = ${value.cpp}; ${store({ cpp: right, held: value.held })}`,
                 ),
                 held: kind,
@@ -3567,7 +3549,6 @@ class ProgramEmitter {
             cpp: this.placeLambda(
                 place,
                 kind,
-                node,
                 `${read} auto ${combined} = ${result.cpp}; ${store({ cpp: combined, held: result.held })}`,
             ),
             held: kind,
@@ -3588,7 +3569,6 @@ class ProgramEmitter {
             cpp: this.placeLambda(
                 place,
                 kind,
-                node,
                 `const double ${old} = ${this.numeric({ cpp: place.read, held: place.held }, node)}; const double ${next} = ${old} ${step} 1.0; ${place.write(
                     this.convert(next, "number", place.held, node),
                 )} return ${this.convert(expression.prefix ? next : old, "number", kind, node)};`,
@@ -3904,7 +3884,7 @@ class ProgramEmitter {
                   : `!(${this.nullish(holder, "nullish")})`;
         return {
             cpp: this.immediate(
-                this.heldType(kind, node),
+                this.heldType(kind),
                 `auto ${name} = ${left.cpp}; if (${keep}) return ${this.convert(name, left.held, kind, node)}; return ${this.convert(right.cpp, right.held, kind, node)};`,
             ),
             held: kind,
@@ -4164,7 +4144,7 @@ class ProgramEmitter {
             const kind = this.localHeld(parameter.local);
             const value = `bbl::ir::argument(${values}, ${index})`;
             return parameter.initializer
-                ? `bbl::ir::present<${this.heldType(kind, parameter.local.declaration)}>(${value})`
+                ? `bbl::ir::present<${this.heldType(kind)}>(${value})`
                 : this.convert(
                       value,
                       "value",
@@ -4254,7 +4234,7 @@ class ProgramEmitter {
                 continue;
             }
             const kind = this.localHeld(parameter.local);
-            const type = this.heldType(kind, parameter.local.declaration);
+            const type = this.heldType(kind);
             const argument = args[next++];
             if (argument?.spread)
                 return refuse(
@@ -4421,7 +4401,7 @@ class ProgramEmitter {
                     ].join(", ")})`;
                     return {
                         cpp: this.immediate(
-                            this.heldType(result, node),
+                            this.heldType(result),
                             `bbl::js::Array<bbl::ir::Value> ${values} = ${array(operands.map((operand) => operand.cpp))}; ${result === "void" ? `${invoke};` : `return ${invoke};`}`,
                         ),
                         held: result,
@@ -4861,7 +4841,7 @@ class ProgramEmitter {
         const result = this.chainLink(value, kind, scope, statements);
         return {
             cpp: this.immediate(
-                this.heldType(kind, node),
+                this.heldType(kind),
                 `${statements.join(" ")} return ${this.convert(result.cpp, result.held, kind, node)};`,
             ),
             held: kind,

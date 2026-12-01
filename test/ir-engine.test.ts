@@ -9,6 +9,7 @@ import { CompileError } from "../src/compiler/compile-error.js";
 import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
+import { probeError, rightHandedProbes } from "./right-handed-process.js";
 import {
     engineCallName,
     engineStage,
@@ -1391,7 +1392,10 @@ main().catch(console.error);
             new RegExp(`bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`),
         );
     // A literal local stored whole to an engine property never read back.
-    assert.match(cpp, /\.clear_color = bbl::Color4\{0\.2f, 0\.3f, 0\.4f, 1\.0f\};/);
+    assert.match(
+        cpp,
+        /\.clear_color = bbl::Color4\{0\.2f, 0\.3f, 0\.4f, 1\.0f\};/,
+    );
     assert.throws(
         () => compile("{ r: 0.82, g: 0.8 }"),
         (error: unknown) =>
@@ -1487,7 +1491,9 @@ main().catch(console.error);
             ),
             publicUrl: pinnedLabPublicUrl(),
         });
-    const { cpp, manifest } = compile("{ halfHeight: HALF, left: -4, top: null }");
+    const { cpp, manifest } = compile(
+        "{ halfHeight: HALF, left: -4, top: null }",
+    );
     assert.match(
         cpp,
         /bbl::enable_orthographic_camera\(\w+, \w+, [^,]*HALF[^,]*, std::optional<double>\(+-4\.0\)+, std::nullopt, std::nullopt, std::nullopt\)/,
@@ -1528,7 +1534,10 @@ main().catch(console.error);
 `;
     const compile = (options: string) =>
         compileIrSource(source(options), {
-            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "dds.ts"),
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "dds.ts",
+            ),
             publicUrl: pinnedLabPublicUrl(),
         });
     const { cpp, manifest } = compile(
@@ -1567,7 +1576,10 @@ main().catch(console.error);
 `;
     const compile = (options: string) =>
         compileIrSource(source(options), {
-            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "hdr.ts"),
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "hdr.ts",
+            ),
             publicUrl: pinnedLabPublicUrl(),
         });
     const { cpp, manifest } = compile(
@@ -2720,7 +2732,7 @@ main().catch(console.error);
         readAssetBytes: document({}),
     });
     assert.ok(lowered.parts.features.has("loader:gltf"));
-    // A punctual light is an entity too, which the scene's lights count.
+    // A punctual light is an entity too: the list is not the root alone.
     assert.throws(
         () =>
             lowerIrSource(source, {
@@ -2729,7 +2741,7 @@ main().catch(console.error);
                     KHR_lights_punctual: { lights: [{ type: "point" }] },
                 }),
             }),
-        /records per call/,
+        /without punctual lights/,
     );
 });
 
@@ -2942,7 +2954,9 @@ main().catch(console.error);
 });
 
 test("attaches morph targets built from a sphere's data and drives their weights each frame", () => {
-    const source = (attach: string) => `import { addToScene, createArcRotateCamera, createEngine, createMorphTargets, createSceneContext, createSphere, createSphereData, createStandardMaterial, onBeforeRender, registerScene, setMorphTargetWeights, startEngine } from "babylon-lite";
+    const source = (
+        attach: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createMorphTargets, createSceneContext, createSphere, createSphereData, createStandardMaterial, onBeforeRender, registerScene, setMorphTargetWeights, startEngine } from "babylon-lite";
 import type { Mesh } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -2984,13 +2998,18 @@ main().catch(console.error);
     // another type, is still the engine's mesh.
     assert.match(cpp, /bbl::set_mesh_material\(/);
     assert.doesNotMatch(cpp, /bbl::ir::set\([^;]*"(?:morphTargets|material)"/);
-    assert.match(cpp, /bbl::set_morph_target_weights\(.*bbl::ir::typed_array<float>\(/);
+    assert.match(
+        cpp,
+        /bbl::set_morph_target_weights\(.*bbl::ir::typed_array<float>\(/,
+    );
     assert.ok(manifest.features.includes("mesh:morph-targets"));
     assert.ok(manifest.sceneMeshes?.some((mesh) => mesh.morphTargets));
     assert.throws(
         () =>
             compileIrSource(
-                source("setTimeout(() => { sphere.morphTargets = morph; }, 0);"),
+                source(
+                    "setTimeout(() => { sphere.morphTargets = morph; }, 0);",
+                ),
                 { fileName: "late-morph.ts" },
             ),
         /A mesh.s morphTargets attached out of run order/,
@@ -2998,7 +3017,9 @@ main().catch(console.error);
 });
 
 test("parents meshes in chains over a run-time list, and refuses a parent of another kind", () => {
-    const source = (parent: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, setParent, startEngine } from "babylon-lite";
+    const source = (
+        parent: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, setParent, startEngine } from "babylon-lite";
 import type { Mesh } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -3022,13 +3043,18 @@ main().catch(console.error);
     assert.match(cpp, /bbl::set_mesh_parent\([^;]*bbl::MeshHandle\{\}\)/);
     assert.ok(manifest.features.includes("mesh:parenting"));
     assert.throws(
-        () => compileIrSource(source("scene.camera"), { fileName: "camera-parent.ts" }),
+        () =>
+            compileIrSource(source("scene.camera"), {
+                fileName: "camera-parent.ts",
+            }),
         /setParent: a mesh's parent is a mesh, a transform node or null/,
     );
 });
 
 test("writes a tracked PBR material's anisotropy intensity each frame, and refuses it untracked", () => {
-    const source = (tracking: string) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, onBeforeRender, registerScene, setPbrAnisotropy, startEngine } from "babylon-lite";
+    const source = (
+        tracking: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, onBeforeRender, registerScene, setPbrAnisotropy, startEngine } from "babylon-lite";
 import { installPbrTracking } from "babylon-lite/material/tracking/pbr-tracking";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -3090,7 +3116,9 @@ test("loads a packaged fetch's bytes as raw glTF data, folding the response away
             buffers: [{ uri: "external.bin", byteLength: 4 }],
         }),
     );
-    const source = (url: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+    const source = (
+        url: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -3125,7 +3153,9 @@ main().catch(console.error);
 });
 
 test("draws an overlay scene into its base's targets, on an engine created as an argument", () => {
-    const source = (targets: string) => `import { addToScene, createArcRotateCamera, createEngine, createHemisphericLight, createOverlayScene, createRenderTarget, createSceneContext, createSphere, registerScene, startEngine, type EngineContext } from "babylon-lite";
+    const source = (
+        targets: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createHemisphericLight, createOverlayScene, createRenderTarget, createSceneContext, createSphere, registerScene, startEngine, type EngineContext } from "babylon-lite";
 async function run(engine: EngineContext): Promise<void> {
     const root = createSceneContext(engine);
     root.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
@@ -3157,17 +3187,26 @@ main().catch(console.error);
     );
     assert.ok(manifest.features.includes("scene:overlay"));
     assert.throws(
-        () => compileIrSource(source("{ rt: target, clr: true }"), { fileName: "overlay.ts" }),
+        () =>
+            compileIrSource(source("{ rt: target, clr: true }"), {
+                fileName: "overlay.ts",
+            }),
         /Overlay options support only rt and rst, not 'clr'/,
     );
     assert.throws(
-        () => compileIrSource(source("{ rst: target }"), { fileName: "overlay.ts" }),
+        () =>
+            compileIrSource(source("{ rst: target }"), {
+                fileName: "overlay.ts",
+            }),
         /Overlay options require a color target \(rt\)/,
     );
 });
 
 test("reads a scene's default render task's targets, and switches GPU task timing whose snapshot nothing reads", () => {
-    const source = (targets: string, timing: string) => `import { createEngine, createOverlayScene, createSceneContext, registerScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
+    const source = (
+        targets: string,
+        timing: string,
+    ) => `import { createEngine, createOverlayScene, createSceneContext, registerScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -3188,16 +3227,28 @@ main().catch(console.error);
         fileName: "default-task.ts",
     });
     // The task built first; its absent resolve target is none.
-    assert.match(cpp, /bbl_ensure_default_render_task\(default_scene\); return default_scene\.state->default_render_task_handle;/);
+    assert.match(
+        cpp,
+        /bbl_ensure_default_render_task\(default_scene\); return default_scene\.state->default_render_task_handle;/,
+    );
     assert.match(cpp, /bbl::render_task_targets\(.*\)\.rt;/);
-    assert.match(cpp, /bbl::ir::unbox_engine_or_none<bbl::RenderTargetHandle>\(/);
-    assert.match(cpp, /bbl::ir::promise_void\(bbl::set_render_task_gpu_timing_enabled\(bbl::pal::gpu_task_timing_state\(/);
+    assert.match(
+        cpp,
+        /bbl::ir::unbox_engine_or_none<bbl::RenderTargetHandle>\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::promise_void\(bbl::set_render_task_gpu_timing_enabled\(bbl::pal::gpu_task_timing_state\(/,
+    );
     assert.ok(manifest.features.includes("engine:gpu-task-timing"));
     // Another field of the config, and the snapshot read, are not reached.
     assert.throws(
         () =>
             compileIrSource(
-                source(`${targets} void root.defaultRenderTask!.config.name;`, timing),
+                source(
+                    `${targets} void root.defaultRenderTask!.config.name;`,
+                    timing,
+                ),
                 { fileName: "default-task-name.ts" },
             ),
         /The engine property config of a task is not spelled yet/,
@@ -3212,8 +3263,60 @@ main().catch(console.error);
     );
 });
 
+test("hosts an editing gizmo on a utility layer over a scene's targets", () => {
+    const source = (
+        options: string,
+    ) => `import { attachAxisDragGizmoToNode, createAxisDragGizmo, createBox, createEngine, createSceneContext, createUtilityLayer, registerScene, registerUtilityLayer, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const { rt, rst } = scene.defaultRenderTask!.config;
+    const cube = createBox(engine, 1);
+    await registerScene(scene);
+    const layer = createUtilityLayer(scene, { rt, rst });
+    const drag = createAxisDragGizmo(engine, layer, ${options});
+    attachAxisDragGizmoToNode(drag, cube);
+    await registerUtilityLayer(layer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("{ dragAxis: { x: 1, y: 0, z: 0 }, color: [1, 0, 0] }"),
+        { fileName: "gizmo.ts" },
+    );
+    assert.match(cpp, /bbl::create_utility_layer\(\w+, bbl::OverlayTargets\{/);
+    assert.match(
+        cpp,
+        /bbl::create_axis_drag_gizmo\(\w+, \w+, bbl::Vec3d\{1\.0, 0\.0, 0\.0\}, std::optional<bbl::Vec3d>\{bbl::Vec3d\{1\.0, 0\.0, 0\.0\}\}, std::optional<double>\{\}\)/,
+    );
+    assert.match(cpp, /bbl::attach_gizmo_to_node\(\w+, \w+, \w+\)/);
+    assert.match(cpp, /bbl::register_utility_layer\(\w+, \w+\)/);
+    const features = new Set<string>(manifest.features);
+    for (const feature of [
+        "gizmo:utility-layer",
+        "gizmo:axis-drag",
+        "mesh:cylinder",
+    ])
+        assert.ok(features.has(feature), feature);
+    // A member only a pointer drag installs refuses by name.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "{ dragAxis: { x: 1, y: 0, z: 0 }, hoverColor: [1, 1, 0] }",
+                ),
+                { fileName: "gizmo-hover.ts" },
+            ),
+        /createAxisDragGizmo options support dragAxis, color, thickness/,
+    );
+});
+
 test("runs a frame yield as the entry compiler does: none before the loop, a frame's continuation after it", () => {
-    const source = (wait: string) => `import { createEngine, createSceneContext, invalidateRenderBundles, registerScene, startEngine } from "babylon-lite";
+    const source = (
+        wait: string,
+    ) => `import { createEngine, createSceneContext, invalidateRenderBundles, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -3238,7 +3341,9 @@ main().catch(console.error);
     assert.throws(
         () =>
             compileIrSource(
-                source(`const scene = createSceneContext(engine); ${frame} registerScene(scene);`),
+                source(
+                    `const scene = createSceneContext(engine); ${frame} registerScene(scene);`,
+                ),
                 { fileName: "frame-local.ts" },
             ),
         /read past the next frame yield is not spelled yet/,
@@ -3248,7 +3353,9 @@ main().catch(console.error);
     assert.throws(
         () =>
             compileIrSource(
-                source("await new Promise<void>((resolve) => setTimeout(resolve, 1));"),
+                source(
+                    "await new Promise<void>((resolve) => setTimeout(resolve, 1));",
+                ),
                 { fileName: "ungated.ts" },
             ),
         /without a canvas ready gate, is not reached yet/,
@@ -3691,6 +3798,184 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
+test("spells a glTF container's entities as its root alone, whose scene nodes the engine reads, and refuses a document with punctual lights", () => {
+    const source = (helper: string, use: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createStandardMaterial, loadGltf, loadTexture2D, registerScene, setPbrUnlit, startEngine } from "babylon-lite";
+import type { AssetContainer, Mesh, PbrMaterialProps, SceneNode } from "babylon-lite";
+function visit(node: unknown, out: Mesh[]): void {
+    const n = node as { _gpu?: unknown; children?: unknown[] };
+    if (n._gpu) {
+        out.push(node as Mesh);
+    }
+    for (const child of n.children ?? []) {
+        visit(child, out);
+    }
+}
+function collectMeshes(container: AssetContainer): Mesh[] {
+    const out: Mesh[] = [];
+    const stack: unknown[] = [...container.entities];
+    while (stack.length > 0) {
+        const node = stack.pop() as { _gpu?: unknown; material?: unknown; children?: unknown[] } | undefined;
+        if (!node) {
+            continue;
+        }
+        if ("_gpu" in node && "material" in node) {
+            ${helper}
+        }
+        if (node.children?.length) {
+            stack.push(...node.children);
+        }
+    }
+    return out;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "https://example.com/model.gltf");
+    const bent = await loadTexture2D(engine, "https://example.com/bent.png");
+    (container.entities[0] as SceneNode).position.x = 0.5;
+${use}
+    addToScene(scene, container);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const document = (lights: boolean) =>
+        new TextEncoder().encode(
+            JSON.stringify({
+                asset: { version: "2.0" },
+                scenes: [{ nodes: [0] }],
+                nodes: [{ name: "node" }],
+                ...(lights
+                    ? {
+                          extensionsUsed: ["KHR_lights_punctual"],
+                          extensions: {
+                              KHR_lights_punctual: {
+                                  lights: [{ type: "point" }],
+                              },
+                          },
+                      }
+                    : {}),
+            }),
+        );
+    const push = "out.push(node as unknown as Mesh);";
+    const compile = (use: string, lights = false, helper = push) =>
+        compileIrSource(source(helper, use), {
+            fileName: "entities.ts",
+            readAssetBytes: () => document(lights),
+        });
+    const refuses = (detail: string, use: string, helper?: string) =>
+        assert.throws(
+            () => compile(use, false, helper),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
+    // A recursive visitor's fill: its elements are the container's meshes.
+    const filled = `    const meshes: Mesh[] = [];
+    for (const entity of container.entities) {
+        visit(entity, meshes);
+    }
+    meshes[0]!.material = createStandardMaterial();`;
+    const { cpp, manifest } = compile(filled);
+    assert.match(cpp, /#include <bblite\/ir_engine\.hpp>/);
+    assert.match(cpp, /bbl::ir::asset_entities\(/);
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_position_component\([^;]*bbl::ir::unbox_engine<bbl::SceneNodeHandle>\([^;]*, 0u, static_cast<double>\(0\.5\)\)|bbl::set_scene_node_position_component\([^;]*, 0u, /,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_mesh_material\(\w+, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\(\w+, 0\.0\), "a mesh"\), /,
+    );
+    assert.ok(manifest.features.includes("scene:node-transforms"));
+    // A loop over a proven worklist's call: every mesh of the container, so
+    // a stamp in its body is the container's, and packaging proves the walk.
+    const walked = compile(`    for (const mesh of collectMeshes(container)) {
+        const material = mesh.material as PbrMaterialProps;
+        material.bentNormalTexture = bent;
+        setPbrUnlit(material, [0.5, 0.5, 0.5]);
+    }`);
+    assert.match(
+        walked.cpp,
+        /bbl::set_pbr_texture\(\w+, [^;]*, bbl::MaterialTextureSlot::bent_normal, bbl::StoredTexture\{\w+\}\);/,
+    );
+    assert.equal(walked.manifest.meshWalks?.length, 1);
+    const asset = walked.manifest.assets?.find(
+        (each) => each.kind === "gltf",
+    );
+    assert.deepEqual(asset?.meshWalks, [0]);
+    assert.deepEqual(asset?.sceneUnlit, { tint: [0.5, 0.5, 0.5] });
+    // A list the program may change past the fill knows no mesh.
+    refuses(
+        "A store the engine reach records, on an engine object it does not know, is not reached yet.",
+        `${filled}
+    const alias = meshes;
+    alias.reverse();`,
+    );
+    // A stamp a branch may skip, or on a list a loop does not walk whole.
+    const stamp =
+        "setPbrUnlit on a loaded material stamps its container: a call each mesh of a proven walk in run order takes, directly in the walk's body, is reached; another is not.";
+    refuses(
+        stamp,
+        `    for (const mesh of collectMeshes(container)) {
+        if (canvas.width > 1) setPbrUnlit(mesh.material as PbrMaterialProps);
+    }`,
+    );
+    // A walk that collects anything else proves nothing; neither does an
+    // entity held as a type the engine does not spell.
+    const unfollowed =
+        "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.";
+    refuses(
+        unfollowed,
+        "    console.log(collectMeshes(container).length);",
+        `${push} out.push(node as unknown as Mesh);`,
+    );
+    refuses(
+        unfollowed,
+        "    (container.entities[0] as unknown as { position: { x: number } }).position.x = 1;",
+    );
+    assert.throws(
+        () => compile(filled, true),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "Reading container.entities as a list needs a glTF document without punctual lights: a loader that appends them has entities that are not scene nodes.",
+    );
+});
+
+
+test("refuses a right-handed program's container entities as scene nodes, whose native root edit starts left-handed", () => {
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { SceneNode } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "https://example.com/model.gltf");
+    (container.entities[0] as SceneNode).position.x = 0.5;
+    addToScene(scene, container);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const asset = JSON.stringify({
+        asset: { version: "2.0" },
+        scenes: [{ nodes: [0] }],
+        nodes: [{ name: "node" }],
+    });
+    const [outcome] = rightHandedProbes([
+        { probe: "irCompile", argument: JSON.stringify({ source, asset }) },
+    ]);
+    assert.match(
+        probeError(outcome),
+        /A right-handed program's container entities as scene nodes are not reached yet: the native loader's root edit starts as the left-handed __root__\./,
+    );
+});
+
 test("registers a GPU uncapturederror listener on the engine's device, its event the record the program reads", () => {
     const source = (
         event: string,
@@ -3726,7 +4011,8 @@ main().catch(console.error);
         () => compile("lost"),
         (error: unknown) =>
             error instanceof CompileError &&
-            error.detail === "Only GPU uncapturederror listeners are represented.",
+            error.detail ===
+                "Only GPU uncapturederror listeners are represented.",
     );
 });
 
@@ -3919,7 +4205,11 @@ main().catch(console.error);
     );
     assert.ok(manifest.features.includes("physics:constraints"));
     for (const [options, limits, refusal] of [
-        ["{ pivotA: { x: 0, y: 0, z: 0 }, stiffness: 1 }", "", "Constraint options support anchor vectors, maximum distance and collision."],
+        [
+            "{ pivotA: { x: 0, y: 0, z: 0 }, stiffness: 1 }",
+            "",
+            "Constraint options support anchor vectors, maximum distance and collision.",
+        ],
         [
             "{}",
             ", [{ axis: PhysicsConstraintAxis.LINEAR_DISTANCE, minLimit: 1, maxLimit: 2, stiffness: 3 }]",
@@ -3976,7 +4266,9 @@ main().catch(console.error);
     for (const enumName of ["PhysicsMotionType", "PhysicsPrestepType"])
         assert.match(
             cpp,
-            new RegExp(`static_cast<bbl::upstream::${enumName}>\\(bbl::ir::unbox<double>\\(`),
+            new RegExp(
+                `static_cast<bbl::upstream::${enumName}>\\(bbl::ir::unbox<double>\\(`,
+            ),
         );
 });
 
@@ -6514,7 +6806,10 @@ void run();
             hostUiOptions(
                 {
                     styleSheets: [
-                        { text: "canvas { width: 640px; height: 360px; }", line: 3 },
+                        {
+                            text: "canvas { width: 640px; height: 360px; }",
+                            line: 3,
+                        },
                     ],
                     htmlAttributes: { lang: "en" },
                     elements: [
@@ -6522,7 +6817,10 @@ void run();
                             tag: "div",
                             attributes: { id: "frame" },
                             children: [
-                                { tag: "canvas", attributes: { id: "renderCanvas" } },
+                                {
+                                    tag: "canvas",
+                                    attributes: { id: "renderCanvas" },
+                                },
                             ],
                         },
                     ],
@@ -6549,7 +6847,10 @@ void run();
     let at = created;
     for (const line of expected) {
         const found = lines.indexOf(line, at + 1);
-        assert.ok(found > at, `missing in order after line ${at}:\n${line}\nin:\n${cpp}`);
+        assert.ok(
+            found > at,
+            `missing in order after line ${at}:\n${line}\nin:\n${cpp}`,
+        );
         at = found;
     }
     // The scene presents into the canvas through its default render task.
@@ -6634,8 +6935,14 @@ await startEngine(engine);
         selected,
     );
     assert.equal(selected.split("bbl::create_pbr_material(").length - 1, 2);
-    assert.ok(selected.includes("bbl::Color4{0.1f, 0.2f, 0.3f, 1.0f}"), selected);
-    assert.ok(selected.includes("bbl::Color4{0.4f, 0.5f, 0.6f, 1.0f}"), selected);
+    assert.ok(
+        selected.includes("bbl::Color4{0.1f, 0.2f, 0.3f, 1.0f}"),
+        selected,
+    );
+    assert.ok(
+        selected.includes("bbl::Color4{0.4f, 0.5f, 0.6f, 1.0f}"),
+        selected,
+    );
 });
 
 test("splits a creation whose props generation knows per call of its function", () => {
@@ -6697,7 +7004,10 @@ main().catch(console.error);
         .split("\n")
         .find((line) => line.includes("bbl::process_area_light_texture("));
     assert.ok(processed, cpp);
-    assert.match(processed, /_asset == std::string\("a\.png"\)\) \? bbl::process_area_light_texture\(/);
+    assert.match(
+        processed,
+        /_asset == std::string\("a\.png"\)\) \? bbl::process_area_light_texture\(/,
+    );
     assert.equal(
         processed.split("bbl::process_area_light_texture(").length - 1,
         2,
@@ -6729,7 +7039,10 @@ await startEngine(engine);
         cpp,
         /bbl::set_geospatial_orientation\(.*, 14u, 0\.0, 0\.7, 2000\.0, bbl::Vec3d\{bbl::ir::to_number\(bbl::ir::get\(/,
     );
-    assert.match(cpp, /record\.controls_enabled = true; record\.controls_scene = /);
+    assert.match(
+        cpp,
+        /record\.controls_enabled = true; record\.controls_scene = /,
+    );
     assert.ok(manifest.features.includes("camera:geospatial"));
     assert.throws(
         () =>
@@ -6785,7 +7098,10 @@ await startEngine(engine);
 `,
         { fileName: "boxed-texture.ts" },
     );
-    assert.match(cpp, /bbl::ir::box_engine<bbl::StoredTexture>\(bbl::load_file_texture\(/);
+    assert.match(
+        cpp,
+        /bbl::ir::box_engine<bbl::StoredTexture>\(bbl::load_file_texture\(/,
+    );
 });
 
 test("names a subpath export the entry re-exports as the entry's operation", () => {

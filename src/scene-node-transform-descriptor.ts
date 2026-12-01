@@ -124,6 +124,21 @@ export function sceneNodeVectorCpp(
 }
 
 /**
+ * A scene node's `<lane>.<component> = value` (`scene:node-transforms`):
+ * its generated component setter over the axis and the value at the
+ * lane's precision.
+ */
+export function sceneNodeComponentCpp(
+    transform: SceneNodeTransformDescriptor,
+    engine: string,
+    node: string,
+    axis: number,
+    value: string,
+): string {
+    return `bbl::${transform.sceneNodeComponentSetter}(${engine}, ${node}, ${axis}u, ${value});`;
+}
+
+/**
  * `mesh.<lane>.set(...)`: the native statements writing a mesh's lane,
  * its components spelled at the lane's precision. A lane with a mesh
  * setter goes through it; another is a record store and the world-matrix
