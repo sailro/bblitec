@@ -173,6 +173,48 @@ test("application errors dispatch before engine creation with native cancellatio
     );
 });
 
+test("a capture run ends at once, failing, at an uncaught application error", (t) => {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.skip("Native fixture compiler unavailable.");
+        return;
+    }
+    // The program runs itself as a capture run: an error escapes a task
+    // while a timer would keep the page open for a minute.
+    runGeneratedProgram(
+        tools,
+        "capture-run-uncaught-error",
+        `#include <bblite/pal_application_errors.hpp>
+#include <cassert>
+#include <chrono>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        const bbl::js::RealmScope scope;
+        bbl::pal::EventLoop loop;
+        bbl::Engine owner;
+        bbl::pal::ApplicationErrors handlers(loop, owner);
+        loop.set_timeout([&] { loop.close(); }, 60000);
+        loop.run([&] { loop.post([] { throw std::runtime_error("capture failure"); }); });
+        return 0;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const std::string command =
+        std::string("set BBLITE_SCREENSHOT=capture.png&& \\"") + argv[0] + "\\" capture 2>nul";
+    const int status = std::system(command.c_str());
+    assert(status == 1);
+    assert(std::chrono::steady_clock::now() - start < std::chrono::seconds(20));
+}
+`,
+        {
+            flags: ["/DBBLITE_WORKERS=1", "/DBBLITE_HAS_UI=1"],
+            timeoutMs: 60000,
+        },
+    );
+});
+
 test("generated main reports every escaping value through the application reporter", (t) => {
     const tools = optionalNativeFixtureTools(false);
     if (!tools) {
