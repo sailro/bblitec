@@ -1,49 +1,104 @@
 /**
  * The PBR layer setters of one shape (src/material/pbr/set-clearcoat.ts,
- * set-iridescence.ts): an `isEnabled` flag and float options, each over
- * the pin's own `?? default` in its UBO writer (`writeClearcoatUBO`,
- * `writeIridescenceUBO`). The props land on the material and the fragment
- * extension registers unconditionally, so the call reaches its features
- * and the `isEnabled` guard stays where the pin keeps it, in the UBO
- * writer. The texture slots are rejected: each needs its own binding pair,
+ * set-iridescence.ts, set-sheen.ts, set-anisotropy.ts): an `isEnabled`
+ * flag and value options, each over the pin's own `?? default` in its UBO
+ * writer (`writeClearcoatUBO`, `writeIridescenceUBO`, `writeSheenUBO`,
+ * the anisotropy extension's `writeUbo`). The props
+ * land on the material and the fragment extension registers
+ * unconditionally, so the call reaches its features and the `isEnabled`
+ * guard stays where the pin keeps it, in the UBO writer. A setter's
+ * texture option, where it has one, binds through its own native call;
+ * the other texture slots are rejected: each needs its own binding pair,
  * and no reached scene carries one. Both pipelines read this table; the
  * native call is the operation's (`ENGINE_OPERATIONS`).
  */
 import {
+    pinnedDefaultColor3,
+    pinnedDefaultColor3Cpp,
     pinnedDefaultFloatCpp,
     pinnedDefaultNumber,
+    pinnedDefaultVec2,
+    pinnedDefaultVec2Cpp,
     type PinnedMaterialDefaultName,
 } from "./lowering/pinned-material-defaults.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
-import type { Feature } from "./compiler/types.js";
+import type { Feature, ScenePbrSubsurfaceManifest } from "./compiler/types.js";
+
+export type Color3Lanes = readonly [number, number, number];
+
+export type Vec2Lanes = readonly [number, number];
+
+/** What generation knows of an option: a float's number, a vector's lanes. */
+export type PbrLayerKnownValue = number | Color3Lanes | Vec2Lanes;
+
+/** What a call settled at generation, as its setter records it. */
+export interface KnownPbrLayer {
+    readonly isEnabled: boolean;
+    /** A float option's number, the default where the call names none. */
+    readonly number: (name: string) => number | undefined;
+    /** A colour option's lanes, the default where the call names none. */
+    readonly color: (name: string) => Color3Lanes | undefined;
+    /** A two-lane option's lanes, the default where the call names none. */
+    readonly vec2: (name: string) => Vec2Lanes | undefined;
+    readonly hasTexture: boolean;
+    /** A switch's static value (`PbrLayerSetter.switches`). */
+    readonly switched: (name: string) => boolean;
+}
 
 export interface PbrLayerSetter {
     /** The features a call reaches, in order. */
     readonly features: readonly Feature[];
-    /** The float options, in native argument order after the flag, each over its pinned default. */
+    /**
+     * The value options, in native argument order after the flag, each
+     * over its pinned default: a float, a linear-RGB tuple (`lanes` 3, a
+     * `bbl::Color3`) or a pair (`lanes` 2, a `bbl::Vec2`); one with a
+     * `staticRefusal` refuses where generation does not know it.
+     */
     readonly options: readonly {
         readonly name: string;
         readonly default: PinnedMaterialDefaultName;
+        readonly lanes?: 2 | 3;
+        readonly staticRefusal?: string;
+    }[];
+    /** A texture option, bound by its own native call before the setter's. */
+    readonly texture?: {
+        readonly name: string;
+        readonly spell: (
+            engine: string,
+            material: string,
+            texture: string,
+        ) => string;
+    };
+    /**
+     * Static boolean options, each selecting what the fragment composes:
+     * a set one reaches its feature; one generation does not know refuses.
+     */
+    readonly switches?: readonly {
+        readonly name: string;
+        readonly feature: Feature;
+        readonly refusal: string;
     }[];
     /** The refusal of an option the setter does not reach. */
     readonly refusal: string;
-    /**
-     * Records the call on PBR material `index`: whether generation knows
-     * the flag set, and each option the composition reads that generation
-     * knows (`known`, the default where the call names none).
-     */
+    /** Records the call on PBR material `index`. */
     readonly record: (
         manifest: Pick<
             SceneManifestRecorder,
-            "recordScenePbrClearCoat" | "recordScenePbrIridescence"
+            | "recordScenePbrClearCoat"
+            | "recordScenePbrIridescence"
+            | "recordScenePbrSheen"
+            | "recordScenePbrAnisotropy"
         >,
         index: number,
-        isEnabled: boolean,
-        known: (name: string) => number | undefined,
+        layer: KnownPbrLayer,
     ) => void;
 }
 
-export type PbrLayerSetterName = "setPbrClearCoat" | "setPbrIridescence";
+export type PbrLayerSetterName =
+    | "setPbrClearCoat"
+    | "setPbrIridescence"
+    | "setPbrSheen"
+    | "setPbrAnisotropy";
 
 export const PBR_LAYER_SETTERS: Readonly<
     Record<PbrLayerSetterName, PbrLayerSetter>
@@ -64,13 +119,13 @@ export const PBR_LAYER_SETTERS: Readonly<
         ],
         refusal:
             "Reached clearcoat options support isEnabled, intensity, roughness, indexOfRefraction, and bumpTextureScale.",
-        record: (manifest, index, isEnabled, known) => {
-            const intensity = known("intensity");
-            const roughness = known("roughness");
-            const indexOfRefraction = known("indexOfRefraction");
+        record: (manifest, index, layer) => {
+            const intensity = layer.number("intensity");
+            const roughness = layer.number("roughness");
+            const indexOfRefraction = layer.number("indexOfRefraction");
             manifest.recordScenePbrClearCoat(
                 {
-                    isEnabled,
+                    isEnabled: layer.isEnabled,
                     ...(intensity !== undefined ? { intensity } : {}),
                     ...(roughness !== undefined ? { roughness } : {}),
                     ...(indexOfRefraction !== undefined
@@ -103,14 +158,14 @@ export const PBR_LAYER_SETTERS: Readonly<
         ],
         refusal:
             "Reached iridescence options support isEnabled, intensity, indexOfRefraction, minimumThickness, and maximumThickness.",
-        record: (manifest, index, isEnabled, known) => {
-            const intensity = known("intensity");
-            const indexOfRefraction = known("indexOfRefraction");
-            const minimumThickness = known("minimumThickness");
-            const maximumThickness = known("maximumThickness");
+        record: (manifest, index, layer) => {
+            const intensity = layer.number("intensity");
+            const indexOfRefraction = layer.number("indexOfRefraction");
+            const minimumThickness = layer.number("minimumThickness");
+            const maximumThickness = layer.number("maximumThickness");
             manifest.recordScenePbrIridescence(
                 {
-                    isEnabled,
+                    isEnabled: layer.isEnabled,
                     ...(intensity !== undefined ? { intensity } : {}),
                     ...(indexOfRefraction !== undefined
                         ? { indexOfRefraction }
@@ -126,39 +181,132 @@ export const PBR_LAYER_SETTERS: Readonly<
             );
         },
     },
+    // `albedoScaling` selects which of the two pinned sheen models the
+    // fragment composes. `roughnessTexture` is rejected.
+    setPbrSheen: {
+        features: ["material:sheen"],
+        options: [
+            { name: "color", default: "sheenColor", lanes: 3 },
+            { name: "roughness", default: "sheenRoughness" },
+            { name: "intensity", default: "sheenIntensity" },
+        ],
+        texture: {
+            name: "texture",
+            spell: (engine, material, texture) =>
+                `bbl::set_pbr_sheen_texture(${engine}, ${material}, ${texture})`,
+        },
+        switches: [
+            {
+                name: "albedoScaling",
+                feature: "material:sheen-albedo-scaling",
+                refusal:
+                    "Sheen albedoScaling must be a static boolean; it selects the composed fragment.",
+            },
+        ],
+        refusal:
+            "Reached sheen options support isEnabled, color, roughness, intensity, texture, and albedoScaling.",
+        record: (manifest, index, layer) => {
+            const color = layer.color("color");
+            const roughness = layer.number("roughness");
+            const intensity = layer.number("intensity");
+            manifest.recordScenePbrSheen(
+                {
+                    isEnabled: layer.isEnabled,
+                    ...(color !== undefined ? { color } : {}),
+                    ...(roughness !== undefined ? { roughness } : {}),
+                    ...(intensity !== undefined ? { intensity } : {}),
+                    hasTexture: layer.hasTexture,
+                    albedoScaling: layer.switched("albedoScaling"),
+                },
+                index,
+            );
+        },
+    },
+    // The layer declares no binding and no texture slot: its whole arm
+    // rides the composed variant. `texture` is rejected: it carries the
+    // extension's second feature bit (`PBR2_HAS_ANISO_TEX`), its own
+    // binding pair and its own UV transform. A disabled layer still stamps
+    // the material.
+    setPbrAnisotropy: {
+        features: ["material:anisotropy"],
+        options: [
+            { name: "intensity", default: "anisotropyIntensity" },
+            {
+                name: "direction",
+                default: "anisotropyDirection",
+                lanes: 2,
+                staticRefusal:
+                    "An anisotropy direction must be a static [x, y].",
+            },
+        ],
+        refusal:
+            "Reached anisotropy options support isEnabled, intensity, and direction.",
+        record: (manifest, index, layer) => {
+            const intensity = layer.number("intensity");
+            const direction = layer.vec2("direction");
+            manifest.recordScenePbrAnisotropy(
+                {
+                    isEnabled: layer.isEnabled,
+                    // Omitted where the scene computes it: the composition
+                    // then replays the pin's own `?? 1.0`, which is what the
+                    // variant reads; nothing in the pinned `detect` selects
+                    // on it.
+                    ...(intensity !== undefined ? { intensity } : {}),
+                    direction:
+                        direction ?? pinnedDefaultVec2("anisotropyDirection"),
+                },
+                index,
+            );
+        },
+    },
 };
 
-/** The option names a layer setter reaches: the flag, then its floats. */
+/** The option names a layer setter reaches: the flag, its values, its texture and its switches. */
 export function pbrLayerOptionNames(setter: PbrLayerSetter): string[] {
-    return ["isEnabled", ...setter.options.map((option) => option.name)];
+    return [
+        "isEnabled",
+        ...setter.options.map((option) => option.name),
+        ...(setter.texture ? [setter.texture.name] : []),
+        ...(setter.switches ?? []).map((each) => each.name),
+    ];
 }
 
 /**
- * One option of a call as a pipeline reads it: the number generation
- * knows, if any, and its run-time float spelling, asked in native order.
+ * One option of a call as a pipeline reads it: what generation knows of
+ * it, if anything, and its run-time spelling (a float, or a
+ * `bbl::Color3`), asked in native order.
  */
 export interface PbrLayerOption {
-    readonly known: number | undefined;
+    readonly known: PbrLayerKnownValue | undefined;
     readonly cpp: () => string;
 }
 
 /**
  * A layer setter call's native arguments after the material, spelled when
- * asked: the flag, then each float, a passed one's spelling else the pin's
- * default; and what generation knows of each option, the default where the
- * call names none (`PbrLayerSetter.record`).
+ * asked: the flag, then each value, a passed one's spelling else the pin's
+ * default; and what generation knows of each value option, the default
+ * where the call names none (`PbrLayerSetter.record`).
  */
 export function pbrLayerArguments(
     setter: PbrLayerSetter,
     enabled: () => string,
     option: (name: string) => PbrLayerOption | undefined,
-): { readonly arguments: string; known: (name: string) => number | undefined } {
+): {
+    readonly arguments: string;
+    readonly number: KnownPbrLayer["number"];
+    readonly color: KnownPbrLayer["color"];
+    readonly vec2: KnownPbrLayer["vec2"];
+} {
     const passed = setter.options.map((each) => option(each.name));
-    const known = new Map<string, number>();
+    const known = new Map<string, PbrLayerKnownValue>();
     setter.options.forEach((each, index) => {
         const value = passed[index]
             ? passed[index].known
-            : pinnedDefaultNumber(each.default);
+            : each.lanes === 3
+              ? pinnedDefaultColor3(each.default)
+              : each.lanes === 2
+                ? pinnedDefaultVec2(each.default)
+                : pinnedDefaultNumber(each.default);
         if (value !== undefined) known.set(each.name, value);
     });
     return {
@@ -168,10 +316,183 @@ export function pbrLayerArguments(
                 ...setter.options.map(
                     (each, index) =>
                         passed[index]?.cpp() ??
-                        pinnedDefaultFloatCpp(each.default),
+                        (each.lanes === 3
+                            ? pinnedDefaultColor3Cpp(each.default)
+                            : each.lanes === 2
+                              ? pinnedDefaultVec2Cpp(each.default)
+                              : pinnedDefaultFloatCpp(each.default)),
                 ),
             ].join(", ");
         },
-        known: (name) => known.get(name),
+        number: (name) => {
+            const value = known.get(name);
+            return typeof value === "number" ? value : undefined;
+        },
+        color: (name) => {
+            const value = known.get(name);
+            return typeof value === "object" && value.length === 3
+                ? value
+                : undefined;
+        },
+        vec2: (name) => {
+            const value = known.get(name);
+            return typeof value === "object" && value.length === 2
+                ? value
+                : undefined;
+        },
+    };
+}
+/**
+ * src/material/pbr/set-subsurface.ts's reached slice: thin-surface
+ * translucency plus one thickness texture, every value static, since the
+ * pinned material block is composed at generation. The pin's colour and
+ * intensity texture arms and their live UV transforms are refused until a
+ * reached scene measures them. Both pipelines read this table.
+ */
+export const PBR_SUBSURFACE = {
+    refusal:
+        "Reached subsurface options support translucency and a thickness texture with static min/max.",
+    translucencyRequired:
+        "Reached setPbrSubsurface requires translucency; refraction uses setPbrTransmission.",
+    groups: {
+        translucency: {
+            names: ["intensity", "color", "diffusionDistance"],
+            refusal:
+                "Reached translucency supports static intensity, color, and diffusionDistance values.",
+        },
+        thickness: {
+            names: ["texture", "min", "max"],
+            refusal:
+                "Reached thickness options support one file texture and static min/max values.",
+        },
+    },
+    /** The value options, in native argument order after the material. */
+    fields: [
+        {
+            group: "translucency",
+            name: "intensity",
+            default: "subsurfaceIntensity",
+            label: "Translucency intensity",
+        },
+        {
+            group: "translucency",
+            name: "color",
+            default: "subsurfaceColor",
+            color: true,
+            label: "Translucency color",
+        },
+        {
+            group: "translucency",
+            name: "diffusionDistance",
+            default: "subsurfaceDiffusionDistance",
+            color: true,
+            label: "Translucency diffusionDistance",
+        },
+        {
+            group: "thickness",
+            name: "min",
+            default: "subsurfaceMinimumThickness",
+            label: "Minimum thickness",
+        },
+        {
+            group: "thickness",
+            name: "max",
+            default: "subsurfaceMaximumThickness",
+            label: "Maximum thickness",
+        },
+    ],
+    textureRefusal:
+        "Reached subsurface thickness maps must come from loadTexture2D.",
+} as const satisfies Readonly<Record<string, unknown>> & {
+    readonly fields: readonly {
+        readonly group: "translucency" | "thickness";
+        readonly name: string;
+        readonly default: PinnedMaterialDefaultName;
+        readonly color?: true;
+        readonly label: string;
+    }[];
+};
+
+export type PbrSubsurfaceField = (typeof PBR_SUBSURFACE.fields)[number];
+
+/**
+ * The refusal of a material value generation does not know where the
+ * pinned material block composed at generation reads it.
+ */
+export function staticMaterialValueRefusal(
+    label: string,
+    color = false,
+): string {
+    return color
+        ? `${label} must be a finite static RGB tuple.`
+        : `${label} must be a finite static number; the pinned material block is composed at generation.`;
+}
+
+/** A resolved subsurface value: its static value and its spelling. */
+export interface ResolvedPbrSubsurfaceValue<T> {
+    readonly value: T;
+    readonly cpp: string;
+}
+
+/**
+ * A `setPbrSubsurface` call's native call and manifest from each field a
+ * pipeline resolved (`undefined` where the call names none, which takes
+ * the pin's default) and whether it passes a thickness texture; the call
+ * spelled with that texture's spelling.
+ */
+export function pbrSubsurfaceCall(
+    resolve: {
+        readonly number: (
+            field: PbrSubsurfaceField,
+        ) => ResolvedPbrSubsurfaceValue<number> | undefined;
+        readonly color: (
+            field: PbrSubsurfaceField,
+        ) => ResolvedPbrSubsurfaceValue<Color3Lanes> | undefined;
+    },
+    hasThicknessTexture: boolean,
+): {
+    readonly spell: (
+        engine: string,
+        material: string,
+        texture: string | undefined,
+    ) => string;
+    readonly manifest: ScenePbrSubsurfaceManifest;
+} {
+    const [intensityField, colorField, diffusionField, minField, maxField] =
+        PBR_SUBSURFACE.fields;
+    const number = (field: PbrSubsurfaceField) =>
+        resolve.number(field) ?? {
+            value: pinnedDefaultNumber(field.default),
+            cpp: pinnedDefaultFloatCpp(field.default),
+        };
+    const color = (field: PbrSubsurfaceField) =>
+        resolve.color(field) ?? {
+            value: pinnedDefaultColor3(field.default),
+            cpp: pinnedDefaultColor3Cpp(field.default),
+        };
+    const intensity = number(intensityField);
+    const tint = color(colorField);
+    const diffusionDistance = color(diffusionField);
+    const minimum = number(minField);
+    const maximum = number(maxField);
+    return {
+        spell: (engine, material, texture) =>
+            `bbl::set_pbr_subsurface(${engine}, ${material}, ${[
+                intensity,
+                tint,
+                diffusionDistance,
+                minimum,
+                maximum,
+            ]
+                .map((value) => value.cpp)
+                .join(", ")}, ${texture ?? "bbl::FileTexture{}"})`,
+        manifest: {
+            intensity: intensity.value,
+            color: tint.value,
+            diffusionDistance: diffusionDistance.value,
+            hasThicknessTexture,
+            minimumThickness: minimum.value,
+            maximumThickness: maximum.value,
+        },
     };
 }

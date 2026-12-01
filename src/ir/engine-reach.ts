@@ -67,6 +67,9 @@ import {
     alphaToCoverageCpp,
     alphaToCoverageTarget,
     scenePbrMaterialIndexOf,
+    PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
+    PBR_UNLIT_TINT_REFUSAL,
+    recordPbrAlphaCutoff,
     physicsContainerShapeCpp,
     physicsMeshShapeCpp,
     physicsPrimitiveShapeCpp,
@@ -178,6 +181,7 @@ import {
     materialRecordProperties,
     materialTypeFamily,
     standardDiffuseTexture,
+    storedDiffuseOperand,
 } from "../compiler/assignments.js";
 import {
     carriedMaterialFacts,
@@ -321,6 +325,12 @@ import {
 import { doubleLiteral, floatLiteral, stringLiteral } from "../cpp-literals.js";
 import {
     PBR_LAYER_SETTERS,
+    PBR_SUBSURFACE,
+    pbrSubsurfaceCall,
+    type Color3Lanes,
+    type Vec2Lanes,
+    staticMaterialValueRefusal,
+    type PbrSubsurfaceField,
     pbrLayerArguments,
     pbrLayerOptionNames,
 } from "../pbr-layer-setters.js";
@@ -1788,6 +1798,43 @@ export function engineReach(
             (message) => refuse(call.node, message),
         );
     };
+    /** A tuple's `count` lanes, when generation knows them all. */
+    const knownLanes = (
+        value: IrExpression,
+        count: 2 | 3,
+    ): Color3Lanes | Vec2Lanes | undefined => {
+        const known = generationValue(value);
+        if (!isGenerationList(known) || known.length !== count)
+            return undefined;
+        const lanes = known.filter((lane) => typeof lane === "number");
+        if (lanes.length !== count) return undefined;
+        const [first = 0, second = 0, third = 0] = lanes;
+        return count === 3 ? [first, second, third] : [first, second];
+    };
+    /** A linear-RGB tuple's lanes, when generation knows all three. */
+    const knownColor3 = (value: IrExpression): Color3Lanes | undefined => {
+        const lanes = knownLanes(value, 3);
+        return lanes?.length === 3 ? lanes : undefined;
+    };
+    /**
+     * A texture a native slot takes as a `bbl::FileTexture`: the reach
+     * knows it loaded from a file; its spelling the alternative the
+     * `bbl::StoredTexture` the IR holds it in holds (`storedDiffuseOperand`).
+     */
+    const fileTexture = (
+        texture: IrExpression,
+        refusal: string,
+    ): ((cpp: string) => string) => {
+        const reached = runtimeValue(texture);
+        if (
+            pinnedHandleKind(texture.type) !== "texture" ||
+            reached?.kind !== "texture" ||
+            reached.storage !== "file"
+        )
+            refuse(texture.node, refusal);
+        return (cpp) =>
+            storedDiffuseOperand("file", `bbl::StoredTexture{${cpp}}`);
+    };
     /** The argument at `index` of an engine call, when it is passed. */
     const argument = (
         call: IrExpression,
@@ -2159,10 +2206,13 @@ export function engineReach(
                 return undefined;
             }
             // A PBR layer (`PBR_LAYER_SETTERS`) on the scene-code PBR
-            // material the reach knows: its options an object literal, what
-            // generation knows of them recorded, the rest spelled at run time.
+            // material the reach knows: its options an object literal, its
+            // switches known, what generation knows of the values recorded,
+            // the rest spelled at run time; its texture bound first.
             case "setPbrClearCoat":
-            case "setPbrIridescence": {
+            case "setPbrIridescence":
+            case "setPbrSheen":
+            case "setPbrAnisotropy": {
                 const setter = PBR_LAYER_SETTERS[name];
                 const index = scenePbrMaterialOf(name, call, args);
                 const options = argument(call, 1);
@@ -2181,12 +2231,24 @@ export function engineReach(
                         return value ? [[field.name, value] as const] : [];
                     }),
                 );
-                const knownNumber = (
-                    value: IrExpression,
-                ): number | undefined => {
-                    const known = generationValue(value);
-                    return typeof known === "number" ? known : undefined;
-                };
+                const switched = new Set(
+                    (setter.switches ?? []).flatMap((each) => {
+                        const value = fields.get(each.name);
+                        const known = value ? generationValue(value) : false;
+                        if (typeof known !== "boolean")
+                            refuse(value?.node ?? object.node, each.refusal);
+                        if (known) reachFeature(each.feature, call.node);
+                        return known ? [each.name] : [];
+                    }),
+                );
+                const texture =
+                    setter.texture && fields.get(setter.texture.name);
+                const textureCpp =
+                    texture &&
+                    fileTexture(
+                        texture,
+                        `${name}'s texture is a texture loaded from a file here.`,
+                    );
                 const flag = fields.get("isEnabled");
                 const flagKnown = flag && generationValue(flag);
                 const enabled = (spelled: () => string | undefined): string =>
@@ -2207,35 +2269,81 @@ export function engineReach(
                         () => enabled(() => field("isEnabled")?.boolean?.()),
                         (option) => {
                             const value = fields.get(option);
-                            if (!value) return undefined;
-                            const known = knownNumber(value);
+                            const spec = setter.options.find(
+                                (each) => each.name === option,
+                            );
+                            if (!value || !spec) return undefined;
+                            const fail = (kind: string): never =>
+                                refuse(
+                                    value.node,
+                                    `${name}'s ${option} is not ${kind} here.`,
+                                );
+                            const count = spec.lanes;
+                            const lanes = count && knownLanes(value, count);
+                            const number = generationValue(value);
+                            const known =
+                                lanes ??
+                                (!count && typeof number === "number"
+                                    ? number
+                                    : undefined);
+                            if (known === undefined && spec.staticRefusal)
+                                refuse(value.node, spec.staticRefusal);
+                            if (!count)
+                                return {
+                                    known,
+                                    cpp: () =>
+                                        typeof known === "number"
+                                            ? floatLiteral(known)
+                                            : `static_cast<float>(${
+                                                  field(option)?.number?.() ??
+                                                  fail("a number")
+                                              })`,
+                                };
                             return {
                                 known,
                                 cpp: () =>
-                                    known === undefined
-                                        ? `static_cast<float>(${
-                                              field(option)?.number?.() ??
-                                              refuse(
-                                                  value.node,
-                                                  `${name}'s ${option} is not a number here.`,
-                                              )
-                                          })`
-                                        : floatLiteral(known),
+                                    `bbl::${count === 3 ? "Color3" : "Vec2"}{${(
+                                        lanes?.map(floatLiteral) ??
+                                        (
+                                            field(option)?.lanes?.(count) ??
+                                            fail(`${count} numbers`)
+                                        ).map(
+                                            (lane) =>
+                                                `static_cast<float>(${lane})`,
+                                        )
+                                    ).join(", ")}}`,
                             };
                         },
                     );
-                setter.record(
-                    sceneManifest,
-                    index,
-                    flagKnown === true,
-                    layer(() => undefined).known,
-                );
+                const known = layer(() => undefined);
+                setter.record(sceneManifest, index, {
+                    isEnabled: flagKnown === true,
+                    number: known.number,
+                    color: known.color,
+                    vec2: known.vec2,
+                    hasTexture: texture !== undefined,
+                    switched: (each) => switched.has(each),
+                });
                 preparedCalls.set(call, (engine, operands) => {
                     const at = spelledOperand(call, name, operands);
-                    return reached.spell(engine, [
+                    const options = (option: string) => at(1).field?.(option);
+                    const set = reached.spell(engine, [
                         at(0).cpp,
-                        layer((option) => at(1).field?.(option)).arguments,
+                        layer(options).arguments,
                     ]);
+                    if (!setter.texture || !texture || !textureCpp) return set;
+                    const bound = options(setter.texture.name);
+                    return `(${setter.texture.spell(
+                        engine,
+                        at(0).cpp,
+                        textureCpp(
+                            bound?.cpp ??
+                                refuse(
+                                    texture.node,
+                                    `${name}'s texture has no spelling here.`,
+                                ),
+                        ),
+                    )}, ${set})`;
                 });
                 return undefined;
             }
@@ -2244,17 +2352,158 @@ export function engineReach(
             case "setPbrEmissive": {
                 const index = scenePbrMaterialOf(name, call, args);
                 const color = argument(call, 1);
-                const known = color && generationValue(color);
-                const [red, green, blue] = isGenerationList(known) ? known : [];
-                const channels =
-                    isGenerationList(known) &&
-                    known.length === 3 &&
-                    typeof red === "number" &&
-                    typeof green === "number" &&
-                    typeof blue === "number"
-                        ? ([red, green, blue] as const)
-                        : undefined;
-                sceneManifest.recordScenePbrEmissive(channels, index);
+                sceneManifest.recordScenePbrEmissive(
+                    color && knownColor3(color),
+                    index,
+                );
+                return undefined;
+            }
+            // The unlit stamp on the scene-code PBR material the reach
+            // knows, its tint a colour generation knows. A loaded
+            // material's is its container's fact, which needs the entry
+            // compiler's proof that the walk reaches every mesh: refused.
+            case "setPbrUnlit": {
+                const index = scenePbrMaterialOf(name, call, args);
+                const tint = argument(call, 1);
+                if (tint && !knownColor3(tint))
+                    return refuse(tint.node, PBR_UNLIT_TINT_REFUSAL);
+                sceneManifest.recordScenePbrUnlit(index);
+                return undefined;
+            }
+            // The alpha-test stamp, read when the scene first builds the
+            // material: once in run order, ahead of registration.
+            case "setPbrAlphaCutoff": {
+                if (atRunTime || registered || started)
+                    return refuse(call.node, PBR_ALPHA_CUTOFF_ORDER_REFUSAL);
+                const index = scenePbrMaterialOf(name, call, args);
+                const value = argument(call, 1);
+                const cutoff = value && generationValue(value);
+                if (!value || typeof cutoff !== "number")
+                    return refuse(
+                        value?.node ?? call.node,
+                        "setPbrAlphaCutoff's cutoff is a number generation knows here.",
+                    );
+                recordPbrAlphaCutoff(
+                    sceneManifest,
+                    index,
+                    cutoff,
+                    (message, at) =>
+                        refuse(
+                            at === "cutoff" ? value.node : call.node,
+                            message,
+                        ),
+                );
+                return undefined;
+            }
+            // Its options object literals (`PBR_SUBSURFACE`), every value
+            // known at generation, the thickness texture a file one.
+            case "setPbrSubsurface": {
+                const index = scenePbrMaterialOf(name, call, args);
+                const fieldsOf = (
+                    value: IrExpression,
+                    names: readonly string[],
+                    refusal: string,
+                ): ReadonlyMap<string, IrExpression> => {
+                    const object = unview(value);
+                    if (object.kind !== "object")
+                        return refuse(value.node, refusal);
+                    return new Map(
+                        object.layout.fields.flatMap((field, at) => {
+                            const each = object.fields[at];
+                            if (!names.includes(field.name))
+                                refuse(object.node, refusal);
+                            return each ? [[field.name, each] as const] : [];
+                        }),
+                    );
+                };
+                const options = argument(call, 1);
+                if (!options) return refuse(call.node, PBR_SUBSURFACE.refusal);
+                const top = fieldsOf(
+                    options,
+                    Object.keys(PBR_SUBSURFACE.groups),
+                    PBR_SUBSURFACE.refusal,
+                );
+                const groups = new Map(
+                    Object.entries(PBR_SUBSURFACE.groups).flatMap(
+                        ([group, { names, refusal }]) => {
+                            const value = top.get(group);
+                            return value
+                                ? [
+                                      [
+                                          group,
+                                          fieldsOf(value, names, refusal),
+                                      ] as const,
+                                  ]
+                                : [];
+                        },
+                    ),
+                );
+                if (!groups.has("translucency"))
+                    return refuse(
+                        options.node,
+                        PBR_SUBSURFACE.translucencyRequired,
+                    );
+                const property = (field: PbrSubsurfaceField) =>
+                    groups.get(field.group)?.get(field.name);
+                const texture = groups.get("thickness")?.get("texture");
+                const textureCpp =
+                    texture &&
+                    fileTexture(texture, PBR_SUBSURFACE.textureRefusal);
+                const resolve = {
+                    number: (field: PbrSubsurfaceField) => {
+                        const option = property(field);
+                        if (!option) return undefined;
+                        const value = generationValue(option);
+                        return typeof value === "number" &&
+                            Number.isFinite(value)
+                            ? { value, cpp: floatLiteral(value) }
+                            : refuse(
+                                  option.node,
+                                  staticMaterialValueRefusal(field.label),
+                              );
+                    },
+                    color: (field: PbrSubsurfaceField) => {
+                        const option = property(field);
+                        if (!option) return undefined;
+                        const value = knownColor3(option);
+                        return value &&
+                            value.every((lane) => Number.isFinite(lane))
+                            ? {
+                                  value,
+                                  cpp: `bbl::Color3{${value.map(floatLiteral).join(", ")}}`,
+                              }
+                            : refuse(
+                                  option.node,
+                                  staticMaterialValueRefusal(field.label, true),
+                              );
+                    },
+                };
+                const subsurface = pbrSubsurfaceCall(
+                    resolve,
+                    texture !== undefined,
+                );
+                sceneManifest.recordScenePbrSubsurface(
+                    subsurface.manifest,
+                    index,
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const thickness = at(1)
+                        .field?.("thickness")
+                        ?.field?.("texture");
+                    return subsurface.spell(
+                        engine,
+                        at(0).cpp,
+                        textureCpp &&
+                            textureCpp(
+                                thickness?.cpp ??
+                                    refuse(
+                                        call.node,
+                                        `${name}'s thickness texture has no spelling here.`,
+                                    ),
+                            ),
+                    );
+                });
                 return undefined;
             }
             // Composition decorates the meshes a call can reach; one the
@@ -4889,7 +5138,8 @@ export function engineReach(
      * knows (`knownElements`, the entry compiler's per-element
      * specialization), the loop's local at each; one whose body runs an
      * engine operation that reaches no other way out of run order
-     * (`needsRunOrder`), its iterable run once, in order, over a tuple the
+     * (`needsRunOrder`) or chooses a mesh's material over values
+     * generation does not know, its iterable run once, in order, over a tuple the
      * reach knows unchanged (an array literal a local or a field holds,
      * `unchangedLocal`, `unchangedField`; what `Promise.all` settles), the
      * local bound to each element, or over values generation knows, the
@@ -4908,7 +5158,8 @@ export function engineReach(
                     ? [[loop.local, elements[index]!] as const]
                     : [],
             );
-        if (elements && choosesMaterialBy(loop)) {
+        const chooses = choosesMaterialBy(loop);
+        if (elements && chooses) {
             walkPaths(
                 loop.iterable.node,
                 loop.body,
@@ -4916,7 +5167,7 @@ export function engineReach(
             );
             return true;
         }
-        if (!needsRunOrder(loop.body)) return false;
+        if (!chooses && !needsRunOrder(loop.body)) return false;
         const list = expression(loop.iterable);
         if (list?.kind === "tuple") {
             walkPaths(
