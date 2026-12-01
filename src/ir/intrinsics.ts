@@ -9,6 +9,11 @@ import type { GenerationValue } from "./engine.js";
 import type { IrExpression, IrFunction } from "./model.js";
 import { walkFunction } from "./walk.js";
 import {
+    eventParameterUse,
+    pointerEventRecordCpp,
+    type EventParameterUse,
+} from "./event-records.js";
+import {
     createMutationObserverCpp,
     MUTATION_OBSERVER_REFUSALS,
     mutationDisconnectCpp,
@@ -62,7 +67,6 @@ import {
     type UiMarkupElement,
 } from "../compiler/ui-static-markup.js";
 import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
-import { MOUSE_EVENT_NUMBERS } from "../compiler/properties.js";
 import { regexpConstruction } from "../compiler/regexp-unicode.js";
 import {
     cssPropertyName,
@@ -96,89 +100,6 @@ export type Held =
 /** A constant operand's value. */
 export type IntrinsicConstant =
     number | string | boolean | bigint | null | undefined;
-
-/** What a one-parameter function does with its parameter (`eventParameterUse`). */
-export interface EventParameterUse {
-    readonly members: readonly string[];
-    readonly methods: readonly string[];
-    readonly async: boolean;
-}
-
-/**
- * What `fn` does with its one parameter, among `functions` (the program's,
- * which a closure reading it may be): the members it reads, in any of
- * them, and the methods it calls directly on it in its own body, each a
- * name; undefined where it does anything else with it (passes it, stores
- * through it, reassigns it, calls a method of it from a nested function,
- * which may run after the dispatch).
- */
-export function eventParameterUse(
-    fn: IrFunction,
-    functions: readonly IrFunction[],
-): EventParameterUse | undefined {
-    const [parameter] = fn.parameters;
-    if (
-        fn.parameters.length !== 1 ||
-        !parameter ||
-        parameter.rest ||
-        parameter.initializer ||
-        parameter.local.reassigned
-    )
-        return undefined;
-    const local = parameter.local;
-    const isParameter = (expression: IrExpression): boolean => {
-        let read = expression;
-        while (read.kind === "view") read = read.value;
-        return read.kind === "local" && read.local === local;
-    };
-    const members = new Set<string>();
-    const methods = new Set<string>();
-    const accounted = new Set<IrExpression>();
-    let other = false;
-    for (const each of functions)
-        walkFunction(each, (expression) => {
-            if (
-                expression.kind === "property" &&
-                isParameter(expression.object)
-            ) {
-                members.add(expression.name);
-                accounted.add(expression.object);
-                return;
-            }
-            if (expression.kind !== "call") return;
-            const callee = expression.callee;
-            const receiver =
-                callee.kind === "method" || callee.kind === "intrinsic"
-                    ? callee.receiver
-                    : undefined;
-            if (!receiver || !isParameter(receiver)) return;
-            const name =
-                callee.kind === "method"
-                    ? callee.name
-                    : callee.kind === "intrinsic"
-                      ? /\.prototype\.(\w+)$/.exec(callee.name)?.[1]
-                      : undefined;
-            if (name === undefined || each !== fn) other = true;
-            else methods.add(name);
-            accounted.add(receiver);
-        });
-    for (const each of functions)
-        walkFunction(each, (expression) => {
-            if (isParameter(expression) && expression.kind !== "view") {
-                // A read some member or method use holds, through its views.
-                let held = false;
-                for (const use of accounted) {
-                    let read = use;
-                    while (read.kind === "view") read = read.value;
-                    if (read === expression) held = true;
-                }
-                if (!held) other = true;
-            }
-        });
-    return other
-        ? undefined
-        : { members: [...members], methods: [...methods], async: fn.async };
-}
 
 /** An intrinsic call's receiver or argument, spelled as it is held. */
 export interface IntrinsicOperand {
@@ -1197,10 +1118,9 @@ function domListenerRows(): [string, Speller][] {
 }
 
 /**
- * A pointer listener reading its event: called with a record of the
- * members it reads (`MOUSE_EVENT_NUMBERS`, the native event's fields) and
- * of the methods it calls during the dispatch (`DOM_EVENT_METHODS`; an
- * async listener calls none, as it may call after the dispatch).
+ * A pointer listener reading its event: called with its record
+ * (`pointerEventRecordCpp`); an async listener calls no method of it, as
+ * it may call after the dispatch.
  */
 function eventReadingListener(
     family: string,
@@ -1213,31 +1133,8 @@ function eventReadingListener(
         refuse(
             "An async DOM listener calling its event's methods, which may run after the dispatch, is not spelled yet.",
         );
-    const event = "const bbl::PlatformMouseEvent";
-    const fields = [
-        ...use.members.map((member) => {
-            const field = MOUSE_EVENT_NUMBERS.get(member);
-            return field
-                ? `bbl::ir::Value(static_cast<double>(event.${field}))`
-                : refuse(
-                      `A pointer listener's read of its event's ${member} is not spelled yet.`,
-                  );
-        }),
-        ...use.methods.map((method) => {
-            const native = DOM_EVENT_METHODS.get(method);
-            return native
-                ? `bbl::ir::event_method(event, +[](${event}& dispatched) { dispatched.${native}(); })`
-                : refuse(
-                      `A pointer listener's call of its event's ${method} is not spelled yet.`,
-                  );
-        }),
-    ];
-    const names = [...use.members, ...use.methods].map((name) =>
-        cppStringLiteral(name),
-    );
-    return `bbl::ir::event_reading_listener<bbl::PlatformMouseEvent>(listener, [](${event}& event) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${fields.join(", ")}}); })`;
+    return `bbl::ir::event_reading_listener<bbl::PlatformMouseEvent>(listener, ${pointerEventRecordCpp(use, "A pointer listener", refuse)})`;
 }
-
 /**
  * `window.addEventListener(type, listener)` in an application realm: the
  * window's error and rejection reports (`window_on_application_error`) and

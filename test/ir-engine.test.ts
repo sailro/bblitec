@@ -329,6 +329,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         engine: "v_engine",
         prepared: new Map(),
         callbacks: new Set(),
+        functions: [],
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
@@ -1393,12 +1394,17 @@ test("reads a glTF container's entities with the punctual lights its loader appe
         buildGlb({
             asset: { version: "2.0" },
             extensionsUsed: ["KHR_lights_punctual"],
-            extensions: { KHR_lights_punctual: { lights: [{ type: "point" }] } },
+            extensions: {
+                KHR_lights_punctual: { lights: [{ type: "point" }] },
+            },
             scene: 0,
             scenes: [{ nodes: [0] }],
             nodes: [
                 { name: "lamp", children: [1], translation: [0, 2, 0] },
-                { name: "bulb", extensions: { KHR_lights_punctual: { light: 0 } } },
+                {
+                    name: "bulb",
+                    extensions: { KHR_lights_punctual: { light: 0 } },
+                },
             ],
         }),
     );
@@ -1516,7 +1522,8 @@ main().catch(console.error);
         "const count = flip.children.push(box); void count;",
     ])
         assert.throws(
-            () => compileIrSource(source(body), { fileName: "children-copy.ts" }),
+            () =>
+                compileIrSource(source(body), { fileName: "children-copy.ts" }),
             (error: unknown) =>
                 error instanceof CompileError &&
                 error.detail ===
@@ -2635,6 +2642,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         engine: "v_engine",
         prepared: new Map(),
         callbacks: new Set(),
+        functions: [],
         preparedCalls: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
@@ -3388,7 +3396,10 @@ await startEngine(engine);
     // The clone, a scene node only the run knows the kind of, hangs under
     // the holder and joins its children as the node it is.
     assert.match(cpp, /bbl::set_scene_node_parent\(/);
-    assert.match(cpp, /std::visit\(\[&\]\(const auto& pushed\) \{[^\n]*bbl::push_transform_node_child\(/);
+    assert.match(
+        cpp,
+        /std::visit\(\[&\]\(const auto& pushed\) \{[^\n]*bbl::push_transform_node_child\(/,
+    );
     assert.ok(manifest.features.includes("mesh:clone"));
     assert.ok(manifest.features.includes("scene:node-transforms"));
 });
@@ -4190,21 +4201,40 @@ main().catch(console.error);
         "mesh:transform-node",
     ])
         assert.ok(features.has(feature), feature);
-    // A null parent unlinks; a predicate reading its event refuses by name.
+    // A null parent unlinks.
     assert.match(
         compileIrSource(source("{}", "null"), { fileName: "unparent.ts" }).cpp,
         /bbl::set_mesh_transform_parent\(\w+, \w+, bbl::TransformNodeHandle\{\}\);/,
     );
-    assert.throws(
-        () =>
-            compileIrSource(
-                source(
-                    "{ shouldHandlePointerDown: (event) => event.button === 0 }",
-                ),
-                { fileName: "deferral-event.ts" },
+    // A pointer predicate reading its event takes the record of what it
+    // reads; another use of the event, or a member no record carries, refuses.
+    assert.match(
+        compileIrSource(
+            source(
+                "{ shouldHandlePointerDown: (event) => event.button === 0 }",
             ),
-        /attachControl's shouldHandlePointerDown declares a parameter/,
+            { fileName: "deferral-event.ts" },
+        ).cpp,
+        /bbl::CameraControlOptions\{bbl::ir::event_predicate<bbl::PlatformMouseEvent>\(.+, \[\]\(const bbl::PlatformMouseEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"button"\}\); return bbl::ir::make_object\(shape, \{bbl::ir::Value\(static_cast<double>\(event\.button\)\)\}\); \}\), \{\}, \{\}\}/,
     );
+    for (const [deferrals, message] of [
+        [
+            '{ shouldHandlePointerDown: (event) => event.pointerType === "mouse" }',
+            /attachControl's shouldHandlePointerDown's read of its event's pointerType is not spelled yet/,
+        ],
+        [
+            "{ shouldHandlePointerDown: (event) => { event.preventDefault(); return true; } }",
+            /attachControl's shouldHandlePointerDown does other than read the members of the event it is called with/,
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(deferrals), {
+                    fileName: "deferral-event-refused.ts",
+                }),
+            message,
+            deferrals,
+        );
 });
 
 test("builds a navmesh, queries it and drives a crowd agent, its answers the program's values", () => {

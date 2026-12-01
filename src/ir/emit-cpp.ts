@@ -36,7 +36,6 @@ import {
     IR_GLOBAL_FUNCTIONS,
     IR_GLOBAL_VALUES,
     IR_INTRINSICS,
-    eventParameterUse,
     servedEventMethodCalls,
     regexpLiteralCpp,
     type Held,
@@ -44,6 +43,7 @@ import {
     type IntrinsicOperand,
     type IntrinsicSpelling,
 } from "./intrinsics.js";
+import { eventParameterUse } from "./event-records.js";
 import type {
     IrArgument,
     IrBinaryOperator,

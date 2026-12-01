@@ -132,6 +132,11 @@ import {
     VAT_HANDLE,
 } from "../engine-operations.js";
 import {
+    eventParameterUse,
+    eventReaderRefusal,
+    pointerEventRecordCpp,
+} from "./event-records.js";
+import {
     callbackFunction,
     engineConstantName,
     generationValue,
@@ -418,6 +423,8 @@ export interface EngineEmissionOptions {
     readonly engineSamples: 1 | 4 | undefined;
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
     readonly callbacks: ReadonlySet<IrFunction>;
+    /** The program's functions, which a callback's parameter may be read in (`eventParameterUse`). */
+    readonly functions: readonly IrFunction[];
     /**
      * Whether the program is a realm application (`EngineFacts.realm`): its
      * engine is created on the window's canvas and started as a promise.
@@ -534,11 +541,30 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             if (!value) return undefined;
                             const callback = callbackFunction(value.expression);
                             if (!callback || !options.callbacks.has(callback))
-                                refuse(
+                                return refuse(
                                     value.expression.node,
                                     `${name}'s ${member} is not a callback the engine reach walked.`,
                                 );
-                            return `bbl::ir::predicate_callback(${value.cpp})`;
+                            if (callback.parameters.length === 0)
+                                return {
+                                    cpp: `bbl::ir::predicate_callback(${value.cpp})`,
+                                    event: false,
+                                };
+                            // The pointer event its member is called with,
+                            // which it reads (the reach checked it).
+                            const use =
+                                eventParameterUse(
+                                    callback,
+                                    options.functions,
+                                ) ??
+                                refuse(
+                                    value.expression.node,
+                                    eventReaderRefusal(`${name}'s ${member}`),
+                                );
+                            return {
+                                cpp: `bbl::ir::event_predicate<bbl::PlatformMouseEvent>(${value.cpp}, ${pointerEventRecordCpp(use, `${name}'s ${member}`, (message) => refuse(value.expression.node, message))})`,
+                                event: true,
+                            };
                         }),
                     );
                 if (
@@ -1108,7 +1134,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return value.handle === "scene-node" ||
                     value.handle === "mesh" ||
                     value.handle === "transform-node"
-                    ? PARENT_STORE.union.cpp(options.engine, object.cpp, value.cpp)
+                    ? PARENT_STORE.union.cpp(
+                          options.engine,
+                          object.cpp,
+                          value.cpp,
+                      )
                     : refuse(node, PARENT_STORE.union.refusal);
             // A mesh's or a transform node's parent (the reach reached
             // `PARENT_STORE.features`).
