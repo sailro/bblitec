@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+    copyFileSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+    writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
@@ -15,6 +23,8 @@ import {
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 import { emitUpstreamGenerated } from "../src/upstream-lower.js";
+import { readAssetBytesSync } from "../src/compiler/asset-bytes-sync.js";
+import { buildGlb } from "./glb-fixture.js";
 import {
     engineCallName,
     engineStage,
@@ -1374,6 +1384,87 @@ main().catch(console.error);
     );
 });
 
+test("reads a glTF container's entities with the punctual lights its loader appends", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-lights-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "lamp.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            extensionsUsed: ["KHR_lights_punctual"],
+            extensions: { KHR_lights_punctual: { lights: [{ type: "point" }] } },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [
+                { name: "lamp", children: [1], translation: [0, 2, 0] },
+                { name: "bulb", extensions: { KHR_lights_punctual: { light: 0 } } },
+            ],
+        }),
+    );
+    const source = (use: string) =>
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { AssetContainer, Mesh } from "babylon-lite";
+function collectMeshes(container: AssetContainer): Mesh[] {
+    const out: Mesh[] = [];
+    const stack: unknown[] = [...container.entities];
+    while (stack.length > 0) {
+        const node = stack.pop() as { _gpu?: unknown; material?: unknown; children?: unknown[] } | undefined;
+        if (!node) continue;
+        if ("_gpu" in node && "material" in node) out.push(node as unknown as Mesh);
+        if (node.children?.length) stack.push(...node.children);
+    }
+    return out;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const loaded = await loadGltf(engine, "lamp.glb");
+    ${use}
+    addToScene(scene, loaded);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (use: string) =>
+        compileIrSource(source(use), {
+            fileName: join(directory, "main.ts"),
+            readAssetBytes: readAssetBytesSync,
+        });
+    // The root, then the light: each answers what the walk reads of it.
+    const { cpp, manifest } = compile(
+        "console.log(collectMeshes(loaded).length);",
+    );
+    assert.match(cpp, /bbl::ir::asset_entities\(/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/entities-lights");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A light is no scene node handle: no use holds an entity as one.
+    assert.throws(
+        () =>
+            compile(
+                "for (const entity of loaded.entities) addToScene(scene, entity as unknown as Mesh);",
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.",
+    );
+});
+
 test("pushes a child onto a scene node's own children list, and refuses any other change of a children read", (t) => {
     const source = (body: string) =>
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createTransformNode, registerScene, startEngine } from "babylon-lite";
@@ -1415,6 +1506,10 @@ main().catch(console.error);
     for (const body of [
         "const list = flip.children; list.push(box);",
         "flip.children.pop();",
+        "flip.children.splice(0, 1);",
+        "flip.children.sort();",
+        "flip.children.unshift(box);",
+        "flip.children.reverse();",
         "flip.children[0] = box;",
         "flip.children.length = 0;",
         "const count = flip.children.push(box); void count;",
@@ -2907,7 +3002,7 @@ main().catch(console.error);
         readAssetBytes: document({}),
     });
     assert.ok(lowered.parts.features.has("loader:gltf"));
-    // A punctual light is an entity too: the list is not the root alone.
+    // A punctual light is an entity too, no scene node to add as the root.
     assert.throws(
         () =>
             lowerIrSource(source, {
@@ -2916,7 +3011,7 @@ main().catch(console.error);
                     KHR_lights_punctual: { lights: [{ type: "point" }] },
                 }),
             }),
-        /without punctual lights/,
+        /what the IR runtime does not answer/,
     );
 });
 
@@ -4761,7 +4856,7 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /canvas/);
 });
 
-test("spells a glTF container's entities as its root alone, whose scene nodes the engine reads, and refuses a document with punctual lights", () => {
+test("spells a glTF container's entities, whose scene nodes the engine reads, and refuses an entity held as an engine object where the loader appends lights", () => {
     const source = (
         helper: string,
         use: string,
@@ -4970,12 +5065,11 @@ main().catch(console.error);
     console.log(owners.size);`;
     assert.match(compile(owners("children")).cpp, /bbl::ir::asset_entities\(/);
     refuses(unfollowed, owners("position"));
+    // An appended light is no scene node handle: an entity held as one refuses.
     assert.throws(
         () => compile(filled, true),
         (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail ===
-                "Reading container.entities as a list needs a glTF document without punctual lights: a loader that appends them has entities that are not scene nodes.",
+            error instanceof CompileError && error.detail === unfollowed,
     );
 });
 

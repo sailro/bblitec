@@ -114,15 +114,18 @@ const READ_KEYS: ReadonlySet<string> = new Set([...TESTED_KEYS, "skeleton"]);
  * node as an engine object type, which emission spells through the engine.
  * A node is followed through the locals it is bound or assigned to, the
  * loops over a list of them, and the parameters of the program functions it
- * is passed to.
+ * is passed to. Where the loader appended `lights` to the entities, no
+ * scene node handle, no use holds a node as an engine object.
  */
 export function readsOnlyAnsweredSceneNodes(
     entities: ts.Expression,
     checker: ts.TypeChecker,
+    lights = false,
 ): boolean {
     const nodes = new Set<ts.Symbol>();
     const lists = new Set<ts.Symbol>();
     const held = (expression: ts.Expression): boolean =>
+        !lights &&
         pinnedHandleKind(checker.getTypeAtLocation(expression)) !== undefined;
     /** The expression an operand's value passes to, past its wrappers. */
     const outer = (expression: ts.Expression): ts.Expression => {

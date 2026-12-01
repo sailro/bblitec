@@ -7184,18 +7184,20 @@ export function engineReach(
         mapSetValues.set(call, values);
     };
     /**
-     * A container's `entities` read as a list: a glTF container's whose
-     * document declares no punctual light, its synthetic root alone; the
-     * program reaches its scene nodes (`scene:node-transforms`).
+     * A container's `entities` read as a list: a glTF container's, its
+     * synthetic root, then each punctual light its loader appended, which
+     * the program reaches only through what the IR runtime answers of a
+     * light (`followedEntitiesRead`); the program reaches its scene nodes
+     * (`scene:node-transforms`).
      */
     const entitiesList = (
         owner: Reached & { kind: "asset" },
         read: IrExpression,
     ): void => {
         if (!owner.asset) refuse(read.node, ENTITIES_LIST_REFUSALS.container);
-        if (gltfEntitiesSoleRoot(gltf, read.node, owner.asset) !== true)
-            refuse(read.node, ENTITIES_LIST_REFUSALS.lights);
-        if (!followedEntitiesRead(read))
+        const lights =
+            gltfEntitiesSoleRoot(gltf, read.node, owner.asset) !== true;
+        if (!followedEntitiesRead(read, lights))
             refuse(
                 read.node,
                 "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.",
@@ -7216,9 +7218,14 @@ export function engineReach(
      * (`recursiveMeshFlattenFill`), where every use the program makes of
      * them is one it answers (`readsOnlyAnsweredSceneNodes`), as an entity
      * held as an engine handle type (emission spells it through the
-     * engine), or as each entity a loop only adds to a scene.
+     * engine), or as each entity a loop only adds to a scene. Where the
+     * loader appended `lights`, which are no scene node handle, only the
+     * proven flattens and the uses the runtime answers of a light.
      */
-    const followedEntitiesRead = (read: IrExpression): boolean => {
+    const followedEntitiesRead = (
+        read: IrExpression,
+        lights: boolean,
+    ): boolean => {
         const enclosing = ts.findAncestor(read.node, ts.isFunctionDeclaration);
         if (enclosing && sourceMeshFlattenWalk(enclosing)) return true;
         const loop = ts.findAncestor(read.node, ts.isForOfStatement);
@@ -7241,9 +7248,10 @@ export function engineReach(
             return true;
         if (
             ts.isExpression(read.node) &&
-            readsOnlyAnsweredSceneNodes(read.node, checker)
+            readsOnlyAnsweredSceneNodes(read.node, checker, lights)
         )
             return true;
+        if (lights) return false;
         if (!heldEntities) {
             const held = new Set<IrExpression>();
             const entitiesOf = (
@@ -8235,7 +8243,8 @@ export function engineReach(
                 reached?.kind === "particle-set" ||
                 reached?.kind === "particle-system" ||
                 reached?.kind === "animation-clip" ||
-                reached?.kind === "text-font"
+                reached?.kind === "text-font" ||
+                reached?.kind === "node-block-loader"
             )
                 generationLocals.add(each.local);
         } else if (each.kind === "block")
