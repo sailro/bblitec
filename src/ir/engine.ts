@@ -35,6 +35,8 @@ import { hostUiTags } from "../compiler/host-ui.js";
 import { unwrapExpression } from "../compiler/syntax.js";
 import { isFrameYield } from "../compiler/promise-executor.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
+import { foldMathCall } from "../compiler/math-intrinsics.js";
+import { holdsOnly } from "../compiler/type-facts.js";
 import {
     implicitEngineCanvasIds,
     type PrimaryCanvasContext,
@@ -243,6 +245,8 @@ export function engineStage(
     pruneSettledBranches(program);
     flattenLiteralSpreads(program);
     splitCreationCases(program, checker);
+    // The split replaced creations locals are declared with.
+    recordLocalInitializers(program);
     const generationOnly = nodeBlockLoaderFunctions(program);
     const realm =
         pageRealm ||
@@ -1397,34 +1401,61 @@ function bodyValue(
  * `parseFloat` of a known string, and a read of a query a
  * `URLSearchParams` built from a known text holds (search-params.ts).
  */
-/** The pure numeric `Math` members generation answers for numbers it knows. */
-const GENERATION_MATH: ReadonlyMap<string, (...values: number[]) => number> =
-    new Map([
-        ["Math.round", Math.round],
-        ["Math.floor", Math.floor],
-        ["Math.ceil", Math.ceil],
-        ["Math.trunc", Math.trunc],
-        ["Math.abs", Math.abs],
-        ["Math.sign", Math.sign],
-        ["Math.min", Math.min],
-        ["Math.max", Math.max],
-    ]);
+/**
+ * Whether generation reads an approximated `Math` member's JavaScript
+ * value (`foldMathCall`'s `formatted`): only where the entry compiler
+ * does, into text JavaScript formats (a number's `toFixed`) or an
+ * argument of a function it evaluates for a scalar; the exact members fold
+ * everywhere.
+ */
+let formattedMath = false;
+function withFormattedMath<T>(run: () => T): T {
+    const outer = formattedMath;
+    formattedMath = true;
+    try {
+        return run();
+    } finally {
+        formattedMath = outer;
+    }
+}
+
+/** The number methods whose text JavaScript formats from their receiver. */
+const NUMBER_FORMATS: ReadonlySet<string> = new Set([
+    "toFixed",
+    "toExponential",
+    "toPrecision",
+]);
+
+/** A receiver's value, formatted where a number method formats it (`withFormattedMath`). */
+function receiverValue(
+    receiver: IrExpression,
+    name: string,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    return NUMBER_FORMATS.has(name)
+        ? withFormattedMath(() => generationValue(receiver))
+        : generationValue(receiver);
+}
 
 function generationCall(
     call: IrExpression & { kind: "call" },
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     if (call.arguments.some((argument) => argument.spread))
         return UNKNOWN_AT_GENERATION;
-    const values = call.arguments.map((argument) =>
-        generationValue(argument.value),
-    );
+    const called = programCallee(call);
+    const arguments_ = () =>
+        call.arguments.map((argument) => generationValue(argument.value));
+    // A function generation evaluates for a scalar takes its arguments as
+    // JavaScript formats them.
+    const values =
+        called && holdsOnly(called.returnType, ["number", "string", "boolean"])
+            ? withFormattedMath(arguments_)
+            : arguments_();
     if (call.callee.kind === "method" && call.callee.receiver)
         return knownMethodCall(
-            generationValue(call.callee.receiver),
+            receiverValue(call.callee.receiver, call.callee.name),
             call.callee.name,
             values,
         );
-    const called = programCallee(call);
     if (called) return returnedValue(called, call.arguments, values);
     if (call.callee.kind !== "intrinsic") return UNKNOWN_AT_GENERATION;
     const [first, second] = values;
@@ -1433,19 +1464,22 @@ function generationCall(
     );
     if (method && call.callee.receiver)
         return knownMethodCall(
-            generationValue(call.callee.receiver),
+            receiverValue(call.callee.receiver, method[1]!),
             method[1]!,
             values,
         );
-    // A pure numeric `Math` member of numbers generation knows: JavaScript's own answer.
-    const math = GENERATION_MATH.get(call.callee.name);
+    // A `Math` member of numbers generation knows, as the entry compiler
+    // folds it (`foldMathCall`, the one table).
+    const math = /^Math\.(\w+)$/.exec(call.callee.name);
     if (math) {
         const numbers = values.filter(
             (value): value is number => typeof value === "number",
         );
-        return numbers.length === values.length
-            ? math(...numbers)
-            : UNKNOWN_AT_GENERATION;
+        return (
+            (numbers.length === values.length
+                ? foldMathCall(math[1]!, numbers, formattedMath)
+                : undefined) ?? UNKNOWN_AT_GENERATION
+        );
     }
     switch (call.callee.name) {
         case "parseFloat":
