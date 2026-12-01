@@ -2075,12 +2075,13 @@ function inert(value: IrExpression): boolean {
  * generation settles its condition and evaluating it runs no code, as the
  * entry compiler lowers a condition it settled: the other branch is
  * unreachable, and its machinery (an import, an engine operation) is not
- * reached. A pruned conditional is its branch viewed at its type.
+ * reached. A pruned conditional is its branch viewed at its type. A test
+ * of the page's canvas holds (`pageCanvasRead`).
  */
 function pruneSettledBranches(program: IrProgram): void {
     const reads = definesAccessors(program);
     const settled = (test: IrExpression): boolean | undefined =>
-        settledTest(test, reads);
+        settledTest(test, reads) ?? (pageCanvasRead(test) || undefined);
     // The branches not taken, whose functions go once nothing else reaches them.
     const dropped: (IrExpression | IrBlock)[] = [];
     for (const fn of program.functions) {
@@ -2706,16 +2707,13 @@ function settleEntryWrapper(
     checker: ts.TypeChecker,
     settle: boolean,
 ): { function: IrFunction; settled: readonly ts.Node[] } | undefined {
-    // A top-level call, or the one call a top-level test of the page's
-    // canvas guards (`if (canvas) void scene(canvas);`): the native window
-    // always holds that canvas (`ui_primary_canvas`).
+    // A top-level call, or the one call of the block a settled test left
+    // (`if (canvas) void scene(canvas);`, the page canvas holding:
+    // `pageCanvasRead`).
     const sites = program.entry.body.statements.flatMap(
         (statement, index, statements) =>
-            statement.kind === "if" &&
-            !statement.otherwise &&
-            statement.then.statements.length === 1 &&
-            pageCanvasRead(statement.test)
-                ? [{ statements: statement.then.statements, index: 0 }]
+            statement.kind === "block" && statement.body.statements.length === 1
+                ? [{ statements: statement.body.statements, index: 0 }]
                 : [{ statements, index }],
     );
     for (const { statements, index } of sites) {
@@ -3295,7 +3293,64 @@ function countBlocks(
     return count;
 }
 
-function nestedBlocks(statement: IrStatement): IrBlock[] {
+const assignedReadsOf = new WeakMap<
+    IrFunction,
+    ReadonlyMap<IrExpression, IrExpression>
+>();
+
+/**
+ * The value a read of a local no other function reads or writes
+ * (`captured`) reads, where a plain assignment or a declaration in its
+ * block gave it, and no statement between them in that block writes it:
+ * whatever runs between, the read reads that value.
+ */
+export function assignedValueRead(
+    read: IrExpression & { kind: "local" },
+): IrExpression | undefined {
+    const { local } = read;
+    if (local.captured) return undefined;
+    let reads = assignedReadsOf.get(local.function);
+    if (!reads) {
+        const found = new Map<IrExpression, IrExpression>();
+        const block = (body: IrBlock): void => {
+            const facts = new Map<IrLocal, IrExpression>();
+            for (const statement of body.statements) {
+                const written = new Set<IrLocal>();
+                const readsHere: (IrExpression & { kind: "local" })[] = [];
+                walker((value) => {
+                    if (
+                        (value.kind === "assign" || value.kind === "update") &&
+                        value.target.kind === "local"
+                    )
+                        written.add(value.target.local);
+                    if (value.kind === "local") readsHere.push(value);
+                }).block({ statements: [statement] });
+                for (const each of readsHere) {
+                    const fact = facts.get(each.local);
+                    if (fact && !written.has(each.local)) found.set(each, fact);
+                }
+                for (const each of written) facts.delete(each);
+                if (
+                    statement.kind === "expression" &&
+                    statement.value.kind === "assign" &&
+                    statement.value.operator === undefined &&
+                    statement.value.target.kind === "local"
+                )
+                    facts.set(statement.value.target.local, statement.value.value);
+                else if (statement.kind === "declare" && statement.initializer)
+                    facts.set(statement.local, statement.initializer);
+                for (const nested of nestedBlocks(statement)) block(nested);
+            }
+        };
+        block(local.function.body);
+        reads = found;
+        assignedReadsOf.set(local.function, reads);
+    }
+    return reads.get(read);
+}
+
+/** The blocks a statement holds directly. */
+export function nestedBlocks(statement: IrStatement): IrBlock[] {
     switch (statement.kind) {
         case "block":
         case "labeled":

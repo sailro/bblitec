@@ -2707,6 +2707,90 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("light:hemispheric"));
 });
 
+test("refuses a setter on one of the PBR materials a creation at run time makes, whose record they all share", () => {
+    const source = (
+        inHelper: string,
+        outside: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, setPbrEmissive, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = (color: [number, number, number]) => {
+        const result = createPbrMaterial({});
+        result.baseColorFactor = [...color, 1];
+        ${inHelper}
+        return result;
+    };
+    const white = material([0.65, 0.65, 0.65]);
+    const glow = material([0, 0, 0]);
+    ${outside}
+    const plain = createBox(engine);
+    plain.material = white;
+    addToScene(scene, plain);
+    const lit = createBox(engine);
+    lit.material = glow;
+    addToScene(scene, lit);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("", "setPbrEmissive(glow, [0.8, 0.28, 0.08]);"),
+                { fileName: "shared-profile.ts" },
+            ),
+        /setPbrEmissive on one of the PBR materials a creation at run time makes is not reached yet/,
+    );
+    // Every material of the creation takes it: the record they share.
+    const { manifest } = compileIrSource(
+        source("setPbrEmissive(result, [0.8, 0.28, 0.08]);", ""),
+        { fileName: "every-profile.ts" },
+    );
+    assert.equal(manifest.scenePbrMaterials?.[0]?.hasEmissiveColor, true);
+});
+
+test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
+    const source = (
+        handler: string,
+    ) => `import { addToScene, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function scene(canvas: HTMLCanvasElement): Promise<void> {
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    try {
+        addToScene(scene, createHemisphericLight([0, 1, 0], 1));
+    } catch (error) {
+        ${handler}
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+if (canvas) {
+    void scene(canvas);
+}
+`;
+    const { manifest } = compileIrSource(source("console.error(error);"), {
+        fileName: "try-catch.ts",
+    });
+    assert.ok(manifest.features.includes("light:hemispheric"));
+    // A light the handler adds joins the scene's lights only where
+    // something threw, which run order does not walk.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "addToScene(scene, createHemisphericLight([0, -1, 0], 1));",
+                ),
+                { fileName: "try-catch-light.ts" },
+            ),
+        /records per call, where the engine reach does not walk it once in run order/,
+    );
+});
+
 test("adds a glTF container's entities out of run order where they are its root alone", () => {
     const source = `import { addToScene, createEngine, createSceneContext, createArcRotateCamera, loadGltf, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -4765,6 +4849,36 @@ main().catch(console.error);
         unfollowed,
         "    (container.entities[0] as unknown as { position: { x: number } }).position.x = 1;",
     );
+    // Scene nodes followed through the program functions they are passed
+    // to, each use one the runtime answers (a map of each named node's
+    // meshes); a key it does not answer refuses.
+    const owners = (key: string) => `    function isMeshNode(node: unknown): node is Mesh {
+        return typeof node === "object" && node !== null && "_gpu" in node;
+    }
+    function hasChildren(node: unknown): node is SceneNode {
+        return typeof node === "object" && node !== null && "${key}" in node && Array.isArray((node as { children?: unknown }).children);
+    }
+    function collectByOwner(node: SceneNode, ownerName: string, out: Map<string, Mesh[]>): void {
+        for (const child of node.children) {
+            if (isMeshNode(child)) {
+                const list = out.get(ownerName) ?? [];
+                list.push(child);
+                out.set(ownerName, list);
+            }
+            if (hasChildren(child)) {
+                collectByOwner(child, isMeshNode(child) ? ownerName : child.name, out);
+            }
+        }
+    }
+    const owners = new Map<string, Mesh[]>();
+    for (const entity of container.entities) {
+        if (hasChildren(entity)) {
+            collectByOwner(entity, entity.name, owners);
+        }
+    }
+    console.log(owners.size);`;
+    assert.match(compile(owners("children")).cpp, /bbl::ir::asset_entities\(/);
+    refuses(unfollowed, owners("position"));
     assert.throws(
         () => compile(filled, true),
         (error: unknown) =>
@@ -5462,6 +5576,31 @@ main().catch(console.error);
             "const casters = [box]; setShadowTaskCasterMeshes(light.shadowGenerator, casters);",
         ),
         /"dynamicCasters":true/,
+    );
+    // Out of run order, a list the run builds records the same dynamic
+    // casters at every call; an array literal names each call's meshes.
+    const perFrame = (list: string) =>
+        source(
+            `const shadows = light.shadowGenerator;
+    setShadowTaskCasterMeshes(shadows, [box]);
+    onBeforeRender(scene, () => {
+        ${list}
+        setShadowTaskCasterMeshes(shadows, next);
+    });`,
+        ).replace("registerSceneWithShadowSupport,", "onBeforeRender, registerSceneWithShadowSupport,");
+    const dynamic = lowerIrSource(
+        perFrame(
+            "const next: (typeof box)[] = []; if (Math.random() > 0.5) next.push(box);",
+        ),
+        { fileName: "per-frame-casters.ts" },
+    ).parts.records([]);
+    assert.match(JSON.stringify(dynamic), /"dynamicCasters":true/);
+    assert.throws(
+        () =>
+            compileIrSource(perFrame("const next = 0;").replace("shadows, next", "shadows, [box]"), {
+                fileName: "per-frame-literal.ts",
+            }),
+        /records per call, where the engine reach does not walk it once in run order/,
     );
 });
 
@@ -8405,6 +8544,42 @@ removeFromScene(scene, meshes[0]!);`,
     assert.match(
         unknown.cpp,
         /bbl::remove_from_scene\([^;]*, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\([^;]*, 0\.0\), "a mesh"\)\)/,
+    );
+});
+
+test("knows a reassigned mesh local out of run order after its assignment in the same block", () => {
+    const source = (
+        early: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, createStandardMaterial, registerScene, removeFromScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const mat = createStandardMaterial();
+let shown = createBox(engine);
+shown.material = mat;
+addToScene(scene, shown);
+if (Math.random() > 0.5) {
+    removeFromScene(scene, shown);
+    ${early}shown = createSphere(engine);
+    shown.material = mat;
+    addToScene(scene, shown);
+}
+await registerScene(scene);
+await startEngine(engine);
+`;
+    const { cpp } = compileIrSource(source(""), { fileName: "reassigned.ts" });
+    assert.match(
+        cpp,
+        /= \(bbl::upstream::begin_scene_mesh_profile\([^;]*bbl::create_sphere\([^;]*;\s*bbl::set_mesh_material\(l0_engine, g\d+_shown\.ref\("shown"\), g\d+_mat\.ref\("mat"\)\);/,
+    );
+    // Before the assignment, the read is what run order left in the local,
+    // which a block walked out of run order does not know.
+    assert.throws(
+        () =>
+            compileIrSource(source("shown.material = mat;\n    "), {
+                fileName: "reassigned-early.ts",
+            }),
+        /on an object it does not know or where run order settles it/,
     );
 });
 
