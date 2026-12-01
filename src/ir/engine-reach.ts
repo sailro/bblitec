@@ -199,6 +199,7 @@ import {
     loopIterable,
     unchangedField,
     unwrittenField,
+    constructorField,
     unchangedLocal,
     rewriteBlocks,
     programCallee,
@@ -490,6 +491,7 @@ import {
 } from "../pbr-layer-setters.js";
 import type {
     IrBlock,
+    IrClass,
     IrExpression,
     IrFunction,
     IrLocal,
@@ -881,6 +883,15 @@ type Reached =
     /** An object literal's fields, by name. */
     | {
           readonly kind: "record";
+          readonly fields: ReadonlyMap<string, Reached | undefined>;
+      }
+    /**
+     * The one instance of a program class its constructor, followed in
+     * run order, made: the fields that constructor stored, by name.
+     */
+    | {
+          readonly kind: "instance";
+          readonly owner: IrClass;
           readonly fields: ReadonlyMap<string, Reached | undefined>;
       };
 
@@ -6701,6 +6712,10 @@ function reachOnce(
     ): Reached | undefined =>
         owner?.kind === "record"
             ? recordField(owner, name)
+            : owner?.kind === "instance"
+              ? constructorField(program, owner.owner, name)
+                  ? owner.fields.get(name)
+                  : undefined
             : owner?.kind === "ssao-task" && name === "temporal"
               ? { kind: "ssao-temporal", manifest: owner.manifest }
               : owner?.kind === "mesh" && name === "material"
@@ -7581,6 +7596,8 @@ function reachOnce(
             }
             case "local":
                 return bound(value.local);
+            case "this":
+                return thisInstance(value);
             case "property": {
                 const owner = expression(value.object);
                 ssaoRead(owner, value.node, value.name);
@@ -7914,6 +7931,19 @@ function reachOnce(
                     value.target.kind === "property"
                         ? expression(value.target.object)
                         : undefined;
+                // A field the constructor run order follows stores on its
+                // instance (`constructorField`).
+                const target = value.target;
+                const storedOn =
+                    target.kind === "property" && value.operator === undefined
+                        ? thisOwners.get(unview(target.object))
+                        : undefined;
+                if (
+                    target.kind === "property" &&
+                    storedOn &&
+                    constructing.at(-1) === storedOn
+                )
+                    instances.get(storedOn)?.set(target.name, stored);
                 if (value.target.kind !== "local")
                     cameraWrite(
                         value.target,
@@ -7984,6 +8014,43 @@ function reachOnce(
                 else if (value.target.kind === "local" && stored)
                     values.set(value.target.local, stored);
                 return stored;
+            }
+            // A program class's constructor running engine operations,
+            // at its one `new` in run order: followed as a call is, its
+            // `this` the one instance (`instances`).
+            case "new": {
+                const fn = value.class.construct;
+                if (
+                    !fn ||
+                    !engineFunctions.running.has(fn) ||
+                    !calledOnce(fn) ||
+                    value.arguments.some((argument) => argument.spread)
+                ) {
+                    reachUnordered(value);
+                    return undefined;
+                }
+                const args = value.arguments.map((argument) =>
+                    expression(argument.value),
+                );
+                if (instances.has(value.class))
+                    severalInstances.add(value.class);
+                const fields = new Map<string, Reached | undefined>();
+                instances.set(value.class, fields);
+                followedCalls.add(value);
+                constructing.push(value.class);
+                try {
+                    follow(
+                        fn,
+                        value.arguments.map((argument) => argument.value),
+                        args,
+                        value.node,
+                    );
+                } finally {
+                    constructing.pop();
+                }
+                return severalInstances.has(value.class)
+                    ? undefined
+                    : { kind: "instance", owner: value.class, fields };
             }
             default:
                 reachUnordered(value);
@@ -8740,6 +8807,32 @@ function reachOnce(
      */
     const atRunTime = new Map<IrExpression, Reached | undefined>();
     /**
+     * The fields of the one instance of each program class whose
+     * constructor run order followed (`new` at its one site), as it
+     * stores them; a class followed again holds no one instance.
+     */
+    const instances = new Map<IrClass, Map<string, Reached | undefined>>();
+    const severalInstances = new Set<IrClass>();
+    /** The classes whose constructor run order follows now, innermost last. */
+    const constructing: IrClass[] = [];
+    /** Each `this` of a class's method or constructor, by that class. */
+    const thisOwners = new Map<IrExpression, IrClass>();
+    for (const fn of program.functions)
+        if (fn.owner) {
+            const owner = fn.owner;
+            walkFunction(fn, (each) => {
+                if (each.kind === "this") thisOwners.set(each, owner);
+            });
+        }
+    /** The one instance a `this` is, its class's (`instances`). */
+    const thisInstance = (read: IrExpression): Reached | undefined => {
+        const owner = thisOwners.get(read);
+        const fields = owner && instances.get(owner);
+        return owner && fields && !severalInstances.has(owner)
+            ? { kind: "instance", owner, fields }
+            : undefined;
+    };
+    /**
      * What run order bound a value to, read without reaching anything: a
      * local's bound value, else its initializer's, else, for a `for...of`
      * binding, an element of its iterable's (`elementOf`); a member of those.
@@ -8748,6 +8841,7 @@ function reachOnce(
         const read = unview(value);
         if (read.kind === "property")
             return member(boundValue(read.object), read.name);
+        if (read.kind === "this") return thisInstance(read);
         if (read.kind !== "local") return undefined;
         if (values.has(read.local) || read.local.reassigned)
             return bound(read.local);
@@ -9155,16 +9249,18 @@ function reachOnce(
                     childrenWrites.push(expression);
                 if (expression.kind === "closure")
                     referenced.add(expression.function);
-                if (
+                // A `new` calls its class's constructor.
+                const callee =
                     expression.kind === "call" &&
                     expression.callee.kind === "function"
-                ) {
-                    callers.set(expression.callee.function, [
-                        ...(callers.get(expression.callee.function) ?? []),
-                        fn,
-                    ]);
-                    callSites.set(expression.callee.function, [
-                        ...(callSites.get(expression.callee.function) ?? []),
+                        ? expression.callee.function
+                        : expression.kind === "new"
+                          ? expression.class.construct
+                          : undefined;
+                if (callee) {
+                    callers.set(callee, [...(callers.get(callee) ?? []), fn]);
+                    callSites.set(callee, [
+                        ...(callSites.get(callee) ?? []),
                         expression,
                     ]);
                 }
@@ -12081,6 +12177,8 @@ function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
                 expression.callee.kind === "function"
             )
                 called.add(expression.callee.function);
+            else if (expression.kind === "new" && expression.class.construct)
+                called.add(expression.class.construct);
         });
         callees.set(fn, called);
     }

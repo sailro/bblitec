@@ -3457,6 +3457,43 @@ await startEngine(engine);
     assert.equal(cpp.match(/bbl::add_to_scene\(/g)?.length, 3, cpp);
 });
 
+test("follows a class constructor at its one new in run order, its instance's fields read by its methods", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createBox, createEngine, createFreeCamera, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, FreeCamera, Mesh, SceneContext } from "babylon-lite";
+class Rig {
+    private readonly camera: FreeCamera;
+    private readonly box: Mesh;
+    private frame = 0;
+    constructor(engine: EngineContext, scene: SceneContext) {
+        this.camera = createFreeCamera({ x: 0, y: 1, z: -5 }, { x: 0, y: 0, z: 0 });
+        this.camera.nearPlane = 0.1;
+        scene.camera = this.camera;
+        this.box = createBox(engine, 1);
+        addToScene(scene, this.box);
+    }
+    step(): void {
+        this.frame++;
+        this.box.position.set(0, Math.sin(this.frame / 30), 0);
+    }
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+const rig = new Rig(engine, scene);
+onBeforeRender(scene, () => rig.step());
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "class-rig.ts" },
+    );
+    // The camera, a factory without a runtime profile, is made in run order
+    // in the constructor; the method run each frame reads the instance's box.
+    assert.equal(cpp.match(/bbl::create_free_camera\(/g)?.length, 1, cpp);
+    assert.match(cpp, /\.near_plane = 0\.1;/);
+    assert.equal(cpp.match(/bbl::create_box\(/g)?.length, 1, cpp);
+    assert.match(cpp, /\.position = bbl::Vec3d\{0\.0, /);
+});
+
 test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
     const source = (
         handler: string,
