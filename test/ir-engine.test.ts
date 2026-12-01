@@ -6935,6 +6935,80 @@ main().catch(console.error);
         );
 });
 
+test("fills a clustered light container in a loop and adds it to the scene once, its spot layout recorded", (t) => {
+    const source = (after: string, option = "") =>
+        `import { addClusteredLightContainer, addToScene, createArcRotateCamera, createBox, createClusteredLightContainer, createClusteredPointLight, createClusteredSpotLight, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    box.material = createPbrMaterial({});
+    addToScene(scene, box);
+    const clustered = createClusteredLightContainer({ horizontalTiles: 16${option} });
+    for (let i = 0; i < 8; i++)
+        createClusteredPointLight(clustered, { position: [i, 1, 0], diffuse: [1, 0.5, 0.25], range: 2 });
+    createClusteredSpotLight(clustered, { position: [0, 2, 0], diffuse: [1, 1, 1], direction: [0, -1, 0] });
+    addClusteredLightContainer(scene, clustered);
+    ${after}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(""), {
+        fileName: "clustered-lights.ts",
+    });
+    for (const pattern of [
+        /bbl::create_clustered_light_container\(\w+, bbl::ClusteredLightContainerOptions\{\.horizontalTiles = 16\.0\}\)/,
+        /bbl::create_clustered_point_light\(\w+, \w+, bbl::ClusteredPointLightOptions\{\.position = bbl::js::Tuple<3>\{[^}]*\}, \.diffuse = bbl::js::Tuple<3>\{1\.0, 0\.5, 0\.25\}, \.range = 2\.0\}\)/,
+        /bbl::create_clustered_spot_light\(/,
+        /bbl::add_clustered_light_container\(\w+, \w+, \w+\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("light:clustered"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/clustered-lights");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    for (const [after, option, detail] of [
+        [
+            "createClusteredPointLight(clustered, { position: [0, 0, 0], diffuse: [1, 1, 1] });",
+            "",
+            "A clustered light created after `addClusteredLightContainer` is refused: the pin bakes the light capacity and the point-versus-spot data layout when the GPU state is built, and its own refresh throws rather than growing either.",
+        ],
+        [
+            "addClusteredLightContainer(scene, clustered);",
+            "",
+            "A clustered light container is added to one scene: the pin stores it on `scene._clusteredLightContainer` and stamps every material present, so a second call would leave the first scene's materials bound to another scene's textures.",
+        ],
+        [
+            "",
+            ", depth: 4",
+            "createClusteredLightContainer: createClusteredLightContainer takes only horizontalTiles, verticalTiles, zSlices.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(source(after, option), {
+                    fileName: "clustered-lights.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+            detail,
+        );
+});
+
 test("loads a glTF container's cameras after enableGltfCameras and renders through one", (t) => {
     const source = (enable: string) =>
         `import { addToScene, attachFreeControl, createEngine, createSceneContext, enableGltfCameras, loadGltf, onBeforeRender, registerScene, startEngine } from "babylon-lite";

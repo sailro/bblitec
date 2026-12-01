@@ -169,6 +169,7 @@ import {
     ANIMATION_ADDITIVE,
     gltfAnimationGroupOnly,
     gltfLoadCpp,
+    CLUSTERED_LIGHTS,
     POLYHEDRON,
     ANIMATION_GROUP_MASK_FEATURE,
     animationMaskInclude,
@@ -825,6 +826,15 @@ type Reached =
     | { readonly kind: "animation-clip"; readonly clip: PropertyAnimationClip }
     /** A property animation group. */
     | { readonly kind: "property-animation-group" }
+    /**
+     * A clustered light container: whether a spot was created in it (the
+     * composition's layout) and whether a scene's addition froze it, which
+     * run order settles (`CLUSTERED_LIGHTS`).
+     */
+    | {
+          readonly kind: "clustered-light-container";
+          readonly state: { hasSpots: boolean; frozen: boolean };
+      }
     /** `createMorphTargets`' result, which a mesh's `morphTargets` store attaches. */
     | { readonly kind: "morph-targets" }
     /** `createSkeleton`'s result, which a mesh's `skeleton` store attaches. */
@@ -4185,6 +4195,42 @@ export function engineReach(
                         `${name} in a program with property animation groups is not reached yet.`,
                     );
                 return undefined;
+            // A clustered light container, its lights and its addition to a
+            // scene, in run order as the entry compiler records them
+            // (`CLUSTERED_LIGHTS`).
+            case "createClusteredLightContainer":
+                return {
+                    kind: "clustered-light-container",
+                    state: { hasSpots: false, frozen: false },
+                };
+            case "createClusteredPointLight":
+            case "createClusteredSpotLight":
+            case "addClusteredLightContainer": {
+                const container =
+                    name === "addClusteredLightContainer" ? args[1] : args[0];
+                if (container?.kind !== "clustered-light-container")
+                    return refuse(
+                        call.node,
+                        "A clustered light container must be a `createClusteredLightContainer` value.",
+                    );
+                if (name !== "addClusteredLightContainer") {
+                    if (container.state.frozen)
+                        return refuse(call.node, CLUSTERED_LIGHTS.frozenRefusal);
+                    if (name === "createClusteredSpotLight")
+                        container.state.hasSpots = true;
+                    return undefined;
+                }
+                if (atRunTime)
+                    refuse(
+                        call.node,
+                        "addClusteredLightContainer out of run order is not reached yet: it bakes the layout the lights created before it decide.",
+                    );
+                if (container.state.frozen)
+                    return refuse(call.node, CLUSTERED_LIGHTS.secondSceneRefusal);
+                container.state.frozen = true;
+                sceneManifest.reachClusteredContainer(container.state, call.node);
+                return undefined;
+            }
             // A polyhedron's table row by the type generation knows, its
             // sizes and flatness spelled at run time (`POLYHEDRON`).
             case "createPolyhedron": {
