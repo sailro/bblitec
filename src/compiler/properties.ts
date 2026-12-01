@@ -594,6 +594,35 @@ export function helperDataRead(
         : undefined;
 }
 
+/**
+ * A retag rule's read of an engine object `owner.property` that may find
+ * nothing (a pick's `pickedMesh`): the kind it retags the owner as, and
+ * the test that the owner held as `ownerCpp` holds one (`optionalFound`);
+ * undefined where no such rule claims it. IR optional chains read through
+ * it, as property-access lowering reads the retag.
+ */
+export function optionalRetagRead(
+    owner: string,
+    property: string,
+):
+    | {
+          readonly kind: ValueKind;
+          readonly found: (ownerCpp: string, engineCpp: string) => string;
+      }
+    | undefined {
+    for (const rule of propertyRules)
+        if (
+            rule.owner === owner &&
+            rule.property === property &&
+            "retag" in rule &&
+            rule.retag &&
+            "optionalFound" in rule &&
+            rule.optionalFound
+        )
+            return { kind: rule.value, found: rule.optionalFound };
+    return undefined;
+}
+
 /** The helper rule that claims `owner.property`, if one does. */
 function helperRule(
     owner: string,

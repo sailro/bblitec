@@ -7,7 +7,7 @@
 // and the perspective-camera check -- is the native call's.
 import type ts from "typescript";
 import { argumentAt } from "../syntax.js";
-import type { Value } from "../types.js";
+import type { GeometryOutputTaskManifest, Value } from "../types.js";
 import {
     compileOptionalStaticBoolean,
     validateObjectProperties,
@@ -20,6 +20,31 @@ const PREVIOUS_DEPTH_FORMATS: ReadonlySet<string> = new Set([
     "rgba32float",
 ]);
 
+/**
+ * `enableGeometryVelocity`'s rules and call, for both pipelines: why a
+ * geometry task's manifest refuses it (`refusal`, undefined where none),
+ * the feature it reaches, its native call.
+ */
+export const GEOMETRY_VELOCITY = {
+    feature: "renderer:geometry-velocity",
+    refusal: (
+        manifest: GeometryOutputTaskManifest,
+        previousDepth: boolean,
+    ): string | undefined =>
+        !manifest.attachments.includes("LINEAR_VELOCITY")
+            ? "Geometry velocity requires a live LINEAR_VELOCITY attachment."
+            : previousDepth &&
+                !PREVIOUS_DEPTH_FORMATS.has(manifest.velocityFormat ?? "")
+              ? "Geometry previous-depth velocity requires a floating-point RGBA velocity attachment."
+              : undefined,
+    /** Why a call where the program already started or registered refuses. */
+    lateRefusal:
+        "enableGeometryVelocity is lowered as an unconditional call before " +
+        "scene registration: the geometry views it marks compose at registration.",
+    cpp: (engine: string, task: string, previousDepth: boolean): string =>
+        `bbl::upstream::enable_geometry_velocity(${engine}, ${task}, ${previousDepth ? "true" : "false"})`,
+} as const;
+
 export function compileEnableGeometryVelocity(
     context: EngineIntrinsicContext,
     call: ts.CallExpression,
@@ -31,12 +56,6 @@ export function compileEnableGeometryVelocity(
         return context.fail(
             call,
             "enableGeometryVelocity requires a createGeometryRendererTask task.",
-        );
-    }
-    if (!manifest.attachments.includes("LINEAR_VELOCITY")) {
-        return context.fail(
-            call,
-            "Geometry velocity requires a live LINEAR_VELOCITY attachment.",
         );
     }
     const optionsExpression = call.arguments[1];
@@ -60,30 +79,22 @@ export function compileEnableGeometryVelocity(
         false,
         "enableGeometryVelocity previousDepth",
     );
-    if (
-        previousDepth &&
-        !PREVIOUS_DEPTH_FORMATS.has(manifest.velocityFormat ?? "")
-    ) {
-        return context.fail(
-            call,
-            "Geometry previous-depth velocity requires a floating-point RGBA velocity attachment.",
-        );
-    }
+    const refusal = GEOMETRY_VELOCITY.refusal(manifest, previousDepth);
+    if (refusal) return context.fail(call, refusal);
     if (
         context.engineLifecycle.engineHasStarted() ||
         context.hasRegisteredScene() ||
         context.isRuntimeResourceConstruction()
-    ) {
-        return context.fail(
-            call,
-            "enableGeometryVelocity is lowered as an unconditional call before " +
-                "scene registration: the geometry views it marks compose at registration.",
-        );
-    }
+    )
+        return context.fail(call, GEOMETRY_VELOCITY.lateRefusal);
     context.sceneManifest.recordGeometryVelocity(manifest, previousDepth, call);
-    context.reachFeature("renderer:geometry-velocity", call);
+    context.reachFeature(GEOMETRY_VELOCITY.feature, call);
     return {
         kind: "void",
-        cpp: `bbl::upstream::enable_geometry_velocity(${context.requireEngine(task, call)}, ${task.cpp}, ${previousDepth ? "true" : "false"})`,
+        cpp: GEOMETRY_VELOCITY.cpp(
+            context.requireEngine(task, call),
+            task.cpp,
+            previousDepth,
+        ),
     };
 }

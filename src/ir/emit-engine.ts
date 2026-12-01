@@ -133,7 +133,8 @@ import type {
 } from "./model.js";
 import { refuse } from "./refusal.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
-import { holdsOnly } from "../compiler/type-facts.js";
+import { holdsOnly, isNullable } from "../compiler/type-facts.js";
+import { hasEffects } from "./effects.js";
 
 /**
  * Engine emission: how the IR's engine operations, engine object
@@ -675,6 +676,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::array_buffer_value(${data.cpp})`,
                     value: true,
                 };
+            // A tuple a helper builds (a pick's `pickedPoint`), or may not
+            // have: its lanes as a fresh array, or null.
+            if (data?.dataType.kind === "tuple")
+                return { cpp: `bbl::ir::tuple_value(${data.cpp})`, value: true };
+            if (
+                data?.dataType.kind === "optional" &&
+                data.dataType.inner.kind === "tuple"
+            )
+                return {
+                    cpp: `bbl::ir::nullable_tuple(${data.cpp})`,
+                    value: true,
+                };
             // An engine object a helper may not have (a grab's texture
             // before its task's frame graph built it): null, or boxed.
             if (
@@ -1097,8 +1110,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // compiler's table; its feature the engine reach's).
             const meshField =
                 object.handle === "mesh" ? meshRecordField(name) : undefined;
-            if (meshField)
-                return `${recordAt(`${options.engine}.meshes`, object.cpp)}.${meshField.field} = ${recordBoolean(value, name, node)};`;
+            if (meshField) {
+                // `undefined` stored where the field takes it: none.
+                const known = generationValue(value.expression);
+                const stored =
+                    meshField.optional && known === undefined
+                        ? "std::nullopt"
+                        : meshField.optional &&
+                            isNullable(value.expression.type)
+                          ? refuse(
+                                node,
+                                `A mesh's ${name} the run may leave undefined is not spelled yet.`,
+                            )
+                          : recordBoolean(value, name, node);
+                return `${recordAt(`${options.engine}.meshes`, object.cpp)}.${meshField.field} = ${stored};`;
+            }
             // A mesh's bound override: the pin keeps the array it is given,
             // so only a fresh array literal or a value generation knows
             // unchanged reads the same as the record's copy.
@@ -1825,16 +1851,48 @@ function optionSpellings(
                 : number;
         return (name) => (name === scalar ? cpp : undefined);
     }
-    const supplied =
-        typeof value === "number" && options.scalar !== undefined
-            ? { [options.scalar]: value }
-            : value !== null && typeof value === "object" && !isLaneList(value)
-              ? value
-              : refuse(
-                    node,
-                    `${operation}'s options are not an object generation knows here.`,
-                );
+    // An object literal some of whose number options only the run knows
+    // (a size a function's parameter gives): those read at run time, each
+    // once, where reading it runs no code; any other generation knows.
+    const fields =
+        value === UNKNOWN_AT_GENERATION
+            ? objectFields(operand.expression)
+            : undefined;
     const spelled = new Map<string, string>();
+    const known: Record<string, GenerationValue> = {};
+    for (const [name, field] of fields ?? []) {
+        const fieldValue = generationValue(field);
+        if (fieldValue !== UNKNOWN_AT_GENERATION) {
+            known[name] = fieldValue;
+            continue;
+        }
+        const form = options.forms[name];
+        const number =
+            (form === "number" || form === "float" || form === "double") &&
+            !hasEffects(field, true)
+                ? operand.field?.(name)?.asNumber?.()
+                : undefined;
+        if (number === undefined)
+            return refuse(
+                node,
+                `${operation}'s ${name} takes a number generation knows here.`,
+            );
+        const precision = form === "number" ? parameter.precision : form;
+        spelled.set(
+            name,
+            precision === "float" ? `static_cast<float>(${number})` : number,
+        );
+    }
+    const supplied = fields
+        ? known
+        : typeof value === "number" && options.scalar !== undefined
+          ? { [options.scalar]: value }
+          : value !== null && typeof value === "object" && !isLaneList(value)
+            ? value
+            : refuse(
+                  node,
+                  `${operation}'s options are not an object generation knows here.`,
+              );
     for (const [name, field] of Object.entries(supplied)) {
         const form = options.forms[name];
         if (!form) refuse(node, `${operation} has no option ${name}.`);

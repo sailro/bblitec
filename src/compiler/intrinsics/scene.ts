@@ -4,6 +4,7 @@ import {
     ENGINE_OPERATIONS,
     FOG_OPTIONS,
     liveTaskAddCpp,
+    SCENE_REMOVAL,
     recordSceneLight,
 } from "../../engine-operations.js";
 import { EmissionSet, writable } from "../emission-transaction.js";
@@ -172,18 +173,12 @@ export function compileSceneIntrinsic(
             if (resource.kind === "light") {
                 context.sceneManifest.removeSceneLight(scene, resource);
             }
-            if (
-                ["scene-node", "transform-node", "asset-root"].includes(
-                    resource.kind,
-                )
-            )
-                context.reachFeature("scene:node-transforms", call);
-            context.reachFeature("scene:remove", call);
+            if ((SCENE_REMOVAL.nodeKinds as readonly string[]).includes(resource.kind))
+                context.reachFeature(SCENE_REMOVAL.nodeFeature, call);
+            context.reachFeature(SCENE_REMOVAL.feature, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::remove_from_scene(` +
-                    `${scene.cpp}, ${resource.cpp})`,
+                cpp: SCENE_REMOVAL.cpp(scene.cpp, resource.cpp),
             };
         }
 

@@ -65,6 +65,8 @@ import type {
 } from "./model.js";
 import {
     collectRefusals,
+    refuse,
+    refusalUnit,
     refusalOrigin,
     type CollectedRefusals,
     type IrRefusal,
@@ -141,6 +143,7 @@ export function lowerIrSource(
     options: CompileOptions = {},
 ): IrCompilation {
     const compiler = irCompilerProgram(source, options);
+    refuseUntakenOptions(compiler.sourceFile, options);
     return lowerIr(
         compiler,
         lowerProgram(
@@ -153,11 +156,8 @@ export function lowerIrSource(
     );
 }
 
-/** The checked program of an entry, its options the IR pipeline takes. */
-function irCompilerProgram(
-    source: string,
-    options: CompileOptions,
-): CompilerProgram {
+/** Refuses, at the entry, the options the IR pipeline does not take (`TAKEN_OPTIONS`). */
+function refuseUntakenOptions(entry: ts.SourceFile, options: CompileOptions): void {
     const refused = Object.entries(options)
         .filter(
             ([option, value]) =>
@@ -165,9 +165,17 @@ function irCompilerProgram(
         )
         .map(([option]) => option);
     if (refused.length > 0)
-        throw new Error(
+        refuse(
+            entry,
             `The IR pipeline does not compile with the '${refused.join("', '")}' option yet.`,
         );
+}
+
+/** The checked program of an entry. */
+function irCompilerProgram(
+    source: string,
+    options: CompileOptions,
+): CompilerProgram {
     return createCompilerProgram(
         source,
         entryFileName(options),
@@ -293,6 +301,13 @@ export function compileIrSource(
     const compiler = irCompilerProgram(source, options);
     const reached: { ir?: IrProgram } = {};
     const collected = collectRefusals(() => {
+        // The entry's first refusal, its whole file the unit: the stages go
+        // on, the modules they reach counted.
+        refusalUnit(
+            compiler.sourceFile,
+            () => refuseUntakenOptions(compiler.sourceFile, options),
+            () => undefined,
+        );
         reached.ir = lowerProgram(
             compiler.program,
             compiler.checker,

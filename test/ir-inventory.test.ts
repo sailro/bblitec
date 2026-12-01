@@ -4,7 +4,7 @@ import ts from "typescript";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { functionOwner, functionOwnerName } from "../src/compiler/syntax.js";
 import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
-import { RefusalInventory } from "../src/ir/inventory.js";
+import { RefusalInventory, type RefusedEntry } from "../src/ir/inventory.js";
 import { IrRefusal, refusalOrigin } from "../src/ir/refusal.js";
 
 // Independent refusals of the frontend and of emission, each followed by
@@ -178,4 +178,49 @@ test("groups the engine's refusals as engine and platform work, whatever their s
             .classes.map((each) => [each.construct, each.group, each.weight]),
         [["an engine-origin test refusal", "engine/platform", 3]],
     );
+});
+
+test("an option the IR pipeline does not take refuses at the entry, first, the stages going on", () => {
+    let refused: IrRefusals | undefined;
+    try {
+        compileIrSource(
+            refusing,
+            { fileName: "ir-inventory.ts", deferredCapabilities: "runtime-throw" },
+            "collect",
+        );
+    } catch (error) {
+        if (!(error instanceof IrRefusals)) throw error;
+        refused = error;
+    }
+    assert.ok(refused);
+    assert.deepEqual(
+        refused.refusals.map(({ refusal }) => refusal.construct).slice(0, 2),
+        ["The IR pipeline does not compile with the '…' option yet.", "a namespace"],
+    );
+    assert.match(
+        refused.refusals[0]?.refusal.detail ?? "",
+        /'deferredCapabilities' option/,
+    );
+    assert.ok(refused.modules);
+    assert.throws(
+        () =>
+            compileIrSource(refusing, {
+                fileName: "ir-inventory.ts",
+                deferredCapabilities: "runtime-throw",
+            }),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            /'deferredCapabilities' option/.test(error.detail),
+    );
+});
+
+test("an entry's refusals as plain data tally as the refusals themselves", () => {
+    const direct = new RefusalInventory(".");
+    direct.add("ir-inventory.ts", collected(refusing));
+    const plain = new RefusalInventory(".");
+    const written: RefusedEntry = JSON.parse(
+        JSON.stringify(plain.refused(collected(refusing))),
+    ) as RefusedEntry;
+    plain.addRefused("ir-inventory.ts", written);
+    assert.deepEqual(plain.report(), direct.report());
 });

@@ -92,7 +92,11 @@ import { definesAccessors, hasEffects } from "./effects.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
-import { helperHandleRead } from "../compiler/properties.js";
+import {
+    helperDataRead,
+    helperHandleRead,
+    optionalRetagRead,
+} from "../compiler/properties.js";
 
 /**
  * What emission takes of an engine program: the engine stage's facts, the
@@ -1255,6 +1259,57 @@ class ProgramEmitter {
                 ? helperHandleRead(owner, read.name, "", "")?.handle
                 : undefined)
         );
+    }
+
+    /**
+     * `owner.property?.name` where `owner` is an engine object and its
+     * `property` a retag of it that may find nothing (a pick's
+     * `pickedMesh`, `optionalRetagRead`): the owner spelled once, the test
+     * that it found one, and `name` read through the retagged kind's data
+     * helper; undefined for any other link.
+     */
+    private optionalRetagLink(
+        object: IrExpression,
+        name: string,
+        scope: Scope,
+        node: ts.Node,
+        statements: string[],
+    ): { cpp: string; held: Held; found: string } | undefined {
+        const read = unview(object);
+        if (read.kind !== "property" || read.optional) return undefined;
+        const owner = this.engineTypeOf(read.object);
+        const retag = owner && optionalRetagRead(owner, read.name);
+        if (!retag) return undefined;
+        const engineLocal = this.engineProgram?.facts.engineLocal;
+        const engine = engineLocal
+            ? this.engineReference(engineLocal, scope)
+            : refuseEngine(
+                  node,
+                  "A pick's node read in a program without its engine is not spelled.",
+              );
+        const ownerCpp = this.temporary();
+        statements.push(
+            `const auto ${ownerCpp} = ${this.engineOperand(read.object, scope).cpp};`,
+        );
+        const data = helperDataRead(retag.kind, name, ownerCpp, engine);
+        const primitive =
+            data?.dataType.kind === "string"
+                ? "string"
+                : data?.dataType.kind === "number"
+                  ? "number"
+                  : data?.dataType.kind === "boolean"
+                    ? "boolean"
+                    : undefined;
+        if (!data || !primitive)
+            return refuseEngine(
+                node,
+                `The property ${name} of a ${retag.kind} read through an optional chain is not spelled yet.`,
+            );
+        return {
+            cpp: data.cpp,
+            held: primitive,
+            found: retag.found(ownerCpp, engine),
+        };
     }
 
     /**
@@ -4892,7 +4947,22 @@ class ProgramEmitter {
         switch (link.kind) {
             case "view":
                 return as(this.chainLink(link.value, kind, scope, statements));
-            case "property":
+            case "property": {
+                const retagged =
+                    link.optional &&
+                    this.optionalRetagLink(
+                        link.object,
+                        link.name,
+                        scope,
+                        node,
+                        statements,
+                    );
+                if (retagged) {
+                    statements.push(
+                        `if (!(${retagged.found})) ${this.returnUndefined(kind, node)}`,
+                    );
+                    return as({ cpp: retagged.cpp, held: retagged.held });
+                }
                 this.dynamicReceiver(link.object, "An optional read", node);
                 return as(
                     this.propertyRead(
@@ -4901,6 +4971,7 @@ class ProgramEmitter {
                         node,
                     ),
                 );
+            }
             case "private":
                 return as(
                     this.privateRead(

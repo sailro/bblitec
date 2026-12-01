@@ -130,6 +130,7 @@ import {
     crossFadeAnimationGroupsCpp,
     LIGHT_PARENT_FEATURE,
     PARENT_STORE,
+    SCENE_REMOVAL,
     SCENE_SKELETON,
     rectAreaLightingCpp,
     rectAreaLtcTables,
@@ -182,6 +183,7 @@ import {
 import { engineCanvasIds } from "../compiler/browser-erasure.js";
 import { AssetRegistry } from "../compiler/asset-registry.js";
 import { configureDecoderBase } from "../compiler/asset-decoders.js";
+import { GEOMETRY_VELOCITY } from "../compiler/intrinsics/geometry-velocity.js";
 import {
     BABYLON_LOAD_OPTIONS,
     BABYLON_LOAD_OPTIONS_REFUSAL,
@@ -4732,6 +4734,74 @@ export function engineReach(
                 recordSceneLight(sceneManifest, scene.value, resource.value);
                 return undefined;
             }
+            // The velocity of a geometry task's views, which composition reads
+            // at registration (`GEOMETRY_VELOCITY`, the entry compiler's rules).
+            case "enableGeometryVelocity": {
+                const [task] = args;
+                if (task?.kind !== "geometry-task")
+                    return refuse(
+                        call.node,
+                        "enableGeometryVelocity requires a createGeometryRendererTask task.",
+                    );
+                const options = argument(call, 1);
+                const known = options ? generationValue(options) : {};
+                if (
+                    !isKnownRecord(known) ||
+                    Object.keys(known).some((name) => name !== "previousDepth") ||
+                    (known.previousDepth !== undefined &&
+                        typeof known.previousDepth !== "boolean")
+                )
+                    return refuse(
+                        options?.node ?? call.node,
+                        "enableGeometryVelocity's options are an object generation knows, of a boolean previousDepth.",
+                    );
+                const previousDepth = known.previousDepth === true;
+                const refusal = GEOMETRY_VELOCITY.refusal(
+                    task.manifest,
+                    previousDepth,
+                );
+                if (refusal) return refuse(call.node, refusal);
+                if (registered || started)
+                    return refuse(call.node, GEOMETRY_VELOCITY.lateRefusal);
+                sceneManifest.recordGeometryVelocity(
+                    task.manifest,
+                    previousDepth,
+                    call.node,
+                );
+                reachFeature(GEOMETRY_VELOCITY.feature, call.node);
+                preparedCalls.set(call, (engine, [operand]) =>
+                    GEOMETRY_VELOCITY.cpp(
+                        engine,
+                        operand?.cpp ??
+                            refuse(call.node, "enableGeometryVelocity takes its task."),
+                        previousDepth,
+                    ),
+                );
+                return undefined;
+            }
+            // A light leaves the scene's light topology; a node reaches the
+            // node transforms, as the entry compiler's removal does.
+            case "removeFromScene": {
+                const [scene, resource] = args;
+                if (resource?.kind === "light") {
+                    if (scene?.kind !== "scene")
+                        return refuse(
+                            call.node,
+                            "A light removed from a scene the engine reach does not know.",
+                        );
+                    sceneManifest.removeSceneLight(scene.value, resource.value);
+                } else if (resource?.kind === "asset")
+                    reachFeature(SCENE_REMOVAL.nodeFeature, call.node);
+                else if (
+                    resource?.kind !== "mesh" &&
+                    resource?.kind !== "runtime-mesh"
+                )
+                    return refuse(
+                        call.node,
+                        "removeFromScene takes a mesh, a light or an imported root the engine reach knows here.",
+                    );
+                return undefined;
+            }
             case "createGeometryRendererTask": {
                 const options =
                     argument(call, 0) ??
@@ -7455,15 +7525,15 @@ export function engineReach(
         call: IrExpression,
         operation: EngineOperation,
     ): "whole" | "profile" | undefined => {
-        // A mesh added to a scene records nothing, nor does an entity of a
-        // glTF container whose entities are its root alone
-        // (`gltfEntitiesSoleRoot`); a light adds to the scene's lights,
-        // which run order counts.
+        // A mesh added to a scene or removed from it records nothing, nor
+        // does an entity of a glTF container whose entities are its root
+        // alone (`gltfEntitiesSoleRoot`); a light joins or leaves the
+        // scene's lights, which run order counts.
         const added = argument(call, 1);
         const entity = added && boundValue(added);
         if (
             recordsNothingPerCall(operation) ||
-            (name === "addToScene" &&
+            ((name === "addToScene" || name === "removeFromScene") &&
                 added !== undefined &&
                 (pinnedHandleKind(added.type) === "mesh" ||
                     (entity?.kind === "asset-entity" &&

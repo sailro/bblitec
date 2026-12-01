@@ -6552,17 +6552,13 @@ main().catch(console.error);
         { fileName: "parameter-argument.ts" },
     );
     assert.match(cpp, /bbl::BoxOptions\{2\.0f, 2\.0f, 2\.0f\}/);
-    // Call sites passing different values leave the parameter a run-time one.
-    assert.throws(
-        () =>
-            compileIrSource(
-                program(
-                    "    addBox(engine, scene, 2);\n    addBox(engine, scene, 3);",
-                ),
-                { fileName: "parameter-arguments.ts" },
-            ),
-        /generation knows/,
+    // Call sites passing different values leave the parameter a run-time
+    // one, which the options read at run time.
+    const { cpp: varying } = compileIrSource(
+        program("    addBox(engine, scene, 2);\n    addBox(engine, scene, 3);"),
+        { fileName: "parameter-arguments.ts" },
     );
+    assert.match(varying, /bbl::BoxOptions\{static_cast<float>\(\w+_size\), /);
 });
 
 test("folds a module-relative asset through a parameter only where every call site passes import.meta.url", () => {
@@ -7417,5 +7413,131 @@ await startEngine(engine);
     assert.equal(
         cpp.split("bbl::create_retained_mesh_from_data(").length - 1,
         1,
+    );
+});
+
+test("picks through a GPU picker and reads the pick's point and normal", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, disposePicker, enableDetailedPicking, getPickedNormal, normalizeVec3TupleOrUp, pickAsync, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+addToScene(scene, createBox(engine, 1));
+await registerScene(scene);
+await startEngine(engine);
+const picker = createGpuPicker(scene);
+enableDetailedPicking(picker);
+const info = await pickAsync(picker, 640, 360);
+const point = info.hit ? info.pickedPoint : null;
+const normal = getPickedNormal(info, true);
+const axis = normal ? normalizeVec3TupleOrUp(normal[0], normal[1], normal[2], 1e-8) : null;
+console.log(point ? point.map((lane) => lane.toPrecision(12)).join(",") : "", axis);
+disposePicker(picker);
+`,
+        { fileName: "pick.ts" },
+    );
+    assert.match(cpp, /bbl::create_gpu_picker\(/);
+    assert.match(cpp, /bbl::enable_detailed_picking\(/);
+    assert.match(cpp, /bbl::gpu_pick\(.*640\.0, 360\.0\)/);
+    assert.match(cpp, /bbl::ir::nullable_tuple\(bbl::picked_point\(/);
+    assert.match(cpp, /bbl::ir::nullable_tuple\(bbl::picked_normal\(.*, true\)\)/);
+    assert.match(cpp, /bbl::ir::tuple_value\(bbl::js::Tuple<3>\(bbl::upstream::normalize_vec3\(/);
+    assert.match(cpp, /bbl::js::number_to_precision\(/);
+    assert.match(cpp, /bbl::dispose_picker\(/);
+    for (const feature of ["picking:gpu", "picking:detailed", "math:normalize-vec3"] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("reads a pick's node name through its optional chain and stores a mesh's visibility", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+addToScene(scene, box);
+const hidden = createBox(engine, 1);
+addToScene(scene, hidden);
+hidden.visible = false;
+box.visible = undefined;
+await registerScene(scene);
+await startEngine(engine);
+const info = await pickAsync(createGpuPicker(scene), 640, 360);
+console.log(info.hit ? (info.pickedMesh?.name ?? "") : "miss");
+`,
+        { fileName: "pick-name.ts" },
+    );
+    assert.match(cpp, /\.visible = false;/);
+    assert.match(cpp, /\.visible = std::nullopt;/);
+    assert.match(
+        cpp,
+        /if \(!\(\(\w+\.picked_kind != bbl::PickedNodeKind::none\)\)\) .*bbl::picked_node_name\(\w+\)/s,
+    );
+    assert.ok(manifest.features.includes("mesh:visible"));
+});
+
+test("removes a mesh from its scene wherever it runs, and a light in run order", () => {
+    const source = (late: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createSceneContext, registerScene, removeFromScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+addToScene(scene, box);
+const light = createHemisphericLight([0, 1, 0]);
+addToScene(scene, light);
+${late}
+await registerScene(scene);
+await startEngine(engine);
+if (Math.random() > 0.5) removeFromScene(scene, box);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("removeFromScene(scene, light);"),
+        { fileName: "remove.ts" },
+    );
+    assert.equal(cpp.split("bbl::remove_from_scene(").length - 1, 2);
+    assert.ok(manifest.features.includes("scene:remove"));
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("").replace(
+                    "removeFromScene(scene, box);",
+                    "removeFromScene(scene, light);",
+                ),
+                { fileName: "remove-late-light.ts" },
+            ),
+        /records per call, where the engine reach does not walk it once in run order/,
+    );
+});
+
+test("enables a geometry task's velocity and sizes a box per call at run time", () => {
+    const source = (size: string) => `import { addTask, addToScene, createArcRotateCamera, createBox, createEngine, createGeometryRendererTask, createSceneContext, enableGeometryVelocity, GeometryTextureType, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+function box(engine: EngineContext, scene: SceneContext, size: number): void {
+    addToScene(scene, createBox(engine, { size: ${size} }));
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement, { msaaSamples: 1 });
+const scene = createSceneContext(engine, { defaultRenderTask: false });
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+box(engine, scene, 0.9);
+box(engine, scene, 0.7);
+const geometry = createGeometryRendererTask({ name: "velocity", samples: 1, textureDescriptions: [{ type: GeometryTextureType.LINEAR_VELOCITY, format: "rgba16float" }] }, engine, scene);
+enableGeometryVelocity(geometry, { previousDepth: true });
+addTask(scene, geometry);
+await registerScene(scene);
+await startEngine(engine);
+`;
+    const { cpp, manifest } = compileIrSource(source("size"), {
+        fileName: "velocity.ts",
+    });
+    assert.match(cpp, /bbl::upstream::enable_geometry_velocity\(.*, true\)/);
+    assert.match(cpp, /bbl::create_box\(.*, bbl::BoxOptions\{static_cast<float>\(\w+_size\), /);
+    assert.ok(manifest.features.includes("renderer:geometry-velocity"));
+    assert.throws(
+        () =>
+            compileIrSource(source("Math.random()"), {
+                fileName: "velocity-random.ts",
+            }),
+        /createBox's size takes a number generation knows here\./,
     );
 });

@@ -10,21 +10,26 @@
 // `--out` defaults to artifacts/inventory; site files are named relative to
 // `--root` (default: the working directory); `--previous` adds each class's
 // and the lines' change since an earlier inventory. `--registry` takes every
-// registry scene instead, with its registry options the IR pipeline takes
-// (TAKEN_OPTIONS; the others, a host page's, are counted as not taken), and
-// ranks the classes by the scenes they block (the first refusal of each). An
-// entry the stages crash on (anything but a refusal) is reported and makes the
-// exit code 1.
+// registry scene instead, as its build compiles it: its registry options
+// (registrySceneCompileOptions; one the IR pipeline does not take refuses),
+// under its import conditions (a scene of other conditions than this
+// process's compiles in a child process built under them, --part), and ranks
+// the classes by the scenes they block (the first refusal of each). An entry
+// the stages crash on (anything but a refusal) is reported and makes the exit
+// code 1.
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
-import { parseArgs } from "node:util";
+import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { readAssetBytesSync } from "../dist/src/compiler/asset-bytes-sync.js";
 import {
-    compileIrSource,
-    IrRefusals,
-    TAKEN_OPTIONS,
-} from "../dist/src/ir/compile.js";
+    buildConditionsEnvironment,
+    pinnedBuildConditions,
+} from "../dist/src/compiler-node-flags.js";
+import { compileIrSource, IrRefusals } from "../dist/src/ir/compile.js";
 import { pinnedLabPublicUrl } from "../dist/src/pinned-lab-public.js";
 import {
     registrySceneCompileOptions,
@@ -38,6 +43,9 @@ const { values, positionals } = parseArgs({
         root: { type: "string", default: "." },
         previous: { type: "string" },
         registry: { type: "boolean", default: false },
+        // A child's share of the registry: these scene ids, written to --part-out.
+        part: { type: "string" },
+        "part-out": { type: "string" },
     },
     allowPositionals: true,
 });
@@ -61,42 +69,30 @@ const inventory = new RefusalInventory(resolve(values.root));
 
 /**
  * An entry to compile: its name, its source file, the compile options it
- * takes, and the registry options the IR pipeline does not take.
- * @typedef {{ entry: string, file: string, options: () => import("../dist/src/compiler/types.js").CompileOptions, dropped: () => string[] }} Target
+ * takes, and the import conditions its build runs under.
+ * @typedef {{ entry: string, file: string, options: () => import("../dist/src/compiler/types.js").CompileOptions, conditions: readonly string[] }} Target
  */
+const part = values.part === undefined ? undefined : new Set(values.part.split(","));
 /** @type {Target[]} */
 const targets = values.registry
-    ? scenes.map((scene) => {
-          const file = resolve(scene.source);
-          const registered = () =>
-              Object.entries(registrySceneCompileOptions(scene));
-          return {
+    ? scenes
+          .filter((scene) => !part || part.has(scene.id))
+          .map((scene) => ({
               entry: scene.id,
-              file,
+              file: resolve(scene.source),
               // Root-relative assets resolve on the lab's public URL and the
               // scene's public directory (a page's is its own), as `scene`
               // compiles.
               options: () => ({
                   publicUrl: pinnedLabPublicUrl(),
-                  ...Object.fromEntries(
-                      registered().filter(([option]) =>
-                          TAKEN_OPTIONS.has(option),
-                      ),
-                  ),
+                  ...registrySceneCompileOptions(scene),
                   ...(scene.publicDir === undefined
                       ? {}
                       : { publicDir: scene.publicDir }),
                   readAssetBytes: readAssetBytesSync,
               }),
-              dropped: () =>
-                  registered()
-                      .filter(
-                          ([option, value]) =>
-                              value !== undefined && !TAKEN_OPTIONS.has(option),
-                      )
-                      .map(([option]) => option),
-          };
-      })
+              conditions: scene.conditions ?? [],
+          }))
     : positionals.map((path) => {
           const file = resolve(path);
           return {
@@ -106,25 +102,84 @@ const targets = values.registry
                   fileName: file,
                   readAssetBytes: readAssetBytesSync,
               }),
-              dropped: () => [],
+              conditions: pinnedBuildConditions(),
           };
       });
-/** @typedef {{ entry: string, seconds: number, outcome: "refused" | "compiled" | "crashed", dropped: string[], output?: string, crash?: string }} EntryRun */
-/** @type {EntryRun[]} */
-const runs = [];
+/** @typedef {{ entry: string, seconds: number, outcome: "refused" | "compiled" | "crashed", output?: string, crash?: string }} EntryRun */
+/** @typedef {{ run: EntryRun, refused?: import("../dist/src/ir/inventory.js").RefusedEntry }} EntryResult */
+/** @type {Map<string, EntryResult>} */
+const results = new Map();
 const started = performance.now();
-for (const target of targets) {
+const own = targets.filter((target) =>
+    isDeepStrictEqual([...target.conditions], [...pinnedBuildConditions()]),
+);
+for (const target of own) results.set(target.entry, compileTarget(target));
+// Each other set of conditions: its scenes in a child process built under them.
+/** @type {Map<string, Target[]>} */
+const others = new Map();
+for (const target of targets)
+    if (!own.includes(target)) {
+        const key = JSON.stringify(target.conditions);
+        others.set(key, [...(others.get(key) ?? []), target]);
+    }
+for (const [key, group] of others) {
+    const scratch = mkdtempSync(join(tmpdir(), "ir-inventory-"));
+    const partOut = join(scratch, "part.json");
+    const child = spawnSync(
+        process.execPath,
+        [
+            ...process.execArgv,
+            fileURLToPath(import.meta.url),
+            "--registry",
+            "--root",
+            values.root,
+            "--part",
+            group.map((target) => target.entry).join(","),
+            "--part-out",
+            partOut,
+        ],
+        {
+            env: buildConditionsEnvironment(JSON.parse(key)),
+            stdio: ["ignore", "inherit", "inherit"],
+        },
+    );
+    if (child.status !== 0 && child.status !== 1)
+        throw new Error(`The inventory of the scenes built under ${key} exited ${child.status}.`);
+    /** @type {Record<string, EntryResult>} */
+    const written = JSON.parse(readFileSync(partOut, "utf8"));
+    rmSync(scratch, { recursive: true, force: true });
+    for (const [entry, result] of Object.entries(written))
+        results.set(entry, result);
+}
+if (values["part-out"] !== undefined) {
+    writeFileSync(values["part-out"], JSON.stringify(Object.fromEntries(results)));
+    process.exit(0);
+}
+// Tallied in the targets' order, wherever each compiled.
+/** @type {EntryRun[]} */
+const runs = targets.map((target) => {
+    const result = results.get(target.entry);
+    if (!result) throw new Error(`No inventory of ${target.entry}.`);
+    if (result.refused) inventory.addRefused(target.entry, result.refused);
+    return result.run;
+});
+
+/**
+ * Compiles one entry in collect mode: its run, and its refusals as plain data.
+ * @param {Target} target
+ * @returns {EntryResult}
+ */
+function compileTarget(target) {
     const entryStarted = performance.now();
     /** @type {EntryRun["outcome"]} */
     let outcome = "compiled";
     /** @type {string | undefined} */
     let crash;
-    /** @type {string[]} */
-    let dropped = [];
     /** @type {string | undefined} */
     let output;
+    /** @type {EntryResult["refused"]} */
+    let refused;
     try {
-        dropped = target.dropped();
         const result = compileIrSource(
             readFileSync(target.file, "utf8"),
             target.options(),
@@ -143,7 +198,7 @@ for (const target of targets) {
     } catch (error) {
         if (error instanceof IrRefusals) {
             outcome = "refused";
-            inventory.add(target.entry, error);
+            refused = inventory.refused(error);
         } else {
             outcome = "crashed";
             crash =
@@ -153,15 +208,17 @@ for (const target of targets) {
         }
     }
     const seconds = (performance.now() - entryStarted) / 1000;
-    runs.push({
-        entry: target.entry,
-        seconds,
-        outcome,
-        dropped,
-        ...(output ? { output } : {}),
-        ...(crash ? { crash } : {}),
-    });
     console.error(`${target.entry}: ${outcome} in ${seconds.toFixed(1)} s`);
+    return {
+        run: {
+            entry: target.entry,
+            seconds,
+            outcome,
+            ...(output ? { output } : {}),
+            ...(crash ? { crash } : {}),
+        },
+        ...(refused ? { refused } : {}),
+    };
 }
 
 const report = inventory.report();
@@ -234,11 +291,6 @@ function markdown() {
                   b.weight - a.weight
                 : 0,
         );
-    /** @type {Map<string, number>} */
-    const dropped = new Map();
-    for (const run of runs)
-        for (const option of run.dropped)
-            dropped.set(option, (dropped.get(option) ?? 0) + 1);
     const outcomes = ["compiled", "refused", "crashed"].map(
         (outcome) =>
             `${runs.filter((run) => run.outcome === outcome).length} ${outcome}`,
@@ -250,12 +302,6 @@ function markdown() {
             ? `Registry scenes: ${runs.length} (${outcomes.join(", ")}). ${measured.seconds.toFixed(0)} s, peak RSS ${measured.peakRssMiB.toFixed(0)} MiB.`
             : `Entries: ${positionals.join(", ")}. ${measured.seconds.toFixed(0)} s, peak RSS ${measured.peakRssMiB.toFixed(0)} MiB.`,
         "",
-        ...(dropped.size > 0
-            ? [
-                  `Registry options the IR pipeline does not take, by scenes: ${[...dropped].map(([option, scenes]) => `${option} ${scenes}`).join(", ")}.`,
-                  "",
-              ]
-            : []),
         "| Lines | Reached | Lowered | Skipped |",
         "| --- | ---: | ---: | ---: |",
         `| All entries | ${count(report.lines.reached)} | ${count(report.lines.lowered)} | ${count(report.lines.skipped)} |`,

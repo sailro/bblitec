@@ -4197,6 +4197,42 @@ private:
     return result;
 }
 
+// Runtime Number.prototype.toPrecision with a precision: the `precision`
+// significant digits toExponential rounds, spelled in fixed notation where
+// their exponent e is -6 <= e < precision, in exponential notation otherwise.
+[[nodiscard]] inline std::string number_to_precision(double value, double precision) {
+    if (!std::isfinite(value))
+        return number_to_string(value);
+    const double integer = std::isnan(precision) ? 0.0 : std::trunc(precision);
+    if (integer < 1 || integer > 100)
+        throw std::range_error("Number.toPrecision precision must be between 1 and 100");
+    const int digits = static_cast<int>(integer);
+    const std::string exponential = number_to_exponential(value, digits - 1);
+    const auto marker = exponential.find('e');
+    const int exponent = std::stoi(exponential.substr(marker + 1));
+    if (exponent < -6 || exponent >= digits)
+        return exponential;
+    const bool negative = exponential.front() == '-';
+    std::string significand;
+    for (std::size_t index = negative ? 1 : 0; index < marker; ++index)
+        if (exponential[index] != '.')
+            significand += exponential[index];
+    std::string result = negative ? "-" : "";
+    if (exponent >= 0) {
+        const auto whole = static_cast<std::size_t>(exponent) + 1;
+        result.append(significand, 0, whole);
+        if (whole < significand.size()) {
+            result += '.';
+            result.append(significand, whole);
+        }
+    } else {
+        result += "0.";
+        result.append(static_cast<std::size_t>(-exponent - 1), '0');
+        result += significand;
+    }
+    return result;
+}
+
 [[nodiscard]] inline double math_sign(double value) {
     if (std::isnan(value) || value == 0.0)
         return value;

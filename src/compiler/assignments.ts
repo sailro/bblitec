@@ -198,20 +198,29 @@ export function materialRecordField(
 /** A mesh's boolean property stored in its record (`meshRecordField`). */
 export interface MeshRecordField {
     readonly field: string;
+    /** Whether `undefined` is a value it stores (`visible`'s inherit). */
+    readonly optional: boolean;
     readonly feature: Feature | undefined;
 }
 
 /**
  * A mesh's property the program writes as one boolean record field
- * (`hasVertexAlpha`, `pickable`), as the entry compiler's record-field
- * assignment stores it; undefined for any other.
+ * (`hasVertexAlpha`, `pickable`, `visible` which also takes
+ * `undefined`), as the entry compiler's record-field assignment stores
+ * it; undefined for any other.
  */
 export function meshRecordField(property: string): MeshRecordField | undefined {
     const found = recordFieldAssignments.find(
         (each) => each.kind === "mesh" && each.property === property,
     );
-    return found?.value === "boolean" && typeof found.field === "string"
-        ? { field: found.field, feature: found.feature }
+    return (found?.value === "boolean" ||
+        found?.value === "optional-boolean") &&
+        typeof found.field === "string"
+        ? {
+              field: found.field,
+              optional: found.value === "optional-boolean",
+              feature: found.feature,
+          }
         : undefined;
 }
 

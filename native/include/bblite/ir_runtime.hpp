@@ -872,6 +872,21 @@ template <typename T> [[nodiscard]] Value nullable_engine(const js::Nullable<T>&
     return value.has_value() ? box_engine(*value) : Value(Null{});
 }
 
+/** A native tuple of numbers (`js::Tuple<N>`) a helper built, as a fresh array of its lanes. */
+template <std::size_t N> [[nodiscard]] Value tuple_value(const js::Tuple<N>& tuple) {
+    Array<Value> lanes;
+    lanes.reserve(N);
+    for (std::size_t index = 0; index < N; ++index)
+        lanes.push_back(Value(tuple[index]));
+    return Value(std::move(lanes));
+}
+
+/** A native tuple that may be absent (`js::Nullable<js::Tuple<N>>`): null, or its lanes (`tuple_value`). */
+template <std::size_t N>
+[[nodiscard]] Value nullable_tuple(const js::Nullable<js::Tuple<N>>& value) {
+    return value.has_value() ? tuple_value(*value) : Value(Null{});
+}
+
 /** A native list of engine handles (`ui_query_elements`'s) as an array of boxed engine objects. */
 template <typename Handles> [[nodiscard]] Value engine_array(const Handles& handles) {
     Array<Value> values;
