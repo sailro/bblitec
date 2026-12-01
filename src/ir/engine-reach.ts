@@ -169,6 +169,7 @@ import {
     PROPERTY_GROUP_OPERATIONS,
     ANIMATION_ADDITIVE,
     gltfAnimationGroupOnly,
+    gltfLoadCpp,
     POLYHEDRON,
     ANIMATION_GROUP_MASK_FEATURE,
     animationMaskInclude,
@@ -193,6 +194,7 @@ import {
     NODE_INPUT_REFUSALS,
     NODE_INPUTS_FEATURE,
 } from "../compiler/node-input-surface.js";
+import { eventParameterUse, eventReaderRefusal } from "./event-records.js";
 import {
     engineCallName,
     generationValue,
@@ -2926,12 +2928,18 @@ function reachOnce(
                     );
                 return undefined;
             }
-            case "loadGltf": {
-                if (features.has("loader:gltf-cameras"))
+            // The loader's camera activation, in run order as the entry
+            // compiler records it; the call spells nothing.
+            case "enableGltfCameras":
+                if (atRunTime)
                     refuse(
                         call.node,
-                        "A glTF container whose cameras the program enables is not reached yet.",
+                        "enableGltfCameras out of run order is not reached yet: the loads after it in run order take the document's cameras.",
                     );
+                assetRegistry.enableGltfCameras(call.node);
+                generated.add(call);
+                return undefined;
+            case "loadGltf": {
                 const { value, url } = knownString(call, 1, name);
                 const { asset, assetContainer } = readingAsset(
                     call.node,
@@ -2971,6 +2979,16 @@ function reachOnce(
                     },
                 );
                 prepared.set(value, assetPathCpp(asset.output));
+                // A load after the cameras' activation takes them
+                // (`gltfLoadCpp`), as the entry compiler's.
+                if (features.has("loader:gltf-cameras"))
+                    preparedCalls.set(call, (_engine, [engine]) =>
+                        gltfLoadCpp(
+                            engine?.cpp ?? "",
+                            assetPathCpp(asset.output),
+                            true,
+                        ),
+                    );
                 return {
                     kind: "asset",
                     asset,
@@ -4101,6 +4119,8 @@ function reachOnce(
             // is not reached yet.
             case "setThinInstances":
             case "setThinInstanceColors":
+            case "setThinInstanceCount":
+            case "flushThinInstances":
             case "enableThinInstanceGpuCulling": {
                 const mesh = args[0];
                 // A mesh the reach does not know, in a program making no
@@ -4128,6 +4148,13 @@ function reachOnce(
                     sceneManifest.recordThinInstanceColorMesh(
                         mesh.sceneMeshIndex,
                     );
+                // A pool's count or its matrices' publication, wherever
+                // the run updates it (`THIN_INSTANCE_UPDATES`).
+                else if (
+                    name === "setThinInstanceCount" ||
+                    name === "flushThinInstances"
+                )
+                    sceneManifest.recordThinInstanceMesh(mesh.sceneMeshIndex);
                 else {
                     const flag = argument(call, 1);
                     const known = flag
@@ -4186,7 +4213,10 @@ function reachOnce(
                     refuse,
                 );
                 const node = argument(call, 1);
-                if (name === "createPhysicsBody" && !(node && sceneNodeKind(node)))
+                if (
+                    name === "createPhysicsBody" &&
+                    !(node && sceneNodeKind(node))
+                )
                     return refuse(
                         node?.node ?? call.node,
                         "createPhysicsBody binds a body to a scene node: a mesh or a transform node.",
@@ -8933,8 +8963,9 @@ function reachOnce(
     };
     /**
      * An options bag of predicates (`predicate-bag`): an object literal of
-     * its members, each a callback of no parameter, walked as
-     * `reachCallbacks` walks one.
+     * its members, each a callback of no parameter, or of the pointer event
+     * one of its `eventMembers` is called with, which it only reads
+     * (`eventParameterUse`), walked as `reachCallbacks` walks one.
      */
     const reachPredicates = (
         name: string,
@@ -8956,11 +8987,16 @@ function reachOnce(
                     value.node,
                     `${name}'s ${member} is reached as a function literal or a local declared with one only.`,
                 );
-            if (fn.parameters.length > 0)
-                refuse(
-                    value.node,
-                    `${name}'s ${member} declares a parameter: a predicate reading the event it is called with is not spelled yet.`,
-                );
+            const reads =
+                fn.parameters.length === 1 &&
+                parameter.eventMembers.includes(member)
+                    ? eventParameterUse(fn, program.functions)
+                    : undefined;
+            if (
+                fn.parameters.length > 0 &&
+                (!reads || reads.methods.length > 0)
+            )
+                refuse(value.node, eventReaderRefusal(`${name}'s ${member}`));
             callbacks.add(fn);
             reachUnorderedFunction(fn);
         }

@@ -942,6 +942,14 @@ template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const cha
 }
 
 /**
+ * A temporary as the lvalue an operation taking it by reference needs, alive
+ * to the end of the full expression: an unboxed scene, a view of the scene's
+ * shared state (`unbox_engine<Scene>`), which `add_to_scene` and the other
+ * scene operations take as `Scene&`.
+ */
+template <typename T> [[nodiscard]] T& as_lvalue(T&& value) { return value; }
+
+/**
  * An optional engine object a dynamic place holds (`T | undefined`): its
  * handle, or the handle type's default, which names none, for undefined
  * (`box_engine`'s inverse); a TypeError for another value.
@@ -1245,16 +1253,33 @@ template <typename... Args> struct ProgramCallback {
     return js::Callback<void()>(ProgramCallback<>{std::move(function)});
 }
 
-/** A program's predicate the engine calls back with no argument: its result, ToBoolean. */
-struct ProgramPredicate {
+/** A program's predicate the engine calls back with `Args`, as values: its result, ToBoolean. */
+template <typename... Args> struct ProgramPredicate {
     Value function;
-    bool operator()() const { return truthy(call(function, Value(), Array<Value>{})); }
+    bool operator()(Args... arguments) const {
+        return truthy(call(function, Value(), Array<Value>{Value(arguments)...}));
+    }
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
 };
 
 /** A predicate the engine calls later with no argument (a camera deferral's). */
 [[nodiscard]] inline js::Callback<bool()> predicate_callback(Value function) {
-    return js::Callback<bool()>(ProgramPredicate{std::move(function)});
+    return js::Callback<bool()>(ProgramPredicate<>{std::move(function)});
+}
+
+/** A program's predicate called with its event, as `convert` makes it. */
+template <typename Event, typename Convert> struct ProgramEventPredicate {
+    ProgramPredicate<Value> program;
+    Convert convert;
+    bool operator()(const Event& event) const { return program(convert(event)); }
+    void gc_trace(const js::TraceVisitor& visitor) const { program.gc_trace(visitor); }
+};
+
+/** A predicate the engine calls with its event (a camera deferral's `shouldHandlePointerDown`). */
+template <typename Event, typename Convert>
+[[nodiscard]] js::Callback<bool(const Event&)> event_predicate(Value function, Convert convert) {
+    return js::Callback<bool(const Event&)>(
+        ProgramEventPredicate<Event, Convert>{{std::move(function)}, std::move(convert)});
 }
 
 /**

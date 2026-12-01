@@ -485,6 +485,7 @@ function engineProgram(
                     engine: engineCpp,
                     prepared: lowered.prepared,
                     callbacks: lowered.callbacks,
+                    functions: lowered.ir.functions,
                     preparedCalls: lowered.preparedCalls,
                     runtimeMeshes: lowered.runtimeMeshes,
                     storeSpellings: lowered.storeSpellings,

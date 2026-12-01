@@ -23,6 +23,7 @@ import {
     mat4FactoryCpp,
     defaultOptionFields,
     MESH_DATA_CPP,
+    THIN_INSTANCE_UPDATES,
     TUBE,
     VEC3_MATH,
     NORMALIZE_VEC3,
@@ -2133,16 +2134,19 @@ function compileSetThinInstanceCount(
             : source;
     context.expectKind(mesh, "mesh", argumentAt(call, 0));
     const count = context.compileNumber(argumentAt(call, 1), "double");
-    context.reachFeature("mesh:thin-instances", call);
-    context.reachFeature("mesh:thin-instances-dynamic", call);
+    for (const feature of THIN_INSTANCE_UPDATES.features)
+        context.reachFeature(feature, call);
     context.sceneManifest.recordThinInstanceMesh(
         mesh.sceneMeshIndex ?? mesh.sceneMeshProfileIndex,
     );
     return {
         kind: "void",
-        cpp:
-            `bbl::${drawOnly ? "set_thin_instance_draw_count" : "set_thin_instance_count"}(${context.requireEngine(mesh, call)}, ` +
-            `${mesh.cpp}, ${count})`,
+        cpp: THIN_INSTANCE_UPDATES.countCpp(
+            context.requireEngine(mesh, call),
+            mesh.cpp,
+            count,
+            drawOnly,
+        ),
     };
 }
 
@@ -2252,16 +2256,17 @@ function compileFlushThinInstances(
     context.expectArgumentCount(call, 1, 1);
     const mesh = context.compileValue(argumentAt(call, 0));
     context.expectKind(mesh, "mesh", argumentAt(call, 0));
-    context.reachFeature("mesh:thin-instances", call);
-    context.reachFeature("mesh:thin-instances-dynamic", call);
+    for (const feature of THIN_INSTANCE_UPDATES.features)
+        context.reachFeature(feature, call);
     context.sceneManifest.recordThinInstanceMesh(
         mesh.sceneMeshIndex ?? mesh.sceneMeshProfileIndex,
     );
     return {
         kind: "void",
-        cpp:
-            `bbl::flush_thin_instances(${context.requireEngine(mesh, call)}, ` +
-            `${mesh.cpp})`,
+        cpp: THIN_INSTANCE_UPDATES.flushCpp(
+            context.requireEngine(mesh, call),
+            mesh.cpp,
+        ),
     };
 }
 

@@ -8,6 +8,8 @@
 
 #include "pal_gpu_frame.hpp"
 
+#include <bblite/capture_run.hpp>
+
 #include <bblite/pal_texture_texels.hpp>
 
 #if BBLITE_SOURCE_PROFILE
@@ -45,12 +47,12 @@ bool request_renderer_restart_if_scene_set_changed(
 
 FrameOptions read_frame_options() {
     FrameOptions options;
-    options.screenshot_path = environment_variable("BBLITE_SCREENSHOT");
-    options.id_buffer_path = environment_variable("BBLITE_ID_BUFFER");
-    options.cluster_buffer_path = environment_variable("BBLITE_CLUSTER_BUFFER");
+    options.screenshot_path = environment_variable(capture_output_variables.screenshot);
+    options.id_buffer_path = environment_variable(capture_output_variables.id_buffer);
+    options.cluster_buffer_path = environment_variable(capture_output_variables.cluster_buffer);
     options.shader_directory = environment_variable("BBLITE_GPU_SHADER_DIR");
     options.copy_task_filter = environment_variable("BBLITE_COPY_TASK");
-    options.render_capture_path = environment_variable("BBLITE_RENDER_CAPTURE");
+    options.render_capture_path = environment_variable(capture_output_variables.render_capture);
 #if !BBLITE_VISUAL_CAPTURE
     if (!options.screenshot_path.empty() || !options.id_buffer_path.empty() ||
         !options.cluster_buffer_path.empty() || !options.render_capture_path.empty()) {

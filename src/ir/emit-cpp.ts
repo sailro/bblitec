@@ -11,7 +11,7 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import ts from "typescript";
-import { undefinedOnly } from "../compiler/type-facts.js";
+import { presentMembers, undefinedOnly } from "../compiler/type-facts.js";
 import { TYPED_ARRAY_ELEMENTS } from "../engine-operations.js";
 import {
     canvasSizeAxis,
@@ -36,7 +36,6 @@ import {
     IR_GLOBAL_FUNCTIONS,
     IR_GLOBAL_VALUES,
     IR_INTRINSICS,
-    eventParameterUse,
     servedEventMethodCalls,
     regexpLiteralCpp,
     type Held,
@@ -44,6 +43,7 @@ import {
     type IntrinsicOperand,
     type IntrinsicSpelling,
 } from "./intrinsics.js";
+import { eventParameterUse } from "./event-records.js";
 import type {
     IrArgument,
     IrBinaryOperator,
@@ -1404,12 +1404,38 @@ class ProgramEmitter {
         access: string,
         node: ts.Node,
     ): void {
-        const handle = this.engineTypeOf(receiver);
+        const handle =
+            this.engineTypeOf(receiver) ?? this.presentEngineTypeOf(receiver);
         if (handle)
             refuseEngine(
                 node,
                 `${access} on an engine object (${handle}) is not spelled: its properties are the engine's.`,
             );
+    }
+
+    /**
+     * The engine object a value that may be absent is where present (a
+     * pick's `PickingInfo | null`): the one kind its present members name;
+     * undefined for a local storage holds dynamic whose type names one,
+     * which holds other engine objects too (`engineTypeOf`).
+     */
+    private presentEngineTypeOf(
+        expression: IrExpression,
+    ): EngineObjectKind | undefined {
+        const read = unview(expression);
+        if (
+            read.kind === "local" &&
+            this.storage.representation(read).kind === "dynamic" &&
+            engineHandleKind(read.type)
+        )
+            return undefined;
+        const kinds = new Set(
+            presentMembers(expression.type).map((member) =>
+                engineHandleKind(member),
+            ),
+        );
+        const [kind] = kinds;
+        return kinds.size === 1 ? kind : undefined;
     }
 
     /**
@@ -1795,8 +1821,14 @@ class ProgramEmitter {
         if (fromHandle || toHandle) {
             if (fromHandle && to === "value")
                 return `bbl::ir::box_engine<${this.heldType(from)}>(${cpp})`;
-            if (toHandle && from === "value")
-                return `bbl::ir::unbox_engine<${this.heldType(to)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
+            if (toHandle && from === "value") {
+                const unboxed = `bbl::ir::unbox_engine<${this.heldType(to)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
+                // A scene's operations take it by reference: the unboxed view
+                // of its shared state as an lvalue (`as_lvalue`).
+                return toHandle === "scene"
+                    ? `bbl::ir::as_lvalue(${unboxed})`
+                    : unboxed;
+            }
             // A scene node and a node handle it unites, either way (a type
             // guard's narrowing): through its engine object, checked.
             const united = (kind: EngineObjectKind | undefined): boolean =>
@@ -5084,6 +5116,33 @@ class ProgramEmitter {
                     this.engineTypeOf(link.object)
                 )
                     return as(this.spell(link, scope));
+                // An engine object that may be absent (`info?.hit`): the
+                // engine's read of the present one.
+                const present =
+                    link.optional && this.presentEngineTypeOf(link.object);
+                if (present) {
+                    const holder = object(link.object, true);
+                    return as(
+                        this.engineResult(
+                            this.engine(node, scope).read(
+                                {
+                                    cpp: this.convert(
+                                        holder.cpp,
+                                        holder.held,
+                                        `handle:${present}`,
+                                        node,
+                                    ),
+                                    expression: link.object,
+                                    handle: present,
+                                },
+                                link.name,
+                                node,
+                            ),
+                            stored,
+                            node,
+                        ),
+                    );
+                }
                 this.dynamicReceiver(link.object, "An optional read", node);
                 return as(
                     this.propertyRead(

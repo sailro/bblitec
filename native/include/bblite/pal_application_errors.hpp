@@ -1,6 +1,7 @@
 #pragma once
 
 #include <bblite/dom_event_state.hpp>
+#include <bblite/capture_run.hpp>
 #include <bblite/pal_event_loop.hpp>
 #include <bblite/runtime.hpp>
 #include <bblite/uncaught_error.hpp>
@@ -73,10 +74,12 @@ private:
             state.path = {DomEventTarget::window()};
             dispatch_platform_event(loop_, listeners(rejection), event);
         }
-        if (!event.is_default_prevented())
+        if (!event.is_default_prevented()) {
             std::cerr << (rejection ? std::string_view("Unhandled promise rejection: ")
                                     : uncaught_error_prefix)
                       << event.message << '\n';
+            end_capture_run_on_uncaught_error();
+        }
     }
     EventLoop& loop_;
     Engine& owner_;

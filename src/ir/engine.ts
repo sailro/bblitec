@@ -151,7 +151,8 @@ export interface EngineFacts {
      */
     readonly surfaceCanvases: ReadonlySet<IrLocal>;
     /**
-     * In a realm, the locals holding the page's canvas, the engine's: a
+     * In a realm, the locals holding the page's canvas, the engine's, and
+     * the parameters every call passes one (`withPassedParameters`): a
      * retained UI canvas whose client box is the engine surface's
      * (`canvasSizeAxis`), as the entry compiler reads a primary canvas's.
      */
@@ -305,7 +306,9 @@ export function engineStage(
         canvasReadyGate,
         engineLocal: engine_,
         surfaceCanvases: surfaces,
-        realmCanvases: realm ? canvases : new Set(),
+        realmCanvases: realm
+            ? withPassedParameters(program, canvases)
+            : new Set(),
     };
 }
 
@@ -764,7 +767,9 @@ export function localCalledFunctions(
 }
 
 /** The call sites of each function the program only calls directly, never taking it as a value. */
-export function directCalls(program: IrProgram): Map<IrFunction, IrExpression[]> {
+export function directCalls(
+    program: IrProgram,
+): Map<IrFunction, IrExpression[]> {
     const calls = new Map<IrFunction, IrExpression[]>();
     const values = new Set<IrFunction>();
     for (const fn of program.functions)
@@ -3112,7 +3117,7 @@ function settleEntryWrapper(
 /**
  * Removes the function declarations nothing calls or reads (a shared
  * module's export the entry does not use): only a call by name or a read
- * as a value (`referencedFunction`) runs a declared function. Every other
+ * as a value (`referencedFunctions`) runs a declared function. Every other
  * function (the entry, a method, an accessor, an arrow) stands for itself,
  * and keeps what it reaches.
  */
@@ -3141,8 +3146,7 @@ export function dropUnreachedFunctions(
     const kept = reachedFunctions(programRoots(program));
     const handlers: IrFunction[] = [];
     const walk = walker((expression) => {
-        const target = referencedFunction(expression);
-        if (target) handlers.push(target);
+        handlers.push(...referencedFunctions(expression));
     });
     if ("statements" in dropped) walk.block(dropped);
     else walk.expression(dropped);
@@ -3157,15 +3161,24 @@ export function programRoots(program: IrProgram): IrFunction[] {
     return [program.entry, ...program.startup];
 }
 
-/** The function a call by name or a closure references, if it is one. */
-export function referencedFunction(
-    expression: IrExpression,
-): IrFunction | undefined {
-    return expression.kind === "closure"
-        ? expression.function
-        : expression.kind === "call" && expression.callee.kind === "function"
-          ? expression.callee.function
-          : undefined;
+/**
+ * The functions an expression references: a call by name's, a closure's,
+ * and an object literal's accessor halves (`get k() {}`, which a read of
+ * the object runs).
+ */
+export function referencedFunctions(expression: IrExpression): IrFunction[] {
+    if (expression.kind === "closure") return [expression.function];
+    if (expression.kind === "call" && expression.callee.kind === "function")
+        return [expression.callee.function];
+    if (expression.kind === "object-members")
+        return expression.members.flatMap((member) =>
+            member.kind === "accessor"
+                ? [member.get, member.set].filter(
+                      (half): half is IrFunction => half !== undefined,
+                  )
+                : [],
+        );
+    return [];
 }
 
 /**
@@ -3184,8 +3197,8 @@ export function reachedFunctions(
         reached.add(fn);
         walkFunction(fn, (expression) => {
             if (skipped?.(expression)) return;
-            const target = referencedFunction(expression);
-            if (target && !reached.has(target)) pending.push(target);
+            for (const target of referencedFunctions(expression))
+                if (!reached.has(target)) pending.push(target);
         });
     }
     return reached;
@@ -3748,7 +3761,10 @@ export function assignedValueRead(
                     statement.value.operator === undefined &&
                     statement.value.target.kind === "local"
                 )
-                    facts.set(statement.value.target.local, statement.value.value);
+                    facts.set(
+                        statement.value.target.local,
+                        statement.value.value,
+                    );
                 else if (statement.kind === "declare" && statement.initializer)
                     facts.set(statement.local, statement.initializer);
                 for (const nested of nestedBlocks(statement)) block(nested);
@@ -3909,17 +3925,30 @@ function surfaceCanvasLocals(
             });
         });
     for (const local of additional) surfaces.delete(local);
-    const isSurface = (value: IrExpression): boolean => {
+    return withPassedParameters(program, surfaces);
+}
+
+/**
+ * `locals` and the parameters, never reassigned, of a function the program
+ * only calls directly, every call site passing one of them
+ * (`directCalls`): each holds what one of `locals` holds.
+ */
+function withPassedParameters(
+    program: IrProgram,
+    locals: ReadonlySet<IrLocal>,
+): Set<IrLocal> {
+    const held = new Set(locals);
+    const isHeld = (value: IrExpression): boolean => {
         const read = unview(value);
-        return read.kind === "local" && surfaces.has(read.local);
+        return read.kind === "local" && held.has(read.local);
     };
     const calls = directCalls(program);
-    for (let growing = surfaces.size > 0; growing;) {
+    for (let growing = held.size > 0; growing;) {
         growing = false;
         for (const [fn, list] of calls)
             fn.parameters.forEach((parameter, index) => {
                 if (
-                    surfaces.has(parameter.local) ||
+                    held.has(parameter.local) ||
                     parameter.rest ||
                     parameter.initializer ||
                     parameter.local.reassigned
@@ -3932,16 +3961,16 @@ function surfaceCanvasLocals(
                     return (
                         argument !== undefined &&
                         preceding.every((each) => !each.spread) &&
-                        isSurface(argument.value)
+                        isHeld(argument.value)
                     );
                 });
                 if (passed) {
-                    surfaces.add(parameter.local);
+                    held.add(parameter.local);
                     growing = true;
                 }
             });
     }
-    return surfaces;
+    return held;
 }
 
 /**
