@@ -6890,6 +6890,59 @@ main().catch(console.error);
         );
 });
 
+test("loads a glTF container's cameras after enableGltfCameras and renders through one", (t) => {
+    const source = (enable: string) =>
+        `import { addToScene, attachFreeControl, createEngine, createSceneContext, enableGltfCameras, loadGltf, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import type { FreeCamera } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    ${enable}
+    const root = await loadGltf(engine, "https://example.com/city.gltf");
+    addToScene(scene, root);
+    const cam = root.cameras!.find((camera) => camera.name === "camera6") as FreeCamera;
+    scene.camera = cam;
+    attachFreeControl(cam, canvas, scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source("enableGltfCameras();"), {
+        fileName: "gltf-cameras.ts",
+    });
+    assert.match(cpp, /bbl::load_gltf\(\w+, [^;]*, true\)/);
+    assert.match(cpp, /bbl::ir::engine_array\(bbl::handle_at\(\w+\.assets, \w+\)\.cameras\)/);
+    for (const feature of ["loader:gltf-cameras", "camera:free"] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/gltf-cameras");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("onBeforeRender(scene, () => enableGltfCameras());"),
+                { fileName: "gltf-cameras.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "enableGltfCameras out of run order is not reached yet: the loads after it in run order take the document's cameras.",
+    );
+});
+
 test("emits an object literal's getter and passes a scene a field holds to its operations", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

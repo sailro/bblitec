@@ -168,6 +168,7 @@ import {
     PROPERTY_GROUP_OPERATIONS,
     ANIMATION_ADDITIVE,
     gltfAnimationGroupOnly,
+    gltfLoadCpp,
     POLYHEDRON,
     ANIMATION_GROUP_MASK_FEATURE,
     animationMaskInclude,
@@ -2854,12 +2855,18 @@ export function engineReach(
                     );
                 return undefined;
             }
-            case "loadGltf": {
-                if (features.has("loader:gltf-cameras"))
+            // The loader's camera activation, in run order as the entry
+            // compiler records it; the call spells nothing.
+            case "enableGltfCameras":
+                if (atRunTime)
                     refuse(
                         call.node,
-                        "A glTF container whose cameras the program enables is not reached yet.",
+                        "enableGltfCameras out of run order is not reached yet: the loads after it in run order take the document's cameras.",
                     );
+                assetRegistry.enableGltfCameras(call.node);
+                generated.add(call);
+                return undefined;
+            case "loadGltf": {
                 const { value, url } = knownString(call, 1, name);
                 const { asset, assetContainer } = readingAsset(
                     call.node,
@@ -2899,6 +2906,16 @@ export function engineReach(
                     },
                 );
                 prepared.set(value, assetPathCpp(asset.output));
+                // A load after the cameras' activation takes them
+                // (`gltfLoadCpp`), as the entry compiler's.
+                if (features.has("loader:gltf-cameras"))
+                    preparedCalls.set(call, (_engine, [engine]) =>
+                        gltfLoadCpp(
+                            engine?.cpp ?? "",
+                            assetPathCpp(asset.output),
+                            true,
+                        ),
+                    );
                 return {
                     kind: "asset",
                     asset,
