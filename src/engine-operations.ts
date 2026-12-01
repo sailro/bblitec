@@ -67,6 +67,7 @@ import {
 import { doubleLiteral, floatLiteral, stringLiteral } from "./cpp-literals.js";
 import { jsToUint32Call } from "./lowering/pinned-operators.js";
 import { sharedPinnedContext } from "./lowering/context.js";
+import { clusteredOptionFields } from "./lowering/clustered-light-lowerer.js";
 import { pinnedTransmissionGrabSize } from "./lowering/pinned-texture.js";
 import {
     areaLightLtcSources,
@@ -1713,6 +1714,105 @@ function animationManagerFromBag(bag: SpelledField): string {
             engine !== undefined,
         ),
     });
+}
+
+/**
+ * The clustered light field (src/light/clustered.ts): a container of point
+ * and spot records the native side fills, its factories' options read off
+ * the pin's own interfaces (`clusteredOptionFields`), and its addition to
+ * one scene, which bakes the light capacity and the point-versus-spot
+ * layout (`reachClusteredContainer`).
+ */
+export const CLUSTERED_LIGHTS = {
+    options: {
+        container: "ClusteredLightContainerOptions",
+        point: "ClusteredPointLightOptions",
+        spot: "ClusteredSpotLightOptions",
+    },
+    fields: (
+        name: string,
+    ): readonly {
+        readonly name: string;
+        readonly optional: boolean;
+        readonly kind: "number" | "vec3";
+    }[] => clusteredOptionFields(sharedPinnedContext(), name),
+    onlyRefusal: (what: string, names: readonly string[]): string =>
+        `${what} takes only ${names.join(", ")}.`,
+    frozenRefusal:
+        "A clustered light created after `addClusteredLightContainer` is refused: the pin bakes the light capacity and the point-versus-spot data layout when the GPU state is built, and its own refresh throws rather than growing either.",
+    secondSceneRefusal:
+        "A clustered light container is added to one scene: the pin stores it on `scene._clusteredLightContainer` and stamps every material present, so a second call would leave the first scene's materials bound to another scene's textures.",
+    addFeatures: ["light:clustered", "renderer:scene"] satisfies Feature[],
+    dirtyFeature: "light:clustered" satisfies Feature,
+    /**
+     * A factory's options struct: each option the scene named, in the
+     * interface's order, spelled by `spell` (a tuple a `bbl::js::Tuple<3>`,
+     * a number a double); the rest absent so the factory's own `??`
+     * resolves them, a required one refusing through `fail`.
+     */
+    optionsCpp: (
+        name: string,
+        what: string,
+        spell: (field: { readonly name: string; readonly kind: "number" | "vec3" }) => string | undefined,
+        fail: (message: string) => never,
+    ): string => {
+        const named = CLUSTERED_LIGHTS.fields(name).flatMap((field) => {
+            const cpp = spell(field);
+            if (cpp === undefined) {
+                if (!field.optional) fail(`${what} requires ${field.name}.`);
+                return [];
+            }
+            return [`.${field.name} = ${cpp}`];
+        });
+        return `bbl::${name}{${named.join(", ")}}`;
+    },
+    containerCpp: (engine: string, options: string): string =>
+        `bbl::create_clustered_light_container(${engine}, ${options})`,
+    lightCpp: (
+        spot: boolean,
+        engine: string,
+        container: string,
+        options: string,
+    ): string =>
+        `bbl::create_clustered_${spot ? "spot" : "point"}_light(${engine}, ${container}, ${options})`,
+    addCpp: (engine: string, scene: string, container: string): string =>
+        `bbl::add_clustered_light_container(${engine}, ${scene}, ${container})`,
+    dirtyCpp: (engine: string, container: string): string =>
+        `bbl::mark_clustered_light_container_dirty(${engine}, ${container})`,
+} as const;
+
+/** A clustered factory's options spelled at run time from its bag (`CLUSTERED_LIGHTS.optionsCpp`). */
+function clusteredOptionsFromBag(
+    name: string,
+    what: string,
+    bag: SpelledField,
+): string {
+    const fields = CLUSTERED_LIGHTS.fields(name).map((field) => field.name);
+    for (const each of bag.names ?? bag.fail("its options are an object literal here."))
+        if (!fields.includes(each))
+            bag.fail(CLUSTERED_LIGHTS.onlyRefusal(what, fields));
+    return CLUSTERED_LIGHTS.optionsCpp(
+        name,
+        what,
+        (field) => {
+            const value = bag.field?.(field.name);
+            if (!value) return undefined;
+            if (field.kind === "number")
+                return value.number?.() ?? value.fail(`its ${field.name} is a number here.`);
+            const lanes =
+                value.elements?.().map(
+                    (lane) =>
+                        lane.number?.() ??
+                        lane.fail(`its ${field.name} lanes are numbers here.`),
+                ) ??
+                value.lanes?.(3) ??
+                value.fail(`its ${field.name} is a three-number tuple here.`);
+            if (lanes.length !== 3)
+                value.fail(`its ${field.name} is a three-number tuple here.`);
+            return `bbl::js::Tuple<3>{${lanes.join(", ")}}`;
+        },
+        bag.fail,
+    );
 }
 
 /**
@@ -3963,6 +4063,46 @@ export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * An optional physics option a bag spells at run time, as the generated
+ * setters take it: a nullable number, or a nullable `{ x, y, z }` vector;
+ * empty when absent.
+ */
+export function nullablePhysicsFieldCpp(
+    field: SpelledField | undefined,
+    shape: "number" | "vec3",
+    what: string,
+): string {
+    if (!field || shape === "number")
+        return nullablePhysicsLaneCpp(shape, field && spelledNumber(field, what));
+    // An object literal's lanes, else those of an object the run holds.
+    const components = ["x", "y", "z"].map((lane) => field.field?.(lane));
+    const lanes = components.every((component) => component !== undefined)
+        ? components.map((component, index) =>
+              spelledNumber(component, `${what}.${"xyz"[index]!}`),
+          )
+        : (field.numberFields?.(["x", "y", "z"]) ??
+          field.fail(`${what} is an { x, y, z } object here.`));
+    return nullablePhysicsLaneCpp(shape, `bbl::Vec3d{${lanes.join(", ")}}`);
+}
+
+/**
+ * `setPhysicsBodyMassProperties`'s overrides, as the generated setter
+ * receives them: each optional (an omitted one keeps the shape-derived
+ * value), in the struct's order.
+ */
+export const PHYSICS_MASS_PROPERTIES = {
+    options: [
+        ["centerOfMass", "vec3"],
+        ["mass", "number"],
+        ["inertia", "vec3"],
+    ],
+    refusal:
+        "A physics mass property outside this prototype's reached slice (centerOfMass, mass, inertia). Inertia orientation requires its pinned frame projection.",
+    cpp: (fields: readonly string[]): string =>
+        `bbl::upstream::PhysicsMassPropertyOverrides{${fields.join(", ")}}`,
+} as const;
+
+/**
  * A physics shape's collision filter masks, by the pin's setter: the mask
  * the pin hands the back end as a uint32 (ToUint32), as both pipelines
  * spell it.
@@ -5318,6 +5458,82 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::set_thin_instances(${engine}, ${mesh}, ${matrices}, ${count})`,
         synchronous: true,
     },
+    /** A clustered light container (`CLUSTERED_LIGHTS`); the engine reach keeps its state. */
+    createClusteredLightContainer: {
+        features: [],
+        parameters: [
+            {
+                kind: "bag",
+                spell: (options) =>
+                    clusteredOptionsFromBag(
+                        CLUSTERED_LIGHTS.options.container,
+                        "createClusteredLightContainer",
+                        options,
+                    ),
+            },
+        ],
+        required: 0,
+        spell: (engine, [options]) =>
+            CLUSTERED_LIGHTS.containerCpp(
+                engine,
+                options ?? `bbl::${CLUSTERED_LIGHTS.options.container}{}`,
+            ),
+        result: "clustered-light-container",
+        synchronous: true,
+    },
+    ...Object.fromEntries(
+        (["point", "spot"] as const).map((kind): [string, EngineOperation] => {
+            const factory =
+                kind === "spot"
+                    ? "createClusteredSpotLight"
+                    : "createClusteredPointLight";
+            return [
+                factory,
+                {
+                    features: [],
+                    parameters: [
+                        handle("clustered-light-container"),
+                        {
+                            kind: "bag",
+                            spell: (options) =>
+                                clusteredOptionsFromBag(
+                                    CLUSTERED_LIGHTS.options[kind],
+                                    factory,
+                                    options,
+                                ),
+                        },
+                    ],
+                    required: 2,
+                    spell: (engine, [container, options]) =>
+                        CLUSTERED_LIGHTS.lightCpp(
+                            kind === "spot",
+                            engine,
+                            container ?? "",
+                            options ?? "",
+                        ),
+                    result: "clustered-light",
+                    synchronous: true,
+                },
+            ];
+        }),
+    ),
+    /** The container's GPU state built for one scene (the engine reach freezes it). */
+    addClusteredLightContainer: {
+        features: CLUSTERED_LIGHTS.addFeatures,
+        parameters: [handle("scene"), handle("clustered-light-container")],
+        required: 2,
+        spell: (engine, [scene, container]) =>
+            CLUSTERED_LIGHTS.addCpp(engine, scene ?? "", container ?? ""),
+        synchronous: true,
+    },
+    markClusteredLightContainerDirty: {
+        features: [CLUSTERED_LIGHTS.dirtyFeature],
+        parameters: [handle("clustered-light-container")],
+        required: 1,
+        spell: (engine, [container]) =>
+            CLUSTERED_LIGHTS.dirtyCpp(engine, container ?? ""),
+        synchronous: true,
+    },
     /** A pool's visible count (`THIN_INSTANCE_UPDATES`). */
     setThinInstanceCount: {
         features: THIN_INSTANCE_UPDATES.features,
@@ -5518,6 +5734,35 @@ export const ENGINE_OPERATIONS = operations({
             [world, shape, friction, restitution, staticFriction],
         ) =>
             `bbl::upstream::set_physics_shape_material(${world}, ${shape}, ${friction}, ${restitution}, ${staticFriction ?? nullablePhysicsLaneCpp("number", undefined)})`,
+        synchronous: true,
+    },
+    setPhysicsBodyMassProperties: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            {
+                kind: "bag",
+                spell: (overrides) => {
+                    const known: readonly string[] =
+                        PHYSICS_MASS_PROPERTIES.options.map(([name]) => name);
+                    if ((overrides.names ?? []).some((name) => !known.includes(name)))
+                        return overrides.fail(PHYSICS_MASS_PROPERTIES.refusal);
+                    return PHYSICS_MASS_PROPERTIES.cpp(
+                        PHYSICS_MASS_PROPERTIES.options.map(([name, shape]) =>
+                            nullablePhysicsFieldCpp(
+                                overrides.field?.(name),
+                                shape,
+                                name,
+                            ),
+                        ),
+                    );
+                },
+            },
+        ],
+        required: 3,
+        spell: (_engine, [world, body, overrides]) =>
+            `bbl::upstream::set_physics_body_mass_properties(${world}, ${body}, ${overrides})`,
         synchronous: true,
     },
     setPhysicsShapeFilterMembershipMask: physicsShapeFilterMaskOperation(

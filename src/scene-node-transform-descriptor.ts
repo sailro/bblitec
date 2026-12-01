@@ -142,20 +142,28 @@ export function sceneNodeComponentCpp(
  * `node.<lane>.set(...)` on a transform node, or a scene node held at run
  * time: the node's generated setter over the lane's vector, which moves
  * the field and marks its local matrix dirty (upstream a TransformNode is
- * a SceneNode, its lanes the observables a mesh's are).
+ * a SceneNode, its lanes the observables a mesh's are). A light's lane
+ * with a light setter is the same write (`createLightBase` gives every
+ * light the SceneNode TRS, which `light_world_matrix` composes); undefined
+ * for a light's lane without one.
  */
 export function nodeTransformSetCpp(
     transform: SceneNodeTransformDescriptor,
-    kind: "transform-node" | "scene-node",
+    kind: "transform-node" | "scene-node" | "light",
     engine: string,
     node: string,
     components: readonly string[],
-): string {
+): string | undefined {
     const setter =
-        kind === "scene-node"
-            ? transform.sceneNodeSetter
-            : transform.transformNodeSetter;
-    return `bbl::${setter}(${engine}, ${node}, ${transform.cppType}{${components.join(", ")}});`;
+        kind === "light"
+            ? transform.lightSetter
+            : kind === "scene-node"
+              ? transform.sceneNodeSetter
+              : transform.transformNodeSetter;
+    return (
+        setter &&
+        `bbl::${setter}(${engine}, ${node}, ${transform.cppType}{${components.join(", ")}});`
+    );
 }
 
 /**

@@ -26,8 +26,7 @@ import { argumentAt } from "../syntax.js";
 import type { ClusteredContainerState, Value } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
 import { validateObjectProperties } from "../option-helpers.js";
-import { clusteredOptionFields } from "../../lowering/clustered-light-lowerer.js";
-import { sharedPinnedContext } from "../../lowering/context.js";
+import { CLUSTERED_LIGHTS } from "../../engine-operations.js";
 
 export interface ClusteredLightIntrinsicContext
     extends
@@ -75,51 +74,33 @@ function optionsCpp(
     what: string,
     at: ts.Node,
 ): string {
-    const fields = clusteredOptionFields(sharedPinnedContext(), interfaceName);
     if (literal) {
-        validateOptions(
+        const names = CLUSTERED_LIGHTS.fields(interfaceName).map(
+            (field) => field.name,
+        );
+        validateObjectProperties(
             context,
             literal,
-            fields.map((field) => field.name),
-            what,
+            names,
+            CLUSTERED_LIGHTS.onlyRefusal(what, names),
         );
     }
-    const named = fields.flatMap((field) => {
-        const property = literal
-            ? context.objectProperty(literal, field.name)
-            : undefined;
-        if (!property) {
-            if (!field.optional) {
-                context.fail(literal ?? at, `${what} requires ${field.name}.`);
-            }
-            return [];
-        }
-        return [
-            `.${field.name} = ${
-                field.kind === "vec3"
-                    ? context.dataLowerer.compileForSink(property, {
-                          kind: "tuple",
-                          arity: 3,
-                      })
-                    : context.compileNumber(property, "double")
-            }`,
-        ];
-    });
-    return `bbl::${interfaceName}{${named.join(", ")}}`;
-}
-
-/** The shared refusal, phrased the way every other factory phrases it. */
-function validateOptions(
-    context: ClusteredLightIntrinsicContext,
-    literal: ts.ObjectLiteralExpression,
-    allowed: readonly string[],
-    what: string,
-): void {
-    validateObjectProperties(
-        context,
-        literal,
-        allowed,
-        `${what} takes only ${allowed.join(", ")}.`,
+    return CLUSTERED_LIGHTS.optionsCpp(
+        interfaceName,
+        what,
+        (field) => {
+            const property = literal
+                ? context.objectProperty(literal, field.name)
+                : undefined;
+            if (!property) return undefined;
+            return field.kind === "vec3"
+                ? context.dataLowerer.compileForSink(property, {
+                      kind: "tuple",
+                      arity: 3,
+                  })
+                : context.compileNumber(property, "double");
+        },
+        (message) => context.fail(literal ?? at, message),
     );
 }
 
@@ -147,43 +128,31 @@ function appendLight(
 ): Value {
     context.expectArgumentCount(call, 2, 2);
     const container = containerValue(context, argumentAt(call, 0));
-    if (container.state.frozen) {
-        context.fail(
-            call,
-            "A clustered light created after `addClusteredLightContainer` " +
-                "is refused: the pin bakes the light capacity and the " +
-                "point-versus-spot data layout when the GPU state is built, " +
-                "and its own refresh throws rather than growing either.",
-        );
-    }
+    if (container.state.frozen)
+        context.fail(call, CLUSTERED_LIGHTS.frozenRefusal);
     const engine = context.requireEngine(container.value, call);
     const literal = context.expectObjectLiteral(argumentAt(call, 1));
     // Each `??` is resolved by the lowered factory itself, from the pin's
     // own default, so the call site names only what the scene named.
-    const options = spot
-        ? optionsCpp(
-              context,
-              literal,
-              "ClusteredSpotLightOptions",
-              "createClusteredSpotLight",
-              call,
-          )
-        : optionsCpp(
-              context,
-              literal,
-              "ClusteredPointLightOptions",
-              "createClusteredPointLight",
-              call,
-          );
+    const options = optionsCpp(
+        context,
+        literal,
+        CLUSTERED_LIGHTS.options[spot ? "spot" : "point"],
+        spot ? "createClusteredSpotLight" : "createClusteredPointLight",
+        call,
+    );
     if (spot) {
         writable(container.state).hasSpots = true;
     }
     return {
         kind: "clustered-light",
         engineCpp: engine,
-        cpp:
-            `bbl::create_clustered_${spot ? "spot" : "point"}_light(` +
-            `${engine}, ${container.value.cpp}, ${options})`,
+        cpp: CLUSTERED_LIGHTS.lightCpp(
+            spot,
+            engine,
+            container.value.cpp,
+            options,
+        ),
     };
 }
 
@@ -204,16 +173,14 @@ export function compileClusteredLightIntrinsic(
                 call.arguments[0]
                     ? context.expectObjectLiteral(call.arguments[0])
                     : undefined,
-                "ClusteredLightContainerOptions",
+                CLUSTERED_LIGHTS.options.container,
                 "createClusteredLightContainer",
                 call,
             );
             return {
                 kind: "clustered-light-container",
                 engineCpp: engine,
-                cpp:
-                    `bbl::create_clustered_light_container(` +
-                    `${engine}, ${options})`,
+                cpp: CLUSTERED_LIGHTS.containerCpp(engine, options),
                 clusteredContainerState: { hasSpots: false, frozen: false },
             };
         }
@@ -230,29 +197,22 @@ export function compileClusteredLightIntrinsic(
             context.expectKind(scene, "scene", argumentAt(call, 0));
             const container = containerValue(context, argumentAt(call, 1));
             context.expectSameEngine(scene, container.value, call);
-            if (container.state.frozen) {
-                context.fail(
-                    call,
-                    "A clustered light container is added to one scene: the " +
-                        "pin stores it on `scene._clusteredLightContainer` " +
-                        "and stamps every material present, so a second call " +
-                        "would leave the first scene's materials bound to " +
-                        "another scene's textures.",
-                );
-            }
+            if (container.state.frozen)
+                context.fail(call, CLUSTERED_LIGHTS.secondSceneRefusal);
             writable(container.state).frozen = true;
-            context.reachFeature("light:clustered", call);
-            context.reachFeature("renderer:scene", call);
+            for (const feature of CLUSTERED_LIGHTS.addFeatures)
+                context.reachFeature(feature, call);
             context.sceneManifest.reachClusteredContainer(
                 container.state,
                 call,
             );
             return {
                 kind: "void",
-                cpp:
-                    `bbl::add_clustered_light_container(` +
-                    `${context.requireEngine(container.value, call)}, ` +
-                    `${scene.cpp}, ${container.value.cpp})`,
+                cpp: CLUSTERED_LIGHTS.addCpp(
+                    context.requireEngine(container.value, call),
+                    scene.cpp,
+                    container.value.cpp,
+                ),
             };
         }
 
@@ -260,10 +220,13 @@ export function compileClusteredLightIntrinsic(
             context.expectArgumentCount(call, 1, 1);
             const container = context.compileValue(argumentAt(call, 0));
             context.expectKind(container, "clustered-light-container", call);
-            context.reachFeature("light:clustered", call);
+            context.reachFeature(CLUSTERED_LIGHTS.dirtyFeature, call);
             return {
                 kind: "void",
-                cpp: `bbl::mark_clustered_light_container_dirty(${context.requireEngine(container, call)}, ${container.cpp})`,
+                cpp: CLUSTERED_LIGHTS.dirtyCpp(
+                    context.requireEngine(container, call),
+                    container.cpp,
+                ),
             };
         }
 

@@ -58,6 +58,7 @@ import {
     havokWorldCpp,
     physicsContainerShapeCpp,
     PHYSICS_EVENT_INFO,
+    PHYSICS_MASS_PROPERTIES,
     PHYSICS_SHAPE_FILTER_MASKS,
     physicsShapeFilterMaskCpp,
     type PhysicsInfoField,
@@ -676,8 +677,6 @@ function compileBodyEnum(
  * Inertia values are per unit mass; the generated setter converts them to
  * the PAL's absolute tensor after resolving the optional mass.
  */
-const MASS_PROPERTIES = ["centerOfMass", "mass", "inertia"] as const;
-
 /**
  * `setPhysicsBodyMassProperties`'s overrides, as the generated setter
  * receives them.
@@ -692,19 +691,17 @@ function compileMassProperties(
     validateObjectProperties(
         context,
         object,
-        MASS_PROPERTIES,
-        "A physics mass property outside this prototype's reached slice " +
-            `(${MASS_PROPERTIES.join(", ")}). Inertia orientation requires its pinned frame projection.`,
+        PHYSICS_MASS_PROPERTIES.options.map(([name]) => name),
+        PHYSICS_MASS_PROPERTIES.refusal,
     );
-    const mass = compileNullableNumber(
-        context,
-        context.objectProperty(object, "mass"),
+    return PHYSICS_MASS_PROPERTIES.cpp(
+        PHYSICS_MASS_PROPERTIES.options.map(([name, shape]) =>
+            (shape === "vec3" ? compileNullableVec3 : compileNullableNumber)(
+                context,
+                context.objectProperty(object, name),
+            ),
+        ),
     );
-    const center = compileNullableVec3(
-        context,
-        context.objectProperty(object, "centerOfMass"),
-    );
-    return `bbl::upstream::PhysicsMassPropertyOverrides{${center}, ${mass}, ${compileNullableVec3(context, context.objectProperty(object, "inertia"))}}`;
 }
 
 /**
