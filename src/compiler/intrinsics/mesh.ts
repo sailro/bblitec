@@ -19,6 +19,7 @@ import {
     defaultOptionFields,
     MESH_DATA_CPP,
     TUBE,
+    VEC3_MATH,
     NORMALIZE_VEC3,
 } from "../../engine-operations.js";
 import {
@@ -177,25 +178,11 @@ function binaryVec3Components(
     left: string,
     right: string,
 ): [string, string, string] {
-    if (intrinsic === "addVec3" || intrinsic === "addVec3ToRef") {
-        return [
-            `${left}.x + ${right}.x`,
-            `${left}.y + ${right}.y`,
-            `${left}.z + ${right}.z`,
-        ];
-    }
-    if (intrinsic === "subtractVec3" || intrinsic === "subtractVec3ToRef") {
-        return [
-            `${left}.x - ${right}.x`,
-            `${left}.y - ${right}.y`,
-            `${left}.z - ${right}.z`,
-        ];
-    }
-    return [
-        `${left}.y * ${right}.z - ${left}.z * ${right}.y`,
-        `${left}.z * ${right}.x - ${left}.x * ${right}.z`,
-        `${left}.x * ${right}.y - ${left}.y * ${right}.x`,
-    ];
+    if (intrinsic === "addVec3" || intrinsic === "addVec3ToRef")
+        return VEC3_MATH.add(left, right);
+    if (intrinsic === "subtractVec3" || intrinsic === "subtractVec3ToRef")
+        return VEC3_MATH.subtract(left, right);
+    return VEC3_MATH.cross(left, right);
 }
 
 /** An `{x, y, z}` record over a native vector's members. */
@@ -837,7 +824,7 @@ function compileScaleVec3(
         kind: "declaration",
         type: "const bbl::Vec3d",
         name: temporary,
-        initializer: `${vector}.x * ${scalar}, ${vector}.y * ${scalar}, ${vector}.z * ${scalar}`,
+        initializer: VEC3_MATH.scale(vector, scalar).join(", "),
         initialization: "direct",
     });
     return vec3Record(temporary);
@@ -862,11 +849,12 @@ function compileScaleVec3ToRef(
         initializer: scalarCpp,
     });
     const output = context.compileValue(argumentAt(call, 2));
-    writeVec3Lanes(context, output, argumentAt(call, 2), [
-        `${vector}.x * ${scalar}`,
-        `${vector}.y * ${scalar}`,
-        `${vector}.z * ${scalar}`,
-    ]);
+    writeVec3Lanes(
+        context,
+        output,
+        argumentAt(call, 2),
+        VEC3_MATH.scale(vector, scalar),
+    );
     return output;
 }
 
@@ -894,11 +882,12 @@ function compileLerpVec3ToRef(
         initializer: amountCpp,
     });
     const output = context.compileValue(argumentAt(call, 3));
-    writeVec3Lanes(context, output, argumentAt(call, 3), [
-        `${left}.x + (${right}.x - ${left}.x) * ${amount}`,
-        `${left}.y + (${right}.y - ${left}.y) * ${amount}`,
-        `${left}.z + (${right}.z - ${left}.z) * ${amount}`,
-    ]);
+    writeVec3Lanes(
+        context,
+        output,
+        argumentAt(call, 3),
+        VEC3_MATH.lerp(left, right, amount),
+    );
     return output;
 }
 
@@ -912,10 +901,7 @@ function compileLengthVec3(
         argumentAt(call, 0),
         "length_vec3",
     );
-    return {
-        kind: "number",
-        cpp: `std::hypot(${vector}.x, ${vector}.y, ${vector}.z)`,
-    };
+    return { kind: "number", cpp: VEC3_MATH.length(vector) };
 }
 
 function compileDotVec3(
@@ -929,13 +915,7 @@ function compileDotVec3(
         argumentAt(call, 1),
         "dot_right",
     );
-    return {
-        kind: "number",
-        cpp:
-            `${left}.x * ${right}.x + ` +
-            `${left}.y * ${right}.y + ` +
-            `${left}.z * ${right}.z`,
-    };
+    return { kind: "number", cpp: VEC3_MATH.dot(left, right) };
 }
 
 function compileSetMeshVisible(
@@ -1107,7 +1087,7 @@ function compileNormalizeVec3Object(
     call: ts.CallExpression,
 ): Value | undefined {
     context.expectArgumentCount(call, 1, 1);
-    context.reachFeature("math:normalize-vec3", call);
+    context.reachFeature(VEC3_MATH.normalizeFeature, call);
     const input = compileVec3Temporary(
         context,
         argumentAt(call, 0),
@@ -1118,7 +1098,7 @@ function compileNormalizeVec3Object(
         kind: "declaration",
         type: "const bbl::Vec3d",
         name: temporary,
-        initializer: `bbl::upstream::normalize_vec3_object(${input})`,
+        initializer: VEC3_MATH.normalize(input),
     });
     return vec3Record(temporary);
 }
@@ -1138,7 +1118,7 @@ function compileNormalizeVec3ToRef(
     );
     const epsilonCpp = call.arguments[2]
         ? context.compileNumber(call.arguments[2], "double")
-        : "1e-10";
+        : VEC3_MATH.normalizeEpsilon;
     const epsilon = context.allocateTemporaryCppName("normalize_epsilon");
     const length = context.allocateTemporaryCppName("normalize_length");
     context.emit({
@@ -1151,7 +1131,7 @@ function compileNormalizeVec3ToRef(
         kind: "declaration",
         type: "const double",
         name: length,
-        initializer: `std::hypot(${input}.x, ${input}.y, ${input}.z)`,
+        initializer: VEC3_MATH.hypot(input),
     });
     context.emit({ kind: "open", code: `if (${length} <= ${epsilon}) {` });
     writeVec3Lanes(context, output, argumentAt(call, 1), ["0.0", "0.0", "0.0"]);

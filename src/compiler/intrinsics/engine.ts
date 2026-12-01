@@ -9,6 +9,7 @@ import {
     postProcessTaskCpp,
     RENDER_TASK_TRANSMISSION,
     sceneContextCreationCpp,
+    ADDITIONAL_SURFACE,
 } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -479,18 +480,15 @@ export function compileEngineIntrinsic(
                 canvas.uiTag === undefined &&
                 !context.options.workers?.namespace;
             if (canvas.uiTag !== "canvas" && !windowElement) {
-                context.fail(
-                    call,
-                    "Additional surfaces require retained canvas elements.",
-                );
+                context.fail(call, ADDITIONAL_SURFACE.canvasRefusal);
             }
-            context.reachFeature("renderer:surface", call);
+            context.reachFeature(ADDITIONAL_SURFACE.feature, call);
             return {
                 kind: "surface",
                 surfaceCanvas: true,
                 // Surface defaults are independent of the engine's primary surface.
                 msaaSamples: 4,
-                cpp: `bbl::create_surface(${engine.cpp}, ${canvas.cpp})`,
+                cpp: ADDITIONAL_SURFACE.cpp(engine.cpp, canvas.cpp),
                 engineCpp: engine.engineCpp ?? engine.cpp,
             };
         }

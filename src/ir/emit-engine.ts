@@ -237,6 +237,9 @@ export interface EngineEmission {
 }
 
 /** An operand as emission holds it: its C++, its IR expression, its handle kind when it holds one. */
+/** The program's `bbl::StoredEngine`: the engine as an engine handle is held. */
+export const STORED_ENGINE_HANDLE_CPP = "stored_engine";
+
 export interface EngineOperand {
     readonly cpp: string;
     readonly expression: IrExpression;
@@ -565,6 +568,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             };
         },
         read: (object, name, node) => {
+            // An additional surface's engine: the program's one, as an
+            // engine handle is held (its stored engine).
+            if (object.handle === "surface" && name === "engine")
+                return { cpp: STORED_ENGINE_HANDLE_CPP, handle: "engine" };
             // `scene.camera`: the scene keeps the camera's handle.
             if (object.handle === "scene" && name === "camera")
                 return { cpp: `${object.cpp}.camera`, handle: "camera" };
@@ -708,7 +715,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A tuple a helper builds (a pick's `pickedPoint`), or may not
             // have: its lanes as a fresh array, or null.
             if (data?.dataType.kind === "tuple")
-                return { cpp: `bbl::ir::tuple_value(${data.cpp})`, value: true };
+                return {
+                    cpp: `bbl::ir::tuple_value(${data.cpp})`,
+                    value: true,
+                };
             if (
                 data?.dataType.kind === "optional" &&
                 data.dataType.inner.kind === "tuple"

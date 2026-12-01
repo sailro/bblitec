@@ -2953,6 +2953,45 @@ main().catch(console.error);
         assert.ok(manifest.features.includes(feature), feature);
 });
 
+test("runs the pinned Vec3 math: fresh records, numbers, and writes through out", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, addVec3, createBox, createEngine, createSceneContext, crossVec3, dotVec3, lerpVec3ToRef, lengthVec3, normalizeVec3, normalizeVec3ToRef, onBeforeRender, registerScene, scaleVec3, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const out = { x: 0, y: 0, z: 0 };
+    let t = 0;
+    onBeforeRender(scene, (dt) => {
+        t += dt;
+        const a = { x: Math.sin(t), y: 1, z: 0 };
+        const b = { x: 0, y: Math.cos(t), z: 1 };
+        normalizeVec3ToRef(crossVec3(a, b), out);
+        lerpVec3ToRef(a, b, 0.5, out);
+        const s = addVec3(scaleVec3(normalizeVec3(a), dotVec3(a, b)), out);
+        box.position.set(s.x, s.y + lengthVec3(b), s.z);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "vec3-math.ts" },
+    );
+    for (const pattern of [
+        /\[\]\(const bbl::Vec3d& a, const bbl::Vec3d& b\) \{ return bbl::ir::vec3_value\(bbl::Vec3d\{a\.y \* b\.z - a\.z \* b\.y, /,
+        /\[\]\(const bbl::Vec3d& v, const bbl::ir::Value& out, double epsilon\) \{ return \[&\] \{ const double length = std::hypot\(v\.x, v\.y, v\.z\);.*\}\(\); \}\(.*, 1e-10\)/,
+        /bbl::ir::set_vec3\(out, a\.x \+ \(b\.x - a\.x\) \* t, /,
+        /bbl::ir::Value\(a\.x \* b\.x \+ a\.y \* b\.y \+ a\.z \* b\.z\)/,
+        /bbl::ir::Value\(std::sqrt\(v\.x \* v\.x \+ v\.y \* v\.y \+ v\.z \* v\.z\)\)/,
+        /bbl::ir::vec3_value\(bbl::upstream::normalize_vec3_object\(v\)\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("math:normalize-vec3"));
+});
+
 test("reads a box's data, a fresh object of its streams and counts", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createBoxData, createEngine, createMeshFromData, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -7482,6 +7521,57 @@ void run();
     );
 });
 
+test("presents a second scene into a page's second canvas through an additional surface", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, attachControl, createArcRotateCamera, createBox, createEngine, createSceneContext, createSurface, registerScene, startEngine } from "babylon-lite";
+import type { ArcRotateCamera } from "babylon-lite";
+async function main(): Promise<void> {
+    const renderCanvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const canvasB = document.getElementById("canvasB") as HTMLCanvasElement;
+    const engine = await createEngine(renderCanvas);
+    const surfaceB = createSurface(engine, canvasB);
+    const sceneA = createSceneContext(engine);
+    sceneA.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(sceneA, createBox(engine, 1));
+    const sceneB = createSceneContext(surfaceB);
+    sceneB.camera = createArcRotateCamera(1, 1, 5, { x: 0, y: 0, z: 0 });
+    attachControl(sceneB.camera as ArcRotateCamera, canvasB, sceneB);
+    addToScene(sceneB, createBox(surfaceB.engine, 2));
+    await registerScene(sceneA);
+    await registerScene(sceneB);
+    await startEngine(engine);
+    canvasB.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    { tag: "canvas", attributes: { id: "canvasB" } },
+                ],
+            },
+            { fileName: "surfaces.ts" },
+        ),
+    );
+    // The second canvas, looked up once the engine owns the page, is the
+    // surface's element; the engine's own canvas is its surface.
+    const lines = cpp.split("\n").map((line) => line.trim());
+    const created = lines.findIndex((line) =>
+        line.includes("stored_engine = bbl::StoredEngine("),
+    );
+    const lookup = lines.findIndex((line) => line.includes('"canvasB"'));
+    assert.ok(created >= 0 && lookup > created, cpp);
+    assert.match(cpp, /bbl::create_surface\([^,]+, /);
+    assert.match(cpp, /bbl::create_scene_context\([^)]*surface/i);
+    // The surface's engine is the program's, as an engine handle is held.
+    assert.match(
+        cpp,
+        /bbl::create_box\(\(\*stored_engine\), bbl::BoxOptions\{2\.0f/,
+    );
+    assert.ok(manifest.features.includes("renderer:surface"));
+});
+
 test("refuses a host page's startup scripts", () => {
     const options = hostUiOptions({ elements: [] }, { fileName: "page.ts" });
     assert.throws(
@@ -7979,7 +8069,10 @@ await startEngine(engine);
 });
 
 test("binds a lightmap in a loop that runs in place before registration, not in a callback", () => {
-    const source = (inLoop: string, inCallback: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, onBeforeRender, registerScene, setStandardLightmapTexture, startEngine } from "babylon-lite";
+    const source = (
+        inLoop: string,
+        inCallback: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, onBeforeRender, registerScene, setStandardLightmapTexture, startEngine } from "babylon-lite";
 const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
 const scene = createSceneContext(engine);
 scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
