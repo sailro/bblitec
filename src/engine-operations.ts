@@ -7565,6 +7565,31 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * The PBR lightmap extension's registration, which generation performs
+     * before it composes: what it selects natively is the material record's
+     * lightmap lanes, its texture slot and the composed arm.
+     */
+    enablePbrLightmap: {
+        ...generationStep(0),
+        features: ["material:pbr", "material:lightmap", "renderer:scene"],
+    },
+    /**
+     * The material's mark that `stdUvTransformExt._meshFeatures` reads back;
+     * the pin's preload of the extension module has no native counterpart.
+     */
+    enableMaterialUvTransform: {
+        features: [
+            "material:standard",
+            "material:standard-uv-transform",
+            "renderer:scene",
+        ],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::enable_material_uv_transform(${engine}, ${material})`,
+        synchronous: true,
+    },
+    /**
      * A Standard material's lightmap: a loaded file texture, or null to clear
      * it (`bbl::FileTexture{}`), bound ahead of registration
      * (`STANDARD_LIGHTMAP_REFUSALS`).

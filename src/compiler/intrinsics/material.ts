@@ -1990,9 +1990,8 @@ function compileEnablePbrLightmap(
     // the feature selects natively is the material record's
     // lightmap lanes, its texture slot and the composed arm.
     context.expectArgumentCount(call, 0, 0);
-    context.reachFeature("material:pbr", call);
-    context.reachFeature("material:lightmap", call);
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS.enablePbrLightmap.features)
+        context.reachFeature(feature, call);
     return { kind: "void", cpp: "" };
 }
 
@@ -2328,15 +2327,14 @@ function compileEnableMaterialUvTransform(
     context.expectArgumentCount(call, 1, 1);
     const material = context.compileValue(argumentAt(call, 0));
     context.expectKind(material, "material", argumentAt(call, 0));
-    context.reachFeature("material:standard", call);
-    context.reachFeature("material:standard-uv-transform", call);
-    context.reachFeature("renderer:scene", call);
+    const operation = ENGINE_OPERATIONS.enableMaterialUvTransform;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::enable_material_uv_transform(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp})`,
+        cpp: operation.spell(context.requireEngine(material, call), [
+            material.cpp,
+        ]),
     };
 }
 
