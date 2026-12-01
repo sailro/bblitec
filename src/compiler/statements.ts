@@ -15,6 +15,7 @@ import ts from "typescript";
 import { nextIterationCellCpp } from "./shared-cells.js";
 import {
     CHILD_PUSH,
+    LIGHT_PARENT_FEATURE,
     postProcessUniformsUpdateCpp,
     renderTaskMeshAddCpp,
 } from "../engine-operations.js";
@@ -5495,18 +5496,22 @@ export class StatementLowerer {
             // SceneNode transform, so a lane with a light setter is the same
             // write a node takes.
             if (!transform.lightSetter) return false;
-            const vector = `${transform.cppType}{${this.setCallComponents(
-                context,
-                call,
-                transform.components.length,
-                `${transform.sourceProperty}.set`,
-                transform.precision,
-            ).join(", ")}}`;
-            context.reachFeature("light:hierarchy", call);
-            context.emit({
-                kind: "expression",
-                code: `bbl::${transform.lightSetter}(${context.requireEngine(target, call)}, ${target.cpp}, ${vector});`,
-            });
+            const code = nodeTransformSetCpp(
+                transform,
+                "light",
+                context.requireEngine(target, call),
+                target.cpp,
+                this.setCallComponents(
+                    context,
+                    call,
+                    transform.components.length,
+                    `${transform.sourceProperty}.set`,
+                    transform.precision,
+                ),
+            );
+            if (code === undefined) return false;
+            context.reachFeature(LIGHT_PARENT_FEATURE, call);
+            context.emit({ kind: "expression", code });
             return true;
         }
         if (target.kind === "asset-root") {
@@ -5539,22 +5544,21 @@ export class StatementLowerer {
                           "scene_node_transform_target",
                       ).cpp
                     : target.cpp;
-            context.emit({
-                kind: "expression",
-                code: nodeTransformSetCpp(
-                    transform,
-                    target.kind,
-                    context.requireEngine(target, call),
-                    targetCpp,
-                    this.setCallComponents(
-                        context,
-                        call,
-                        transform.components.length,
-                        `${transform.sourceProperty}.set`,
-                        transform.precision,
-                    ),
+            const code = nodeTransformSetCpp(
+                transform,
+                target.kind,
+                context.requireEngine(target, call),
+                targetCpp,
+                this.setCallComponents(
+                    context,
+                    call,
+                    transform.components.length,
+                    `${transform.sourceProperty}.set`,
+                    transform.precision,
                 ),
-            });
+            );
+            if (code === undefined) return false;
+            context.emit({ kind: "expression", code });
             return true;
         }
         if (target.kind !== "mesh") {

@@ -170,6 +170,7 @@ import {
     ANIMATION_ADDITIVE,
     gltfAnimationGroupOnly,
     gltfLoadCpp,
+    CLUSTERED_LIGHTS,
     POLYHEDRON,
     ANIMATION_GROUP_MASK_FEATURE,
     animationMaskInclude,
@@ -836,6 +837,15 @@ type Reached =
     | { readonly kind: "animation-clip"; readonly clip: PropertyAnimationClip }
     /** A property animation group. */
     | { readonly kind: "property-animation-group" }
+    /**
+     * A clustered light container: whether a spot was created in it (the
+     * composition's layout) and whether a scene's addition froze it, which
+     * run order settles (`CLUSTERED_LIGHTS`).
+     */
+    | {
+          readonly kind: "clustered-light-container";
+          readonly state: { hasSpots: boolean; frozen: boolean };
+      }
     /** `createMorphTargets`' result, which a mesh's `morphTargets` store attaches. */
     | { readonly kind: "morph-targets" }
     /** `createSkeleton`'s result, which a mesh's `skeleton` store attaches. */
@@ -2201,6 +2211,29 @@ function reachOnce(
                 );
             return { cpp: floatLiteral(known), value: known };
         };
+        // A uniform the material's block reads (`decidePbrMaterialOptions`):
+        // generation's number, or one bound at run time from its field, which
+        // the composition row then leaves to the pin's default, as the entry
+        // compiler's.
+        const uniform = (name: string) => {
+            const value = field(name);
+            if (!value) return undefined;
+            const known = generationValue(value);
+            if (typeof known === "number" && Number.isFinite(known))
+                return { cpp: floatLiteral(known), value: known };
+            if (known !== UNKNOWN_AT_GENERATION || !holdsOnly(value.type, ["number"]))
+                return refuse(
+                    value.node,
+                    `createPbrMaterial's ${name} is a finite number here.`,
+                );
+            const local = `${prefix}_${name}`;
+            bindings.push({
+                field: name,
+                statement: (spelled) =>
+                    `const double ${local} = ${spelled.number?.() ?? spelled.fail(`createPbrMaterial's ${name} is not held as a number here.`)};`,
+            });
+            return { cpp: `static_cast<float>(${local})`, value: undefined };
+        };
         const flag = (name: string) => {
             const value = field(name);
             if (!value) return undefined;
@@ -2230,9 +2263,9 @@ function reachOnce(
                   }
                 : {}),
             ...(baseColorFactor ? { baseColorFactor } : {}),
-            metallicFactor: number("metallicFactor"),
-            roughnessFactor: number("roughnessFactor"),
-            directIntensity: number("directIntensity"),
+            metallicFactor: uniform("metallicFactor"),
+            roughnessFactor: uniform("roughnessFactor"),
+            directIntensity: uniform("directIntensity"),
             environmentIntensity,
             // The props' own number, which the material keeps for a read.
             environmentIntensityProperty:
@@ -2240,7 +2273,7 @@ function reachOnce(
                 doubleLiteral(environmentIntensity.value),
             alpha: number("alpha"),
             alphaBlend: flag("alphaBlend") ?? false,
-            reflectance: number("reflectance"),
+            reflectance: uniform("reflectance"),
             occlusionStrength: number("occlusionStrength"),
             metallicF0Factor: number("_metallicF0Factor"),
             doubleSided:
@@ -4280,6 +4313,42 @@ function reachOnce(
                         `${name} in a program with property animation groups is not reached yet.`,
                     );
                 return undefined;
+            // A clustered light container, its lights and its addition to a
+            // scene, in run order as the entry compiler records them
+            // (`CLUSTERED_LIGHTS`).
+            case "createClusteredLightContainer":
+                return {
+                    kind: "clustered-light-container",
+                    state: { hasSpots: false, frozen: false },
+                };
+            case "createClusteredPointLight":
+            case "createClusteredSpotLight":
+            case "addClusteredLightContainer": {
+                const container =
+                    name === "addClusteredLightContainer" ? args[1] : args[0];
+                if (container?.kind !== "clustered-light-container")
+                    return refuse(
+                        call.node,
+                        "A clustered light container must be a `createClusteredLightContainer` value.",
+                    );
+                if (name !== "addClusteredLightContainer") {
+                    if (container.state.frozen)
+                        return refuse(call.node, CLUSTERED_LIGHTS.frozenRefusal);
+                    if (name === "createClusteredSpotLight")
+                        container.state.hasSpots = true;
+                    return undefined;
+                }
+                if (atRunTime)
+                    refuse(
+                        call.node,
+                        "addClusteredLightContainer out of run order is not reached yet: it bakes the layout the lights created before it decide.",
+                    );
+                if (container.state.frozen)
+                    return refuse(call.node, CLUSTERED_LIGHTS.secondSceneRefusal);
+                container.state.frozen = true;
+                sceneManifest.reachClusteredContainer(container.state, call.node);
+                return undefined;
+            }
             // A polyhedron's table row by the type generation knows, its
             // sizes and flatness spelled at run time (`POLYHEDRON`).
             case "createPolyhedron": {
@@ -7098,6 +7167,18 @@ function reachOnce(
             engineHandleKind(value.callee.receiver.object.type) === "scene-node"
         )
             reachFeature("scene:node-transforms", value.node);
+        // A light's lane with a light setter, set whole: the light's
+        // hierarchy composes it (\`nodeTransformSetCpp\`).
+        else if (
+            value.kind === "call" &&
+            value.callee.kind === "method" &&
+            value.callee.name === "set" &&
+            value.callee.receiver.kind === "property" &&
+            sceneNodeTransformDescriptor(value.callee.receiver.name)
+                ?.lightSetter &&
+            engineHandleKind(value.callee.receiver.object.type) === "light"
+        )
+            reachFeature(LIGHT_PARENT_FEATURE, value.node);
         // A VatHandle's per-instance params (its receiver may be null).
         else if (
             value.kind === "call" &&
@@ -11426,10 +11507,11 @@ interface PbrRunTimeProps {
 
 /**
  * `createPbrMaterial`'s `baseColorFactor`: four channels generation knows,
- * or an array literal's four channels, each bound at run time. The pin
- * keeps the array by identity; a fresh literal is reachable only through
- * the material, so its channels are the factor. Another array, which the
- * program may go on writing, is not reached yet.
+ * or a fresh array's four channels, each bound at run time: an array
+ * literal's, or the one a conditional of two array literals chooses. The
+ * pin keeps the array by identity; a fresh literal is reachable only
+ * through the material, so its channels are the factor. Another array,
+ * which the program may go on writing, is not reached yet.
  */
 function pbrBaseColorFactor(
     factor: IrExpression | undefined,
@@ -11437,11 +11519,22 @@ function pbrBaseColorFactor(
     bindings: PbrRunTimeProps["bindings"],
 ): PbrMaterialOptionValues["baseColorFactor"] {
     if (!factor) return undefined;
-    const literal = unview(factor);
+    const fresh = (expression: IrExpression): boolean => {
+        const literal = unview(expression);
+        return (
+            literal.kind === "array" &&
+            literal.elements.length === 4 &&
+            !literal.elements.some((element) => element.spread)
+        );
+    };
+    const chosen = unview(factor);
     if (
-        literal.kind !== "array" ||
-        literal.elements.length !== 4 ||
-        literal.elements.some((element) => element.spread)
+        !fresh(factor) &&
+        !(
+            chosen.kind === "conditional" &&
+            fresh(chosen.then) &&
+            fresh(chosen.otherwise)
+        )
     )
         return refuse(
             factor.node,
@@ -11461,16 +11554,26 @@ function pbrBaseColorFactor(
     const local = `${prefix}_baseColorFactor`;
     bindings.push({
         field: "baseColorFactor",
-        statement: (value) =>
-            (
-                value.elements?.() ??
-                value.fail("The base colour factor is not an array literal.")
-            )
-                .map(
-                    (channel, index) =>
-                        `const double ${local}_${index} = ${channel.number?.() ?? channel.fail("A base colour channel is not a number here.")};`,
-                )
-                .join(" "),
+        // An array literal's channels each; the array a conditional chose,
+        // bound once, read channel by channel.
+        statement: (value) => {
+            const channels = value.elements?.();
+            if (channels)
+                return channels
+                    .map(
+                        (channel, index) =>
+                            `const double ${local}_${index} = ${channel.number?.() ?? channel.fail("A base colour channel is not a number here.")};`,
+                    )
+                    .join(" ");
+            const chosen = `${local}_value`;
+            return [
+                `const bbl::ir::Value ${chosen} = ${value.boxed?.() ?? value.fail("The base colour factor is not held as a value here.")};`,
+                ...[0, 1, 2, 3].map(
+                    (index) =>
+                        `const double ${local}_${index} = bbl::ir::to_number(bbl::ir::element(${chosen}, ${index}.0));`,
+                ),
+            ].join(" ");
+        },
     });
     return {
         cpp: color(
