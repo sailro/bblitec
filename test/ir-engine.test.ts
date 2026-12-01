@@ -7596,6 +7596,74 @@ main().catch(console.error);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 
+test("folds a material's plugin list at generation and attaches it, a plugin constant read elsewhere refusing", (t) => {
+    const source = (use: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSphere, createStandardMaterial, enableMaterialPlugins, registerScene, startEngine } from "babylon-lite";
+import type { MaterialPlugin } from "babylon-lite";
+const grey: MaterialPlugin = {
+    name: "Grey",
+    getCustomCode(shaderType) {
+        if (shaderType !== "fragment") return null;
+        return { CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR: "color.r = color.g;" };
+    },
+};
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const pbr = createPbrMaterial({ usePhysicalLightFalloff: false });
+    pbr.plugins = [grey];
+    const sphere = createSphere(engine, { diameter: 1 });
+    sphere.material = pbr;
+    addToScene(scene, sphere);
+    const standard = createStandardMaterial();
+    standard.plugins = [grey];
+    const box = createBox(engine, 1);
+    box.material = standard;
+    addToScene(scene, box);
+    ${use}
+    enableMaterialPlugins(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(""), {
+        fileName: "material-plugins.ts",
+    });
+    // Each store attaches the list generation folded; the constant, read
+    // only by the stores, and its custom code run no more.
+    assert.equal(cpp.match(/bbl::set_material_plugins\(/g)?.length, 2);
+    assert.doesNotMatch(cpp, /"Grey"|color\.r = color\.g/);
+    assert.ok(manifest.features.includes("material:plugins"));
+    assert.ok(manifest.features.includes("material:plugin-index"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/material-plugins");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A plugin the program also holds elsewhere may change: not folded.
+    assert.throws(
+        () =>
+            compileIrSource(source("console.log(grey.name);"), {
+                fileName: "material-plugins.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A MaterialPlugin member read as a value (a bound texture, a factory's argument, a priority, its defines or a uniform writer) is not reached by the IR pipeline yet.",
+    );
+});
+
 test("clips a scene by a plane and makes a mesh whose optional streams the run settles", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createMeshFromData, createSceneContext, registerScene, setClipPlane, startEngine } from "babylon-lite";

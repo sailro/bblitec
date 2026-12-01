@@ -7827,6 +7827,12 @@ export const ENGINE_OPERATIONS = operations({
         "material:standard-vertex-colors",
     ),
     enableStandardSkeleton: standardOptIn("material:standard-skeleton"),
+    // The pin registers its two plugin bridges, which generation composes
+    // with (`pinned-material-plugins.ts`); nothing runs natively.
+    enableMaterialPlugins: {
+        ...generationStep(1),
+        features: ["material:plugins"],
+    },
     enableStandardUvOffset: standardOptIn("material:standard-uv-offset"),
     playAnimation: gltfGroupOperation("playAnimation"),
     pauseAnimation: gltfGroupOperation("pauseAnimation"),

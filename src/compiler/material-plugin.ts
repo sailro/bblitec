@@ -1,6 +1,9 @@
 import { isPbrMaterialValue } from "./values/model.js";
-import { EmissionSet, EmissionMap } from "./emission-transaction.js";
+import { EmissionSet, EmissionMap, writable } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
+import type { BindingScopes } from "./binding-scopes.js";
+import type { DataLowerer } from "./data-lowering.js";
+import type { SceneManifestRecorder } from "./scene-manifest.js";
 import {
     declaredSymbol,
     resolvedSymbol,
@@ -31,7 +34,7 @@ import { recordFieldIsWritten } from "./record-observations.js";
 import { renderTargetTextureRefusal } from "./pbr-texture-slots.js";
 
 /** Which family's bind path the material a plugin attaches to takes. */
-type MaterialPluginFamily = "standard" | "pbr";
+export type MaterialPluginFamily = "standard" | "pbr";
 
 /** The compiler surface a fold needs; the entry orchestrator supplies it. */
 interface MaterialPluginContext extends Pick<
@@ -39,7 +42,6 @@ interface MaterialPluginContext extends Pick<
     | "objectProperty"
     | "checker"
     | "program"
-    | "evaluationOrder"
     | "resolveStaticExpression"
     | "unwrap"
     | "propertyName"
@@ -55,6 +57,88 @@ interface MaterialPluginContext extends Pick<
     | "runGenerationFunction"
     | "fail"
 > {}
+
+/**
+ * What a fold reads of its compiler (`MaterialPluginContext`'s members it
+ * calls); the IR's engine reach supplies what its closed runs answer.
+ */
+export interface MaterialPluginFoldContext extends Omit<
+    MaterialPluginContext,
+    "bindings" | "dataLowerer"
+> {
+    readonly bindings: Pick<BindingScopes, "withBoundParameters">;
+    readonly dataLowerer: Pick<DataLowerer, "fixedTupleElement">;
+}
+
+/**
+ * The family whose bridge reads a material's `plugins`, or undefined
+ * (`MATERIAL_PLUGIN_FAMILY_REFUSAL`).
+ */
+export function materialPluginFamily(
+    target: Value,
+): MaterialPluginFamily | undefined {
+    if (isPbrMaterialValue(target)) return "pbr";
+    return target.standardMaterial ? "standard" : undefined;
+}
+
+export const MATERIAL_PLUGIN_FAMILY_REFUSAL =
+    "Material plugins attach to a PBR or a Standard " +
+    "material: the pin's two bridges are the only " +
+    "readers, and its Standard one filters on the " +
+    "material's own group builder, so a plugin on any " +
+    "other family composes nothing upstream either.";
+
+/**
+ * `material.plugins = [...]` of a folded list: the records the list
+ * composes (a PBR material's signature, on its scene row or as a state
+ * write; a Standard material's plugin index, which the material then
+ * carries to its meshes), and the signature or index its native attach
+ * (`materialPluginsAttachCpp`) names.
+ */
+export function recordMaterialPluginList(
+    sceneManifest: Pick<
+        SceneManifestRecorder,
+        | "pbrPluginSignature"
+        | "recordScenePbrPlugins"
+        | "recordPbrStateWrite"
+        | "recordStandardMaterialPlugins"
+    >,
+    target: Value,
+    plugins: Pick<FoldedMaterialPlugins, "manifests">,
+): number {
+    if (isPbrMaterialValue(target)) {
+        const signature = sceneManifest.pbrPluginSignature(plugins.manifests);
+        // A scene material's list composes into its own row; another
+        // material's moves it to the row composed for that list.
+        if (target.scenePbrMaterialIndex !== undefined)
+            sceneManifest.recordScenePbrPlugins(
+                plugins.manifests,
+                target.scenePbrMaterialIndex,
+            );
+        else
+            sceneManifest.recordPbrStateWrite(target, {
+                pluginSignature: signature,
+            });
+        return signature;
+    }
+    const index = sceneManifest.recordStandardMaterialPlugins(
+        plugins.manifests,
+        target.standardMaterialInput ?? {},
+    );
+    writable(target).standardMaterialPluginIndex = index;
+    return index;
+}
+
+/** The native attach of a material's plugin list: its signature or index, or the C++ of the one a grown list takes. */
+export function materialPluginsAttachCpp(
+    engine: string,
+    material: string,
+    signature: number | { readonly appendCpp: string },
+): string {
+    return typeof signature === "number"
+        ? `bbl::set_material_plugins(${engine}, ${material}, static_cast<std::uint8_t>(${signature}));`
+        : `bbl::set_material_plugin_signature(${engine}, ${material}, ${signature.appendCpp});`;
+}
 
 export interface MaterialPluginResourceContext
     extends
@@ -82,10 +166,7 @@ export function emitMaterialPluginResources(
     context.reachFeature("material:plugin-index", source);
     context.emit({
         kind: "expression",
-        code:
-            typeof signature === "number"
-                ? `bbl::set_material_plugins(${engine}, ${target.cpp}, static_cast<std::uint8_t>(${signature}));`
-                : `bbl::set_material_plugin_signature(${engine}, ${target.cpp}, ${signature.appendCpp});`,
+        code: materialPluginsAttachCpp(engine, target.cpp, signature),
     });
     const samplers = materialPluginOrder(plugins.manifests).flatMap(
         (index) => plugins.manifests[index]!.samplers ?? [],
@@ -174,7 +255,7 @@ function sameResolvedTexture(
  * direct read would.
  */
 function resolveTextureIdentity(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     member: string,
     expression: ts.Expression,
 ): ResolvedTextureIdentity {
@@ -202,7 +283,7 @@ function resolveTextureIdentity(
 }
 
 /** A folded `material.plugins = [...]` right-hand side. */
-interface FoldedMaterialPlugins {
+export interface FoldedMaterialPlugins {
     /** The plugin list, in the order the scene wrote it. */
     manifests: MaterialPluginManifest[];
     /**
@@ -344,7 +425,7 @@ function samplerTypeDefault(
  * composed.
  */
 export function foldMaterialPluginList(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     expression: ts.Expression,
     family: MaterialPluginFamily,
 ): FoldedMaterialPlugins {
@@ -382,7 +463,7 @@ export function foldMaterialPluginList(
 
 /** One plugin a list test or append names, folded as a list element is. */
 export function foldMaterialPluginElement(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     expression: ts.Expression,
     family: MaterialPluginFamily,
 ): FoldedMaterialPlugins {
@@ -405,7 +486,7 @@ export function foldMaterialPluginElement(
  * spread must read the target's own `plugins`.
  */
 export function appendedMaterialPlugins(
-    context: Pick<MaterialPluginContext, "unwrap" | "checker">,
+    context: Pick<MaterialPluginFoldContext, "unwrap" | "checker">,
     list: ts.Expression,
     target: ts.Expression,
 ): readonly ts.Expression[] | undefined {
@@ -508,7 +589,7 @@ interface PluginObjectSite {
 }
 
 function pluginObjectSite(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     expression: ts.Expression,
 ): PluginObjectSite {
     const resolved = context.unwrap(
@@ -539,7 +620,7 @@ function pluginObjectSite(
 
 /** The bounded local factory call shape, validated at the call site. */
 function pluginFactorySite(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     call: ts.CallExpression,
 ): PluginObjectSite {
     const callee = context.unwrap(call.expression);
@@ -609,7 +690,7 @@ function pluginFactorySite(
 
 /** One `MaterialPlugin` object literal, inline or from a bounded factory. */
 function foldMaterialPlugin(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     expression: ts.Expression,
     family: MaterialPluginFamily,
     declared: Map<string, string>,
@@ -630,7 +711,7 @@ function foldMaterialPlugin(
 }
 
 function foldPluginObject(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     expression: ts.Expression,
     object: ts.ObjectLiteralExpression,
     family: MaterialPluginFamily,
@@ -905,7 +986,7 @@ function foldPluginObject(
 }
 
 function foldPluginFieldDeclarations(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     expression: ts.Expression,
     uniform: boolean,
 ): readonly MaterialPluginUniformManifest[] {
@@ -968,7 +1049,7 @@ function foldPluginFieldDeclarations(
  * one WGSL global twice exactly as two entries of one plugin would.
  */
 function foldSamplerDeclarations(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     plugin: string,
     declaration: ts.FunctionLikeDeclaration,
     declared: Map<string, string>,
@@ -1160,7 +1241,7 @@ function foldSamplerDeclarations(
  * order in one of the two would bind one texture and keep another alive.
  */
 function foldPluginTextures(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     expression: ts.Expression,
     plugin: string,
     samplers: readonly MaterialPluginSamplerManifest[] | undefined,
@@ -1252,7 +1333,7 @@ function foldPluginTextures(
  * `Texture2D` itself.
  */
 function foldTexturePushes(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     plugin: string,
     declaration: ts.FunctionLikeDeclaration,
     member: string,
@@ -1439,7 +1520,7 @@ function foldTexturePushes(
 
 /** The texture a pushed `PluginTextureBinding` names. */
 function pluginTextureBindingTexture(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     argument: ts.Expression,
 ): ts.Expression {
     const object = context.unwrap(argument);
@@ -1468,7 +1549,7 @@ function pluginTextureBindingTexture(
 
 /** One pushed texture, lowered to the local the scene created it in. */
 function foldPluginTexture(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     plugin: string,
     member: string,
     node: ts.Expression,
@@ -1530,7 +1611,7 @@ function foldPluginTexture(
 
 /** An identifier or a property path over identifiers -- a read, not a call. */
 function isPlainReference(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     expression: ts.Expression,
 ): boolean {
     let node = context.unwrap(expression);
@@ -1548,7 +1629,7 @@ function isPlainReference(
  * the composed shape at run time.
  */
 function foldSingleReturn(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     declaration: ts.FunctionLikeDeclaration,
     subject: string,
 ): ts.Expression {
@@ -1583,7 +1664,7 @@ function foldSingleReturn(
  * reaches a run time.
  */
 function foldCustomCode(
-    context: MaterialPluginContext,
+    context: MaterialPluginFoldContext,
     declaration: ts.FunctionLikeDeclaration,
     shaderType: "fragment" | "vertex",
     accepted: ReadonlySet<string>,

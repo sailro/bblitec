@@ -2360,7 +2360,8 @@ function compileEnableMaterialPlugins(
     context.expectArgumentCount(call, 1, 1);
     const scene = context.compileValue(argumentAt(call, 0));
     context.expectKind(scene, "scene", argumentAt(call, 0));
-    context.reachFeature("material:plugins", call);
+    for (const feature of ENGINE_OPERATIONS.enableMaterialPlugins.features)
+        context.reachFeature(feature, call);
     return { kind: "void", cpp: "" };
 }
 

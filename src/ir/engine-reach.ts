@@ -39,6 +39,14 @@ import {
     ssaoPbrPlugin,
 } from "../compiler/intrinsics/ssao-options.js";
 import {
+    appendedMaterialPlugins,
+    foldMaterialPluginList,
+    MATERIAL_PLUGIN_FAMILY_REFUSAL,
+    materialPluginFamily,
+    recordMaterialPluginList,
+} from "../compiler/material-plugin.js";
+import { materialPluginFold } from "./material-plugins.js";
+import {
     arrayElementType,
     fixedTupleElements,
     holdsOnly,
@@ -1002,6 +1010,8 @@ export type StoreSpelling =
     | { readonly kind: "scene-node-name" }
     /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
     | { readonly kind: "tracked-layer-field"; readonly field: string }
+    /** A material's `plugins` list folded at generation: the signature or index its attach names (`recordMaterialPluginList`). */
+    | { readonly kind: "material-plugins"; readonly signature: number }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
     | { readonly kind: "style-attribute"; readonly declarations: string }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
@@ -7227,6 +7237,76 @@ function reachOnce(
         )
             refuse(value.node, SET_PARENT.staleRootRefusal);
     };
+    /**
+     * `material.plugins = [...]`: the list folded at generation
+     * (`foldMaterialPluginList`, `materialPluginFold`), the records it
+     * composes made (`recordMaterialPluginList`), and the store spelled as
+     * the native attach. A list grown from the material's own refuses.
+     */
+    const materialPluginsStore = (
+        value: IrExpression & { kind: "assign" },
+        owner: Reached | undefined,
+    ): void => {
+        const node = value.node;
+        if (
+            value.operator !== undefined ||
+            !ts.isBinaryExpression(node) ||
+            !ts.isPropertyAccessExpression(node.left)
+        )
+            return refuse(
+                node,
+                "A material's plugins other than stored whole is not reached yet.",
+            );
+        if (owner?.kind !== "material")
+            return refuse(
+                node,
+                "A plugin list stored on a material the engine reach does not know is not reached yet.",
+            );
+        const family = materialPluginFamily(owner.value);
+        if (!family) return refuse(node, MATERIAL_PLUGIN_FAMILY_REFUSAL);
+        const fold = materialPluginFold(checker, compilerProgram, node);
+        if (appendedMaterialPlugins(fold, node.right, node.left.expression))
+            return refuse(
+                node,
+                "A plugin list grown from the material's own is not reached yet.",
+            );
+        const plugins = foldMaterialPluginList(fold, node.right, family);
+        reachFeature("material:plugin-index", node);
+        // Generation read the list whole: it, and a constant holding it or
+        // one of its plugins (which only plugin stores read,
+        // \`materialPluginFold\`), are erased with what they reach.
+        consumedOptions.add(value.value);
+        const list = unview(value.value);
+        const held = [
+            list,
+            ...(list.kind === "array"
+                ? list.elements.map((each) => unview(each.value))
+                : []),
+        ].flatMap((each) => (each.kind === "local" ? [each.local] : []));
+        for (const fn of program.functions)
+            walkFunction(
+                fn,
+                () => undefined,
+                (each) => {
+                    if (
+                        each.kind === "declare" &&
+                        held.includes(each.local) &&
+                        each.initializer
+                    ) {
+                        generationLocals.add(each.local);
+                        consumedOptions.add(each.initializer);
+                    }
+                },
+            );
+        storeSpellings.set(node, {
+            kind: "material-plugins",
+            signature: recordMaterialPluginList(
+                sceneManifest,
+                owner.value,
+                plugins,
+            ),
+        });
+    };
     const reachMemberFeature = (value: IrExpression): void => {
         // A mesh's boolean record field (`meshRecordField`).
         const meshField =
@@ -8377,6 +8457,17 @@ function reachOnce(
                         checker,
                     );
                     generated.add(value);
+                    return undefined;
+                }
+                if (
+                    value.target.kind === "property" &&
+                    value.target.name === "plugins" &&
+                    engineHandleKind(value.target.object.type) === "material"
+                ) {
+                    materialPluginsStore(
+                        value,
+                        expression(value.target.object),
+                    );
                     return undefined;
                 }
                 const stored = expression(value.value);

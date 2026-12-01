@@ -78,18 +78,27 @@ function builderContext(checker: ts.TypeChecker): ShaderSourceContext & {
         more?: Pick<ExecutedFunctionContext, "standInText" | "unreadNumbers">,
     ) => ExecutedFunctionContext;
 } {
-    const fail = (node: ts.Node, message: string): never =>
-        refuse(node, message);
     return {
         checker,
         symbols: new CompilerSymbols(checker),
-        fail,
-        run: (more) => ({
-            checker,
-            fail,
-            foldEnclosing: () => undefined,
-            ...more,
-        }),
+        fail: (node, message) => refuse(node, message),
+        run: (more) => ({ ...closedRunContext(checker), ...more }),
+    };
+}
+
+/**
+ * What a closed run at generation reads the program through
+ * (`executeApplicationFunction`): refusals name the node, and a binding of
+ * an enclosing function, which a module-scope function has none of, folds
+ * to nothing.
+ */
+export function closedRunContext(
+    checker: ts.TypeChecker,
+): ExecutedFunctionContext {
+    return {
+        checker,
+        fail: (node, message) => refuse(node, message),
+        foldEnclosing: () => undefined,
     };
 }
 
