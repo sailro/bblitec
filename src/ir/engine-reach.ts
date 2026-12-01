@@ -12,8 +12,13 @@ import {
     uiMarkupQuery,
     type UiMarkupElement,
     type UiStaticMarkupContext,
+    type UiMarkupQuery,
     type UiStaticMarkupNode,
 } from "../compiler/ui-static-markup.js";
+import {
+    markupAlternatives,
+    UI_MARKUP_ALTERNATIVE_LIMIT,
+} from "./markup-alternatives.js";
 import { CompilerSymbols } from "../compiler/symbols.js";
 import {
     pinnedHandleKind,
@@ -1009,13 +1014,37 @@ export type StoreSpelling =
       }
     /** `registerScene` of a scene presenting into an additional surface (`SURFACE_SCENE_REGISTRATION`). */
     | { readonly kind: "surface-scene-registration" }
-    /** An `innerHTML` store of markup generation knows: its RML (`lowerUiStaticMarkup`). */
-    | { readonly kind: "inner-markup"; readonly rml: string }
-    /** A query of an element's known markup: the lowered elements it finds, in document order. */
+    /**
+     * An `innerHTML` store of markup generation knows: each markup it may
+     * store and its RML (`lowerUiStaticMarkup`), the one its run stores
+     * chosen at run time where there are several (`markupAlternatives`).
+     */
+    | {
+          readonly kind: "inner-markup";
+          readonly alternatives: readonly UiMarkupAlternative[];
+      }
+    /**
+     * A query of an element's known markup: the lowered elements it finds,
+     * in document order; where a run chooses the markup, every element of
+     * its alternatives, which `query` tests at run time.
+     */
     | {
           readonly kind: "markup-query";
           readonly nodes: readonly UiMarkupElement[];
+          readonly query?: UiMarkupQuery;
       };
+
+/** A query of an element's known markup (`StoreSpelling`). */
+export type MarkupQuerySpelling = Extract<
+    StoreSpelling,
+    { kind: "markup-query" }
+>;
+
+/** A markup an `innerHTML` store may store, and its RML. */
+export interface UiMarkupAlternative {
+    readonly html: string;
+    readonly rml: string;
+}
 
 /** The library operations that change an element's children: its markup is then not all it holds. */
 const CHILD_CHANGES: ReadonlySet<string> = new Set([
@@ -1089,13 +1118,24 @@ function reachInnerMarkup(
                 stores.push(expression);
         });
     if (stores.length === 0) return;
-    // One browser session parses every known markup.
-    parseHtmlFragments(
-        stores.flatMap((store) => {
+    // Each store's markup: the one generation knows, else every markup it
+    // may store (`markupAlternatives`).
+    const alternativesOf = markupAlternatives(program);
+    const markups = new Map(
+        stores.map((store) => {
             const markup = generationValue(store.value);
-            return typeof markup === "string" ? [markup] : [];
+            return [
+                store,
+                store.operator !== undefined
+                    ? undefined
+                    : typeof markup === "string"
+                      ? [markup]
+                      : alternativesOf(store.value),
+            ] as const;
         }),
     );
+    // One browser session parses every known markup.
+    parseHtmlFragments([...markups.values()].flatMap((each) => each ?? []));
     const ownerOf = (object: IrExpression): IrLocal | undefined => {
         const read = unview(object);
         return read.kind === "local" &&
@@ -1106,34 +1146,49 @@ function reachInnerMarkup(
     };
     const owners = new Map<
         IrLocal,
-        { stores: number; nextId: number; roots: readonly UiStaticMarkupNode[] }
+        {
+            stores: number;
+            nextId: number;
+            roots: readonly UiStaticMarkupNode[];
+            /** Whether a run chooses its markup among several. */
+            chosen: boolean;
+        }
     >();
     for (const store of stores)
         refusalUnit(
             store.node,
             () => {
                 if (store.target.kind !== "property") return;
-                const markup = generationValue(store.value);
-                if (typeof markup !== "string" || store.operator !== undefined)
+                const markup =
+                    markups.get(store) ??
                     refuse(
                         store.value.node,
-                        "An innerHTML store of markup generation does not know is not reached yet.",
+                        `An innerHTML store of markup generation does not know, or of more than ${UI_MARKUP_ALTERNATIVE_LIMIT} markups it knows, is not reached yet.`,
                     );
                 const owner = ownerOf(store.target.object);
                 const known = owner && owners.get(owner);
-                const lowered = lowerUiStaticMarkup(
-                    markup,
-                    lowering(store, known?.nextId ?? 0),
-                );
+                // Each alternative's elements numbered after the previous one's.
+                let nextId = known?.nextId ?? 0;
+                const roots: UiStaticMarkupNode[] = [];
+                const alternatives = markup.map((html) => {
+                    const lowered = lowerUiStaticMarkup(
+                        html,
+                        lowering(store, nextId),
+                    );
+                    nextId = lowered.nextId;
+                    roots.push(...lowered.roots);
+                    return { html, rml: lowered.rml };
+                });
                 if (owner)
                     owners.set(owner, {
                         stores: (known?.stores ?? 0) + 1,
-                        nextId: lowered.nextId,
-                        roots: lowered.roots,
+                        nextId,
+                        roots,
+                        chosen: alternatives.length > 1,
                     });
                 storeSpellings.set(store.node, {
                     kind: "inner-markup",
-                    rml: lowered.rml,
+                    alternatives,
                 });
             },
             () => undefined,
@@ -1245,10 +1300,19 @@ function reachInnerMarkup(
                             call.node,
                             `Retained UI querySelector('${selector}') requires a matching node in a complete static innerHTML subtree.`,
                         );
-                    storeSpellings.set(call.node, {
-                        kind: "markup-query",
-                        nodes: all ? nodes : nodes.slice(0, 1),
-                    });
+                    storeSpellings.set(
+                        call.node,
+                        markup.chosen
+                            ? {
+                                  kind: "markup-query",
+                                  nodes: uiMarkupElements(markup.roots),
+                                  query,
+                              }
+                            : {
+                                  kind: "markup-query",
+                                  nodes: all ? nodes : nodes.slice(0, 1),
+                              },
+                    );
                 },
                 () => undefined,
             );

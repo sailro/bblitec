@@ -10413,6 +10413,67 @@ test("runs a host page's startup script at its script element, in a window appli
     assert.ok(manifest.features.includes("platform:window"));
 });
 
+test("stores markup a run chooses among the strings generation finds, and queries it at run time", () => {
+    const source = (stack: string) => `function button(label: string): string {
+    return '<button class="go">' + label + '</button>';
+}
+function panel(stack: boolean): void {
+    const root = document.createElement("div");
+    let label = "Apply";
+    const go = button(label);
+    const cancel = '<button class="cancel">' + label + '</button>';
+    label = "Later";
+    root.innerHTML = '<div class="choices' + (stack ? ' stacked' : '') + '">' + (stack ? go + cancel : cancel + go) + '</div>';
+    const apply = root.querySelector(".go") as HTMLElement;
+    apply.addEventListener("click", () => { apply.textContent = "Done"; });
+    document.body.append(root);
+}
+const selected = performance.now() >= 0;
+panel(selected);
+panel(${stack});
+`;
+    const { cpp } = compileIrSource(source("!selected"), {
+        fileName: "markup-alternatives.ts",
+    });
+    // Each markup the store may set, a superset of the run's: a reassigned
+    // local holds any value written to it.
+    const arms = [...cpp.matchAll(/if \(markup == "([^;]*?)"\) return "/g)].map(
+        (match) => match[1]!.replace(/\\"/g, '"'),
+    );
+    assert.ok(
+        arms.includes(
+            '<div class="choices stacked"><button class="go">Apply</button><button class="cancel">Apply</button></div>',
+        ),
+    );
+    assert.ok(
+        arms.includes(
+            '<div class="choices"><button class="cancel">Later</button><button class="go">Apply</button></div>',
+        ),
+    );
+    assert.equal(arms.length, 16);
+    assert.match(
+        cpp,
+        /bbl::ui_set_inner_rml\([^;]*\[\]\(const std::string& markup\) -> std::string \{ if \(markup == /,
+    );
+    // The query tests every alternative's elements at run time.
+    assert.match(
+        cpp,
+        /bbl::ir::nullable_engine\(bbl::ui_query_markup_first\([^;]*\{0u, "div"\}, \{1u, "button"\}[^;]*\{bbl::UiSelectorTestKind::Class, "go", ""\}\)\)/,
+    );
+    // A markup of a string generation does not know refuses.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("selected").replace(
+                    'let label = "Apply";',
+                    "let label = String(performance.now());",
+                ),
+                { fileName: "markup-unknown.ts" },
+            ),
+        /An innerHTML store of markup generation does not know, or of more than 32 markups it knows, is not reached yet/,
+    );
+});
+
 test("refuses a window listener in a program that is no application realm, without throwing", () => {
     // The window listener's feature only an application realm holds: the
     // entry compiler's signal to compile again as one is the IR's refusal.

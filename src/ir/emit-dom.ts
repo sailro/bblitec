@@ -40,6 +40,7 @@ import { holdsOnly, isNullable, unionMembers } from "../compiler/type-facts.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
+import type { UiMarkupAlternative } from "./engine-reach.js";
 import { generationValue, localInitializer, unview } from "./engine.js";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
 import { refuse, refusalOrigin } from "./refusal.js";
@@ -260,8 +261,31 @@ export interface UiElementStore {
         ((engine: string, element: string) => readonly string[]) | undefined;
     /** Where the store is a style declaration's, whether generation audited its known value (the reach's). */
     readonly auditedStyle: boolean;
-    /** Where the store is an `innerHTML` of markup generation knows, its RML (the reach's). */
-    readonly markup: string | undefined;
+    /**
+     * Where the store is an `innerHTML` of markup generation knows, each
+     * markup it may store and its RML (the reach's).
+     */
+    readonly markup: readonly UiMarkupAlternative[] | undefined;
+}
+
+/**
+ * The RML an `innerHTML` store sets: its one markup's, or the one whose
+ * markup the run stores (`text`). The alternatives hold every markup the
+ * run may store, so no other is reached.
+ */
+function chosenMarkupCpp(
+    alternatives: readonly UiMarkupAlternative[],
+    text: () => string,
+): string {
+    const [only] = alternatives;
+    if (only && alternatives.length === 1) return stringLiteral(only.rml);
+    const arms = alternatives
+        .map(
+            ({ html, rml }) =>
+                `if (markup == ${stringLiteral(html)}) return ${stringLiteral(rml)};`,
+        )
+        .join(" ");
+    return `[](const std::string& markup) -> std::string { ${arms} throw std::logic_error("An innerHTML store's markup is outside the alternatives generation found."); }(${text()})`;
 }
 
 /**
@@ -375,7 +399,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
         };`;
     }
     if (name === "innerHTML" && store.markup !== undefined)
-        return `${uiSetInnerRmlCpp(engine, object.cpp, stringLiteral(store.markup))};`;
+        return `${uiSetInnerRmlCpp(engine, object.cpp, chosenMarkupCpp(store.markup, text))};`;
     if (name === "textContent" || name === "innerText")
         return [
             ...(store.styleSheet?.(engine, object.cpp) ?? []),

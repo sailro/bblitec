@@ -104,6 +104,7 @@ import { uiSelectorId } from "../ui-selector.js";
 import {
     uiMarkupMatches,
     uiMarkupQuery,
+    uiQueryMarkupAmongCpp,
     uiQueryMarkupCpp,
 } from "./ui-static-markup.js";
 import {
@@ -2237,7 +2238,14 @@ export class PlatformCalls {
                 return {
                     kind: "data",
                     engineCpp: engine,
-                    cpp: `bbl::ui_query_markup_first(${engine}, ${element.cpp}, {${descendants.markup.map((node) => `{${node.id}u, ${this.context.cppString(node.tag)}}`).join(", ")}}, {bbl::UiSelectorTestKind::${query.kind === "class" ? "Class" : query.kind === "tag" ? "Tag" : "Equals"}, ${this.context.cppString(query.name)}, ${this.context.cppString(query.value)}})`,
+                    cpp: uiQueryMarkupAmongCpp(
+                        engine,
+                        element.cpp,
+                        descendants.markup,
+                        query,
+                        false,
+                        (text) => this.context.cppString(text),
+                    ),
                     dataType: {
                         kind: "optional",
                         inner: { kind: "handle", handle: "ui-element" },
@@ -2293,7 +2301,18 @@ export class PlatformCalls {
                     return {
                         kind: "data",
                         cpp: descendants.markupAlternatives
-                            ? `bbl::ui_query_markup_all(${engine}, ${element.cpp}, {${descendants.markup.map((node) => `{${node.id}u, ${this.context.cppString(node.tag)}}`).join(", ")}}, {bbl::UiSelectorTestKind::Class, ${this.context.cppString(matched[1]!)}, ""})`
+                            ? uiQueryMarkupAmongCpp(
+                                  engine,
+                                  element.cpp,
+                                  descendants.markup,
+                                  {
+                                      kind: "class",
+                                      name: matched[1]!,
+                                      value: "",
+                                  },
+                                  true,
+                                  (text) => this.context.cppString(text),
+                              )
                             : "bbl::js::Array<bbl::UiElementHandle>{" +
                               markupMatches
                                   .map((node) =>

@@ -1,0 +1,168 @@
+/**
+ * The strings a markup expression may evaluate to, where generation knows
+ * them all: what an `innerHTML` store of markup chosen at run time lowers
+ * to, one RML per alternative (the entry compiler's closed markup
+ * alternatives).
+ */
+import { generationValue, passedArguments, unview } from "./engine.js";
+import type { IrExpression, IrLocal, IrProgram } from "./model.js";
+import { walkFunction } from "./walk.js";
+
+/** The most alternatives one store's markup lowers to (the entry compiler's bound). */
+export const UI_MARKUP_ALTERNATIVE_LIMIT = 32;
+
+/**
+ * A program's markup alternatives: for an expression, every string it may
+ * evaluate to, at most `UI_MARKUP_ALTERNATIVE_LIMIT`; undefined where one
+ * is not a string generation knows. A local may hold any value written to
+ * it (its initializer, its whole stores, what each call site passes a
+ * parameter): the set is never smaller than what a run evaluates.
+ */
+export function markupAlternatives(
+    program: IrProgram,
+): (expression: IrExpression) => readonly string[] | undefined {
+    // Each local's writes; undefined for one written another way, or
+    // declared with no value.
+    const writes = new Map<IrLocal, IrExpression[] | undefined>();
+    const parameters = new Set(
+        program.functions.flatMap((fn) =>
+            fn.parameters.map((parameter) => parameter.local),
+        ),
+    );
+    const write = (local: IrLocal, value: IrExpression | undefined): void => {
+        const known = writes.has(local) ? writes.get(local) : [];
+        writes.set(local, value && known ? [...known, value] : undefined);
+    };
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (
+                    expression.kind === "assign" &&
+                    expression.target.kind === "local"
+                )
+                    write(
+                        expression.target.local,
+                        expression.operator === undefined
+                            ? expression.value
+                            : undefined,
+                    );
+            },
+            (statement) => {
+                if (statement.kind === "declare")
+                    write(statement.local, statement.initializer);
+            },
+        );
+    const reading = new Set<IrLocal>();
+    const strings = (
+        expression: IrExpression,
+        bound: ReadonlyMap<IrLocal, readonly string[]>,
+    ): readonly string[] | undefined => {
+        const value = unview(expression);
+        if (value.kind === "local") {
+            const local = value.local;
+            const held = bound.get(local);
+            if (held) return held;
+            if (reading.has(local)) return undefined;
+            // A parameter some call site passes another way holds any value.
+            const passed = parameters.has(local) ? passedArguments(local) : [];
+            const written = writes.has(local) ? writes.get(local) : [];
+            if (!passed || !written || passed.length + written.length === 0)
+                return undefined;
+            reading.add(local);
+            try {
+                return union(
+                    [...passed, ...written].map((each) =>
+                        strings(each, new Map()),
+                    ),
+                );
+            } finally {
+                reading.delete(local);
+            }
+        }
+        const known = generationValue(value);
+        if (typeof known === "string") return [known];
+        switch (value.kind) {
+            case "binary":
+                return value.operator === "+"
+                    ? product([
+                          strings(value.left, bound),
+                          strings(value.right, bound),
+                      ])
+                    : undefined;
+            case "template":
+                return product(
+                    value.strings.flatMap((text, index) => {
+                        const substitution = value.values[index];
+                        return substitution
+                            ? [[text], strings(substitution, bound)]
+                            : [[text]];
+                    }),
+                );
+            case "conditional":
+                return union([
+                    strings(value.then, bound),
+                    strings(value.otherwise, bound),
+                ]);
+            case "call": {
+                // A program function returning one expression of its parameters.
+                const fn =
+                    value.callee.kind === "function"
+                        ? value.callee.function
+                        : undefined;
+                const [statement, ...rest] = fn?.body.statements ?? [];
+                if (
+                    !fn ||
+                    fn.async ||
+                    fn.generator ||
+                    rest.length > 0 ||
+                    statement?.kind !== "return" ||
+                    !statement.value ||
+                    fn.parameters.some(
+                        (parameter) => parameter.rest || parameter.initializer,
+                    ) ||
+                    value.arguments.some((argument) => argument.spread) ||
+                    value.arguments.length !== fn.parameters.length
+                )
+                    return undefined;
+                const arguments_ = new Map<IrLocal, readonly string[]>();
+                for (const [index, parameter] of fn.parameters.entries()) {
+                    const passed = strings(
+                        value.arguments[index]!.value,
+                        bound,
+                    );
+                    if (!passed) return undefined;
+                    arguments_.set(parameter.local, passed);
+                }
+                return strings(statement.value, arguments_);
+            }
+            default:
+                return undefined;
+        }
+    };
+    return (expression) => strings(expression, new Map());
+}
+
+/** Every string of the sets, each once; undefined where one is unknown or past the bound. */
+function union(
+    sets: readonly (readonly string[] | undefined)[],
+): readonly string[] | undefined {
+    if (sets.some((set) => set === undefined)) return undefined;
+    const all = [...new Set(sets.flatMap((set) => set ?? []))];
+    return all.length <= UI_MARKUP_ALTERNATIVE_LIMIT ? all : undefined;
+}
+
+/** Every concatenation of one string of each set, in order, each once; undefined past the bound. */
+function product(
+    sets: readonly (readonly string[] | undefined)[],
+): readonly string[] | undefined {
+    let all: readonly string[] = [""];
+    for (const set of sets) {
+        if (!set) return undefined;
+        all = [
+            ...new Set(all.flatMap((head) => set.map((tail) => head + tail))),
+        ];
+        if (all.length > UI_MARKUP_ALTERNATIVE_LIMIT) return undefined;
+    }
+    return all;
+}

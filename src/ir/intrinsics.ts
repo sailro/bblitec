@@ -69,9 +69,12 @@ import {
 } from "../compiler/ui-operations.js";
 import { uiQuerySelectorList, uiSelectorListCpp } from "../ui-selector.js";
 import {
+    uiQueryMarkupAmongCpp,
     uiQueryMarkupCpp,
     type UiMarkupElement,
+    type UiMarkupQuery,
 } from "../compiler/ui-static-markup.js";
+import type { MarkupQuerySpelling } from "./engine-reach.js";
 import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
 import { regexpConstruction } from "../compiler/regexp-unicode.js";
 import {
@@ -158,8 +161,12 @@ export interface IntrinsicSpelling {
     engine(): string | undefined;
     /** Whether the program runs as a window application (an application realm). */
     realm(): boolean;
-    /** The elements of known markup the call finds, where it is a query the reach resolved. */
-    markupQuery(): readonly UiMarkupElement[] | undefined;
+    /**
+     * The elements of known markup the call finds, where it is a query the
+     * reach resolved; where a run chooses the markup, every element of its
+     * alternatives and the query a run tests them with.
+     */
+    markupQuery(): MarkupQuerySpelling | undefined;
     /**
      * Whether the call is an event method call a record listener reading
      * its event makes on it during its dispatch, which its record serves
@@ -543,11 +550,33 @@ function uiRows(): [string, Speller][] {
             node,
             cppStringLiteral,
         );
+    /** A query of the receiver's markup a run chooses (`uiQueryMarkupAmongCpp`). */
+    const markupAmong = (
+        call: IntrinsicCall,
+        spelling: IntrinsicSpelling,
+        nodes: readonly UiMarkupElement[],
+        markupQuery: UiMarkupQuery,
+        all: boolean,
+    ): string =>
+        uiQueryMarkupAmongCpp(
+            engine(spelling),
+            element(call.receiver, spelling, "A query's element"),
+            nodes,
+            markupQuery,
+            all,
+            cppStringLiteral,
+        );
     /** The first element a query matches under `root` (the document's `{}`), or null, held boxed; in the receiver's known markup, its element. */
     const query =
         (root: "document" | "receiver", closest = false): Speller =>
         (call, spelling) => {
-            const [found] = spelling.markupQuery() ?? [];
+            const markup = spelling.markupQuery();
+            if (markup?.query)
+                return {
+                    cpp: `bbl::ir::nullable_engine(${markupAmong(call, spelling, markup.nodes, markup.query, false)})`,
+                    held: "value",
+                };
+            const [found] = markup?.nodes ?? [];
             return found
                 ? {
                       cpp: markupElement(call, spelling, found),
@@ -572,7 +601,13 @@ function uiRows(): [string, Speller][] {
     const queryAll =
         (root: "document" | "receiver"): Speller =>
         (call, spelling) => {
-            const found = spelling.markupQuery();
+            const markup = spelling.markupQuery();
+            if (markup?.query)
+                return {
+                    cpp: `bbl::ir::engine_array(${markupAmong(call, spelling, markup.nodes, markup.query, true)})`,
+                    held: "value",
+                };
+            const found = markup?.nodes;
             return found
                 ? {
                       cpp: `bbl::ir::engine_array(bbl::js::Array<bbl::UiElementHandle>{${found.map((node) => markupElement(call, spelling, node)).join(", ")}})`,

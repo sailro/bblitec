@@ -601,6 +601,29 @@ export function uiMarkupElements(
 }
 
 /** The retained element of a lowered element of `owner`'s markup. */
+/**
+ * A query of markup a run chooses among alternatives: the first
+ * (`ui_query_markup_first`, a `std::optional`) or every
+ * (`ui_query_markup_all`) of the markup's `nodes` present under `owner`
+ * that `query` matches.
+ */
+export function uiQueryMarkupAmongCpp(
+    engine: string,
+    owner: string,
+    nodes: readonly UiMarkupElement[],
+    query: UiMarkupQuery,
+    all: boolean,
+    cppString: (text: string) => string,
+): string {
+    const kind =
+        query.kind === "class"
+            ? "Class"
+            : query.kind === "tag"
+              ? "Tag"
+              : "Equals";
+    return `bbl::ui_query_markup_${all ? "all" : "first"}(${engine}, ${owner}, {${nodes.map((node) => `{${node.id}u, ${cppString(node.tag)}}`).join(", ")}}, {bbl::UiSelectorTestKind::${kind}, ${cppString(query.name)}, ${cppString(query.value)}})`;
+}
+
 export function uiQueryMarkupCpp(
     engine: string,
     owner: string,

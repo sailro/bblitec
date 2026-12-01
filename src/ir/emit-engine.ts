@@ -1,6 +1,9 @@
 import type ts from "typescript";
-import type { StoreSpelling, TaskTarget } from "./engine-reach.js";
-import type { UiMarkupElement } from "../compiler/ui-static-markup.js";
+import type {
+    MarkupQuerySpelling,
+    StoreSpelling,
+    TaskTarget,
+} from "./engine-reach.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import {
     textDataExtentCpp,
@@ -256,7 +259,7 @@ export interface EngineEmission {
     /** The declarations the reach lowered for `setAttribute("style", known)` at `node`; undefined for another call. */
     styleAttribute(node: ts.Node): string | undefined;
     /** The elements of known markup the query at `node` finds (the reach's); undefined for another call. */
-    markupQuery(node: ts.Node): readonly UiMarkupElement[] | undefined;
+    markupQuery(node: ts.Node): MarkupQuerySpelling | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -1829,9 +1832,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         },
         markupQuery: (node) => {
             const spelling = options.storeSpellings.get(node);
-            return spelling?.kind === "markup-query"
-                ? spelling.nodes
-                : undefined;
+            return spelling?.kind === "markup-query" ? spelling : undefined;
         },
         childPush: (parent, child, site) => {
             const kind =

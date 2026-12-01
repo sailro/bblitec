@@ -441,9 +441,13 @@ function styleSheetOf(
     return spelling?.kind === "style-sheet" ? spelling.statements : undefined;
 }
 
-/** The RML of an `innerHTML` store, where the reach lowered its markup. */
-function markupOf(spelling: StoreSpelling | undefined): string | undefined {
-    return spelling?.kind === "inner-markup" ? spelling.rml : undefined;
+/** The markups of an `innerHTML` store and their RML, where the reach lowered them. */
+function markupOf(
+    spelling: StoreSpelling | undefined,
+): UiElementStore["markup"] {
+    return spelling?.kind === "inner-markup"
+        ? spelling.alternatives
+        : undefined;
 }
 
 /** Whether a program reads a GPU task timing snapshot (`getRenderTaskGpuTimings`). */
