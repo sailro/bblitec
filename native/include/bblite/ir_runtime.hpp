@@ -822,23 +822,35 @@ template <typename T> [[nodiscard]] std::optional<T> present(const Value& value)
     return type_name(value);
 }
 
+namespace detail {
+template <typename T> inline constexpr bool is_handle_union = false;
+template <typename... Handles>
+inline constexpr bool is_handle_union<std::variant<Handles...>> = true;
+} // namespace detail
+
 /**
- * An engine object held in a dynamic place: its handle boxed (`EngineObject`).
- * A handle slot nothing filled (`mesh.material` of a mesh the loader gave
- * none) holds the handle type's default, `bbl::invalid_handle` (the largest
- * id), which names no engine object: undefined.
+ * An engine object held in a dynamic place: its handle boxed (`EngineObject`);
+ * a union of handles (`SceneNodeHandle`) boxes the one it holds, which is the
+ * object. A handle slot nothing filled (`mesh.material` of a mesh the loader
+ * gave none) holds the handle type's default, `bbl::invalid_handle` (the
+ * largest id), which names no engine object: undefined.
  */
 template <typename T> [[nodiscard]] Value box_engine(T handle) {
-    if constexpr (requires { handle.value == T{}.value; }) {
-        using Id = decltype(handle.value);
-        if (T{}.value == std::numeric_limits<Id>::max() && handle.value == T{}.value)
-            return Value();
-    } else if constexpr (requires { handle == nullptr; }) {
-        // A platform object a binding holds before its creation (`std::shared_ptr`): none yet.
-        if (handle == nullptr)
-            return Value();
+    if constexpr (detail::is_handle_union<T>) {
+        return std::visit([](auto held) { return box_engine(std::move(held)); },
+                          std::move(handle));
+    } else {
+        if constexpr (requires { handle.value == T{}.value; }) {
+            using Id = decltype(handle.value);
+            if (T{}.value == std::numeric_limits<Id>::max() && handle.value == T{}.value)
+                return Value();
+        } else if constexpr (requires { handle == nullptr; }) {
+            // A platform object a binding holds before its creation (`std::shared_ptr`): none yet.
+            if (handle == nullptr)
+                return Value();
+        }
+        return Value(EngineObject(std::move(handle)));
     }
-    return Value(EngineObject(std::move(handle)));
 }
 
 /** An engine operation's tuple argument's element count; a TypeError for another value. */

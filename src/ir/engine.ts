@@ -242,10 +242,9 @@ export function engineStage(
     );
     const canvasReadyGate = realm && writesCanvasReady(program, canvases);
     // A window realm's capture waits for its canvas's `data-ready`; one the
-    // program never raises is taken at the window's first frame, before the
-    // asynchronous entry draws (the entry compiler runs such a program as a
-    // plain engine program, its frame yields after startEngine as start
-    // continuations).
+    // program never raises is the run's, which a window-frame capture takes
+    // at the window's first frame, before the asynchronous entry draws.
+    // Generation does not know the run's capture mode, so it refuses.
     if (realm && !canvasReadyGate) {
         const kept = program.functions.find(
             (fn) => fn.async && !generationOnly.has(fn),
@@ -2490,28 +2489,39 @@ function settleAwaitedHelpers(
     return settled;
 }
 
-/** Whether the program calls `fn` by name at one site at least, each awaited, and takes it as a value nowhere. */
+/**
+ * Whether the program calls `fn` by name at one site at least, each awaited,
+ * and takes it as a value nowhere. A call that is an element of an awaited
+ * `Promise.all([...])` is awaited too: the entry compiler runs that input in
+ * order, each element to completion (its ordered setup input).
+ */
 function onlyAwaited(program: IrProgram, fn: IrFunction): boolean {
     let calls = 0;
     let awaited = 0;
+    const callsFn = (value: IrExpression): boolean =>
+        value.kind === "call" &&
+        value.callee.kind === "function" &&
+        value.callee.function === fn;
     for (const each of program.functions)
         walkFunction(each, (expression) => {
             if (expression.kind === "closure" && expression.function === fn)
                 calls = Number.POSITIVE_INFINITY;
-            if (
-                expression.kind === "call" &&
-                expression.callee.kind === "function" &&
-                expression.callee.function === fn
-            )
-                calls++;
+            if (callsFn(expression)) calls++;
             const operand =
-                expression.kind === "await" ? expression.value : undefined;
-            if (
+                expression.kind === "await" ? unview(expression.value) : undefined;
+            if (operand && callsFn(operand)) awaited++;
+            const list =
                 operand?.kind === "call" &&
-                operand.callee.kind === "function" &&
-                operand.callee.function === fn
-            )
-                awaited++;
+                operand.callee.kind === "intrinsic" &&
+                operand.callee.name === "Promise.all" &&
+                operand.callee.receiver === undefined &&
+                operand.arguments.length === 1 &&
+                !operand.arguments[0]!.spread
+                    ? operand.arguments[0]!.value
+                    : undefined;
+            if (list?.kind === "array")
+                for (const element of list.elements)
+                    if (!element.spread && callsFn(element.value)) awaited++;
         });
     return calls > 0 && calls === awaited;
 }
@@ -2584,8 +2594,20 @@ function settleEntryWrapper(
     checker: ts.TypeChecker,
     settle: boolean,
 ): { function: IrFunction; settled: readonly ts.Node[] } | undefined {
-    const statements = program.entry.body.statements;
-    for (const [index, statement] of statements.entries()) {
+    // A top-level call, or the one call a top-level test of the page's
+    // canvas guards (`if (canvas) void scene(canvas);`): the native window
+    // always holds that canvas (`ui_primary_canvas`).
+    const sites = program.entry.body.statements.flatMap(
+        (statement, index, statements) =>
+            statement.kind === "if" &&
+            !statement.otherwise &&
+            statement.then.statements.length === 1 &&
+            pageCanvasRead(statement.test)
+                ? [{ statements: statement.then.statements, index: 0 }]
+                : [{ statements, index }],
+    );
+    for (const { statements, index } of sites) {
+        const statement = statements[index]!;
         if (statement.kind !== "expression") continue;
         const value = statement.value;
         const voided =
@@ -2792,6 +2814,11 @@ function settleStatement(
         return initializer === statement.initializer
             ? undefined
             : { ...statement, initializer };
+    }
+    // `return await op(...)`: the operation's result, returned.
+    if (statement.kind === "return" && statement.value) {
+        const value = settleIn(statement.value, settled, checker);
+        return value === statement.value ? undefined : { ...statement, value };
     }
     return undefined;
 }
@@ -3437,6 +3464,30 @@ function eraseSurfaceCanvases(
 }
 
 /**
+ * A read of a local never reassigned holding the canvas the document looks
+ * up by id (`document.getElementById(id) as HTMLCanvasElement`): the native
+ * window's document creates it on first use (`ui_primary_canvas`), so a
+ * test of it holds.
+ */
+function pageCanvasRead(test: IrExpression): boolean {
+    const read = unview(test);
+    if (
+        read.kind !== "local" ||
+        read.local.reassigned ||
+        libraryName(read.local.type) !== "HTMLCanvasElement"
+    )
+        return false;
+    const initializer = localInitializer(read.local);
+    const lookup = initializer && unview(initializer);
+    return (
+        lookup?.kind === "call" &&
+        lookup.callee.kind === "intrinsic" &&
+        (lookup.callee.name === "document.getElementById" ||
+            lookup.callee.name === "Document.prototype.getElementById")
+    );
+}
+
+/**
  * A page element looked up by a literal id (`document.getElementById`)
  * before the function creating the engine creates it: the engine owns the
  * document its page is, so the lookup runs right after the creation, where
@@ -3549,15 +3600,24 @@ export function irPrimaryCanvasContext(
     };
 }
 
-/** Whether the program writes a canvas's `dataset.ready`. */
+/**
+ * Whether the program writes a canvas's `dataset.ready`, through a local or
+ * a parameter holding a canvas (the entry compiler's
+ * `windowCanvasReadyGate` reads the element whatever binding holds it).
+ */
 function writesCanvasReady(
     program: IrProgram,
     canvases: ReadonlySet<IrLocal>,
 ): boolean {
+    const holders = new Set(canvases);
+    for (const fn of program.functions)
+        for (const { local } of fn.parameters)
+            if (libraryName(local.type) === "HTMLCanvasElement")
+                holders.add(local);
     let ready = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            for (const property of canvasDatasetWrites(expression, canvases))
+            for (const property of canvasDatasetWrites(expression, holders))
                 if (opensCanvasReadyGate("canvas", property)) ready = true;
         });
     return ready;

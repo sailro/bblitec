@@ -69,10 +69,15 @@ import {
     rectAreaLightDefaultIntensity,
 } from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
+import { handleCollectionLocation } from "./compiler/properties.js";
 import { splatContainerByLoader } from "./compiler/assets.js";
 import { PARTICLE_REGISTRATION_FEATURES } from "./compiler/intrinsics/particle.js";
 import { isPbrMaterialValue } from "./compiler/values/model.js";
-import { PBR_LAYER_SETTERS, type PbrLayerSetter } from "./pbr-layer-setters.js";
+import {
+    PBR_LAYER_SETTERS,
+    PBR_METALLIC_REFLECTANCE,
+    type PbrLayerSetter,
+} from "./pbr-layer-setters.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./compiler/render-target-options.js";
 import {
     DEFAULT_RENDER_TASK_FEATURES,
@@ -211,6 +216,40 @@ function mat4FactoryOperation(
         value: true,
         synchronous: true,
     };
+}
+
+/**
+ * `VatHandle`'s methods (`attachVat`'s handle): each a writer over the VAT
+ * record of the mesh the handle names, over its operands' spellings (an
+ * omitted `play` option undefined: its default is the clip row's, native).
+ * `setInstances` uploads the per-instance params texture, its feature.
+ */
+export const VAT_HANDLE = {
+    methods: ["play", "update", "setInstances"],
+    playOptions: ["offset", "fps"],
+    refusal: (method: string): string =>
+        `A VatHandle carries play, update and setInstances; '${method}' is not lowered.`,
+    playOptionRefusal: (name: string): string =>
+        `VatHandle.play carries offset and fps; '${name}' is not lowered.`,
+    instancesFeature: "mesh:vat-instances" as Feature,
+    play: (
+        engine: string,
+        handle: string,
+        clip: string,
+        offset: string | undefined,
+        fps: string | undefined,
+    ): string =>
+        `bbl::vat_play(${engine}, ${handle}, ${clip}, ${optionalDouble(offset)}, ${optionalDouble(fps)});`,
+    update: (engine: string, handle: string, delta: string): string =>
+        `bbl::vat_update(${engine}, ${handle}, ${delta});`,
+    setInstances: (engine: string, handle: string, params: string): string =>
+        `bbl::vat_set_instances(${engine}, ${handle}, ${params});`,
+} as const;
+
+function optionalDouble(value: string | undefined): string {
+    return value === undefined
+        ? "std::optional<double>{}"
+        : `std::optional<double>{${value}}`;
 }
 
 /** `PhysicsConstraintOptions`' anchor vectors: the pin's name and the native field. */
@@ -5278,6 +5317,83 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * `getContainerMeshes(container)` of a loaded container: its asset's
+     * mesh collection, which the loader filled in the walk's order (the
+     * entry compiler's `assetMeshCollection`), as the program's array.
+     */
+    getContainerMeshes: {
+        features: [],
+        parameters: [handle("asset")],
+        required: 1,
+        spell: (engine, [asset]) =>
+            `bbl::ir::engine_array(${handleCollectionLocation("asset", "meshes", asset ?? "", engine)!})`,
+        value: true,
+        synchronous: true,
+    },
+    /**
+     * `bakeVat(engine, mesh, groups)`: every clip of `groups` baked, in
+     * order, into one texture. The baker's own imports reach the glTF group
+     * module (`stopAnimation`, its CPU `goToFrame`), so a program need not
+     * have driven a clip itself.
+     */
+    bakeVat: {
+        features: ["mesh:vat", "animation:gltf-groups"],
+        parameters: [
+            handle("engine"),
+            handle("mesh"),
+            {
+                kind: "bag",
+                spell: (groups) =>
+                    `bbl::ir::engine_handles<bbl::AnimationGroupHandle>(${
+                        groups.boxed?.() ??
+                        groups.fail("bakeVat's groups are an array value here.")
+                    }, "an animation group")`,
+            },
+        ],
+        required: 3,
+        spell: (_engine, [engine, mesh, groups]) =>
+            `bbl::bake_vat(${engine}, ${mesh}, ${groups})`,
+        result: "vat-bake",
+        synchronous: true,
+    },
+    /**
+     * `attachVat(engine, mesh, baked, clip?)`: the mesh deforms from the
+     * baked texture alone (its live skeleton dropped); an omitted clip is
+     * the bake's first.
+     */
+    attachVat: {
+        features: ["mesh:vat"],
+        parameters: [
+            handle("engine"),
+            handle("mesh"),
+            handle("vat-bake"),
+            {
+                kind: "bag",
+                spell: (clip) =>
+                    clip.text?.() ??
+                    clip.fail("attachVat's clip is a string here."),
+            },
+        ],
+        required: 3,
+        spell: (_engine, [engine, mesh, baked, clip]) =>
+            `bbl::attach_vat(${engine}, ${mesh}, ${baked}, ${clip ?? "std::nullopt"})`,
+        result: "vat-handle",
+        synchronous: true,
+    },
+    /** `setVatTime(engine, mesh, seconds)`: the settings block's clock lane. */
+    setVatTime: {
+        features: ["mesh:vat", "mesh:vat-time"],
+        parameters: [
+            handle("engine"),
+            handle("mesh"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [engine, mesh, seconds]) =>
+            `bbl::set_vat_time(${engine}, ${mesh}, ${seconds})`,
+        synchronous: true,
+    },
+    /**
      * `loadSplat(scene, url)`: the cloud at the packaged path the engine
      * reach prepared, a scene renderable as a loaded glTF is. The shader
      * plugins a third argument lists compose the splat stages at
@@ -5486,6 +5602,14 @@ export const ENGINE_OPERATIONS = operations({
     /** Its call is `pbrSubsurfaceCall`'s, which the engine reach prepares. */
     setPbrSubsurface: {
         features: [],
+        parameters: [handle("material"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    /** Its call is `PBR_METALLIC_REFLECTANCE`'s, which the engine reach prepares. */
+    setPbrMetallicReflectance: {
+        features: [PBR_METALLIC_REFLECTANCE.feature],
         parameters: [handle("material"), { kind: "prepared" }],
         required: 2,
         spell: () => "",

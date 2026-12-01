@@ -3646,6 +3646,198 @@ main().catch(console.error);
             ),
         /without a canvas ready gate, is not reached yet/,
     );
+    // Writing the gate through a canvas parameter defers the capture to it.
+    const gated = compileIrSource(
+        source(
+            "await new Promise<void>((resolve) => setTimeout(resolve, 1)); ready(canvas);",
+        ).replace(
+            "async function main",
+            'function ready(target: HTMLCanvasElement): void {\n    target.dataset.ready = "true";\n}\nasync function main',
+        ),
+        { fileName: "gated.ts" },
+    ).cpp;
+    assert.match(gated, /bbl::pal::window_defer_capture_until_canvas_ready\(\);/);
+});
+
+test("settles an entry wrapper the page canvas's presence guards", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+export async function scene(canvas: HTMLCanvasElement): Promise<void> {
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+if (canvas) {
+    void scene(canvas);
+}
+`,
+        { fileName: "guarded.ts" },
+    );
+    // A plain engine program: no window realm keeps the wrapper asynchronous.
+    assert.doesNotMatch(cpp, /run_window_application|start_realm_engine/);
+    assert.match(cpp, /bbl::create_engine\(/);
+});
+
+test("settles async helpers an awaited Promise.all runs in order, as the entry compiler's ordered setup input", () => {
+    const source = (extra: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { AssetContainer, EngineContext } from "babylon-lite";
+async function load(engine: EngineContext, url: string): Promise<AssetContainer> {
+    return await loadGltf(engine, url);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const [a, b] = await Promise.all([load(engine, "https://example.com/a.gltf"), load(engine, "https://example.com/b.gltf")]);
+${extra}
+    addToScene(scene, a);
+    addToScene(scene, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const document = new TextEncoder().encode(
+        JSON.stringify({ asset: { version: "2.0" }, scenes: [{ nodes: [] }] }),
+    );
+    const compile = (extra: string) =>
+        compileIrSource(source(extra), {
+            fileName: "all.ts",
+            readAssetBytes: () => document,
+        }).cpp;
+    const cpp = compile("");
+    // The helpers run in order to completion: no realm, no promise.
+    assert.doesNotMatch(cpp, /run_window_application|promise/i);
+    assert.equal([...cpp.matchAll(/\bf\d+_load\(\w+, /g)].length, 2, cpp);
+    // A helper also called without awaiting it stays asynchronous, keeping
+    // a window realm without a ready gate: refused.
+    assert.throws(
+        () => compile('    void load(engine, "https://example.com/c.gltf");'),
+        /without a canvas ready gate, is not reached yet/,
+    );
+});
+
+test("reads a loaded container's meshes through getContainerMeshes as its asset's mesh collection", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, getContainerMeshes, loadGltf, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const kitchen = await loadGltf(engine, "https://example.com/kitchen.gltf");
+    const material = createPbrMaterial({ metallicFactor: 0 });
+    for (const mesh of getContainerMeshes(kitchen)) {
+        mesh.material = material;
+    }
+    addToScene(scene, kitchen);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: "container-meshes.ts",
+            readAssetBytes: () =>
+                new TextEncoder().encode(
+                    JSON.stringify({
+                        asset: { version: "2.0" },
+                        scenes: [{ nodes: [] }],
+                    }),
+                ),
+        },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::engine_array\(bbl::handle_at\(\w+\.assets, \w+\)\.meshes\)/,
+    );
+    assert.match(cpp, /bbl::set_mesh_material\(\w+, \w+, \w+\);/);
+});
+
+test("bakes a skinned mesh a node walk finds into a VAT and plays it through its handle", () => {
+    const compile = (extra: string) =>
+        compileIrSource(
+            `import { addToScene, attachVat, bakeVat, createArcRotateCamera, createBox, createEngine, createSceneContext, loadGltf, onBeforeRender, registerScene, setThinInstances, startEngine } from "babylon-lite";
+import type { Mesh, TransformNode, VatHandle } from "babylon-lite";
+function findSkinned(node: TransformNode): Mesh | null {
+    const m = node as unknown as Mesh;
+    if (m.skeleton) return m;
+    for (const c of (node.children ?? []) as TransformNode[]) {
+        const hit = findSkinned(c);
+        if (hit) return hit;
+    }
+    return null;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "https://example.com/shark.gltf");
+    addToScene(scene, container);
+    const mesh = findSkinned(container.entities[0] as TransformNode);
+    let handle: VatHandle | null = null;
+    if (mesh && container.animationGroups.length > 0) {
+        const baked = bakeVat(engine, mesh, container.animationGroups);
+        handle = attachVat(engine, mesh, baked, "swimming");
+        const swim = baked.clips["swimming"];
+        setThinInstances(mesh, new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]), 1);
+        if (swim) handle.setInstances(new Float32Array([swim.fromRow, swim.fromRow + swim.frameCount - 1, 0, swim.fps]));
+    }
+    onBeforeRender(scene, () => {
+        handle?.play("swimming", { offset: 3, fps: 0 });
+        handle?.update(0.016);
+    });
+${extra}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            {
+                fileName: "vat.ts",
+                readAssetBytes: () =>
+                    new TextEncoder().encode(
+                        JSON.stringify({
+                            asset: { version: "2.0" },
+                            scenes: [{ nodes: [] }],
+                        }),
+                    ),
+            },
+        );
+    const { cpp, manifest } = compile("");
+    // The cast holds any scene node: its skeleton and children are the
+    // engine's answers, read off whichever node it is.
+    assert.match(cpp, /bbl::ir::get\(\w+, "skeleton"/);
+    assert.match(cpp, /bbl::ir::scene_node_children_value\(/);
+    assert.match(
+        cpp,
+        /bbl::bake_vat\(\w+, bbl::ir::unbox_engine<bbl::MeshHandle>\(\w+, "a mesh"\), bbl::ir::engine_handles<bbl::AnimationGroupHandle>\(/,
+    );
+    assert.match(cpp, /bbl::attach_vat\(\w+, [^;]*std::string\("swimming"\)\)/);
+    assert.match(cpp, /bbl::ir::vat_clips\(\w+, \w+\)/);
+    assert.match(cpp, /bbl::vat_set_instances\(\w+, vat_handle, vat_0\)/);
+    // The handle's methods once it is there, the receiver bound first.
+    assert.match(
+        cpp,
+        /if \(bbl::ir::is_nullish\((\w+)\)\) return bbl::ir::Value\(\); \{ const auto vat_handle = bbl::ir::unbox_engine<bbl::VatHandle>\(\1, "a vat-handle"\); const auto vat_0 = std::string\("swimming"\); const auto vat_1 = 3\.0; const auto vat_2 = 0\.0; bbl::vat_play\(/,
+    );
+    assert.match(cpp, /bbl::vat_update\(\(\*stored_engine\), vat_handle, vat_0\)/);
+    for (const feature of [
+        "mesh:vat",
+        "animation:gltf-groups",
+        "mesh:vat-instances",
+        "mesh:thin-instances",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+    // A mesh the reach does not know takes a pool only where the program
+    // makes no mesh of its own.
+    assert.throws(
+        () => compile("    addToScene(scene, createBox(engine));"),
+        /setThinInstances takes a mesh the engine reach knows/,
+    );
 });
 
 test("stores a processed area-light image as a rect area light's emission", () => {
@@ -5950,9 +6142,9 @@ main().catch(console.error);
     );
 });
 
-test("records PBR layer, anisotropy, subsurface, unlit and alpha-cutoff setters as the entry compiler does", () => {
+test("records PBR layer, anisotropy, subsurface, metallic-reflectance, unlit and alpha-cutoff setters as the entry compiler does", () => {
     const fileName = "pbr-layers.ts";
-    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, loadTexture2D, registerScene, setPbrAlphaCutoff, setPbrAnisotropy, setPbrClearCoat, setPbrIridescence, setPbrSheen, setPbrSubsurface, setPbrUnlit, startEngine } from "babylon-lite";
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, loadTexture2D, registerScene, setPbrAlphaCutoff, setPbrAnisotropy, setPbrClearCoat, setPbrIridescence, setPbrMetallicReflectance, setPbrSheen, setPbrSubsurface, setPbrUnlit, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -5994,6 +6186,16 @@ async function main(): Promise<void> {
     const bottom = createSphere(engine);
     bottom.material = cut;
     addToScene(scene, bottom);
+    const mapped = createPbrMaterial({ baseColorFactor: [0.4, 0.4, 0.4, 1] });
+    setPbrMetallicReflectance(mapped, { color: [1, 0.97, 0.97], texture: sheen, useOnlyMetallicFromTexture: true });
+    const tinted = createPbrMaterial({ baseColorFactor: [0.6, 0.6, 0.6, 1] });
+    setPbrMetallicReflectance(tinted, { color: [0.9, 0.9, 1] });
+    const front = createSphere(engine);
+    front.material = mapped;
+    addToScene(scene, front);
+    const rear = createSphere(engine);
+    rear.material = tinted;
+    addToScene(scene, rear);
     await registerScene(scene);
     await startEngine(engine);
 }
@@ -6027,6 +6229,14 @@ main().catch(console.error);
             cpp.includes("bbl::set_pbr_alpha_cutoff(") &&
             cpp.includes("bbl::set_pbr_anisotropy("),
         cpp,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_pbr_metallic_reflectance\(\w+, \w+, true, bbl::Color3\{1\.0f, 0\.97f, 0\.97f\}, std::get<bbl::FileTexture>\(bbl::StoredTexture\{\w+\}\), bbl::FileTexture\{\}\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_pbr_metallic_reflectance\(\w+, \w+, true, bbl::Color3\{0\.9f, 0\.9f, 1\.0f\}, bbl::FileTexture\{\}, bbl::FileTexture\{\}\)/,
     );
 });
 

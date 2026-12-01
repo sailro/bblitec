@@ -296,6 +296,9 @@ export function convertsToSceneNode(kind: string): boolean {
  * as, where the package declares one.
  */
 const resourceValues = {
+    // `attachVat`'s playback handle: it names the mesh whose VAT record its
+    // methods write.
+    "vat-handle": { cppType: "bbl::VatHandle", pinnedType: "VatHandle" },
     "sprite-renderer": {
         cppType: "bbl::SpriteRendererHandle",
         pinnedType: "SpriteRenderer",

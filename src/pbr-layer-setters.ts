@@ -438,6 +438,40 @@ export const PBR_SUBSURFACE = {
 export type PbrSubsurfaceField = (typeof PBR_SUBSURFACE.fields)[number];
 
 /**
+ * src/material/pbr/set-metallic-reflectance.ts's reached slice: the colour,
+ * both file-texture slots and the alpha-only metallic-map switch, which the
+ * setter stamps where supplied before it registers the extension (an empty
+ * object too). A colour alone decides the fragment arm, so it is static then.
+ * Both pipelines read this table.
+ */
+export const PBR_METALLIC_REFLECTANCE = {
+    feature: "material:metallic-reflectance",
+    options: [
+        "color",
+        "texture",
+        "reflectanceTexture",
+        "useOnlyMetallicFromTexture",
+    ],
+    refusal:
+        "Reached metallic-reflectance lowering supports color, the two file-texture slots, and useOnlyMetallicFromTexture.",
+    colorRefusal: "setPbrMetallicReflectance color must be a static RGB tuple.",
+    textureRefusal:
+        "Reached metallic-reflectance maps must come from loadTexture2D.",
+    useOnlyRefusal: "useOnlyMetallicFromTexture must be a static boolean.",
+    colorOnlyRefusal:
+        "A color-only metallic-reflectance setter requires finite static RGB values so its fragment arm can be determined.",
+    /** The native call over the material, the colour where passed, and the maps where passed. */
+    spell: (
+        engine: string,
+        material: string,
+        color: string | undefined,
+        texture: string | undefined,
+        reflectanceTexture: string | undefined,
+    ): string =>
+        `bbl::set_pbr_metallic_reflectance(${engine}, ${material}, ${color ? "true" : "false"}, ${color ?? "bbl::Color3{}"}, ${texture ?? "bbl::FileTexture{}"}, ${reflectanceTexture ?? "bbl::FileTexture{}"})`,
+} as const;
+
+/**
  * The refusal of a material value generation does not know where the
  * pinned material block composed at generation reads it.
  */

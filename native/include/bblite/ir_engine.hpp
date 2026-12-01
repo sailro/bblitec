@@ -1,14 +1,18 @@
 #pragma once
 
 // The engine's answers to the IR program's dynamic reads of engine objects
-// (`EngineObjectReads`): a scene node's `children`, `_gpu`, `material` and
-// `name`, and the `in` tests of those keys, as the pin's objects carry them.
-// The first read that hands scene nodes to the program (`asset_entities`)
-// installs them; any other key, or another engine object, stays
-// `Unsupported`.
+// (`EngineObjectReads`): a scene node's `children`, `_gpu`, `material`,
+// `skeleton` and `name`, and the `in` tests of all but `skeleton`, as the
+// pin's objects carry them. The first read that hands scene nodes to the
+// program (`asset_entities`, `scene_node_children_value`) installs them; any
+// other key, or another engine object, stays `Unsupported`. Engine records
+// the pin holds as plain objects (`vat_clips`) are made here too.
 
 #include <bblite/ir_runtime.hpp>
 #include <bblite/runtime.hpp>
+
+#include <map>
+#include <utility>
 
 namespace bbl::ir {
 
@@ -20,6 +24,17 @@ namespace bbl::ir {
 struct MeshGpu {
     MeshHandle mesh;
     [[nodiscard]] bool operator==(const MeshGpu&) const = default;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(mesh); }
+};
+
+/**
+ * A skinned mesh's `skeleton` as the program sees it: present and truthy
+ * while the mesh carries its live skeleton; its fields are the engine's, a
+ * dynamic read of which is `Unsupported`.
+ */
+struct MeshSkeleton {
+    MeshHandle mesh;
+    [[nodiscard]] bool operator==(const MeshSkeleton&) const = default;
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(mesh); }
 };
 
@@ -41,11 +56,6 @@ namespace detail {
     return std::nullopt;
 }
 
-/** A scene node as the program holds it: its own handle boxed. */
-[[nodiscard]] inline Value box_scene_node(const SceneNodeHandle& node) {
-    return std::visit([](const auto& handle) { return box_engine(handle); }, node);
-}
-
 /** A scene node's name: a mesh's, a transform node's, an imported root's own node's. */
 [[nodiscard]] inline std::optional<Value> scene_node_name(Engine& engine,
                                                           const SceneNodeHandle& node) {
@@ -59,6 +69,14 @@ namespace detail {
     return Value(handle_at(engine.transform_nodes, asset.root_node).name);
 }
 
+/** A scene node's `children`, each boxed, as a fresh array. */
+[[nodiscard]] inline Value scene_node_children_array(Engine& engine, const SceneNodeHandle& node) {
+    Array<Value> children;
+    for (const SceneNodeHandle& child : scene_node_children(engine, node))
+        children.push_back(box_engine(child));
+    return Value(std::move(children));
+}
+
 [[nodiscard]] inline std::optional<Value> scene_node_get(const EngineObject& object,
                                                          std::string_view key) {
     Engine* engine = reads_engine();
@@ -66,16 +84,17 @@ namespace detail {
     if (!engine || !node)
         return std::nullopt;
     const auto* mesh = std::get_if<MeshHandle>(&*node);
-    if (key == "children") {
-        Array<Value> children;
-        for (const SceneNodeHandle& child : scene_node_children(*engine, *node))
-            children.push_back(box_scene_node(child));
-        return Value(std::move(children));
-    }
+    if (key == "children")
+        return scene_node_children_array(*engine, *node);
     if (key == "_gpu")
         return mesh ? box_engine(MeshGpu{*mesh}) : Value();
     if (key == "material")
         return mesh ? box_engine(handle_at(engine->meshes, *mesh).material) : Value();
+    // The pin's loader sets it on a skinned node's mesh; attachVat drops it.
+    if (key == "skeleton")
+        return mesh && handle_at(engine->meshes, *mesh).skeleton_attached
+                   ? box_engine(MeshSkeleton{*mesh})
+                   : Value();
     if (key == "name")
         return scene_node_name(*engine, *node);
     return std::nullopt;
@@ -95,6 +114,12 @@ namespace detail {
     return std::nullopt;
 }
 
+/** Installs the engine's reads of the scene nodes a read hands the program. */
+inline void install_scene_node_reads(Engine& engine) {
+    reads_engine() = &engine;
+    engine_object_reads() = {&scene_node_get, &scene_node_has};
+}
+
 } // namespace detail
 
 /**
@@ -104,9 +129,39 @@ namespace detail {
  * nodes the program reaches from it.
  */
 [[nodiscard]] inline Value asset_entities(Engine& engine, AssetHandle asset) {
-    detail::reads_engine() = &engine;
-    engine_object_reads() = {&detail::scene_node_get, &detail::scene_node_has};
+    detail::install_scene_node_reads(engine);
     return Value(Array<Value>{box_engine(asset)});
+}
+
+/**
+ * A bake's `clips`: the pin's plain object of its clips by name, each
+ * `{ fromRow, frameCount, fps }`, in bake order (a later clip of a name takes
+ * its place). Made at the first read, it is the same object at every read
+ * after, as the pin's result holds one.
+ */
+[[nodiscard]] inline Value vat_clips(Engine& engine, VatBake baked) {
+    static std::map<std::pair<const Engine*, std::uint32_t>, Value> made;
+    Value& clips = made[{&engine, baked.value}];
+    if (clips.is<Undefined>()) {
+        static const Shape& row = Shape::literal({"fromRow", "frameCount", "fps"});
+        clips = make_literal();
+        for (const VatClipRow& clip : handle_at(engine.vat_bakes, baked).clips) {
+            PropertyCache cache;
+            set(clips, clip.name,
+                make_object(row, {Value(clip.from_row), Value(clip.frame_count), Value(clip.fps)}),
+                cache);
+        }
+    }
+    return clips;
+}
+
+/**
+ * A scene node's `children` read off its handle, as the program's array; it
+ * installs the engine's reads of the nodes it hands, as `asset_entities`.
+ */
+[[nodiscard]] inline Value scene_node_children_value(Engine& engine, const SceneNodeHandle& node) {
+    detail::install_scene_node_reads(engine);
+    return detail::scene_node_children_array(engine, node);
 }
 
 } // namespace bbl::ir
