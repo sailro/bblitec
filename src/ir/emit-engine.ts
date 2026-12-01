@@ -637,6 +637,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::asset_entities(${options.engine}, ${object.cpp})`,
                     value: true,
                 };
+            // A helper's engine object the owner may not hold (a loaded
+            // material's `baseColorTexture`): undefined, or boxed; the owner
+            // evaluated once.
+            const optional =
+                object.handle &&
+                helperHandleRead(object.handle, name, "owner", options.engine);
+            if (optional?.found)
+                return {
+                    cpp: `[&](const auto& owner) { return ${optional.found} ? bbl::ir::box_engine(${optional.cpp}) : bbl::ir::Value(); }(${object.cpp})`,
+                    value: true,
+                };
             // A helper's engine object (`engine.scRT`); the reach reached
             // its feature.
             const helper =

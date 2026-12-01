@@ -736,7 +736,8 @@ type Reached =
       }
     | {
           readonly kind: "texture";
-          readonly storage: "file" | "pixels" | "render";
+          /** `stored`: a `bbl::StoredTexture` of either alternative, a loaded material's (`helperHandleRead`). */
+          readonly storage: "file" | "pixels" | "render" | "stored";
           /** A pixels texture's baked producer and static size (`pixelsTexture`), which a particle system's atlas takes. */
           readonly pixels?: PixelsTextureSource;
           /** A file load whose source and options generation knows, which `processAreaLightTexture` replays. */
@@ -5057,6 +5058,12 @@ export function engineReach(
                     node,
                     "A diffuse texture the engine reach does not know.",
                 );
+            // The pin clears the slot for undefined, which the setter does not take.
+            if (checker.getNonNullableType(stored.type) !== stored.type)
+                refuse(
+                    node,
+                    "A diffuse texture that may be absent is not reached yet.",
+                );
             // The IR holds a texture as a `bbl::StoredTexture`; a render
             // target's is the file facade there, which the stored setter
             // dispatches to (`storedDiffuseOperand`).
@@ -5510,7 +5517,18 @@ export function engineReach(
             ? undefined
             : value;
     };
-    /** What the reach knows of a member of what it reached: a scene's camera, its image processing, a container's entities. */
+    /** A material's texture its property rule reads (`helperHandleRead`), of the rule's storage. */
+    const materialTexture = (name: string): Reached | undefined => {
+        const read = helperHandleRead("material", name, "", "");
+        return read?.handle === "texture" && read.textureStorage
+            ? { kind: "texture", storage: read.textureStorage }
+            : undefined;
+    };
+    /**
+     * What the reach knows of a member of what it reached: a scene's
+     * camera, its image processing, a container's entities, a material's
+     * texture (`materialTexture`).
+     */
     const member = (
         owner: Reached | undefined,
         name: string,
@@ -5545,7 +5563,9 @@ export function engineReach(
                         }
                       : owner?.kind === "render-target-texture"
                         ? renderTargetTextureMember(owner, name)
-                        : owner?.kind !== "scene"
+                        : owner?.kind === "material"
+                          ? materialTexture(name)
+                          : owner?.kind !== "scene"
                           ? undefined
                           : name === "camera"
                             ? owner.camera
@@ -5815,8 +5835,8 @@ export function engineReach(
     >();
     /**
      * Whether a local an empty array literal declares is only read where
-     * `use` allows (each allowed expression reads it once) or as an
-     * element or its length: no other use (an element store, a splice, an
+     * `use` allows (each allowed expression reads it once), as an
+     * element or its length, or by a loop over it: no other use (an element store, a splice, an
      * alias) may change it. A store through an element (`xs[i].p = v`)
      * changes the element, which `elements` that hold engine objects
      * allow; another refuses (`localsStoredThrough`).
@@ -5850,6 +5870,14 @@ export function engineReach(
                     (each.kind === "property" &&
                         each.name === "length" &&
                         isLocal(each.object))
+                )
+                    allowed++;
+            }, (statement) => {
+                // A loop over it reads its elements.
+                if (
+                    statement.kind === "for-of" &&
+                    !statement.await &&
+                    isLocal(statement.iterable)
                 )
                     allowed++;
             });
@@ -5895,8 +5923,9 @@ export function engineReach(
      * An element of a list a recursive visitor fills from a container's
      * entities (`recursiveMeshFlattenFill`, the entry compiler's proof that
      * every push is a mesh of the walk): a mesh of that container, where
-     * the list is `Mesh[]`, read only as an element, its length or by the
-     * proven visit (`readsOnlyAllow`).
+     * the list is `Mesh[]`, read only as an element, its length, by a loop
+     * over it or by the proven visit (`readsOnlyAllow`). A loop's element
+     * is one of them, not every one (`wholeWalkElement`).
      */
     const walkFilledElementOf = (object: IrExpression): Reached | undefined => {
         const read = unview(object);
@@ -7562,7 +7591,8 @@ export function engineReach(
             const iterable = loopIterable(read.local);
             return iterable
                 ? (wholeWalkElement(read.local, iterable) ??
-                      elementOf(runtimeValue(iterable)))
+                      elementOf(runtimeValue(iterable)) ??
+                      walkFilledElementOf(iterable))
                 : (bound(read.local) ??
                       runtimeValue(localInitializer(read.local)));
         }

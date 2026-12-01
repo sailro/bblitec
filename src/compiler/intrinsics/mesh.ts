@@ -10,7 +10,9 @@ import {
     subtreeVisibleCpp,
     TORUS_KNOT_OPTIONS,
     TORUS_OPTIONS,
+    CAPSULE_OPTIONS,
     CYLINDER_OPTIONS,
+    type EngineOptions,
     PLANE_OPTIONS,
     thinInstanceGpuCullingDefault,
     mat4FactoryCpp,
@@ -3194,31 +3196,42 @@ function compileCreateCylinder(
     };
 }
 
-/**
- * `CylinderOptions`' initializer from a scene's options (`CYLINDER_OPTIONS`):
- * each named option compiled, the defaults and the shorthand the table's.
- */
+/** `CylinderOptions`' initializer from a scene's options (`CYLINDER_OPTIONS`). */
 function cylinderOptionsCpp(
     context: MeshIntrinsicContext,
     optionsArgument: ts.Expression | undefined,
 ): string | undefined {
-    if (!optionsArgument) return undefined;
-    const options = context.expectObjectLiteral(optionsArgument);
-    validateObjectProperties(
+    return dataMeshOptionsCpp(
         context,
-        options,
-        CYLINDER_OPTIONS.names,
+        optionsArgument,
+        CYLINDER_OPTIONS,
         "Reached cylinders name height, diameter (or its two " +
             "ends), tessellation and subdivisions.",
     );
+}
+
+/**
+ * A data mesh's options initializer from a scene's options (`table`,
+ * `CYLINDER_OPTIONS` or `CAPSULE_OPTIONS`): each named option compiled
+ * as a double, the defaults the table's.
+ */
+function dataMeshOptionsCpp<Fields extends readonly string[]>(
+    context: MeshIntrinsicContext,
+    optionsArgument: ts.Expression | undefined,
+    table: EngineOptions<Fields>,
+    refusal: string,
+): string | undefined {
+    if (!optionsArgument) return undefined;
+    const options = context.expectObjectLiteral(optionsArgument);
+    validateObjectProperties(context, options, table.names, refusal);
     const compiled = new EmissionMap<string, string>();
-    for (const name of CYLINDER_OPTIONS.names) {
+    for (const name of table.names) {
         const expression = context.objectProperty(options, name);
         if (expression)
             compiled.set(name, context.compileNumber(expression, "double"));
     }
-    return CYLINDER_OPTIONS.initializer(
-        CYLINDER_OPTIONS.fields((name) => compiled.get(name), "double"),
+    return table.initializer(
+        table.fields((name) => compiled.get(name), "double"),
     );
 }
 
@@ -3226,15 +3239,6 @@ function compileCreateCapsule(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
 ): Value | undefined {
-    // The one builder in the family that resolves its options by
-    // TRUTHINESS (`options.height ? options.height : 1`) rather
-    // than by `??`, so an omitted option and an explicit zero are
-    // the same answer to the pin. Nothing is folded here: the
-    // record carries zero for an option the scene did not name,
-    // which is exactly the value the pinned ternary rejects, and
-    // the emitted body supplies every default itself -- including
-    // the two that fall back to another resolved local
-    // (`radiusTop` to `radius`, each cap to `capSubdivisions`).
     const sceneMeshIndex = context.sceneManifest.recordSceneMesh("from-data", {
         hasUv2: false,
         hasTangents: false,
@@ -3243,45 +3247,21 @@ function compileCreateCapsule(
     context.expectArgumentCount(call, 1, 2);
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));
-    // The pin's own option order, which is the record's.
-    const fields = [
-        "height",
-        "radius",
-        "radiusTop",
-        "radiusBottom",
-        "tessellation",
-        "subdivisions",
-        "capSubdivisions",
-        "topCapSubdivisions",
-        "bottomCapSubdivisions",
-    ] as const;
-    const resolved: Record<string, string> = Object.fromEntries(
-        fields.map((name) => [name, doubleLiteral(0)]),
+    const options = dataMeshOptionsCpp(
+        context,
+        call.arguments[1],
+        CAPSULE_OPTIONS,
+        "Reached capsules name their height, radius (or its " +
+            "two ends), tessellation, subdivisions and cap " +
+            "subdivisions.",
     );
-    if (call.arguments[1]) {
-        const options = context.expectObjectLiteral(call.arguments[1]);
-        validateObjectProperties(
-            context,
-            options,
-            fields,
-            "Reached capsules name their height, radius (or its " +
-                "two ends), tessellation, subdivisions and cap " +
-                "subdivisions.",
-        );
-        for (const name of fields) {
-            const expression = context.objectProperty(options, name);
-            if (!expression) continue;
-            resolved[name] = context.compileNumber(expression, "double");
-        }
-    }
-    context.reachFeature("mesh:capsule", call);
+    const operation = ENGINE_OPERATIONS.createCapsule;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "mesh",
         sceneMeshIndex,
-        cpp:
-            `bbl::create_capsule(${engine.cpp}, ` +
-            `bbl::CapsuleOptions{` +
-            `${fields.map((name) => resolved[name]).join(", ")}})`,
+        cpp: operation.spell(engine.cpp, [engine.cpp, options]),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
 }

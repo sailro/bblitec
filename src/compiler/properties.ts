@@ -540,8 +540,10 @@ function helperCallCpp(
  * A helper rule's read of an engine object `owner.property` (`engine.scRT`)
  * producing an engine object: its native call for an owner held as
  * `ownerCpp` in the engine `engineCpp`, the handle kind it yields and the
- * feature the read reaches; undefined where no such rule claims it. IR
- * engine emission and its reach read them through it.
+ * feature the read reaches; undefined where no such rule claims it. A
+ * texture's storage (`textureStorage`), and where the owner may hold none,
+ * its presence test (`optionalFound`). IR engine emission and its reach
+ * read them through it.
  */
 export function helperHandleRead(
     owner: string,
@@ -553,6 +555,8 @@ export function helperHandleRead(
           readonly cpp: string;
           readonly handle: EngineObjectKind;
           readonly feature?: Feature;
+          readonly textureStorage?: "file" | "stored";
+          readonly found?: string;
       }
     | undefined {
     const rule = helperRule(owner, property);
@@ -561,6 +565,12 @@ export function helperHandleRead(
               cpp: helperCallCpp(rule, rule.helper, ownerCpp, engineCpp),
               handle: rule.value,
               ...(rule.feature ? { feature: rule.feature } : {}),
+              ...(rule.textureStorage
+                  ? { textureStorage: rule.textureStorage }
+                  : {}),
+              ...(rule.optionalFound
+                  ? { found: rule.optionalFound(ownerCpp, engineCpp) }
+                  : {}),
           }
         : undefined;
 }

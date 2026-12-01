@@ -3890,6 +3890,40 @@ main().catch(console.error);
         /bbl::set_mesh_material\(\w+, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\(\w+, 0\.0\), "a mesh"\), /,
     );
     assert.ok(manifest.features.includes("scene:node-transforms"));
+    // A loop over the fill binds one of its meshes; a loaded material's
+    // base colour texture is its source's, or undefined where it has none.
+    const looped = (store: string) => `    const meshes: Mesh[] = [];
+    for (const entity of container.entities) {
+        visit(entity, meshes);
+    }
+    for (const mesh of meshes) {
+        const pbr = mesh.material as PbrMaterialProps;
+        const standard = createStandardMaterial();
+        ${store}
+        mesh.material = standard;
+    }`;
+    const sourced = compile(
+        looped(
+            "if (pbr.baseColorTexture) { standard.diffuseTexture = pbr.baseColorTexture; }",
+        ),
+    );
+    assert.match(
+        sourced.cpp,
+        /bbl::ir::truthy\(\[&\]\(const auto& owner\) \{ return bbl::material_texture_present\(\w+, owner, bbl::MaterialTextureSlot::base_color\) \? bbl::ir::box_engine\(bbl::material_source_texture\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\) : bbl::ir::Value\(\); \}\(\w+\)\)/,
+    );
+    assert.match(
+        sourced.cpp,
+        /bbl::set_standard_diffuse_texture\(\w+, \w+, bbl::StoredTexture\{bbl::ir::unbox_engine<bbl::StoredTexture>\(/,
+    );
+    assert.match(sourced.cpp, /bbl::set_mesh_material\(\w+, \w+, \w+\);/);
+    assert.ok(
+        sourced.manifest.features.includes("material:source-texture-read"),
+    );
+    // The pin clears the slot for undefined, which the setter does not take.
+    refuses(
+        "A diffuse texture that may be absent is not reached yet.",
+        looped("standard.diffuseTexture = pbr.baseColorTexture;"),
+    );
     // A loop over a proven worklist's call: every mesh of the container, so
     // a stamp in its body is the container's, and packaging proves the walk.
     const walked = compile(`    for (const mesh of collectMeshes(container)) {
@@ -5100,6 +5134,34 @@ main().catch(console.error);
     assert.match(
         cpp,
         /bbl::create_cylinder\(\w+, bbl::CylinderOptions\{2\.0, 1\.0, 1\.0, .+, false\}\)/,
+    );
+});
+
+test("spells a capsule's options in the pin's order, an unnamed one zero", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createCapsule, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createCapsule(engine, { height: 2, radius: 0.5, tessellation: 12 }));
+    addToScene(scene, createCapsule(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "capsule.ts" },
+    );
+    assert.ok(manifest.features.includes("mesh:capsule"));
+    assert.match(
+        cpp,
+        /bbl::create_capsule\(\w+, bbl::CapsuleOptions\{2\.0, 0\.5, 0\.0, 0\.0, 12\.0, 0\.0, 0\.0, 0\.0, 0\.0\}\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_capsule\(\w+, bbl::CapsuleOptions\{0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0\}\)/,
     );
 });
 
