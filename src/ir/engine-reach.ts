@@ -164,6 +164,7 @@ import {
     spelledNumber,
     nullablePhysicsFieldCpp,
     retainedMeshFromDataCpp,
+    runtimeStreamsMeshCpp,
     standardEmissiveTexture,
     processedAreaLightImageCpp,
     PROPERTY_GROUP_OPERATIONS,
@@ -4446,25 +4447,28 @@ function reachOnce(
                 return undefined;
             }
             // A mesh from its streams: the optional ones present decide its
-            // scene mesh profile, as the entry compiler records it.
+            // scene mesh profile, as the entry compiler records it; one the
+            // run may leave undefined is the run's, its mesh selecting its
+            // attribute features at run time (`runtimeStreamsMeshCpp`).
             case "createMeshFromData": {
-                const present = [5, 6, 7, 8].map((index) => {
-                    const stream = argument(call, index);
-                    if (!stream || generationValue(stream) === undefined)
-                        return false;
-                    if (isNullable(stream.type))
-                        refuse(
-                            stream.node,
-                            "An optional mesh stream the run may leave undefined is not reached yet.",
-                        );
-                    return true;
-                });
+                const present = [5, 6, 7, 8].map(
+                    (index): boolean | "run" => {
+                        const stream = argument(call, index);
+                        if (!stream || generationValue(stream) === undefined)
+                            return false;
+                        return isNullable(stream.type) ? "run" : true;
+                    },
+                );
+                const runtimeStreams = present.includes("run");
                 const sceneMeshIndex = sceneManifest.recordSceneMesh(
                     "from-data",
                     {
-                        hasUv2: present[1]!,
-                        hasTangents: present[2]!,
-                        hasColors: present[3]!,
+                        hasUv2: present[1] === true,
+                        hasTangents: present[2] === true,
+                        hasColors: present[3] === true,
+                        ...(runtimeStreams
+                            ? { runtimeStreams: true as const }
+                            : {}),
                     },
                 );
                 preparedCalls.set(call, (engine, operands) => {
@@ -4485,7 +4489,7 @@ function reachOnce(
                             call.node,
                             "createMeshFromData's streams are typed arrays held as values here.",
                         );
-                    return retainedMeshFromDataCpp(
+                    const factory = retainedMeshFromDataCpp(
                         engine,
                         meshName?.text?.() ??
                             refuse(
@@ -4496,11 +4500,16 @@ function reachOnce(
                         typed(normals, "f32"),
                         typed(indices, "u32"),
                         present.map((held, index) =>
-                            held
-                                ? `std::optional<bbl::js::F32Array>(${typed(streams[index], "f32")})`
-                                : "std::nullopt",
+                            held === "run"
+                                ? `bbl::ir::optional_typed_array<float>(${streams[index]?.boxed?.() ?? refuse(call.node, "createMeshFromData's streams are held as values here.")}, ${stringLiteral(name)})`
+                                : held
+                                  ? `std::optional<bbl::js::F32Array>(${typed(streams[index], "f32")})`
+                                  : "std::nullopt",
                         ),
                     );
+                    return runtimeStreams
+                        ? runtimeStreamsMeshCpp(engine, factory)
+                        : factory;
                 });
                 return { kind: "mesh", sceneMeshIndex };
             }

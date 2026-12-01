@@ -7214,6 +7214,54 @@ main().catch(console.error);
         );
 });
 
+test("clips a scene by a plane and makes a mesh whose optional streams the run settles", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createMeshFromData, createSceneContext, registerScene, setClipPlane, startEngine } from "babylon-lite";
+interface Data { positions: Float32Array; normals: Float32Array; indices: Uint32Array; uvs?: Float32Array; colors?: Float32Array }
+function data(colored: boolean): Data {
+    const triangle: Data = {
+        positions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+        normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+        indices: new Uint32Array([0, 1, 2]),
+    };
+    if (colored) triangle.colors = new Float32Array([1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1]);
+    return triangle;
+}
+const PLANE: readonly [number, number, number, number] = [0.8, 0.4, 0, -0.45];
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    setClipPlane(scene, PLANE);
+    const made = data(Math.random() > 0.5);
+    addToScene(scene, createMeshFromData(engine, "tri", made.positions, made.normals, made.indices, made.uvs, undefined, undefined, made.colors));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "clip-runtime-streams.ts" },
+    );
+    assert.match(cpp, /bbl::set_scene_clip_plane\(\w+, bbl::Vec4\{static_cast<float>\(/);
+    assert.match(cpp, /bbl::ir::optional_typed_array<float>\([^;]*"colors"/);
+    assert.match(cpp, /\.runtime_attribute_features = true;/);
+    assert.ok(manifest.features.includes("renderer:clip-plane"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/clip-runtime-streams");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
 test("re-registers a scene after a topology change and reads its rebuild sentinel through a view alias", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createSceneContext, rebuildSceneRenderables, registerScene, removeFromScene, startEngine, unregisterScene } from "babylon-lite";
