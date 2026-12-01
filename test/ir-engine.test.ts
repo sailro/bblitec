@@ -922,6 +922,203 @@ main().catch(console.error);
         );
 });
 
+test("knows a module constant of uniform records an engine operation's options read, and writes typed uniform setters to their slots", () => {
+    const source = (write: string) => `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createBox, createShaderMaterial, registerScene, setShaderFloat, setShaderVector3,
+} from "babylon-lite";
+import type { ShaderUniformOption } from "babylon-lite";
+
+const VERTEX = \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);return out;}\`;
+const FRAGMENT = \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+@fragment fn mainFragment(input:VertexOutput)->@location(0) vec4<f32>{return vec4<f32>(uniforms.color * uniforms.depth, 1.0);}\`;
+const UNIFORMS: readonly ShaderUniformOption[] = [
+    { name: "depth", type: "f32" },
+    { name: "color", type: "vec3<f32>" },
+];
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createShaderMaterial({
+        name: "card",
+        vertexSource: VERTEX,
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: UNIFORMS,
+    });
+    ${write}
+    const box = createBox(engine);
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(
+        source(
+            'setShaderFloat(material, "depth", 0.6);\n    setShaderVector3(material, "color", [1, 0.25, 0.1]);',
+        ),
+        { fileName: "shader-uniform-constant.ts" },
+    );
+    // Both writes reach their slots, none the run-time lookup by name.
+    assert.doesNotMatch(cpp, /bbl::set_shader_uniform\(/);
+    // A setter's width is its own: a scalar setter on a three-lane uniform refuses.
+    assert.throws(
+        () =>
+            compileIrSource(source('setShaderFloat(material, "color", 1);'), {
+                fileName: "shader-uniform-width.ts",
+            }),
+        (error: unknown) => error instanceof CompileError,
+    );
+});
+
+test("knows shader options built by program functions, a callback and a settled conditional spread", () => {
+    const source = `import {
+    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
+    createBox, createShaderMaterial, registerScene,
+} from "babylon-lite";
+
+const CULL_BACK = true;
+const LANES = { tint: 2 } as const;
+const VERTEX = \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);return out;}\`;
+
+function stage(name: string, read: (lane: string) => string, base: number): string {
+    return \`fn \${name}() -> f32 { return \${read("lane")} * \${base}.0; }\`;
+}
+const FRAGMENT = \`struct VertexOutput{@builtin(position) position:vec4<f32>,};
+\${stage("tintScale", (lane) => \`f32(\${lane.length}) * 0.05\`, LANES.tint)}
+@fragment fn mainFragment(input:VertexOutput)->@location(0) vec4<f32>{return vec4<f32>(tintScale());}\`;
+
+function uniformsOf() {
+    return ["worldViewProjection"] as const;
+}
+
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    box.material = createShaderMaterial({
+        name: "built",
+        vertexSource: VERTEX,
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: uniformsOf(),
+        ...(CULL_BACK ? { backFaceCulling: true } : {}),
+    });
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { manifest } = compileIrSource(source, {
+        fileName: "built-shader-options.ts",
+    });
+    // The builder ran at generation, its callback with it.
+    assert.match(
+        JSON.stringify(manifest),
+        /fn tintScale\(\) -> f32 \{ return f32\(4\) \* 0\.05 \* 2\.0; \}/,
+    );
+});
+
+test("marks a material's UBO dirty unless a field holds an array the program may change", () => {
+    const source = (
+        color: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, createStandardMaterial, invalidateRenderBundles, markMaterialUboDirty, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createStandardMaterial();
+    const tint: [number, number, number] = [0.2, 0.4, 0.6];
+    material.emissiveColor = ${color};
+    const sphere = createSphere(engine);
+    sphere.material = material;
+    addToScene(scene, sphere);
+    await registerScene(scene);
+    await startEngine(engine);
+    tint[0] = 1;
+    markMaterialUboDirty(material);
+    invalidateRenderBundles(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("[0, 0, 0]"), {
+        fileName: "ubo-dirty.ts",
+    });
+    assert.ok(
+        cpp.includes("bbl::mark_material_ubo_dirty(") &&
+            cpp.includes("bbl::invalidate_render_bundles("),
+        cpp,
+    );
+    // The pin re-reads the held array there: refused, never stale.
+    assert.throws(
+        () =>
+            compileIrSource(source("tint"), { fileName: "ubo-dirty-held.ts" }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail.startsWith(
+                "markMaterialUboDirty where a material field",
+            ),
+    );
+});
+
+test("knows an element of a push-only array while every push gives the same value", () => {
+    const source = (
+        extra: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+function keep(list: unknown[]): number {
+    return list.length;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const materials = [];
+    materials.push(createPbrMaterial({ baseColorFactor: [0.5, 0.5, 0.5, 1] }));
+    ${extra}
+    for (let i = 0; i < canvas.width % 7; i++) {
+        const sphere = createSphere(engine);
+        sphere.material = materials[i % materials.length]!;
+        addToScene(scene, sphere);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source(""), { fileName: "pushed.ts" });
+    assert.ok(cpp.includes("bbl::set_mesh_material("), cpp);
+    // Any other use may change the array, and another push may give
+    // another value: the element is no longer known.
+    for (const extra of [
+        "materials[0] = createPbrMaterial({});",
+        "materials.splice(0, 1);",
+        "materials.unshift(createPbrMaterial({}));",
+        "const alias = materials; alias.length = 0;",
+        "keep(materials);",
+        "materials.push(createPbrMaterial({ alpha: 0.5 }));",
+    ])
+        assert.throws(
+            () => compileIrSource(source(extra), { fileName: "pushed.ts" }),
+            (error: unknown) =>
+                error instanceof CompileError &&
+                error.detail ===
+                    "A mesh material the engine reach does not know.",
+            extra,
+        );
+});
+
 test("names a shader material whose name generation does not know by its position", () => {
     const source = `import {
     addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
@@ -2201,6 +2398,135 @@ main().catch(console.error);
         "material:pbr-gamma-albedo",
     ] as const)
         assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("stores a processed area-light image as a rect area light's emission", () => {
+    const source = (stored: string) => `import { addToScene, createArcRotateCamera, createEngine, createRectAreaLight, createSceneContext, createStandardMaterial, enableRectAreaLights, loadTexture2D, processAreaLightTexture, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createRectAreaLight([0, 0, 0], 2, 2);
+    const texture = await loadTexture2D(engine, "https://example.com/panel.png", { srgb: false });
+    ${stored}
+    const material = createStandardMaterial();
+    setStandardEmissiveTexture(material, texture);
+    addToScene(scene, light);
+    enableRectAreaLights(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("light.emissionTexture = await processAreaLightTexture(engine, texture);"),
+        { fileName: "area-image.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::set_rect_area_light_emission\(.*bbl::process_area_light_texture\(/,
+    );
+    assert.match(cpp, /bbl::set_standard_emissive_file_texture\(/);
+    for (const feature of [
+        "light:rect-area-emission",
+        "material:standard-emissive-file-texture",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    // Held elsewhere, the image is no texture the native side keeps.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "const image = await processAreaLightTexture(engine, texture);\n    light.emissionTexture = image;",
+                ),
+                { fileName: "area-image.ts" },
+            ),
+        /A processed area-light image other than stored to a light's emissionTexture is not spelled yet/,
+    );
+});
+
+test("animates a mesh's property through a group its manager drives, seeking it", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createAnimationManager, createArcRotateCamera, createBox, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, goToFrame, registerScene, startAnimationManager, startEngine } from "babylon-lite";
+const FRAME_RATE = 30;
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    addToScene(scene, box);
+    const manager = createAnimationManager();
+    const slide = createPropertyAnimationClip("slide", [
+        { path: "position.x", frameRate: FRAME_RATE, keys: [{ frame: 0, value: 2 }, { frame: FRAME_RATE, value: -2 }] },
+    ]);
+    const group = createPropertyAnimationGroup(manager, box, slide, { fromFrame: 0, toFrame: FRAME_RATE, loop: true });
+    goToFrame(group, 15);
+    startAnimationManager(manager);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "property-animation.ts" },
+    );
+    assert.match(cpp, /bbl::create_property_animation_group\(.*bbl::create_property_animation_clip\("slide"/);
+    assert.match(cpp, /bbl::PropertyAnimationGroupOptions\{\(0(?:\.0)? \/ 30(?:\.0)?\)/);
+    assert.match(cpp, /bbl::go_to_frame\(/);
+    assert.match(cpp, /bbl::start_animation_manager\(/);
+    assert.ok(manifest.features.includes("animation:property"));
+    assert.ok(!manifest.features.includes("animation:gltf-groups"));
+});
+
+test("blends weighted property groups, seeks, pauses and cross-fades them", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createAnimationManager, createArcRotateCamera, createBox, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, crossFadeAnimationGroups, enablePropertyAnimationBlending, pauseAnimation, registerScene, setAnimationWeight, startAnimationManager, startEngine, updateAnimationManager } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine);
+    addToScene(scene, box);
+    const manager = createAnimationManager();
+    const rightSlide = createPropertyAnimationClip("right", [{ path: "position.x", keys: [{ frame: 0, value: 0 }, { frame: 60, value: 2 }] }]);
+    const leftSlide = createPropertyAnimationClip("left", [{ path: "position.x", keys: [{ frame: 0, value: 0 }, { frame: 60, value: -2 }] }]);
+    const right = createPropertyAnimationGroup(manager, box, rightSlide, { loop: true });
+    const left = createPropertyAnimationGroup(manager, box, leftSlide, { loop: true });
+    enablePropertyAnimationBlending(manager);
+    setAnimationWeight(right, 0.7);
+    setAnimationWeight(left, 0.3);
+    right.currentTime = 0.5;
+    pauseAnimation(left);
+    updateAnimationManager(manager, 0);
+    setTimeout(() => {
+        crossFadeAnimationGroups(manager, right, left, { durationMs: 500 });
+    }, 1000);
+    startAnimationManager(manager);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "property-blending.ts" },
+    );
+    assert.match(cpp, /bbl::enable_property_animation_blending\(/);
+    assert.match(cpp, /bbl::set_animation_weight\([^,]+, 0\.7\)/);
+    assert.match(cpp, /->current_time = 0\.5/);
+    assert.match(cpp, /bbl::pause_animation\([^,)]+\)/);
+    assert.match(cpp, /bbl::update_animation_manager\(/);
+    assert.match(
+        cpp,
+        /bbl::cross_fade_animation_groups\(.*from_property.*from_property.*500(?:\.0)?, 1\.0\)/,
+    );
+    for (const feature of [
+        "animation:property-blending",
+        "animation:weight-fades",
+        "animation:managed-groups",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    assert.ok(!manifest.features.includes("animation:gltf-groups"));
 });
 
 test("reads a camera's world matrix and its target's lanes", () => {

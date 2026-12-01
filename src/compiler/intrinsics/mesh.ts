@@ -2,6 +2,7 @@ import {
     BOX_OPTIONS,
     ENGINE_OPERATIONS,
     GROUND_HEIGHT_MAP_OPTIONS,
+    retainedMeshFromDataCpp,
     GROUND_OPTIONS,
     isSubtreeNodeKind,
     SPHERE_OPTIONS,
@@ -1448,7 +1449,14 @@ function compileCreateMeshFromData(
         ...(runtimeStreams ? { runtimeStreams: true as const } : {}),
     });
     context.reachFeature("mesh:from-data", call);
-    const factory = `bbl::create_retained_mesh_from_data(${engineCpp}, ${nameCpp}, ${positions}, ${normals}, ${indices}, ${optional.join(", ")})`;
+    const factory = retainedMeshFromDataCpp(
+        engineCpp,
+        nameCpp,
+        positions,
+        normals,
+        indices,
+        optional,
+    );
     return {
         kind: "mesh",
         sceneMeshIndex,
@@ -1910,11 +1918,12 @@ function compileInvalidateRenderBundles(
     context.expectArgumentCount(call, 1, 1);
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", argumentAt(call, 0));
-    context.reachFeature("mesh:render-bundle-invalidation", call);
-    context.reachFeature("renderer:scene", call);
+    const operation = ENGINE_OPERATIONS.invalidateRenderBundles;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp: `bbl::invalidate_render_bundles(${engine.cpp})`,
+        cpp: operation.spell(engine.cpp, [engine.cpp]),
     };
 }
 

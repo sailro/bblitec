@@ -199,6 +199,7 @@ export function engineStage(
     recordLocalInitializers(program);
     foldQueries(program);
     pruneSettledBranches(program);
+    flattenLiteralSpreads(program);
     splitShaderMaterialCases(program, checker);
     const generationOnly = nodeBlockLoaderFunctions(program);
     const realm = program.functions.some(
@@ -660,22 +661,28 @@ function recordLocalInitializers(program: IrProgram): void {
                         : [])
                         if (!argument.spread) {
                             unchanging(argument.value);
-                            const read = unview(argument.value);
-                            // An operation's argument, or an element of
-                            // an array literal it takes, which it reads.
-                            const locals =
-                                read.kind === "local"
+                            // An operation's argument, or an element or a
+                            // field of an array or object literal it takes,
+                            // at any depth, which it reads.
+                            const operandLocals = (
+                                value: IrExpression,
+                            ): IrLocal[] => {
+                                const read = unview(value);
+                                return read.kind === "local"
                                     ? [read.local]
                                     : read.kind === "array"
-                                      ? read.elements.flatMap((element) => {
-                                            const each = unview(element.value);
-                                            return !element.spread &&
-                                                each.kind === "local"
-                                                ? [each.local]
-                                                : [];
-                                        })
-                                      : [];
-                            for (const local of locals) {
+                                      ? read.elements.flatMap((element) =>
+                                            element.spread
+                                                ? []
+                                                : operandLocals(element.value),
+                                        )
+                                      : read.kind === "object"
+                                        ? read.fields.flatMap((field) =>
+                                              field ? operandLocals(field) : [],
+                                          )
+                                        : [];
+                            };
+                            for (const local of operandLocals(argument.value)) {
                                 count(literalReads, local);
                                 count(operandReads, local);
                             }
@@ -904,6 +911,11 @@ export function generationValue(
                 if (samples !== undefined) return samples;
             }
             const object = unview(expression.object);
+            // A known string's length.
+            if (expression.name === "length") {
+                const text = generationValue(object);
+                if (typeof text === "string") return text.length;
+            }
             // A member of a record a path holds a local at, at any depth.
             const onPath = pathMember(object);
             if (onPath) return recordMember(onPath.value, expression.name);
@@ -1084,6 +1096,70 @@ function recordMember(
         : UNKNOWN_AT_GENERATION;
 }
 
+/** The program functions whose return `returnedValue` is evaluating. */
+const evaluatingFunctions = new Set<IrFunction>();
+
+/**
+ * What a call of a program function returns where generation knows it: a
+ * synchronous function whose body is one `return`, each parameter at the
+ * value generation knows its argument at (its initializer's, or undefined,
+ * where the call passes none), or at the function an argument is
+ * (`callbackFunction`), which a call of the parameter then runs.
+ */
+function returnedValue(
+    fn: IrFunction,
+    args: readonly IrArgument[],
+    values: readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[],
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    const [only] = fn.body.statements;
+    if (
+        fn.async ||
+        fn.generator ||
+        fn.owner ||
+        fn.body.statements.length !== 1 ||
+        only?.kind !== "return" ||
+        !only.value ||
+        values.length > fn.parameters.length ||
+        evaluatingFunctions.has(fn)
+    )
+        return UNKNOWN_AT_GENERATION;
+    const bound = new Map<IrLocal, GenerationValue>();
+    const callbacks = new Map<IrLocal, IrExpression>();
+    for (const [index, parameter] of fn.parameters.entries()) {
+        const passed = args[index]?.value;
+        const callback = passed && callbackFunction(passed);
+        if (parameter.rest) return UNKNOWN_AT_GENERATION;
+        if (callback) {
+            callbacks.set(parameter.local, {
+                kind: "closure",
+                node: passed.node,
+                type: passed.type,
+                function: callback,
+            });
+            continue;
+        }
+        const value =
+            index < values.length
+                ? values[index]!
+                : parameter.initializer
+                  ? generationValue(parameter.initializer)
+                  : undefined;
+        if (value === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
+        bound.set(parameter.local, value);
+    }
+    const returned = only.value;
+    evaluatingFunctions.add(fn);
+    try {
+        return withPathValues(
+            bound,
+            () => generationValue(returned),
+            callbacks,
+        );
+    } finally {
+        evaluatingFunctions.delete(fn);
+    }
+}
+
 /**
  * A library call generation answers, as the entry compiler's browser
  * evaluation does: a known number's or string's method (`knownMethodCall`),
@@ -1104,6 +1180,8 @@ function generationCall(
             call.callee.name,
             values,
         );
+    const called = programCallee(call);
+    if (called) return returnedValue(called, call.arguments, values);
     if (call.callee.kind !== "intrinsic") return UNKNOWN_AT_GENERATION;
     const [first, second] = values;
     const method = /^(?:Number|String)\.prototype\.(\w+)$/.exec(
@@ -1438,6 +1516,80 @@ export function settledTest(
     return value === UNKNOWN_AT_GENERATION
         ? undefined
         : generationTruthy(value);
+}
+
+/**
+ * An object literal whose spreads are object literals (`{ a, ...{ b } }`,
+ * a conditional spread `pruneSettledBranches` settled): the plain object
+ * literal of its members in source order, where each key is set once and
+ * the keys are its layout's, in their order. Nothing reads the spread
+ * object itself, and its fields evaluate where they did.
+ */
+function flattenLiteralSpreads(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (expression.kind !== "object-members") return undefined;
+            const names: string[] = [];
+            const values: IrExpression[] = [];
+            for (const member of expression.members) {
+                if (member.kind === "field") {
+                    const field = expression.layout.fields[member.field];
+                    if (!field) return undefined;
+                    names.push(field.name);
+                    values.push(member.value);
+                    continue;
+                }
+                const spread =
+                    member.kind === "spread" ? unview(member.value) : undefined;
+                if (spread?.kind !== "object") return undefined;
+                spread.layout.fields.forEach((field, index) => {
+                    const value = spread.fields[index];
+                    if (value) {
+                        names.push(field.name);
+                        values.push(value);
+                    }
+                });
+            }
+            // The plain literal evaluates its fields in its layout's order:
+            // two members that order swaps evaluate as in source order where
+            // one of them is inert.
+            const layout = expression.layout.fields.map((field) =>
+                names.indexOf(field.name),
+            );
+            if (
+                names.length !== layout.length ||
+                new Set(names).size !== names.length ||
+                layout.some((at) => at < 0) ||
+                layout.some((at, index) =>
+                    layout
+                        .slice(index + 1)
+                        .some(
+                            (later) =>
+                                later < at &&
+                                !inert(values[at]!) &&
+                                !inert(values[later]!),
+                        ),
+                )
+            )
+                return undefined;
+            return {
+                kind: "object",
+                node: expression.node,
+                type: expression.type,
+                layout: expression.layout,
+                fields: layout.map((at) => values[at]!),
+            };
+        });
+}
+
+/** Whether a value is constants and literals of them alone: its evaluation reads and writes nothing. */
+function inert(value: IrExpression): boolean {
+    let inert = true;
+    walker((each) => {
+        if (!["constant", "view", "array", "object"].includes(each.kind))
+            inert = false;
+    }).expression(value);
+    return inert;
 }
 
 /**
@@ -2841,7 +2993,8 @@ export function programCallee(call: IrExpression): IrFunction | undefined {
 
 /**
  * The program function a callback argument is: a function literal, or a
- * local declared once with one (a named function, `const tick = () => {}`).
+ * local declared once with one (a named function, `const tick = () => {}`)
+ * or a path holds at one (`returnedValue`'s callback parameter).
  */
 export function callbackFunction(
     expression: IrExpression,
@@ -2849,7 +3002,9 @@ export function callbackFunction(
     const value = unview(expression);
     if (value.kind === "closure") return value.function;
     const initializer =
-        value.kind === "local" ? localInitializers.get(value.local) : undefined;
+        value.kind === "local"
+            ? (literalBound(value.local) ?? localInitializers.get(value.local))
+            : undefined;
     const closure = initializer && unview(initializer);
     return closure?.kind === "closure" ? closure.function : undefined;
 }

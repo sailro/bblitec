@@ -954,16 +954,16 @@ function compileLoadSPZ(
     context.expectKind(scene, "scene", argumentAt(call, 0));
     const source = context.compileStringLiteral(argumentAt(call, 1));
     const asset = context.assetRegistry.registerAsset(source, container.kind);
-    context.reachFeature("loader:splat", call);
     // The entry point's own feature, reached at the call the way
     // `loader:splat-bake` is: it selects the emitted entry point
     // below, so the call and the definition it names have one gate
     // rather than two that could disagree.
-    context.reachFeature(container.feature, call);
-    context.reachFeature("renderer:scene", call);
+    const operation = ENGINE_OPERATIONS[importedName];
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "splat-mesh",
-        cpp: `bbl::${container.entryPoint}(${scene.cpp}, ${assetPathCpp(asset.output)})`,
+        cpp: operation.spell("", [scene.cpp, assetPathCpp(asset.output)]),
         engineCpp: context.requireEngine(scene, argumentAt(call, 0)),
         asset,
     };

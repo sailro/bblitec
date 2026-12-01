@@ -3,9 +3,13 @@ import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { argumentAt } from "../syntax.js";
 import {
-    ANIMATION_GROUP_NATIVES,
+    animationFadeTargetCpp,
+    animationMaskInclude,
+    crossFadeAnimationGroupsCpp,
+    ENGINE_OPERATIONS,
     gltfGoToFrameCpp,
     gltfGroupOperationCpp,
+    PROPERTY_GROUP_OPERATIONS,
 } from "../../engine-operations.js";
 import {
     pinnedEnumMemberName,
@@ -57,24 +61,19 @@ function maskModeInclude(
     context: AnimationIntrinsicContext,
     expression: ts.Expression,
 ): boolean {
-    const member = pinnedEnumMemberName(
-        context,
-        context.resolveStaticExpression(expression),
-        "AnimationGroupMaskMode",
+    return animationMaskInclude(
+        pinnedEnumMemberName(
+            context,
+            context.resolveStaticExpression(expression),
+            "AnimationGroupMaskMode",
+        ),
+        (message) => context.fail(expression, message),
     );
-    if (member !== "Include" && member !== "Exclude") {
-        context.fail(
-            expression,
-            `AnimationGroupMaskMode.${member} is not a pinned mask mode; ` +
-                "the pin declares Include and Exclude alone.",
-        );
-    }
-    return member === "Include";
 }
 
 /**
- * The two group factories produce different native things — a loader
- * handle and the shared record a property clip is bound into — and every
+ * The two group factories produce different native things - a loader
+ * handle and the shared record a property clip is bound into - and every
  * group operation lowered by name serves the loader handle, so each states
  * that rather than emitting a call whose argument would not compile. A
  * property animation group is driven by its manager instead.
@@ -119,12 +118,14 @@ export function compileAnimationIntrinsic(
     switch (importedName) {
         case "createAnimationManager": {
             context.expectArgumentCount(call, 0, 1);
-            context.reachFeature("animation:property", call);
+            for (const feature of ENGINE_OPERATIONS.createAnimationManager
+                .features)
+                context.reachFeature(feature, call);
             const optionsExpression = call.arguments[0];
             if (!optionsExpression) {
                 return {
                     kind: "animation-manager",
-                    cpp: "bbl::create_animation_manager()",
+                    cpp: ENGINE_OPERATIONS.createAnimationManager.spell("", []),
                 };
             }
             const options = context.expectObjectLiteral(optionsExpression);
@@ -211,13 +212,15 @@ export function compileAnimationIntrinsic(
                     "updateAnimationManager needs a manager created with an engine.",
                 );
             }
-            context.reachFeature("animation:managed-groups", call);
+            const operation = ENGINE_OPERATIONS.updateAnimationManager;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::update_animation_manager(` +
-                    `${manager.cpp}, ${manager.engineCpp}, ` +
-                    `${context.compileNumber(argumentAt(call, 1), "double")})`,
+                cpp: operation.spell(manager.engineCpp, [
+                    manager.cpp,
+                    context.compileNumber(argumentAt(call, 1), "double"),
+                ]),
             };
         }
 
@@ -368,18 +371,20 @@ export function compileAnimationIntrinsic(
                 context.reachFeature("animation:gltf-groups", call);
             }
             const fadeTarget = (group: Value): string =>
-                group.animationGroupSource === "property"
-                    ? `bbl::AnimationWeightFadeTarget::from_property(${group.cpp})`
-                    : `bbl::AnimationWeightFadeTarget::from_gltf(${group.cpp})`;
+                animationFadeTargetCpp(
+                    group.cpp,
+                    group.animationGroupSource === "property",
+                );
             return {
                 kind: "void",
-                cpp:
-                    `bbl::cross_fade_animation_groups(` +
-                    `${manager.cpp}, ${engine}, ` +
-                    `${fadeTarget(fromGroup)}, ` +
-                    `${fadeTarget(toGroup)}, ` +
-                    `${context.compileNumber(duration, "double")}, ` +
-                    `${toWeight ? context.compileNumber(toWeight, "double") : "1.0"})`,
+                cpp: crossFadeAnimationGroupsCpp(
+                    manager.cpp,
+                    engine,
+                    fadeTarget(fromGroup),
+                    fadeTarget(toGroup),
+                    context.compileNumber(duration, "double"),
+                    toWeight && context.compileNumber(toWeight, "double"),
+                ),
             };
         }
 
@@ -393,27 +398,19 @@ export function compileAnimationIntrinsic(
             const group = context.compileValue(argumentAt(call, 0));
             context.expectKind(group, "animation-group", argumentAt(call, 0));
             const weight = context.compileNumber(argumentAt(call, 1), "double");
-            if (group.animationGroupSource === "property") {
-                context.reachFeature("animation:property-blending", call);
-                return {
-                    kind: "void",
-                    cpp:
-                        `bbl::set_animation_weight(` +
-                        `${group.cpp}, ${weight})`,
-                };
-            }
-            // A glTF group's weight is engine state the weighted
-            // skeleton mixer reads, so it lands on the group record
-            // rather than on a manager-owned clip.
-            context.reachFeature("animation:gltf-groups", call);
+            const engine = context.requireEngine(group, argumentAt(call, 0));
+            // A glTF group's weight is engine state the weighted skeleton
+            // mixer reads, so it lands on the group record rather than on
+            // a manager-owned clip.
+            const operation =
+                group.animationGroupSource === "property"
+                    ? PROPERTY_GROUP_OPERATIONS.setAnimationWeight!
+                    : ENGINE_OPERATIONS.setAnimationWeight;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::set_animation_weight(` +
-                    `${context.requireEngine(
-                        group,
-                        argumentAt(call, 0),
-                    )}, ${group.cpp}, ${weight})`,
+                cpp: operation.spell(engine, [group.cpp, weight]),
             };
         }
 
@@ -421,7 +418,7 @@ export function compileAnimationIntrinsic(
             // src/animation/weighted-gltf-mixer.ts: the group gains its
             // additive reference (`group._additive = { referenceTime }`)
             // and, when a manager already owns it, blending is enabled on
-            // that owner — both emitted at the call site. The options
+            // that owner - both emitted at the call site. The options
             // resolve at generation exactly where the pin resolves them:
             // the mutual exclusion and the finite/non-negative reference
             // refuse here as the pin throws, and the frame-to-time
@@ -440,7 +437,7 @@ export function compileAnimationIntrinsic(
             context.reachFeature("animation:gltf-groups", call);
             context.reachFeature("animation:gltf-additive", call);
             // The pin's setter reaches the mixer module and, through the
-            // owner, the manager machinery — reaching the intrinsic
+            // owner, the manager machinery - reaching the intrinsic
             // composes both, the way `enableAnimationBlending` does.
             context.reachFeature("animation:gltf-blending", call);
             context.reachFeature("animation:managed-groups", call);
@@ -474,7 +471,7 @@ export function compileAnimationIntrinsic(
             if (frameExpression && timeExpression) {
                 context.fail(
                     options,
-                    "Additive animation reference must use either referenceFrame or referenceTime, not both — the pinned setter throws on the pair.",
+                    "Additive animation reference must use either referenceFrame or referenceTime, not both - the pinned setter throws on the pair.",
                 );
             }
             const selected = timeExpression ?? frameExpression;
@@ -550,12 +547,12 @@ export function compileAnimationIntrinsic(
                 "animation-manager",
                 argumentAt(call, 0),
             );
-            context.reachFeature("animation:property-blending", call);
+            const operation = ENGINE_OPERATIONS.enablePropertyAnimationBlending;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::enable_property_animation_blending(` +
-                    `${manager.cpp})`,
+                cpp: operation.spell("", [manager.cpp]),
             };
         }
 
@@ -615,12 +612,14 @@ export function compileAnimationIntrinsic(
                 ? context.requireEngine(manager, call)
                 : context.requirePresentationHost(call);
             associateManagerEngine(context, manager, engine, call);
-            context.reachFeature("animation:property", call);
+            for (const feature of ENGINE_OPERATIONS.startAnimationManager
+                .features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::start_animation_manager(` +
-                    `${manager.cpp}, ${engine})`,
+                cpp: ENGINE_OPERATIONS.startAnimationManager.spell(engine, [
+                    manager.cpp,
+                ]),
             };
         }
 
@@ -649,10 +648,12 @@ export function compileAnimationIntrinsic(
             // Property groups remain manager-owned and sampled; these
             // operations update their public playback state in place.
             if (group.animationGroupSource === "property") {
-                context.reachFeature("animation:property", call);
+                const operation = PROPERTY_GROUP_OPERATIONS[importedName]!;
+                for (const feature of operation.features)
+                    context.reachFeature(feature, call);
                 return {
                     kind: "void",
-                    cpp: `bbl::${ANIMATION_GROUP_NATIVES[importedName]}(${group.cpp})`,
+                    cpp: operation.spell("", [group.cpp]),
                 };
             }
             requireGltfGroupSource(
@@ -714,10 +715,10 @@ export function compileAnimationIntrinsic(
             }
             return {
                 kind: "void",
-                cpp:
-                    `bbl::go_to_frame(${group.cpp}, ` +
-                    `${context.requireEngine(group, call)}, ` +
-                    `${frame})`,
+                cpp: PROPERTY_GROUP_OPERATIONS.goToFrame!.spell(
+                    context.requireEngine(group, call),
+                    [group.cpp, frame],
+                ),
             };
         }
 
