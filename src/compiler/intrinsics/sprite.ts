@@ -29,6 +29,12 @@ import {
     spriteRendererOptionsCpp,
     type Sprite2DLayerSpelling,
     type Sprite2DPropsSpelling,
+    SPRITE_CUSTOM_SHADER_FAMILIES,
+    spriteCustomShaderProgram,
+    spriteCustomShaderFields,
+    spriteCustomShaderOptionRefusal,
+    spriteCustomShaderRefusals,
+    type SpriteCustomShaderFactory,
 } from "../../engine-operations.js";
 import { retainedOptions, emitPresentOption } from "./retained-options.js";
 import {
@@ -209,18 +215,16 @@ export function blendDescriptorFeature(named: {
 function extraTextureOption(
     context: SpriteIntrinsicContext,
     options: Value | undefined,
-    label: string,
+    factory: SpriteCustomShaderFactory,
     node: ts.Node,
 ): { name: string; cpp: string }[] {
     const named = property(options, "extraTextures");
     if (!named) {
         return [];
     }
+    const refusals = spriteCustomShaderRefusals(factory);
     if (named.kind !== "tuple" || !named.tupleElements) {
-        context.fail(
-            node,
-            `${label}: 'extraTextures' must be written as an array literal.`,
-        );
+        context.fail(node, refusals.extraTextures);
     }
     return named.tupleElements.map((entry) => {
         const name = entry.recordProperties?.["name"];
@@ -230,10 +234,7 @@ function extraTextureOption(
             name?.staticString === undefined ||
             texture?.kind !== "texture"
         ) {
-            context.fail(
-                node,
-                `${label}: each extra texture needs a literal 'name' and a texture.`,
-            );
+            context.fail(node, refusals.extraTexture);
         }
         return { name: name.staticString, cpp: texture.cpp };
     });
@@ -259,17 +260,10 @@ function customShaderOption(
     const named = property(options, "customShader");
     if (!named) {
         context.sceneManifest.recordPlainSpriteProgram(family);
-        return { program: "0u", textures: "{}", textureNames: "{}" };
+        return spriteCustomShaderFields(undefined);
     }
     if (named.kind !== `${family}-custom-shader`) {
-        context.fail(
-            node,
-            `customShader must be a ${
-                family === "sprite"
-                    ? "createSprite2DCustomShader"
-                    : "createBillboardCustomShader"
-            } descriptor.`,
-        );
+        context.fail(node, spriteCustomShaderOptionRefusal(family));
     }
     // The descriptor's extra textures travel with the flag: they are what
     // the layer or system binds after its atlas, in the order the WGSL
@@ -2151,13 +2145,7 @@ function compileCreateSprite2DCustomShader(
     if (fragment?.kind !== "string" || fragment.staticString === undefined) {
         context.fail(
             call.arguments[0] ?? call,
-            `${importedName}: 'fragment' must be a WGSL string literal.`,
-        );
-    }
-    if (fragment.staticString.trim().length === 0) {
-        context.fail(
-            call.arguments[0] ?? call,
-            `${importedName}: 'fragment' must be a non-empty WGSL string.`,
+            spriteCustomShaderRefusals(importedName).fragment,
         );
     }
     // Each extra texture adds the binding pair the pin emits ahead
@@ -2170,49 +2158,27 @@ function compileCreateSprite2DCustomShader(
         importedName,
         call.arguments[0] ?? call,
     );
-    const family =
-        importedName === "createSprite2DCustomShader" ? "sprite" : "billboard";
+    const family = SPRITE_CUSTOM_SHADER_FAMILIES[importedName];
     const extraNames = extras.map(({ name }) => name);
-    const familyShaders = context.sceneManifest
-        .spriteCustomShaders()
-        .filter((entry) => entry.family === family);
-    const existingIndex = familyShaders.findIndex(
-        (entry) =>
-            entry.fragment === fragment.staticString &&
-            entry.extraTextures.join("\0") === extraNames.join("\0"),
+    const program = spriteCustomShaderProgram(
+        context.sceneManifest,
+        importedName,
+        fragment.staticString,
+        extraNames,
+        (message) =>
+            context.fail(
+                message ===
+                    spriteCustomShaderRefusals(importedName).emptyFragment
+                    ? (call.arguments[0] ?? call)
+                    : call,
+                message,
+            ),
     );
-    if (
-        family === "billboard" &&
-        familyShaders.length > 0 &&
-        existingIndex < 0
-    ) {
-        context.fail(
-            call,
-            "A second distinct billboard custom shader is not lowered.",
-        );
-    }
-    // Building a descriptor is the pin's own opt-in trigger: the
-    // factory is what registers the fx hook the always-loaded path
-    // reaches the feature through, so reaching it here is what
-    // composes the program and binds the fx block.
-    context.reachFeature(
-        family === "sprite"
-            ? "sprite:custom-shader"
-            : "sprite:billboard-custom-shader",
-        call,
-    );
-    if (existingIndex < 0) {
-        context.sceneManifest.recordSpriteCustomShader({
-            family,
-            fragment: fragment.staticString,
-            extraTextures: extraNames,
-        });
-    }
+    context.reachFeature(program.feature, call);
     return {
         kind: `${family}-custom-shader`,
         cpp: "",
-        spriteCustomShaderIndex:
-            existingIndex >= 0 ? existingIndex + 1 : familyShaders.length + 1,
+        spriteCustomShaderIndex: program.index,
         spriteCustomTextures: extras.map(({ cpp }) => cpp),
         spriteCustomTextureNames: extraNames,
     };
@@ -2235,11 +2201,7 @@ function compileSetSprite2DShaderParams(
     const engineCpp = context.engineFor(target, call);
     context.emit({
         kind: "expression",
-        code: `bbl::${
-            sprite
-                ? "set_sprite_2d_shader_params"
-                : "set_billboard_shader_params"
-        }(${engineCpp}, ${target.cpp}, ${params});`,
+        code: `${ENGINE_OPERATIONS[importedName].spell(engineCpp, [target.cpp, params])};`,
     });
     return { kind: "void", cpp: "" };
 }

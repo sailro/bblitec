@@ -1087,12 +1087,27 @@ function spriteRendererOptionsFromBag(options: SpelledField): string {
             "createSpriteRenderer's layers are spelled from an array literal only.",
         );
     const clearValue = options.field?.("clearValue");
+    // An object literal's channels, each absent one the pin's default; any
+    // other colour's four channels read off it at run time, which the
+    // engine reach requires generation to know all of.
+    const channels = ["r", "g", "b", "a"] as const;
+    const read =
+        clearValue && !clearValue.field
+            ? (clearValue.numberFields?.(channels) ??
+              clearValue.fail(
+                  "createSpriteRenderer's clearValue is an object literal or a record of its four channels here.",
+              ))
+            : undefined;
     return spriteRendererOptionsCpp(
         `{${layers.map((layer) => layer.cpp).join(", ")}}`,
         options.field?.("clear")?.cpp ?? "true",
         {
             color: clearValue
-                ? spriteClearColorCpp((name) => clearValue.field?.(name)?.cpp)
+                ? spriteClearColorCpp((name) =>
+                      read
+                          ? read[channels.indexOf(name)]
+                          : clearValue.field?.(name)?.cpp,
+                  )
                 : SPRITE_CLEAR_COLOR_DEFAULT,
             reader: "{}",
         },
@@ -3690,6 +3705,69 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::register_sprite_renderer(${engine}, ${renderer})`,
         synchronous: true,
     },
+    /**
+     * A custom-shader descriptor (`spriteCustomShaderProgram`), the native
+     * value the engine reach prepares (`spriteCustomShaderCpp`).
+     */
+    createSprite2DCustomShader: {
+        features: [],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "sprite-custom-shader",
+        synchronous: true,
+    },
+    createBillboardCustomShader: {
+        features: [],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "billboard-custom-shader",
+        synchronous: true,
+    },
+    /**
+     * src/material/pbr/fragments/bent-normal-fragment.ts: the global opt-in
+     * installing the bent-normal hooks on the IBL extension, which
+     * generation installs before it composes; a material composes the arm
+     * from its `bentNormalTexture`. Nothing runs (`BENT_NORMALS_ORDER_REFUSAL`).
+     */
+    enableBentNormals: {
+        features: ["material:pbr", "material:bent-normal"],
+        parameters: [],
+        required: 0,
+        spell: () => "",
+        synchronous: true,
+    },
+    /**
+     * A Standard material's lightmap: a loaded file texture, or null to clear
+     * it (`bbl::FileTexture{}`), bound ahead of registration
+     * (`STANDARD_LIGHTMAP_REFUSALS`).
+     */
+    setStandardLightmapTexture: {
+        features: ["material:standard-lightmap"],
+        parameters: [handle("material"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [material, texture]) =>
+            `bbl::set_standard_lightmap_texture(${engine}, ${material}, ${texture})`,
+        synchronous: true,
+    },
+    /** The `params` vec4 a custom shader reads, as a `bbl::Vec4` (prepared by the engine reach). */
+    setSprite2DShaderParams: {
+        features: [],
+        parameters: [handle("sprite-layer"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [layer, params]) =>
+            `bbl::set_sprite_2d_shader_params(${engine}, ${layer}, ${params})`,
+        synchronous: true,
+    },
+    setBillboardShaderParams: {
+        features: [],
+        parameters: [handle("billboard-system"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [system, params]) =>
+            `bbl::set_billboard_shader_params(${engine}, ${system}, ${params})`,
+        synchronous: true,
+    },
     /** Its options, known at generation, as `billboardSystemCreationCpp` spells them. */
     createFacingBillboardSystem: {
         features: ["sprite:billboard"],
@@ -4326,6 +4404,126 @@ export function scenePbrMaterialIndexOf(
 /** `setPbrUnlit`'s tint is written into the material UBO its fragment reads. */
 export const PBR_UNLIT_TINT_REFUSAL =
     "setPbrUnlit's tint must be a static linear RGB colour: it is written into the material UBO the fragment reads.";
+
+/** The pin reads the bent-normal hooks when a material is first built. */
+export const BENT_NORMALS_ORDER_REFUSAL =
+    "enableBentNormals is lowered as an unconditional call before " +
+    "scene registration: a material built before it composes " +
+    "without the bent-normal arm.";
+
+/** `setStandardLightmapTexture`'s refusals: its run order and its texture. */
+export const STANDARD_LIGHTMAP_REFUSALS = {
+    order: "Standard lightmap texture binding requires setup before scene registration.",
+    texture: "Standard lightmaps require a loaded file texture or null.",
+} as const;
+
+/**
+ * A custom-shader descriptor factory's family: a Sprite2D layer's or a
+ * billboard system's. A 2D descriptor names a fragment written against a
+ * varying struct carrying `uv` and `tint` alone, which a billboard stage
+ * would compile against a different contract behind the same names.
+ */
+export const SPRITE_CUSTOM_SHADER_FAMILIES = {
+    createSprite2DCustomShader: "sprite",
+    createBillboardCustomShader: "billboard",
+} as const;
+
+export type SpriteCustomShaderFactory =
+    keyof typeof SPRITE_CUSTOM_SHADER_FAMILIES;
+
+/** The refusals of a descriptor's options a factory does not reach. */
+export const spriteCustomShaderRefusals = (
+    factory: SpriteCustomShaderFactory,
+) => ({
+    fragment: `${factory}: 'fragment' must be a WGSL string literal.`,
+    emptyFragment: `${factory}: 'fragment' must be a non-empty WGSL string.`,
+    extraTextures: `${factory}: 'extraTextures' must be written as an array literal.`,
+    extraTexture: `${factory}: each extra texture needs a literal 'name' and a texture.`,
+});
+
+/**
+ * A custom-shader descriptor's program (src/sprite: the pin takes the
+ * fragment as an opaque string it splices into its own composer): its
+ * one-based index among its family's distinct (fragment, extra texture
+ * names) programs, recorded where new, and the feature building it
+ * reaches (the factory registers the fx hook). A second distinct billboard
+ * program refuses.
+ */
+export function spriteCustomShaderProgram(
+    manifest: Pick<
+        SceneManifestRecorder,
+        "spriteCustomShaders" | "recordSpriteCustomShader"
+    >,
+    factory: SpriteCustomShaderFactory,
+    fragment: string,
+    extraTextureNames: readonly string[],
+    fail: (message: string) => never,
+): { readonly index: number; readonly feature: Feature } {
+    if (fragment.trim().length === 0)
+        fail(spriteCustomShaderRefusals(factory).emptyFragment);
+    const family = SPRITE_CUSTOM_SHADER_FAMILIES[factory];
+    const shaders = manifest
+        .spriteCustomShaders()
+        .filter((entry) => entry.family === family);
+    const existing = shaders.findIndex(
+        (entry) =>
+            entry.fragment === fragment &&
+            entry.extraTextures.join("\0") === extraTextureNames.join("\0"),
+    );
+    if (family === "billboard" && shaders.length > 0 && existing < 0)
+        fail("A second distinct billboard custom shader is not lowered.");
+    if (existing < 0)
+        manifest.recordSpriteCustomShader({
+            family,
+            fragment,
+            extraTextures: [...extraTextureNames],
+        });
+    return {
+        index: existing >= 0 ? existing + 1 : shaders.length + 1,
+        feature:
+            family === "sprite"
+                ? "sprite:custom-shader"
+                : "sprite:billboard-custom-shader",
+    };
+}
+
+/** A layer's or a system's `customShader` that is not a descriptor of its family. */
+export function spriteCustomShaderOptionRefusal(
+    family: "sprite" | "billboard",
+): string {
+    return `customShader must be a ${
+        family === "sprite"
+            ? "createSprite2DCustomShader"
+            : "createBillboardCustomShader"
+    } descriptor.`;
+}
+
+/**
+ * A layer's or a system's custom-shader fields read off a descriptor value
+ * (`bbl::SpriteCustomShader`), or the plain program's where it has none.
+ */
+export function spriteCustomShaderFields(descriptor: string | undefined): {
+    readonly program: string;
+    readonly textures: string;
+    readonly textureNames: string;
+} {
+    return descriptor === undefined
+        ? { program: "0u", textures: "{}", textureNames: "{}" }
+        : {
+              program: `${descriptor}.program`,
+              textures: `${descriptor}.textures`,
+              textureNames: `${descriptor}.texture_names`,
+          };
+}
+
+/** A descriptor as its native value (`bbl::SpriteCustomShader`). */
+export function spriteCustomShaderCpp(
+    index: number,
+    textures: readonly string[],
+    names: readonly string[],
+): string {
+    return `bbl::SpriteCustomShader{${index}u, {${textures.join(", ")}}, {${names.map(stringLiteral).join(", ")}}}`;
+}
 
 /**
  * The uniform setters, each over the lane counts the uniform it names may

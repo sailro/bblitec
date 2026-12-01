@@ -62,6 +62,19 @@ struct SpriteAtlasPackOptions {
 };
 
 /**
+ * A `createSprite2DCustomShader` or `createBillboardCustomShader` descriptor
+ * as a program value: the composed program a layer or a system draws with
+ * (its one-based index in its family), and the extra textures it binds after
+ * the atlas, each with the WGSL name its fragment samples it through. A
+ * layer's or a system's options copy these three.
+ */
+struct SpriteCustomShader {
+    std::uint32_t program = 0;
+    std::vector<PixelsTexture> textures;
+    std::vector<std::string> texture_names;
+};
+
+/**
  * `createSprite2DLayer`'s options. The intrinsic and the node-particle
  * Sprite2D bridge both state every member, an unnamed option as the
  * factory's own default read from the pin, so the members carry no

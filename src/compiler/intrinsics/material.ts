@@ -11,6 +11,8 @@ import {
     alphaToCoverageTarget,
     PBR_ALPHA_CUTOFF_ORDER_REFUSAL,
     PBR_UNLIT_TINT_REFUSAL,
+    STANDARD_LIGHTMAP_REFUSALS,
+    BENT_NORMALS_ORDER_REFUSAL,
     recordPbrAlphaCutoff,
     SHADER_UNIFORM_WRITE_LANES,
     scenePbrMaterialIndexOf,
@@ -977,10 +979,7 @@ function compileSetStandardLightmapTexture(
         context.hasRegisteredScene() ||
         context.engineLifecycle.engineHasStarted()
     )
-        context.fail(
-            call,
-            "Standard lightmap texture binding requires setup before scene registration.",
-        );
+        context.fail(call, STANDARD_LIGHTMAP_REFUSALS.order);
     const material = context.compileValue(argumentAt(call, 0));
     context.expectKind(material, "material", argumentAt(call, 0));
     const texture = context.compileValue(argumentAt(call, 1));
@@ -990,15 +989,20 @@ function compileSetStandardLightmapTexture(
         if (!texture.textureFile)
             context.fail(
                 argumentAt(call, 1),
-                "Standard lightmaps require a loaded file texture or null.",
+                STANDARD_LIGHTMAP_REFUSALS.texture,
             );
         context.expectSameEngine(material, texture, call);
         context.boundPixelsTextures.add(texture.cpp);
     }
-    context.reachFeature("material:standard-lightmap", call);
+    const operation = ENGINE_OPERATIONS.setStandardLightmapTexture;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp: `bbl::set_standard_lightmap_texture(${context.requireEngine(material, call)}, ${material.cpp}, ${empty ? "bbl::FileTexture{}" : texture.cpp})`,
+        cpp: operation.spell(context.requireEngine(material, call), [
+            material.cpp,
+            empty ? "bbl::FileTexture{}" : texture.cpp,
+        ]),
     };
 }
 
@@ -1998,14 +2002,9 @@ function compileEnableBentNormals(
         context.hasRegisteredScene() ||
         context.isRuntimeResourceConstruction()
     )
-        context.fail(
-            call,
-            "enableBentNormals is lowered as an unconditional call before " +
-                "scene registration: a material built before it composes " +
-                "without the bent-normal arm.",
-        );
-    context.reachFeature("material:pbr", call);
-    context.reachFeature("material:bent-normal", call);
+        context.fail(call, BENT_NORMALS_ORDER_REFUSAL);
+    for (const feature of ENGINE_OPERATIONS.enableBentNormals.features)
+        context.reachFeature(feature, call);
     return { kind: "void", cpp: "" };
 }
 
