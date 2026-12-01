@@ -262,12 +262,18 @@ import {
     type ExecutedResult,
     type ExecutedTarget,
 } from "./compiler/executed-application-function.js";
-import { liftWgslNumberHoles, type ShaderStage } from "./shader-ir.js";
+import type { ShaderStage } from "./shader-ir.js";
+import {
+    liftShaderSourceHoles,
+    runShaderSourceBuilder,
+    shaderSourceUniformName,
+    type ShaderSourceHole,
+    type ShaderSourceRun,
+    type UnreadLanes,
+} from "./compiler/shader-source-builder.js";
 import {
     foldNumberFormat,
     numberConstantValue,
-    numberFormatOf,
-    type NumberFormat,
 } from "./compiler/number-intrinsics.js";
 import { DataLowerer } from "./compiler/data-lowering.js";
 import { isUiElementHandleType } from "./compiler/data-types/dom-handles.js";
@@ -336,12 +342,10 @@ import {
     typeMayHoldKey,
     libraryName,
     computedEnumMember,
-    isLibraryNumberFormatter,
     calledDeclaration,
     calledFunction,
     namedMember,
     libraryStaticMember,
-    nullishComparison,
     isLibraryStatic,
     missingPinnedExport,
 } from "./compiler/symbols.js";
@@ -1063,60 +1067,9 @@ function losslessGenerationNumber(value: ExecutedArgument): boolean {
     );
 }
 
-/**
- * A run-time number a shader stage's text spells (`compileShaderSource`):
- * the builder call, the formatter call of its body that spells the number,
- * and the argument lane the formatter reads.
- */
-interface ShaderSourceHole {
-    readonly call: ts.CallExpression;
-    readonly formatter: ts.CallExpression;
-    readonly parameter: number;
-    readonly lane: readonly string[];
-    readonly format: NumberFormat;
-    readonly digits: number | undefined;
-}
-
-/**
- * The argument lanes of a builder call generation does not know the
- * numbers of, by argument index: key paths into each argument.
- */
-type UnreadLanes = ReadonlyMap<number, ReadonlyArray<readonly string[]>>;
-
-/**
- * One fold of a shader stage's text (`compileShaderSource`): which run, the
- * holes found so far, and whether a builder ran over an argument with holes.
- */
-interface ShaderSourceRun {
-    run: 0 | 1;
-    readonly holes: ShaderSourceHole[];
-    admitted: boolean;
-    /** The call whose known numbers are holes too. */
-    readonly every?: ts.CallExpression;
-}
-
 /** A list item spelled in the bindings that read it. */
 function unboundListItem(node: ts.Expression): StaticListItem {
     return { node, within: (read) => read() };
-}
-
-/**
- * What each run spells a hole's number as before formatting it: distinct
- * per hole and per run, as the two spellings locate holes by.
- */
-const SHADER_SOURCE_REPRESENTATIVES = [1.2109375, 3804.6875] as const;
-
-/** The literal run `run` spells the hole at `index` with. */
-function shaderSourceSpelling(
-    hole: ShaderSourceHole,
-    index: number,
-    run: 0 | 1,
-): string {
-    return foldNumberFormat(
-        hole.format,
-        SHADER_SOURCE_REPRESENTATIVES[run] * 10 ** index,
-        hole.digits,
-    )!;
 }
 
 class Compiler implements LoweringServices {
@@ -5698,36 +5651,13 @@ class Compiler implements LoweringServices {
         } finally {
             this.shaderSourceHoles = enclosing;
         }
-        const name = (hole: number): string =>
-            `bblDynamic${stage === "vertex" ? "Vertex" : "Fragment"}${hole}`;
-        let lifted: ReturnType<typeof liftWgslNumberHoles>;
-        try {
-            lifted = liftWgslNumberHoles(
-                [spelled[0]!, spelled[1]!],
-                holes.map((hole, index) => [
-                    shaderSourceSpelling(hole, index, 0),
-                    shaderSourceSpelling(hole, index, 1),
-                ]),
-                (hole) => `shaderUniforms.${name(hole)}`,
-            );
-        } catch (error) {
-            if (error instanceof CompileError || !(error instanceof Error))
-                throw error;
-            this.fail(
-                expression,
-                `A ${stage} shader source is not WGSL the compiler reads: ${error.message}`,
-            );
-        }
-        if ("refusal" in lifted) {
-            const hole =
-                lifted.hole === undefined ? undefined : holes[lifted.hole];
-            this.fail(
-                hole?.formatter ?? expression,
-                hole
-                    ? `A ${stage} shader source spells the run-time number '${hole.formatter.getText()}' in ${lifted.refusal}; a material uniform takes its place only where WGSL reads an f32 value in a function body, or as a module-scope 'const NAME: f32 = <number>;'.`
-                    : `A ${stage} shader source ${lifted.refusal}.`,
-            );
-        }
+        const lifted = liftShaderSourceHoles(
+            this,
+            expression,
+            stage,
+            [spelled[0]!, spelled[1]!],
+            holes,
+        );
         // Each argument is read once, however many of its numbers the text spells.
         const values = new Map<ts.Expression, Value>();
         return {
@@ -5755,7 +5685,7 @@ class Compiler implements LoweringServices {
                 if (known === undefined && hole.digits !== undefined)
                     this.reachJsData();
                 return {
-                    name: name(index),
+                    name: shaderSourceUniformName(stage, index),
                     type: "f32" as const,
                     components: [
                         known !== undefined
@@ -5909,13 +5839,7 @@ class Compiler implements LoweringServices {
             : { data, lanes };
     }
 
-    /**
-     * A shader stage's builder run over arguments with numbers generation
-     * does not know (`compileShaderSource`): each formatter call spelling
-     * one, in its body or a local function it hands the number to
-     * (`shaderSourceReads`), runs as this run's spelling of that hole, and
-     * any other read of such a number refuses.
-     */
+    /** A shader stage's builder run over arguments with holes (`runShaderSourceBuilder`). */
     private runShaderSourceBuilder(
         call: ts.CallExpression,
         declaration: SupportedFunction,
@@ -5925,227 +5849,21 @@ class Compiler implements LoweringServices {
         label: string,
         keys?: readonly string[],
     ): unknown {
-        state.admitted = true;
-        const spellings = new Map<ts.Node, string>();
-        const reads = this.shaderSourceReads(declaration, unread);
-        for (const found of reads.formatters) {
-            let index = state.holes.findIndex(
-                (hole) =>
-                    hole.call === call && hole.formatter === found.formatter,
-            );
-            if (index < 0) index = state.holes.push({ call, ...found }) - 1;
-            spellings.set(
-                found.formatter,
-                shaderSourceSpelling(state.holes[index]!, index, state.run),
-            );
-        }
-        const message = (index: number): string => {
-            const parameter = declaration.parameters[index]!.name;
-            return `it reads the run-time number '${parameter.getText()}' other than through a number formatter with literal digits, whose text a shader source's uniform replaces`;
-        };
-        // A number passed whole has no accessor to refuse a read through:
-        // only the formatters it stands in for, the calls it is handed on
-        // to and its presence tests may read its parameter.
-        if (reads.stray)
-            this.fail(
-                reads.stray.node,
-                `${label} cannot run at generation: ${message(reads.stray.parameter)}.`,
-            );
-        return executeApplicationFunction(
-            this.generationRunContext(
-                (identifier) => this.staticScalar(identifier),
-                {
-                    standInText: (node) => spellings.get(node),
-                    unreadNumbers: new Map(
-                        [...unread].map(([index, lanes]) => [
-                            index,
-                            {
-                                lanes: lanes.filter((lane) => lane.length > 0),
-                                message: message(index),
-                            },
-                        ]),
-                    ),
-                },
-            ),
+        return runShaderSourceBuilder(
+            this,
+            (more) =>
+                this.generationRunContext(
+                    (identifier) => this.staticScalar(identifier),
+                    more,
+                ),
+            call,
             declaration,
             args,
+            unread,
+            state,
             label,
             keys,
         );
-    }
-
-    /**
-     * Where a builder's run reads the run-time numbers of its arguments
-     * (`runShaderSourceBuilder`), through its own body and the local
-     * functions it hands one of its arguments whole (whose parameter then
-     * stands for that argument): each number formatter spelling such a number
-     * (`shaderSourceFormatter`), and the first other read of a number passed
-     * whole. A presence test of one against `null` or `undefined` is no such
-     * read: a lane is a number, present at every run.
-     */
-    private shaderSourceReads(
-        declaration: SupportedFunction,
-        unread: UnreadLanes,
-    ): {
-        readonly formatters: Array<Omit<ShaderSourceHole, "call">>;
-        readonly stray?: { readonly node: ts.Node; readonly parameter: number };
-    } {
-        const formatters: Array<Omit<ShaderSourceHole, "call">> = [];
-        let stray: { node: ts.Node; parameter: number } | undefined;
-        const followed = new Map<ts.Node, Set<string>>();
-        const whole = (parameter: number): boolean =>
-            unread.get(parameter)?.some((lane) => lane.length === 0) ?? false;
-        const walk = (
-            unit: SupportedFunction,
-            bound: ReadonlyMap<ts.Symbol, number>,
-        ): void => {
-            const key = [...bound.values()].join(",");
-            const seen = followed.get(unit) ?? new Set<string>();
-            if (!unit.body || seen.has(key)) return;
-            followed.set(unit, seen.add(key));
-            const boundOf = (node: ts.Node): number | undefined => {
-                const symbol = ts.isIdentifier(node)
-                    ? this.symbols.valueSymbol(node)
-                    : undefined;
-                return symbol === undefined ? undefined : bound.get(symbol);
-            };
-            // Reads that pass a number on whole or test its presence.
-            const allowed = new Set<ts.Node>();
-            forEachAnalysisNode(
-                unit.body,
-                (node) => {
-                    if (ts.isCallExpression(node)) {
-                        const found = this.shaderSourceFormatter(
-                            node,
-                            boundOf,
-                            unread,
-                        );
-                        if (found) {
-                            formatters.push(found);
-                            return "skip";
-                        }
-                        const callee = unwrapExpression(node.expression);
-                        const target = ts.isIdentifier(callee)
-                            ? resolveFunctionDeclaration(
-                                  this.checker,
-                                  callee,
-                                  (at, message) => this.fail(at, message),
-                              )
-                            : undefined;
-                        const passed = new Map<ts.Symbol, number>();
-                        if (target?.body)
-                            node.arguments.forEach((argument, index) => {
-                                const read = unwrapExpression(argument);
-                                const parameter = boundOf(read);
-                                const name = target.parameters[index]?.name;
-                                const symbol =
-                                    name && ts.isIdentifier(name)
-                                        ? this.symbols.valueSymbol(name)
-                                        : undefined;
-                                if (parameter === undefined || !symbol) return;
-                                passed.set(symbol, parameter);
-                                allowed.add(read);
-                            });
-                        if (target && passed.size > 0) walk(target, passed);
-                    }
-                    const comparison = ts.isBinaryExpression(node)
-                        ? nullishComparison(this.checker, node)
-                        : undefined;
-                    const tested =
-                        comparison && unwrapExpression(comparison.tested);
-                    if (tested && boundOf(tested) !== undefined)
-                        allowed.add(tested);
-                    const parameter = boundOf(node);
-                    if (
-                        !stray &&
-                        parameter !== undefined &&
-                        whole(parameter) &&
-                        !allowed.has(node)
-                    )
-                        stray = { node, parameter };
-                },
-                { types: "skip" },
-            );
-        };
-        walk(
-            declaration,
-            new Map(
-                declaration.parameters.flatMap((parameter, index) => {
-                    const symbol =
-                        unread.has(index) && ts.isIdentifier(parameter.name)
-                            ? this.symbols.valueSymbol(parameter.name)
-                            : undefined;
-                    return symbol ? [[symbol, index] as const] : [];
-                }),
-            ),
-        );
-        return { formatters, ...(stray ? { stray } : {}) };
-    }
-
-    /**
-     * A library number formatter call spelling a number generation does not
-     * know of an argument a parameter `boundOf` stands for:
-     * `<parameter>[.<key>]*.toFixed(<digits>)` or `.toExponential(<digits>?)`,
-     * with literal digits, so the text is a float literal for every number.
-     */
-    private shaderSourceFormatter(
-        node: ts.CallExpression,
-        boundOf: (node: ts.Node) => number | undefined,
-        unread: UnreadLanes,
-    ): Omit<ShaderSourceHole, "call"> | undefined {
-        if (
-            node.questionDotToken ||
-            !isLibraryNumberFormatter(this.checker, node)
-        )
-            return undefined;
-        const member = namedMember(
-            this.checker,
-            unwrapExpression(node.expression),
-        )!;
-        const lane: string[] = [];
-        let receiver = unwrapExpression(member.expression);
-        for (
-            let access = namedMember(this.checker, receiver);
-            access && !ts.isOptionalChain(access.access);
-            access = namedMember(this.checker, receiver)
-        ) {
-            lane.unshift(access.name);
-            receiver = unwrapExpression(access.expression);
-        }
-        const parameter = boundOf(receiver);
-        if (
-            parameter === undefined ||
-            !unread.get(parameter)?.some((known) => sameKeys(known, lane))
-        )
-            return undefined;
-        const format = numberFormatOf(member.name)!;
-        const written = node.arguments[0]
-            ? unwrapExpression(node.arguments[0])
-            : undefined;
-        const digits =
-            written && ts.isNumericLiteral(written)
-                ? Number(written.text)
-                : undefined;
-        if (
-            (written && digits === undefined) ||
-            (digits !== undefined &&
-                foldNumberFormat(format, 0, digits) === undefined)
-        ) {
-            this.fail(
-                node,
-                `A shader source's run-time number formatted by '${node.getText()}' requires literal ${format} digits.`,
-            );
-        }
-        if (
-            format === "toPrecision" ||
-            (format === "toFixed" && !(digits !== undefined && digits >= 1))
-        ) {
-            this.fail(
-                node,
-                `A shader source's run-time number formatted by '${node.getText()}' spells an integer literal for some numbers, whose WGSL type its position decides; toFixed with one or more digits and toExponential spell a float.`,
-            );
-        }
-        return { formatter: node, parameter, lane, format, digits };
     }
 
     /**

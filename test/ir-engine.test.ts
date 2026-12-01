@@ -4062,6 +4062,75 @@ main().catch(console.error);
     );
 });
 
+test("knows a mesh material a loop element, a counter or a loaded mesh store chooses", () => {
+    const { manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Mesh, StandardMaterialProps } from "babylon-lite";
+function unlit(r: number): StandardMaterialProps { const m = createStandardMaterial(); m.diffuseColor = [r, r, r]; return m; }
+function bar(engine: EngineContext, material: StandardMaterialProps, x: number): Mesh { const b = createBox(engine, 1); b.position.x = x; b.material = material; return b; }
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const white = unlit(1);
+    const cyan = unlit(0.5);
+    for (const each of [{ x: 1, material: white }, { x: 2, material: cyan }]) addToScene(scene, bar(engine, each.material, each.x));
+    for (let i = 0; i < 3; i++) addToScene(scene, bar(engine, i % 3 === 0 ? cyan : white, i));
+    const rows: readonly (readonly [number, "standard" | "pbr"])[] = [[-1, "standard"], [1, "pbr"]];
+    for (const [x, family] of rows) {
+        const mesh = createBox(engine, 1);
+        mesh.position.x = x;
+        mesh.material = family === "standard" ? createStandardMaterial() : createPbrMaterial({ metallicFactor: 0 });
+        addToScene(scene, mesh);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "material-paths.ts" },
+    );
+    assert.equal(manifest.sceneMeshes.length, 7);
+    assert.equal(
+        manifest.sceneMeshes.filter((mesh) => mesh.standardMaterial).length,
+        6,
+    );
+    assert.equal(manifest.scenePbrMaterials.length, 1);
+    const loaded = (own: string) =>
+        compileIrSource(
+            `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, getContainerMeshes, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const container = await loadGltf(engine, "https://example.com/model.glb");
+    const groups = new Map<string, Mesh[]>();
+    for (const mesh of getContainerMeshes(container)) {
+        const key = mesh.name.length > 3 ? "long" : "short";
+        let list = groups.get(key);
+        if (!list) { list = []; groups.set(key, list); }
+        list.push(mesh);
+    }
+    const material = createStandardMaterial();
+    for (const [, meshes] of groups) for (const mesh of meshes) mesh.material = material;
+    addToScene(scene, container);${own}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+            { fileName: "loaded-material.ts" },
+        );
+    assert.match(loaded("").cpp, /bbl::set_mesh_material\(/);
+    assert.throws(
+        () => loaded("\n    addToScene(scene, createBox(engine, 1));"),
+        /A store the engine reach records, on an object it does not know or where run order settles it/,
+    );
+});
+
 test("runs a glTF producer at generation and loads the document it built", () => {
     const compile = (call: string) =>
         compileIrSource(
@@ -4818,12 +4887,18 @@ main().catch(console.error);
     const asset = walked.manifest.assets?.find((each) => each.kind === "gltf");
     assert.deepEqual(asset?.meshWalks, [0]);
     assert.deepEqual(asset?.sceneUnlit, { tint: [0.5, 0.5, 0.5] });
-    // A list the program may change past the fill knows no mesh.
+    // A list the program may change past the fill knows no mesh: a store
+    // that needs the mesh's record refuses (a material store takes a mesh
+    // of a program that makes none of its own as a loaded one).
     refuses(
         "A store the engine reach records, on an engine object it does not know, is not reached yet.",
-        `${filled}
+        `    const meshes: Mesh[] = [];
+    for (const entity of container.entities) {
+        visit(entity, meshes);
+    }
     const alias = meshes;
-    alias.reverse();`,
+    alias.reverse();
+    meshes[0]!.receiveShadows = true;`,
     );
     // A stamp a branch may skip, or on a list a loop does not walk whole.
     const stamp =
@@ -7195,6 +7270,66 @@ main().catch(console.error);
     );
     // One composed program per outcome of opts.tall.
     assert.equal(manifest.customShaderPrograms.length, 2, cpp);
+});
+
+test("runs a shader stage's closed builder at generation, a run-time number it formats read from a lifted uniform", () => {
+    const source = (builders: string, body: string) =>
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+import type { ShaderMaterial } from "babylon-lite";
+import { wgsl } from "babylon-lite/shader/wgsl.js";
+const fragmentSource = wgsl\`@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\`;
+${builders}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    // A loop over a count its call passes: only the closed run folds it.
+    const lifts = `function vertexSource(lifts: number) {
+    let body = "";
+    for (let i = 0; i < lifts; i++) body += "p.y = p.y + 0.25;";
+    return wgsl\`@vertex fn mainVertex(input: VertexInput) -> @builtin(position) vec4<f32> {
+  var p = input.position;
+  \${body}
+  return shaderSystem.worldViewProjection * vec4<f32>(p, 1.0);
+}\`;
+}
+function make(name: string): ShaderMaterial {
+    return createShaderMaterial({ name, vertexSource: vertexSource(2), fragmentSource, attributes: ["position"], uniforms: ["worldViewProjection"] });
+}`;
+    const biased = `const biased = (bias: number) => wgsl\`const BIAS: f32 = \${bias.toExponential(6)};
+@vertex fn mainVertex(input: VertexInput) -> @builtin(position) vec4<f32> {
+  var position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  position.z = position.z + BIAS / position.w;
+  return position;
+}\`;
+function lifted(name: string, bias = 0): ShaderMaterial {
+    return createShaderMaterial({ name, vertexSource: biased(bias), fragmentSource, attributes: ["position"], uniforms: ["worldViewProjection"] });
+}`;
+    // Arguments known at the call: the builder's text, its function gone.
+    const closed = compileIrSource(
+        source(lifts, `const box = createBox(engine, 1); box.material = make("a"); addToScene(scene, box);`),
+        { fileName: "closed-builder.ts" },
+    );
+    assert.equal(closed.manifest.customShaderPrograms.length, 1, closed.cpp);
+    assert.match(
+        closed.manifest.customShaderPrograms[0]!.vertexSource,
+        /p\.y = p\.y \+ 0\.25;p\.y = p\.y \+ 0\.25;/,
+    );
+    // A number only the run knows is one program, its formatted text read
+    // from a uniform the creation writes.
+    const holes = compileIrSource(
+        source(biased, `for (const bias of [0, Math.random()]) { const box = createBox(engine, 1); box.material = lifted("m", bias); addToScene(scene, box); }`),
+        { fileName: "lifted-builder.ts" },
+    );
+    assert.equal(holes.manifest.customShaderPrograms.length, 1, holes.cpp);
+    assert.match(holes.cpp, /bblDynamicVertex0/);
+    assert.match(holes.cpp, /number_to_exponential\(/);
 });
 
 test("settles an awaited async helper whose awaits all settle", () => {

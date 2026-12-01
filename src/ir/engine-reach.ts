@@ -487,6 +487,7 @@ import type {
 } from "./model.js";
 import { IrRefusal, refuse, refusalUnit, statementUnit } from "./refusal.js";
 import { walkFunction, walker } from "./walk.js";
+import { liftedUniformName } from "./shader-builders.js";
 import { engineHandleKind } from "./storage.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
@@ -4543,10 +4544,11 @@ export function engineReach(
                         )(0).field?.("uniforms");
                         const entries = uniforms?.elements?.();
                         const writes = runtimeDefaults.map((uniform) => {
+                            const entry = entries?.[uniform.index];
                             const value =
-                                entries?.[uniform.index]?.field?.(
-                                    "defaultValue",
-                                ) ??
+                                (uniform.lifted
+                                    ? entry
+                                    : entry?.field?.("defaultValue")) ??
                                 refuse(
                                     options.node,
                                     `Shader uniform default '${uniform.name}' is not spelled here.`,
@@ -6359,15 +6361,24 @@ export function engineReach(
             (IrExpression & { kind: "assign" })["target"],
             { kind: "property" }
         >,
-        owner: Reached | undefined,
+        reachedOwner: Reached | undefined,
         value: Reached | undefined,
         ordered: boolean,
     ): void => {
         const name = target.name;
+        const object = checker.getNonNullableType(unview(target.object).type);
+        // A mesh no scene record names, where the program makes no mesh of
+        // its own (`makesOwnMeshes`): a loaded asset's, which takes its
+        // material as a mesh generation does not know.
+        const loadedMesh: Reached = { kind: "runtime-mesh" };
+        const owner =
+            reachedOwner ??
+            (name === "material" &&
+            engineHandleKind(object) === "mesh" &&
+            !makesOwnMeshes()
+                ? loadedMesh
+                : undefined);
         if (!owner) {
-            const object = checker.getNonNullableType(
-                unview(target.object).type,
-            );
             if (
                 !(object.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) &&
                 !engineHandleKind(object)
@@ -7955,13 +7966,23 @@ export function engineReach(
         return jumps;
     };
     /**
-     * A counted loop (`countedLoop`) the reach walks once per iteration
-     * (`iterable`); whether it was. Any other loop is walked out of run
-     * order.
+     * A counted loop (`countedLoop`) the reach walks once per iteration:
+     * one whose body needs run order (`iterable`), or gives a mesh a
+     * material its counter chooses (`choosesMaterialBy`, the entry
+     * compiler's per-iteration specialization), left by no jump; whether
+     * it was. Any other loop is walked out of run order.
      */
     const iterate = (loop: IrStatement & { kind: "loop" }): boolean => {
-        const counted = iterable(loop.body) ? countedLoop(loop) : undefined;
-        if (!counted) return false;
+        const counted = countedLoop(loop);
+        if (
+            !counted ||
+            !(
+                iterable(loop.body) ||
+                (!leavesEarly(loop.body) &&
+                    choosesMaterialBy(counted.counter, loop.body))
+            )
+        )
+            return false;
         walkIterations(loop, counted);
         return true;
     };
@@ -7992,7 +8013,7 @@ export function engineReach(
                     ? [[loop.local, elements[index]!] as const]
                     : [],
             );
-        const chooses = choosesMaterialBy(loop);
+        const chooses = choosesMaterialBy(loop.local, loop.body);
         if (elements && chooses) {
             walkPaths(
                 loop.iterable.node,
@@ -8030,15 +8051,14 @@ export function engineReach(
     };
     /**
      * Whether a loop body stores a mesh's material whose value, or sets a
-     * map (`mappedValueOf`) at a key that, reads the loop's local, or a
-     * local the current path holds at a value, through the initializers of
-     * the locals it reads.
+     * map (`mappedValueOf`) at a key that, reads the loop's own local (a
+     * `for...of`'s element, a counted loop's counter), or a local the
+     * current path holds at a value, through the initializers of the
+     * locals it reads.
      */
-    const choosesMaterialBy = (
-        loop: IrStatement & { kind: "for-of" },
-    ): boolean => {
+    const choosesMaterialBy = (own: IrLocal, body: IrBlock): boolean => {
         const chosen = (local: IrLocal): boolean =>
-            local === loop.local || holdsPathValue(local);
+            local === own || holdsPathValue(local);
         const reads = (value: IrExpression, seen: Set<IrLocal>): boolean => {
             let found = false;
             walker((each) => {
@@ -8064,7 +8084,7 @@ export function engineReach(
                 (key && reads(key, new Set()))
             )
                 chooses = true;
-        }).block(loop.body);
+        }).block(body);
         return chooses;
     };
     /** The values a `for...of` takes where generation knows them (`knownLoopElements`). */
@@ -8860,7 +8880,9 @@ export function engineReach(
             pushedValues.set(push, values);
         }
         // A store records as in run order, on what the reach knows of its
-        // object and value (`recordedStore`).
+        // object and value (`recordedStore`); an SSAO setting's
+        // (`ssaoMember`) only on an SSAO record the reach knows, another
+        // task's member being emission's.
         for (const stored of stores)
             reach(stored, () => {
                 if (
@@ -8868,10 +8890,16 @@ export function engineReach(
                     stored.target.kind !== "property"
                 )
                     return;
+                const owner = runtimeValue(stored.target.object);
+                if (
+                    !RECORDED_STORES.includes(stored.target.name) &&
+                    !ssaoReachedRecord(owner)
+                )
+                    return;
                 recordedStore(
                     stored,
                     stored.target,
-                    runtimeValue(stored.target.object),
+                    owner,
                     runtimeValue(stored.value),
                     false,
                 );
@@ -9539,12 +9567,21 @@ function billboardSystemOptions(
     };
 }
 
+/** A typed uniform of a shader material whose default only the run knows (`sceneShaderMaterial`). */
+interface RuntimeShaderDefault {
+    readonly index: number;
+    readonly name: string;
+    readonly components: number;
+    readonly lifted: boolean;
+}
+
 /**
  * A scene-local shader material's program from options generation knows
  * (`reachSceneShaderProgram`, the entry compiler's owner); the options
  * the reach does not follow yet (samplers, external textures, storage
  * buffers, an explicit blend) refuse.
  */
+
 function sceneShaderMaterial(
     sceneManifest: SceneManifestRecorder,
     value: IrExpression,
@@ -9553,12 +9590,12 @@ function sceneShaderMaterial(
     readonly name: string;
     readonly id: number;
     readonly transmissive: boolean;
-    /** The typed uniforms whose default only the run knows: their place in the uniforms literal, their name and lane count. */
-    readonly runtimeDefaults: readonly {
-        readonly index: number;
-        readonly name: string;
-        readonly components: number;
-    }[];
+    /**
+     * The typed uniforms whose default only the run knows: their place in
+     * the uniforms literal, their name and lane count, and whether the
+     * entry is a lifted uniform's value itself (`liftedUniformName`).
+     */
+    readonly runtimeDefaults: readonly RuntimeShaderDefault[];
 } {
     const site = value.node;
     const object = unview(value);
@@ -9571,6 +9608,8 @@ function sceneShaderMaterial(
     const known: Record<string, GenerationValue> = {};
     /** The uniforms literal's entries whose `defaultValue` only the run knows. */
     const runtimeDefaultEntries = new Set<number>();
+    /** Those of them that are a lifted uniform's value (`liftedUniformName`). */
+    const liftedEntries = new Set<number>();
     for (const [index, field] of object.layout.fields.entries()) {
         const part = object.fields[index];
         if (!part) continue;
@@ -9578,7 +9617,11 @@ function sceneShaderMaterial(
             fail(`createShaderMaterial's '${field.name}' is not reached yet.`);
         const uniforms =
             field.name === "uniforms"
-                ? runtimeDefaultUniforms(part, runtimeDefaultEntries)
+                ? runtimeDefaultUniforms(
+                      part,
+                      runtimeDefaultEntries,
+                      liftedEntries,
+                  )
                 : undefined;
         if (uniforms) {
             known[field.name] = uniforms;
@@ -9634,11 +9677,7 @@ function sceneShaderMaterial(
         return fail("createShaderMaterial's attributes are a list of strings.");
     validateShaderAttributes(attributes, fail);
     const uniformDefaults: CompiledShaderUniformDefault[] = [];
-    const runtimeDefaults: {
-        index: number;
-        name: string;
-        components: number;
-    }[] = [];
+    const runtimeDefaults: RuntimeShaderDefault[] = [];
     const uniformList = knownList(known.uniforms ?? []);
     if (!uniformList)
         return fail("createShaderMaterial's uniforms are a list.");
@@ -9663,7 +9702,13 @@ function sceneShaderMaterial(
             defaultValue !== undefined || runtimeDefault,
             fail,
         );
-        if (runtimeDefault) runtimeDefaults.push({ index, name, components });
+        if (runtimeDefault)
+            runtimeDefaults.push({
+                index,
+                name,
+                components,
+                lifted: liftedEntries.has(index),
+            });
         else if (defaultValue !== undefined) {
             const lanes = Array.isArray(defaultValue)
                 ? defaultValue
@@ -9787,6 +9832,9 @@ function sceneShaderMaterial(
             fragmentSource,
             attributes,
             uniforms,
+            ...(liftedEntries.size > 0
+                ? { liftedUniforms: liftedEntries.size }
+                : {}),
             uniformDefaults,
             samplers: samplerDeclarations.map(({ name }) => name),
             samplerDeclarations,
@@ -9830,6 +9878,7 @@ function sceneShaderMaterial(
 function runtimeDefaultUniforms(
     value: IrExpression,
     runtime: Set<number>,
+    lifted: Set<number>,
 ): GenerationValue | undefined {
     const list = unview(value);
     if (
@@ -9843,6 +9892,13 @@ function runtimeDefaultUniforms(
         const known = generationValue(element.value);
         if (known !== UNKNOWN_AT_GENERATION) {
             entries.push(known);
+            continue;
+        }
+        const liftedName = liftedUniformName(element.value);
+        if (liftedName !== undefined) {
+            runtime.add(index);
+            lifted.add(index);
+            entries.push({ name: liftedName, type: "f32" });
             continue;
         }
         const entry = unview(element.value);

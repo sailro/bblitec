@@ -1796,6 +1796,21 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ],
     [
+        "Number.prototype.toExponential",
+        (call, spelling) => {
+            const [digits] = plainArguments(call, spelling, 0, 1);
+            const value = numberReceiver(call, spelling, "toExponential");
+            return {
+                cpp: digits
+                    ? `bbl::js::number_to_exponential(${value}, ${spelling.number(digits)})`
+                    : spelling.refuse(
+                          "Number.prototype.toExponential without digits is not spelled yet.",
+                      ),
+                held: "string",
+            };
+        },
+    ],
+    [
         "Number.prototype.toPrecision",
         (call, spelling) => {
             const [digits] = plainArguments(call, spelling, 0, 1);
