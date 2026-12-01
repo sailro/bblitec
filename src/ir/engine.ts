@@ -11,6 +11,7 @@ import {
 } from "../compiler/module-relative-assets.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { splitCreationCases } from "./case-split.js";
+import { liftShaderSourceBuilders } from "./shader-builders.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import {
     isEffectFunction,
@@ -225,6 +226,7 @@ export function engineStage(
     recordParameterArguments(program, checker);
     const engine_ = engineLocal(program);
     foldShaderSources(program);
+    liftShaderSourceBuilders(program, checker);
     foldModuleRelativeAssets(program, checker);
     // The folds replaced initializers: what follows reads the folded ones.
     recordLocalInitializers(program);
@@ -2786,7 +2788,7 @@ function dropUncalledDeclarations(program: IrProgram): void {
  * Removes the functions `dropped` (an expression or a block the stage took
  * out of the program) referenced that the entry no longer reaches.
  */
-function dropUnreachedFunctions(
+export function dropUnreachedFunctions(
     program: IrProgram,
     dropped: IrExpression | IrBlock,
 ): void {

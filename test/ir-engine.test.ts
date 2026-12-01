@@ -7199,6 +7199,66 @@ main().catch(console.error);
     assert.equal(manifest.customShaderPrograms.length, 2, cpp);
 });
 
+test("runs a shader stage's closed builder at generation, a run-time number it formats read from a lifted uniform", () => {
+    const source = (builders: string, body: string) =>
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createShaderMaterial, registerScene, startEngine } from "babylon-lite";
+import type { ShaderMaterial } from "babylon-lite";
+import { wgsl } from "babylon-lite/shader/wgsl.js";
+const fragmentSource = wgsl\`@fragment fn mainFragment() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\`;
+${builders}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    // A loop over a count its call passes: only the closed run folds it.
+    const lifts = `function vertexSource(lifts: number) {
+    let body = "";
+    for (let i = 0; i < lifts; i++) body += "p.y = p.y + 0.25;";
+    return wgsl\`@vertex fn mainVertex(input: VertexInput) -> @builtin(position) vec4<f32> {
+  var p = input.position;
+  \${body}
+  return shaderSystem.worldViewProjection * vec4<f32>(p, 1.0);
+}\`;
+}
+function make(name: string): ShaderMaterial {
+    return createShaderMaterial({ name, vertexSource: vertexSource(2), fragmentSource, attributes: ["position"], uniforms: ["worldViewProjection"] });
+}`;
+    const biased = `const biased = (bias: number) => wgsl\`const BIAS: f32 = \${bias.toExponential(6)};
+@vertex fn mainVertex(input: VertexInput) -> @builtin(position) vec4<f32> {
+  var position = shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);
+  position.z = position.z + BIAS / position.w;
+  return position;
+}\`;
+function lifted(name: string, bias = 0): ShaderMaterial {
+    return createShaderMaterial({ name, vertexSource: biased(bias), fragmentSource, attributes: ["position"], uniforms: ["worldViewProjection"] });
+}`;
+    // Arguments known at the call: the builder's text, its function gone.
+    const closed = compileIrSource(
+        source(lifts, `const box = createBox(engine, 1); box.material = make("a"); addToScene(scene, box);`),
+        { fileName: "closed-builder.ts" },
+    );
+    assert.equal(closed.manifest.customShaderPrograms.length, 1, closed.cpp);
+    assert.match(
+        closed.manifest.customShaderPrograms[0]!.vertexSource,
+        /p\.y = p\.y \+ 0\.25;p\.y = p\.y \+ 0\.25;/,
+    );
+    // A number only the run knows is one program, its formatted text read
+    // from a uniform the creation writes.
+    const holes = compileIrSource(
+        source(biased, `for (const bias of [0, Math.random()]) { const box = createBox(engine, 1); box.material = lifted("m", bias); addToScene(scene, box); }`),
+        { fileName: "lifted-builder.ts" },
+    );
+    assert.equal(holes.manifest.customShaderPrograms.length, 1, holes.cpp);
+    assert.match(holes.cpp, /bblDynamicVertex0/);
+    assert.match(holes.cpp, /number_to_exponential\(/);
+});
+
 test("settles an awaited async helper whose awaits all settle", () => {
     const source = (call: string) =>
         `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
