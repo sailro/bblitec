@@ -1305,6 +1305,47 @@ main().catch(console.error);
     );
 });
 
+test("reads a sprite renderer's clear colour off a record, never the default in its place", () => {
+    const source = (
+        clear: string,
+    ) => `import { createEngine, createSprite2DLayer, createSpriteRenderer, loadSpriteAtlas, registerSpriteRenderer, startEngine } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+export const CLEAR = ${clear};
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+    });
+    const layer = createSprite2DLayer(atlas, { capacity: 4, depth: "none" });
+    registerSpriteRenderer(createSpriteRenderer(engine, { layers: [layer], clearValue: CLEAR }));
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (clear: string) =>
+        compileIrSource(source(clear), {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "sprite-clear.ts",
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const { cpp } = compile("{ r: 0.82, g: 0.8, b: 0.86, a: 1 }");
+    for (const channel of ["r", "g", "b", "a"])
+        assert.match(
+            cpp,
+            new RegExp(`bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`),
+        );
+    assert.throws(
+        () => compile("{ r: 0.82, g: 0.8 }"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "A sprite clear colour generation does not know is not reached yet.",
+    );
+});
+
 test("knows a set-only map's value at a key generation knows", () => {
     const source = (
         extra: string,

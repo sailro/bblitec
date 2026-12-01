@@ -1001,12 +1001,27 @@ function spriteRendererOptionsFromBag(options: SpelledField): string {
             "createSpriteRenderer's layers are spelled from an array literal only.",
         );
     const clearValue = options.field?.("clearValue");
+    // An object literal's channels, each absent one the pin's default; any
+    // other colour's four channels read off it at run time, which the
+    // engine reach requires generation to know all of.
+    const channels = ["r", "g", "b", "a"] as const;
+    const read =
+        clearValue && !clearValue.field
+            ? (clearValue.numberFields?.(channels) ??
+              clearValue.fail(
+                  "createSpriteRenderer's clearValue is an object literal or a record of its four channels here.",
+              ))
+            : undefined;
     return spriteRendererOptionsCpp(
         `{${layers.map((layer) => layer.cpp).join(", ")}}`,
         options.field?.("clear")?.cpp ?? "true",
         {
             color: clearValue
-                ? spriteClearColorCpp((name) => clearValue.field?.(name)?.cpp)
+                ? spriteClearColorCpp((name) =>
+                      read
+                          ? read[channels.indexOf(name)]
+                          : clearValue.field?.(name)?.cpp,
+                  )
                 : SPRITE_CLEAR_COLOR_DEFAULT,
             reader: "{}",
         },

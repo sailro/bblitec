@@ -3854,12 +3854,20 @@ export function engineReach(
                 }
                 const clearValue = objectField(options, "clearValue");
                 const color = clearValue && generationValue(clearValue);
+                // A colour other than an object literal is read channel by
+                // channel at run time: generation knows all four.
+                const literal =
+                    clearValue && unview(clearValue).kind === "object";
                 if (
                     clearValue &&
                     (!isKnownRecord(color) ||
                         !Object.values(color).every(
                             (channel) => typeof channel === "number",
-                        ))
+                        ) ||
+                        (!literal &&
+                            !["r", "g", "b", "a"].every(
+                                (channel) => typeof color[channel] === "number",
+                            )))
                 )
                     refuse(
                         clearValue.node,
