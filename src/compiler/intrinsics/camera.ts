@@ -1,4 +1,5 @@
 import {
+    cameraPositionCpp,
     ENGINE_OPERATIONS,
     GEOSPATIAL_CAMERA,
     ORTHOGRAPHIC_PLANES,
@@ -449,8 +450,7 @@ export function compileCameraIntrinsic(
                     kind: "data",
                     cpp:
                         `([&]() -> bbl::js::JsonValue { ` +
-                        `const bbl::Vec3d eye = bbl::upstream::camera_position(` +
-                        `${recordAt(`${engine}.cameras`, camera.cpp)}); ` +
+                        `const bbl::Vec3d eye = ${cameraPositionCpp(engine, camera.cpp)}; ` +
                         `bbl::js::JsonValue::Object own; ${lanes} ` +
                         `return bbl::js::JsonValue::from_object(std::move(own)); }())`,
                     dataType: resultType,
@@ -487,9 +487,7 @@ export function compileCameraIntrinsic(
             // lowerer emits from the pin's own two-line body -- so the
             // matrix is composed once rather than once per component, and
             // the float-store rule is stated where it is ported.
-            const position =
-                `bbl::upstream::camera_position(` +
-                `${recordAt(`${engine}.cameras`, camera.cpp)})`;
+            const position = cameraPositionCpp(engine, camera.cpp);
             const cppType = context.dataTypes.cppType(resultType);
             // Built through the data lowerer rather than braced here: the
             // reference-vs-value fork is stated in `structAggregate` alone,

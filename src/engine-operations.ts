@@ -2115,26 +2115,66 @@ export function sprite2DPropsStructCpp(props: Sprite2DPropsSpelling): string {
 export const SPRITE_DEPTH_HOST_REFUSAL =
     'Depth-hosted sprites require depth != "none".';
 
-/** The fields of `pickSprite2D`'s hit, in the pin's order, and their `bbl::Sprite2DPickResult` reads. */
-export const SPRITE_2D_HIT_FIELDS = [
-    ["layer", "hit->layer"],
-    ["spriteIndex", "static_cast<double>(hit->sprite_index)"],
-    ["u", "hit->u"],
-    ["v", "hit->v"],
-] as const;
-
 /**
- * `pick` (a `std::optional<bbl::Sprite2DPickResult>`) as a plain value:
- * null, or its record (`SPRITE_2D_HIT_FIELDS`), its layer's handle boxed.
+ * A pick's hit record, as the pin returns it: the native result's name
+ * (`hit`), the test that it found nothing, and each field in the pin's
+ * order, its read and its form (an engine object's handle, a number, a
+ * point that may be absent).
  */
-export function sprite2DHitValueCpp(pick: string): string {
-    const names = SPRITE_2D_HIT_FIELDS.map(([name]) => `"${name}"`);
-    const values = SPRITE_2D_HIT_FIELDS.map(([name, read]) =>
-        name === "layer"
+export interface HitRecord {
+    readonly result: string;
+    readonly miss: string;
+    readonly fields: readonly (readonly [
+        name: string,
+        read: string,
+        form: "handle" | "number" | "point",
+    ])[];
+}
+
+/** `pickSprite2D`'s hit, off its `std::optional<bbl::Sprite2DPickResult>`. */
+export const SPRITE_2D_HIT: HitRecord = {
+    result: "hit",
+    miss: "!hit",
+    fields: [
+        ["layer", "hit->layer", "handle"],
+        ["spriteIndex", "static_cast<double>(hit->sprite_index)", "number"],
+        ["u", "hit->u", "number"],
+        ["v", "hit->v", "number"],
+    ],
+};
+
+/** `pickBillboardSprite`'s hit, off its `bbl::PickingInfo`. */
+export const BILLBOARD_SPRITE_HIT: HitRecord = {
+    result: "info",
+    miss: "info.picked_kind != bbl::PickedNodeKind::billboard_sprite",
+    fields: [
+        ["system", "bbl::BillboardSystemHandle{info.picked_index}", "handle"],
+        [
+            "spriteIndex",
+            "static_cast<double>(info.picked_range_offset)",
+            "number",
+        ],
+        ["pickedPoint", "bbl::picked_point(info)", "point"],
+        ["distance", "info.distance", "number"],
+    ],
+};
+
+/** A camera's world position (`getCameraPosition`), off its world matrix: a `bbl::Vec3d`. */
+export function cameraPositionCpp(engine: string, camera: string): string {
+    return `bbl::upstream::camera_position(${recordAt(`${engine}.cameras`, camera)})`;
+}
+
+/** `pick`, the native result of a pick, as a plain value: null, or its `hit` record. */
+export function hitRecordValueCpp(hit: HitRecord, pick: string): string {
+    const names = hit.fields.map(([name]) => `"${name}"`);
+    const values = hit.fields.map(([, read, form]) =>
+        form === "handle"
             ? `bbl::ir::box_engine(${read})`
-            : `bbl::ir::Value(${read})`,
+            : form === "point"
+              ? `bbl::ir::nullable_tuple(${read})`
+              : `bbl::ir::Value(${read})`,
     );
-    return `[&](const auto& hit) -> bbl::ir::Value { if (!hit) return bbl::ir::Value(bbl::ir::Null{}); static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${values.join(", ")}}); }(${pick})`;
+    return `[&](const auto& ${hit.result}) -> bbl::ir::Value { if (${hit.miss}) return bbl::ir::Value(bbl::ir::Null{}); static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${values.join(", ")}}); }(${pick})`;
 }
 
 /**
@@ -6734,7 +6774,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     /**
      * A plain value: null, or the hit's record, its layer's handle boxed
-     * (`sprite2DHitValueCpp`).
+     * (`SPRITE_2D_HIT`).
      */
     pickSprite2D: {
         features: ["sprite:2d"],
@@ -6750,9 +6790,37 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 3,
         spell: (engine, [layers, x, y]) =>
-            sprite2DHitValueCpp(
+            hitRecordValueCpp(
+                SPRITE_2D_HIT,
                 `bbl::pick_sprite_2d(${engine}, ${layers}, ${x}, ${y})`,
             ),
+        value: true,
+        synchronous: true,
+    },
+    /** A plain value: null, or the hit's record (`BILLBOARD_SPRITE_HIT`). */
+    pickBillboardSprite: {
+        features: ["picking:gpu", "picking:billboard"],
+        parameters: [
+            handle("scene"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (engine, [scene, x, y]) =>
+            hitRecordValueCpp(
+                BILLBOARD_SPRITE_HIT,
+                `bbl::pick_billboard_sprite(${engine}, ${scene}, ${x}, ${y})`,
+            ),
+        value: true,
+        synchronous: true,
+    },
+    /** A plain value: the pin's `{ x, y, z }` record (`cameraPositionCpp`). */
+    getCameraPosition: {
+        features: [],
+        parameters: [handle("camera")],
+        required: 1,
+        spell: (engine, [camera]) =>
+            `[&](const bbl::Vec3d eye) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"x", "y", "z"}); return bbl::ir::make_object(shape, {bbl::ir::Value(eye.x), bbl::ir::Value(eye.y), bbl::ir::Value(eye.z)}); }(${cameraPositionCpp(engine, camera ?? "")})`,
         value: true,
         synchronous: true,
     },
@@ -6930,6 +6998,7 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [system, props]) =>
             `bbl::add_billboard_sprite_index(${engine}, ${system}, ${props})`,
+        primitive: "number",
         synchronous: true,
     },
     /** A billboard system draws in the scene renderer's pass, which even a scene of billboards alone needs. */

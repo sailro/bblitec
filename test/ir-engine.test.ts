@@ -1722,6 +1722,53 @@ main().catch(console.error);
     );
 });
 
+test("picks a billboard sprite as its hit record and reads a camera's position", () => {
+    const source = `import { addBillboardSpriteIndex, addBillboardSystemToScene, createArcRotateCamera, createEngine, createFacingBillboardSystem, createSceneContext, getCameraPosition, loadSpriteAtlas, pickBillboardSprite, registerScene, startEngine, updateBillboardSpriteIndex } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+    });
+    const billboards = createFacingBillboardSystem(atlas, { capacity: 2 });
+    const index = addBillboardSpriteIndex(billboards, { position: [0, 0, 0], sizeWorld: [1, 1], frame: 0 });
+    addBillboardSystemToScene(scene, billboards);
+    await registerScene(scene);
+    await startEngine(engine);
+    const pick = await pickBillboardSprite(scene, 640, 360);
+    const eye = getCameraPosition(camera);
+    canvas.dataset.pick = pick && pick.pickedPoint ? String(pick.spriteIndex + eye.x + index) : "miss";
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: resolve(
+            "corpus/babylon-lite/lab/lite/src/lite",
+            "billboard-pick.ts",
+        ),
+        publicUrl: pinnedLabPublicUrl(),
+    });
+    assert.match(
+        cpp,
+        /if \(info\.picked_kind != bbl::PickedNodeKind::billboard_sprite\) return bbl::ir::Value\(bbl::ir::Null\{\}\); static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"system", "spriteIndex", "pickedPoint", "distance"\}\);[^;]*bbl::ir::nullable_tuple\(bbl::picked_point\(info\)\)[^;]*; \}\(bbl::pick_billboard_sprite\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::Shape::literal\(\{"x", "y", "z"\}\);[^;]*; \}\(bbl::upstream::camera_position\(/,
+    );
+    // The index the add returns is a number the program holds.
+    assert.match(
+        cpp,
+        /(?:double|auto) \w+ = [^;]*bbl::add_billboard_sprite_index\(/,
+    );
+    assert.ok(manifest.features.includes("picking:billboard"));
+});
+
 test("spells an orthographic camera's bounds and its live half height", () => {
     const source = (
         bounds: string,

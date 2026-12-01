@@ -16,7 +16,7 @@ import {
 import { handleCppType } from "../data-types/handles.js";
 import {
     ENGINE_OPERATIONS,
-    SPRITE_2D_HIT_FIELDS,
+    SPRITE_2D_HIT,
     SPRITE_DEPTH_HOST_REFUSAL,
     sprite2DLayerOptionsCpp,
     sprite2DPropsStructCpp,
@@ -871,7 +871,7 @@ function compilePickSprite2D(
             call,
         ),
         fields: Object.fromEntries(
-            SPRITE_2D_HIT_FIELDS.map(([name, cpp]) => [
+            SPRITE_2D_HIT.fields.map(([name, cpp]) => [
                 name,
                 {
                     cpp,
@@ -889,7 +889,7 @@ function compilePickSprite2D(
             `${layerList}, ` +
             `${context.compileNumber(argumentAt(call, 1), "double")}, ` +
             `${context.compileNumber(argumentAt(call, 2), "double")});`,
-        miss: "!hit",
+        miss: SPRITE_2D_HIT.miss,
     });
 }
 
