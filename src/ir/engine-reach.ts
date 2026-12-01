@@ -4073,9 +4073,10 @@ export function engineReach(
                 generated.add(call);
                 return undefined;
             // A Standard lightmap, bound ahead of registration: a texture the
-            // reach knows loaded from a file, or null.
+            // reach knows loaded from a file, or null; out of run order, only
+            // where it runs in place (a loop run order reaches).
             case "setStandardLightmapTexture": {
-                if (atRunTime || registered || started)
+                if ((atRunTime && !runsInPlace(call)) || registered || started)
                     return refuse(call.node, STANDARD_LIGHTMAP_REFUSALS.order);
                 const texture = argument(call, 1);
                 const cleared = texture && generationValue(texture) === null;
@@ -6561,7 +6562,17 @@ export function engineReach(
                             value.node,
                         );
                     }
-                    reachUnordered(value);
+                    // What the call evaluates runs here, in run order: its
+                    // receiver and its arguments (a load it is handed); a
+                    // function it is handed is walked out of order
+                    // (`expression`'s default), and its callee runs no
+                    // engine operation the reach follows.
+                    if (value.callee.kind === "method")
+                        expression(value.callee.receiver);
+                    else if (value.callee.kind === "value")
+                        expression(value.callee.value);
+                    for (const argument of value.arguments)
+                        expression(argument.value);
                     return undefined;
                 }
                 const args = value.arguments.map((argument) =>
@@ -7010,7 +7021,7 @@ export function engineReach(
             );
             return true;
         }
-        reachUnordered(loop.body);
+        inPlace(loop.body, () => reachUnordered(loop.body));
         return true;
     };
     /**
@@ -7255,7 +7266,9 @@ export function engineReach(
             // A loop run order reaches here runs here, once on this one path.
             if (each.kind === "for-of" && severalPaths === 0)
                 definiteLoops.add(each.local);
-            reachUnordered({ statements: [each] });
+            inPlace({ statements: [each] }, () =>
+                reachUnordered({ statements: [each] }),
+            );
         }
         return undefined;
     };
@@ -7550,7 +7563,9 @@ export function engineReach(
      * the function the block is the body of (the parameter itself, or a
      * creation a case split selects by it, `splitCreationCases`): a
      * material each call names, which only the walk of that call knows
-     * (the entry compiler's call inlined).
+     * (the entry compiler's call inlined). So does an engine call passing
+     * such a parameter where its reach reads the value generation knows (a
+     * `color3` parameter `known`, `setPbrUnlit`'s tint).
      */
     const needsRunOrder = (
         block: IrBlock,
@@ -7565,15 +7580,24 @@ export function engineReach(
                 value.target.kind === "property" &&
                 value.target.name === "material" &&
                 pinnedHandleKind(value.target.object.type) === "mesh"
-            ) {
-                walker((read) => {
-                    if (read.kind === "local" && parameters.has(read.local))
-                        needs = true;
-                }).expression(value.value);
-            }
+            )
+                if (readsAny(value.value, parameters)) needs = true;
             const name = engineCallName(value);
             const reached = name !== undefined && engineOperation(name);
             if (reached && !outOfOrderReach(name, value, reached)) needs = true;
+            // An argument whose generation value the reach reads, passed a
+            // parameter: what each call passes, which only its walk knows.
+            if (reached && value.kind === "call")
+                reached.parameters.forEach((parameter, index) => {
+                    const passed = value.arguments[index]?.value;
+                    if (
+                        parameter.kind === "color3" &&
+                        parameter.known &&
+                        passed &&
+                        readsAny(passed, parameters)
+                    )
+                        needs = true;
+                });
             if (joinedStore(value)) needs = true;
             const fn = name === undefined ? programCallee(value) : undefined;
             if (fn && engineFunctions.running.has(fn) && !seen.has(fn)) {
@@ -7583,6 +7607,17 @@ export function engineReach(
             }
         }).block(block);
         return needs;
+    };
+    /** Whether an expression reads one of `locals`. */
+    const readsAny = (
+        expression: IrExpression,
+        locals: ReadonlySet<IrLocal>,
+    ): boolean => {
+        let reads = false;
+        walker((read) => {
+            if (read.kind === "local" && locals.has(read.local)) reads = true;
+        }).expression(expression);
+        return reads;
     };
     /** The locals a function's parameters bind. */
     const parametersOf = (fn: IrFunction): ReadonlySet<IrLocal> =>
@@ -7676,6 +7711,30 @@ export function engineReach(
         const name = engineCallName(read);
         return name === undefined ? undefined : constructAt(name, read);
     };
+    /**
+     * The blocks the reach walks out of run order where they stand in it (a
+     * loop or a branch run order reaches): what runs in them directly, not
+     * in a function they call or create, runs there, before what follows
+     * (`runsInPlace`).
+     */
+    const inPlaceBlocks: IrBlock[] = [];
+    const inPlace = (block: IrBlock, walk: () => void): void => {
+        inPlaceBlocks.push(block);
+        try {
+            walk();
+        } finally {
+            inPlaceBlocks.pop();
+        }
+    };
+    /** Whether a call out of run order runs where an in-place block stands (`inPlaceBlocks`). */
+    const runsInPlace = (call: IrExpression): boolean =>
+        inPlaceBlocks.some((block) => {
+            let holds = false;
+            walker((expression) => {
+                if (expression === call) holds = true;
+            }).block(block);
+            return holds;
+        });
     /** Out of run order, once for every path: no path's values (`withoutPathValues`). */
     const reachUnordered = (at: IrExpression | IrBlock): void =>
         withoutPathValues(() => reachUnorderedOnce(at));

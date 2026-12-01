@@ -7617,3 +7617,86 @@ await startEngine(engine);
         /createBox's size takes a number generation knows here\./,
     );
 });
+
+test("reads a tuple each call passes a function where its reach needs the value", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, setPbrUnlit, startEngine } from "babylon-lite";
+import type { EngineContext, Mesh } from "babylon-lite";
+type ColorTuple = [number, number, number];
+function createUnlitPbr(engine: EngineContext, color: ColorTuple) {
+    const mat = createPbrMaterial({ baseColorTexture: createSolidTexture2D(engine, color[0], color[1], color[2]), metallicFactor: 0 });
+    setPbrUnlit(mat, color);
+    return mat;
+}
+function helper(engine: EngineContext, color: ColorTuple): Mesh {
+    const box = createBox(engine, 1);
+    box.material = createUnlitPbr(engine, color);
+    return box;
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+addToScene(scene, helper(engine, [1, 0.5, 0]));
+addToScene(scene, helper(engine, [0, 0.5, 1]));
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "unlit-per-call.ts" },
+    );
+    assert.match(cpp, /bbl::set_pbr_unlit\(/);
+});
+
+test("binds a lightmap in a loop that runs in place before registration, not in a callback", () => {
+    const source = (inLoop: string, inCallback: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, onBeforeRender, registerScene, setStandardLightmapTexture, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const lightmap = await loadTexture2D(engine, "https://example.com/lightmap.png");
+const count = Math.floor(Math.random() * 3) + 1;
+for (let i = 0; i < count; i++) {
+    const material = createStandardMaterial();
+    ${inLoop}
+    const box = createBox(engine, 1);
+    box.material = material;
+    addToScene(scene, box);
+}
+const late = createStandardMaterial();
+onBeforeRender(scene, () => {
+    ${inCallback}
+});
+await registerScene(scene);
+await startEngine(engine);
+`;
+    const { cpp } = compileIrSource(
+        source("setStandardLightmapTexture(material, lightmap);", ""),
+        { fileName: "lightmap-loop.ts" },
+    );
+    assert.match(cpp, /bbl::set_standard_lightmap_texture\(/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("", "setStandardLightmapTexture(late, lightmap);"),
+                { fileName: "lightmap-callback.ts" },
+            ),
+        /Standard lightmap texture binding requires setup before scene registration\./,
+    );
+});
+
+test("reaches the arguments of a program function running no engine operation in run order", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, loadTexture2D, registerScene, startEngine } from "babylon-lite";
+import type { Texture2D } from "babylon-lite";
+function describe(texture: Texture2D | undefined): string {
+    return texture === undefined ? "none" : "texture";
+}
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+console.log(describe(await loadTexture2D(engine, "https://example.com/a.png")));
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "operand-load.ts" },
+    );
+    assert.match(cpp, /bbl::load_file_texture\(/);
+});

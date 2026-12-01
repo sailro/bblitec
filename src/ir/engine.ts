@@ -442,6 +442,34 @@ let readOnlyLiterals = new WeakSet<IrLocal>();
 let wholeLiterals = new WeakSet<IrLocal>();
 
 /**
+ * A local's value from the expression it holds from its start (its
+ * initializer, or the literal a followed call passes it): a primitive's,
+ * or, for an object or an array the program may mutate after, a literal
+ * of primitives no read changes (`readOnlyLiterals`, `wholeLiterals`).
+ */
+function readOnlyValue(
+    local: IrLocal,
+    source: IrExpression,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (readingLocals.has(local)) return UNKNOWN_AT_GENERATION;
+    readingLocals.add(local);
+    try {
+        const value = generationValue(source);
+        return typeof value !== "object" ||
+            value === null ||
+            wholeLiterals.has(local) ||
+            (readOnlyLiterals.has(local) &&
+                Object.values(value).every(
+                    (field) => typeof field !== "object" || field === null,
+                ))
+            ? value
+            : UNKNOWN_AT_GENERATION;
+    } finally {
+        readingLocals.delete(local);
+    }
+}
+
+/**
  * The array or object literal an expression is at generation, where no
  * read changes it (`readOnlyLiterals`): the literal itself, a read-only
  * local's (its initializer, or the argument its parameter is passed), or
@@ -493,26 +521,33 @@ function literalElement(
 
 /**
  * Whether a local holds an array literal of primitives generation knows,
- * so an element read hands no object out of it.
+ * so an element read hands no object out of it: its initializer, or what
+ * every call site passes a parameter (`parameterArguments`).
  */
 function primitiveElements(local: IrLocal, seen = new Set<IrLocal>()): boolean {
-    const initializer = recordInitializer(local);
-    const array = initializer && unview(initializer);
-    if (array?.kind === "local" && !seen.has(array.local)) {
-        seen.add(local);
-        return primitiveElements(array.local, seen);
-    }
-    return (
-        array?.kind === "array" &&
-        array.elements.every((element) => {
-            if (element.spread) return false;
-            const value = generationValue(element.value);
+    const passed = parameterArguments.get(local);
+    const sources =
+        passed && passed.length > 0 ? passed : [recordInitializer(local)];
+    seen.add(local);
+    return sources.every((source) => {
+        const array = source && unview(source);
+        if (array?.kind === "local")
             return (
-                value !== UNKNOWN_AT_GENERATION &&
-                (typeof value !== "object" || value === null)
+                !seen.has(array.local) &&
+                primitiveElements(array.local, new Set(seen))
             );
-        })
-    );
+        return (
+            array?.kind === "array" &&
+            array.elements.every((element) => {
+                if (element.spread) return false;
+                const value = generationValue(element.value);
+                return (
+                    value !== UNKNOWN_AT_GENERATION &&
+                    (typeof value !== "object" || value === null)
+                );
+            })
+        );
+    });
 }
 
 /**
@@ -903,33 +938,17 @@ export function generationValue(
         case "local": {
             const onPath = pathValues.get(expression.local);
             if (onPath && "value" in onPath) return onPath.value;
+            // The literal a followed call passes the parameter on this path.
+            if (onPath)
+                return readOnlyValue(expression.local, onPath.literal);
             if (parameterArguments.has(expression.local)) {
                 const known = knownArgument(expression.local);
                 return known ? generationValue(known) : UNKNOWN_AT_GENERATION;
             }
             const initializer = localInitializers.get(expression.local);
-            if (!initializer || readingLocals.has(expression.local))
-                return UNKNOWN_AT_GENERATION;
-            readingLocals.add(expression.local);
-            try {
-                const value = generationValue(initializer);
-                // An object or an array the program may mutate after its
-                // declaration: only a primitive's value is its initializer's,
-                // or a literal of primitives no read changes
-                // (`readOnlyLiterals`).
-                return typeof value !== "object" ||
-                    value === null ||
-                    wholeLiterals.has(expression.local) ||
-                    (readOnlyLiterals.has(expression.local) &&
-                        Object.values(value).every(
-                            (field) =>
-                                typeof field !== "object" || field === null,
-                        ))
-                    ? value
-                    : UNKNOWN_AT_GENERATION;
-            } finally {
-                readingLocals.delete(expression.local);
-            }
+            return initializer
+                ? readOnlyValue(expression.local, initializer)
+                : UNKNOWN_AT_GENERATION;
         }
         case "element": {
             const object = unview(expression.object);
