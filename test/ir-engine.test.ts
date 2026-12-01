@@ -1617,8 +1617,8 @@ main().catch(console.error);
     );
 });
 
-test("spells a sprite's uv offset, a sprite's patch and a scene disposal callback", () => {
-    const source = `import { addSprite2DIndex, createEngine, createSceneContext, createSprite2DLayer, createSpriteRenderer, disposeSpriteRenderer, loadSpriteAtlas, onSceneDispose, registerScene, registerSpriteRenderer, setSprite2DUvOffset, startEngine, updateSprite2DIndex } from "babylon-lite";
+test("spells a sprite's uv offset, a pick, a sprite's patch and a scene disposal callback", () => {
+    const source = `import { addSprite2DIndex, createEngine, createSceneContext, createSprite2DLayer, createSpriteRenderer, disposeSpriteRenderer, loadSpriteAtlas, onSceneDispose, pickSprite2D, registerScene, registerSpriteRenderer, setSprite2DUvOffset, startEngine, updateSprite2DIndex } from "babylon-lite";
 import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
 const OFFSETS: readonly (readonly [number, number])[] = [[0.25, 0], [0.5, 0.125]];
 async function main(): Promise<void> {
@@ -1640,6 +1640,10 @@ async function main(): Promise<void> {
     registerSpriteRenderer(renderer);
     onSceneDispose(scene, () => disposeSpriteRenderer(renderer));
     await startEngine(engine);
+    const hit = pickSprite2D(renderer.layers, 10, 10);
+    if (hit) updateSprite2DIndex(hit.layer, hit.spriteIndex, { visible: false });
+    canvas.dataset.picked = hit ? String(hit.u) : "miss";
+    canvas.dataset.ready = "true";
 }
 main().catch(console.error);
 `;
@@ -1656,6 +1660,16 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(/);
     assert.match(cpp, /bbl::dispose_sprite_renderer\(/);
+    // A pick: null or its hit's record, off the renderer's layers; its
+    // layer goes back to the engine as a layer's handle.
+    assert.match(
+        cpp,
+        /bbl::ir::Shape::literal\(\{"layer", "spriteIndex", "u", "v"\}\); return bbl::ir::make_object\(shape, \{bbl::ir::box_engine\(hit->layer\)[^;]*; \}\(bbl::pick_sprite_2d\(\S+, bbl::ir::engine_handles<bbl::Sprite2DLayerHandle>\(bbl::ir::engine_array\(bbl::handle_at\([^;]*\.sprite_renderers, [^;]*\)\.layers\), "a sprite layer"\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::update_sprite_2d_index\([^;]*bbl::ir::unbox_engine<bbl::Sprite2DLayerHandle>\(bbl::ir::get\(\w+, "layer"/,
+    );
     // The patch names its color alone: every other field keeps the slot's.
     assert.match(
         cpp,
@@ -2435,11 +2449,14 @@ main().catch(console.error);
     // A frame the run reads off a record is unboxed as a number.
     const read = compileIrSource(
         source(
-            "{ position: [0, 0, 0], sizeWorld: [1, 1], frame: (JSON.parse(\"{\\\"frame\\\": 3}\") as { frame: number }).frame }",
+            '{ position: [0, 0, 0], sizeWorld: [1, 1], frame: (JSON.parse("{\\"frame\\": 3}") as { frame: number }).frame }',
         ),
         { fileName: "lanes.ts" },
     ).cpp;
-    assert.match(read, /bbl::add_billboard_sprite_index\([^\n]*bbl::ir::unbox<double>\(bbl::ir::get\(/);
+    assert.match(
+        read,
+        /bbl::add_billboard_sprite_index\([^\n]*bbl::ir::unbox<double>\(bbl::ir::get\(/,
+    );
 });
 
 test("writes a shader uniform generation resolves to its slot, in order and in a loop", () => {
@@ -3566,7 +3583,9 @@ await startEngine(engine);
 });
 
 test("reparents a container's root or a scene node the run finds under a transform node, a moved root's later write refused", () => {
-    const source = (after: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createTransformNode, loadGltf, registerScene, setParent, startEngine } from "babylon-lite";
+    const source = (
+        after: string,
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createTransformNode, loadGltf, registerScene, setParent, startEngine } from "babylon-lite";
 import type { SceneNode } from "babylon-lite";
 function findNode(root: SceneNode, name: string): SceneNode | undefined {
     if (root.name === name) return root;
@@ -3604,10 +3623,15 @@ await startEngine(engine);
     };
     // The second load's root is its own: its write stays.
     const { cpp } = compileIrSource(
-        source(`setParent(findNode(secondRoot, "inner")!, createTransformNode("puller"));`),
+        source(
+            `setParent(findNode(secondRoot, "inner")!, createTransformNode("puller"));`,
+        ),
         options,
     );
-    assert.match(cpp, /std::visit\(\[&\]\(const auto& node\) \{ using Node = std::decay_t<decltype\(node\)>; if constexpr \(std::is_same_v<Node, bbl::AssetHandle>\) bbl::set_asset_root_parent\(/);
+    assert.match(
+        cpp,
+        /std::visit\(\[&\]\(const auto& node\) \{ using Node = std::decay_t<decltype\(node\)>; if constexpr \(std::is_same_v<Node, bbl::AssetHandle>\) bbl::set_asset_root_parent\(/,
+    );
     // A write through the moved root, or through any root once a node the
     // run picks moved, follows a stale hierarchy (the entry compiler's rule).
     for (const after of [
@@ -3644,7 +3668,10 @@ await startEngine(engine);
         { fileName: "loop-literal.ts" },
     );
     // Iterating the list leaves it as it is: its length is generation's.
-    assert.match(cpp, /bbl::create_box\(\w+, bbl::BoxOptions\{3\.0f, 3\.0f, 3\.0f\}\)/);
+    assert.match(
+        cpp,
+        /bbl::create_box\(\w+, bbl::BoxOptions\{3\.0f, 3\.0f, 3\.0f\}\)/,
+    );
 });
 
 test("clones a mesh into a mesh of its own, its name and material stored on it", () => {
@@ -7197,7 +7224,10 @@ main().catch(console.error);
         fileName: "gltf-cameras.ts",
     });
     assert.match(cpp, /bbl::load_gltf\(\w+, [^;]*, true\)/);
-    assert.match(cpp, /bbl::ir::engine_array\(bbl::handle_at\(\w+\.assets, \w+\)\.cameras\)/);
+    assert.match(
+        cpp,
+        /bbl::ir::engine_array\(bbl::handle_at\(\w+\.assets, \w+\)\.cameras\)/,
+    );
     for (const feature of ["loader:gltf-cameras", "camera:free"] as const)
         assert.ok(manifest.features.includes(feature), feature);
     const tools = optionalNativeFixtureTools(false);
@@ -7329,7 +7359,9 @@ main().catch(console.error);
         assert.ok(manifest.features.includes(feature), feature);
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
-        const output = resolve("artifacts/ir-engine-native/thin-instance-updates");
+        const output = resolve(
+            "artifacts/ir-engine-native/thin-instance-updates",
+        );
         mkdirSync(output, { recursive: true });
         emitUpstreamGenerated(output, manifest.features);
         const file = resolve(output, "main.cpp");

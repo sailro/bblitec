@@ -727,6 +727,14 @@ export function fieldPrimitive(
     return undefined;
 }
 
+/** A sprite renderer's native layer list (`renderer.layers`). */
+export function spriteRendererLayersCpp(
+    engine: string,
+    renderer: string,
+): string {
+    return `${recordAt(`${engine}.sprite_renderers`, renderer)}.layers`;
+}
+
 /**
  * The native collection `owner.property` names where a handle collection
  * rule claims it (`scene.animationGroups`), for an owner held as
@@ -4526,7 +4534,7 @@ export class PropertyAccessLowerer {
             const engine = this.context.requireEngine(owner, expression);
             return {
                 kind: "data",
-                cpp: `${recordAt(`${engine}.sprite_renderers`, owner.cpp)}.layers`,
+                cpp: spriteRendererLayersCpp(engine, owner.cpp),
                 dataType: {
                     kind: "vector",
                     element: {

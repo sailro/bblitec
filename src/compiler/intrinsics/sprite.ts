@@ -16,6 +16,7 @@ import {
 import { handleCppType } from "../data-types/handles.js";
 import {
     ENGINE_OPERATIONS,
+    SPRITE_2D_HIT_FIELDS,
     sprite2DLayerOptionsCpp,
     sprite2DPropsStructCpp,
     billboardOptions,
@@ -868,19 +869,20 @@ function compilePickSprite2D(
             context.checker.getTypeAtLocation(call),
             call,
         ),
-        fields: {
-            layer: {
-                cpp: "hit->layer",
-                accepts: (type) =>
-                    type.kind === "handle" && type.handle === "sprite-layer",
-            },
-            spriteIndex: {
-                cpp: "static_cast<double>(hit->sprite_index)",
-                accepts: numberField,
-            },
-            u: { cpp: "hit->u", accepts: numberField },
-            v: { cpp: "hit->v", accepts: numberField },
-        },
+        fields: Object.fromEntries(
+            SPRITE_2D_HIT_FIELDS.map(([name, cpp]) => [
+                name,
+                {
+                    cpp,
+                    accepts:
+                        name === "layer"
+                            ? (type: DataType) =>
+                                  type.kind === "handle" &&
+                                  type.handle === "sprite-layer"
+                            : numberField,
+                },
+            ]),
+        ),
         probe:
             `const auto hit = bbl::pick_sprite_2d(${engineCpp}, ` +
             `${layerList}, ` +

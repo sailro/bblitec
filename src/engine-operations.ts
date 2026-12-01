@@ -1834,16 +1834,34 @@ export const ANIMATION_ADDITIVE = {
         `bbl::${reference.time ? "set_animation_additive" : "set_animation_additive_from_frame"}(${engine}, ${group}, ${reference.cpp})`,
 } as const;
 
-/** An operation's glTF animation groups, an array value: their handles, each checked as it is unboxed. */
-function animationGroupList(operation: string): EngineArgument {
+/**
+ * An operation's list of engine objects, an array value (`engine_array`'s):
+ * their `handle` handles, each checked as it is unboxed as `kind`.
+ */
+function engineHandleList(
+    operation: string,
+    noun: string,
+    handle: string,
+    kind: string,
+): EngineArgument {
     return {
         kind: "bag",
-        spell: (groups) =>
-            `bbl::ir::engine_handles<bbl::AnimationGroupHandle>(${
-                groups.boxed?.() ??
-                groups.fail(`${operation}'s groups are an array value here.`)
-            }, "an animation group")`,
+        spell: (list) =>
+            `bbl::ir::engine_handles<${handle}>(${
+                list.boxed?.() ??
+                list.fail(`${operation}'s ${noun} are an array value here.`)
+            }, "${kind}")`,
     };
+}
+
+/** An operation's glTF animation groups (`engineHandleList`). */
+function animationGroupList(operation: string): EngineArgument {
+    return engineHandleList(
+        operation,
+        "groups",
+        "bbl::AnimationGroupHandle",
+        "an animation group",
+    );
 }
 
 /** A builder's native struct's initializer with no options passed. */
@@ -2089,6 +2107,28 @@ export function sprite2DPropsStructCpp(props: Sprite2DPropsSpelling): string {
         `${named(props.visible, "true")}, ` +
         `${named(props.z, "0.0")}}`
     );
+}
+
+/** The fields of `pickSprite2D`'s hit, in the pin's order, and their `bbl::Sprite2DPickResult` reads. */
+export const SPRITE_2D_HIT_FIELDS = [
+    ["layer", "hit->layer"],
+    ["spriteIndex", "static_cast<double>(hit->sprite_index)"],
+    ["u", "hit->u"],
+    ["v", "hit->v"],
+] as const;
+
+/**
+ * `pick` (a `std::optional<bbl::Sprite2DPickResult>`) as a plain value:
+ * null, or its record (`SPRITE_2D_HIT_FIELDS`), its layer's handle boxed.
+ */
+export function sprite2DHitValueCpp(pick: string): string {
+    const names = SPRITE_2D_HIT_FIELDS.map(([name]) => `"${name}"`);
+    const values = SPRITE_2D_HIT_FIELDS.map(([name, read]) =>
+        name === "layer"
+            ? `bbl::ir::box_engine(${read})`
+            : `bbl::ir::Value(${read})`,
+    );
+    return `[&](const auto& hit) -> bbl::ir::Value { if (!hit) return bbl::ir::Value(bbl::ir::Null{}); static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${values.join(", ")}}); }(${pick})`;
 }
 
 /**
@@ -3909,7 +3949,12 @@ function physicsShapeFilterMaskOperation(
         ],
         required: 3,
         spell: (_engine, [world, shape, mask]) =>
-            physicsShapeFilterMaskCpp(name, world ?? "", shape ?? "", mask ?? ""),
+            physicsShapeFilterMaskCpp(
+                name,
+                world ?? "",
+                shape ?? "",
+                mask ?? "",
+            ),
         synchronous: true,
     };
 }
@@ -4922,7 +4967,10 @@ export const ENGINE_OPERATIONS = operations({
                 kind: "event-callback",
                 event: PHYSICS_EVENT_INFO.trigger.type,
                 value: (record) =>
-                    physicsInfoValueCpp(PHYSICS_EVENT_INFO.trigger.fields, record),
+                    physicsInfoValueCpp(
+                        PHYSICS_EVENT_INFO.trigger.fields,
+                        record,
+                    ),
             },
         ],
         required: 2,
@@ -6675,6 +6723,30 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [layer, props]) =>
             `bbl::add_sprite_2d_index(${engine}, ${layer}, ${props})`,
+        synchronous: true,
+    },
+    /**
+     * A plain value: null, or the hit's record, its layer's handle boxed
+     * (`sprite2DHitValueCpp`).
+     */
+    pickSprite2D: {
+        features: ["sprite:2d"],
+        parameters: [
+            engineHandleList(
+                "pickSprite2D",
+                "layers",
+                "bbl::Sprite2DLayerHandle",
+                "a sprite layer",
+            ),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (engine, [layers, x, y]) =>
+            sprite2DHitValueCpp(
+                `bbl::pick_sprite_2d(${engine}, ${layers}, ${x}, ${y})`,
+            ),
+        value: true,
         synchronous: true,
     },
     /** Its patch: a field it does not name keeps the slot's (`Sprite2DProps`). */
