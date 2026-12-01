@@ -1395,6 +1395,95 @@ main().catch(console.error);
     );
 });
 
+test("takes the canvas an exported scene function is passed as the engine's surface", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+export async function run(canvas: HTMLCanvasElement): Promise<void> {
+    const start = performance.now();
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.initMs = String(performance.now() - start);
+    canvas.dataset.ready = "true";
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+if (canvas) {
+    void run(canvas);
+}
+`,
+        { fileName: "exported-scene-canvas.ts" },
+    );
+    assert.doesNotMatch(cpp, /initMs|dataset/);
+});
+
+test("runs a recursive material walk over a loaded hierarchy and its clone, storing only on meshes", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-material-walk-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "ball.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "ball", children: [1] }, { name: "shell" }],
+        }),
+    );
+    const source = (test: string) =>
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { TransformNode } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const result = await loadGltf(engine, "ball.glb");
+    addToScene(scene, result);
+    const root = result.entities[0] as TransformNode;
+    const red = createPbrMaterial({ baseColorFactor: [1, 0, 0, 1] });
+    const blue = createPbrMaterial({ baseColorFactor: [0, 0, 1, 1] });
+    function setMaterial(node: TransformNode, mat: typeof red): void {
+        for (const child of node.children) {
+            if (${test}) {
+                setMaterial(child as TransformNode, mat);
+            } else {
+                (child as any).material = mat;
+            }
+        }
+    }
+    setMaterial(root, red);
+    const copy = cloneTransformNode(root);
+    setMaterial(copy, blue);
+    addToScene(scene, copy);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (test: string) =>
+        compileIrSource(source(test), {
+            fileName: join(directory, "main.ts"),
+            readAssetBytes: readAssetBytesSync,
+        });
+    const { cpp } = compile(
+        `"children" in child && "rotationQuaternion" in child && !("_gpu" in child)`,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::scene_node_in\(bbl::SceneNodeHandle\(\w+\), "rotationQuaternion"\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_mesh_material\([^,]+, bbl::ir::scene_node_mesh\(\w+\), \w+\)/,
+    );
+    // Another test proves no mesh: the store's node may be any.
+    assert.throws(
+        () => compile(`"children" in child && !("_gpu" in child)`),
+        /A store the engine reach records/,
+    );
+});
+
 test("reads a glTF container's entities with the punctual lights its loader appends", async (t) => {
     const directory = mkdtempSync(join(tmpdir(), "bblite-ir-lights-"));
     t.after(() => rmSync(directory, { recursive: true, force: true }));

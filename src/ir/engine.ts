@@ -4935,11 +4935,14 @@ function deferHostLookups(program: IrProgram, engine: IrLocal): void {
     if (deferred.length > 0) statements.splice(created() + 1, 0, ...deferred);
 }
 
-/** The program's locals holding a canvas. */
+/** The program's locals holding a canvas, its parameters included. */
 function canvasLocals(program: IrProgram): Set<IrLocal> {
     const canvases = new Set<IrLocal>();
     for (const fn of program.functions)
-        for (const local of fn.locals)
+        for (const local of [
+            ...fn.locals,
+            ...fn.parameters.map((parameter) => parameter.local),
+        ])
             if (libraryName(local.type) === "HTMLCanvasElement")
                 canvases.add(local);
     return canvases;
