@@ -4189,6 +4189,40 @@ main().catch(console.error);
         /bbl::set_mesh_material\(\w+, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\(\w+, 0\.0\), "a mesh"\), /,
     );
     assert.ok(manifest.features.includes("scene:node-transforms"));
+    // A loop over the fill binds one of its meshes; a loaded material's
+    // base colour texture is its source's, or undefined where it has none.
+    const looped = (store: string) => `    const meshes: Mesh[] = [];
+    for (const entity of container.entities) {
+        visit(entity, meshes);
+    }
+    for (const mesh of meshes) {
+        const pbr = mesh.material as PbrMaterialProps;
+        const standard = createStandardMaterial();
+        ${store}
+        mesh.material = standard;
+    }`;
+    const sourced = compile(
+        looped(
+            "if (pbr.baseColorTexture) { standard.diffuseTexture = pbr.baseColorTexture; }",
+        ),
+    );
+    assert.match(
+        sourced.cpp,
+        /bbl::ir::truthy\(\[&\]\(const auto& owner\) \{ return bbl::material_texture_present\(\w+, owner, bbl::MaterialTextureSlot::base_color\) \? bbl::ir::box_engine\(bbl::material_source_texture\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\) : bbl::ir::Value\(\); \}\(\w+\)\)/,
+    );
+    assert.match(
+        sourced.cpp,
+        /bbl::set_standard_diffuse_texture\(\w+, \w+, bbl::StoredTexture\{bbl::ir::unbox_engine<bbl::StoredTexture>\(/,
+    );
+    assert.match(sourced.cpp, /bbl::set_mesh_material\(\w+, \w+, \w+\);/);
+    assert.ok(
+        sourced.manifest.features.includes("material:source-texture-read"),
+    );
+    // The pin clears the slot for undefined, which the setter does not take.
+    refuses(
+        "A diffuse texture that may be absent is not reached yet.",
+        looped("standard.diffuseTexture = pbr.baseColorTexture;"),
+    );
     // A loop over a proven worklist's call: every mesh of the container, so
     // a stamp in its body is the container's, and packaging proves the walk.
     const walked = compile(`    for (const mesh of collectMeshes(container)) {
@@ -5399,6 +5433,34 @@ main().catch(console.error);
     );
 });
 
+test("spells a capsule's options in the pin's order, an unnamed one zero", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createCapsule, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createCapsule(engine, { height: 2, radius: 0.5, tessellation: 12 }));
+    addToScene(scene, createCapsule(engine));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "capsule.ts" },
+    );
+    assert.ok(manifest.features.includes("mesh:capsule"));
+    assert.match(
+        cpp,
+        /bbl::create_capsule\(\w+, bbl::CapsuleOptions\{2\.0, 0\.5, 0\.0, 0\.0, 12\.0, 0\.0, 0\.0, 0\.0, 0\.0\}\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_capsule\(\w+, bbl::CapsuleOptions\{0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0, 0\.0\}\)/,
+    );
+});
+
 test("follows a helper with a defaulted and a rest parameter, its default reached at the call", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
@@ -6263,6 +6325,47 @@ main().catch(console.error);
         { fileName: "runtime-pixels.ts" },
     );
     assert.ok(cpp.includes("bbl::ir::u8_array("), cpp);
+});
+
+test("creates pixels textures out of run order, from a producer taking arguments, their options the same each run", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createTexture2DFromPixels, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Texture2D } from "babylon-lite";
+export function gray(size: number, level: number): Uint8Array {
+    return new Uint8Array(size * size * 4).fill(level);
+}
+class Cache {
+    private readonly textures = new Map<number, Texture2D>();
+    constructor(private readonly engine: EngineContext) {}
+    get(level: number): Texture2D {
+        const cached = this.textures.get(level);
+        if (cached) return cached;
+        const texture = createTexture2DFromPixels(this.engine, gray(2, level), 2, 2, { addressModeU: "repeat", addressModeV: "repeat" });
+        this.textures.set(level, texture);
+        return texture;
+    }
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const cache = new Cache(engine);
+    cache.get(128);
+    cache.get(64);
+    addToScene(scene, createPlane(engine, { width: 1, height: 1 }));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "pixels-cache.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_texture_2d_from_pixels\([^;]*\w+_gray\(/,
+    );
+    assert.ok(manifest.features.includes("texture:pixels"));
+    assert.equal(manifest.assets?.some((asset) => asset.kind === "pixels") ?? false, false);
 });
 
 test("walks a for...of once per element where its body records per call", () => {
@@ -7578,6 +7681,25 @@ if (Math.random() > 0.5) removeFromScene(scene, box);
                 { fileName: "remove-late-light.ts" },
             ),
         /records per call, where the engine reach does not walk it once in run order/,
+    );
+    // In run order, a mesh whichever builder made it, which the reach
+    // need not know: its type says it is one.
+    const unknown = compileIrSource(
+        source("").replace(
+            "addToScene(scene, light);",
+            `addToScene(scene, light);
+const meshes: Mesh[] = [];
+meshes.push(Math.random() > 0.5 ? createBox(engine) : box);
+removeFromScene(scene, meshes[0]!);`,
+        ).replace(
+            'from "babylon-lite";',
+            'from "babylon-lite";\nimport type { Mesh } from "babylon-lite";',
+        ),
+        { fileName: "remove-unknown-mesh.ts" },
+    );
+    assert.match(
+        unknown.cpp,
+        /bbl::remove_from_scene\([^;]*, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\([^;]*, 0\.0\), "a mesh"\)\)/,
     );
 });
 

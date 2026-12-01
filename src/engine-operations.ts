@@ -1172,6 +1172,53 @@ export const CYLINDER_OPTIONS: EngineOptions<
     initializer: joinedFields,
 };
 
+/**
+ * `CapsuleOptions`, in the pin's option order, which is the record's. The
+ * one builder that resolves its options by truthiness
+ * (`options.height ? options.height : 1`), so an omitted option and a zero
+ * are one answer: the record carries zero for an option the scene did not
+ * name, and the native body supplies every default itself (`radiusTop` to
+ * `radius`, each cap to `capSubdivisions`).
+ */
+export const CAPSULE_OPTIONS: EngineOptions<
+    [string, string, string, string, string, string, string, string, string]
+> = {
+    names: [
+        "height",
+        "radius",
+        "radiusTop",
+        "radiusBottom",
+        "tessellation",
+        "subdivisions",
+        "capSubdivisions",
+        "topCapSubdivisions",
+        "bottomCapSubdivisions",
+    ],
+    forms: {
+        height: "double",
+        radius: "double",
+        radiusTop: "double",
+        radiusBottom: "double",
+        tessellation: "double",
+        subdivisions: "double",
+        capSubdivisions: "double",
+        topCapSubdivisions: "double",
+        bottomCapSubdivisions: "double",
+    },
+    fields: (option) => [
+        option("height") ?? doubleLiteral(0),
+        option("radius") ?? doubleLiteral(0),
+        option("radiusTop") ?? doubleLiteral(0),
+        option("radiusBottom") ?? doubleLiteral(0),
+        option("tessellation") ?? doubleLiteral(0),
+        option("subdivisions") ?? doubleLiteral(0),
+        option("capSubdivisions") ?? doubleLiteral(0),
+        option("topCapSubdivisions") ?? doubleLiteral(0),
+        option("bottomCapSubdivisions") ?? doubleLiteral(0),
+    ],
+    initializer: joinedFields,
+};
+
 /** `PlaneOptions`: each side defaulting to `size`, which defaults to 1; floats. */
 export const PLANE_OPTIONS: EngineOptions<[string, string]> = {
     names: ["size", "width", "height"],
@@ -2192,6 +2239,7 @@ const torusOptions = spelledOptions(TORUS_OPTIONS);
 const torusKnotOptions = spelledOptions(TORUS_KNOT_OPTIONS);
 const planeOptions = spelledOptions(PLANE_OPTIONS);
 const cylinderOptions = spelledOptions(CYLINDER_OPTIONS);
+const capsuleOptions = spelledOptions(CAPSULE_OPTIONS);
 const fogOptions = spelledOptions(FOG_OPTIONS);
 
 /**
@@ -4785,7 +4833,8 @@ export const ENGINE_OPERATIONS = operations({
             { kind: "pixels" },
             { kind: "number", precision: "double" },
             { kind: "number", precision: "double" },
-            { kind: "prepared" },
+            // Options generation knows, the same at every run of the call.
+            { kind: "prepared", anywhere: true },
         ],
         required: 4,
         spell: (_engine, [engine, pixels, width, height, options]) =>
@@ -4852,6 +4901,25 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (_engine, [engine, options]) =>
             `bbl::create_cylinder(${engine}, bbl::CylinderOptions{${options ?? defaultOptionFields(CYLINDER_OPTIONS, "double")}})`,
+        result: "mesh",
+        synchronous: true,
+    },
+    /** A data mesh, as `createCylinder`: its options by truthiness (`CAPSULE_OPTIONS`). */
+    createCapsule: {
+        sceneMesh: "from-data",
+        sceneMeshStreams: {
+            hasUv2: false,
+            hasTangents: false,
+            hasColors: false,
+        },
+        features: ["mesh:capsule"],
+        parameters: [
+            handle("engine"),
+            { kind: "options", options: capsuleOptions, precision: "double" },
+        ],
+        required: 1,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_capsule(${engine}, bbl::CapsuleOptions{${options ?? defaultOptionFields(CAPSULE_OPTIONS, "double")}})`,
         result: "mesh",
         synchronous: true,
     },
