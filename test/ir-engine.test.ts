@@ -3221,6 +3221,46 @@ main().catch(console.error);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 
+test("binds a vector set's receiver that runs code once, before the lane's writes", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const meshes = [createBox(engine, 1), createBox(engine, 1)];
+    for (const mesh of meshes) addToScene(scene, mesh);
+    let at = 0;
+    meshes[at++].scaling.set(-1, at, 1);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "receiver-once.ts" },
+    );
+    // One read of the element, its index stepped once, before the operand
+    // that reads the index: the store and the dirty mark take the mesh.
+    assert.match(
+        cpp,
+        /const auto (t\d+) = [^\n]*l\d+_meshes[^\n]*;\s*bbl::handle_at\([^;]*, \1\)\.scaling = bbl::Vec3\{-1\.0f, static_cast<float>\([^;]*at[^;]*\), 1\.0f\};\s*bbl::mark_mesh_dirty\(\w+, \1\);/,
+    );
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/receiver-once");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
 test("splits a material helper per call site where a setter in it takes what each call passes", () => {
     const { manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, loadTexture2D, registerScene, setPbrMetallicReflectance, startEngine } from "babylon-lite";

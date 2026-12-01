@@ -1686,28 +1686,26 @@ class ProgramEmitter {
         )
             return undefined;
         const vector = value.callee.receiver;
-        const object = this.engineOperand(vector.object, scope);
-        const [only] = value.arguments;
-        if (!only?.spread || value.arguments.length !== 1)
-            return this.engine(value.node, scope).vectorSet(
-                object,
-                vector.name,
-                value.arguments.map((argument) => {
-                    if (argument.spread)
-                        refuseEngine(
-                            argument.value.node,
-                            "A spread argument of an engine vector's set beside others is not spelled.",
-                        );
-                    return this.engineOperand(argument.value, scope);
-                }),
-                value.node,
-            );
-        // One array value spread: bound once, then read lane by lane.
+        // A receiver that runs code bound once before the writes (a mesh's
+        // lane writes it, then marks it dirty); the operands follow it, in
+        // order, in the vector's braced initializer.
         const bindings: EngineBinding[] = [];
+        const object = this.engineOperand(vector.object, scope, bindings, true);
+        const [only] = value.arguments;
         const statements = this.engine(value.node, scope).vectorSet(
             object,
             vector.name,
-            { spread: this.engineOperand(only.value, scope, bindings) },
+            only?.spread && value.arguments.length === 1
+                ? // One array value spread: bound once, then read lane by lane.
+                  { spread: this.engineOperand(only.value, scope, bindings) }
+                : value.arguments.map((argument) => {
+                      if (argument.spread)
+                          refuseEngine(
+                              argument.value.node,
+                              "A spread argument of an engine vector's set beside others is not spelled.",
+                          );
+                      return this.engineOperand(argument.value, scope);
+                  }),
             value.node,
         );
         return [
