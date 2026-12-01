@@ -1348,6 +1348,165 @@ main().catch(console.error);
     );
 });
 
+test("reads an effect task's and a scene's clear colour off a record, never a default in its place", () => {
+    const source = (
+        clear: string,
+        extra = "",
+    ) => `import { addTaskAtStart, addToScene, createArcRotateCamera, createEffectRenderTask, createEffectWrapper, createEngine, createRenderTargetTexture, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+export const CLEAR = ${clear};
+const SCENE_CLEAR = { r: 0.2, g: 0.3, b: 0.4, a: 1 };
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.clearColor = SCENE_CLEAR;${extra}
+    const { rt } = createRenderTargetTexture(engine, { lbl: "rtt", format: "rgba8unorm", samples: 1, size: { width: 64, height: 64 } });
+    const effect = createEffectWrapper(engine, {
+        name: "fill",
+        fragmentWGSL: "@fragment fn effectFragment(input:EffectVertexOutput)->@location(0) vec4<f32>{return vec4<f32>(0.0,1.0,0.0,1.0);}",
+    });
+    addTaskAtStart(scene, createEffectRenderTask({ name: "fill", effect, target: rt, clear: true, clearColor: CLEAR }, engine, scene));
+    addToScene(scene, createSphere(engine));
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (clear: string, extra?: string) =>
+        compileIrSource(source(clear, extra), {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "effect-clear.ts",
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const { cpp } = compile("{ r: 0.82, g: 0.8, b: 0.86, a: 1 }");
+    for (const channel of ["r", "g", "b", "a"])
+        assert.match(
+            cpp,
+            new RegExp(`bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`),
+        );
+    // A literal local stored whole to an engine property never read back.
+    assert.match(cpp, /\.clear_color = bbl::Color4\{0\.2f, 0\.3f, 0\.4f, 1\.0f\};/);
+    assert.throws(
+        () => compile("{ r: 0.82, g: 0.8 }"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "An effect render task's clear colour generation does not know is not reached yet.",
+    );
+    // A program reading the property back may write through it.
+    assert.throws(
+        () =>
+            compile(
+                "{ r: 0.82, g: 0.8, b: 0.86, a: 1 }",
+                "\n    scene.clearColor.r = 0.5;",
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "clearColor takes an { r, g, b, a } colour generation knows here.",
+    );
+});
+
+test("spells a sprite's uv offset and a scene disposal callback", () => {
+    const source = `import { addSprite2DIndex, createEngine, createSceneContext, createSprite2DLayer, createSpriteRenderer, disposeSpriteRenderer, loadSpriteAtlas, onSceneDispose, registerScene, registerSpriteRenderer, setSprite2DUvOffset, startEngine } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+const OFFSETS: readonly (readonly [number, number])[] = [[0.25, 0], [0.5, 0.125]];
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await registerScene(scene);
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+    });
+    const layer = createSprite2DLayer(atlas, { capacity: 4, depth: "none" });
+    for (let index = 0; index < 2; index++) {
+        addSprite2DIndex(layer, { positionPx: [10 + index * 20, 10], sizePx: [16, 16], frame: 0 });
+        const offset = OFFSETS[index]!;
+        setSprite2DUvOffset(layer, index, [offset[0], offset[1]]);
+    }
+    const renderer = createSpriteRenderer(engine, { layers: [layer] });
+    registerSpriteRenderer(renderer);
+    onSceneDispose(scene, () => disposeSpriteRenderer(renderer));
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: resolve(
+            "corpus/babylon-lite/lab/lite/src/lite",
+            "sprite-uv.ts",
+        ),
+        publicUrl: pinnedLabPublicUrl(),
+    });
+    assert.match(
+        cpp,
+        /bbl::set_sprite_2d_uv_offset\(\w+, \w+, [^;]*bbl::Vec2\{static_cast<float>\([^;]*\), static_cast<float>\(/,
+    );
+    assert.match(cpp, /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(/);
+    assert.match(cpp, /bbl::dispose_sprite_renderer\(/);
+    assert.ok(manifest.features.includes("sprite:uv-scroll"));
+});
+
+test("spells an orthographic camera's bounds and its live half height", () => {
+    const source = (
+        bounds: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableOrthographicCamera, registerScene, startEngine } from "babylon-lite";
+const HALF = 6;
+function plane(width: number): number | null {
+    return width > 2 ? 1 : null;
+}
+function half(width: number): number | undefined {
+    return width > 2 ? 1 : undefined;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 30, { x: 0, y: 0, z: 0 });
+    const ortho = enableOrthographicCamera(camera, ${bounds});
+    scene.camera = camera;
+    ortho.halfHeight = canvas.width / 100;
+    addToScene(scene, createBox(engine, 2));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (bounds: string) =>
+        compileIrSource(source(bounds), {
+            fileName: resolve(
+                "corpus/babylon-lite/lab/lite/src/lite",
+                "ortho.ts",
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        });
+    const { cpp, manifest } = compile("{ halfHeight: HALF, left: -4, top: null }");
+    assert.match(
+        cpp,
+        /bbl::enable_orthographic_camera\(\w+, \w+, [^,]*HALF[^,]*, std::optional<double>\(+-4\.0\)+, std::nullopt, std::nullopt, std::nullopt\)/,
+    );
+    assert.match(cpp, /\.ortho_half_height = /);
+    assert.ok(manifest.features.includes("camera:orthographic"));
+    assert.throws(
+        () => compile("{ left: plane(canvas.width) }"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "An orthographic plane generation does not know as a number or null is not reached yet.",
+    );
+    assert.throws(
+        () => compile("{ halfHeight: half(canvas.width) }"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "An orthographic half height that may be undefined is not reached yet.",
+    );
+});
+
 test("knows a set-only map's value at a key generation knows", () => {
     const source = (
         extra: string,
@@ -4548,7 +4707,7 @@ main().catch(console.error);
     assert.equal(callbacks.length, 2, cpp);
 });
 
-test("spells a mesh's visibility, and walks a scene disposal callback for emission to spell", () => {
+test("spells a mesh's visibility, and a scene disposal callback", () => {
     const program = (
         dispose: string,
     ) => `import { createEngine, createSceneContext, createSphere, addToScene, setSubtreeVisible, onSceneDispose, registerScene, startEngine } from "babylon-lite";
@@ -4569,19 +4728,17 @@ main().catch(console.error);
         fileName: "subtree-visible.ts",
     });
     assert.ok(cpp.includes("bbl::set_mesh_visible("), cpp);
-    assert.throws(
-        () =>
-            compileIrSource(
-                program(
-                    "onSceneDispose(scene, () => setSubtreeVisible(sphere, false));",
-                ),
-                {
-                    fileName: "scene-dispose.ts",
-                },
-            ),
-        (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail === "A callback is not spelled yet.",
+    const disposed = compileIrSource(
+        program(
+            "onSceneDispose(scene, () => setSubtreeVisible(sphere, false));",
+        ),
+        {
+            fileName: "scene-dispose.ts",
+        },
+    ).cpp;
+    assert.match(
+        disposed,
+        /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(/,
     );
 });
 

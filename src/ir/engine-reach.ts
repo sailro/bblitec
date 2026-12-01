@@ -5,6 +5,7 @@ import {
     fixedTupleElements,
     holdsOnly,
     isNullable,
+    valueKindOf,
 } from "../compiler/type-facts.js";
 import {
     assetPathCpp,
@@ -94,7 +95,8 @@ import {
     frameGraphTaskFeatures,
     geometryRendererTaskCpp,
     renderTextureFieldCpp,
-    taskClearColorCpp,
+    clearColorCpp,
+    ORTHOGRAPHIC_PLANES,
     postProcessCompositeCpp,
     postProcessTaskCpp,
     sceneContextCreationCpp,
@@ -3914,28 +3916,55 @@ export function engineReach(
                             'SpriteRenderer layers require depth: "none"; attach depth-enabled layers to a scene.',
                         );
                 }
-                const clearValue = objectField(options, "clearValue");
-                const color = clearValue && generationValue(clearValue);
-                // A colour other than an object literal is read channel by
-                // channel at run time: generation knows all four.
-                const literal =
-                    clearValue && unview(clearValue).kind === "object";
+                // The entry compiler spells a literal colour the program
+                // retains with a reader: generation knows its channels too.
+                retainedClearColor(
+                    objectField(options, "clearValue"),
+                    true,
+                    "A sprite clear colour generation does not know is not reached yet.",
+                );
+                sceneManifest.recordPureSpriteVertex();
+                return undefined;
+            }
+            case "createEffectRenderTask": {
+                const options = argument(call, 0);
+                retainedClearColor(
+                    options && objectField(options, "clearColor"),
+                    false,
+                    "An effect render task's clear colour generation does not know is not reached yet.",
+                );
+                return undefined;
+            }
+            // A plane emission reads at run time could be null, which the
+            // pin derives and a number conversion would not; an omitted
+            // half height takes the pin's default, never NaN.
+            case "enableOrthographicCamera": {
+                const bounds = argument(call, 1);
+                if (!bounds) return undefined;
+                if (unview(bounds).kind !== "object")
+                    return refuse(
+                        bounds.node,
+                        "enableOrthographicCamera's bounds are an object literal here.",
+                    );
+                for (const plane of ORTHOGRAPHIC_PLANES) {
+                    const value = objectField(bounds, plane);
+                    const known = value && generationValue(value);
+                    if (value && known !== null && typeof known !== "number")
+                        refuse(
+                            value.node,
+                            "An orthographic plane generation does not know as a number or null is not reached yet.",
+                        );
+                }
+                const halfHeight = objectField(bounds, "halfHeight");
                 if (
-                    clearValue &&
-                    (!isKnownRecord(color) ||
-                        !Object.values(color).every(
-                            (channel) => typeof channel === "number",
-                        ) ||
-                        (!literal &&
-                            !["r", "g", "b", "a"].every(
-                                (channel) => typeof color[channel] === "number",
-                            )))
+                    halfHeight &&
+                    typeof generationValue(halfHeight) !== "number" &&
+                    valueKindOf(halfHeight.type) !== "number"
                 )
                     refuse(
-                        clearValue.node,
-                        "A sprite clear colour generation does not know is not reached yet.",
+                        halfHeight.node,
+                        "An orthographic half height that may be undefined is not reached yet.",
                     );
-                sceneManifest.recordPureSpriteVertex();
                 return undefined;
             }
             case "createFacingBillboardSystem":
@@ -8471,7 +8500,7 @@ function spelledTaskDescriptor(
             known.sampleCount ??
             ((name) =>
                 bag.fail(`The task's ${name} is a count generation knows.`)),
-        color4: (name) => taskClearColorCpp(field(name)),
+        color4: (name) => clearColorCpp(field(name)),
     };
 }
 
@@ -9622,6 +9651,32 @@ function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
             }
     }
     return running;
+}
+
+/**
+ * A clear colour an engine object retains and reads each frame (a sprite
+ * renderer's `clearValue`, an effect task's `clearColor`): an object
+ * literal, each absent channel the pin's default, else a colour whose four
+ * channels generation knows, so no write changes it after emission reads
+ * them at run time (`clearColorCpp`). `knownLiteral` requires a
+ * literal's channels known too.
+ */
+function retainedClearColor(
+    color: IrExpression | undefined,
+    knownLiteral: boolean,
+    refusal: string,
+): void {
+    if (!color) return;
+    const known = generationValue(color);
+    const literal = unview(color).kind === "object";
+    // Its channels `names` (all it has by default), each a number.
+    const numbers = (names?: readonly string[]): boolean =>
+        isKnownRecord(known) &&
+        (names ?? Object.keys(known)).every(
+            (name) => typeof known[name] === "number",
+        );
+    if (literal ? knownLiteral && !numbers() : !numbers(["r", "g", "b", "a"]))
+        refuse(color.node, refusal);
 }
 
 function refuseUnknownOperation(name: string, call: IrExpression): never {

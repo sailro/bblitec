@@ -109,6 +109,45 @@ export interface SpelledField {
     readonly fail: (message: string) => never;
 }
 
+/** The clip planes `OrthographicBoundsOptions` names, in the native call's order. */
+export const ORTHOGRAPHIC_PLANES = ["left", "right", "bottom", "top"] as const;
+
+/**
+ * `enableOrthographicCamera`'s bounds after the camera: the half height,
+ * then the planes (`ORTHOGRAPHIC_PLANES`, each an optional) where one is set.
+ */
+export function orthographicBoundsCpp(
+    halfHeight: string,
+    planes: readonly string[],
+): string {
+    return planes.every((plane) => plane === "std::nullopt")
+        ? halfHeight
+        : `${halfHeight}, ${planes.join(", ")}`;
+}
+
+/**
+ * `OrthographicBoundsOptions` from an object literal: the pin's half height
+ * default 1, a plane null or omitted derived (the engine reach requires
+ * generation to know each plane given, a number or null).
+ */
+function orthographicBoundsFromBag(bounds: SpelledField): string {
+    if (!bounds.names)
+        return bounds.fail("enableOrthographicCamera's bounds are an object literal here.");
+    for (const name of bounds.names)
+        if (name !== "halfHeight" && !(ORTHOGRAPHIC_PLANES as readonly string[]).includes(name))
+            bounds.fail(`enableOrthographicCamera's bounds have no '${name}'.`);
+    const number = (field: SpelledField): string =>
+        field.number?.() ?? field.fail("An orthographic bound is a number here.");
+    const halfHeight = bounds.field?.("halfHeight");
+    return orthographicBoundsCpp(
+        halfHeight ? number(halfHeight) : "1.0",
+        ORTHOGRAPHIC_PLANES.map((name) => {
+            const plane = bounds.field?.(name);
+            return !plane || plane.isNull ? "std::nullopt" : `std::optional<double>(${number(plane)})`;
+        }),
+    );
+}
+
 /**
  * `setParent(child, parent)` as both pipelines spell it: a transform node
  * under another or none, a mesh under a mesh, a transform node or none (no
@@ -344,7 +383,7 @@ const SPRITE_2D_PROPS: readonly string[] = [
 
 /**
  * The native form an argument takes: a handle, a number at a precision, a
- * three-lane vector (`bbl::Vec3`, `bbl::Vec3d`), a colour (`bbl::Color3`),
+ * two- or three-lane vector (`bbl::Vec2`, `bbl::Vec3`, `bbl::Vec3d`), a colour (`bbl::Color3`),
  * a builder's options struct at a precision, the canvas, which the PAL
  * surface replaces and which spells nothing, or an argument no spelling
  * takes yet (`createEngine`'s options), which refuses when passed.
@@ -352,6 +391,8 @@ const SPRITE_2D_PROPS: readonly string[] = [
 export type EngineArgument =
     | { readonly kind: "handle"; readonly handle: EngineObjectKind }
     | { readonly kind: "number"; readonly precision: "float" | "double" }
+    /** A two-lane vector (`bbl::Vec2`). */
+    | { readonly kind: "vec2" }
     | { readonly kind: "vec3"; readonly precision: "float" | "double" }
     | { readonly kind: "color3" }
     | { readonly kind: "color4" }
@@ -1077,8 +1118,9 @@ export function spriteClearColorCpp(
 
 /**
  * `bbl::SpriteRendererOptions` from an options bag spelled at run time: an
- * array literal of layers, and a clear colour whose channels generation
- * knows (the engine reach refuses a retained one), so it needs no reader.
+ * array literal of layers, and a clear colour (`clearColorCpp`) whose
+ * channels generation knows (the engine reach refuses a retained one), so
+ * it needs no reader.
  */
 function spriteRendererOptionsFromBag(options: SpelledField): string {
     const layers = options.field?.("layers")?.elements?.();
@@ -1087,27 +1129,12 @@ function spriteRendererOptionsFromBag(options: SpelledField): string {
             "createSpriteRenderer's layers are spelled from an array literal only.",
         );
     const clearValue = options.field?.("clearValue");
-    // An object literal's channels, each absent one the pin's default; any
-    // other colour's four channels read off it at run time, which the
-    // engine reach requires generation to know all of.
-    const channels = ["r", "g", "b", "a"] as const;
-    const read =
-        clearValue && !clearValue.field
-            ? (clearValue.numberFields?.(channels) ??
-              clearValue.fail(
-                  "createSpriteRenderer's clearValue is an object literal or a record of its four channels here.",
-              ))
-            : undefined;
     return spriteRendererOptionsCpp(
         `{${layers.map((layer) => layer.cpp).join(", ")}}`,
         options.field?.("clear")?.cpp ?? "true",
         {
             color: clearValue
-                ? spriteClearColorCpp((name) =>
-                      read
-                          ? read[channels.indexOf(name)]
-                          : clearValue.field?.(name)?.cpp,
-                  )
+                ? clearColorCpp(clearValue)
                 : SPRITE_CLEAR_COLOR_DEFAULT,
             reader: "{}",
         },
@@ -1974,9 +2001,7 @@ function effectTaskOptionsFromBag(options: SpelledField): string {
         required("effect"),
         required("target"),
         field("clear")?.cpp ?? "true",
-        clearColor
-            ? spriteClearColorCpp((name) => clearColor.field?.(name)?.cpp)
-            : EFFECT_CLEAR_COLOR_DEFAULT,
+        clearColor ? clearColorCpp(clearColor) : EFFECT_CLEAR_COLOR_DEFAULT,
     );
 }
 
@@ -2011,7 +2036,7 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
     return renderTaskOptionsCpp({
         name: field("name")?.cpp ?? '"render-task"',
         target,
-        clearColor: clearColor ? taskClearColorCpp(clearColor) : "std::nullopt",
+        clearColor: clearColor ? clearColorCpp(clearColor) : "std::nullopt",
         clear: field("clr")?.cpp ?? "true",
         camera: camera?.cpp ?? `${engineObjectCppType("camera")}{}`,
         hasCamera: camera !== undefined,
@@ -2145,11 +2170,12 @@ export function geometryRendererTaskCpp(
 }
 
 /**
- * A task's clear colour: an object literal's channels, a native colour
- * field (`scene.clearColor`), or a colour value's channels read at run
- * time.
+ * A clear colour (a task's, an effect task's, a sprite renderer's): an
+ * object literal's channels, each absent one the pin's default, a native
+ * colour field (`scene.clearColor`), or a colour value's four channels
+ * read at run time; never a default in place of a channel it has.
  */
-export function taskClearColorCpp(color: SpelledField): string {
+export function clearColorCpp(color: SpelledField): string {
     if (color.field)
         return spriteClearColorCpp((name) => color.field?.(name)?.cpp);
     const native = color.color4?.();
@@ -3349,6 +3375,19 @@ export const ENGINE_OPERATIONS = operations({
         result: "mesh",
         synchronous: true,
     },
+    /** Its bounds (`orthographicBoundsCpp`); the camera is the live bounds object it returns. */
+    enableOrthographicCamera: {
+        features: ["camera:orthographic"],
+        parameters: [
+            handle("camera"),
+            { kind: "bag", spell: orthographicBoundsFromBag },
+        ],
+        required: 1,
+        spell: (engine, [camera, bounds]) =>
+            `bbl::enable_orthographic_camera(${engine}, ${camera}, ${bounds ?? orthographicBoundsCpp("1.0", ORTHOGRAPHIC_PLANES.map(() => "std::nullopt"))})`,
+        result: "camera-ortho",
+        synchronous: true,
+    },
     createFreeCamera: {
         ordered: true,
         features: ["camera:free"],
@@ -3703,6 +3742,30 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [renderer]) =>
             `bbl::register_sprite_renderer(${engine}, ${renderer})`,
+        synchronous: true,
+    },
+    disposeSpriteRenderer: {
+        features: ["renderer:sprite"],
+        parameters: [handle("sprite-renderer")],
+        required: 1,
+        spell: (engine, [renderer]) =>
+            `bbl::dispose_sprite_renderer(${engine}, ${renderer})`,
+        synchronous: true,
+    },
+    /**
+     * Importing the setter is the pin's own opt-in to the widened layout
+     * (`sprite:uv-scroll`): the attribute row and the shader reading it.
+     */
+    setSprite2DUvOffset: {
+        features: ["sprite:2d", "sprite:uv-scroll"],
+        parameters: [
+            handle("sprite-layer"),
+            { kind: "number", precision: "double" },
+            { kind: "vec2" },
+        ],
+        required: 3,
+        spell: (engine, [layer, index, offset]) =>
+            `bbl::set_sprite_2d_uv_offset(${engine}, ${layer}, ${index}, ${offset})`,
         synchronous: true,
     },
     /**

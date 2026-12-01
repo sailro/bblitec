@@ -1,4 +1,8 @@
-import { ENGINE_OPERATIONS } from "../../engine-operations.js";
+import {
+    ENGINE_OPERATIONS,
+    ORTHOGRAPHIC_PLANES,
+    orthographicBoundsCpp,
+} from "../../engine-operations.js";
 import { EmissionSet, writable } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -344,11 +348,8 @@ export function compileCameraIntrinsic(
             const camera = context.compileValue(argumentAt(call, 0));
             context.expectKind(camera, "camera", argumentAt(call, 0));
             let halfHeight = "1.0";
-            const planes = new Map(
-                ["left", "right", "bottom", "top"].map((name) => [
-                    name,
-                    "std::nullopt",
-                ]),
+            const planes = new Map<string, string>(
+                ORTHOGRAPHIC_PLANES.map((name) => [name, "std::nullopt"]),
             );
             const options = call.arguments[1];
             if (options) {
@@ -372,18 +373,16 @@ export function compileCameraIntrinsic(
                     halfHeight = context.compileNumber(value, "double");
                 }
             }
-            context.reachFeature("camera:orthographic", call);
+            const operation = ENGINE_OPERATIONS.enableOrthographicCamera;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             const engine = context.requireEngine(camera, call);
-            const planeArguments = [...planes.values()].every(
-                (value) => value === "std::nullopt",
-            )
-                ? ""
-                : `, ${[...planes.values()].join(", ")}`;
             return {
                 kind: "camera-ortho",
-                cpp:
-                    `bbl::enable_orthographic_camera(` +
-                    `${engine}, ${camera.cpp}, ${halfHeight}${planeArguments})`,
+                cpp: operation.spell(engine, [
+                    camera.cpp,
+                    orthographicBoundsCpp(halfHeight, [...planes.values()]),
+                ]),
                 engineCpp: engine,
             };
         }

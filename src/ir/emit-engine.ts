@@ -474,11 +474,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             operand.expression.node,
                             `${name}'s callback is not one the engine reach walked.`,
                         );
+                    // The function value the runtime calls later with no argument.
                     if (parameter.kind === "callback")
-                        return refuse(
-                            operand.expression.node,
-                            "A callback is not spelled yet.",
-                        );
+                        return `bbl::ir::void_callback(${operand.cpp})`;
                     // The function value the runtime calls with each event
                     // record, as the program's value.
                     if (parameter.kind === "event-callback")
@@ -1398,29 +1396,44 @@ function spellArgument(
                 );
             return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;
         }
+        case "vec2":
         case "vec3":
         case "color3": {
             const float =
-                parameter.kind === "color3" || parameter.precision === "float";
+                parameter.kind !== "vec3" || parameter.precision === "float";
             const type =
                 parameter.kind === "color3"
                     ? "bbl::Color3"
-                    : float
-                      ? "bbl::Vec3"
-                      : "bbl::Vec3d";
+                    : parameter.kind === "vec2"
+                      ? "bbl::Vec2"
+                      : float
+                        ? "bbl::Vec3"
+                        : "bbl::Vec3d";
+            const count = parameter.kind === "vec2" ? 2 : 3;
             // The lanes generation knows, else the operand's at run time.
-            const known = vectorLanes(generationValue(operand.expression));
+            const value = generationValue(operand.expression);
+            const known =
+                count === 2
+                    ? value === UNKNOWN_AT_GENERATION
+                        ? undefined
+                        : vectorLanes2(value)
+                    : vectorLanes(value);
             const lanes =
                 known?.map((lane) =>
                     float ? floatLiteral(lane) : doubleLiteral(lane),
                 ) ??
-                runtimeLanes(operand, 3, ["x", "y", "z"], operation)?.map(
-                    (lane) => (float ? `static_cast<float>(${lane})` : lane),
+                runtimeLanes(
+                    operand,
+                    count,
+                    ["x", "y", "z"].slice(0, count),
+                    operation,
+                )?.map((lane) =>
+                    float ? `static_cast<float>(${lane})` : lane,
                 );
             if (!lanes)
                 return refuse(
                     node,
-                    `${operation} takes a three-lane value: one generation knows, a literal, or one whose type proves its lanes.`,
+                    `${operation} takes a ${count === 2 ? "two" : "three"}-lane value: one generation knows, a literal, or one whose type proves its lanes.`,
                 );
             return `${type}{${lanes.join(", ")}}`;
         }

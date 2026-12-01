@@ -49,6 +49,7 @@ import type {
     IrStatement,
 } from "./model.js";
 import { rewriteFunction, walkFunction, walker } from "./walk.js";
+import { engineHandleKind } from "./storage.js";
 import {
     foldedSearchParamGet,
     foldedSearchParamHas,
@@ -608,6 +609,8 @@ function recordLocalInitializers(program: IrProgram): void {
     const count = <K>(counts: Map<K, number>, key: K) =>
         counts.set(key, (counts.get(key) ?? 0) + 1);
     const calls: (IrExpression & { kind: "call" })[] = [];
+    // A local stored whole to an engine object's property, by that name.
+    const engineStores: { local: IrLocal; name: string }[] = [];
     const unchanging = (value: IrExpression): void => {
         const read = unview(value);
         if (read.kind === "local") count(unchangingReads, read.local);
@@ -692,6 +695,19 @@ function recordLocalInitializers(program: IrProgram): void {
                             }
                         }
                 } else if (expression.kind === "call") calls.push(expression);
+                else if (
+                    expression.kind === "assign" &&
+                    !expression.operator &&
+                    expression.target.kind === "property" &&
+                    engineHandleKind(unview(expression.target.object).type)
+                ) {
+                    const value = unview(expression.value);
+                    if (value.kind === "local")
+                        engineStores.push({
+                            local: value.local,
+                            name: expression.target.name,
+                        });
+                }
                 if (
                     expression.kind === "assign" ||
                     expression.kind === "update" ||
@@ -771,6 +787,14 @@ function recordLocalInitializers(program: IrProgram): void {
             ),
         ),
     });
+    // An engine object takes a stored value as an operation's operand
+    // does, where the program never reads that property back, so no read
+    // hands the stored literal out or writes through it.
+    for (const { local, name } of engineStores)
+        if (!fieldReads.has(name)) {
+            count(literalReads, local);
+            count(operandReads, local);
+        }
     for (const local of unchangingReads.keys())
         if (unchangedRead(local)) unchangedLocals.add(local);
     // The greatest set of locals whose every read reads a literal of them

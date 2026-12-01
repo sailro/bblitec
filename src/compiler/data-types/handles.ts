@@ -63,6 +63,8 @@ const handleCppTypes: Record<HandleKind, string> = {
     "media-stream": "std::shared_ptr<bbl::pal::MediaStream>",
     "media-stream-track": "std::shared_ptr<bbl::pal::MediaStreamTrack>",
     camera: "bbl::CameraHandle",
+    // A camera's live orthographic bounds: the camera's own record.
+    "camera-ortho": "bbl::CameraHandle",
     "property-animation-group": "bbl::PropertyAnimationGroup",
     "morph-targets": "bbl::MorphTargets",
     "ui-element": "bbl::UiElementHandle",
@@ -146,6 +148,7 @@ const engineScopedHandleKinds = new Set<HandleKind>([
     "thin-instance-pool",
     "material",
     "camera",
+    "camera-ortho",
     "light",
     "clustered-light",
     "clustered-light-container",

@@ -1159,6 +1159,11 @@ template <typename... Args> struct ProgramCallback {
     return js::Callback<void(double)>(ProgramCallback<double>{std::move(function)});
 }
 
+/** A callback the engine calls later with no argument (`onSceneDispose`'s). */
+[[nodiscard]] inline js::Callback<void()> void_callback(Value function) {
+    return js::Callback<void()>(ProgramCallback<>{std::move(function)});
+}
+
 /**
  * An event callback (`onPhysicsCollision`'s): called with each native event
  * record, which `convert` makes the value the program's function takes.

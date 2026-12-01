@@ -2290,15 +2290,12 @@ function compileSetSprite2DUvOffset(
     context.expectKind(layer, "sprite-layer", argumentAt(call, 0));
     const index = context.compileNumber(argumentAt(call, 1), "double");
     const offset = context.evaluator.compileVec2(argumentAt(call, 2));
-    const engineCpp = context.engineFor(layer, call);
-    context.reachFeature("sprite:2d", call);
-    // Importing the setter is the pin's own opt-in trigger for the
-    // widened layout, so reaching it here is what selects the
-    // widened attribute row and the shader that reads it.
-    context.reachFeature("sprite:uv-scroll", call);
+    const operation = ENGINE_OPERATIONS.setSprite2DUvOffset;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     context.emit({
         kind: "expression",
-        code: `bbl::set_sprite_2d_uv_offset(${engineCpp}, ${layer.cpp}, ${index}, ${offset});`,
+        code: `${operation.spell(context.engineFor(layer, call), [layer.cpp, index, offset])};`,
     });
     return { kind: "void", cpp: "" };
 }
@@ -2455,10 +2452,12 @@ function compileDisposeSpriteRenderer(
     context.expectArgumentCount(call, 1, 1);
     const renderer = context.compileValue(argumentAt(call, 0));
     context.expectKind(renderer, "sprite-renderer", argumentAt(call, 0));
-    context.reachFeature("renderer:sprite", call);
+    const operation = ENGINE_OPERATIONS.disposeSpriteRenderer;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp: `bbl::dispose_sprite_renderer(${context.engineFor(renderer, call)}, ${renderer.cpp})`,
+        cpp: operation.spell(context.engineFor(renderer, call), [renderer.cpp]),
     };
 }
 
