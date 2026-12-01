@@ -2707,6 +2707,45 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("light:hemispheric"));
 });
 
+test("walks a try block with a handler in run order, its handler out of it, and a scene its page canvas guards", () => {
+    const source = (
+        handler: string,
+    ) => `import { addToScene, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function scene(canvas: HTMLCanvasElement): Promise<void> {
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    try {
+        addToScene(scene, createHemisphericLight([0, 1, 0], 1));
+    } catch (error) {
+        ${handler}
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+if (canvas) {
+    void scene(canvas);
+}
+`;
+    const { manifest } = compileIrSource(source("console.error(error);"), {
+        fileName: "try-catch.ts",
+    });
+    assert.ok(manifest.features.includes("light:hemispheric"));
+    // A light the handler adds joins the scene's lights only where
+    // something threw, which run order does not walk.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "addToScene(scene, createHemisphericLight([0, -1, 0], 1));",
+                ),
+                { fileName: "try-catch-light.ts" },
+            ),
+        /records per call, where the engine reach does not walk it once in run order/,
+    );
+});
+
 test("adds a glTF container's entities out of run order where they are its root alone", () => {
     const source = `import { addToScene, createEngine, createSceneContext, createArcRotateCamera, loadGltf, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {

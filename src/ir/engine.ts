@@ -1953,12 +1953,13 @@ function inert(value: IrExpression): boolean {
  * generation settles its condition and evaluating it runs no code, as the
  * entry compiler lowers a condition it settled: the other branch is
  * unreachable, and its machinery (an import, an engine operation) is not
- * reached. A pruned conditional is its branch viewed at its type.
+ * reached. A pruned conditional is its branch viewed at its type. A test
+ * of the page's canvas holds (`pageCanvasRead`).
  */
 function pruneSettledBranches(program: IrProgram): void {
     const reads = definesAccessors(program);
     const settled = (test: IrExpression): boolean | undefined =>
-        settledTest(test, reads);
+        settledTest(test, reads) ?? (pageCanvasRead(test) || undefined);
     // The branches not taken, whose functions go once nothing else reaches them.
     const dropped: (IrExpression | IrBlock)[] = [];
     for (const fn of program.functions) {
