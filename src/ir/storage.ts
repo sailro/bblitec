@@ -27,12 +27,29 @@ import {
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
 import type { HandleKind } from "../compiler/data-types/model.js";
+import { isHandleKind } from "../compiler/data-types/handles.js";
+import { engineOperation } from "../engine-operations.js";
+import { engineCallName, unview } from "./engine.js";
 import {
     declaredIn,
     declaredInDomLibrary,
     libraryName,
 } from "../compiler/symbols.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
+
+/**
+ * The native object an engine operation's value is, where its operation
+ * yields a handle (`EngineOperation.result`): the pinned type may name
+ * several (`AnimationGroup` is a glTF group's handle or a property group's
+ * record), and the operation that made the value knows which.
+ */
+function producedHandle(value: IrExpression): HandleKind | undefined {
+    const read = unview(value);
+    const name = engineCallName(read);
+    const result =
+        name === undefined ? undefined : engineOperation(name)?.result;
+    return result !== undefined && isHandleKind(result) ? result : undefined;
+}
 
 /** Whether a representation holds its value unboxed. */
 function unboxed(representation: IrRepresentation): boolean {
@@ -745,6 +762,44 @@ export function analyzeStorage(
               ? fields.get(`${value.layout.id}.${value.field.name}`)
               : nodes.get(value);
 
+    // The engine object a local holds where every store of it is an engine
+    // operation yielding one native object (`producedHandle`).
+    const producedLocals = new Map<IrLocal, HandleKind | undefined>();
+    const produce = (local: IrLocal, value: IrExpression): void => {
+        const produced = producedHandle(value);
+        const known = producedLocals.get(local);
+        producedLocals.set(
+            local,
+            producedLocals.has(local) && known !== produced
+                ? undefined
+                : produced,
+        );
+    };
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (
+                    expression.kind === "assign" &&
+                    (expression.target.kind === "local" ||
+                        expression.target.kind === "static")
+                )
+                    produce(expression.target.local, expression.value);
+            },
+            (statement) => {
+                if (statement.kind === "declare" && statement.initializer)
+                    produce(statement.local, statement.initializer);
+            },
+        );
+    /** A handle-held representation as the native object a producer yields. */
+    const produced = (
+        checked: IrRepresentation,
+        handle: HandleKind | undefined,
+    ): IrRepresentation =>
+        checked.kind === "handle" && handle !== undefined
+            ? { ...checked, handle }
+            : checked;
+
     const representation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
             const result = representationOf(checker, value.returnType);
@@ -766,10 +821,18 @@ export function analyzeStorage(
         if (!("kind" in value))
             return unchecked.has(value)
                 ? { kind: "dynamic" }
-                : representationOf(checker, value.type);
+                : produced(
+                      representationOf(checker, value.type),
+                      producedLocals.get(value),
+                  );
         // A view (`!`, `as`) has no run-time effect: it holds its value as the value is held.
         if (value.kind === "view") return representation(value.value);
-        const checked = representationOf(checker, value.type);
+        const checked = produced(
+            representationOf(checker, value.type),
+            value.kind === "local"
+                ? producedLocals.get(value.local)
+                : producedHandle(value),
+        );
         return unboxed(checked) && mayBeUnchecked(value)
             ? { kind: "dynamic" }
             : checked;

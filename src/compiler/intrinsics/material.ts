@@ -5,6 +5,7 @@ import {
     shaderMaterialCreationCpp,
     shaderUniformByNameCpp,
     shaderUniformSlotWriteCpp,
+    standardEmissiveTexture,
     uniformLanesCpp,
     alphaToCoverageCpp,
     alphaToCoverageTarget,
@@ -1045,25 +1046,17 @@ function compileSetStandardEmissiveTexture(
     // Which arm the composed variant takes follows from that: only
     // a render target carries `_sampleType === "depth"`, which is
     // what selects the extension's unfilterable-float binding.
-    if (texture.kind === "texture" && texture.textureFile) {
-        context.reachFeature("material:standard-emissive-file-texture", call);
-        return {
-            kind: "void",
-            cpp:
-                `bbl::set_standard_emissive_file_texture(` +
-                `${context.requireEngine(material, call)}, ` +
-                `${material.cpp}, ${texture.cpp})`,
-        };
-    }
-    context.expectKind(texture, "render-texture", argumentAt(call, 1));
-    context.reachFeature("material:standard-emissive-render-texture", call);
-    return {
-        kind: "void",
-        cpp:
-            `bbl::set_standard_emissive_texture(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${texture.cpp})`,
-    };
+    const file = texture.kind === "texture" && !!texture.textureFile;
+    if (!file)
+        context.expectKind(texture, "render-texture", argumentAt(call, 1));
+    const emissive = standardEmissiveTexture(
+        context.requireEngine(material, call),
+        material.cpp,
+        texture.cpp,
+        file,
+    );
+    context.reachFeature(emissive.feature, call);
+    return { kind: "void", cpp: emissive.cpp };
 }
 
 function compileMarkMaterialUboDirty(
@@ -2387,16 +2380,8 @@ function compileEnableStandardSkeleton(
     // so the call reaches the feature and emits no statement:
     // the generated Standard fragment carries the pinned slot.
     context.expectArgumentCount(call, 0, 0);
-    context.reachFeature("material:standard", call);
-    context.reachFeature(
-        importedName === "enableStandardSkeleton"
-            ? "material:standard-skeleton"
-            : importedName === "enableStandardUvOffset"
-              ? "material:standard-uv-offset"
-              : "material:standard-vertex-colors",
-        call,
-    );
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS[importedName].features)
+        context.reachFeature(feature, call);
     return { kind: "void", cpp: "" };
 }
 

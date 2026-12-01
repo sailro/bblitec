@@ -91,6 +91,10 @@ import {
     SPLAT_DATA_UPDATE,
     LIGHT_PARENT_KINDS,
     lightParentCpp,
+    animationGroupMaskCpp,
+    propertyGroupCurrentTimeCpp,
+    rectAreaLightEmissionCpp,
+    unprocessedAreaLightImageCpp,
     type EngineArgument,
     type PreparedCall,
     type PreparedSpelling,
@@ -762,6 +766,54 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // nowhere, as the entry compiler's.
             if (object.handle === "light" && name === "name")
                 return `static_cast<void>(${value.cpp});`;
+            // A glTF group's mask, which generation folded (`storeSpellings`).
+            if (object.handle === "animation-group" && name === "mask") {
+                const spelling = options.storeSpellings.get(node);
+                return spelling?.kind === "animation-group-mask"
+                    ? animationGroupMaskCpp(
+                          options.engine,
+                          object.cpp,
+                          spelling.names,
+                          spelling.include,
+                      )
+                    : refuse(
+                          node,
+                          "A group mask other than one createAnimationGroupMask makes at the store is not spelled yet.",
+                      );
+            }
+            // A property group's time, the field its manager's next tick reads.
+            if (
+                object.handle === "property-animation-group" &&
+                name === "currentTime" &&
+                operator === undefined
+            )
+                return propertyGroupCurrentTimeCpp(
+                    object.cpp,
+                    spellArgument(
+                        { kind: "number", precision: "double" },
+                        value,
+                        name,
+                    ),
+                );
+            // A rect area light's emission: the image the reach processed
+            // (`storeSpellings`), null, or another texture, unprocessed.
+            if (object.handle === "light" && name === "emissionTexture") {
+                const spelling = options.storeSpellings.get(node);
+                return rectAreaLightEmissionCpp(
+                    options.engine,
+                    object.cpp,
+                    spelling?.kind === "area-light-emission"
+                        ? value.cpp
+                        : generationValue(value.expression) === null
+                          ? undefined
+                          : value.handle === "texture"
+                            ? unprocessedAreaLightImageCpp(value.cpp)
+                            : refuse(
+                                  node,
+                                  "A rect area light's emission other than a processed image, a texture or null is not spelled.",
+                              ),
+                );
+            }
             // A light's parent, a scene node or null (the reach reached
             // `LIGHT_PARENT_FEATURE`).
             if (object.handle === "light" && name === "parent")
@@ -1378,6 +1430,7 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         ...(operand.asNumber ? { number: operand.asNumber } : {}),
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
         ...(operand.text ? { text: operand.text } : {}),
+        ...(operand.typedArray ? { typedArray: operand.typedArray } : {}),
         ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
         ...(operand.color4 ? { color4: operand.color4 } : {}),
         ...(operand.renderTexture

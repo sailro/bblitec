@@ -2,6 +2,7 @@ import {
     BOX_OPTIONS,
     ENGINE_OPERATIONS,
     GROUND_HEIGHT_MAP_OPTIONS,
+    retainedMeshFromDataCpp,
     GROUND_OPTIONS,
     isSubtreeNodeKind,
     SPHERE_OPTIONS,
@@ -1448,7 +1449,14 @@ function compileCreateMeshFromData(
         ...(runtimeStreams ? { runtimeStreams: true as const } : {}),
     });
     context.reachFeature("mesh:from-data", call);
-    const factory = `bbl::create_retained_mesh_from_data(${engineCpp}, ${nameCpp}, ${positions}, ${normals}, ${indices}, ${optional.join(", ")})`;
+    const factory = retainedMeshFromDataCpp(
+        engineCpp,
+        nameCpp,
+        positions,
+        normals,
+        indices,
+        optional,
+    );
     return {
         kind: "mesh",
         sceneMeshIndex,

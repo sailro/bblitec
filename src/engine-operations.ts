@@ -24,7 +24,7 @@ import {
     billboardSystemDefaults,
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
-import { doubleLiteral, floatLiteral } from "./cpp-literals.js";
+import { doubleLiteral, floatLiteral, stringLiteral } from "./cpp-literals.js";
 import { sharedPinnedContext } from "./lowering/context.js";
 import { pinnedTransmissionGrabSize } from "./lowering/pinned-texture.js";
 import {
@@ -73,6 +73,11 @@ export interface SpelledField {
     readonly boolean?: () => string;
     /** The value as a `std::string`, converted from the form it is held in. */
     readonly text?: () => string;
+    /** A typed array as the native `js::TypedArray` of `element` (`EngineOperand.typedArray`). */
+    readonly typedArray?: (
+        element: "f32" | "u32",
+        what: string,
+    ) => string | undefined;
     /** A native colour field the value reads (`scene.clearColor`), its location. */
     readonly color4?: () => string | undefined;
     /** A render texture a task publishes that the value reads (`geomTask.geometryDepthTexture`), its reference. */
@@ -200,6 +205,50 @@ export const LIGHT_PARENT_KINDS: readonly string[] = [
     "transform-node",
     "asset-root",
 ];
+
+/** A processed area-light image, packaged at `path` (`processAreaLightTexture`). */
+export function processedAreaLightImageCpp(
+    engine: string,
+    path: string,
+): string {
+    return `bbl::process_area_light_texture(${engine}, ${path})`;
+}
+
+/** A texture stored as a rect area light's emission that the processor did not produce, marked unprocessed. */
+export function unprocessedAreaLightImageCpp(texture: string): string {
+    return `(static_cast<void>(${texture}), bbl::unprocessed_area_light_image())`;
+}
+
+/** `light.emissionTexture = image` on a rect area light, `undefined` for null. */
+export function rectAreaLightEmissionCpp(
+    engine: string,
+    light: string,
+    image: string | undefined,
+): string {
+    return `bbl::set_rect_area_light_emission(${engine}, ${light}, ${image ?? "nullptr"});`;
+}
+
+/**
+ * `setStandardEmissiveTexture(material, texture)`: a file texture's arm or
+ * a render texture's, which only a render target's depth sample type
+ * distinguishes in the composed variant; the feature each reaches.
+ */
+export function standardEmissiveTexture(
+    engine: string,
+    material: string,
+    texture: string,
+    file: boolean,
+): { readonly cpp: string; readonly feature: Feature } {
+    return file
+        ? {
+              cpp: `bbl::set_standard_emissive_file_texture(${engine}, ${material}, ${texture})`,
+              feature: "material:standard-emissive-file-texture",
+          }
+        : {
+              cpp: `bbl::set_standard_emissive_texture(${engine}, ${material}, ${texture})`,
+              feature: "material:standard-emissive-render-texture",
+          };
+}
 
 /** The `Sprite2DProps` fields the pinned writer reads. */
 const SPRITE_2D_PROPS: readonly string[] = [
@@ -1507,6 +1556,132 @@ export function gltfGroupOperationCpp(
     group: string,
 ): string {
     return `bbl::${ANIMATION_GROUP_NATIVES[operation]}(${engine}, ${group})`;
+}
+
+/**
+ * The group operations a property group runs in place of a glTF group's
+ * (their rows spell the glTF one): over the group's record and its other
+ * operands spelled, and the features they reach.
+ */
+export const PROPERTY_GROUP_OPERATIONS: Readonly<
+    Record<
+        string,
+        {
+            readonly features: readonly Feature[];
+            readonly spell: (engine: string, args: readonly string[]) => string;
+        }
+    >
+> = {
+    ...Object.fromEntries(
+        Object.entries(ANIMATION_GROUP_NATIVES).map(([name, native]) => [
+            name,
+            {
+                features: ["animation:property"] as const,
+                spell: (_engine: string, [group]: readonly string[]) =>
+                    `bbl::${native}(${group})`,
+            },
+        ]),
+    ),
+    // The frame a double, divided by the clip's rate as JavaScript does.
+    goToFrame: {
+        features: [],
+        spell: (engine, [group, frame]) =>
+            `bbl::go_to_frame(${group}, ${engine}, ${frame})`,
+    },
+    // A property group carries its own weight.
+    setAnimationWeight: {
+        features: ["animation:property-blending"],
+        spell: (_engine, [group, weight]) =>
+            `bbl::set_animation_weight(${group}, ${weight})`,
+    },
+};
+
+/** The feature a glTF group's `mask` store reaches (`animationGroupMaskCpp`). */
+export const ANIMATION_GROUP_MASK_FEATURE: Feature =
+    "animation:gltf-group-mask";
+
+/**
+ * Whether a mask's mode is the pin's `Include`: the enum's two members are
+ * the whole of the mode, which `animationGroupMaskRetainsTarget` reads as
+ * one comparison; another member refuses through `fail`.
+ */
+export function animationMaskInclude(
+    member: string | undefined,
+    fail: (message: string) => never,
+): boolean {
+    if (member !== "Include" && member !== "Exclude")
+        fail(
+            `AnimationGroupMaskMode.${member} is not a pinned mask mode; the pin declares Include and Exclude alone.`,
+        );
+    return member === "Include";
+}
+
+/**
+ * `group.mask = createAnimationGroupMask(names, mode)` on a glTF group: the
+ * names and mode the loader's own resolver takes (the controller's
+ * `_setMask`), as a statement.
+ */
+export function animationGroupMaskCpp(
+    engine: string,
+    group: string,
+    names: readonly string[],
+    include: boolean,
+): string {
+    return `bbl::set_animation_mask(${engine}, ${group}, std::vector<std::string>{${names.map(stringLiteral).join(", ")}}, ${include ? "true" : "false"});`;
+}
+
+/** `group.currentTime = time` on a property group: the public field its manager's next tick reads. */
+export function propertyGroupCurrentTimeCpp(
+    group: string,
+    time: string,
+): string {
+    return `${group}->current_time = ${time};`;
+}
+
+/** A cross-fade's group, as the weight fade takes a property or a glTF one. */
+export function animationFadeTargetCpp(
+    group: string,
+    property: boolean,
+): string {
+    return property
+        ? `bbl::AnimationWeightFadeTarget::from_property(${group})`
+        : `bbl::AnimationWeightFadeTarget::from_gltf(${group})`;
+}
+
+/** `crossFadeAnimationGroups(manager, from, to, { durationMs, toWeight })` over its spelled parts. */
+export function crossFadeAnimationGroupsCpp(
+    manager: string,
+    engine: string,
+    from: string,
+    to: string,
+    duration: string,
+    toWeight: string | undefined,
+): string {
+    return `bbl::cross_fade_animation_groups(${manager}, ${engine}, ${from}, ${to}, ${duration}, ${toWeight ?? "1.0"})`;
+}
+
+/**
+ * `createMeshFromData(engine, name, positions, normals, indices, uvs?,
+ * uvs2?, tangents?, colors?)`: the mesh the engine retains its streams for;
+ * each optional stream spelled as a `std::optional` of its array.
+ */
+export function retainedMeshFromDataCpp(
+    engine: string,
+    name: string,
+    positions: string,
+    normals: string,
+    indices: string,
+    optional: readonly string[],
+): string {
+    return `bbl::create_retained_mesh_from_data(${engine}, ${name}, ${positions}, ${normals}, ${indices}, ${optional.join(", ")})`;
+}
+
+/** A Standard material opt-in generation consumes, reaching `feature`. */
+function standardOptIn(feature: Feature): EngineOperation {
+    return {
+        ...generationStep(0),
+        features: ["material:standard", feature, "renderer:scene"],
+    };
 }
 
 const gltfGroupOperation = (
@@ -3145,6 +3320,28 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::bake_current_transform_into_vertices(${engine}, ${splat})`,
         synchronous: true,
     },
+    /**
+     * The pin's processor over a loaded texture, run at generation: its
+     * image (`processedAreaLightImageCpp`, which the engine reach spells)
+     * typed as the pin's `Texture2D`, held only where a light's
+     * `emissionTexture` store takes it whole (the reach refuses another use).
+     */
+    processAreaLightTexture: {
+        features: ["light:rect-area-emission"],
+        parameters: [handle("engine"), handle("texture")],
+        required: 2,
+        spell: () => "",
+        result: "texture",
+        synchronous: true,
+    },
+    /** Its file or render texture arm is `standardEmissiveTextureCpp`'s, which the engine reach chooses. */
+    setStandardEmissiveTexture: {
+        features: [],
+        parameters: [handle("material"), handle("texture")],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
     /** Its features, file and options are `registerBabylonLoad`'s. */
     loadBabylon: {
         features: [],
@@ -3565,6 +3762,129 @@ export const ENGINE_OPERATIONS = operations({
             ),
         synchronous: true,
     },
+    /** A manager without options; its engine is its first group's (the options' are the entry compiler's alone). */
+    createAnimationManager: {
+        features: ["animation:property"],
+        parameters: [{ kind: "unspelled" }],
+        required: 0,
+        spell: () => "bbl::create_animation_manager()",
+        result: "animation-manager",
+        synchronous: true,
+    },
+    /** A clip generation consumes (`propertyAnimationClip`): its groups spell it. */
+    createPropertyAnimationClip: {
+        features: ["animation:property"],
+        parameters: [
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    /** A group the engine reach spells whole (`propertyAnimationGroupCpp`) from its clip and options. */
+    createPropertyAnimationGroup: {
+        features: ["animation:property"],
+        parameters: [
+            handle("animation-manager"),
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+        ],
+        required: 3,
+        spell: () => "",
+        result: "property-animation-group",
+        synchronous: true,
+    },
+    /** A glTF group's weight, engine state the weighted skeleton mixer reads; a property group's is `PROPERTY_GROUP_OPERATIONS`'. */
+    setAnimationWeight: {
+        features: ["animation:gltf-groups"],
+        parameters: [
+            handle("animation-group"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [group, weight]) =>
+            `bbl::set_animation_weight(${engine}, ${group}, ${weight})`,
+        synchronous: true,
+    },
+    enablePropertyAnimationBlending: {
+        features: ["animation:property-blending"],
+        parameters: [handle("animation-manager")],
+        required: 1,
+        spell: (_engine, [manager]) =>
+            `bbl::enable_property_animation_blending(${manager})`,
+        synchronous: true,
+    },
+    updateAnimationManager: {
+        features: ["animation:managed-groups"],
+        parameters: [
+            handle("animation-manager"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [manager, delta]) =>
+            `bbl::update_animation_manager(${manager}, ${engine}, ${delta})`,
+        synchronous: true,
+    },
+    /**
+     * The engine reach spells it whole from its operands, wherever it runs
+     * (`crossFadeAnimationGroupsCpp`), each group's fade target by its kind.
+     */
+    crossFadeAnimationGroups: {
+        features: ["animation:property", "animation:weight-fades"],
+        parameters: [
+            handle("animation-manager"),
+            { kind: "prepared", anywhere: true },
+            { kind: "prepared", anywhere: true },
+            { kind: "prepared", anywhere: true },
+        ],
+        required: 4,
+        spell: () => "",
+        synchronous: true,
+    },
+    /** A mask generation folds into the `mask` store that takes it (`animationGroupMaskCpp`). */
+    createAnimationGroupMask: {
+        features: [],
+        parameters: [{ kind: "absorbed" }, { kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        synchronous: true,
+    },
+    startAnimationManager: {
+        features: ["animation:property"],
+        parameters: [handle("animation-manager")],
+        required: 1,
+        spell: (engine, [manager]) =>
+            `bbl::start_animation_manager(${manager}, ${engine})`,
+        synchronous: true,
+    },
+    /**
+     * A mesh from its streams, which the engine reach spells whole
+     * (`retainedMeshFromDataCpp`) and whose present optional streams
+     * decide its scene mesh profile.
+     */
+    createMeshFromData: {
+        features: ["mesh:from-data"],
+        parameters: [
+            handle("engine"),
+            ...Array.from({ length: 8 }, (): EngineArgument => ({
+                kind: "absorbed",
+            })),
+        ],
+        required: 5,
+        spell: () => "",
+        result: "mesh",
+        synchronous: true,
+    },
+    // The Standard material's global opt-ins: each installs its fragment
+    // factory, which the composed variant carries; nothing runs natively.
+    enableStandardVertexColors: standardOptIn(
+        "material:standard-vertex-colors",
+    ),
+    enableStandardSkeleton: standardOptIn("material:standard-skeleton"),
+    enableStandardUvOffset: standardOptIn("material:standard-uv-offset"),
     playAnimation: gltfGroupOperation("playAnimation"),
     pauseAnimation: gltfGroupOperation("pauseAnimation"),
     stopAnimation: gltfGroupOperation("stopAnimation"),

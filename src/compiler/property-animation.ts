@@ -20,7 +20,7 @@ import ts from "typescript";
 import type { Value } from "./types.js";
 import { renderClosure } from "./closure-captures.js";
 import { knownCondition } from "./values/model.js";
-import { staticTableEntry, type TableOption } from "./table-options.js";
+import { tableEntryOr, type TableOption } from "./table-options.js";
 
 export const trackInterpolation: TableOption = {
     table: {
@@ -317,7 +317,7 @@ interface PropertyAnimationLane {
  * then writes either the whole value (through its `set`, or component by
  * component) or the one number the path named. Which paths exist is
  * therefore decided by which properties the target object has, not by a
- * list — so this table names the record fields rather than the paths, and
+ * list - so this table names the record fields rather than the paths, and
  * `resolvePropertyAnimationPath` derives the paths the pin would resolve
  * against them: the lane itself, plus one per component in the pin's own
  * `"xyzw"` order for a lane wide enough to have them.
@@ -389,9 +389,9 @@ const propertyAnimationComponents = ["x", "y", "z", "w"] as const;
  * The component paths a lane offers, in the pin's own order.
  *
  * A one-wide lane offers none: the pinned walk would reach a number and
- * `asRecord` refuses it. Stated once because both halves consume it — the
+ * `asRecord` refuses it. Stated once because both halves consume it - the
  * resolver decides which paths exist, and the lowerer emits one writer arm
- * per component — and a lane whose two halves disagreed would compile a
+ * per component - and a lane whose two halves disagreed would compile a
  * path the generated switch has no arm for.
  */
 export function laneComponents(lane: PropertyAnimationLane): readonly string[] {
@@ -474,6 +474,70 @@ export function resolvePropertyAnimationPath(
     };
 }
 
+/**
+ * A property animation's document (a clip's name, tracks and keys, a
+ * group's options) as a pipeline reads it: the entry compiler from the
+ * source's literals (`sourceAnimationDocument`), the IR from what
+ * generation knows. Numbers and booleans are spelled; strings are known.
+ */
+export interface AnimationDocument {
+    /** Refuses at the document's site. */
+    fail(message: string): never;
+    /** Its field `name`, an object literal's; undefined where it names none. */
+    field(name: string): AnimationDocument | undefined;
+    /** Its elements, an array literal's. */
+    elements(): readonly AnimationDocument[];
+    /** The document a constant it names holds (a key's value). */
+    resolved(): AnimationDocument;
+    /** As a number, spelled at `precision`. */
+    number(precision: "float" | "double"): string;
+    /** As a boolean, spelled. */
+    boolean(): string;
+    /** As a boolean generation settles; undefined where the run decides. */
+    knownBoolean(): boolean | undefined;
+    /** As a string generation knows; `refusal` where it does not. */
+    knownString(refusal: string): string;
+}
+
+/** A source expression as a property animation document. */
+export function sourceAnimationDocument(
+    context: PropertyAnimationContext,
+    node: ts.Expression,
+): AnimationDocument {
+    const at = (expression: ts.Expression) =>
+        sourceAnimationDocument(context, expression);
+    return {
+        fail: (message) => context.fail(node, message),
+        field: (name) => {
+            const value = context.objectProperty(
+                context.expectObjectLiteral(
+                    context.resolveStaticExpression(node),
+                ),
+                name,
+            );
+            return value && at(value);
+        },
+        elements: () =>
+            context
+                .expectStaticArrayLiteral(context.resolveStaticExpression(node))
+                .elements.map(at),
+        resolved: () => at(context.resolveStaticExpression(node)),
+        number: (precision) => context.compileNumber(node, precision),
+        boolean: () => context.compileBoolean(node),
+        knownBoolean: () => knownCondition(context.compileBoolean(node)),
+        knownString: () => context.compileStaticString(node),
+    };
+}
+
+/** A property animation clip as both pipelines lower it (`propertyAnimationClip`). */
+export interface PropertyAnimationClip {
+    readonly cpp: string;
+    readonly frameRate: string;
+    readonly duration: string;
+    readonly target: PropertyAnimationTargetKind;
+    readonly paths: readonly string[];
+}
+
 /** One key: its time, a float, and its value's lanes padded to the native four. */
 export function propertyAnimationKeyCpp(
     time: string,
@@ -545,37 +609,46 @@ export function compilePropertyAnimationClip(
     nameExpression: ts.Expression,
     tracksExpression: ts.Expression,
     optionsExpression: ts.Expression | undefined,
-): {
-    cpp: string;
-    frameRate: string;
-    duration: string;
-    target: PropertyAnimationTargetKind;
-    paths: readonly string[];
-} {
-    const tracks = context.expectStaticArrayLiteral(tracksExpression);
-    if (tracks.elements.length === 0) {
-        context.fail(
-            tracks,
+): PropertyAnimationClip {
+    const at = (expression: ts.Expression) =>
+        sourceAnimationDocument(context, expression);
+    return propertyAnimationClip(
+        at(nameExpression),
+        at(tracksExpression),
+        optionsExpression && at(optionsExpression),
+        (value) => context.cppString(value),
+    );
+}
+
+/**
+ * `createPropertyAnimationClip(name, tracks, options?)`: a clip's tracks
+ * and keys are static literals, so the whole timeline lowers at
+ * generation: paths map to the native track enum, frames divide by the
+ * resolved frame rate, and key values pad to the four-component native key.
+ */
+export function propertyAnimationClip(
+    nameDocument: AnimationDocument,
+    tracksDocument: AnimationDocument,
+    options: AnimationDocument | undefined,
+    cppString: (value: string) => string,
+): PropertyAnimationClip {
+    const tracks = tracksDocument.elements();
+    if (tracks.length === 0) {
+        tracksDocument.fail(
             "createPropertyAnimationClip requires at least one track.",
         );
     }
-    let frameRate = optionsExpression
-        ? compilePropertyAnimationFrameRate(context, optionsExpression)
+    let frameRate = options
+        ? (options.field("frameRate")?.number("double") ?? "60.0")
         : undefined;
     if (!frameRate) {
-        const trackFrameRates = tracks.elements
-            .map((element) =>
-                context.objectProperty(
-                    context.expectObjectLiteral(element),
-                    "frameRate",
-                ),
-            )
-            .filter((value): value is ts.Expression => value !== undefined)
-            .map((value) => context.compileNumber(value, "double"));
+        const trackFrameRates = tracks
+            .map((track) => track.field("frameRate"))
+            .filter((value) => value !== undefined)
+            .map((value) => value.number("double"));
         const distinct = [...new EmissionSet(trackFrameRates)];
         if (distinct.length > 1) {
-            context.fail(
-                tracks,
+            tracksDocument.fail(
                 "Property animation tracks require one shared frame rate when clip options omit frameRate.",
             );
         }
@@ -583,122 +656,96 @@ export function compilePropertyAnimationClip(
     }
     const targets = new EmissionSet<PropertyAnimationTargetKind>();
     const paths: string[] = [];
-    const compiledTracks = tracks.elements.map((element) => {
-        const track = context.expectObjectLiteral(
-            context.resolveStaticExpression(element),
-        );
-        const easing = context.objectProperty(track, "easing");
+    const compiledTracks = tracks.map((track) => {
+        const easing = track.field("easing");
         if (easing)
-            context.fail(
-                easing,
-                "Property animation easing callbacks are not lowered.",
-            );
-        const pathExpression = context.objectProperty(track, "path");
-        const keysExpression = context.objectProperty(track, "keys");
-        if (!pathExpression || !keysExpression) {
-            context.fail(
-                track,
+            easing.fail("Property animation easing callbacks are not lowered.");
+        const pathDocument = track.field("path");
+        const keysDocument = track.field("keys");
+        if (!pathDocument || !keysDocument) {
+            return track.fail(
                 "Property animation tracks require path and keys.",
             );
         }
-        const path = context.compileStaticString(pathExpression);
+        const path = pathDocument.knownString(
+            "A property animation path is a string generation knows.",
+        );
         paths.push(path);
         const binding = resolvePropertyAnimationPath(path);
         if (!binding) {
-            context.fail(
-                pathExpression,
+            return pathDocument.fail(
                 `Unsupported property animation path '${path}'.`,
             );
         }
         targets.add(binding.lane.target);
         // `createPropertyAnimationClip` derives the rotation channel as
         // `track.quaternion === true || <the two path arms>`, and
-        // `evaluateSampler` then slerps on it whatever the stride is —
+        // `evaluateSampler` then slerps on it whatever the stride is -
         // reading four components out of a three-wide output, which is a
         // read past the key this port's own four-wide key cannot
         // reproduce. So an explicit opt-in that the path does not already
         // imply refuses rather than lerping something the pin slerps.
-        const quaternionExpression = context.objectProperty(
-            track,
-            "quaternion",
-        );
+        const quaternion = track.field("quaternion");
         if (
-            quaternionExpression &&
+            quaternion &&
             !binding.quaternion &&
             // Anything but a settled `false` is an opt-in this port cannot
             // honour, a value it cannot settle included: both must refuse,
             // because silently dropping the option is what leaves the two
             // sides interpolating differently.
-            knownCondition(context.compileBoolean(quaternionExpression)) !==
-                false
+            quaternion.knownBoolean() !== false
         ) {
-            context.fail(
-                quaternionExpression,
+            quaternion.fail(
                 `Property animation track '${path}' is ${binding.stride} ` +
                     "component(s) wide; the pinned slerp reads four.",
             );
         }
-        const interpolationExpression = context.objectProperty(
-            track,
-            "interpolation",
-        );
-        const interpolation = interpolationExpression
-            ? staticTableEntry(
-                  context,
+        const interpolationDocument = track.field("interpolation");
+        const interpolation = interpolationDocument
+            ? tableEntryOr(
                   trackInterpolation,
-                  interpolationExpression,
+                  interpolationDocument.knownString(
+                      `A ${trackInterpolation.name} must be a generation-known string.`,
+                  ),
+                  (message) => interpolationDocument.fail(message),
               )
             : trackInterpolation.table.linear!;
-        const trackFrameRateExpression = context.objectProperty(
-            track,
-            "frameRate",
-        );
-        const trackFrameRate = trackFrameRateExpression
-            ? context.compileNumber(trackFrameRateExpression, "double")
-            : frameRate;
-        const keys = context.expectStaticArrayLiteral(keysExpression);
-        if (keys.elements.length === 0) {
-            context.fail(
-                keys,
+        const trackFrameRate =
+            track.field("frameRate")?.number("double") ?? frameRate;
+        const keys = keysDocument.elements();
+        if (keys.length === 0) {
+            keysDocument.fail(
                 `Property animation track '${path}' requires at least one key.`,
             );
         }
-        const compiledKeys = keys.elements.map((keyElement) => {
-            const key = context.expectObjectLiteral(
-                context.resolveStaticExpression(keyElement),
-            );
-            const timeExpression = context.objectProperty(key, "time");
-            const frameExpression = context.objectProperty(key, "frame");
-            const valueExpression = context.objectProperty(key, "value");
-            if (
-                (!timeExpression && !frameExpression) ||
-                (timeExpression && frameExpression) ||
-                !valueExpression
-            ) {
-                context.fail(
-                    key,
+        const compiledKeys = keys.map((key) => {
+            const time = key.field("time");
+            const frame = key.field("frame");
+            const value = key.field("value");
+            if ((!time && !frame) || (time && frame) || !value) {
+                return key.fail(
                     "Property animation keys require value and exactly one of time or frame.",
                 );
             }
             // `createSampler` divides a frame key by the rate in
             // JavaScript numbers and stores the time into its Float32Array
             // `input`, rounding once.
-            const time = timeExpression
-                ? context.compileNumber(timeExpression, "float")
-                : `static_cast<float>(${context.compileNumber(frameExpression!, "double")} / ${trackFrameRate})`;
-            const value = compilePropertyAnimationKeyValue(
-                context,
-                valueExpression,
-                binding.stride,
+            const seconds = time
+                ? time.number("float")
+                : `static_cast<float>(${frame!.number("double")} / ${trackFrameRate})`;
+            return propertyAnimationKeyCpp(
+                seconds,
+                propertyAnimationKeyValue(value.resolved(), binding.stride),
             );
-            return propertyAnimationKeyCpp(time, value);
         });
         return propertyAnimationTrackCpp(binding, interpolation, compiledKeys);
     });
-    const name = context.compileStaticString(nameExpression);
+    const name = nameDocument.knownString(
+        "A property animation clip's name is a string generation knows.",
+    );
     return {
         cpp: propertyAnimationClipCpp(
-            context.cppString(name),
+            cppString(name),
             compiledTracks,
             frameRate,
         ),
@@ -711,32 +758,17 @@ export function compilePropertyAnimationClip(
     };
 }
 
-function compilePropertyAnimationFrameRate(
-    context: PropertyAnimationContext,
-    expression: ts.Expression,
-): string {
-    const options = context.expectObjectLiteral(expression);
-    const frameRate = context.objectProperty(options, "frameRate");
-    return frameRate ? context.compileNumber(frameRate, "double") : "60.0";
-}
-
-function compilePropertyAnimationKeyValue(
-    context: PropertyAnimationContext,
-    expression: ts.Expression,
+/** A key's value: a number, or an array of the lane's components (`propertyAnimationKeyCpp` pads them to the native four). */
+function propertyAnimationKeyValue(
+    value: AnimationDocument,
     components: number,
 ): string[] {
-    const resolved = context.resolveStaticExpression(expression);
     const values =
         components === 1
-            ? [context.compileNumber(resolved, "float")]
-            : context
-                  .expectStaticArrayLiteral(resolved)
-                  .elements.map((element) =>
-                      context.compileNumber(element, "float"),
-                  );
+            ? [value.number("float")]
+            : value.elements().map((element) => element.number("float"));
     if (values.length !== components) {
-        context.fail(
-            resolved,
+        value.fail(
             `Property animation value requires ${components} components.`,
         );
     }
@@ -748,53 +780,67 @@ export function compilePropertyAnimationGroupOptions(
     expression: ts.Expression | undefined,
     clip: Value,
 ): string {
+    return propertyAnimationGroupOptions(
+        expression && sourceAnimationDocument(context, expression),
+        {
+            frameRate: clip.animationFrameRate,
+            duration: clip.animationDuration,
+        },
+        (message) => context.fail(expression ?? context.sourceFile, message),
+    );
+}
+
+/**
+ * A group's options (`bbl::PropertyAnimationGroupOptions`): its range,
+ * from and to by time or by frame through the clip's own frame rate, its
+ * speed ratio and whether it loops.
+ */
+export function propertyAnimationGroupOptions(
+    options: AnimationDocument | undefined,
+    clip: {
+        readonly frameRate: string | undefined;
+        readonly duration: string | undefined;
+    },
+    fail: (message: string) => never,
+): string {
     const frameRate =
-        clip.animationFrameRate ??
-        context.fail(
-            expression ?? context.sourceFile,
-            "Property animation clip frame rate is unavailable.",
-        );
+        clip.frameRate ??
+        fail("Property animation clip frame rate is unavailable.");
     const duration =
-        clip.animationDuration ??
-        context.fail(
-            expression ?? context.sourceFile,
-            "Property animation clip duration is unavailable.",
-        );
-    if (!expression)
+        clip.duration ??
+        fail("Property animation clip duration is unavailable.");
+    if (!options)
         return propertyAnimationGroupOptionsCpp("0.0", duration, "1.0", "true");
-    const options = context.expectObjectLiteral(expression);
-    const fromTime = context.objectProperty(options, "fromTime");
-    const fromFrame = context.objectProperty(options, "fromFrame");
-    const toTime = context.objectProperty(options, "toTime");
-    const toFrame = context.objectProperty(options, "toFrame");
+    const fromTime = options.field("fromTime");
+    const fromFrame = options.field("fromFrame");
+    const toTime = options.field("toTime");
+    const toFrame = options.field("toFrame");
     if (fromTime && fromFrame) {
-        context.fail(
-            options,
+        options.fail(
             "Property animation group cannot specify both fromTime and fromFrame.",
         );
     }
     if (toTime && toFrame) {
-        context.fail(
-            options,
+        options.fail(
             "Property animation group cannot specify both toTime and toFrame.",
         );
     }
     const from = fromTime
-        ? context.compileNumber(fromTime, "double")
+        ? fromTime.number("double")
         : fromFrame
-          ? `(${context.compileNumber(fromFrame, "double")} / ${frameRate})`
+          ? `(${fromFrame.number("double")} / ${frameRate})`
           : "0.0";
     const to = toTime
-        ? context.compileNumber(toTime, "double")
+        ? toTime.number("double")
         : toFrame
-          ? `(${context.compileNumber(toFrame, "double")} / ${frameRate})`
+          ? `(${toFrame.number("double")} / ${frameRate})`
           : duration;
-    const speedRatio = context.objectProperty(options, "speedRatio");
-    const loop = context.objectProperty(options, "loop");
+    const speedRatio = options.field("speedRatio");
+    const loop = options.field("loop");
     return propertyAnimationGroupOptionsCpp(
         from,
         to,
-        speedRatio ? context.compileNumber(speedRatio, "double") : "1.0",
-        loop ? context.compileBoolean(loop) : "true",
+        speedRatio ? speedRatio.number("double") : "1.0",
+        loop ? loop.boolean() : "true",
     );
 }
