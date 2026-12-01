@@ -7332,6 +7332,53 @@ main().catch(console.error);
         );
 });
 
+test("re-registers a scene after a topology change and reads its rebuild sentinel through a view alias", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createHemisphericLight, createSceneContext, rebuildSceneRenderables, registerScene, removeFromScene, startEngine, unregisterScene } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine, 1));
+    const light = createHemisphericLight([0, 1, 0], 1);
+    addToScene(scene, light);
+    await registerScene(scene);
+    await startEngine(engine);
+    removeFromScene(scene, light);
+    addToScene(scene, createHemisphericLight([0, -1, 0], 1));
+    unregisterScene(scene);
+    await registerScene(scene);
+    const internals = scene as unknown as { _rebuildHook?: unknown };
+    if (internals._rebuildHook) await rebuildSceneRenderables(scene);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "scene-rebuild.ts" },
+    );
+    assert.match(cpp, /bbl::unregister_scene\(\w+\)/);
+    assert.match(cpp, /bbl::rebuild_scene_renderables\(\w+\)/);
+    // The alias is the scene: its sentinel is the native field.
+    assert.match(cpp, /\w+\.topology_rebuild_pending/);
+    assert.doesNotMatch(cpp, /"_rebuildHook"/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/scene-rebuild");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/DBBLITE_WORKERS=1",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
 test("rotates a light by its quaternion and makes PBR materials whose factors the run chooses", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createRectAreaLight, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";

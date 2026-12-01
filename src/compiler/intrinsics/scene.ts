@@ -5,6 +5,7 @@ import {
     ENVIRONMENT_ROTATION,
     FOG_OPTIONS,
     liveTaskAddCpp,
+    SCENE_REGISTRATION,
     SCENE_REMOVAL,
     recordSceneLight,
 } from "../../engine-operations.js";
@@ -600,7 +601,7 @@ export function compileSceneIntrinsic(
             context.expectKind(scene, "scene", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp: `bbl::unregister_scene(${scene.cpp})`,
+                cpp: SCENE_REGISTRATION.unregisterCpp(scene.cpp),
             };
         }
 
@@ -690,7 +691,7 @@ export function compileSceneIntrinsic(
             context.expectKind(scene, "scene", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp: `bbl::rebuild_scene_renderables(${scene.cpp})`,
+                cpp: SCENE_REGISTRATION.rebuildCpp(scene.cpp),
             };
         }
 

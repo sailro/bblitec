@@ -1816,6 +1816,16 @@ function clusteredOptionsFromBag(
 }
 
 /**
+ * A registered scene's withdrawal (`unregisterScene`) and the rebuild of
+ * its renderables a topology change armed (`rebuildSceneRenderables`).
+ */
+export const SCENE_REGISTRATION = {
+    unregisterCpp: (scene: string): string => `bbl::unregister_scene(${scene})`,
+    rebuildCpp: (scene: string): string =>
+        `bbl::rebuild_scene_renderables(${scene})`,
+} as const;
+
+/**
  * A thin-instance pool's updates after it is attached: its visible count
  * (`setThinInstanceCount`, or its draw count alone) and its matrices
  * published (`flushThinInstances`), each recording the mesh's pool
@@ -5532,6 +5542,20 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [container]) =>
             CLUSTERED_LIGHTS.dirtyCpp(engine, container ?? ""),
+        synchronous: true,
+    },
+    unregisterScene: {
+        features: [],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) => SCENE_REGISTRATION.unregisterCpp(scene ?? ""),
+        synchronous: true,
+    },
+    rebuildSceneRenderables: {
+        features: [],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) => SCENE_REGISTRATION.rebuildCpp(scene ?? ""),
         synchronous: true,
     },
     /** A pool's visible count (`THIN_INSTANCE_UPDATES`). */
