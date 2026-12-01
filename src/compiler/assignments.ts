@@ -3100,6 +3100,9 @@ import {
     emitMaterialPluginResources,
     foldMaterialPluginElement,
     foldMaterialPluginList,
+    MATERIAL_PLUGIN_FAMILY_REFUSAL,
+    materialPluginFamily,
+    recordMaterialPluginList,
 } from "./material-plugin.js";
 import {
     isTrsVectorName,
@@ -4366,18 +4369,10 @@ function emitPluginsAssignment(
     const { expression, left, target, property } = state;
     if (target.kind === "material" && property === "plugins") {
         requireSimpleAssignment(context, expression, "material plugins");
-        const pbr = isPbrMaterialValue(target);
-        if (!pbr && !target.standardMaterial) {
-            context.fail(
-                left.expression,
-                "Material plugins attach to a PBR or a Standard " +
-                    "material: the pin's two bridges are the only " +
-                    "readers, and its Standard one filters on the " +
-                    "material's own group builder, so a plugin on any " +
-                    "other family composes nothing upstream either.",
-            );
-        }
-        if (pbr) {
+        const family = materialPluginFamily(target);
+        if (!family)
+            context.fail(left.expression, MATERIAL_PLUGIN_FAMILY_REFUSAL);
+        if (family === "pbr") {
             // `[...(material.plugins ?? []), plugin]` grows the list the
             // material holds, whichever it is: its signature moves to the
             // grown list's, and the new plugin's resources follow the ones
@@ -4413,38 +4408,11 @@ function emitPluginsAssignment(
                 }
                 return true;
             }
-            const plugins = foldMaterialPluginList(
-                context,
-                expression.right,
-                "pbr",
-            );
-            const signature = context.sceneManifest.pbrPluginSignature(
-                plugins.manifests,
-            );
-            // A scene material's list composes into its own row; another
-            // material's moves it to the row composed for that list.
-            if (target.scenePbrMaterialIndex !== undefined)
-                context.sceneManifest.recordScenePbrPlugins(
-                    plugins.manifests,
-                    target.scenePbrMaterialIndex,
-                );
-            else
-                context.sceneManifest.recordPbrStateWrite(target, {
-                    pluginSignature: signature,
-                });
-            emitMaterialPluginResources(
-                context,
-                target,
-                expression,
-                plugins,
-                signature,
-            );
-            return true;
         }
         const plugins = foldMaterialPluginList(
             context,
             expression.right,
-            "standard",
+            family,
         );
         // The record lane is its own reach, separate from the
         // opt-in: upstream a `plugins` array on a material is always
@@ -4452,18 +4420,14 @@ function emitPluginsAssignment(
         // registers the bridges, so the write has to compile either way
         // -- gating the setter's definition on the opt-in instead would
         // leave this call undefined for a scene that never made it.
-        context.reachFeature("material:plugin-index", expression);
-        const pluginIndex = context.sceneManifest.recordStandardMaterialPlugins(
-            plugins.manifests,
-            target.standardMaterialInput ?? {},
-        );
-        writable(target).standardMaterialPluginIndex = pluginIndex;
+        if (family === "standard")
+            context.reachFeature("material:plugin-index", expression);
         emitMaterialPluginResources(
             context,
             target,
             expression,
             plugins,
-            pluginIndex,
+            recordMaterialPluginList(context.sceneManifest, target, plugins),
         );
         return true;
     }

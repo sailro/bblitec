@@ -28,6 +28,7 @@ import {
     helperHandleRead,
 } from "../compiler/properties.js";
 import { helperDataValue } from "./engine-data-reads.js";
+import { materialPluginsAttachCpp } from "../compiler/material-plugin.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
 import {
     nodeMaterialInputsCpp,
@@ -905,6 +906,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return refuse(
                     node,
                     "A compound store to an engine property is not spelled yet.",
+                );
+            // A material's plugin list, which the reach folded.
+            const plugins = options.storeSpellings.get(node);
+            if (
+                object.handle === "material" &&
+                name === "plugins" &&
+                plugins?.kind === "material-plugins"
+            )
+                return materialPluginsAttachCpp(
+                    options.engine,
+                    object.cpp,
+                    plugins.signature,
                 );
             // `Mesh.id` and a light's `includedOnlyMeshIds`, joined at the
             // store (`meshIdsDefinition`; the engine reach refuses an id
