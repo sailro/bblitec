@@ -2721,7 +2721,6 @@ async function scene(canvas: HTMLCanvasElement): Promise<void> {
     }
     await registerScene(scene);
     await startEngine(engine);
-    canvas.dataset.ready = "true";
 }
 const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
 if (canvas) {

@@ -2584,16 +2584,13 @@ function settleEntryWrapper(
     program: IrProgram,
     checker: ts.TypeChecker,
 ): { function: IrFunction; settled: readonly ts.Node[] } | undefined {
-    // A top-level call, or the one call a top-level test of the page's
-    // canvas guards (`if (canvas) void scene(canvas);`): the native window
-    // always holds that canvas (`ui_primary_canvas`).
+    // A top-level call, or the one call of the block a settled test left
+    // (`if (canvas) void scene(canvas);`, the page canvas holding:
+    // `pageCanvasRead`).
     const sites = program.entry.body.statements.flatMap(
         (statement, index, statements) =>
-            statement.kind === "if" &&
-            !statement.otherwise &&
-            statement.then.statements.length === 1 &&
-            pageCanvasRead(statement.test)
-                ? [{ statements: statement.then.statements, index: 0 }]
+            statement.kind === "block" && statement.body.statements.length === 1
+                ? [{ statements: statement.body.statements, index: 0 }]
                 : [{ statements, index }],
     );
     for (const { statements, index } of sites) {
