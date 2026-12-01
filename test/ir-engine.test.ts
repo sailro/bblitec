@@ -7174,6 +7174,58 @@ main().catch(console.error);
         );
 });
 
+test("rotates a light by its quaternion and makes PBR materials whose factors the run chooses", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createRectAreaLight, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const light = createRectAreaLight([0, 0, 0], 2.5, 2, 3);
+    light.rotationQuaternion.set(0, Math.sin(0.1), 0, Math.cos(0.1));
+    addToScene(scene, light);
+    for (let i = 0; i < 4; i++) {
+        const tinted = i % 2 === 1;
+        const sphere = createSphere(engine, { diameter: 1, segments: 16 });
+        sphere.material = createPbrMaterial({
+            baseColorFactor: tinted ? [0.8, 0.12, 0.04, 1] : [1, 1, 1, 1],
+            roughnessFactor: 0.25,
+            metallicFactor: i < 2 ? 0 : 1,
+        });
+        addToScene(scene, sphere);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "light-quaternion-pbr-factors.ts" },
+    );
+    for (const pattern of [
+        /bbl::set_light_rotation_quaternion\(\w+, \w+, bbl::Vec4\{/,
+        // The chosen array bound once, read channel by channel.
+        /const bbl::ir::Value (pbr_props_\d+_baseColorFactor_value) = \(l\d+_tinted \? [^;]*\); const double pbr_props_\d+_baseColorFactor_0 = bbl::ir::to_number\(bbl::ir::element\(\1, 0\.0\)\);/,
+        // A metallic factor the run chooses, bound from its field.
+        /const double (pbr_props_\d+_metallicFactor) = [^;]*;[^\n]*static_cast<float>\(\1\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("light:hierarchy"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/light-quaternion-pbr-factors");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
 test("fills a clustered light container in a loop and adds it to the scene once, its spot layout recorded", (t) => {
     const source = (after: string, option = "") =>
         `import { addClusteredLightContainer, addToScene, createArcRotateCamera, createBox, createClusteredLightContainer, createClusteredPointLight, createClusteredSpotLight, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";

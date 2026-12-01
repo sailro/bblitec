@@ -1692,23 +1692,23 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         .join(" ")} }`,
                 ];
             }
-            if (
+            const nodeSet =
                 (object.handle === "scene-node" ||
-                    object.handle === "transform-node") &&
+                    object.handle === "transform-node" ||
+                    (object.handle === "light" && transform?.lightSetter)) &&
                 transform
-            )
-                return [
-                    nodeTransformSetCpp(
-                        transform,
-                        object.handle,
-                        options.engine,
-                        object.cpp,
-                        components(
-                            transform.components.length,
-                            transform.precision,
-                        ),
-                    ),
-                ];
+                    ? nodeTransformSetCpp(
+                          transform,
+                          object.handle,
+                          options.engine,
+                          object.cpp,
+                          components(
+                              transform.components.length,
+                              transform.precision,
+                          ),
+                      )
+                    : undefined;
+            if (nodeSet !== undefined) return [nodeSet];
             if (object.handle === "mesh" && transform)
                 return meshTransformSetCpp(
                     transform,
