@@ -7209,3 +7209,31 @@ disposePicker(picker);
     for (const feature of ["picking:gpu", "picking:detailed", "math:normalize-vec3"] as const)
         assert.ok(manifest.features.includes(feature), feature);
 });
+
+test("reads a pick's node name through its optional chain and stores a mesh's visibility", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+addToScene(scene, box);
+const hidden = createBox(engine, 1);
+addToScene(scene, hidden);
+hidden.visible = false;
+box.visible = undefined;
+await registerScene(scene);
+await startEngine(engine);
+const info = await pickAsync(createGpuPicker(scene), 640, 360);
+console.log(info.hit ? (info.pickedMesh?.name ?? "") : "miss");
+`,
+        { fileName: "pick-name.ts" },
+    );
+    assert.match(cpp, /\.visible = false;/);
+    assert.match(cpp, /\.visible = std::nullopt;/);
+    assert.match(
+        cpp,
+        /if \(!\(\(\w+\.picked_kind != bbl::PickedNodeKind::none\)\)\) .*bbl::picked_node_name\(\w+\)/s,
+    );
+    assert.ok(manifest.features.includes("mesh:visible"));
+});

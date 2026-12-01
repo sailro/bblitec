@@ -132,7 +132,7 @@ import type {
 } from "./model.js";
 import { refuse } from "./refusal.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
-import { holdsOnly } from "../compiler/type-facts.js";
+import { holdsOnly, isNullable } from "../compiler/type-facts.js";
 
 /**
  * Engine emission: how the IR's engine operations, engine object
@@ -1064,8 +1064,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // compiler's table; its feature the engine reach's).
             const meshField =
                 object.handle === "mesh" ? meshRecordField(name) : undefined;
-            if (meshField)
-                return `${recordAt(`${options.engine}.meshes`, object.cpp)}.${meshField.field} = ${recordBoolean(value, name, node)};`;
+            if (meshField) {
+                // `undefined` stored where the field takes it: none.
+                const known = generationValue(value.expression);
+                const stored =
+                    meshField.optional && known === undefined
+                        ? "std::nullopt"
+                        : meshField.optional &&
+                            isNullable(value.expression.type)
+                          ? refuse(
+                                node,
+                                `A mesh's ${name} the run may leave undefined is not spelled yet.`,
+                            )
+                          : recordBoolean(value, name, node);
+                return `${recordAt(`${options.engine}.meshes`, object.cpp)}.${meshField.field} = ${stored};`;
+            }
             // A mesh's bound override: the pin keeps the array it is given,
             // so only a fresh array literal or a value generation knows
             // unchanged reads the same as the record's copy.
