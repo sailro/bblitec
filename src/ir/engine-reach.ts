@@ -96,6 +96,7 @@ import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
 import { ApplicationRealmRequired } from "../compiler/worker-modules.js";
+import { featureRequiresApplicationRealm } from "../feature-activation.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import {
     constructAtRunTime,
@@ -212,6 +213,8 @@ import {
     CHILD_PUSH,
     SPRITE_DEPTH_HOST_REFUSAL,
     SPRITE_RENDERER_DEPTH_REFUSAL,
+    REBUILD_MATERIAL_OPTIONS,
+    REBUILD_MATERIAL_OPTIONS_REFUSAL,
     SCENE_REMOVAL,
     SCENE_SKELETON,
     rectAreaLightingCpp,
@@ -1067,8 +1070,16 @@ export type StoreSpelling =
           readonly storage: Parameters<typeof standardDiffuseTexture>[0];
       }
     | { readonly kind: "receive-shadows"; readonly profiled: boolean }
-    /** A PBR texture prop's slot (`pbrTextureSlotProp`) on a loaded material, through its PBR view where the record may be Standard. */
-    | { readonly kind: "pbr-texture"; readonly slot: PbrTextureSlot }
+    /**
+     * A PBR texture prop's slot (`pbrTextureSlotProp`) on a loaded material;
+     * with `view`, on any material, through its PBR view, a Standard record
+     * ignoring it, as upstream.
+     */
+    | {
+          readonly kind: "pbr-texture";
+          readonly slot: PbrTextureSlot;
+          readonly view?: true;
+      }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
     /** An SSAO record's setting (`SSAO_RECORD_FIELDS`), read or stored. */
@@ -1785,7 +1796,16 @@ function reachOnce(
 
     /** Whether a text renderable was attached: its pipeline is settled from then on. */
     let textAttached = false;
+    /**
+     * Whether an operation of the program reached a feature only an
+     * application realm holds (the realm frame's own `REALM_FEATURES`
+     * aside): the entry compiler runs it as a window application too.
+     */
+    let operationRealm = false;
+    let realmFrame = false;
     const reachFeature = (feature: Feature, site: ts.Node): void => {
+        if (!realmFrame && featureRequiresApplicationRealm(feature))
+            operationRealm = true;
         try {
             reachFeatureIn(
                 { features, featureSites },
@@ -4589,6 +4609,44 @@ function reachOnce(
                 });
                 return undefined;
             }
+            // Before the engine's start, nothing (the start builds from the
+            // final records), as the entry compiler's; its operands run no
+            // code, its options are booleans generation knows.
+            case "rebuildMaterial": {
+                const options = argument(call, 2);
+                if (options) {
+                    const known = generationValue(options);
+                    if (
+                        !isPlainRecord(known) ||
+                        Object.entries(known).some(
+                            ([name, value]) =>
+                                !(
+                                    REBUILD_MATERIAL_OPTIONS as readonly string[]
+                                ).includes(name) || typeof value !== "boolean",
+                        )
+                    )
+                        return refuse(
+                            options.node,
+                            REBUILD_MATERIAL_OPTIONS_REFUSAL,
+                        );
+                }
+                if ((atRunTime && !runsInPlace(call)) || started)
+                    return refuse(
+                        call.node,
+                        "rebuildMaterial after startEngine, or where it may run after it, is not reached yet.",
+                    );
+                const reads = definesAccessors(program);
+                if (
+                    call.kind !== "call" ||
+                    call.arguments.some((each) => hasEffects(each.value, reads))
+                )
+                    return refuse(
+                        call.node,
+                        "A rebuildMaterial before startEngine whose operands run code is not reached yet.",
+                    );
+                preparedCalls.set(call, () => "bbl::ir::Value()");
+                return undefined;
+            }
             // A text update or a weight write lays the text out at run time:
             // every text data is live, as the entry compiler makes it.
             case "updateDefaultTextData":
@@ -7334,6 +7392,7 @@ function reachOnce(
             return nested.length > 0 ? nested : [undefined];
         });
     };
+    const guardedSlotStores = presenceGuardedSlotStores(program);
     const store = (
         owner: Reached | undefined,
         name: string,
@@ -7557,6 +7616,28 @@ function reachOnce(
         // binds it when the material is first built); a bent normal
         // texture's presence is composition input (`recordPbrTextureSlotWrite`).
         const slotProp = pbrTextureSlotProp(name);
+        // A live slot's texture replaced where a test of it guards the
+        // store (`presenceGuardedSlotStores`), on any material, through its
+        // PBR view where the record may be Standard.
+        if (
+            slotProp?.setup === "live" &&
+            (owner === undefined || owner.kind === "material") &&
+            guardedSlotStores.has(node)
+        ) {
+            if (value?.kind !== "texture")
+                return refuse(
+                    node,
+                    `A PBR ${name} the engine reach does not know as a texture is not reached yet.`,
+                );
+            reachFeature("material:pbr", node);
+            boundTextures.add(value);
+            storeSpellings.set(node, {
+                kind: "pbr-texture",
+                slot: slotProp.slot,
+                view: true,
+            });
+            return;
+        }
         if (owner?.kind === "material" && slotProp) {
             const walk = owner.value.assetWholeMeshList;
             if (
@@ -11072,7 +11153,8 @@ function reachOnce(
                 value.target.kind === "property" &&
                 (RECORDED_STORES.includes(value.target.name) ||
                     ssaoMember(value.target) ||
-                    isNodeInputTextureStore(value.target))
+                    isNodeInputTextureStore(value.target) ||
+                    guardedSlotStores.has(value.node))
             )
                 stores.push(value);
         };
@@ -11142,6 +11224,17 @@ function reachOnce(
                 if (isNodeInputTextureStore(stored.target))
                     return nodeInputTextureStore(stored, false);
                 const owner = runtimeValue(stored.target.object);
+                // A live slot's guarded store records the same wherever it
+                // runs (`presenceGuardedSlotStores`).
+                if (guardedSlotStores.has(stored.node))
+                    return store(
+                        owner,
+                        stored.target.name,
+                        runtimeValue(stored.value),
+                        stored.node,
+                        stored.value,
+                        stored.operator === undefined,
+                    );
                 if (
                     !RECORDED_STORES.includes(stored.target.name) &&
                     !ssaoReachedRecord(owner)
@@ -11299,12 +11392,15 @@ function reachOnce(
     // A realm program runs as the entry compiler's window application:
     // its event loop and workers, the window its engine renders into, and
     // the RmlUi document that window hosts.
-    if (facts.realm)
+    if (facts.realm) {
+        realmFrame = true;
         for (const feature of REALM_FEATURES)
             reachFeature(
                 feature,
                 facts.entryWrapper?.declaration ?? sourceFile,
             );
+        realmFrame = false;
+    }
     body(program.entry);
     // A function followed per call path ran in order at each call it
     // followed; one also called out of run order is walked out of run
@@ -11660,6 +11756,14 @@ function reachOnce(
         refuse(
             call.node,
             "A processed area-light image other than stored to a light's emissionTexture is not spelled yet.",
+        );
+    // An ungated realm program the entry compiler runs as a plain engine
+    // program (no operation of its own needs an application realm) would
+    // capture the window's first frame, before its entry draws.
+    if (facts.ungatedAwait && !operationRealm)
+        refuse(
+            facts.ungatedAwait,
+            "An engine program kept asynchronous past an await the IR does not settle, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
         );
     // A trial `engineReach` runs again leaves the program as it found it.
     if (mixed.length === 0) eraseGenerated();
@@ -13780,6 +13884,52 @@ function runningFunctions(
         ],
         skipped,
     );
+}
+
+/**
+ * The stores of a PBR texture prop the pin rebinds live
+ * (`pbrTextureSlotProp`'s `live` setup) that a test of the same prop
+ * guards, each directly in the test's branch, on a local nothing
+ * reassigns: `if (material?.occlusionTexture) material.occlusionTexture = t;`.
+ * A material holding that texture composed its slot, so the store
+ * replaces a texture its variant samples, whatever made the material.
+ */
+function presenceGuardedSlotStores(program: IrProgram): Set<ts.Node> {
+    const guarded = new Set<ts.Node>();
+    const local = (value: IrExpression): IrLocal | undefined => {
+        const read = unview(value);
+        return read.kind === "local" && !read.local.reassigned
+            ? read.local
+            : undefined;
+    };
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "if") return undefined;
+            const chain = unview(statement.test);
+            const test =
+                chain.kind === "optional-chain" ? unview(chain.value) : chain;
+            if (
+                test.kind !== "property" ||
+                pbrTextureSlotProp(test.name)?.setup !== "live"
+            )
+                return undefined;
+            const tested = local(test.object);
+            if (!tested) return undefined;
+            for (const each of statement.then.statements) {
+                const store =
+                    each.kind === "expression" ? unview(each.value) : undefined;
+                if (
+                    store?.kind === "assign" &&
+                    store.operator === undefined &&
+                    store.target.kind === "property" &&
+                    store.target.name === test.name &&
+                    local(store.target.object) === tested
+                )
+                    guarded.add(store.node);
+            }
+            return undefined;
+        });
+    return guarded;
 }
 
 /** The features a realm program's frame reaches. */

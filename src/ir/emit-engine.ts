@@ -1133,13 +1133,20 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // the setter the entry compiler fills it with.
             if (object.handle === "material") {
                 const spelling = options.storeSpellings.get(node);
-                if (spelling?.kind === "pbr-texture")
-                    return setPbrTextureCpp(
-                        options.engine,
-                        object.cpp,
-                        spelling.slot,
-                        `bbl::StoredTexture{${value.cpp}}`,
-                    );
+                if (spelling?.kind === "pbr-texture") {
+                    const set = (material: string): string =>
+                        setPbrTextureCpp(
+                            options.engine,
+                            material,
+                            spelling.slot,
+                            `bbl::StoredTexture{${value.cpp}}`,
+                        );
+                    // Through its PBR view: a Standard record ignores the
+                    // prop, as upstream; the material evaluates first.
+                    return spelling.view
+                        ? `[&](const bbl::MaterialHandle material) { if (!${recordAt(`${options.engine}.materials`, "material")}.standard_material) ${set("material")} }(${object.cpp});`
+                        : set(object.cpp);
+                }
             }
             // A mesh's receiveShadows lane, as the entry compiler stores it,
             // by whether the reach found the mesh's scene profile.

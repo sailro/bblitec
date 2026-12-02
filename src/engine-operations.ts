@@ -4552,6 +4552,16 @@ export function clearColorCpp(color: SpelledField): string {
     return `bbl::Color4{${lanes.map((lane) => `static_cast<float>(${lane})`).join(", ")}}`;
 }
 
+/** `rebuildMaterial`'s options, each a boolean generation knows. */
+export const REBUILD_MATERIAL_OPTIONS = [
+    "rebuildViews",
+    "rebuildFrameGraph",
+] as const;
+
+/** An options bag naming another member refuses with this. */
+export const REBUILD_MATERIAL_OPTIONS_REFUSAL =
+    "rebuildMaterial options support rebuildViews and rebuildFrameGraph.";
+
 /**
  * `createTextLayer`'s options (`bbl::TextLayerOptions`), each member stored
  * in source order (`TEXT_LAYER_SCALARS`), a position's lanes each read
@@ -6079,6 +6089,24 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [scene, renderable]) =>
             `bbl::add_text_renderable_to_scene(${scene}, ${renderable})`,
+        synchronous: true,
+    },
+    /**
+     * Before the engine's start, nothing: the start builds each renderable
+     * from the final records, so a pre-start rebuild observes them without
+     * work of its own (the engine reach prepares `undefined`); after it,
+     * not reached yet. Its options are `REBUILD_MATERIAL_OPTIONS`.
+     */
+    rebuildMaterial: {
+        features: [],
+        parameters: [
+            handle("scene"),
+            handle("material"),
+            { kind: "bag", spell: () => "" },
+        ],
+        required: 2,
+        spell: () => "",
+        value: true,
         synchronous: true,
     },
     /** The standalone text renderer's layer over a text data (`textLayerOptionsCpp`). */
