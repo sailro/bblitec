@@ -272,9 +272,7 @@ import {
     localCalledFunctions,
     nestedBlocks,
     withPathValues,
-    literalElements,
     literalRead,
-    forEachElementTaker,
     withoutPathValues,
     holdsPathValue,
     isGenerationList,
@@ -9740,7 +9738,6 @@ function reachOnce(
                             value.node,
                         );
                     }
-                    if (eachElement(value)) return undefined;
                     // What the call evaluates runs here, in run order: its
                     // receiver and its arguments (a load it is handed); a
                     // function it is handed is walked out of order
@@ -10267,8 +10264,6 @@ function reachOnce(
         loopBody: IrBlock,
         paths: readonly {
             readonly known: ReadonlyMap<IrLocal, GenerationValue>;
-            /** Locals generation reads at a literal (`withPathValues`). */
-            readonly literals?: ReadonlyMap<IrLocal, IrExpression>;
             readonly bound?: readonly [IrLocal, Reached | undefined];
         }[],
     ): void => {
@@ -10285,17 +10280,11 @@ function reachOnce(
                     if (element) values.set(local, element);
                     else values.delete(local);
                 }
-                // A `return` ends the path: a callback's call
-                // (`eachElement`); a loop's body holds none (`leavesEarly`).
                 const walk = () =>
-                    withPathValues(
-                        path.known,
-                        () => {
-                            for (const inner of loopBody.statements)
-                                if (statement(inner)) break;
-                        },
-                        path.literals,
-                    );
+                    withPathValues(path.known, () => {
+                        for (const inner of loopBody.statements)
+                            statement(inner);
+                    });
                 if (paths.length > 1) inWalk(walk);
                 else walk();
             }
@@ -10434,62 +10423,6 @@ function reachOnce(
             return true;
         }
         inPlace(loop.body, () => reachUnordered(loop.body));
-        return true;
-    };
-    /**
-     * `list.forEach(callback)` over an array generation knows (its values,
-     * or a read-only array literal's elements, `literalElements`), its callback
-     * a function literal whose body runs an engine operation that reaches
-     * no other way out of run order (`needsRunOrder`): the callback's body
-     * walked once per element in run order (`walkPaths`), as the entry
-     * compiler unrolls it, its element and index parameters at each
-     * element's values, a `return` ending that element's call. Whether it
-     * was; any other call is walked as its operands.
-     */
-    const eachElement = (call: IrExpression): boolean => {
-        const taker = forEachElementTaker(call);
-        const literal =
-            taker && call.kind === "call"
-                ? unview(call.arguments[0]!.value)
-                : undefined;
-        if (!taker || literal?.kind !== "closure") return false;
-        const { receiver } = taker;
-        const fn = literal.function;
-        const [element, index] = fn.parameters;
-        if (
-            fn.async ||
-            fn.generator ||
-            !needsRunOrder(fn.body, parametersOf(fn))
-        )
-            return false;
-        // Each element as generation knows it: its value, or the literal a
-        // read-only array literal holds there (`literalElements`).
-        const known = generationValue(receiver);
-        const values = Array.isArray(known) ? known : undefined;
-        const literals = values ? undefined : literalElements(receiver);
-        const count = values?.length ?? literals?.length;
-        if (count === undefined) return false;
-        const list = expression(receiver);
-        // Walked in run order at each element: not again out of it.
-        followed.add(fn);
-        walkPaths(
-            call.node,
-            fn.body,
-            Array.from({ length: count }, (_, at) => ({
-                known: new Map<IrLocal, GenerationValue>([
-                    ...(element && values
-                        ? [[element.local, values[at]] as const]
-                        : []),
-                    ...(index ? [[index.local, at] as const] : []),
-                ]),
-                ...(element && literals
-                    ? { literals: new Map([[element.local, literals[at]!]]) }
-                    : {}),
-                ...(element && list?.kind === "tuple"
-                    ? { bound: [element.local, list.values[at]] as const }
-                    : {}),
-            })),
-        );
         return true;
     };
     /**
