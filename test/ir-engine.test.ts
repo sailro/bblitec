@@ -10576,7 +10576,72 @@ main().catch(console.error);
                 "",
                 "if (found) void rebuildMaterial(scene, found, { rebuildFrameGraph: true });",
             ),
-        /rebuildMaterial with rebuildFrameGraph after startEngine rebuilds a live frame graph, which is not lowered./,
+        /rebuildMaterial with rebuildFrameGraph after startEngine rebuilds a live frame graph, which is not lowered\./,
+    );
+});
+
+test("stores a texture slot past the first build on materials a pushed list holds, as the entry compiler admits it", (t) => {
+    const program = (normal: string) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createPlane, createSceneContext, createStandardMaterial, loadTexture2D, onBeforeRender, rebuildMaterial, registerScene, startEngine } from "babylon-lite";
+import type { PbrMaterialProps, StandardMaterialProps } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const color = await loadTexture2D(engine, "https://example.com/albedo.png");
+    const bump = await loadTexture2D(engine, "https://example.com/bump.png");
+    const pbrs: { material: PbrMaterialProps }[] = [];
+    const standards: { material: StandardMaterialProps }[] = [];
+${[-1, 1]
+    .map(
+        (x, index) => `    const mesh${index} = createPlane(engine, { width: 1, height: 1 });
+    mesh${index}.position.x = ${x};
+    const material${index} = createPbrMaterial({ baseColorTexture: color${normal} });
+    pbrs.push({ material: material${index} });
+    mesh${index}.material = material${index};
+    addToScene(scene, mesh${index});
+    const flat${index} = createPlane(engine, { width: 1, height: 1 });
+    const standard${index} = createStandardMaterial();
+    standard${index}.diffuseTexture = color;
+    standards.push({ material: standard${index} });
+    flat${index}.material = standard${index};
+    addToScene(scene, flat${index});`,
+    )
+    .join("\n")}
+    await registerScene(scene);
+    await startEngine(engine);
+    onBeforeRender(scene, () => {
+        for (const entry of pbrs) {
+            entry.material.baseColorTexture = bump;
+            entry.material.normalTexture = color;
+            void rebuildMaterial(scene, entry.material);
+        }
+        for (const entry of standards) {
+            entry.material.diffuseTexture = bump;
+            void rebuildMaterial(scene, entry.material);
+        }
+    });
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(program(", normalTexture: bump"), { fileName: "live-slots.ts" });
+    // Each slot through the setter the entry compiler fills it with.
+    assert.match(cpp, /bbl::set_pbr_texture\([^;]*bbl::MaterialTextureSlot::base_color, bbl::StoredTexture\{/);
+    assert.match(cpp, /bbl::set_pbr_texture\([^;]*bbl::MaterialTextureSlot::normal, bbl::StoredTexture\{/);
+    assert.ok(manifest.features.includes("material:runtime-rebuild"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/live-slots");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A normal texture replaces one only where every PBR material it can be was created with one.
+    assert.throws(
+        () => compileIrSource(program(""), { fileName: "live-slots-unmapped.ts" }),
+        /Replacing normalTexture is lowered for a scene-code PBR material created with one, whose composed variants carry the normal map\./,
     );
 });
 test("stores the scene camera where its value is read and sets a text renderable's transform records", () => {

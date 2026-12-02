@@ -446,6 +446,7 @@ import {
     LIGHT_VECTOR_COMPONENT_FEATURE,
     lightVectorAxis,
     pbrTextureSlotProp,
+    pbrTextureSlotTargetRefusal,
     recordPbrTextureSlotWrite,
     materialColorArray,
     recordMaterialColorArrayStore,
@@ -8490,6 +8491,25 @@ function reachOnce(
             });
             return makes;
         }));
+    /**
+     * A texture only the run knows (a load's promise settled): one of the
+     * files and pixels the stored setter dispatches over, where the program
+     * makes no solid or render texture.
+     */
+    const runTimeTexture = (
+        value: Reached | undefined,
+        stored: IrExpression,
+    ): boolean =>
+        value === undefined &&
+        engineHandleKind(checker.getNonNullableType(stored.type)) ===
+            "texture" &&
+        !makesOtherTextures();
+    /**
+     * The stores run order does not walk that may run after the engine's
+     * start: outside a block the reach runs in place (`runsInPlace`), as
+     * the entry compiler's run-time callback.
+     */
+    const pastFirstBuild = new Set<IrExpression>();
     const store = (
         owner: Reached | undefined,
         name: string,
@@ -8713,17 +8733,14 @@ function reachOnce(
             return;
         }
         // A Standard material's diffuse slot takes the texture through the
-        // setter of its storage, which emission spells (`storeSpellings`).
-        if (owner?.kind === "material" && name === "diffuseTexture") {
-            // A texture only the run knows (a load's promise settled): one
-            // of the files and pixels the stored setter dispatches over,
-            // where the program makes no solid or render texture.
-            if (
-                value === undefined &&
-                engineHandleKind(checker.getNonNullableType(stored.type)) ===
-                    "texture" &&
-                !makesOtherTextures()
-            ) {
+        // setter of its storage, which emission spells (`storeSpellings`):
+        // on the material the reach knows, or one only the run knows
+        // (`recordedStore`).
+        if (
+            (owner === undefined || owner.kind === "material") &&
+            name === "diffuseTexture"
+        ) {
+            if (runTimeTexture(value, stored)) {
                 if (checker.getNonNullableType(stored.type) !== stored.type)
                     refuse(
                         node,
@@ -8764,6 +8781,47 @@ function reachOnce(
         // binds it when the material is first built); a bent normal
         // texture's presence is composition input (`recordPbrTextureSlotWrite`).
         const slotProp = pbrTextureSlotProp(name);
+        // A PBR texture prop the pin binds at the next rebuildMaterial
+        // (`rebuilt`), stored past the first build (`pastFirstBuild`), on the
+        // material it names, else on every scene-code PBR material it can
+        // be, as the entry compiler admits it (`pbrTextureSlotTargetRefusal`).
+        if (
+            slotProp?.setup === "rebuilt" &&
+            (owner === undefined || owner.kind === "material") &&
+            (started || pastFirstBuild.has(site))
+        ) {
+            const refusal = pbrTextureSlotTargetRefusal(
+                name,
+                slotProp.slot,
+                owner
+                    ? materialValueFamily(owner.value)
+                    : materialTypeFamily(
+                          checker.getNonNullableType(
+                              (site.kind === "assign" &&
+                              site.target.kind === "property"
+                                  ? site.target.object
+                                  : site
+                              ).type,
+                          ),
+                      ),
+                owner?.value ?? {},
+                sceneManifest.scenePbrMaterials,
+            );
+            if (refusal) return refuse(node, refusal);
+            if (!plain) return refuse(node, `PBR ${name} takes a plain store.`);
+            if (value?.kind === "texture") boundTextures.add(value);
+            else if (!runTimeTexture(value, stored))
+                return refuse(
+                    node,
+                    `A PBR ${name} the engine reach does not know as a texture is not reached yet.`,
+                );
+            reachFeature("material:pbr", node);
+            storeSpellings.set(site, {
+                kind: "pbr-texture",
+                slot: slotProp.slot,
+            });
+            return;
+        }
         // A live slot's texture replaced where a test of it guards the
         // store (`presenceGuardedSlotStores`), on any material, through its
         // PBR view where the record may be Standard.
@@ -9268,6 +9326,20 @@ function reachOnce(
                 )
             )
                 return;
+            // A material's diffuse slot, on one only the run knows, as the
+            // entry compiler takes it on a material it does not name.
+            if (
+                name === "diffuseTexture" &&
+                engineHandleKind(object) === "material"
+            )
+                return store(
+                    undefined,
+                    name,
+                    value,
+                    stored,
+                    stored.value,
+                    stored.operator === undefined,
+                );
             refuse(
                 stored.node,
                 ordered
@@ -12683,6 +12755,8 @@ function reachOnce(
                     ssaoMember(value.target) ||
                     isNodeInputTextureStore(value.target) ||
                     guardedSlotStores.has(value.node) ||
+                    pbrTextureSlotProp(value.target.name)?.setup ===
+                        "rebuilt" ||
                     nativeParticleSystem(value.target.object) ||
                     nativeRandomStore(value))
             )
@@ -12758,9 +12832,11 @@ function reachOnce(
                 // A live slot's guarded store records the same wherever it
                 // runs (`presenceGuardedSlotStores`), as does a screen-space
                 // task's setting: a field of its record.
+                if (!runsInPlace(stored)) pastFirstBuild.add(stored);
                 if (
                     guardedSlotStores.has(stored.node) ||
-                    owner?.kind === "screen-space-task"
+                    owner?.kind === "screen-space-task" ||
+                    pbrTextureSlotProp(stored.target.name)?.setup === "rebuilt"
                 )
                     return store(
                         owner,
