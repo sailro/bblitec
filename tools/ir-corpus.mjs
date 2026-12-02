@@ -26,6 +26,7 @@ import {
     headlessRealmHost,
     optionalNativeFixtureTools,
     runGeneratedProgram,
+    irRuntimeMacroFlags,
 } from "../dist/test/native-fixture.js";
 
 /** @typedef {"passed" | "refused" | "cpp-error" | "run-failed" | "crash" | "node-failed"} Stage */
@@ -276,7 +277,12 @@ for (const { name, source } of programs) {
             realm ? compiled.cpp + headlessRealmHost() : compiled.cpp,
             {
                 timeoutMs: 30000,
-                ...(realm ? { flags: [...HEADLESS_REALM_FLAGS] } : {}),
+                // The runtime's macros the program's features reach, as a
+                // scene build defines them.
+                flags: [
+                    ...(realm ? HEADLESS_REALM_FLAGS : []),
+                    ...irRuntimeMacroFlags(compiled.manifest.features),
+                ],
             },
         );
         results.push({ name, stage: "passed" });

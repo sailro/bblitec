@@ -122,18 +122,15 @@ inline void revoke_object_url(Engine& engine, ObjectUrlHandle handle) {
     }
 }
 
-/**
- * `revokeObjectURL` of a URL string: one `object_url_string` wrote names
- * the URL it revokes; the browser ignores any other string, and so does this.
- */
-inline void revoke_object_url(Engine& engine, std::string_view url) {
+/** The object URL a string `object_url_string` wrote names; none for another string. */
+[[nodiscard]] inline std::optional<ObjectUrlHandle> object_url_of(std::string_view url) {
     constexpr std::string_view scheme = "blob:";
     if (!url.starts_with(scheme))
-        return;
+        return std::nullopt;
     const std::string_view rest = url.substr(scheme.size());
     const std::size_t colon = rest.find(':');
     if (colon == std::string_view::npos)
-        return;
+        return std::nullopt;
     std::uint32_t slot = 0;
     std::uint32_t generation = 0;
     const std::string_view slot_text = rest.substr(0, colon);
@@ -145,8 +142,17 @@ inline void revoke_object_url(Engine& engine, std::string_view url) {
     if (parsed_slot.ec != std::errc{} || parsed_slot.ptr != slot_text.data() + slot_text.size() ||
         parsed_generation.ec != std::errc{} ||
         parsed_generation.ptr != generation_text.data() + generation_text.size())
-        return;
-    revoke_object_url(engine, ObjectUrlHandle{slot, generation});
+        return std::nullopt;
+    return ObjectUrlHandle{slot, generation};
+}
+
+/**
+ * `revokeObjectURL` of a URL string: one `object_url_string` wrote names
+ * the URL it revokes; the browser ignores any other string, and so does this.
+ */
+inline void revoke_object_url(Engine& engine, std::string_view url) {
+    if (const auto handle = object_url_of(url))
+        revoke_object_url(engine, *handle);
 }
 
 /** One immutable snapshot of selected or dropped files; a program reads the first. */

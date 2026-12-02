@@ -279,6 +279,8 @@ export interface EngineEmission {
     styleAttribute(call: IrExpression): string | undefined;
     /** The elements of known markup the query `call` finds (the reach's); undefined for another call. */
     markupQuery(call: IrExpression): MarkupQuerySpelling | undefined;
+    /** The `fetch` call over the packaged files the reach registered, by the URL it selects with; undefined for another call. */
+    packagedFetch(call: IrExpression): ((selected: string) => string) | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -475,8 +477,12 @@ export interface EngineEmissionOptions {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared, by call. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
-    /** The engine objects prepared calls of rows naming no result return (`EngineReach.heldResults`). */
-    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind>;
+    /**
+     * What prepared calls return where their row does not say it
+     * (`EngineReach.heldResults`): an engine object, or a JavaScript value
+     * (a run-time load's promise).
+     */
+    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind | "value">;
     /** The meshes the engine reach constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** What the engine reach recorded for a store, by the store (`EngineReach.storeSpellings`). */
@@ -582,7 +588,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                       )
                     : cpp;
             const held = options.heldResults.get(expression);
-            const result = held ? { handle: held } : engineCallResult(operation);
+            const result =
+                held === "value"
+                    ? { value: true as const }
+                    : held
+                      ? { handle: held }
+                      : engineCallResult(operation);
             const preparedCall =
                 options.preparedCalls.get(expression) ??
                 operation.spellOperands;
@@ -2052,6 +2063,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         markupQuery: (call) => {
             const spelling = options.storeSpellings.get(call);
             return spelling?.kind === "markup-query" ? spelling : undefined;
+        },
+        packagedFetch: (call) => {
+            const spelling = options.storeSpellings.get(call);
+            return spelling?.kind === "packaged-fetch"
+                ? spelling.cpp
+                : undefined;
         },
         meshWalkFill: (container, list, site) => {
             const spelling = options.storeSpellings.get(site);

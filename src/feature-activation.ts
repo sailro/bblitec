@@ -1895,6 +1895,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "owned fetch responses from the closed packaged asset manifest, without network transport",
         consumers: INVENTORY,
     },
+    "platform:web-objects": {
+        provenance:
+            "the web platform objects an IR program holds as dynamic values (DataView, TextDecoder, Blob, streams, Response, object URLs): the IR runtime's HostObject slot",
+        consumers: INVENTORY,
+    },
     "platform:compression": {
         provenance:
             "the Compression Streams CompressionStream and DecompressionStream transforms through zlib",

@@ -8188,6 +8188,24 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * A KTX2 texture of an object URL, loaded in the window application:
+     * the URL's bytes select the chain generation transcoded from the same
+     * bytes in a packaged file (`object_url_ktx2_path`); the engine reach
+     * spells it whole (`objectUrlTextureLoadCpp`), a promise of the texture.
+     */
+    loadKtx2Texture2D: {
+        features: ["texture:compressed", "texture:ktx2"],
+        parameters: [
+            handle("engine"),
+            { kind: "absorbed" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: () => "",
+        value: true,
+        synchronous: false,
+    },
+    /**
      * The snippet id is empty (the graph travels through `json`); the
      * options' graph, registered at generation, is the variant index
      * `nodeMaterialCreation` spells.
