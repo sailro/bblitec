@@ -243,6 +243,7 @@ export function engineStage(
     if (program.loader) settleLoader(program, program.loader);
     dropUncalledDeclarations(program);
     hoistConditionalAwaits(program);
+    spillLeadingAwaits(program);
     // A page running startup scripts is a window application, as the entry
     // compiler compiles it (`ApplicationRealmRequired`): its scripts and
     // its entry share the window realm's loop, where its awaits wait.
@@ -614,6 +615,181 @@ function hoistConditionalAwaits(program: IrProgram): void {
                     ],
                 },
             };
+        });
+    }
+}
+
+/**
+ * A statement reaching its first await after operands it runs before
+ * (`const model = parse(await res.arrayBuffer(), this.palette)`,
+ * `this.cache.set(key, decode(await res.arrayBuffer()))`): each operand
+ * run before the await, then the await, is a local's, declared in that
+ * order before the statement, which reads them; the operands after it run
+ * where they were. Each await is then a statement's (emission spells an
+ * operand sequence as a lambda, where a coroutine cannot suspend), and the
+ * program's order is kept.
+ */
+function spillLeadingAwaits(program: IrProgram): void {
+    let next = freshLocalId(program);
+    const awaits = (value: IrExpression): boolean => {
+        let found = false;
+        walker((each) => {
+            if (each.kind === "await") found = true;
+        }).expression(value);
+        return found;
+    };
+    const steady = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return (
+            read.kind === "constant" ||
+            read.kind === "this" ||
+            read.kind === "closure" ||
+            (read.kind === "local" && !read.local.reassigned)
+        );
+    };
+    for (const fn of program.functions) {
+        if (!fn.async) continue;
+        rewriteBlocks(fn.body, (statement) => {
+            const value =
+                statement.kind === "expression"
+                    ? statement.value
+                    : statement.kind === "declare" ||
+                        statement.kind === "return"
+                      ? (statement.kind === "declare"
+                            ? statement.initializer
+                            : statement.value)
+                      : undefined;
+            // A statement's own await (`const x = await f()`) is one
+            // emission spells already.
+            const outer = value && unview(value);
+            if (
+                !value ||
+                !awaits(value) ||
+                (outer?.kind === "await" && !awaits(outer.value))
+            )
+                return undefined;
+            const prelude: IrStatement[] = [];
+            const declared = fn.locals.length;
+            const spillTo = (expression: IrExpression, name: string): IrExpression => {
+                const local: IrLocal = {
+                    id: next++,
+                    name,
+                    type: expression.type,
+                    declaration: expression.node,
+                    function: fn,
+                    captured: false,
+                    reassigned: false,
+                };
+                fn.locals.push(local);
+                prelude.push({ kind: "declare", local, initializer: expression });
+                return {
+                    node: expression.node,
+                    type: expression.type,
+                    kind: "local",
+                    local,
+                };
+            };
+            // `expression` up to and including its first await, the
+            // operands before it spilled; undefined where this does not
+            // reach it.
+            const spill = (expression: IrExpression): IrExpression | undefined => {
+                switch (expression.kind) {
+                    case "await": {
+                        const inner = awaits(expression.value)
+                            ? spill(expression.value)
+                            : expression.value;
+                        return (
+                            inner && spillTo({ ...expression, value: inner }, "awaited")
+                        );
+                    }
+                    case "view": {
+                        const inner = spill(expression.value);
+                        return inner && { ...expression, value: inner };
+                    }
+                    case "binary": {
+                        if (awaits(expression.left)) {
+                            const left = spill(expression.left);
+                            return left && { ...expression, left };
+                        }
+                        const right = spill(expression.right);
+                        return (
+                            right && {
+                                ...expression,
+                                left: steady(expression.left)
+                                    ? expression.left
+                                    : spillTo(expression.left, "operand"),
+                                right,
+                            }
+                        );
+                    }
+                    case "call": {
+                        const callee = expression.callee;
+                        if (
+                            expression.optional ||
+                            (callee.kind !== "function" &&
+                                callee.kind !== "method" &&
+                                callee.kind !== "intrinsic") ||
+                            ("optional" in callee && callee.optional)
+                        )
+                            return undefined;
+                        let receiver =
+                            callee.kind === "function" ? undefined : callee.receiver;
+                        let reached = false;
+                        if (receiver && awaits(receiver)) {
+                            receiver = spill(receiver);
+                            if (!receiver) return undefined;
+                            reached = true;
+                        } else if (receiver && !steady(receiver))
+                            receiver = spillTo(receiver, "receiver");
+                        const operands: IrArgument[] = [];
+                        for (const argument of expression.arguments) {
+                            if (reached) {
+                                operands.push(argument);
+                                continue;
+                            }
+                            if (argument.spread) return undefined;
+                            if (awaits(argument.value)) {
+                                const operand = spill(argument.value);
+                                if (!operand) return undefined;
+                                operands.push({ ...argument, value: operand });
+                                reached = true;
+                            } else
+                                operands.push(
+                                    steady(argument.value)
+                                        ? argument
+                                        : {
+                                              ...argument,
+                                              value: spillTo(argument.value, "operand"),
+                                          },
+                                );
+                        }
+                        return reached
+                            ? ({
+                                  ...expression,
+                                  callee:
+                                      receiver && callee.kind !== "function"
+                                          ? { ...callee, receiver }
+                                          : callee,
+                                  arguments: operands,
+                              } as IrExpression)
+                            : undefined;
+                    }
+                    default:
+                        return undefined;
+                }
+            };
+            const rewritten = spill(value);
+            if (!rewritten) {
+                fn.locals.splice(declared);
+                return undefined;
+            }
+            const replaced: IrStatement =
+                statement.kind === "expression"
+                    ? { ...statement, value: rewritten }
+                    : statement.kind === "declare"
+                      ? { ...statement, initializer: rewritten }
+                      : { kind: "return", value: rewritten };
+            return [...prelude, replaced];
         });
     }
 }
