@@ -154,7 +154,10 @@ import {
     DEFAULT_RENDER_TASK_READ,
     VAT_HANDLE,
 } from "../engine-operations.js";
-import { NATIVE_NODE_PARTICLES } from "../compiler/particle-buffer.js";
+import {
+    NATIVE_NODE_PARTICLES,
+    nodeParticleColumnWriteCpp,
+} from "../compiler/particle-buffer.js";
 import { VAT_BAKE_FIELDS, vatBakeFieldCpp } from "../compiler/intrinsics/vat.js";
 import {
     deviceSamplerCpp,
@@ -344,6 +347,14 @@ export interface EngineEmission {
         container: () => EngineOperand,
         list: () => string,
         site: IrExpression,
+    ): string | undefined;
+    /**
+     * A frozen particle system's column the run writes (`site`, the store;
+     * `particle-column`), as a statement; undefined for another store.
+     */
+    particleColumnWrite(
+        site: IrExpression,
+        value: () => EngineOperand,
     ): string | undefined;
 }
 
@@ -2220,6 +2231,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const spelling = options.storeSpellings.get(call);
             return spelling?.kind === "packaged-fetch"
                 ? spelling.cpp
+                : undefined;
+        },
+        particleColumnWrite: (site, value) => {
+            const spelling = options.storeSpellings.get(site);
+            return spelling?.kind === "particle-column"
+                ? nodeParticleColumnWriteCpp(
+                      spelling,
+                      spelling.column,
+                      spelling.index,
+                      spellArgument(
+                          { kind: "number", precision: "double" },
+                          value(),
+                          spelling.column,
+                      ),
+                  )
                 : undefined;
         },
         meshWalkFill: (container, list, site) => {

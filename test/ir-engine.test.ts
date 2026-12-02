@@ -5951,6 +5951,132 @@ test("presents an SSAO task's output, its settings stored by a key of several na
     );
 });
 
+const CSG2_PROGRAM = (body: string): string => `import { addToScene, createArcRotateCamera, createBox, createCsg2FromMesh, createEngine, createHemisphericLight, createMeshesFromCsg2, createSceneContext, createSphere, createStandardMaterial, csg2Subtract, disposeCsg2, initializeCsg2Async, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    await initializeCsg2Async();
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(-1.5, 1.6, 8, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createHemisphericLight([0, 1, 0], 1));
+    const crate = createStandardMaterial();
+    crate.diffuseColor = [0.8, 0.5, 0.2];
+    const grass = createStandardMaterial();
+    grass.diffuseColor = [0.2, 0.7, 0.2];
+    ${body}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+
+test("bakes a CSG2 solid generation plans into scene meshes from data with their slots' materials", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        CSG2_PROGRAM(`const box = createBox(engine, 2);
+    box.material = crate;
+    const sphere = createSphere(engine, { diameter: 2.5, segments: 16 });
+    const boxCsg = createCsg2FromMesh(box, 0);
+    const sphereCsg = createCsg2FromMesh(sphere, 1);
+    const result = csg2Subtract(boxCsg, sphereCsg);
+    const meshes = createMeshesFromCsg2(engine, result, [crate, grass], "cut");
+    disposeCsg2(boxCsg);
+    disposeCsg2(sphereCsg);
+    disposeCsg2(result);
+    for (const mesh of meshes) addToScene(scene, mesh);`),
+        { fileName: "csg2.ts" },
+    );
+    // Each output reads its packaged streams once and takes its slot's material.
+    assert.match(cpp, /bbl::read_baked_mesh\(bbl::pal::read_binary_file\(/);
+    assert.match(cpp, /bbl::create_mesh_from_data\([^;]*"cut[^"]*"/);
+    assert.match(cpp, /\.material = /);
+    // No solid reaches the run.
+    assert.doesNotMatch(cpp, /createCsg2FromMesh|csg2Subtract|disposeCsg2/);
+    assert.ok(manifest.features.includes("mesh:csg2"));
+    assert.ok(manifest.sceneMeshes.some((mesh) => mesh.kind === "from-data"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/csg2");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A moved source, or a solid used after its disposal, refuses as the entry compiler's.
+    assert.throws(
+        () => compileIrSource(CSG2_PROGRAM(`const box = createBox(engine, 2);
+    box.position.x = 1;
+    createCsg2FromMesh(box, 0);`), { fileName: "csg2-moved.ts" }),
+        /createCsg2FromMesh requires an unchanged identity-transform createBox\/createSphere/,
+    );
+    assert.throws(
+        () => compileIrSource(CSG2_PROGRAM(`const solid = createCsg2FromMesh(createBox(engine, 2), 0);
+    disposeCsg2(solid);
+    createMeshesFromCsg2(engine, solid, [crate], "late");`), { fileName: "csg2-disposed.ts" }),
+        /CSG2 requires a live generation-known solid; this solid is absent or disposed\./,
+    );
+});
+
+test("bakes one CSG2 solid per row of a loop, selected at run time by the row's operation", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        CSG2_PROGRAM(`const marker = createStandardMaterial();
+    const rows: Array<{ y: number; op: "subtract" | "union"; label: typeof marker }> = [
+        { y: -2, op: "subtract", label: marker },
+        { y: 2, op: "union", label: crate },
+    ];
+    for (const row of rows) {
+        const box = createBox(engine, 2);
+        const sphere = createSphere(engine, { diameter: 2.5, segments: 16 });
+        box.material = crate;
+        sphere.material = grass;
+        const boxCsg = createCsg2FromMesh(box, 0);
+        const sphereCsg = createCsg2FromMesh(sphere, 1);
+        let resultCsg: ReturnType<typeof csg2Subtract> | undefined;
+        let resultMeshes: ReturnType<typeof createMeshesFromCsg2> = [];
+        try {
+            resultCsg = row.op === "subtract" ? csg2Subtract(boxCsg, sphereCsg) : csg2Add(boxCsg, sphereCsg);
+            resultMeshes = createMeshesFromCsg2(engine, resultCsg, [crate, grass], \`csg-\${row.op}\`);
+        } finally {
+            disposeCsg2(boxCsg);
+            disposeCsg2(sphereCsg);
+            if (resultCsg) disposeCsg2(resultCsg);
+        }
+        box.position.y = row.y;
+        addToScene(scene, box);
+        addToScene(scene, sphere);
+        for (const result of resultMeshes) {
+            result.position.y = row.y;
+            addToScene(scene, result);
+        }
+        const label = createBox(engine, 0.5);
+        label.material = row.label;
+        addToScene(scene, label);
+    }`).replace("csg2Subtract, disposeCsg2", "csg2Add, csg2Subtract, disposeCsg2"),
+        { fileName: "csg2-rows.ts" },
+    );
+    // One bake per row, chosen by the row's operation; no solid reaches the run.
+    assert.match(cpp, /bbl::ir::get\(\w+, "op", \w+\) == bbl::ir::box\(std::string\("subtract"\)\)\) \? bbl::ir::engine_array\(/);
+    assert.match(cpp, /"csg-subtract/);
+    assert.match(cpp, /"csg-union/);
+    assert.doesNotMatch(cpp, /resultCsg/);
+    assert.equal(manifest.sceneMeshes.filter((mesh) => mesh.kind === "from-data").length >= 2, true);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/csg2-rows");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A local only generation holds, written at run time, refuses.
+    assert.throws(
+        () => compileIrSource(CSG2_PROGRAM(`let solid = createCsg2FromMesh(createBox(engine, 2), 0);
+    if (Math.random() > 2) solid = undefined as unknown as typeof solid;
+    createMeshesFromCsg2(engine, solid, [crate], "late");`), { fileName: "csg2-written.ts" }),
+        /A local only generation holds is written at run time\.|CSG2 requires a live generation-known solid/,
+    );
+});
+
 test("records a PBR baseColorFactor store as the composition state the entry compiler records", () => {
     const source = (store: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -7647,6 +7773,43 @@ main().catch(console.error);
                 "An engine operation that records per call, where the engine reach does not walk it once in run order",
             ),
     );
+});
+
+test("inlines per call site a helper whose texture load's URL a function computes from its parameter, its calls an awaited Promise.all's elements", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, StandardMaterialProps } from "babylon-lite";
+function urlOf(name: string): string {
+    return "https://example.com/" + name + ".png";
+}
+async function label(engine: EngineContext, name: string): Promise<StandardMaterialProps> {
+    const material = createStandardMaterial();
+    material.diffuseTexture = await loadTexture2D(engine, urlOf(name));
+    return material;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const [first, second] = await Promise.all([label(engine, "first"), label(engine, "second")]);
+    const a = createBox(engine, 1);
+    a.material = first;
+    addToScene(scene, a);
+    const b = createBox(engine, 1);
+    b.material = second;
+    addToScene(scene, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "label-helpers.ts" },
+    );
+    // Each call its own load, of the URL it names: no helper left.
+    assert.equal(cpp.match(/bbl::load_file_texture\(/g)?.length, 2);
+    assert.equal(cpp.match(/bbl::create_standard_material\(/g)?.length, 2);
+    assert.doesNotMatch(cpp, /\b\w+_label\(/);
 });
 
 test("inlines per call site the helpers that carry records of engine objects, and a record's field calls of a material helper", () => {
@@ -13658,14 +13821,17 @@ main().catch(console.error);
         opacity: 0.5,
         order: 10,
     });
-    assert.throws(
-        () =>
-            compileIrSource(source("canvas.width"), {
-                fileName: "node-particles-2d.ts",
-            }),
-        (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail?.startsWith("A particle column written with a value the run computes") === true,
+    // A value the run computes: the run writes the column natively, by the
+    // set and system it names, as the entry compiler does.
+    const runtime = compileIrSource(source("Math.round(canvas.width * 0.3)"), {
+        fileName: "node-particles-2d.ts",
+    });
+    assert.match(
+        runtime.cpp,
+        /bbl::upstream::write_node_particle_column\(0, 0, "posX", 0, [^;]*\);/,
+    );
+    assert.ok(
+        !runtime.nodeParticles?.steps.some((step) => step.op === "buffer-write"),
     );
 });
 

@@ -511,6 +511,8 @@ function engineOriginated(
             engine(() => emission.childPush(node, child, site)),
         meshWalkFill: (container, list, site) =>
             engine(() => emission.meshWalkFill(container, list, site)),
+        particleColumnWrite: (site, value) =>
+            engine(() => emission.particleColumnWrite(site, value)),
     };
 }
 

@@ -310,12 +310,30 @@ export function emitParticleBufferWrite(
         staticNumberValue(context, expression.right),
         expression,
     );
-    if (written === "runtime")
+    if (written !== "baked")
         context.emit({
             kind: "expression",
-            code: `bbl::upstream::write_node_particle_column(${owner.set}, ${owner.system}, "${name}", ${index}, ${context.compileNumber(expression.right, "double")});`,
+            code: nodeParticleColumnWriteCpp(
+                owner,
+                name,
+                written.runtime,
+                context.compileNumber(expression.right, "double"),
+            ),
         });
     return true;
+}
+
+/**
+ * A column write the run makes (`recordParticleBufferWrite`'s `runtime`):
+ * the frozen system's column at `index` takes `value`, natively.
+ */
+export function nodeParticleColumnWriteCpp(
+    owner: { readonly set: number; readonly system: number },
+    column: string,
+    index: number,
+    value: string,
+): string {
+    return `bbl::upstream::write_node_particle_column(${owner.set}, ${owner.system}, "${column}", ${index}, ${value});`;
 }
 
 /** A column write's column and system, checked: one the bake carries, written while the bake runs. */
@@ -341,8 +359,8 @@ function requireParticleColumn(
 /**
  * `system.buffer.<column>[<index>] = <value>` in either pipeline: a bake
  * step where the value is a number generation knows and the system's
- * columns have not gone to run time; `runtime` otherwise, the column's
- * request marked, for the caller to write natively.
+ * columns have not gone to run time; otherwise the slot the caller writes
+ * natively (`runtime`), the column's request marked.
  */
 export function recordParticleBufferWrite(
     context: Pick<
@@ -354,7 +372,7 @@ export function recordParticleBufferWrite(
     slot: { readonly index: number | undefined; readonly node: ts.Node },
     value: number | undefined,
     node: ts.Node,
-): "baked" | "runtime" {
+): "baked" | { readonly runtime: number } {
     requireParticleColumn(context, owner, column.name, column.node, node);
     const index = slot.index;
     if (index === undefined || !Number.isInteger(index) || index < 0) {
@@ -374,7 +392,7 @@ export function recordParticleBufferWrite(
     if (value === undefined || runtime) {
         const request = frozenParticleBuffer(context, owner, node);
         writable(request).runtime = true;
-        return "runtime";
+        return { runtime: index };
     }
     program.steps.push({
         op: "buffer-write",
