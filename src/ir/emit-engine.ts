@@ -7,7 +7,10 @@ import type {
 import { isPlainRecord } from "./engine-reach.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import { MEDIA_QUERY } from "../compiler/canvas.js";
-import { audioWrite } from "../compiler/audio-surface.js";
+import {
+    audioNodeTypeSpelling,
+    audioWrite,
+} from "../compiler/audio-surface.js";
 import { CHARACTER_CONTROLLER } from "../compiler/intrinsics/character-controller.js";
 import { physicsBodyNodeCpp } from "../compiler/physics-surface.js";
 import {
@@ -117,7 +120,12 @@ import {
     type LightKind,
     type Value,
 } from "../compiler/types.js";
-import { doubleCpp, doubleLiteral, floatLiteral } from "../cpp-literals.js";
+import {
+    doubleCpp,
+    doubleLiteral,
+    floatLiteral,
+    stringLiteral,
+} from "../cpp-literals.js";
 import {
     engineCreationCpp,
     type EngineCreationOptions,
@@ -1285,6 +1293,40 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                                 )
                             })`,
                         )};`;
+                    // An oscillator's or a filter's type: each value the run
+                    // may store a reached one generation knows, chosen at
+                    // run time among exactly those.
+                    case "node-type": {
+                        const types = [
+                            ...new Set(possibleValues(value.expression) ?? []),
+                        ];
+                        const natives = types.map((type) =>
+                            typeof type === "string"
+                                ? audioNodeTypeSpelling(type)
+                                : undefined,
+                        );
+                        if (
+                            types.length === 0 ||
+                            natives.some((native) => native === undefined) ||
+                            !value.text
+                        )
+                            return refuse(
+                                node,
+                                "A Web Audio type other than oscillator or filter types generation knows the run stores is not spelled yet.",
+                            );
+                        const last = stringLiteral(natives.at(-1)!);
+                        const chosen =
+                            types.length === 1
+                                ? last
+                                : `[](const std::string& type) { ${types
+                                      .slice(0, -1)
+                                      .map(
+                                          (type, index) =>
+                                              `if (type == ${stringLiteral(String(type))}) return std::string(${stringLiteral(natives[index]!)});`,
+                                      )
+                                      .join(" ")} return std::string(${last}); }(${value.text()})`;
+                        return `${assign(object.cpp, chosen)};`;
+                    }
                     default:
                         return refuse(
                             node,

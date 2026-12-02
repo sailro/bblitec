@@ -51,9 +51,19 @@ import {
 import { presentMembers, callableParameterCount } from "./type-facts.js";
 import { staticTableValue, type TableOption } from "./table-options.js";
 
-/** `oscillator.type` and `filter.type`: the reached Web Audio spellings. */
+/** `oscillator.type` and `filter.type`: each reached Web Audio spelling's native one. */
+const AUDIO_NODE_TYPES: ReadonlyMap<string, string> = new Map([
+    ...OSCILLATOR_WAVES,
+    ...BIQUAD_FILTER_KINDS,
+]);
+
+/** The native spelling of a reached oscillator or filter `type`; undefined for another. Both pipelines store it. */
+export function audioNodeTypeSpelling(type: string): string | undefined {
+    return AUDIO_NODE_TYPES.get(type);
+}
+
 const audioNodeType: TableOption = {
-    table: Object.fromEntries([...OSCILLATOR_WAVES, ...BIQUAD_FILTER_KINDS]),
+    table: Object.fromEntries(AUDIO_NODE_TYPES),
     refusal: (spelling) =>
         `'${spelling}' is not a reached oscillator or filter type. A custom periodic wave is not lowered.`,
     name: "Web Audio oscillator or filter type",
