@@ -5718,6 +5718,23 @@ export const ENGINE_OPERATIONS = operations({
      * mesh made from data, drawn by the line variant its flags settle; the
      * engine reach spells it whole (`lineSystemCreationCpp`).
      */
+    /** A line material of the permutation its flags settle (`lineMaterialCreationCpp`). */
+    createLineMaterial: {
+        features: ["mesh:lines", "material:shader", "renderer:scene"],
+        parameters: [{ kind: "absorbed" }],
+        required: 0,
+        spell: () => "",
+        result: "material",
+        synchronous: true,
+    },
+    /** Its rows, which generation knows, are the engine reach's (`lineSystemUpdateCpp`). */
+    updateLineSystem: {
+        features: ["mesh:lines", "material:shader", "renderer:scene"],
+        parameters: [handle("engine"), handle("mesh"), { kind: "absorbed" }],
+        required: 3,
+        spell: () => "",
+        synchronous: true,
+    },
     createLineSystem: {
         features: [
             "mesh:lines",
