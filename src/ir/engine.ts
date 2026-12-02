@@ -215,14 +215,18 @@ export function engineStage(
         if (!pageRealm) dropEntryReporter(program, checker);
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
+        const realm = pageRealm || holdsDocumentElement(program);
         return {
             engine,
             entryWrapper: undefined,
-            realm: pageRealm || holdsDocumentElement(program),
+            realm,
             settledAwaits: [],
             erasedBrowser: program.erasedBrowser,
             primaryCanvasIds: [],
-            canvasReadyGate: false,
+            // Its capture waits for the canvas it raises, as an engine
+            // program's does.
+            canvasReadyGate:
+                realm && writesCanvasReady(program, canvasLocals(program)),
             engineLocal: undefined,
             surfaceCanvases: new Set(),
             realmCanvases: new Set(),
