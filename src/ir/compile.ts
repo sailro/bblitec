@@ -602,6 +602,10 @@ function engineProgram(
         nodeParameterKinds: lowered.nodeParameterKinds,
         passedHandleParameters: lowered.passedHandleParameters,
         keyedStores: lowered.keyedStores,
+        flatMarkup: (store) => {
+            const spelling = lowered.storeSpellings.get(store);
+            return spelling?.kind === "lowered-flat" ? spelling : undefined;
+        },
         native,
         // A realm's document is made before its entry runs (`realmBody`).
         engineCreated: lowered.facts.realm ? [] : lowered.hostUi,

@@ -150,6 +150,8 @@ import {
     lowerUiStaticMarkup,
     UI_MARKUP_HOLE_PATTERN,
     UI_MARKUP_HOLE_PREFIX,
+    uiMarkupChunks,
+    uiMarkupHole,
     uiMarkupHoleIndex,
     type UiStaticMarkupNode,
 } from "./ui-static-markup.js";
@@ -234,19 +236,6 @@ function uiMarkupShapesBySpecificity(
 ): UiMarkupShape[] {
     const fixed = (shape: UiMarkupShape): number => uiMarkupText(shape).length;
     return [...shapes].sort((left, right) => fixed(right) - fixed(left));
-}
-
-/** The placeholder a runtime value takes in a markup source, by its order. */
-function uiMarkupHole(index: number): string {
-    return `${UI_MARKUP_HOLE_PREFIX}${index}__`;
-}
-
-/** A markup text's fixed chunks and placeholder orders, in order. */
-function uiMarkupChunks(text: string): (string | number)[] {
-    return text
-        .split(new RegExp(`(${UI_MARKUP_HOLE_PATTERN})`))
-        .filter(Boolean)
-        .map((chunk) => uiMarkupHoleIndex(chunk) ?? chunk);
 }
 
 /**

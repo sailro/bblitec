@@ -23,6 +23,19 @@ export const UI_MARKUP_HOLE_PREFIX = "__BBLITE_UI_MARKUP_";
 /** Any placeholder in a markup source. */
 export const UI_MARKUP_HOLE_PATTERN = `${UI_MARKUP_HOLE_PREFIX}\\d+__`;
 
+/** The placeholder a runtime value takes in a markup source, by its order. */
+export function uiMarkupHole(index: number): string {
+    return `${UI_MARKUP_HOLE_PREFIX}${index}__`;
+}
+
+/** A markup text's fixed chunks and placeholder orders, in order. */
+export function uiMarkupChunks(text: string): (string | number)[] {
+    return text
+        .split(new RegExp(`(${UI_MARKUP_HOLE_PATTERN})`))
+        .filter(Boolean)
+        .map((chunk) => uiMarkupHoleIndex(chunk) ?? chunk);
+}
+
 /** The order of the runtime value whose placeholder `text` is as a whole. */
 export function uiMarkupHoleIndex(text: string): number | undefined {
     const hole = new RegExp(`^${UI_MARKUP_HOLE_PREFIX}(\\d+)__$`).exec(text);

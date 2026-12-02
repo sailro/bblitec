@@ -12,7 +12,9 @@ import { parseHtmlFragments } from "../host-page-parser.js";
 import { uiSelectorId } from "../ui-selector.js";
 import {
     lowerUiStaticMarkup,
+    uiMarkupChunks,
     uiMarkupElements,
+    uiMarkupHole,
     uiMarkupMatches,
     uiMarkupQuery,
     type UiMarkupElement,
@@ -1568,6 +1570,18 @@ export type StoreSpelling =
           readonly alternatives: readonly LoweredAlternative[];
       }
     /**
+     * An `innerHTML` store of flat markup (`uiMarkupForm`'s): its known
+     * text lowered at generation with a hole for each run-time operand,
+     * each operand's text escaped into its hole at run time
+     * (`ui_escape_rml`), as the entry compiler spells it.
+     */
+    | {
+          readonly kind: "lowered-flat";
+          /** The lowering's fixed text and its holes, by operand order. */
+          readonly chunks: readonly (string | number)[];
+          readonly substitutions: readonly IrExpression[];
+      }
+    /**
      * An `innerHTML` store of markup creating form controls, which builds
      * retained elements (`spellAuthoredMarkup`): each markup it may store
      * and its element tree.
@@ -1752,6 +1766,38 @@ function reachInnerMarkup(
             }
         });
     if (stores.length === 0) return;
+    // A flat markup a store builds (`a${b}c` or `a + b`): its known
+    // text with a hole for each run-time operand, which is its text, as
+    // the entry compiler's `uiMarkupForm` takes it; undefined for another.
+    const flatMarkup = (
+        value: IrExpression,
+    ): { source: string; substitutions: IrExpression[] } | undefined => {
+        const substitutions: IrExpression[] = [];
+        let source = "";
+        const add = (part: IrExpression): boolean => {
+            const read = unview(part);
+            const known = generationValue(read);
+            if (typeof known === "string") {
+                source += known;
+                return true;
+            }
+            if (read.kind === "binary" && read.operator === "+")
+                return add(read.left) && add(read.right);
+            if (read.kind === "template")
+                return read.strings.every((text, index) => {
+                    source += text;
+                    const each = read.values[index];
+                    return each === undefined || add(each);
+                });
+            if (read.kind === "conditional") return false;
+            source += uiMarkupHole(substitutions.length);
+            substitutions.push(part);
+            return true;
+        };
+        return add(value) && substitutions.length > 0
+            ? { source, substitutions }
+            : undefined;
+    };
     // Each store's markup: the one generation knows, else every markup it
     // may store (`stringAlternatives`).
     const alternativesOf = stringAlternatives(program);
@@ -1768,8 +1814,20 @@ function reachInnerMarkup(
             ] as const;
         }),
     );
+    const flats = new Map(
+        stores.flatMap((store) => {
+            const flat =
+                markups.get(store) === undefined && store.operator === undefined
+                    ? flatMarkup(store.value)
+                    : undefined;
+            return flat ? [[store, flat] as const] : [];
+        }),
+    );
     // One browser session parses every known markup.
-    parseHtmlFragments([...markups.values()].flatMap((each) => each ?? []));
+    parseHtmlFragments([
+        ...[...markups.values()].flatMap((each) => each ?? []),
+        ...[...flats.values()].map((flat) => flat.source),
+    ]);
     const ownerOf = (object: IrExpression): IrLocal | undefined => {
         const read = unview(object);
         return read.kind === "local" &&
@@ -1798,13 +1856,35 @@ function reachInnerMarkup(
             store.node,
             () => {
                 if (store.target.kind !== "property") return;
+                const flat = flats.get(store);
+                const owner = ownerOf(store.target.object);
+                if (flat && !createsFormControls(flat.source)) {
+                    const known = owner && owners.get(owner);
+                    const lowered = lowerUiStaticMarkup(
+                        flat.source,
+                        lowering(store, known?.nextId ?? 0),
+                    );
+                    if (owner)
+                        owners.set(owner, {
+                            stores: (known?.stores ?? 0) + 1,
+                            nextId: lowered.nextId,
+                            roots: [...lowered.roots],
+                            chosen: false,
+                        });
+                    loweredHolders.push(store.target.object);
+                    storeSpellings.set(store, {
+                        kind: "lowered-flat",
+                        chunks: uiMarkupChunks(lowered.rml),
+                        substitutions: flat.substitutions,
+                    });
+                    return;
+                }
                 const markup =
                     markups.get(store) ??
                     refuse(
                         store.value.node,
                         `An innerHTML store of markup generation does not know, or of more than ${STRING_ALTERNATIVE_LIMIT} markups it knows, is not reached yet.`,
                     );
-                const owner = ownerOf(store.target.object);
                 if (markup.some(createsFormControls)) {
                     storeSpellings.set(store, {
                         kind: "authored-alternatives",

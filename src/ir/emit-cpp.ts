@@ -137,7 +137,10 @@ import {
     hasEffects,
     readsRunAccessor,
 } from "./effects.js";
-import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
+import {
+    uiSetInnerRmlCpp,
+    WINDOW_DOCUMENT_ENGINE_CPP,
+} from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
 import {
@@ -165,6 +168,13 @@ export interface EngineProgram {
     >;
     /** The stores by a key of several names, each name's (`EngineReach.keyedStores`). */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
+    /** An `innerHTML` store of flat markup the reach lowered (its `lowered-flat` spelling). */
+    readonly flatMarkup: (store: IrExpression) =>
+        | {
+              readonly chunks: readonly (string | number)[];
+              readonly substitutions: readonly IrExpression[];
+          }
+        | undefined;
     /** The native functions its operations reached, defined at namespace scope. */
     readonly native: NativeDefinitions;
     readonly emission: (engine: string) => EngineEmission;
@@ -2033,6 +2043,42 @@ class ProgramEmitter {
                 (operand) => this.engineOperand(operand ?? value.value, scope),
             );
         if (particle) return particle;
+        // Flat markup (`lowered-flat`): the element, then each operand's
+        // text in order, escaped into the lowering's holes.
+        const flat = this.engineProgram?.flatMarkup(value);
+        if (
+            flat &&
+            value.kind === "assign" &&
+            value.target.kind === "property"
+        ) {
+            const element = this.propertyObjectOperand(
+                value.target.object,
+                scope,
+            );
+            const texts = flat.substitutions.map((each, index) => ({
+                name: `markup_text_${index}`,
+                cpp: this.stringOf(this.spell(each, scope), each.node),
+            }));
+            const engine = this.engineProgram!.facts.realm
+                ? WINDOW_DOCUMENT_ENGINE_CPP
+                : this.hostEngineReference(
+                      this.engineProgram!.facts.engineLocal ??
+                          refuse(
+                              value.node,
+                              "Markup without its engine is not spelled.",
+                          ),
+                      scope,
+                      value.node,
+                  );
+            const rml = `bbl::js::concat(${flat.chunks
+                .map((chunk) =>
+                    typeof chunk === "number"
+                        ? `bbl::ui_escape_rml(${texts[chunk]!.name})`
+                        : stringLiteral(chunk),
+                )
+                .join(", ")})`;
+            return `{ const auto markup_element = ${element.cpp}; ${texts.map((text) => `const std::string ${text.name} = ${text.cpp};`).join(" ")} ${uiSetInnerRmlCpp(engine, "markup_element", rml)}; }`;
+        }
         // A store by a computed key (`SSAO_COMPUTED_KEY_STORE`): the key
         // once, then the store its name makes (`EngineReach.keyedStores`).
         const keyed = this.engineProgram?.keyedStores.get(value);
