@@ -374,6 +374,7 @@ import {
     particleAliveGuardApplies,
     recordParticleAliveGuard,
     recordParticleBufferWrite,
+    recordParticleSystemPush,
 } from "../compiler/particle-buffer.js";
 import {
     UNIFORM_EFFECT,
@@ -10417,6 +10418,40 @@ function reachOnce(
                 const name = engineCallName(value);
                 reachMemberFeature(value);
                 assetRootWrite(value, true);
+                // `set.systems.push(system)`: a step the bake replays
+                // (`recordParticleSystemPush`), which the run spells none of.
+                const listed =
+                    name === undefined &&
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.name === "Array.prototype.push" &&
+                    value.callee.receiver
+                        ? unview(value.callee.receiver)
+                        : undefined;
+                const systems =
+                    listed?.kind === "property" && listed.name === "systems"
+                        ? expression(listed)
+                        : undefined;
+                if (systems?.kind === "particle-systems") {
+                    const [pushedSystem] = value.arguments.map((each) =>
+                        each.spread ? undefined : expression(each.value),
+                    );
+                    if (
+                        value.arguments.length !== 1 ||
+                        pushedSystem?.kind !== "particle-system"
+                    )
+                        return refuse(
+                            value.node,
+                            "A pushed particle system comes from a built set.",
+                        );
+                    recordParticleSystemPush(
+                        sceneManifest,
+                        systems.set,
+                        pushedSystem,
+                        (message) => refuse(value.node, message),
+                    );
+                    generated.add(value);
+                    return undefined;
+                }
                 // A push onto a local array: what it pushes, as this walk
                 // reaches it (`pushedElementOf`).
                 const pushed = name === undefined ? pushCall(value) : undefined;

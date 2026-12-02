@@ -10091,6 +10091,40 @@ main().catch(console.error);
     );
 });
 
+test("composes one built set's system into another's as a step the bake replays before the 2D registration", () => {
+    const source = (pushed: string) => `import { animateParticleSystem, buildNodeParticleSet, createEngine, createSceneContext, createSpriteRenderer, parseNodeParticleSource, registerNodeParticleSet2DWithBlendModes, registerSpriteRenderer, startEngine, startParticleSystem } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    const first = await buildNodeParticleSet(engine, scene, parseNodeParticleSource(GRAPH));
+    const second = await buildNodeParticleSet(engine, scene, parseNodeParticleSource(GRAPH));
+    const a = first.systems[0]!;
+    const b = second.systems[0]!;
+    startParticleSystem(a);
+    animateParticleSystem(a, 1);
+    startParticleSystem(b);
+    animateParticleSystem(b, 1);
+    first.systems.push(${pushed});
+    const renderer = createSpriteRenderer(engine, { layers: [] });
+    registerNodeParticleSet2DWithBlendModes(renderer, first, { autoStart: false, invertY: false });
+    registerSpriteRenderer(renderer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, nodeParticles } = compileIrSource(source("b"), { fileName: "node-particles-push.ts" });
+    assert.doesNotMatch(cpp, /push/);
+    assert.deepEqual(
+        nodeParticles?.steps.filter((step) => step.op === "push-system"),
+        [{ op: "push-system", set: 0, fromSet: 1, fromSystem: 0 }],
+    );
+    assert.throws(
+        () => compileIrSource(source("first"), { fileName: "node-particles-push-set.ts" }),
+        /A pushed particle system comes from a built set\./,
+    );
+});
+
 test("registers a node-particle set its blend modes enabled, its system frozen by a scalar store the bake replays", () => {
     const source = (
         after: string,
