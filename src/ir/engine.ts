@@ -243,7 +243,6 @@ export function engineStage(
     if (program.loader) settleLoader(program, program.loader);
     dropUncalledDeclarations(program);
     hoistConditionalAwaits(program);
-    spillLeadingAwaits(program);
     // A page running startup scripts is a window application, as the entry
     // compiler compiles it (`ApplicationRealmRequired`): its scripts and
     // its entry share the window realm's loop, where its awaits wait.
@@ -303,6 +302,8 @@ export function engineStage(
             ? (settleAwaits(program.entry, checker) ?? [])
             : [];
     const wrapper = settleEntryWrapper(program, checker, !pageRealm);
+    // Once the folds and the settled awaits took theirs.
+    if (spillLeadingAwaits(program)) recordLocalInitializers(program);
     // A settled frame yield's promise is gone: its executor's functions too.
     for (const node of [...helpers, ...topLevel, ...(wrapper?.settled ?? [])]) {
         const promise = frameYields.get(node);
@@ -629,8 +630,9 @@ function hoistConditionalAwaits(program: IrProgram): void {
  * operand sequence as a lambda, where a coroutine cannot suspend), and the
  * program's order is kept.
  */
-function spillLeadingAwaits(program: IrProgram): void {
+function spillLeadingAwaits(program: IrProgram): boolean {
     let next = freshLocalId(program);
+    let spilled = false;
     const awaits = (value: IrExpression): boolean => {
         let found = false;
         walker((each) => {
@@ -793,9 +795,11 @@ function spillLeadingAwaits(program: IrProgram): void {
                     : statement.kind === "declare"
                       ? { ...statement, initializer: rewritten }
                       : { kind: "return", value: rewritten };
+            spilled = true;
             return [...prelude, replaced];
         });
     }
+    return spilled;
 }
 
 /** A local id no function of the program uses yet. */
