@@ -21,6 +21,11 @@ import {
 } from "../compiler/ui-authored-markup.js";
 import { walkFunction } from "./walk.js";
 import {
+    STORAGE_METHODS,
+    storageValue,
+    WEB_STORAGE_AREAS,
+} from "../compiler/web-storage.js";
+import {
     eventParameterUse,
     eventRecordCpp,
     isRecordEventFamily,
@@ -1703,6 +1708,47 @@ export function intrinsicCallFeatures(
     ];
 }
 
+/** The Web Storage area a row's name (`localStorage.getItem`) is a method of. */
+function webStorageArea(name: string): keyof typeof WEB_STORAGE_AREAS {
+    return name.startsWith("sessionStorage.")
+        ? "sessionStorage"
+        : "localStorage";
+}
+
+/**
+ * `localStorage` and `sessionStorage`'s methods (`STORAGE_METHODS`), as
+ * the entry compiler calls them (`storageValue`): each the area's own
+ * operation on string keys and values, `getItem` answering null for a
+ * missing key.
+ */
+function webStorageRows(): [string, Speller][] {
+    return Object.keys(WEB_STORAGE_AREAS).flatMap((area) =>
+        [...STORAGE_METHODS].map((method): [string, Speller] => [
+            `${area}.${method}`,
+            (call, spelling) => {
+                const name = `${area}.${method}`;
+                const operation =
+                    storageValue(WEB_STORAGE_AREAS[webStorageArea(name)].cpp)
+                        .recordProperties?.[method]?.cpp ??
+                    spelling.refuse(`${name} is not spelled yet.`);
+                const operands = plainArguments(
+                    call,
+                    spelling,
+                    method === "setItem" ? 2 : 1,
+                    method === "setItem" ? 2 : 1,
+                ).map((operand) => spelling.convert(operand, "string"));
+                const called = `${operation}(${operands.join(", ")})`;
+                return method === "getItem"
+                    ? {
+                          cpp: `[](const bbl::js::Nullable<std::string>& found) { return found.has_value() ? bbl::ir::Value(found.value()) : bbl::ir::Value(bbl::js::Null{}); }(${called})`,
+                          held: "value",
+                      }
+                    : { cpp: called, held: "void" };
+            },
+        ]),
+    );
+}
+
 /** The window listener rows' names, whose features each call's type decides. */
 const WINDOW_LISTENER_NAMES: ReadonlySet<string> = new Set(
     windowListenerRows().map(([name]) => name),
@@ -1723,6 +1769,10 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             ["platform:window", "ui:rml"],
         ]),
         [DISPATCH_WINDOW_CUSTOM_EVENT, ["input:dom", "data:json"]],
+        ...webStorageRows().map(([name]): [string, readonly Feature[]] => [
+            name,
+            [WEB_STORAGE_AREAS[webStorageArea(name)].feature],
+        ]),
         // A window listener's are its type's (`intrinsicCallFeatures`).
         ...[...WINDOW_LISTENER_NAMES].map(
             (name): [string, readonly Feature[]] => [name, []],
@@ -3208,6 +3258,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...domListenerRows(),
     ...windowObjectRows(),
     ...windowListenerRows(),
+    ...webStorageRows(),
     ...collectionRows(),
     ...regexpRows(),
     ...dateRows(),

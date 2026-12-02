@@ -550,6 +550,24 @@ test("groups an element property the IR does not spell as browser work", () => {
     );
 });
 
+test("calls localStorage's methods as the entry compiler does, a missing key reading null", () => {
+    const { cpp, manifest } = compileIrSource(
+        engineProgram(`    localStorage.setItem("world", JSON.stringify({ parts: 1 }));
+    const saved = localStorage.getItem("world");
+    console.log(saved === null ? "none" : saved);
+    localStorage.removeItem("world");`),
+        { fileName: "web-storage.ts" },
+    );
+    for (const pattern of [
+        /\(bbl::js::local_storage_object\(\)\)->set_item\(/,
+        /\(bbl::js::local_storage_object\(\)\)->get_item\(/,
+        /bbl::ir::Value\(bbl::js::Null\{\}\)/,
+        /\(bbl::js::local_storage_object\(\)\)->remove_item\(/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("storage:local"));
+});
+
 test("stores and reads an element's tabIndex as the entry compiler does, a canvas keeping its own", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const label = document.createElement("span");
