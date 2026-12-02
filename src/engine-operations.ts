@@ -829,6 +829,115 @@ export const PHYSICS_RAYCAST = {
         `bbl::upstream::physics_raycast(${world}, ${from}, ${to}, ${filter})`,
 } as const;
 
+/** The physics shape queries both pipelines reach (`PHYSICS_SHAPE_QUERY`). */
+export type PhysicsShapeQueryName = "shapeProximity" | "shapeCast";
+
+/**
+ * `shapeProximity(world, query)` and `shapeCast(world, query)` as both
+ * pipelines spell them: the generated query (`lowerPhysicsQueries`) over
+ * the query record's fields, each spelled natively (the shape, a point a
+ * `bbl::Vec3d`, the rotation four lanes, a scalar a double), triggers missed
+ * and no body excluded where the record names neither. Its result's scalar
+ * is the proximity's `distance` or the cast's `fraction`.
+ */
+export const PHYSICS_SHAPE_QUERY = {
+    fields: {
+        shapeProximity: {
+            required: ["shape", "position", "rotation", "maxDistance"],
+            optional: ["shouldHitTriggers"],
+            scalar: "distance",
+        },
+        shapeCast: {
+            required: ["shape", "rotation", "startPosition", "endPosition"],
+            optional: ["shouldHitTriggers", "ignoreBody"],
+            scalar: "fraction",
+        },
+    },
+    optionRefusal: "Unsupported physics shape query option.",
+    feature: "physics:queries",
+    /** The query's arguments after its world, from its fields' native forms (each required one present: `fail` otherwise). */
+    arguments: (
+        name: PhysicsShapeQueryName,
+        fields: ReadonlyMap<string, string>,
+        fail: (message: string) => never,
+    ): string => {
+        const field = (each: string): string =>
+            fields.get(each) ?? fail(`${name} requires '${each}'.`);
+        const triggers = fields.get("shouldHitTriggers") ?? "false";
+        return [
+            field("shape"),
+            ...(name === "shapeProximity"
+                ? [field("position"), field("rotation"), field("maxDistance"), triggers]
+                : [
+                      field("rotation"),
+                      field("startPosition"),
+                      field("endPosition"),
+                      triggers,
+                      fields.has("ignoreBody")
+                          ? `${field("ignoreBody")}.handle`
+                          : "bbl::pal::PhysicsBodyHandle{}",
+                  ]),
+        ].join(", ");
+    },
+    cpp: (name: PhysicsShapeQueryName, world: string, args: string): string =>
+        `bbl::upstream::shape_${name === "shapeProximity" ? "proximity" : "cast"}(${world}, ${args})`,
+} as const;
+
+/** A physics shape query's row: its record of the query's fields read at run time, its result the pin's record (`bbl::ir::physics_shape_query_value`). */
+function physicsShapeQueryRow(name: PhysicsShapeQueryName): EngineOperation {
+    const { required, optional, scalar } = PHYSICS_SHAPE_QUERY.fields[name];
+    return {
+        features: [PHYSICS_SHAPE_QUERY.feature],
+        parameters: [
+            handle("physics-world"),
+            {
+                kind: "bag",
+                // The query's arguments, each field in its native form.
+                spell: (query) => {
+                    const names: readonly string[] = [...required, ...optional];
+                    if ((query.names ?? []).some((each) => !names.includes(each)))
+                        return query.fail(PHYSICS_SHAPE_QUERY.optionRefusal);
+                    // A record's lanes: a literal's fields, or a value's read at run time.
+                    const lanes = (value: SpelledField, keys: readonly string[]) =>
+                        value.names
+                            ? keys.map((key) =>
+                                  spelledNumber(
+                                      value.field?.(key) ??
+                                          value.fail(`${name}'s record lacks its ${key}.`),
+                                      `${name}'s ${key}`,
+                                  ),
+                              )
+                            : (value.numberFields?.(keys) ??
+                              value.fail(`${name}'s ${keys.join(", ")} record is not spelled here.`));
+                    const fields = new Map<string, string>();
+                    for (const each of names) {
+                        const value = query.field?.(each);
+                        if (value)
+                            fields.set(
+                                each,
+                                each === "shape" || each === "ignoreBody"
+                                    ? value.cpp
+                                    : each === "rotation"
+                                      ? `std::array<double, 4>{${lanes(value, ["x", "y", "z", "w"]).join(", ")}}`
+                                      : each === "maxDistance"
+                                        ? spelledNumber(value, `${name}'s maxDistance`)
+                                        : each === "shouldHitTriggers"
+                                          ? spelledBoolean(value, `${name}'s shouldHitTriggers`)
+                                          : `bbl::Vec3d{${lanes(value, ["x", "y", "z"]).join(", ")}}`,
+                            );
+                    }
+                    return PHYSICS_SHAPE_QUERY.arguments(name, fields, query.fail);
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [world, args]) =>
+            `bbl::ir::physics_shape_query_value(${PHYSICS_SHAPE_QUERY.cpp(name, world ?? "", args ?? "")}, ${scalar === "distance" ? "true" : "false"})`,
+        value: true,
+        synchronous: true,
+    };
+}
+
 /** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
 export type ParentStoreKind = "mesh" | "transform-node" | "light";
 
@@ -5936,6 +6045,8 @@ export const ENGINE_OPERATIONS = operations({
             defaults: [undefined, undefined, VEC3_MATH.normalizeEpsilon],
         },
     ),
+    shapeProximity: physicsShapeQueryRow("shapeProximity"),
+    shapeCast: physicsShapeQueryRow("shapeCast"),
     /** Its result the pin's record (`bbl::ir::physics_raycast_value`); a query bag is the entry compiler's alone. */
     physicsRaycast: {
         features: [],

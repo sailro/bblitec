@@ -79,7 +79,7 @@ import type {
     IrStorage,
     IrUnaryOperator,
 } from "./model.js";
-import type { KeyedStore } from "./engine-reach.js";
+import { containerLiteralEntity, type KeyedStore } from "./engine-reach.js";
 import { SSAO_COMPUTED_KEY_STORE } from "../compiler/intrinsics/ssao-options.js";
 import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
@@ -3552,6 +3552,15 @@ class ProgramEmitter {
         target: Held | undefined,
         scope: Scope,
     ): string {
+        // The pin's container of one entity held as an asset container: the
+        // asset the native runtime holds the cloned hierarchy as
+        // (`containerLiteralEntity`).
+        const entity =
+            target && handleOf(target) === "asset"
+                ? containerLiteralEntity(expression)
+                : undefined;
+        if (entity)
+            return `bbl::cloned_asset_container(${this.expression(entity, "handle:scene-node", scope)})`;
         const spelled = this.spell(expression, scope);
         return target
             ? this.convert(spelled.cpp, spelled.held, target, expression.node)

@@ -7113,7 +7113,8 @@ main().catch(console.error);
     assert.deepEqual(asset?.sceneUnlit, { tint: [0.5, 0.5, 0.5] });
     // A list the program may change past the fill knows no mesh: a store
     // that needs the mesh's record refuses (a material store takes a mesh
-    // of a program that makes none of its own as a loaded one).
+    // of a program that makes none of its own as a loaded one, and any
+    // mesh's receiveShadows is its record's at run time).
     refuses(
         "A store the engine reach records, on an engine object it does not know, is not reached yet.",
         `    const meshes: Mesh[] = [];
@@ -7122,7 +7123,7 @@ main().catch(console.error);
     }
     const alias = meshes;
     alias.reverse();
-    meshes[0]!.receiveShadows = true;`,
+    meshes[0]!.id = "first";`,
     );
     // A stamp a branch may skip, or on a list a loop does not walk whole.
     const stamp =
@@ -7847,6 +7848,182 @@ main().catch(console.error);
     // Each call its own load and placement: neither helper left.
     assert.equal(cpp.match(/bbl::load_gltf\(/g)?.length, 2);
     assert.doesNotMatch(cpp, /\b\w+_(?:load|place)\(/);
+});
+
+test("places a container the run chooses, a clone's or a loaded one, in a loop over a run-time list, and stores receiveShadows on the meshes it pushed", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-placed-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    for (const name of ["a", "b"])
+        writeFileSync(
+            join(directory, `${name}.glb`),
+            buildGlb({
+                asset: { version: "2.0" },
+                scene: 0,
+                scenes: [{ nodes: [0] }],
+                nodes: [{ name, children: [1] }, { name: "child" }],
+            }),
+        );
+    const { cpp } = compileIrSource(
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createCsmDirectionalShadowGenerator, createDirectionalLight, createEngine, createSceneContext, getContainerMeshes, loadGltf, registerScene, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
+import type { AssetContainer, EngineContext, Mesh, SceneContext, TransformNode } from "babylon-lite";
+interface PlacementAsset { readonly container: AssetContainer; readonly root: TransformNode; placed: boolean }
+async function loadPlacementAsset(engine: EngineContext, url: string): Promise<PlacementAsset> {
+    const container = await loadGltf(engine, url);
+    return { container, root: container.entities[0] as TransformNode, placed: false };
+}
+function placeAsset(scene: SceneContext, asset: PlacementAsset, meshes: Mesh[], x: number, quarterTurns = 0): void {
+    const container = asset.placed ? { entities: [cloneTransformNode(asset.root)] } : asset.container;
+    asset.placed = true;
+    const root = container.entities[0] as TransformNode;
+    root.position.set(x, 0, 0);
+    root.rotation.y = (quarterTurns * Math.PI) / 2;
+    addToScene(scene, container);
+    meshes.push(...getContainerMeshes(container));
+}
+const CELLS = [{ x: 1, kind: "a" }, { x: 2, kind: "b" }, { x: 3, kind: "a" }];
+function cells(list: readonly { x: number; kind: string }[]): { x: number; kind: string }[] {
+    return list.map((cell) => ({ x: cell.x * 2, kind: cell.kind }));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sun = createDirectionalLight([0, -1, 0], 1);
+    addToScene(scene, sun);
+    const shadows = createCsmDirectionalShadowGenerator(engine, sun, { mapSize: 512 });
+    sun.shadowGenerator = shadows;
+    const [a, b] = await Promise.all([loadPlacementAsset(engine, "a.glb"), loadPlacementAsset(engine, "b.glb")]);
+    const meshes: Mesh[] = [];
+    for (const c of cells(CELLS)) {
+        placeAsset(scene, c.kind === "a" ? a : b, meshes, c.x, 1);
+    }
+    for (const x of [1, 2]) {
+        placeAsset(scene, a, meshes, x);
+    }
+    const track = { meshes };
+    for (const mesh of track.meshes) {
+        mesh.receiveShadows = true;
+    }
+    const casters = (): void => setShadowTaskCasterMeshes(shadows, [...meshes, ...track.meshes]);
+    casters();
+    window.addEventListener("keydown", () => casters());
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: join(directory, "main.ts"), readAssetBytes: readAssetBytesSync },
+    );
+    // A clone's container where the asset was placed, else the loaded one.
+    assert.match(
+        cpp,
+        /\? bbl::cloned_asset_container\(bbl::clone_scene_node\(/,
+    );
+    assert.match(cpp, /bbl::add_to_scene\(\w+, \w+_container\)/);
+    assert.match(cpp, /\.receives_shadows = true;/);
+    assert.match(cpp, /bbl::set_shadow_task_caster_meshes\(/);
+});
+
+test("unrolls a map over a literal list into per-element loads of an async helper, each URL a module-relative helper's, an element read handing out a record no store writes", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-mapped-loads-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    for (const name of ["a", "b"])
+        writeFileSync(
+            join(directory, `${name}.glb`),
+            buildGlb({
+                asset: { version: "2.0" },
+                scene: 0,
+                scenes: [{ nodes: [0] }],
+                nodes: [{ name }],
+            }),
+        );
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext, TransformNode } from "babylon-lite";
+function assetUrl(path: string, moduleUrl: string): string {
+    const url = new URL(path, moduleUrl);
+    url.pathname = url.pathname.replace("/bundle/", "/");
+    return url.href;
+}
+interface Def { name: string; url: string; moto: boolean }
+const DEFS: readonly Def[] = [
+    { name: "A", url: "./a.glb", moto: false },
+    { name: "B", url: "./b.glb", moto: true },
+];
+interface Loaded { readonly root: TransformNode; readonly moto: boolean }
+async function loadOne(engine: EngineContext, scene: SceneContext, url: string, moto = false): Promise<Loaded> {
+    const container = await loadGltf(engine, url);
+    addToScene(scene, container);
+    return { root: container.entities[0] as TransformNode, moto };
+}
+class Garage {
+    static async load(engine: EngineContext, scene: SceneContext): Promise<readonly Loaded[]> {
+        const all = await Promise.all(DEFS.map((def) => loadOne(engine, scene, assetUrl(def.url, import.meta.url), def.moto)));
+        return all;
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const loaded = await Garage.load(engine, scene);
+    loaded[0]!.root.position.set(1, 0, 0);
+    canvas.dataset.vehicle = DEFS[0]!.name;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: join(directory, "main.ts"), readAssetBytes: readAssetBytesSync },
+    );
+    // Each element its own load of its packaged file.
+    assert.equal(cpp.match(/bbl::load_gltf\(/g)?.length, 2);
+});
+
+test("queries a physics shape's proximity and its cast each step, reading the pin's result records", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createCapsule, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createSceneContext, createSphere, onPhysicsAfterStep, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyShape, shapeCast, shapeProximity, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp);
+    const probe = createPhysicsShape(world, { type: PhysicsShapeType.SPHERE, parameters: { center: { x: 0, y: 0, z: 0 }, radius: 0.5 } });
+    const capsule = createCapsule(engine, { height: 2, radius: 0.5 });
+    addToScene(scene, capsule);
+    const body = createPhysicsBody(world, capsule, PhysicsMotionType.ANIMATED);
+    setPhysicsBodyShape(world, body, createPhysicsShape(world, { type: PhysicsShapeType.CAPSULE, parameters: { pointA: { x: 0, y: -0.5, z: 0 }, pointB: { x: 0, y: 0.5, z: 0 }, radius: 0.5 } }));
+    const marker = createSphere(engine, { diameter: 0.1 });
+    addToScene(scene, marker);
+    const start = { x: -3, y: 0, z: 0 };
+    onPhysicsAfterStep(world, () => {
+        const near = shapeProximity(world, { shape: probe, position: { x: -2, y: 0, z: 0 }, rotation: { x: 0, y: 0, z: 0, w: 1 }, maxDistance: 10 });
+        if (near.hasHit) marker.position.set(near.hitPoint.x, near.hitPoint.y, near.distance);
+        const cast = shapeCast(world, { shape: probe, rotation: { x: 0, y: 0, z: 0, w: 1 }, startPosition: start, endPosition: { x: 3, y: 0, z: 0 } });
+        if (cast.hasHit) marker.position.x = cast.fraction;
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "shape-queries.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::physics_shape_query_value\(bbl::upstream::shape_proximity\([^,]+, [^,]+, bbl::Vec3d\{\(-2\.0\), 0\.0, 0\.0\}, std::array<double, 4>\{0\.0, 0\.0, 0\.0, 1\.0\}, 10\.0, false\), true\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::physics_shape_query_value\(bbl::upstream::shape_cast\(.*, bbl::Vec3d\{3\.0, 0\.0, 0\.0\}, false, bbl::pal::PhysicsBodyHandle\{\}\), false\)/,
+    );
 });
 
 test("loads a texture whose URL a record entry's field gives, the entry a key the run selects, among the packaged candidates on every path", () => {

@@ -84,6 +84,7 @@ import {
     holdsOnly,
     isNullable,
     presentMembers,
+    unionMembers,
     valueKindOf,
 } from "../compiler/type-facts.js";
 import {
@@ -9185,16 +9186,20 @@ function reachOnce(
         const object = checker.getNonNullableType(unview(target.object).type);
         // A mesh no scene record names, where the program makes no mesh of
         // its own (`makesOwnMeshes`): a loaded asset's, which takes its
-        // material as a mesh generation does not know.
+        // material as a mesh generation does not know. Any mesh's
+        // `receiveShadows` the run stores on its record, which the dynamic
+        // receivers compose (`recordReceiveShadowsStore`), as the entry
+        // compiler's store on a mesh it holds at run time.
         const loadedMesh: Reached = { kind: "runtime-mesh" };
         const walked = name === "material" && recursiveMeshWalkStore(stored.node);
         if (walked)
             storeSpellings.set(stored, { kind: "walked-mesh-material" });
         const owner =
             reachedOwner ??
-            (name === "material" &&
-            (engineHandleKind(object) === "mesh" || walked) &&
-            !makesOwnMeshes()
+            ((name === "material" &&
+                (engineHandleKind(object) === "mesh" || walked) &&
+                !makesOwnMeshes()) ||
+            (name === "receiveShadows" && engineHandleKind(object) === "mesh")
                 ? loadedMesh
                 : undefined);
         if (!owner) {
@@ -9864,19 +9869,28 @@ function reachOnce(
     const pushCall = (
         value: IrExpression,
     ):
-        | { readonly local: IrLocal; readonly value: IrExpression }
+        | {
+              readonly local: IrLocal;
+              readonly value: IrExpression;
+              /** Whether it pushes each element of `value` (`push(...list)`). */
+              readonly spread: boolean;
+          }
         | undefined => {
         if (
             value.kind !== "call" ||
             value.callee.kind !== "intrinsic" ||
             value.callee.name !== "Array.prototype.push" ||
-            value.arguments.length !== 1 ||
-            value.arguments[0]!.spread
+            value.arguments.length !== 1
         )
             return undefined;
         const receiver = value.callee.receiver && unview(value.callee.receiver);
-        return receiver?.kind === "local"
-            ? { local: receiver.local, value: value.arguments[0]!.value }
+        const [pushed] = value.arguments;
+        return receiver?.kind === "local" && pushed
+            ? {
+                  local: receiver.local,
+                  value: pushed.value,
+                  spread: pushed.spread,
+              }
             : undefined;
     };
     /** What each push site pushed, on every walk that reached it. */
@@ -9941,9 +9955,10 @@ function reachOnce(
     };
     /**
      * A local an empty array literal declares that only pushes grow: its
-     * push sites, where every use of it is a one-value push, an element
-     * read or a length read (`readsOnlyAllow`). Any other use (an
-     * argument among them) may change it.
+     * push sites, where every use of it is a push of one value or of a
+     * list's elements, an element read or a length read
+     * (`readsOnlyAllow`). Any other use (an argument among them) may
+     * change it.
      */
     const pushSites = (local: IrLocal): readonly IrExpression[] | undefined => {
         if (pushSiteMemo.has(local)) return pushSiteMemo.get(local);
@@ -10100,11 +10115,23 @@ function reachOnce(
         if (!sites || sites.length === 0) return undefined;
         const values = sites.map((site) => pushedValues.get(site));
         if (values.some((each) => !each || each.length === 0)) return undefined;
-        const [first] = values[0]!;
-        return first &&
-            values.every((each) => each!.every((value) => value === first))
-            ? first
-            : undefined;
+        const all = values.flatMap((each) => each ?? []);
+        const [first] = all;
+        if (first && all.every((value) => value === first)) return first;
+        // Meshes only the run knows: one of no walk, or of the one walk
+        // every push gave.
+        if (!all.every((value) => value?.kind === "runtime-mesh"))
+            return undefined;
+        const walks = new Set(
+            all.map((value) =>
+                value?.kind === "runtime-mesh" && value.walk
+                    ? `${value.walk.asset.output}#${value.walk.container ?? ""}`
+                    : "",
+            ),
+        );
+        return walks.size === 1 && first?.kind === "runtime-mesh" && first.walk
+            ? { kind: "runtime-mesh", walk: first.walk }
+            : { kind: "runtime-mesh" };
     };
     /** `map.<method>(...)` on a local (`Map.prototype.set`, `get`, `has`), its arguments none spread. */
     const mapCall = (
@@ -10380,25 +10407,87 @@ function reachOnce(
         return heldEntities.has(read);
     };
     /**
-     * The containers an `entities` read's object holds out of run order:
-     * the one it reached, else, for a parameter, each container every call
-     * site passes it (`passedArguments`); none where one is not a container.
+     * Each value a run-time choice may give, as the reach knows it out of
+     * run order: the one it knows; a conditional's arms; a field of each
+     * record its object may be; a local's initializer, or what every call
+     * site passes a parameter (`passedArguments`); the pin's container of
+     * a clone (`containerLiteralEntity`), the clone's source container,
+     * whose facts it shares. Undefined where one is unknown. `know` is
+     * what the reach knows of one value: `runtimeValue` while it walks, or
+     * `boundValue`, which constructs nothing, for a question it asks
+     * before (`outOfOrderReach`).
      */
-    const entityOwners = (
-        object: IrExpression,
-    ): (Reached & { kind: "asset" })[] => {
-        const owner = runtimeValue(object);
-        if (owner?.kind === "asset") return [owner];
-        const read = unview(object);
-        const passed =
-            !owner && read.kind === "local" && !read.local.reassigned
-                ? passedArguments(read.local)
+    const runtimeChoices = (
+        value: IrExpression,
+        know: (value: IrExpression) => Reached | undefined,
+        seen = new Set<IrLocal>(),
+    ): readonly Reached[] | undefined => {
+        const known = know(value);
+        if (known) return [known];
+        const read = unview(value);
+        const each = (
+            values: readonly IrExpression[],
+            within = seen,
+        ): readonly Reached[] | undefined => {
+            const choices = values.map((one) =>
+                runtimeChoices(one, know, within),
+            );
+            return values.length > 0 &&
+                choices.every((one) => one !== undefined)
+                ? [...new Set(choices.flatMap((one) => one ?? []))]
                 : undefined;
-        const owners = (passed ?? []).map(runtimeValue);
-        return passed?.length && owners.every((each) => each?.kind === "asset")
-            ? owners.filter(
-                  (each): each is Reached & { kind: "asset" } =>
-                      each?.kind === "asset",
+        };
+        if (read.kind === "conditional")
+            return each([read.then, read.otherwise]);
+        if (read.kind === "property") {
+            const fields = runtimeChoices(read.object, know, seen)?.map((owner) =>
+                member(owner, read.name),
+            );
+            return fields?.every((field) => field !== undefined)
+                ? fields.flatMap((field) => field ?? [])
+                : undefined;
+        }
+        const entity = containerLiteralEntity(read);
+        if (entity) {
+            const cloned = argument(unview(entity), 0);
+            const sources = cloned && runtimeChoices(cloned, know, seen);
+            return sources?.every((source) => source.kind === "asset-entity")
+                ? sources.flatMap((source): Reached[] =>
+                      source.kind === "asset-entity"
+                          ? [
+                                {
+                                    kind: "asset",
+                                    ...(source.asset
+                                        ? { asset: source.asset }
+                                        : {}),
+                                    ...(source.container !== undefined
+                                        ? { container: source.container }
+                                        : {}),
+                                },
+                            ]
+                          : [],
+                  )
+                : undefined;
+        }
+        if (read.kind !== "local" || read.local.reassigned || seen.has(read.local))
+            return undefined;
+        const initializer = localInitializer(read.local);
+        // A cycle is one path's: a sibling branch may read the local again.
+        return each(
+            passedArguments(read.local) ?? (initializer ? [initializer] : []),
+            new Set(seen).add(read.local),
+        );
+    };
+    /** The containers a value may be at run time (`runtimeChoices`); none where one is not a container. */
+    const containerOwners = (
+        value: IrExpression,
+        know: (value: IrExpression) => Reached | undefined = runtimeValue,
+    ): (Reached & { kind: "asset" })[] => {
+        const choices = runtimeChoices(value, know) ?? [];
+        return choices.every((choice) => choice.kind === "asset")
+            ? choices.filter(
+                  (choice): choice is Reached & { kind: "asset" } =>
+                      choice.kind === "asset",
               )
             : [];
     };
@@ -10458,8 +10547,13 @@ function reachOnce(
                     );
                 reachMemberFeature(value);
                 taskTargetRead(owner, value);
-                if (owner?.kind === "asset" && value.name === "entities")
-                    entitiesList(owner, value);
+                if (value.name === "entities")
+                    for (const each of owner?.kind === "asset"
+                        ? [owner]
+                        : owner
+                          ? []
+                          : containerOwners(value.object, boundValue))
+                        entitiesList(each, value);
                 return member(owner, value.name);
             }
             case "call": {
@@ -10477,7 +10571,8 @@ function reachOnce(
                 const pushed = name === undefined ? pushCall(value) : undefined;
                 if (pushed) {
                     const values = pushedValues.get(value) ?? [];
-                    values.push(expression(pushed.value));
+                    const reached = expression(pushed.value);
+                    values.push(pushed.spread ? elementOf(reached) : reached);
                     pushedValues.set(value, values);
                     return undefined;
                 }
@@ -12327,14 +12422,38 @@ function reachOnce(
     ): "whole" | "profile" | undefined => {
         // A mesh added to a scene or removed from it records nothing, nor
         // does an entity of a glTF container whose entities are its root
-        // alone (`gltfEntitiesSoleRoot`), nor a node added (a scene node
-        // handle, a clone's, holds no light); a light joins or leaves the
+        // alone (`gltfEntitiesSoleRoot`), or such a container, each one a
+        // run-time choice may be (`containerOwners`), nor a node added (a
+        // scene node handle, a clone's, holds no light); a light joins or leaves the
         // scene's lights, which run order counts. A caster list the run
-        // builds makes its generator's casters dynamic, at every call
-        // alike (`recordShadowTaskCasters`).
+        // builds (a list, or a literal spreading one) makes its generator's
+        // casters dynamic, at every call alike (`recordShadowTaskCasters`).
         const added = argument(call, 1);
+        const runBuiltList = (list: IrExpression): boolean => {
+            const read = unview(list);
+            return (
+                read.kind !== "array" ||
+                read.elements.some((element) => element.spread)
+            );
+        };
         const entity = added && boundValue(added);
         const addedKind = added && pinnedHandleKind(added.type);
+        const soleRoot = (asset: CompileAsset | undefined): boolean =>
+            asset?.kind === "gltf" &&
+            gltfEntitiesSoleRoot(gltf, call.node, asset) === true;
+        // A container, or a choice of one and the pin's container literal.
+        const soleRootContainers = (value: IrExpression): boolean => {
+            const kinds = unionMembers(value.type).map(engineHandleKind);
+            if (
+                !kinds.includes("asset") ||
+                !kinds.every((kind) => kind === "asset" || kind === undefined)
+            )
+                return false;
+            const owners = containerOwners(value, boundValue);
+            return (
+                owners.length > 0 && owners.every((each) => soleRoot(each.asset))
+            );
+        };
         // A lightmap a `scene.meshes` walk's every visit stamps records the
         // walk's selection, the same at every call (`foldedLightmapMeshWalk`).
         const walk =
@@ -12360,7 +12479,7 @@ function reachOnce(
             (walk !== undefined && iteratesSceneMeshes(walk, holdsScene)) ||
             (name === "setShadowTaskCasterMeshes" &&
                 added !== undefined &&
-                unview(added).kind !== "array") ||
+                runBuiltList(added)) ||
             (name === "addToScene" &&
                 (addedKind === "transform-node" ||
                     addedKind === "scene-node")) ||
@@ -12368,9 +12487,8 @@ function reachOnce(
                 added !== undefined &&
                 (addedKind === "mesh" ||
                     (entity?.kind === "asset-entity" &&
-                        entity.asset?.kind === "gltf" &&
-                        gltfEntitiesSoleRoot(gltf, call.node, entity.asset) ===
-                            true)))
+                        soleRoot(entity.asset)) ||
+                    soleRootContainers(added)))
         )
             return "whole";
         return runtimeProfileConstructionIntrinsics.has(name)
@@ -12534,6 +12652,7 @@ function reachOnce(
             return iterable
                 ? (wholeWalkElement(read.local, iterable) ??
                       elementOf(runtimeValue(iterable)) ??
+                      pushedElementOf(iterable) ??
                       walkFilledElementOf(iterable))
                 : (bound(read.local) ??
                       runtimeValue(localInitializer(read.local)));
@@ -12610,7 +12729,7 @@ function reachOnce(
             reachMemberFeature(value);
             assetRootWrite(value, false);
             if (value.kind === "property" && value.name === "entities")
-                for (const owner of entityOwners(value.object))
+                for (const owner of containerOwners(value.object))
                     entitiesList(owner, value);
             if (pushCall(value) || mapCall(value, "set")) pushes.push(value);
             // An SSAO record's setting read wherever it runs.
@@ -12673,7 +12792,8 @@ function reachOnce(
             }
             const pushed = pushCall(push);
             const values = pushedValues.get(push) ?? [];
-            values.push(pushed && runtimeValue(pushed.value));
+            const reached = pushed && runtimeValue(pushed.value);
+            values.push(pushed?.spread ? elementOf(reached) : reached);
             pushedValues.set(push, values);
         }
         // A store records as in run order, on what the reach knows of its
@@ -15755,6 +15875,34 @@ function numberLanes(
         (lane): lane is number => typeof lane === "number",
     );
     return lanes.length === count ? lanes : undefined;
+}
+
+/**
+ * The clone the pin's container of one entity holds,
+ * `{ entities: [cloneTransformNode(node)] }` (a clone a run-time choice
+ * places as a container): the native runtime holds it as the clone's asset
+ * container (`bbl::cloned_asset_container`, the entry compiler's
+ * `projectAssetContainer`). Undefined for another expression.
+ */
+export function containerLiteralEntity(
+    expression: IrExpression,
+): IrExpression | undefined {
+    const literal = unview(expression);
+    if (
+        literal.kind !== "object" ||
+        literal.layout.fields.length !== 1 ||
+        literal.layout.fields[0]!.name !== "entities"
+    )
+        return undefined;
+    const list = literal.fields[0] && unview(literal.fields[0]);
+    const [entity] = list?.kind === "array" ? list.elements : [];
+    return list?.kind === "array" &&
+        list.elements.length === 1 &&
+        entity &&
+        !entity.spread &&
+        engineCallName(unview(entity.value)) === "cloneTransformNode"
+        ? entity.value
+        : undefined;
 }
 
 /** A parsed JSON object. */

@@ -83,6 +83,7 @@ import {
     PHYSICS_CHILD_PLACEMENT_REFUSAL,
     PHYSICS_DEBUG_MESH_FEATURES,
     PHYSICS_RAYCAST,
+    PHYSICS_SHAPE_QUERY,
 } from "../../engine-operations.js";
 import {
     nullablePhysicsLaneCpp,
@@ -1763,18 +1764,12 @@ function compileShapeProximity(
         );
     }
     const proximity = importedName === "shapeProximity";
-    const required = proximity
-        ? ["shape", "position", "rotation", "maxDistance"]
-        : ["shape", "rotation", "startPosition", "endPosition"];
+    const { required, optional } = PHYSICS_SHAPE_QUERY.fields[importedName];
     validateObjectProperties(
         context,
         argument,
-        [
-            ...required,
-            "shouldHitTriggers",
-            ...(proximity ? [] : ["ignoreBody"]),
-        ],
-        "Unsupported physics shape query option.",
+        [...required, ...optional],
+        PHYSICS_SHAPE_QUERY.optionRefusal,
     );
     const fields = new EmissionMap<string, string>();
     for (const property of context.objectProperties(argument)) {
@@ -1782,7 +1777,7 @@ function compileShapeProximity(
             !ts.isPropertyAssignment(property) &&
             !ts.isShorthandPropertyAssignment(property)
         ) {
-            context.fail(property, "Unsupported physics shape query option.");
+            context.fail(property, PHYSICS_SHAPE_QUERY.optionRefusal);
         }
         const expression = ts.isPropertyAssignment(property)
             ? property.initializer
@@ -1852,35 +1847,19 @@ function compileShapeProximity(
             fields.set(name, compileRayPointArgument(context, expression));
         }
     }
-    for (const name of required) {
-        if (!fields.has(name))
-            context.fail(argument, `${importedName} requires '${name}'.`);
-    }
     const result = context.allocateTemporaryCppName("physics_shape_query");
-    const args = proximity
-        ? [
-              fields.get("position"),
-              fields.get("rotation"),
-              fields.get("maxDistance"),
-          ]
-        : [
-              fields.get("rotation"),
-              fields.get("startPosition"),
-              fields.get("endPosition"),
-          ];
-    args.push(fields.get("shouldHitTriggers") ?? "false");
-    if (!proximity)
-        args.push(
-            fields.has("ignoreBody")
-                ? `${fields.get("ignoreBody")}.handle`
-                : "bbl::pal::PhysicsBodyHandle{}",
-        );
-    context.reachFeature("physics:queries", call);
+    context.reachFeature(PHYSICS_SHAPE_QUERY.feature, call);
     context.emit({
         kind: "declaration",
         type: "const auto",
         name: result,
-        initializer: `bbl::upstream::shape_${proximity ? "proximity" : "cast"}(${worldCpp}, ${fields.get("shape")}, ${args.join(", ")})`,
+        initializer: PHYSICS_SHAPE_QUERY.cpp(
+            importedName,
+            worldCpp,
+            PHYSICS_SHAPE_QUERY.arguments(importedName, fields, (message) =>
+                context.fail(argument, message),
+            ),
+        ),
     });
     return {
         kind: "record",

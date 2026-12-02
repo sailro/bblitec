@@ -10,6 +10,7 @@
 // Arrays, function objects, thrown errors, strings and cycle collection are
 // bbl::js's own.
 
+#include <bblite/features/has_physics_queries.hpp>
 #include <bblite/features/json_to_json.hpp>
 #include <bblite/features/web_objects.hpp>
 #include <bblite/js_bigint.hpp>
@@ -2995,6 +2996,35 @@ template <typename Result> [[nodiscard]] Value physics_raycast_value(const Resul
                                Value(result.triangle_index), nullable_engine(result.body),
                                Value(result.body_index)});
 }
+
+#if BBLITE_HAS_PHYSICS_QUERIES
+/**
+ * `shapeProximity`'s or `shapeCast`'s result as the pin returns it
+ * (src/physics/havok-queries.ts): a hit's fields with its scalar, the
+ * proximity's `distance` or the cast's `fraction`; a miss's both scalars
+ * and every point zero (`emptyResult`).
+ */
+template <typename Result>
+[[nodiscard]] Value physics_shape_query_value(const Result& result, bool proximity) {
+    static const Shape& distance_hit = Shape::literal(
+        {"hasHit", "distance", "inputHitPoint", "hitPoint", "inputHitNormal", "hitNormal"});
+    static const Shape& fraction_hit = Shape::literal(
+        {"hasHit", "fraction", "inputHitPoint", "hitPoint", "inputHitNormal", "hitNormal"});
+    static const Shape& miss = Shape::literal({"hasHit", "distance", "fraction", "inputHitPoint",
+                                               "hitPoint", "inputHitNormal", "hitNormal"});
+    if (!result.has_hit) {
+        struct Origin {
+            double x = 0.0, y = 0.0, z = 0.0;
+        };
+        const auto zero = [] { return vec3_value(Origin{}); };
+        return make_object(miss, {Value(false), Value(0.0), Value(0.0), zero(), zero(), zero(), zero()});
+    }
+    return make_object(proximity ? distance_hit : fraction_hit,
+                       {Value(true), Value(result.distance_or_fraction), vec3_value(result.input_point),
+                        vec3_value(result.point), vec3_value(result.input_normal),
+                        vec3_value(result.normal)});
+}
+#endif
 
 /** A native list of three-lane vectors as a fresh array of `{ x, y, z }` (`computePath`'s). */
 template <typename Vectors> [[nodiscard]] Value vec3_list_value(const Vectors& vectors) {
