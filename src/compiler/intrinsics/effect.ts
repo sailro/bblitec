@@ -26,6 +26,7 @@ import {
     isStringValue,
     type CompiledBlendState,
     type EffectBindingManifest,
+    type EffectManifest,
     type Value,
 } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
@@ -111,6 +112,47 @@ function nameOrNumberKey(
 /** The pin's own align4 on a uniform binding's declared byte length. */
 function align4(value: number): number {
     return (value + 3) & ~3;
+}
+
+/** `createUniformEffectWrapper`'s rules, in either pipeline. */
+export const UNIFORM_EFFECT = {
+    options: ["name", "fragmentWGSL", "uniformByteLength"],
+    optionsRefusal:
+        "A uniform effect wrapper takes a name, fragmentWGSL, and uniformByteLength; a custom vertexWGSL is not lowered.",
+    required:
+        "createUniformEffectWrapper requires fragmentWGSL and uniformByteLength.",
+    emptyFragment: "createUniformEffectWrapper requires non-empty WGSL.",
+    byteLength: "A uniform effect byte length must be positive.",
+} as const;
+
+/**
+ * A uniform effect wrapper's effect: its fragment over one uniform binding of
+ * the pin's aligned byte length; `fail` takes the option a refusal is about.
+ */
+export function uniformEffectManifest(
+    name: string | undefined,
+    fragment: string,
+    byteLength: number,
+    fail: (option: "fragmentWGSL" | "uniformByteLength", message: string) => never,
+): EffectManifest {
+    if (fragment.trim().length === 0)
+        fail("fragmentWGSL", UNIFORM_EFFECT.emptyFragment);
+    const uniformBytes = align4(byteLength);
+    if (uniformBytes <= 0) fail("uniformByteLength", UNIFORM_EFFECT.byteLength);
+    return {
+        family: "uniform-effect",
+        name: name ?? "uniform-effect-wrapper",
+        fragment,
+        bindings: [
+            {
+                name: "",
+                binding: 0,
+                kind: "uniform",
+                uniformBytes,
+                texture: -1,
+            },
+        ],
+    };
 }
 
 /** `{ r, g, b, a }` as the runtime's own colour, defaulting to opaque black. */
@@ -457,8 +499,8 @@ export function compileEffectIntrinsic(
             validateObjectProperties(
                 context,
                 object,
-                ["name", "fragmentWGSL", "uniformByteLength"],
-                "A uniform effect wrapper takes a name, fragmentWGSL, and uniformByteLength; a custom vertexWGSL is not lowered.",
+                UNIFORM_EFFECT.options,
+                UNIFORM_EFFECT.optionsRefusal,
             );
             const fragmentExpression = context.objectProperty(
                 object,
@@ -469,48 +511,31 @@ export function compileEffectIntrinsic(
                 "uniformByteLength",
             );
             if (!fragmentExpression || !byteLengthExpression) {
-                context.fail(
-                    object,
-                    "createUniformEffectWrapper requires fragmentWGSL and uniformByteLength.",
-                );
+                context.fail(object, UNIFORM_EFFECT.required);
             }
             const fragment = context.compileStaticString(fragmentExpression);
-            if (fragment.trim().length === 0) {
-                context.fail(
-                    fragmentExpression,
-                    "createUniformEffectWrapper requires non-empty WGSL.",
-                );
-            }
-            const uniformBytes = align4(
-                compileStaticNumber(
-                    context,
-                    byteLengthExpression,
-                    "a uniform effect byte length",
+            const byteLength = compileStaticNumber(
+                context,
+                byteLengthExpression,
+                "a uniform effect byte length",
+            );
+            const nameExpression = context.objectProperty(object, "name");
+            const index = context.sceneManifest.recordEffect(
+                uniformEffectManifest(
+                    nameExpression
+                        ? context.compileStaticString(nameExpression)
+                        : undefined,
+                    fragment,
+                    byteLength,
+                    (option, message) =>
+                        context.fail(
+                            option === "fragmentWGSL"
+                                ? fragmentExpression
+                                : byteLengthExpression,
+                            message,
+                        ),
                 ),
             );
-            if (uniformBytes <= 0) {
-                context.fail(
-                    byteLengthExpression,
-                    "A uniform effect byte length must be positive.",
-                );
-            }
-            const nameExpression = context.objectProperty(object, "name");
-            const index = context.sceneManifest.recordEffect({
-                family: "uniform-effect",
-                name: nameExpression
-                    ? context.compileStaticString(nameExpression)
-                    : "uniform-effect-wrapper",
-                fragment,
-                bindings: [
-                    {
-                        name: "",
-                        binding: 0,
-                        kind: "uniform",
-                        uniformBytes,
-                        texture: -1,
-                    },
-                ],
-            });
             for (const feature of ENGINE_OPERATIONS.createEffectWrapper
                 .features)
                 context.reachFeature(feature, call);
