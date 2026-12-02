@@ -1395,6 +1395,56 @@ main().catch(console.error);
     );
 });
 
+test("animates a camera through a property group beside a container's glTF groups", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-camera-group-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "fish.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "fish" }],
+        }),
+    );
+    const source = (groups: string) =>
+        `import { addToScene, createAnimationManager, createArcRotateCamera, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, loadGltf, onBeforeRender, registerScene, startEngine, stopAnimation, updateAnimationManager } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const cam = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = cam;
+    const fish = await loadGltf(engine, "fish.glb");
+    addToScene(scene, fish);
+    for (const group of ${groups}) stopAnimation(group);
+    const manager = createAnimationManager({ engine });
+    const clip = createPropertyAnimationClip("orbit", [{ path: "alpha", keys: [{ frame: 0, value: 0 }, { frame: 10, value: 1 }] }], { frameRate: 10 });
+    createPropertyAnimationGroup(manager, cam, clip, { loop: true });
+    onBeforeRender(scene, (deltaMs) => updateAnimationManager(manager, deltaMs));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (groups: string) =>
+        compileIrSource(source(groups), {
+            fileName: join(directory, "main.ts"),
+            readAssetBytes: readAssetBytesSync,
+        });
+    const { cpp } = compile("fish.animationGroups ?? []");
+    assert.match(
+        cpp,
+        /bbl::PropertyAnimationTarget\{bbl::PropertyAnimationTargetKind::camera, \{\}, \w+\.value, \{\}\}/,
+    );
+    assert.match(cpp, /bbl::stop_animation\(\w+, \w+\)/);
+    // The scene's groups may hold a property group: the glTF row may not.
+    assert.throws(
+        () => compile("scene.animationGroups"),
+        /stopAnimation in a program with property animation groups is not reached yet/,
+    );
+});
+
 test("takes the canvas an exported scene function is passed as the engine's surface", () => {
     const { cpp } = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";

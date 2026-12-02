@@ -922,6 +922,8 @@ type Reached =
           readonly set: number;
           readonly system: number;
       }
+    /** A glTF container's `animationGroups`, and one of them: the engine's glTF groups, never a property group. */
+    | { readonly kind: "gltf-animation-groups" | "gltf-animation-group" }
     /** A glTF container's `entities`, and one of them, by its container's asset and load (`container`). */
     | {
           readonly kind: "asset-entities" | "asset-entity";
@@ -4641,7 +4643,9 @@ function reachOnce(
                               call.node,
                               "goToFrame on a property-animation group takes no engine argument.",
                           );
-                if (propertyGroups)
+                // Beside property groups, only a group the reach knows is
+                // a glTF one: emission spells the glTF row on it.
+                if (propertyGroups && args[0]?.kind !== "gltf-animation-group")
                     refuse(
                         call.node,
                         `${name} in a program with property animation groups is not reached yet.`,
@@ -4991,7 +4995,8 @@ function reachOnce(
                     ),
                 };
             }
-            // A mesh's group over a clip generation knows, spelled whole.
+            // A mesh's or a camera's group over a clip generation knows,
+            // spelled whole; a camera it animates replays no build.
             case "createPropertyAnimationGroup": {
                 const [, target, made] = args;
                 if (made?.kind !== "animation-clip")
@@ -5000,11 +5005,12 @@ function reachOnce(
                         "createPropertyAnimationGroup takes a clip generation knows here.",
                     );
                 const { clip } = made;
-                if (target?.kind !== "mesh" || clip.target !== "mesh")
+                if (target?.kind !== clip.target)
                     return refuse(
                         call.node,
-                        "A property animation group of a target other than a mesh is not reached yet.",
+                        "A property animation group of a target other than a mesh or a camera its clip animates is not reached yet.",
                     );
+                if (target.kind === "camera") cameraPrograms.set(target, null);
                 const options = argument(call, 3);
                 const spelledOptions = propertyAnimationGroupOptions(
                     options &&
@@ -5015,7 +5021,7 @@ function reachOnce(
                     clip,
                     (message) => refuse(call.node, message),
                 );
-                preparedCalls.set(call, (engine, [manager, mesh]) =>
+                preparedCalls.set(call, (engine, [manager, animated]) =>
                     propertyAnimationGroupCpp(
                         manager?.cpp ??
                             refuse(
@@ -5024,8 +5030,8 @@ function reachOnce(
                             ),
                         engine,
                         propertyAnimationTargetsCpp(
-                            "mesh",
-                            mesh?.cpp ??
+                            clip.target,
+                            animated?.cpp ??
                                 refuse(
                                     call.node,
                                     "createPropertyAnimationGroup takes its target.",
@@ -7511,7 +7517,9 @@ function reachOnce(
                 ? { kind: "ssao-temporal", manifest: owner.manifest }
                 : owner?.kind === "mesh" && name === "material"
                   ? meshMaterial(owner.sceneMeshIndex)
-                  : owner?.kind === "asset" && name === "entities"
+                  : owner?.kind === "asset" && name === "animationGroups"
+                    ? { kind: "gltf-animation-groups" }
+                    : owner?.kind === "asset" && name === "entities"
                     ? {
                           kind: "asset-entities",
                           ...(owner.asset ? { asset: owner.asset } : {}),
@@ -8524,7 +8532,9 @@ function reachOnce(
               }
             : owner?.kind === "asset-entities"
               ? { ...owner, kind: "asset-entity" }
-              : undefined;
+              : owner?.kind === "gltf-animation-groups"
+                ? { kind: "gltf-animation-group" }
+                : undefined;
     /** The reactions the operand of the await being walked registered, run when it has (`then`). */
     let reactions: (() => void)[] | undefined;
 
@@ -10239,6 +10249,12 @@ function reachOnce(
                 runtimeValue(read.then),
                 runtimeValue(read.otherwise),
             );
+        // `list ?? []`: the list's elements, or none.
+        if (read.kind === "logical" && read.operator === "??") {
+            const fallback = unview(read.right);
+            if (fallback.kind === "array" && fallback.elements.length === 0)
+                return runtimeValue(read.left);
+        }
         if (mapCall(read, "get")) return mappedValueOf(read);
         const flattened = flattenedMeshes(read, false);
         if (flattened) return flattened;
