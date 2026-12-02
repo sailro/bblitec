@@ -37,6 +37,20 @@ export function uiCreateElementCpp(
     return `bbl::ui_create_${svg ? "svg_" : ""}element(${engine}, ${tag})`;
 }
 
+/** `element.removeAttribute(name)`, and a delete of a dataset entry: `name` its C++ string. */
+export function uiRemoveAttributeCpp(
+    engine: string,
+    element: string,
+    name: string,
+): string {
+    return `bbl::ui_remove_attribute(${engine}, ${element}, ${name})`;
+}
+
+/** `parent.replaceChildren()`: every child removed. */
+export function uiReplaceChildrenCpp(engine: string, parent: string): string {
+    return `bbl::ui_replace_children(${engine}, ${parent})`;
+}
+
 /** `parent.appendChild(child)`: the child. */
 export function uiAppendChildCpp(
     engine: string,

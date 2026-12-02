@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { compileSource, surveySource } from "../src/compiler.js";
+import { compileIrSource } from "../src/ir/compile.js";
 import { nativeHostUiElements, type HostPage } from "../src/compiler/types.js";
 import {
     hostPageCompileOptions,
@@ -176,6 +177,43 @@ test("the page's loader runs before its entry and must end with the import", () 
         assert.throws(
             () =>
                 compileSource(
+                    entrySource,
+                    hostPageCompileOptions(withLoader(source)),
+                ),
+            message,
+        );
+});
+
+test("the IR runs the page's loader before its entry, its deployment's branch taken", () => {
+    const withLoader = (source: string): HostPage => ({
+        ...host,
+        loader: {
+            fileName: host.loader?.fileName ?? "",
+            specifier: "/src/main.ts",
+            source,
+        },
+    });
+    // The page's own loader: served over HTTP, its file branch goes.
+    const { cpp } = compileIrSource(entrySource, hostPageCompileOptions(host));
+    assert.doesNotMatch(cpp, /Serve this page/);
+    assert.match(cpp, /bbl::ui_canvas_stroke_rect\(/);
+    for (const [source, message] of [
+        [
+            'await import("/src/main.ts");\nconsole.log("after");',
+            /must be the last statement its script runs/,
+        ],
+        [
+            'if (Math.random() > 0.5) { await import("/src/main.ts"); }',
+            /condition generation does not decide/,
+        ],
+        [
+            'if (location.protocol === "https:") { await import("/src/main.ts"); }',
+            /does not reach its entry import as a statement under this deployment/,
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(
                     entrySource,
                     hostPageCompileOptions(withLoader(source)),
                 ),

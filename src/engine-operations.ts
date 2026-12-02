@@ -117,11 +117,6 @@ import {
     type Value,
 } from "./compiler/types.js";
 
-/**
- * One field of an options bag as emission spells it at run time: its C++,
- * an array literal's elements and an object literal's fields, each spelled
- * when asked; `fail` refuses at the field's site.
- */
 /** A typed-array element an engine operation takes: its pinned class and its native type. */
 export const TYPED_ARRAY_ELEMENTS = {
     f32: { pinned: "Float32Array", cpp: "float" },
@@ -130,8 +125,15 @@ export const TYPED_ARRAY_ELEMENTS = {
 } as const;
 export type TypedArrayElement = keyof typeof TYPED_ARRAY_ELEMENTS;
 
+/**
+ * One field of an options bag as emission spells it at run time: its C++,
+ * an array literal's elements and an object literal's fields, each spelled
+ * when asked; `fail` refuses at the field's site.
+ */
 export interface SpelledField {
     readonly cpp: string;
+    /** A function member of a bag's `callbacks`, which the reach walked, as `member`'s native callback. */
+    readonly callback?: (member: BagCallback) => string;
     /** The value as a `double`, converted from the form it is held in. */
     readonly number?: () => string;
     /** The value as a `bool`, converted from the form it is held in. */
@@ -1276,7 +1278,10 @@ export type EngineArgument =
      */
     | {
           readonly kind: "bag";
-          readonly spell: (bag: SpelledField) => string;
+          /** Its members that are callbacks the runtime calls later, walked as a `callback-bag`'s. */
+          readonly callbacks?: readonly BagCallback[];
+          /** Its native form, over the engine the operation runs on. */
+          readonly spell: (bag: SpelledField, engine: string) => string;
       };
 
 export interface EngineOperation {
@@ -1772,29 +1777,43 @@ export const ANIMATION_MANAGER_OPTIONS = {
         "Animation manager options support engine, fixedDeltaMs and onUpdate.",
 } as const;
 
-/** `createAnimationManager`'s options spelled at run time: its engine and fixed step; an update callback is the entry compiler's alone. */
-function animationManagerFromBag(bag: SpelledField): string {
+/** An animation manager's `onUpdate`, called each frame with the frame's timestamp. */
+export const ANIMATION_MANAGER_UPDATE = {
+    name: "onUpdate",
+    natives: ["double"],
+    argument: ([timestamp]) => `bbl::ir::Value(${timestamp})`,
+} as const satisfies BagCallback;
+
+/**
+ * `createAnimationManager`'s options spelled at run time: its engine, fixed
+ * step and update callback; with an update callback and no engine, the
+ * manager runs on the program's (the entry compiler's presentation host).
+ */
+function animationManagerFromBag(bag: SpelledField, engine: string): string {
     const names =
         bag.names ??
         bag.fail("its options are spelled from an object literal only.");
-    for (const name of names) {
+    for (const name of names)
         if (!ANIMATION_MANAGER_OPTIONS.names.some((each) => each === name))
             bag.fail(ANIMATION_MANAGER_OPTIONS.refusal);
-        if (name === "onUpdate")
-            bag.fail("an onUpdate callback is not spelled yet.");
-    }
-    const engine = bag.field?.("engine");
-    if (engine && engine.handle !== "engine")
-        engine.fail("its engine is an engine.");
+    const named = bag.field?.("engine");
+    if (named && named.handle !== "engine")
+        named.fail("its engine is an engine.");
     const fixedDelta = bag.field?.("fixedDeltaMs");
+    const update = bag.field?.("onUpdate");
+    const onUpdate =
+        update &&
+        (update.callback?.(ANIMATION_MANAGER_UPDATE) ??
+            update.fail("its onUpdate is a callback the engine reach walked."));
+    const runsOn = named?.cpp ?? (onUpdate ? engine : undefined);
     return animationManagerCpp({
-        ...(engine ? { engine: engine.cpp } : {}),
+        ...(runsOn ? { engine: runsOn } : {}),
         fields: animationManagerFields(
             fixedDelta &&
                 (fixedDelta.number?.() ??
                     fixedDelta.fail("its fixedDeltaMs is a number.")),
-            undefined,
-            engine !== undefined,
+            onUpdate,
+            named !== undefined,
         ),
     });
 }
@@ -2782,14 +2801,18 @@ export function gridSpriteAtlasOptionsCpp(
 }
 
 /** `createGridSpriteAtlas`'s options from a bag spelled at run time. */
-function gridSpriteAtlasFromBag(options: SpelledField): GridSpriteAtlasSpelling {
+function gridSpriteAtlasFromBag(
+    options: SpelledField,
+): GridSpriteAtlasSpelling {
     if (!options.names)
         return options.fail(
             "createGridSpriteAtlas options are spelled from an object literal only.",
         );
     for (const name of options.names)
         if (!GRID_SPRITE_ATLAS_OPTIONS.has(name))
-            options.fail(`createGridSpriteAtlas option '${name}' is not lowered.`);
+            options.fail(
+                `createGridSpriteAtlas option '${name}' is not lowered.`,
+            );
     const number = (name: string): string | undefined => {
         const field = options.field?.(name);
         return field && spelledNumber(field, `createGridSpriteAtlas ${name}`);
@@ -2809,7 +2832,10 @@ function gridSpriteAtlasFromBag(options: SpelledField): GridSpriteAtlasSpelling 
     const spacingPx = number("spacingPx");
     const premultipliedAlpha =
         premultiplied &&
-        spelledBoolean(premultiplied, "createGridSpriteAtlas premultipliedAlpha");
+        spelledBoolean(
+            premultiplied,
+            "createGridSpriteAtlas premultipliedAlpha",
+        );
     return {
         cellWidthPx,
         cellHeightPx,
@@ -7647,12 +7673,19 @@ export const ENGINE_OPERATIONS = operations({
                 kind: "bag",
                 spell: (visible) =>
                     visible.boolean?.() ??
-                    visible.fail("setBoneVisible's visibility is a boolean here."),
+                    visible.fail(
+                        "setBoneVisible's visibility is a boolean here.",
+                    ),
             },
         ],
         required: 3,
         spell: (engine, [skeleton, bone, visible]) =>
-            BONE_CONTROL.visible(engine, skeleton ?? "", bone ?? "", visible ?? ""),
+            BONE_CONTROL.visible(
+                engine,
+                skeleton ?? "",
+                bone ?? "",
+                visible ?? "",
+            ),
         synchronous: true,
     },
     /** `SHADOW_ONLY`: its writes over the material, which the engine reach prepares. */
@@ -7676,7 +7709,12 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 2,
         spell: (engine, [material, texture, level]) =>
-            pbrLightmapCpp(engine, material ?? "", texture ?? "", level ?? "1.0f"),
+            pbrLightmapCpp(
+                engine,
+                material ?? "",
+                texture ?? "",
+                level ?? "1.0f",
+            ),
         synchronous: true,
     },
     /**
@@ -7945,7 +7983,13 @@ export const ENGINE_OPERATIONS = operations({
     /** A manager (`animationManagerCpp`); without an engine of its options, its engine is its first group's. */
     createAnimationManager: {
         features: ["animation:property"],
-        parameters: [{ kind: "bag", spell: animationManagerFromBag }],
+        parameters: [
+            {
+                kind: "bag",
+                callbacks: [ANIMATION_MANAGER_UPDATE],
+                spell: animationManagerFromBag,
+            },
+        ],
         required: 0,
         spell: (_engine, [manager]) => manager ?? animationManagerCpp(),
         result: "animation-manager",
@@ -8280,7 +8324,9 @@ export const ENGINE_OPERATIONS = operations({
      * decides is which materials compose a no-colour view: the caster
      * pass draws each mesh through its material's own one.
      */
-    enableMorphTargetShadows: deformableShadowBounds("enableMorphTargetShadows"),
+    enableMorphTargetShadows: deformableShadowBounds(
+        "enableMorphTargetShadows",
+    ),
     enableSkeletonShadows: deformableShadowBounds("enableSkeletonShadows"),
     setShadowTaskCasterMeshes: {
         features: ["material:no-color-view"],

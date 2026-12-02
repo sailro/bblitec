@@ -3,7 +3,15 @@ import {
     engineOperation,
     PINNED_SUBPATH_OPERATIONS,
 } from "../engine-operations.js";
-import { moduleRelativeUrl } from "../compiler/deployment.js";
+import {
+    locationProperty,
+    moduleRelativeUrl,
+    type LocationProperty,
+} from "../compiler/deployment.js";
+import {
+    PAGE_ENTRY_IMPORT_UNDECIDED,
+    PAGE_ENTRY_IMPORT_UNREACHED,
+} from "../compiler/page-loader.js";
 import { CACHE_MODES } from "../compiler/http.js";
 import {
     isImportMetaUrlSyntax,
@@ -11,19 +19,26 @@ import {
 } from "../compiler/module-relative-assets.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { splitCreationCases } from "./case-split.js";
-import { closedRunContext, liftShaderSourceBuilders } from "./shader-builders.js";
+import {
+    closedRunContext,
+    liftShaderSourceBuilders,
+} from "./shader-builders.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import {
     isEffectFunction,
     passedArgument,
 } from "../compiler/parameter-effects.js";
 import { opensCanvasReadyGate } from "../compiler/ui-operations.js";
+import { isInstrumentationHostGlobal } from "../compiler/host-globals.js";
+import { hasOnlyReportingEffects } from "../compiler/canvas-instrumentation.js";
 import {
     CompilerSymbols,
     declaredIn,
+    GLOBAL_OBJECT_NAMES,
     libraryGlobal,
     libraryName,
     pinnedConstantProperty,
+    pinnedInterfaceType,
 } from "../compiler/symbols.js";
 import { reactionOrderIsUnobservable } from "../compiler/continuation-order.js";
 import { EvaluationOrder } from "../compiler/evaluation-order.js";
@@ -36,11 +51,13 @@ import { unwrapExpression } from "../compiler/syntax.js";
 import { isFrameYield } from "../compiler/promise-executor.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import { foldMathCall } from "../compiler/math-intrinsics.js";
-import { holdsOnly } from "../compiler/type-facts.js";
+import { holdsOnly, presentMembers } from "../compiler/type-facts.js";
 import { fieldLocation, helperHandleRead } from "../compiler/properties.js";
 import { helperDataValue } from "./engine-data-reads.js";
 import {
+    canvasContextIds,
     implicitEngineCanvasIds,
+    primaryCanvasIds,
     type PrimaryCanvasContext,
 } from "../compiler/browser-erasure.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
@@ -133,11 +150,17 @@ export interface EngineFacts {
     /** The canvas lookups and instrumentation writes the stage erased. */
     readonly erasedBrowser: readonly ts.Node[];
     /**
-     * A realm program's primary canvas ids (`implicitEngineCanvasIds`):
-     * the engine canvas the realm main creates in the window document
-     * before the entry runs. At most one; none outside a realm.
+     * The primary canvas ids the document creates its canvas under before
+     * the program looks it up: a realm program's engine canvas the realm
+     * main creates in the window document (`implicitEngineCanvasIds`), or
+     * a presentation host's canvas (`hostPresentation`). At most one.
      */
     readonly primaryCanvasIds: readonly string[];
+    /**
+     * Whether the program's engine is its presentation host
+     * (`hostPresentation`): created first in the entry, started last.
+     */
+    readonly presentationHost: boolean;
     /**
      * Whether a realm program writes its canvas's `dataset.ready`
      * (`opensCanvasReadyGate`): the window capture waits for it.
@@ -157,12 +180,13 @@ export interface EngineFacts {
      */
     readonly surfaceCanvases: ReadonlySet<IrLocal>;
     /**
-     * In a realm, the locals holding the page's canvas, the engine's, and
-     * the parameters every call passes one (`withPassedParameters`): a
-     * retained UI canvas whose client box is the engine surface's
-     * (`canvasSizeAxis`), as the entry compiler reads a primary canvas's.
+     * In a realm or under a presentation host, the locals holding the
+     * document's canvas and the parameters every call passes one
+     * (`withPassedParameters`): a retained UI canvas whose client box is
+     * the engine surface's (`canvasSizeAxis`), as the entry compiler reads
+     * a primary canvas's.
      */
-    readonly realmCanvases: ReadonlySet<IrLocal>;
+    readonly documentCanvases: ReadonlySet<IrLocal>;
 }
 
 /** Whether the program holds a DOM element (a retained UI element) anywhere. */
@@ -179,14 +203,16 @@ function holdsDocumentElement(program: IrProgram): boolean {
 export function engineStage(
     program: IrProgram,
     checker: ts.TypeChecker,
-    canvas: PrimaryCanvasContext,
-    search?: string,
+    canvas: IrPrimaryCanvasContext,
+    location?: (property: LocationProperty) => string | undefined,
     order?: ReactionOrderContext,
 ): EngineFacts {
     if (order)
         reactionsAtOnce.set(checker, (call) =>
             reactionOrderIsUnobservable(order, call),
         );
+    if (location) foldLocation(program, location);
+    if (program.loader) settleLoader(program, program.loader);
     dropUncalledDeclarations(program);
     // A page running startup scripts is a window application, as the entry
     // compiler compiles it (`ApplicationRealmRequired`): its scripts and
@@ -200,23 +226,30 @@ export function engineStage(
     // A page without an engine runs on the window's document: as the entry
     // compiler's, a program holding one of its elements is a realm program.
     // What generation reads of its locals (a created element's tag, a
-    // style sheet's text) is their initializers.
+    // style sheet's text) is their initializers, and of its parameters
+    // what each call site passes.
     if (!engine) {
+        if (!pageRealm) dropEntryReporter(program, checker);
         recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
+        const realm = pageRealm || holdsDocumentElement(program);
         return {
             engine,
             entryWrapper: undefined,
-            realm: pageRealm || holdsDocumentElement(program),
+            realm,
             settledAwaits: [],
             erasedBrowser: program.erasedBrowser,
             primaryCanvasIds: [],
-            canvasReadyGate: false,
+            presentationHost: false,
+            // Its capture waits for the canvas it raises, as an engine
+            // program's does.
+            canvasReadyGate:
+                realm && writesCanvasReady(program, canvasLocals(program)),
             engineLocal: undefined,
             surfaceCanvases: new Set(),
-            realmCanvases: new Set(),
+            documentCanvases: new Set(),
         };
     }
-    if (search !== undefined) foldPageSearch(program, search);
     foldPinnedConstants(program, checker);
     hoistEngineArguments(program);
     // Before the awaits settle: a fetch it folds awaits nothing any more,
@@ -246,7 +279,7 @@ export function engineStage(
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
     }
-    const engine_ = engineLocal(program);
+    let engine_ = engineLocal(program);
     foldShaderSources(program);
     liftShaderSourceBuilders(program, checker);
     foldModuleRelativeAssets(program, checker);
@@ -263,18 +296,26 @@ export function engineStage(
     const realm =
         pageRealm ||
         program.functions.some((fn) => fn.async && !generationOnly.has(fn));
+    const presentationHost =
+        !engine_ && !realm && !canvas.options.hostPage
+            ? hostPresentation(program, canvas)
+            : undefined;
+    engine_ ??= presentationHost;
     const canvases = canvasLocals(program);
     const surfaces = realm
         ? new Set<IrLocal>()
         : surfaceCanvasLocals(program, canvases);
     if (dropSurfaceParameters(program, surfaces))
         recordLocalInitializers(program);
+    // A canvas a parameter holds is the one every call passes it.
     const erasedHost = eraseBrowserHost(
         program,
         checker,
         realm,
-        new Set([...canvases, ...surfaces]),
+        new Set([...withPassedParameters(program, canvases), ...surfaces]),
     );
+    // Once the erasures dropped what only instrumentation held.
+    foldUnwrittenGlobalExpandos(program);
     const canvasReadyGate = realm && writesCanvasReady(program, canvases);
     // A window realm's capture waits for its canvas's `data-ready`; one the
     // program never raises is the run's, which a window-frame capture takes
@@ -312,14 +353,110 @@ export function engineStage(
                   hostUiTags(canvas.options.hostPage?.hostUi),
                   (message) => refuse(canvas.sourceFile, message),
               )
-            : [],
+            : presentationHost
+              ? [...primaryCanvasIds(canvas)]
+              : [],
+        presentationHost: presentationHost !== undefined,
         canvasReadyGate,
         engineLocal: engine_,
         surfaceCanvases: surfaces,
-        realmCanvases: realm
-            ? withPassedParameters(program, canvases)
-            : new Set(),
+        documentCanvases:
+            realm || presentationHost
+                ? withPassedParameters(program, canvases)
+                : new Set(),
     };
+}
+
+/** A local id no function of the program uses yet. */
+function freshLocalId(program: IrProgram): number {
+    return (
+        Math.max(
+            -1,
+            ...program.functions.flatMap((fn) => [
+                ...fn.locals.map((local) => local.id),
+                ...fn.parameters.map((parameter) => parameter.local.id),
+            ]),
+        ) + 1
+    );
+}
+
+/**
+ * The presentation host of a program reaching the engine without creating
+ * one, which draws its primary canvas through a 2D context
+ * (`canvasContextIds`), as the entry compiler's `requirePresentationHost`
+ * lowers it: an engine `createEngine()` makes first in the entry, on
+ * which its animation manager runs and whose document holds the canvas,
+ * and which `startEngine` starts last. Undefined for a program drawing no
+ * canvas.
+ */
+function hostPresentation(
+    program: IrProgram,
+    canvas: IrPrimaryCanvasContext,
+): IrLocal | undefined {
+    if (canvasContextIds(canvas).size === 0) return undefined;
+    const node = canvas.sourceFile;
+    const ids = primaryCanvasIds(canvas);
+    if (ids.size !== 1)
+        refuse(
+            node,
+            `The native primary canvas carries one id; this program looks it up by ${[...ids].map((id) => JSON.stringify(id)).join(", ")}.`,
+        );
+    const type =
+        pinnedInterfaceType(canvas.program, canvas.checker, "EngineContext") ??
+        refuse(node, "The pinned typings declare no EngineContext.");
+    const entry = program.entry;
+    const local: IrLocal = {
+        id: freshLocalId(program),
+        name: "presentation_host",
+        type,
+        declaration: node,
+        function: entry,
+        captured: false,
+        reassigned: false,
+    };
+    entry.locals.push(local);
+    const operation = (
+        name: string,
+        args: readonly IrExpression[],
+        result: ts.Type,
+    ): IrExpression => ({
+        kind: "call",
+        node,
+        type: result,
+        callee: {
+            kind: "intrinsic",
+            name: `${PINNED_PACKAGE}#${name}`,
+            optional: false,
+        },
+        arguments: args.map((value) => ({ value, spread: false })),
+        optional: false,
+    });
+    entry.body.statements.unshift({
+        kind: "declare",
+        local,
+        // Its canvas is the PAL surface (`withoutSurface`).
+        initializer: operation(
+            "createEngine",
+            [
+                {
+                    kind: "constant",
+                    value: undefined,
+                    node,
+                    type: canvas.checker.getUndefinedType(),
+                },
+            ],
+            type,
+        ),
+    });
+    entry.body.statements.push({
+        kind: "expression",
+        value: operation(
+            "startEngine",
+            [{ kind: "local", local, node, type }],
+            canvas.checker.getVoidType(),
+        ),
+    });
+    return local;
 }
 
 /** The options an IR compile resolves: its entry's (`entryOptions`), and its host page. */
@@ -1384,7 +1521,11 @@ export function recordMember(
     record: GenerationValue | typeof UNKNOWN_AT_GENERATION,
     name: string,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
-    if (typeof record === "object" && record !== null && documentObjects.has(record))
+    if (
+        typeof record === "object" &&
+        record !== null &&
+        documentObjects.has(record)
+    )
         return documentMember(record, name);
     return typeof record === "object" &&
         record !== null &&
@@ -1564,8 +1705,7 @@ function generationCall(
             : arguments_();
     // A regular expression literal a string method takes (`replace`).
     const first_ = call.arguments[0] && unview(call.arguments[0].value);
-    const pattern =
-        first_?.kind === "regexp" ? regExpOf(first_) : undefined;
+    const pattern = first_?.kind === "regexp" ? regExpOf(first_) : undefined;
     if (call.callee.kind === "method" && call.callee.receiver)
         return knownMethodCall(
             receiverValue(call.callee.receiver, call.callee.name),
@@ -1950,7 +2090,9 @@ function recordDocumentObjects(value: GenerationValue): void {
  * it lacks that no object has (`Object.prototype`'s).
  */
 function documentMember(
-    owner: readonly GenerationValue[] | { readonly [key: string]: GenerationValue },
+    owner:
+        | readonly GenerationValue[]
+        | { readonly [key: string]: GenerationValue },
     name: string,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     if (isGenerationList(owner))
@@ -1965,7 +2107,11 @@ function documentMember(
 /** Whether generation knows a value as part of a decoded document (`documentObjects`). */
 export function isDocumentPart(expression: IrExpression): boolean {
     const value = generationValue(expression);
-    return typeof value === "object" && value !== null && documentObjects.has(value);
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        documentObjects.has(value)
+    );
 }
 
 /**
@@ -1999,7 +2145,7 @@ function foldCompressedJson(program: IrProgram, checker: ts.TypeChecker): void {
         recordDocumentObjects(document);
         return value;
     };
-    for (let changed = true; changed; ) {
+    for (let changed = true; changed;) {
         changed = false;
         for (const fn of program.functions)
             rewriteFunction(fn, (expression) => {
@@ -2172,7 +2318,10 @@ function foldIteration(
                     inner && {
                         ...inner,
                         statements: [
-                            { kind: "block", body: { statements: inner.statements } },
+                            {
+                                kind: "block",
+                                body: { statements: inner.statements },
+                            },
                         ],
                     }
                 );
@@ -2194,7 +2343,9 @@ function foldIteration(
                                     ? [
                                           {
                                               kind: "block",
-                                              body: { statements: inner.statements },
+                                              body: {
+                                                  statements: inner.statements,
+                                              },
                                           },
                                       ]
                                     : [],
@@ -2444,10 +2595,7 @@ function documentPass(
         return document &&
             expression.arguments.length === 1 &&
             isDecodedDocument(unview(document.value))
-            ? jsonDocument(
-                  restoreInputNameAliases(values[0]),
-                  expression.node,
-              )
+            ? jsonDocument(restoreInputNameAliases(values[0]), expression.node)
             : undefined;
     }
     const args: (ExecutedArgument | undefined)[] = [];
@@ -2816,23 +2964,78 @@ function foldPinnedConstants(
 }
 
 /**
- * Reads the page's search (`location.search`) as the value generation
- * knows (the deployment's, `deploymentLocation`), as the entry compiler
- * folds it.
+ * Reads the page's `location` as the values generation knows (the
+ * deployment's, `deploymentLocation`), as the entry compiler folds them.
  */
-function foldPageSearch(program: IrProgram, search: string): void {
+function foldLocation(
+    program: IrProgram,
+    location: (property: LocationProperty) => string | undefined,
+): void {
     for (const fn of program.functions)
-        rewriteFunction(fn, (expression) =>
-            expression.kind === "global" &&
-            expression.name === "location.search"
-                ? {
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "global" ||
+                !expression.name.startsWith("location.")
+            )
+                return undefined;
+            const property = locationProperty(
+                expression.name.slice("location.".length),
+            );
+            const value = property && location(property);
+            return value === undefined
+                ? undefined
+                : {
                       node: expression.node,
                       type: expression.type,
                       kind: "constant",
-                      value: search,
-                  }
-                : undefined,
+                      value,
+                  };
+        });
+}
+
+/**
+ * The page's inline module script (`IrProgram.loader`) settled as the
+ * entry compiler lowers it (`PageLoader`): the branches generation
+ * decides pruned, its entry import must then run unconditionally, last;
+ * its marker goes, the entry's own evaluation following the script.
+ */
+function settleLoader(
+    program: IrProgram,
+    loader: NonNullable<IrProgram["loader"]>,
+): void {
+    const reads = definesAccessors(program);
+    const dropped: (IrExpression | IrBlock)[] = [];
+    pruneSettledIfs(loader.body, (test) => settledTest(test, reads), dropped);
+    for (const branch of dropped) dropUnreachedFunctions(program, branch);
+    const marker = (statement: IrStatement): boolean =>
+        statement.kind === "expression" &&
+        statement.value.node === loader.entryImport;
+    // Blocks run their statements in order: the script's top level, flat.
+    const flat = (statements: readonly IrStatement[]): IrStatement[] =>
+        statements.flatMap((statement) =>
+            statement.kind === "block"
+                ? flat(statement.body.statements)
+                : [statement],
         );
+    const script = flat(loader.body.statements);
+    const last = script.at(-1);
+    if (last && marker(last)) {
+        loader.body.statements.splice(
+            0,
+            loader.body.statements.length,
+            ...script.slice(0, -1),
+        );
+        return;
+    }
+    let nested = false;
+    rewriteBlocks(loader.body, (statement) => {
+        if (marker(statement)) nested = true;
+        return undefined;
+    });
+    refuse(
+        loader.entryImport,
+        nested ? PAGE_ENTRY_IMPORT_UNDECIDED : PAGE_ENTRY_IMPORT_UNREACHED,
+    );
 }
 
 /**
@@ -3055,16 +3258,7 @@ function pruneSettledBranches(program: IrProgram): void {
     // The branches not taken, whose functions go once nothing else reaches them.
     const dropped: (IrExpression | IrBlock)[] = [];
     for (const fn of program.functions) {
-        rewriteBlocks(fn.body, (statement) => {
-            const taken =
-                statement.kind === "if" ? settled(statement.test) : undefined;
-            if (statement.kind !== "if" || taken === undefined)
-                return undefined;
-            const branch = taken ? statement.then : statement.otherwise;
-            const other = taken ? statement.otherwise : statement.then;
-            if (other) dropped.push(other);
-            return branch ? { kind: "block", body: branch } : null;
-        });
+        pruneSettledIfs(fn.body, settled, dropped);
         // A pruned branch may hold another settled conditional: until none.
         for (let pruned = true; pruned;) {
             pruned = false;
@@ -3087,6 +3281,26 @@ function pruneSettledBranches(program: IrProgram): void {
         }
     }
     for (const branch of dropped) dropUnreachedFunctions(program, branch);
+}
+
+/**
+ * Keeps only the branch each `if` in `block` takes where `settled`
+ * decides its test; the branches not taken go to `dropped`.
+ */
+function pruneSettledIfs(
+    block: IrBlock,
+    settled: (test: IrExpression) => boolean | undefined,
+    dropped: (IrExpression | IrBlock)[],
+): void {
+    rewriteBlocks(block, (statement) => {
+        const taken =
+            statement.kind === "if" ? settled(statement.test) : undefined;
+        if (statement.kind !== "if" || taken === undefined) return undefined;
+        const branch = taken ? statement.then : statement.otherwise;
+        const other = taken ? statement.otherwise : statement.then;
+        if (other) dropped.push(other);
+        return branch ? { kind: "block", body: branch } : null;
+    });
 }
 
 /**
@@ -3305,14 +3519,7 @@ export function engineConstantName(
  * callee is a function, so nothing runs between the two.
  */
 function hoistEngineArguments(program: IrProgram): void {
-    let next =
-        Math.max(
-            -1,
-            ...program.functions.flatMap((fn) => [
-                ...fn.locals.map((local) => local.id),
-                ...fn.parameters.map((parameter) => parameter.local.id),
-            ]),
-        ) + 1;
+    let next = freshLocalId(program);
     for (const fn of program.functions) {
         const hoist = (block: IrBlock): void => {
             const statements = block.statements;
@@ -3695,6 +3902,48 @@ function settleAwaits(
     );
     fn.async = false;
     return settledAwaits.map((expression) => expression.node);
+}
+
+/**
+ * `main().catch(reporter)` at the top level of a program without an
+ * engine, whose reporter only reports (`hasOnlyReportingEffects`, the
+ * entry compiler's `entryReporterPromise`: a dataset error, a diagnostic
+ * element, the console): the call alone, the native uncaught-error report
+ * standing in, its reporter's functions gone.
+ */
+function dropEntryReporter(program: IrProgram, checker: ts.TypeChecker): void {
+    const statements = program.entry.body.statements;
+    for (const [index, statement] of statements.entries()) {
+        if (statement.kind !== "expression") continue;
+        const value = statement.value;
+        const promise =
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name === "Promise.prototype.catch"
+                ? value.callee.receiver
+                : undefined;
+        const [handler] = value.kind === "call" ? value.arguments : [];
+        const reporter =
+            handler && !handler.spread ? unview(handler.value) : undefined;
+        if (
+            promise?.kind !== "call" ||
+            promise.callee.kind !== "function" ||
+            !promise.callee.function.async ||
+            value.kind !== "call" ||
+            value.arguments.length !== 1 ||
+            reporter?.kind !== "closure" ||
+            !ts.isExpression(reporter.function.declaration) ||
+            !hasOnlyReportingEffects(checker, reporter.function.declaration, {
+                ownedRejection: true,
+                allowReportingDom: true,
+                isUnobservedWrite: () => false,
+            })
+        )
+            continue;
+        statements[index] = { kind: "expression", value: promise };
+        dropUnreachedFunctions(program, value);
+        return;
+    }
 }
 
 /**
@@ -4587,11 +4836,25 @@ function eraseBrowserHost(
     // closure only an erased expando held, `displayOffsets`, runs never);
     // a closure that captured one (for an erased write) captures it no more.
     const gone = new Set<IrLocal>();
+    const accessors = definesAccessors(program);
     for (let erasing = true; erasing;) {
         erasing = false;
         const reads = localReads(program);
         for (const fn of program.functions)
             rewriteBlocks(fn.body, (statement) => {
+                // A test of instrumentation whose branches the erasures
+                // emptied (`if (globalThis.fetch === wrapped) {}`), where
+                // evaluating it runs no code (a read no getter answers).
+                if (
+                    statement.kind === "if" &&
+                    statement.then.statements.length === 0 &&
+                    (statement.otherwise?.statements.length ?? 0) === 0 &&
+                    isInstrumentation(statement.test) &&
+                    !hasEffects(statement.test, accessors)
+                ) {
+                    erasing = true;
+                    return null;
+                }
                 if (statement.kind !== "declare" || reads.has(statement.local))
                     return undefined;
                 if (canvases.has(statement.local)) {
@@ -4935,7 +5198,18 @@ function deferHostLookups(program: IrProgram, engine: IrLocal): void {
     if (deferred.length > 0) statements.splice(created() + 1, 0, ...deferred);
 }
 
-/** The program's locals holding a canvas, its parameters included. */
+/** Whether a binding of `type` holds a canvas: every present member of it is one (`HTMLCanvasElement | null` of a query). */
+function holdsCanvas(type: ts.Type): boolean {
+    const present = presentMembers(type);
+    return (
+        present.length > 0 &&
+        present.every(
+            (member) => libraryName(member.getSymbol()) === "HTMLCanvasElement",
+        )
+    );
+}
+
+/** The program's locals holding a canvas (`holdsCanvas`), its parameters included. */
 function canvasLocals(program: IrProgram): Set<IrLocal> {
     const canvases = new Set<IrLocal>();
     for (const fn of program.functions)
@@ -4943,8 +5217,7 @@ function canvasLocals(program: IrProgram): Set<IrLocal> {
             ...fn.locals,
             ...fn.parameters.map((parameter) => parameter.local),
         ])
-            if (libraryName(local.type) === "HTMLCanvasElement")
-                canvases.add(local);
+            if (holdsCanvas(local.type)) canvases.add(local);
     return canvases;
 }
 
@@ -4981,6 +5254,11 @@ export function irReactionOrderContext(
     };
 }
 
+/** What the engine stage reads of an IR program's canvases: its primary canvas context, and the checked program declaring its pinned typings. */
+export interface IrPrimaryCanvasContext extends PrimaryCanvasContext {
+    readonly program: ts.Program;
+}
+
 /**
  * What the engine canvas ids read of an IR program (`engineCanvasIds`):
  * its files and their symbols, and its host page.
@@ -4990,8 +5268,9 @@ export function irPrimaryCanvasContext(
     checker: ts.TypeChecker,
     sourceFile: ts.SourceFile,
     hostPage?: HostPage,
-): PrimaryCanvasContext {
+): IrPrimaryCanvasContext {
     return {
+        program,
         checker,
         sourceFile,
         sourceFiles: () => program.getSourceFiles(),
@@ -5013,8 +5292,7 @@ function writesCanvasReady(
     const holders = new Set(canvases);
     for (const fn of program.functions)
         for (const { local } of fn.parameters)
-            if (libraryName(local.type) === "HTMLCanvasElement")
-                holders.add(local);
+            if (holdsCanvas(local.type)) holders.add(local);
     let ready = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
@@ -5119,6 +5397,49 @@ function isGlobalObject(expression: IrExpression): boolean {
         global.kind === "global" &&
         (global.name === "window" || global.name === "globalThis")
     );
+}
+
+/**
+ * A read of a member of the global object no library declares and the
+ * program never writes (`(globalThis as { __DEMO_ENGINE_KB?: number })
+ * .__DEMO_ENGINE_KB`, a value a browser page injects): natively nothing
+ * defines it, so it reads undefined, as the entry compiler reads it. A
+ * program handing the global object to a call may define any member: then
+ * none is folded.
+ */
+function foldUnwrittenGlobalExpandos(program: IrProgram): void {
+    const written = new Set<string>();
+    let handedOn = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "assign" &&
+                expression.target.kind === "property" &&
+                isGlobalObject(expression.target.object)
+            )
+                written.add(expression.target.name);
+            else if (
+                (expression.kind === "call" || expression.kind === "new") &&
+                expression.arguments.some((argument) =>
+                    isGlobalObject(argument.value),
+                )
+            )
+                handedOn = true;
+        });
+    if (handedOn) return;
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) =>
+            expression.kind === "property" &&
+            isGlobalObject(expression.object) &&
+            !written.has(expression.name)
+                ? {
+                      node: expression.node,
+                      type: expression.type,
+                      kind: "constant",
+                      value: undefined,
+                  }
+                : undefined,
+        );
 }
 
 /** The names of the global object's members the program reads (the frontend lowers only expandos). */
@@ -5250,6 +5571,15 @@ function isInstrumentation(expression: IrExpression): boolean {
             case "template":
             case "view":
             case "object":
+                return;
+            // The global object, or a host property browser loading
+            // instrumentation replaces (`fetch`).
+            case "global":
+                if (
+                    !GLOBAL_OBJECT_NAMES.has(part.name) &&
+                    !isInstrumentationHostGlobal(part.name)
+                )
+                    pure = false;
                 return;
             default:
                 pure = false;

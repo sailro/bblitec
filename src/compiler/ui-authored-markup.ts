@@ -2,6 +2,7 @@ import {
     parseHtmlFragment,
     type HtmlFragmentNode,
 } from "../host-page-parser.js";
+import type { Feature } from "./types.js";
 
 /**
  * An author's `aria-*` or `data-*` attribute: metadata without rendering
@@ -243,7 +244,29 @@ export const RETAINED_SVG_TAGS: ReadonlySet<string> = new Set([
     "image",
 ]);
 
-const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+export const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+
+/**
+ * Why `createElementNS(namespace, tag)` refuses; undefined where it
+ * creates a retained SVG element.
+ */
+export function svgCreationRefusal(
+    namespace: string,
+    tag: string,
+): string | undefined {
+    return namespace !== SVG_NAMESPACE
+        ? "Native UI createElementNS supports only the SVG namespace."
+        : RETAINED_SVG_TAGS.has(tag)
+          ? undefined
+          : `Native SVG element '${tag}' is outside the bounded svg/shape/text/image subset.`;
+}
+
+/** The features creating a retained SVG element of `tag` reaches. */
+export function svgCreationFeatures(tag: string): readonly Feature[] {
+    return tag === "image"
+        ? ["ui:inline-svg", "ui:svg-image"]
+        : ["ui:inline-svg"];
+}
 
 /**
  * The document an SVG element's innerHTML parses in: the markup inside an

@@ -15,6 +15,7 @@ import type {
     CompileOptions,
     CompileResult,
     Feature,
+    PageLoaderProgram,
 } from "../compiler/types.js";
 import { deploymentLocation } from "../compiler/deployment.js";
 import { entryOptions } from "../compiler/entry-options.js";
@@ -32,6 +33,7 @@ import {
 } from "../engine-operations.js";
 import { emitProgram, type EngineProgram } from "./emit-cpp.js";
 import {
+    uiElementDelete,
     uiElementRead,
     uiElementWrite,
     type UiElementStore,
@@ -157,9 +159,21 @@ export function lowerIrSource(
             compiler.sourceFile,
             options.hostPage?.hostUi,
             compiler.startupFiles,
+            pageLoaderOf(compiler, options),
         ),
         options,
     );
+}
+
+/** The host page's inline module script, as the program checked it. */
+function pageLoaderOf(
+    compiler: CompilerProgram,
+    options: CompileOptions,
+): PageLoaderProgram | undefined {
+    const specifier = options.hostPage?.loader?.specifier;
+    return compiler.loaderFile && specifier !== undefined
+        ? { sourceFile: compiler.loaderFile, specifier }
+        : undefined;
 }
 
 /** Refuses, at the entry, the options the IR pipeline does not take (`TAKEN_OPTIONS`). */
@@ -218,7 +232,7 @@ function lowerIr(
                 sourceFile,
                 options.hostPage,
             ),
-            deploymentLocation(resolved, "search"),
+            (property) => deploymentLocation(resolved, property),
             irReactionOrderContext(program, checker, sourceFile, resolved),
         ),
     );
@@ -324,6 +338,7 @@ export function compileIrSource(
             compiler.sourceFile,
             options.hostPage?.hostUi,
             compiler.startupFiles,
+            pageLoaderOf(compiler, options),
         );
         return compileLowered(lowerIr(compiler, reached.ir, options));
     });
@@ -380,6 +395,7 @@ function engineOriginated(
         read: (object, name, node) =>
             uiElementRead(object, name, documentEngine, options.realm, node) ??
             engine(() => emission.read(object, name, node)),
+        remove: (object, name) => uiElementDelete(object, name, documentEngine),
         write: (object, name, value, node, operator) =>
             uiElementWrite({
                 object,
@@ -388,7 +404,7 @@ function engineOriginated(
                 styleSheet: styleSheetOf(options.storeSpellings.get(node)),
                 auditedStyle:
                     options.storeSpellings.get(node)?.kind === "audited-style",
-                markup: markupOf(options.storeSpellings.get(node)),
+                lowered: loweredOf(options.storeSpellings.get(node)),
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
@@ -442,11 +458,11 @@ function styleSheetOf(
     return spelling?.kind === "style-sheet" ? spelling.statements : undefined;
 }
 
-/** The markups of an `innerHTML` store and their RML, where the reach lowered them. */
-function markupOf(
+/** The strings a store may store and their lowerings, where the reach lowered them. */
+function loweredOf(
     spelling: StoreSpelling | undefined,
-): UiElementStore["markup"] {
-    return spelling?.kind === "inner-markup"
+): UiElementStore["lowered"] {
+    return spelling?.kind === "lowered-alternatives"
         ? spelling.alternatives
         : undefined;
 }

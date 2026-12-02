@@ -12,7 +12,8 @@
  */
 import ts from "typescript";
 import { presentMembers, undefinedOnly } from "../compiler/type-facts.js";
-import { TYPED_ARRAY_ELEMENTS } from "../engine-operations.js";
+import { engineOperation, TYPED_ARRAY_ELEMENTS } from "../engine-operations.js";
+import { libraryName } from "../compiler/symbols.js";
 import {
     canvasSizeAxis,
     canvasSizeCpp,
@@ -70,6 +71,7 @@ import {
     callbackFunction,
     engineCallName,
     generationValue,
+    possibleValues,
     UNKNOWN_AT_GENERATION,
     isDecodedDocument,
     isFrameYieldStatement,
@@ -885,6 +887,21 @@ class ProgramEmitter {
     }
 
     /**
+     * A realm program's engine where its animation frames are requested:
+     * null while the stored engine does not exist yet (or no longer does),
+     * where a frame is the window's (`bbl::ir::request_animation_frame`).
+     */
+    private realmFrameEngine(
+        engine: IrLocal,
+        scope: Scope | undefined,
+        node: ts.Node,
+    ): string {
+        return scope?.function.locals.includes(engine)
+            ? `&${this.hostEngineReference(engine, scope, node)}`
+            : `(${storedEngine}.weak_key().expired() ? nullptr : &*${storedEngine})`;
+    }
+
+    /**
      * The engine a host operation runs on (its document, its timers), which
      * the function creating it holds only once its createEngine runs.
      */
@@ -915,9 +932,10 @@ class ProgramEmitter {
         const owner = unview(expression.object);
         if (owner.kind !== "local" || !facts) return undefined;
         const property = canvasSizeAxis(expression.name);
-        // A realm's canvas is a retained UI canvas, which owns its backing
-        // extent; its client box is the engine surface's.
-        if (facts.realmCanvases.has(owner.local)) {
+        // A realm's or a presentation host's canvas is a retained UI canvas,
+        // which owns its backing extent; its client box is the engine
+        // surface's.
+        if (facts.documentCanvases.has(owner.local)) {
             if (!property?.client || !facts.engineLocal) return undefined;
             return {
                 cpp: canvasSizeCpp(
@@ -4316,6 +4334,22 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): Spelled {
+        // A DOM element's dataset entry: its attribute removed.
+        if (
+            target.kind === "property" &&
+            this.engineProgram &&
+            this.engineTypeOf(target.object, true)
+        ) {
+            const removal = this.engine(node, scope).remove?.(
+                this.propertyObjectOperand(target.object, scope),
+                target.name,
+            );
+            if (removal)
+                return {
+                    cpp: this.immediate("bool", `${removal} return true;`),
+                    held: "boolean",
+                };
+        }
         this.dynamicReceiver(target.object, "A delete", node);
         const object = this.operand(target.object, scope);
         const boxed: Operand = {
@@ -4786,7 +4820,8 @@ class ProgramEmitter {
                 if (timer) return timer;
                 return this.intrinsicCall(
                     callee.name,
-                    callee.receiver && this.operand(callee.receiver, scope),
+                    callee.receiver &&
+                        this.receiverOperand(callee.receiver, scope),
                     expression.arguments,
                     scope,
                     node,
@@ -5474,7 +5509,7 @@ class ProgramEmitter {
                     const number = spelling.number(id!);
                     return {
                         cpp: this.engineProgram?.facts.realm
-                            ? `[&](auto& engine, double id) { if (engine.stopped) bbl::ir::cancel_animation_frame(bbl::ir::Value(id)); else ${engineCancelAnimationFrameCpp("engine", "id")}; }(${engine}, ${number})`
+                            ? `[&](bbl::Engine* engine, double id) { if (!engine || engine->stopped) bbl::ir::cancel_animation_frame(bbl::ir::Value(id)); else ${engineCancelAnimationFrameCpp("(*engine)", "id")}; }(${this.realmFrameEngine(engineLocal, scope, node)}, ${number})`
                             : engineCancelAnimationFrameCpp(engine, number),
                         held: "void",
                     };
@@ -5501,7 +5536,7 @@ class ProgramEmitter {
                     const value = spelling.convert(callback!, "value");
                     return {
                         cpp: this.engineProgram?.facts.realm
-                            ? `[&](auto& engine, bbl::ir::Value callback) { return engine.stopped ? bbl::ir::request_animation_frame(callback) : static_cast<double>(${engineAnimationFrameCpp("engine", "bbl::ir::frame_callback(callback)")}); }(${engine}, ${value})`
+                            ? `[&](bbl::Engine* engine, bbl::ir::Value callback) { return !engine || engine->stopped ? bbl::ir::request_animation_frame(callback) : static_cast<double>(${engineAnimationFrameCpp("(*engine)", "bbl::ir::frame_callback(callback)")}); }(${this.realmFrameEngine(engineLocal, scope, node)}, ${value})`
                             : `static_cast<double>(${engineAnimationFrameCpp(engine, `bbl::ir::frame_callback(${value})`)})`,
                         held: "number",
                     };
@@ -5558,6 +5593,25 @@ class ProgramEmitter {
                 };
             },
         );
+    }
+
+    /**
+     * A method call's receiver. A promise a call the native runtime
+     * completes at once returns (`loadGltf(url).then(...)`) is held as its
+     * result: the promise is the one resolved with it.
+     */
+    private receiverOperand(receiver: IrExpression, scope: Scope): Operand {
+        const operand = this.operand(receiver, scope);
+        const name = engineCallName(unview(receiver));
+        return name !== undefined &&
+            engineOperation(name)?.synchronous &&
+            libraryName(receiver.type) === "Promise"
+            ? {
+                  ...operand,
+                  cpp: `bbl::ir::promise_resolve(${this.boxed(operand, receiver.node)})`,
+                  held: "value",
+              }
+            : operand;
     }
 
     /** A library operation, spelled by `speller` (its row of `IR_INTRINSICS`). */
@@ -5624,6 +5678,9 @@ class ProgramEmitter {
                     ? { functionParameters: called.parameters.length }
                     : {}),
                 ...(eventUse ? { eventUse } : {}),
+                ...(argument
+                    ? { possible: () => possibleValues(argument.value) }
+                    : {}),
             };
         };
         return this.sequenced(

@@ -57,9 +57,12 @@ import {
     uiQueryElementCpp,
     uiQueryElementsCpp,
     uiRemoveChildCpp,
+    uiRemoveAttributeCpp,
+    uiReplaceChildrenCpp,
     uiRemoveCpp,
     uiSetAttributeCpp,
 } from "./ui-operations.js";
+import { canvas2DCallCpp, canvas2DMethod } from "./canvas-2d.js";
 import {
     computedStyleElement,
     documentEngine,
@@ -81,7 +84,10 @@ import { compileFullscreenCall } from "./fullscreen.js";
 import { compileCanvasCaptureStream } from "./media-streams.js";
 import { timerCancellation } from "./workers.js";
 import { isDocumentReceiver } from "./dom-targets.js";
-import { RETAINED_SVG_TAGS } from "./ui-authored-markup.js";
+import {
+    svgCreationFeatures,
+    svgCreationRefusal,
+} from "./ui-authored-markup.js";
 import {
     isPinnedType,
     platformHandleKind,
@@ -1695,24 +1701,16 @@ export class PlatformCalls {
             );
             const svg = callee.name === "createElementNS";
             this.context.expectArgumentCount(call, svg ? 2 : 1, svg ? 2 : 1);
-            if (
-                svg &&
-                this.context.compileStringLiteral(argumentAt(call, 0)) !==
-                    "http://www.w3.org/2000/svg"
-            )
-                this.context.fail(
-                    call,
-                    "Native UI createElementNS supports only the SVG namespace.",
-                );
+            const namespace = svg
+                ? this.context.compileStringLiteral(argumentAt(call, 0))
+                : undefined;
             const tag = this.context.compileStringLiteral(
                 argumentAt(call, svg ? 1 : 0),
             );
             const normalizedTag = svg ? tag : tag.toLowerCase();
-            if (svg && !RETAINED_SVG_TAGS.has(tag))
-                this.context.fail(
-                    call,
-                    `Native SVG element '${tag}' is outside the bounded svg/shape/text/image subset.`,
-                );
+            const svgRefusal =
+                namespace !== undefined && svgCreationRefusal(namespace, tag);
+            if (svgRefusal) this.context.fail(call, svgRefusal);
             const tagRefusal = uiElementTagRefusal(tag, "Native UI element");
             if (tagRefusal) this.context.fail(argumentAt(call, 0), tagRefusal);
             if (!svg && normalizedTag === "video")
@@ -1720,9 +1718,9 @@ export class PlatformCalls {
             if (!svg && normalizedTag === "caption")
                 this.context.fail(call, CAPTION_ELEMENT_REFUSAL);
             this.context.reachFeature("ui:rml", call);
-            if (svg) this.context.reachFeature("ui:inline-svg", call);
-            if (svg && tag === "image")
-                this.context.reachFeature("ui:svg-image", call);
+            if (svg)
+                for (const feature of svgCreationFeatures(tag))
+                    this.context.reachFeature(feature, call);
             const uiStaticId = this.ui.createUiStaticElement(normalizedTag);
             this.ui.uiStaticIdsByCreation.set(call, uiStaticId);
             return {
@@ -1823,71 +1821,33 @@ export class PlatformCalls {
             const engine = this.context.requireEngine(element, call);
             const number = (index: number): string =>
                 this.context.compileNumber(argumentAt(call, index), "double");
-            const invocation = (
-                name: string,
-                minimum: number,
-                maximum = minimum,
-            ): Value => {
-                this.context.expectArgumentCount(call, minimum, maximum);
+            const plain = canvas2DMethod(callee.name, call.arguments.length);
+            if (plain) {
+                this.context.expectArgumentCount(
+                    call,
+                    plain.required,
+                    plain.parameters.length,
+                );
                 return {
                     kind: "void",
-                    cpp:
-                        `bbl::ui_canvas_${name}(${engine}, ${element.cpp}` +
-                        `${call.arguments.length > 0 ? ", " : ""}` +
-                        `${call.arguments.map((_argument, index) => number(index)).join(", ")})`,
+                    cpp: canvas2DCallCpp(
+                        engine,
+                        element.cpp,
+                        plain,
+                        call.arguments.map((argument, index) =>
+                            plain.parameters[index] === "boolean"
+                                ? this.context.compileBoolean(argument)
+                                : plain.parameters[index] === "string"
+                                  ? this.ui.uiStringCpp(
+                                        argument,
+                                        `Canvas2D ${callee.name}`,
+                                    )
+                                  : number(index),
+                        ),
+                    ),
                 };
-            };
+            }
             switch (callee.name) {
-                case "scale":
-                    return invocation("scale", 2);
-                case "save":
-                case "restore":
-                    return invocation(callee.name, 0);
-                case "translate":
-                    return invocation("translate", 2);
-                case "rotate":
-                    return invocation("rotate", 1);
-                case "transform":
-                    return invocation("transform", 6);
-                case "resetTransform":
-                    return invocation("reset_transform", 0);
-                case "setTransform":
-                    // The DOMMatrix2DInit form is not lowered.
-                    return call.arguments.length === 0
-                        ? invocation("reset_transform", 0)
-                        : invocation("set_transform", 6);
-                case "clearRect":
-                    return invocation("clear_rect", 4);
-                case "fillRect":
-                    return invocation("fill_rect", 4);
-                case "strokeRect":
-                    return invocation("stroke_rect", 4);
-                case "beginPath":
-                    return invocation("begin_path", 0);
-                case "moveTo":
-                    return invocation("move_to", 2);
-                case "lineTo":
-                    return invocation("line_to", 2);
-                case "closePath":
-                    return invocation("close_path", 0);
-                case "arcTo":
-                    return invocation("arc_to", 5);
-                case "arc":
-                    this.context.expectArgumentCount(call, 5, 6);
-                    return {
-                        kind: "void",
-                        cpp:
-                            `bbl::ui_canvas_arc(${engine}, ${element.cpp}, ` +
-                            `${call.arguments
-                                .slice(0, 5)
-                                .map((_argument, index) => number(index))
-                                .join(", ")}, ` +
-                            `${call.arguments[5] ? this.context.compileBoolean(call.arguments[5]) : "false"})`,
-                    };
-                case "fill":
-                    return invocation("fill", 0);
-                case "stroke":
-                    return invocation("stroke", 0);
                 case "getImageData": {
                     this.context.expectArgumentCount(call, 4, 4);
                     const producer = canvasReadbackProducer(this.context, call);
@@ -2011,15 +1971,6 @@ export class PlatformCalls {
                                 .join(", ")})`,
                     };
                 }
-                case "fillText":
-                    this.context.expectArgumentCount(call, 3, 3);
-                    return {
-                        kind: "void",
-                        cpp:
-                            `bbl::ui_canvas_fill_text(${engine}, ${element.cpp}, ` +
-                            `${this.ui.uiStringCpp(argumentAt(call, 0), "Canvas2D fillText")}, ` +
-                            `${number(1)}, ${number(2)})`,
-                    };
             }
         }
         const captured =
@@ -2401,7 +2352,11 @@ export class PlatformCalls {
                 );
             return {
                 kind: "void",
-                cpp: `bbl::ui_remove_attribute(${engine}, ${element.cpp}, ${this.context.cppString(sourceName)})`,
+                cpp: uiRemoveAttributeCpp(
+                    engine,
+                    element.cpp,
+                    this.context.cppString(sourceName),
+                ),
             };
         }
         if (element && callee.name === "setAttribute") {
@@ -2755,9 +2710,7 @@ export class PlatformCalls {
             const operations: string[] = [];
             if (replace) {
                 this.ui.recordUiStaticReplaceChildren(receiver);
-                operations.push(
-                    `bbl::ui_replace_children(${engine}, ${receiver.cpp})`,
-                );
+                operations.push(uiReplaceChildrenCpp(engine, receiver.cpp));
             }
             for (const value of children) {
                 if (!("spread" in value)) {
@@ -2792,7 +2745,7 @@ export class PlatformCalls {
             this.ui.recordUiStaticReplaceChildren(element);
             return {
                 kind: "void",
-                cpp: `bbl::ui_replace_children(${engine}, ${element.cpp})`,
+                cpp: uiReplaceChildrenCpp(engine, element.cpp),
             };
         }
         if (element && callee.name === "removeChild") {

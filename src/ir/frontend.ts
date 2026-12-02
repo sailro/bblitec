@@ -1,5 +1,11 @@
 import ts from "typescript";
-import type { NativeHostUi } from "../compiler/types.js";
+import type { NativeHostUi, PageLoaderProgram } from "../compiler/types.js";
+import {
+    PAGE_ENTRY_IMPORT_MISPLACED,
+    PAGE_ENTRY_IMPORT_UNREACHED,
+    pageEntryImportMisplaced,
+    pageLoaderEntryImport,
+} from "../compiler/page-loader.js";
 import {
     someAnalysisNode,
     sourceFileNodes,
@@ -34,6 +40,7 @@ import {
     physicsEngineModulePackage,
     declarationInDefaultLibrary,
     declaredInDefaultLibrary,
+    GLOBAL_OBJECT_NAMES,
     declaredSymbol,
     libraryGlobal,
     libraryStaticMember,
@@ -121,7 +128,8 @@ import type {
  * order, its top level lowered into the entry function ahead of the
  * entry's own statements. Their top-level bindings are the entry
  * function's locals. A host page's markup (`hostUi`) is what its
- * browser-only helpers may write the canvas of.
+ * browser-only helpers may write the canvas of. Its inline module script
+ * (`loader`) runs first, up to its entry import (`IrProgram.loader`).
  */
 export function lowerProgram(
     program: ts.Program,
@@ -129,8 +137,9 @@ export function lowerProgram(
     entry: ts.SourceFile,
     hostUi?: NativeHostUi,
     startup: readonly ts.SourceFile[] = [],
+    loader?: PageLoaderProgram,
 ): IrProgram {
-    return new Frontend(program, checker, hostUi).lower(entry, startup);
+    return new Frontend(program, checker, hostUi).lower(entry, startup, loader);
 }
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
@@ -290,6 +299,7 @@ class Frontend {
     public lower(
         entry: ts.SourceFile,
         startupFiles: readonly ts.SourceFile[],
+        loader?: PageLoaderProgram,
     ): IrProgram {
         const modules = this.moduleOrder(entry);
         this.browserHelpers = new BrowserHelperErasure(
@@ -307,8 +317,13 @@ class Frontend {
             }),
             undefined,
         );
+        let loaded: IrProgram["loader"];
         this.within(state, entry, () => {
             const out = state.ir.body.statements;
+            if (loader) {
+                loaded = this.loaderScript(loader);
+                out.push({ kind: "block", body: loaded.body });
+            }
             for (const file of modules) this.hoistVars(file.statements, out);
             for (const file of modules)
                 this.hoistFunctions(file.statements, out);
@@ -339,7 +354,42 @@ class Frontend {
             classes: this.classes,
             layouts: this.layouts,
             erasedBrowser: this.browserHelpers.erased,
+            ...(loaded ? { loader: loaded } : {}),
         };
+    }
+
+    /** The entry import of the page's inline module script, which lowers to its marker (`IrProgram.loader`). */
+    private loaderImport: ts.ExpressionStatement | undefined;
+
+    /**
+     * The page's inline module script (`PageLoader`): its top level, the
+     * entry import last, as the entry compiler requires.
+     */
+    private loaderScript(
+        loader: PageLoaderProgram,
+    ): NonNullable<IrProgram["loader"]> {
+        const entryImport = pageLoaderEntryImport(loader);
+        if (!entryImport)
+            throw new IrRefusal(
+                loader.sourceFile,
+                "a page's inline module script without its entry import",
+                PAGE_ENTRY_IMPORT_UNREACHED,
+            );
+        const misplaced = pageEntryImportMisplaced(entryImport);
+        if (misplaced)
+            throw new IrRefusal(
+                misplaced,
+                "a statement after a page's entry import",
+                PAGE_ENTRY_IMPORT_MISPLACED,
+            );
+        this.loaderImport = entryImport;
+        const body: IrBlock = { statements: [] };
+        const statements = loader.sourceFile.statements;
+        this.hoistVars(statements, body.statements);
+        this.hoistFunctions(statements, body.statements);
+        for (const statement of statements)
+            this.statement(statement, body.statements);
+        return { body, entryImport };
     }
 
     /**
@@ -862,6 +912,13 @@ class Frontend {
         out: IrStatement[],
         label?: string,
     ): void {
+        if (statement === this.loaderImport) {
+            out.push({
+                kind: "expression",
+                value: this.constant(statement, undefined),
+            });
+            return;
+        }
         const kept = out.length;
         refusalUnit(
             statement,
@@ -2811,7 +2868,17 @@ class Frontend {
         const number = numberConstant(node, globals);
         if (number !== undefined) return this.constant(node, number);
         const library = libraryStaticMember(this.checker, node);
-        if (library)
+        // A member of the global object no library declares (one a type of
+        // the program names, a value a browser page injects) is the global
+        // object's own property.
+        const expando =
+            library &&
+            GLOBAL_OBJECT_NAMES.has(library.owner) &&
+            ts.isPropertyAccessExpression(node) &&
+            !declaredInDefaultLibrary(
+                accessedPropertySymbol(this.checker, node),
+            );
+        if (library && !expando)
             return this.at(node, {
                 kind: "global",
                 // A member of the global object is the global it names.

@@ -38,6 +38,17 @@ export interface IrProgram {
      * adaptations count as the entry compiler's do.
      */
     readonly erasedBrowser: readonly ts.Node[];
+    /**
+     * The host page's inline module script (`PageLoader`), which runs
+     * first: its top level, the entry's first statement, as a block whose
+     * entry import is an expression statement of `undefined` at
+     * `entryImport`. The engine stage settles the script's conditions and
+     * removes it, where generation reaches it unconditionally.
+     */
+    readonly loader?: {
+        readonly body: IrBlock;
+        readonly entryImport: ts.Node;
+    };
 }
 
 /**
