@@ -1663,6 +1663,10 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
         // The Compression Streams' zlib transforms.
         ["CompressionStream", ["platform:compression"]],
         ["DecompressionStream", ["platform:compression"]],
+        // A Blob and its object URLs, the entry compiler's file bridge.
+        ["Blob", ["browser:file"]],
+        ["URL.createObjectURL", ["browser:file"]],
+        ["URL.revokeObjectURL", ["browser:file"]],
     ]);
 
 /** Promises, timers and the realm's end. */
@@ -2293,6 +2297,46 @@ export const IR_WEB_STREAM_CLASSES: readonly string[] = [
     "Response",
     "Body",
 ];
+
+/** Object URLs (`ir_web_files.hpp`, browser:file), in a window application. */
+export const IR_WEB_FILE_CLASSES: readonly string[] = [
+    "URL.createObjectURL",
+    "URL.revokeObjectURL",
+];
+
+/** `URL.createObjectURL(blob)` and `URL.revokeObjectURL(url)` (`ir_web_files.hpp`). */
+function objectUrlRows(): [string, Speller][] {
+    const inRealm = (name: string, spelling: IntrinsicSpelling): void => {
+        if (!spelling.realm())
+            spelling.refuse(
+                `${name} outside an application realm is not spelled yet.`,
+            );
+    };
+    return [
+        [
+            "URL.createObjectURL",
+            (call, spelling) => {
+                inRealm("URL.createObjectURL", spelling);
+                const [blob] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::ir::create_object_url(${spelling.convert(blob!, "value")})`,
+                    held: "string",
+                };
+            },
+        ],
+        [
+            "URL.revokeObjectURL",
+            (call, spelling) => {
+                inRealm("URL.revokeObjectURL", spelling);
+                const [url] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::ir::revoke_object_url(${spelling.convert(url!, "value")})`,
+                    held: "void",
+                };
+            },
+        ],
+    ];
+}
 
 /** The Compression Streams (`ir_web_compression.hpp`, platform:compression). */
 export const IR_WEB_COMPRESSION_CLASSES: readonly string[] = [
@@ -2998,6 +3042,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...typedArrayRows(),
     ...webDataRows(),
     ...webStreamRows(),
+    ...objectUrlRows(),
     [
         "ArrayBuffer",
         (call, spelling) => {

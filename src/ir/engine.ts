@@ -222,6 +222,7 @@ export function engineStage(
     if (location) foldLocation(program, location);
     if (program.loader) settleLoader(program, program.loader);
     dropUncalledDeclarations(program);
+    hoistConditionalAwaits(program);
     // A page running startup scripts is a window application, as the entry
     // compiler compiles it (`ApplicationRealmRequired`): its scripts and
     // its entry share the window realm's loop, where its awaits wait.
@@ -375,6 +376,119 @@ export function engineStage(
                 ? withPassedParameters(program, canvases)
                 : new Set(),
     };
+}
+
+/**
+ * A call statement awaiting in a conditional argument (`members.set(name,
+ * stored ? bytes : await inflate(bytes))`), every operand before it a
+ * constant or a local nothing reassigns: the conditional is a local's, set
+ * by an `if` before the call, so each await is a statement's (emission
+ * spells an operand sequence as a lambda, where a coroutine cannot
+ * suspend). Reading those earlier operands first is unobservable.
+ */
+function hoistConditionalAwaits(program: IrProgram): void {
+    let next = freshLocalId(program);
+    const awaits = (value: IrExpression): boolean => {
+        let found = false;
+        walker((each) => {
+            if (each.kind === "await") found = true;
+        }).expression(value);
+        return found;
+    };
+    const steady = (value: IrExpression | undefined): boolean => {
+        if (!value) return true;
+        const read = unview(value);
+        return (
+            read.kind === "constant" ||
+            (read.kind === "local" && !read.local.reassigned)
+        );
+    };
+    for (const fn of program.functions) {
+        if (!fn.async) continue;
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "expression") return undefined;
+            const call = unview(statement.value);
+            if (
+                call.kind !== "call" ||
+                (call.callee.kind !== "function" &&
+                    call.callee.kind !== "method" &&
+                    call.callee.kind !== "intrinsic") ||
+                !steady(call.callee.receiver)
+            )
+                return undefined;
+            const index = call.arguments.findIndex((each) => {
+                const value = unview(each.value);
+                return (
+                    !each.spread &&
+                    value.kind === "conditional" &&
+                    (awaits(value.then) || awaits(value.otherwise))
+                );
+            });
+            const argument = call.arguments[index];
+            const conditional = argument && unview(argument.value);
+            if (
+                !argument ||
+                conditional?.kind !== "conditional" ||
+                call.arguments
+                    .slice(0, index)
+                    .some((each) => each.spread || !steady(each.value))
+            )
+                return undefined;
+            const local: IrLocal = {
+                id: next++,
+                name: "awaited",
+                type: argument.value.type,
+                declaration: argument.value.node,
+                function: fn,
+                captured: false,
+                reassigned: true,
+            };
+            fn.locals.push(local);
+            const store = (value: IrExpression): IrStatement => ({
+                kind: "expression",
+                value: {
+                    node: value.node,
+                    type: value.type,
+                    kind: "assign",
+                    target: { kind: "local", local },
+                    value,
+                },
+            });
+            const read: IrExpression = {
+                node: argument.value.node,
+                type: argument.value.type,
+                kind: "local",
+                local,
+            };
+            return {
+                kind: "block",
+                body: {
+                    statements: [
+                        { kind: "declare", local },
+                        {
+                            kind: "if",
+                            test: conditional.test,
+                            then: { statements: [store(conditional.then)] },
+                            otherwise: {
+                                statements: [store(conditional.otherwise)],
+                            },
+                        },
+                        {
+                            kind: "expression",
+                            value: {
+                                ...call,
+                                arguments: call.arguments.map((each, at) =>
+                                    at === index
+                                        ? { ...each, value: read }
+                                        : each,
+                                ),
+                            },
+                        },
+                    ],
+                },
+            };
+        });
+    }
 }
 
 /** A local id no function of the program uses yet. */
@@ -1058,6 +1172,17 @@ function recordLocalInitializers(program: IrProgram): void {
                         else
                             for (const field of object.layout.fields)
                                 writtenFields.add(field.name);
+                    }
+                // A spread reads each own property of the object it copies,
+                // as a property read does, leaving it as it is.
+                if (expression.kind === "object-members")
+                    for (const member of expression.members) {
+                        const source =
+                            member.kind === "spread"
+                                ? unview(member.value)
+                                : undefined;
+                        if (source?.kind === "local")
+                            count(literalReads, source.local);
                     }
                 if (expression.kind === "property") {
                     count(fieldReads, expression.name);

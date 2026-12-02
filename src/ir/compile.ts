@@ -97,7 +97,7 @@ export interface IrCompilation {
     /** The calls whose whole spelling the engine reach prepared. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /** The engine objects prepared calls of rows naming no result return (`EngineReach.heldResults`). */
-    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind>;
+    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind | "value">;
     /** The meshes constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;

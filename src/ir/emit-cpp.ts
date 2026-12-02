@@ -39,6 +39,7 @@ import {
     IR_INTRINSICS,
     IR_WEB_COMPRESSION_CLASSES,
     IR_WEB_DATA_CLASSES,
+    IR_WEB_FILE_CLASSES,
     IR_WEB_STREAM_CLASSES,
     servedEventMethodCalls,
     regexpLiteralCpp,
@@ -494,11 +495,24 @@ const relationalHelpers: ReadonlyMap<IrBinaryOperator, string> = new Map([
     [">=", "greater_equal"],
 ]);
 
-/** Each web platform header and the classes whose rows need it. */
+/**
+ * Whether a spread may set `name`: the record generation knows it is has
+ * it, or generation does not know it.
+ */
+function generationValueHas(value: IrExpression, name: string): boolean {
+    const known = generationValue(value);
+    return (
+        known === UNKNOWN_AT_GENERATION ||
+        (typeof known === "object" && known !== null && name in known)
+    );
+}
+
+/** Each web platform header and the classes (or the operations) whose rows need it. */
 const WEB_HEADERS: readonly (readonly [string, readonly string[]])[] = [
     ["ir_web.hpp", IR_WEB_DATA_CLASSES],
     ["ir_web_streams.hpp", IR_WEB_STREAM_CLASSES],
     ["ir_web_compression.hpp", IR_WEB_COMPRESSION_CLASSES],
+    ["ir_web_files.hpp", IR_WEB_FILE_CLASSES],
 ];
 
 /** The web platform headers a program's rows reach (`WEB_HEADERS`). */
@@ -509,9 +523,10 @@ function webHeaders(program: IrProgram): string[] {
             if (
                 expression.kind === "call" &&
                 expression.callee.kind === "intrinsic"
-            )
+            ) {
+                names.add(expression.callee.name);
                 names.add(expression.callee.name.split(".")[0]!);
-            else if (expression.kind === "new-intrinsic")
+            } else if (expression.kind === "new-intrinsic")
                 names.add(expression.name);
         });
     return WEB_HEADERS.filter(([, classes]) =>
@@ -1084,6 +1099,51 @@ class ProgramEmitter {
                 },
             };
         }
+        // An object literal with spreads (`{ srgb, ...REPEAT }`): a field
+        // the members after it leave as it is, read alone where those run
+        // no code (an options bag reads the others at generation).
+        if (
+            object.kind === "object-members" &&
+            object.members[0]?.kind !== "spread" &&
+            object.members.every(
+                (member) => member.kind === "field" || member.kind === "spread",
+            )
+        )
+            return {
+                get cpp() {
+                    return spell();
+                },
+                expression,
+                boxed,
+                field: (name: string) => {
+                    let index = -1;
+                    for (const [at, member] of object.members.entries())
+                        if (
+                            member.kind === "field" &&
+                            object.layout.fields[member.field]!.name === name
+                        )
+                            index = at;
+                    const member = object.members[index];
+                    const later = object.members.slice(index + 1);
+                    return member?.kind === "field" &&
+                        later.every(
+                            (each) =>
+                                each.kind === "spread" &&
+                                !hasEffects(
+                                    each.value,
+                                    this.accessorsDefined,
+                                ) &&
+                                !generationValueHas(each.value, name),
+                        )
+                        ? this.engineOperand(
+                              member.value,
+                              scope,
+                              bindings,
+                              bindEffects,
+                          )
+                        : undefined;
+                },
+            };
         const copied = copiedObjectFields(object);
         if (copied)
             return {

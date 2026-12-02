@@ -457,8 +457,12 @@ export interface EngineEmissionOptions {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared, by call. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
-    /** The engine objects prepared calls of rows naming no result return (`EngineReach.heldResults`). */
-    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind>;
+    /**
+     * What prepared calls return where their row does not say it
+     * (`EngineReach.heldResults`): an engine object, or a JavaScript value
+     * (a run-time load's promise).
+     */
+    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind | "value">;
     /** The meshes the engine reach constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** What the engine reach recorded for a store, by its node (`EngineReach.storeSpellings`). */
@@ -569,7 +573,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                       )
                     : cpp;
             const held = options.heldResults.get(expression);
-            const result = held ? { handle: held } : engineCallResult(operation);
+            const result =
+                held === "value"
+                    ? { value: true as const }
+                    : held
+                      ? { handle: held }
+                      : engineCallResult(operation);
             const preparedCall =
                 options.preparedCalls.get(expression) ??
                 operation.spellOperands;

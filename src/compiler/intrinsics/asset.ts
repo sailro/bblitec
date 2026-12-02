@@ -132,6 +132,8 @@ export function defaultTexture2DLoadSettings(): Texture2DLoadSettings {
 export function texture2DLoadSpelling(
     pathCpp: string,
     settings: Texture2DLoadSettings,
+    /** The `srgb` option the run decides, as a `bool`; `settings.srgb` otherwise. */
+    srgbCpp?: string,
 ): string {
     const sampler = loadTexture2DSamplerCpp({
         minFilter: settings.minFilter,
@@ -142,7 +144,7 @@ export function texture2DLoadSpelling(
     });
     return (
         `${pathCpp}, ${sampler}, ${settings.invertY ? "true" : "false"}, ` +
-        `${settings.srgb ? "true" : "false"}, ` +
+        `${srgbCpp ?? (settings.srgb ? "true" : "false")}, ` +
         `${settings.premultiplyAlpha ? "true" : "false"}`
     );
 }
