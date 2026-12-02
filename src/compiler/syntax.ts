@@ -511,6 +511,38 @@ export function localCallback(
         : undefined;
 }
 
+/** The array methods whose call over a static list unrolls per element, its callback inlined for each. */
+export type StaticIterationMethod = "map" | "some" | "forEach";
+
+/**
+ * A call of `method` over a static list, which the lowering unrolls per
+ * element: the method and its callback (unwrapped), with the function it
+ * inlines (`localCallback`) where it is one; a refusal where the call passes
+ * other than exactly one callback; undefined for another method.
+ */
+export function staticIterationCall(
+    call: ts.CallExpression,
+    method: string,
+    unwrap: (expression: ts.Expression) => ts.Expression = unwrapExpression,
+):
+    | {
+          readonly method: StaticIterationMethod;
+          readonly callback: ts.Expression;
+          readonly local: LocalCallback | undefined;
+      }
+    | { readonly refusal: string }
+    | undefined {
+    if (method !== "map" && method !== "some" && method !== "forEach")
+        return undefined;
+    const [argument] = call.arguments;
+    if (call.arguments.length !== 1 || !argument)
+        return {
+            refusal: `Compile-time Array.${method} requires exactly one callback and no thisArg.`,
+        };
+    const callback = unwrap(argument);
+    return { method, callback, local: localCallback(callback) };
+}
+
 /** The node that consumes an expression, past the wrappers around it. */
 export function wrappedParent(expression: ts.Expression): ts.Node {
     return outermostWrapper(expression).parent;

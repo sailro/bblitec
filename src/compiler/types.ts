@@ -1982,6 +1982,8 @@ export type ValueKind =
     | "scene"
     | "surface"
     | "frame-graph-context"
+    /** A frame-graph context its engine holds, as the IR holds one (`resourceValues`); the entry compiler makes none. */
+    | "frame-graph-context-handle"
     /** `getFrameGraph(scene)`: the scene's live task list, held by its scene. */
     | "frame-graph"
     | "sprite-atlas"

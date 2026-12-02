@@ -79,11 +79,14 @@ import {
     UNKNOWN_AT_GENERATION,
     isDecodedDocument,
     isFrameYieldStatement,
+    conditionalOptionLiteral,
     copiedObjectFields,
     objectFields,
     unview,
     type EngineFacts,
+    type OptionLiteral,
 } from "./engine.js";
+import { CONDITIONAL_OPTIONS } from "../conditional-options.js";
 import { answersSceneNodeIn, childPush } from "./scene-node-reads.js";
 import {
     CANCELS,
@@ -1082,6 +1085,54 @@ class ProgramEmitter {
                         ),
                     ),
             };
+        // An options literal's conditional spread: its test and its arms.
+        const conditional = conditionalOptionLiteral(object);
+        if (conditional) {
+            const arm = (literal: OptionLiteral): EngineOperand =>
+                "fields" in literal
+                    ? {
+                          get cpp(): string {
+                              return refuse(
+                                  expression.node,
+                                  CONDITIONAL_OPTIONS.plainValues,
+                              );
+                          },
+                          expression,
+                          record: {
+                              names: [...literal.fields.keys()],
+                              field: (name: string) => {
+                                  const value = literal.fields.get(name);
+                                  return (
+                                      value &&
+                                      this.engineOperand(
+                                          value,
+                                          scope,
+                                          bindings,
+                                          bindEffects,
+                                      )
+                                  );
+                              },
+                          },
+                      }
+                    : {
+                          get cpp(): string {
+                              return refuse(
+                                  expression.node,
+                                  CONDITIONAL_OPTIONS.plainValues,
+                              );
+                          },
+                          expression,
+                          arms: {
+                              condition: this.engineOperand(
+                                  literal.condition,
+                                  scope,
+                              ),
+                              then: arm(literal.then),
+                              otherwise: arm(literal.otherwise),
+                          },
+                      };
+            return arm(conditional);
+        }
         const fields = objectFields(object);
         if (fields) {
             return {
@@ -1229,7 +1280,7 @@ class ProgramEmitter {
             return read.kind === "property" && this.engineTypeOf(read.object)
                 ? this.engine(expression.node, scope).taskTexture(
                       this.engineOperand(read.object, scope),
-                      read.node,
+                      read,
                   )
                 : undefined;
         };
@@ -1308,6 +1359,13 @@ class ProgramEmitter {
                         : undefined;
                 },
                 renderTexture,
+                owner: () => {
+                    const read = unview(expression);
+                    return read.kind === "property" &&
+                        this.engineTypeOf(read.object)
+                        ? this.engineOperand(read.object, scope)
+                        : undefined;
+                },
                 boxed: () => this.boxed(spelledValue(), expression.node),
                 numberList: (count) =>
                     `bbl::ir::tuple_numbers(${this.boxed(spelledValue(), expression.node)}, ${count})`,
@@ -1768,7 +1826,7 @@ class ProgramEmitter {
             object,
             value.target.name,
             this.engineOperand(value.value, scope),
-            value.node,
+            value,
             value.operator,
         );
     }
@@ -1808,7 +1866,7 @@ class ProgramEmitter {
             this.propertyObjectOperand(target.object, scope),
             target.name,
             { ...value, cpp: stored },
-            node,
+            expression,
             undefined,
         );
         return {
@@ -1896,7 +1954,7 @@ class ProgramEmitter {
             vector.name,
             value.target.name,
             this.engineOperand(value.value, scope),
-            value.node,
+            value,
             value.operator,
         );
     }
@@ -3094,7 +3152,7 @@ class ProgramEmitter {
             this.engine(entities.node, scope).meshWalkFill(
                 () => this.engineOperand(entities.object, scope),
                 () => this.expression(list, "value", scope),
-                entities.node,
+                entities,
             );
         if (filled) return [filled];
         return this.elementLoop(
@@ -3560,7 +3618,7 @@ class ProgramEmitter {
                                 scope,
                             ),
                             expression.name,
-                            node,
+                            expression,
                         ),
                         held(this.storage.representation(expression)),
                         node,
@@ -3600,7 +3658,7 @@ class ProgramEmitter {
                     undefined,
                     expression.arguments,
                     scope,
-                    node,
+                    expression,
                 );
             case "object":
                 return this.objectLiteral(expression, scope);
@@ -4976,7 +5034,7 @@ class ProgramEmitter {
                     callee.name,
                     expression.arguments,
                     scope,
-                    node,
+                    expression,
                 );
                 if (timer) return timer;
                 return this.intrinsicCall(
@@ -4985,7 +5043,7 @@ class ProgramEmitter {
                         this.receiverOperand(callee.receiver, scope),
                     expression.arguments,
                     scope,
-                    node,
+                    expression,
                 );
             }
         }
@@ -5403,7 +5461,7 @@ class ProgramEmitter {
                                     handle: present,
                                 },
                                 link.name,
-                                node,
+                                link,
                             ),
                             stored,
                             node,
@@ -5573,7 +5631,7 @@ class ProgramEmitter {
                                     object(callee.receiver, callee.optional),
                                 link.arguments,
                                 scope,
-                                node,
+                                link,
                             ),
                         );
                     default:
@@ -5584,10 +5642,14 @@ class ProgramEmitter {
                 return this.spell(link, scope);
         }
     }
-    /** What an intrinsic's row spells with: conversions and refusals at `node`. */
+    /**
+     * What an intrinsic's row spells with: conversions and refusals at
+     * `node`, the reach's records of `call`, the intrinsic's call.
+     */
     private intrinsicSpelling(
         node: ts.Node,
         scope: Scope | undefined,
+        call?: IrExpression,
     ): IntrinsicSpelling {
         const engine = this.engineProgram?.facts.engineLocal;
         return {
@@ -5617,13 +5679,16 @@ class ProgramEmitter {
             realm: () => this.engineProgram?.facts.realm ?? false,
             markupQuery: () =>
                 this.engineProgram &&
-                this.engine(node, scope).markupQuery(node),
+                call &&
+                this.engine(node, scope).markupQuery(call),
             packagedFetch: () =>
                 this.engineProgram &&
-                this.engine(node, scope).packagedFetch(node),
+                call &&
+                this.engine(node, scope).packagedFetch(call),
             styleAttribute: () =>
                 this.engineProgram &&
-                this.engine(node, scope).styleAttribute(node),
+                call &&
+                this.engine(node, scope).styleAttribute(call),
             servedEventMethod: () =>
                 (this.servedEventCalls ??= servedEventMethodCalls(
                     this.program.functions,
@@ -5647,8 +5712,9 @@ class ProgramEmitter {
         name: string,
         args: readonly IrArgument[],
         scope: Scope,
-        node: ts.Node,
+        site: IrExpression,
     ): Spelled | undefined {
+        const node = site.node;
         const engineLocal = this.engineProgram?.facts.engineLocal;
         const cancel = CANCELS.get(name);
         const kind = cancel ?? SCHEDULERS.get(name);
@@ -5658,7 +5724,7 @@ class ProgramEmitter {
                 undefined,
                 args,
                 scope,
-                node,
+                site,
                 (call, spelling) => {
                     const [id] = call.arguments;
                     if (call.arguments.length !== 1 || id?.spread)
@@ -5685,7 +5751,7 @@ class ProgramEmitter {
                 undefined,
                 args,
                 scope,
-                node,
+                site,
                 (call, spelling) => {
                     const [callback] = call.arguments;
                     if (call.arguments.length !== 1 || callback?.spread)
@@ -5716,7 +5782,7 @@ class ProgramEmitter {
             undefined,
             args,
             scope,
-            node,
+            site,
             (call, spelling) => {
                 const operands = call.arguments;
                 if (
@@ -5784,9 +5850,10 @@ class ProgramEmitter {
         receiver: Operand | undefined,
         args: readonly IrArgument[],
         scope: Scope,
-        node: ts.Node,
+        site: IrExpression,
         speller = IR_INTRINSICS.get(name),
     ): Spelled {
+        const node = site.node;
         if (PROPERTY_READING_INTRINSICS.has(name))
             for (const argument of args)
                 this.dynamicReceiver(
@@ -5810,7 +5877,7 @@ class ProgramEmitter {
                   }
                 : spelled;
         });
-        const spelling = this.intrinsicSpelling(node, scope);
+        const spelling = this.intrinsicSpelling(node, scope, site);
         const intrinsic = (
             operand: Operand,
             cpp: string,

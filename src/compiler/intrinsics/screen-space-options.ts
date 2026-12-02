@@ -5,7 +5,7 @@
 // `createScreenSpaceAmbientOcclusionPostProcessTask` take one config each:
 // the textures and camera the task reads, a light direction for the contact
 // producer, and the effect's own settings. The textures, camera and light are
-// compiled here as handles; every setting is resolved statically and
+// spelled as handles at run time; every setting is resolved statically and
 // forwarded whole to the pin's own factory, which clamps them at composition
 // (`pinned-screen-space.ts`) -- so a default or a range the pin changes is
 // the pin's answer, not this file's.
@@ -17,13 +17,16 @@ import {
     screenSpaceDeclaresOption,
 } from "../../pinned-screen-space.js";
 import { doubleLiteral } from "../../cpp-literals.js";
-import { compileStaticNumber } from "../option-helpers.js";
 import type { ScreenSpaceTaskManifest } from "../types.js";
+import type { EngineOptionContext } from "./engine-options.js";
 import {
-    optionalRenderTarget,
-    type EngineOptionContext,
-} from "./engine-options.js";
-import { compileDescriptorOptions } from "./post-process-options.js";
+    compilerTaskDescriptor,
+    compilerTaskSpellings,
+    descriptorOptions,
+    type DecidedTask,
+    type TaskDescriptor,
+    type TaskSpellings,
+} from "./post-process-options.js";
 
 interface CompiledScreenSpaceTask {
     /** The generated factory's arguments after the engine, in order. */
@@ -41,58 +44,72 @@ const HANDLE_OPTIONS = new EmissionSet([
     "lightDirection",
 ]);
 
+/**
+ * One screen-space task of `intrinsic`: its name, settings and which
+ * optional textures it names, generation's; the generated factory's
+ * arguments after the engine (`bbl::create_screen_space_task_<index>`),
+ * the run's. Both pipelines decide it here.
+ */
+export function decideScreenSpaceTask(
+    descriptor: TaskDescriptor,
+    intrinsic: string,
+    taskIndex: number,
+): DecidedTask<ScreenSpaceTaskManifest> {
+    const { module } = screenSpaceFacts(intrinsic);
+    const name = descriptor.property("name")
+        ? descriptor.knownString("name")
+        : undefined;
+    // The source is a render target rather than any render texture: the
+    // pin reads its descriptor's sample count and depth format, sizes its
+    // owned targets from it and, for GI, samples its colour at ray hits.
+    if (!descriptor.property("sourceTexture"))
+        descriptor.fail(
+            descriptor.site,
+            `${intrinsic} requires a sourceTexture.`,
+        );
+    if (!descriptor.property("camera"))
+        descriptor.fail(descriptor.site, `${intrinsic} requires a camera.`);
+    const hasDepthTexture = descriptor.namesTarget("depthTexture");
+    const hasTarget = descriptor.namesTarget("targetTexture");
+    const lightDirection = decideLightDirection(descriptor, intrinsic);
+    const options = descriptorOptions(
+        descriptor,
+        { module, factory: intrinsic },
+        HANDLE_OPTIONS,
+    );
+    return {
+        manifest: {
+            taskIndex,
+            intrinsic,
+            ...(name !== undefined ? { name } : {}),
+            options,
+            hasTarget,
+            hasDepthTexture,
+        },
+        cpp: (spellings) =>
+            `${spellings.target("sourceTexture")}, ` +
+            `${spellings.target("depthTexture")}, ` +
+            `${spellings.target("targetTexture")}, ` +
+            `${spellings.camera("camera")}, ${lightDirection(spellings)}`,
+    };
+}
+
+/** A screen-space task the entry compiler lowers (`decideScreenSpaceTask`). */
 export function compileScreenSpaceTaskOptions(
     context: EngineOptionContext,
     intrinsic: string,
     expression: ts.Expression,
     taskIndex: number,
 ): CompiledScreenSpaceTask {
-    const { module } = screenSpaceFacts(intrinsic);
     const object = context.expectObjectLiteral(expression);
-    const nameExpression = context.objectProperty(object, "name");
-    const name = nameExpression
-        ? context.compileStringLiteral(nameExpression)
-        : undefined;
-
-    // The source is a render target rather than any render texture: the
-    // pin reads its descriptor's sample count and depth format, sizes its
-    // owned targets from it and, for GI, samples its colour at ray hits.
-    const sourceExpression = context.objectProperty(object, "sourceTexture");
-    if (!sourceExpression) {
-        context.fail(object, `${intrinsic} requires a sourceTexture.`);
-    }
-    const source = context.compileValue(sourceExpression);
-    context.expectKind(source, "render-target", sourceExpression);
-    const depth = optionalRenderTarget(context, object, "depthTexture");
-    const target = optionalRenderTarget(context, object, "targetTexture");
-
-    const cameraExpression = context.objectProperty(object, "camera");
-    if (!cameraExpression) {
-        context.fail(object, `${intrinsic} requires a camera.`);
-    }
-    const camera = context.compileValue(cameraExpression);
-    context.expectKind(camera, "camera", cameraExpression);
-
-    const lightDirection = compileLightDirection(context, object, intrinsic);
-    const options = compileDescriptorOptions(
-        context,
-        object,
-        { module, factory: intrinsic },
-        HANDLE_OPTIONS,
+    const decided = decideScreenSpaceTask(
+        compilerTaskDescriptor(context, object),
+        intrinsic,
+        taskIndex,
     );
-
     return {
-        argumentsCpp:
-            `${source.cpp}, ${depth.cpp}, ${target.cpp}, ${camera.cpp}, ` +
-            lightDirection,
-        manifest: {
-            taskIndex,
-            intrinsic,
-            ...(name !== undefined ? { name } : {}),
-            options,
-            hasTarget: target.value !== undefined,
-            hasDepthTexture: depth.value !== undefined,
-        },
+        argumentsCpp: decided.cpp(compilerTaskSpellings(context, object)),
+        manifest: decided.manifest,
     };
 }
 
@@ -102,51 +119,33 @@ export function compileScreenSpaceTaskOptions(
  * light's record, read live; a literal is kept as the value it spells. An
  * effect whose config declares none reads none.
  */
-function compileLightDirection(
-    context: EngineOptionContext,
-    object: ts.ObjectLiteralExpression,
+function decideLightDirection(
+    descriptor: TaskDescriptor,
     intrinsic: string,
-): string {
-    const expression = context.objectProperty(object, "lightDirection");
+): (spellings: TaskSpellings) => string {
+    const site = descriptor.property("lightDirection");
     if (!screenSpaceDeclaresOption(intrinsic, "lightDirection")) {
-        if (expression) {
-            context.fail(expression, `${intrinsic} reads no lightDirection.`);
-        }
-        return "bbl::ScreenSpaceLightDirection{}";
+        if (site) descriptor.fail(site, `${intrinsic} reads no lightDirection.`);
+        return () => "bbl::ScreenSpaceLightDirection{}";
     }
-    if (!expression) {
-        context.fail(object, `${intrinsic} requires a lightDirection.`);
-    }
-    const unwrapped = context.unwrap(expression);
-    if (
-        ts.isPropertyAccessExpression(unwrapped) &&
-        unwrapped.name.text === "direction"
-    ) {
-        const owner = context.compileValue(unwrapped.expression);
-        if (owner.kind === "light") {
-            return `bbl::ScreenSpaceLightDirection{${owner.cpp}, bbl::Vec3d{}}`;
-        }
-    }
-    if (ts.isObjectLiteralExpression(unwrapped)) {
-        const component = (field: string): string => {
-            const value = context.objectProperty(unwrapped, field);
-            if (!value) {
-                context.fail(
-                    unwrapped,
-                    `lightDirection is missing '${field}'.`,
-                );
-            }
-            return doubleLiteral(
-                compileStaticNumber(context, value, `lightDirection.${field}`),
-            );
-        };
-        return (
-            `bbl::ScreenSpaceLightDirection{${handleCppType("light")}{}, bbl::Vec3d{` +
-            `${component("x")}, ${component("y")}, ${component("z")}}}`
+    if (!site)
+        descriptor.fail(
+            descriptor.site,
+            `${intrinsic} requires a lightDirection.`,
         );
-    }
-    return context.fail(
-        expression,
-        "lightDirection must be a light's own direction or an {x, y, z} literal.",
-    );
+    if (!descriptor.isObject("lightDirection"))
+        return (spellings) =>
+            `bbl::ScreenSpaceLightDirection{${spellings.light("lightDirection")}, bbl::Vec3d{}}`;
+    const literal = descriptor.object("lightDirection");
+    const component = (field: string): string => {
+        if (!literal.property(field))
+            literal.fail(literal.site, `lightDirection is missing '${field}'.`);
+        return doubleLiteral(
+            literal.knownNumber(field, `lightDirection.${field}`),
+        );
+    };
+    const direction =
+        `bbl::ScreenSpaceLightDirection{${handleCppType("light")}{}, bbl::Vec3d{` +
+        `${component("x")}, ${component("y")}, ${component("z")}}}`;
+    return () => direction;
 }

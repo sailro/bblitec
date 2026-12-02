@@ -114,6 +114,8 @@ export interface TaskSpellings {
     sourceTarget(name: string): string;
     /** A camera property's handle. */
     camera(name: string): string;
+    /** A property reading a light's own `direction`, as the light's handle: the task reads it live. */
+    light(name: string): string;
     /** A task property's handle: a scene render task's. */
     task(name: string): string;
     /** A boolean property's condition. */
@@ -549,6 +551,20 @@ export function compilerTaskSpellings(
             const camera = context.compileValue(expression);
             context.expectKind(camera, "camera", expression);
             return camera.cpp;
+        },
+        light: (name) => {
+            const read = context.unwrap(value(name));
+            const owner =
+                ts.isPropertyAccessExpression(read) &&
+                read.name.text === "direction"
+                    ? context.compileValue(read.expression)
+                    : undefined;
+            return owner?.kind === "light"
+                ? owner.cpp
+                : context.fail(
+                      read,
+                      `${name} must be a light's own direction or an {x, y, z} literal.`,
+                  );
         },
         task: (name) => context.compileValue(value(name)).cpp,
         condition: (name) => context.compileBoolean(value(name)),

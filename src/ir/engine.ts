@@ -47,7 +47,7 @@ import { engineBodies } from "../compiler/engine-bodies.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
 import type { HostPage, ResolvedCompileOptions } from "../compiler/types.js";
 import { hostUiTags } from "../compiler/host-ui.js";
-import { unwrapExpression } from "../compiler/syntax.js";
+import { staticIterationCall, unwrapExpression } from "../compiler/syntax.js";
 import { isFrameYield } from "../compiler/promise-executor.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import { foldMathCall } from "../compiler/math-intrinsics.js";
@@ -71,6 +71,7 @@ import type {
     IrExpression,
     IrFunction,
     IrLocal,
+    IrObjectMember,
     IrPlace,
     IrProgram,
     IrStatement,
@@ -912,6 +913,59 @@ function literalOf(
         : undefined;
 }
 
+/**
+ * `list.forEach(callback)`, a static iteration's call (`staticIterationCall`)
+ * whose callback is a function literal declaring its element, and at most
+ * its index, neither reassigned: the list and the local taking each
+ * element. Undefined for another expression.
+ */
+export function forEachElementTaker(
+    expression: IrExpression,
+): { readonly receiver: IrExpression; readonly element: IrLocal } | undefined {
+    if (
+        expression.kind !== "call" ||
+        expression.callee.kind !== "intrinsic" ||
+        expression.callee.name !== "Array.prototype.forEach" ||
+        expression.callee.optional ||
+        !expression.callee.receiver ||
+        !ts.isCallExpression(expression.node)
+    )
+        return undefined;
+    const iteration = staticIterationCall(expression.node, "forEach");
+    const [argument] = expression.arguments;
+    const callback = argument && unview(argument.value);
+    if (
+        !iteration ||
+        "refusal" in iteration ||
+        callback?.kind !== "closure" ||
+        callback.function.declaration !== iteration.local
+    )
+        return undefined;
+    const parameters = callback.function.parameters;
+    const [element] = parameters;
+    return element &&
+        parameters.length <= 2 &&
+        parameters.every(
+            (parameter) =>
+                !parameter.rest &&
+                !parameter.initializer &&
+                !parameter.local.reassigned,
+        )
+        ? { receiver: expression.callee.receiver, element: element.local }
+        : undefined;
+}
+
+/** The elements of the read-only array literal an expression is (`literalOf`), where it spreads none. */
+export function literalElements(
+    expression: IrExpression,
+): readonly IrExpression[] | undefined {
+    const array = literalOf(expression);
+    return array?.kind === "array" &&
+        !array.elements.some((element) => element.spread)
+        ? array.elements.map((element) => element.value)
+        : undefined;
+}
+
 /** The element expression an element read of a read-only array literal (`literalOf`) reads, at an index generation knows. */
 function literalElement(
     read: IrExpression & { kind: "element" },
@@ -985,6 +1039,23 @@ function literalProperty(
     return typeof value === "object" && value !== null
         ? UNKNOWN_AT_GENERATION
         : value;
+}
+
+/**
+ * The expression a read of a read-only literal (`literalOf`) reads: an
+ * object literal's field, or an array literal's element at an index
+ * generation knows (`literalElement`). Undefined for another read.
+ */
+export function literalRead(expression: IrExpression): IrExpression | undefined {
+    const read = unview(expression);
+    if (read.kind === "element") return literalElement(read);
+    if (read.kind !== "property") return undefined;
+    const literal = literalOf(read.object);
+    if (literal?.kind !== "object") return undefined;
+    const index = literal.layout.fields.findIndex(
+        (field) => field.name === read.name,
+    );
+    return index < 0 ? undefined : literal.fields[index];
 }
 
 /**
@@ -1237,6 +1308,14 @@ function recordLocalInitializers(program: IrProgram): void {
                                 count(operandReads, local);
                             }
                         }
+                } else if (forEachElementTaker(expression)) {
+                    // `list.forEach((element, index) => ...)` leaves the
+                    // list as it is, as a loop over it does; its callback's
+                    // element takes each element.
+                    const { receiver, element } =
+                        forEachElementTaker(expression)!;
+                    unchanging(receiver);
+                    takenBy(receiver, element);
                 } else if (expression.kind === "call") calls.push(expression);
                 else if (
                     expression.kind === "assign" &&
@@ -3655,6 +3734,68 @@ export function objectField(
  * split's resolved spreads), the last setting a name winning; undefined
  * for another value.
  */
+/**
+ * An options literal as both pipelines resolve its conditional spreads
+ * (`...(test ? { a } : {})`, the entry compiler's
+ * `conditionalOptionObjects`): its fields, or its first such spread's test
+ * and the literal with each arm's fields in the spread's place.
+ */
+export type OptionLiteral =
+    | { readonly fields: ReadonlyMap<string, IrExpression> }
+    | {
+          readonly condition: IrExpression;
+          readonly then: OptionLiteral;
+          readonly otherwise: OptionLiteral;
+      };
+
+/**
+ * An options literal of plain fields and spreads of a test between two
+ * plain literals, as its arms (`OptionLiteral`); undefined for another
+ * expression, and for a plain literal (`objectFields`).
+ */
+export function conditionalOptionLiteral(
+    expression: IrExpression,
+): OptionLiteral | undefined {
+    const object = unview(expression);
+    if (
+        object.kind !== "object-members" ||
+        !object.members.some((member) => member.kind === "spread")
+    )
+        return undefined;
+    const literal = (
+        members: readonly IrObjectMember[],
+        fields: ReadonlyMap<string, IrExpression>,
+    ): OptionLiteral | undefined => {
+        const own = new Map(fields);
+        for (const [index, member] of members.entries()) {
+            if (member.kind === "field") {
+                own.set(object.layout.fields[member.field]!.name, member.value);
+                continue;
+            }
+            const spread =
+                member.kind === "spread" ? unview(member.value) : undefined;
+            if (spread?.kind !== "conditional") return undefined;
+            const arm = (value: IrExpression) => {
+                const armFields = objectFields(value);
+                return (
+                    armFields &&
+                    literal(
+                        members.slice(index + 1),
+                        new Map([...own, ...armFields]),
+                    )
+                );
+            };
+            const then = arm(spread.then);
+            const otherwise = arm(spread.otherwise);
+            return then && otherwise
+                ? { condition: spread.test, then, otherwise }
+                : undefined;
+        }
+        return { fields: own };
+    };
+    return literal(object.members, new Map());
+}
+
 export function objectFields(
     expression: IrExpression,
 ): ReadonlyMap<string, IrExpression> | undefined {

@@ -100,11 +100,11 @@ export interface IrCompilation {
     readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind | "value">;
     /** The meshes constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
-    readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
-    /** The render textures tasks publish, by the read's node (`EngineReach.taskTextures`). */
-    readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
-    /** The render targets tasks publish, by the read's node (`EngineReach.taskTargets`). */
-    readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
+    readonly storeSpellings: ReadonlyMap<IrExpression, StoreSpelling>;
+    /** The render textures tasks publish, by the read (`EngineReach.taskTextures`). */
+    readonly taskTextures: ReadonlyMap<IrExpression, GeometryTaskTexture>;
+    /** The render targets tasks publish, by the read (`EngineReach.taskTargets`). */
+    readonly taskTargets: ReadonlyMap<IrExpression, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation. */
     readonly engineCreation: EngineCreationOptions;
     /** The functions the engine reach walked as callbacks the engine calls. */
@@ -115,6 +115,8 @@ export interface IrCompilation {
     readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
     /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
     readonly postProcessCompositeCount: number;
+    /** The screen-space tasks the reach recorded, whose generated factories the entry's header declares. */
+    readonly screenSpaceTaskCount: number;
     /** The material functions over the tables the reach closed (`materialFunctionsCpp`), as the entry compiler projects them. */
     readonly materialFunctions: string;
     /** The host page's markup and surface binding (`EngineReach.hostUi`). */
@@ -284,6 +286,7 @@ function lowerIr(
         nodeParameterKinds: reach.nodeParameterKinds,
         postProcessCompositeCount:
             reach.sceneManifest.postProcessComposites.length,
+        screenSpaceTaskCount: reach.sceneManifest.screenSpaceTasks.length,
         materialFunctions: reach.sceneManifest.materialFunctionsCpp(),
     };
 }
@@ -400,27 +403,32 @@ function engineOriginated(
         handleType: (handle) => engine(() => emission.handleType(handle)),
         call: (name, args, node, expression) =>
             engine(() => emission.call(name, args, node, expression)),
-        read: (object, name, node) =>
-            uiElementRead(object, name, documentEngine, options.realm, node) ??
-            engine(() => emission.read(object, name, node)),
+        read: (object, name, site) =>
+            uiElementRead(
+                object,
+                name,
+                documentEngine,
+                options.realm,
+                site.node,
+            ) ?? engine(() => emission.read(object, name, site)),
         remove: (object, name) => uiElementDelete(object, name, documentEngine),
-        write: (object, name, value, node, operator) =>
+        write: (object, name, value, site, operator) =>
             uiElementWrite({
                 object,
                 name,
                 value,
-                styleSheet: styleSheetOf(options.storeSpellings.get(node)),
+                styleSheet: styleSheetOf(options.storeSpellings.get(site)),
                 auditedStyle:
-                    options.storeSpellings.get(node)?.kind === "audited-style",
-                lowered: loweredOf(options.storeSpellings.get(node)),
+                    options.storeSpellings.get(site)?.kind === "audited-style",
+                lowered: loweredOf(options.storeSpellings.get(site)),
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
                 realm: options.realm,
-                node,
+                node: site.node,
                 compound: operator !== undefined,
             }) ||
-            engine(() => emission.write(object, name, value, node, operator)),
+            engine(() => emission.write(object, name, value, site, operator)),
         vectorComponentRead: (object, vector, component) =>
             engine(() =>
                 emission.vectorComponentRead(object, vector, component),
@@ -430,7 +438,7 @@ function engineOriginated(
             vector,
             component,
             value,
-            node,
+            site,
             operator,
         ) =>
             engine(() =>
@@ -439,7 +447,7 @@ function engineOriginated(
                     vector,
                     component,
                     value,
-                    node,
+                    site,
                     operator,
                 ),
             ),
@@ -447,12 +455,12 @@ function engineOriginated(
             engine(() => emission.vectorSet(object, vector, args, node)),
         colorField: (object, name, kind) =>
             engine(() => emission.colorField(object, name, kind)),
-        taskTexture: (object, node) =>
-            engine(() => emission.taskTexture(object, node)),
+        taskTexture: (object, site) =>
+            engine(() => emission.taskTexture(object, site)),
         heldTexture: (value) => engine(() => emission.heldTexture(value)),
-        styleAttribute: (node) => emission.styleAttribute(node),
-        markupQuery: (node) => emission.markupQuery(node),
-        packagedFetch: (node) => emission.packagedFetch(node),
+        styleAttribute: (call) => emission.styleAttribute(call),
+        markupQuery: (call) => emission.markupQuery(call),
+        packagedFetch: (call) => emission.packagedFetch(call),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),
         childPush: (node, child, site) =>
@@ -478,15 +486,14 @@ function loweredOf(
         : undefined;
 }
 
-/** Whether a program reads a GPU task timing snapshot (`getRenderTaskGpuTimings`). */
-function readsGpuTaskTimings(program: IrProgram): boolean {
-    let reads = false;
+/** Whether a program calls the engine operation `name` anywhere. */
+function callsEngineOperation(program: IrProgram, name: string): boolean {
+    let calls = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (engineCallName(expression) === "getRenderTaskGpuTimings")
-                reads = true;
+            if (engineCallName(expression) === name) calls = true;
         });
-    return reads;
+    return calls;
 }
 
 /** What emission takes of an engine program: its facts, its window, the frame its features select. */
@@ -546,7 +553,7 @@ function engineProgram(
                     throwReached: false,
                     postProcessCompositeCount:
                         lowered.postProcessCompositeCount,
-                    screenSpaceTaskCount: 0,
+                    screenSpaceTaskCount: lowered.screenSpaceTaskCount,
                     // A realm application's headers: its loop, its realm engine.
                     ...(lowered.facts.realm
                         ? {
@@ -581,8 +588,13 @@ function engineProgram(
                     : []),
                 // The timing snapshot as the program's object
                 // (`bbl::ir::render_task_gpu_timings`).
-                ...(readsGpuTaskTimings(lowered.ir)
+                ...(callsEngineOperation(lowered.ir, "getRenderTaskGpuTimings")
                     ? ["#include <bblite/ir_gpu_task_timing.hpp>"]
+                    : []),
+                // The frame-graph contexts the engine holds
+                // (`bbl::ir::held_frame_graph_context`).
+                ...(callsEngineOperation(lowered.ir, "createFrameGraphContext")
+                    ? ["#include <bblite/ir_frame_graph_context.hpp>"]
                     : []),
                 ...(lowered.facts.engine
                     ? [

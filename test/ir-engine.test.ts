@@ -50,6 +50,7 @@ import { printProgram } from "../src/ir/print.js";
 import { representationOf } from "../src/ir/storage.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { pinnedLabPublicUrl } from "../src/pinned-lab-public.js";
+import { composeScreenSpaceTask } from "../src/pinned-screen-space.js";
 import { hostUiOptions } from "./host-page-fixture.js";
 
 /** Scene 2 of the registry (Directional Light Sphere), as the lab writes it. */
@@ -300,7 +301,7 @@ function spelledStatements(
                 const read = emission.read(
                     operand(expression.object),
                     expression.name,
-                    expression.node,
+                    expression,
                 );
                 return {
                     cpp: read.cpp,
@@ -343,7 +344,7 @@ function spelledStatements(
                 operand(value.target.object),
                 value.target.name,
                 operand(value.value),
-                value.node,
+                value,
             );
         return `${operand(value).cpp};`;
     };
@@ -883,16 +884,23 @@ main().catch(console.error);
             lines.some((line) => pattern.test(line)),
             `missing ${pattern} in:\n${cpp}`,
         );
+    // A shadow receiver the run marks composes the dynamic receivers.
+    assert.match(
+        compileIrSource(source("        mesh.receiveShadows = true;"), {
+            fileName: "scene-meshes-stores.ts",
+        }).cpp,
+        /\.receives_shadows = true;/,
+    );
     // Another store the reach records on such a mesh refuses at its site.
     assert.throws(
         () =>
-            compileIrSource(source("        mesh.receiveShadows = true;"), {
+            compileIrSource(source(`        mesh.id = "a";`), {
                 fileName: "scene-meshes-stores.ts",
             }),
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===
-                "A store to the property receiveShadows of a scene's mesh at run time is not reached yet.",
+                "A store to the property id of a scene's mesh at run time is not reached yet.",
     );
 });
 
@@ -3493,7 +3501,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
                 { cpp: "v_box", expression, handle: "mesh" },
                 "material",
                 { cpp: "v_value", expression },
-                expression.node,
+                expression,
             ),
         (error: unknown) =>
             error instanceof CompileError &&
@@ -7329,6 +7337,71 @@ main().catch(console.error);
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail === SHOWN_BODY_DISCARDED_REFUSAL,
+    );
+});
+
+test("walks a forEach callback over a literal list per element in run order, its switch settled by the element", () => {
+    const source = (list: string) => `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createPhysicsViewer, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyShape, showPhysicsBody, startEngine } from "babylon-lite";
+import type { PhysicsViewer, PhysicsWorld, Mesh } from "babylon-lite";
+const SIZES = ${list};
+function sized(kind: number): number {
+    switch (kind) {
+        case 1:
+            return 1;
+        case 2:
+            return 2;
+        default:
+            return 3;
+    }
+}
+function show(world: PhysicsWorld, viewer: PhysicsViewer, box: Mesh): void {
+    const shape = createPhysicsShape(world, { type: PhysicsShapeType.BOX, parameters: { center: { x: 0, y: 0, z: 0 }, extents: { x: 1, y: 1, z: 1 } } });
+    const body = createPhysicsBody(world, box, PhysicsMotionType.STATIC);
+    setPhysicsBodyShape(world, body, shape);
+    showPhysicsBody(viewer, body);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const viewer = createPhysicsViewer(scene, world);
+    SIZES.forEach((entry, i) => {
+        const box = createBox(engine, sized(entry.kind) + i);
+        addToScene(scene, box);
+        if (entry.kind === 3) return;
+        show(world, viewer, box);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    // Each element's walk shows its body in run order, its early return
+    // ending that element's call, the switch settled by its kind.
+    const { cpp } = compileIrSource(
+        source("[{ kind: 1 }, { kind: 2 }, { kind: 3 }]"),
+        { fileName: "for-each.ts" },
+    );
+    assert.match(cpp, /bbl::upstream::show_physics_body\(\w+, \w+, \d+u\)/);
+    // A list the program may change is walked out of run order, where the
+    // shown body refuses.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "[{ kind: 1 }, { kind: 2 }]; SIZES.push({ kind: 3 })",
+                ),
+                { fileName: "for-each-changed.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail.startsWith(
+                "An engine operation that records per call, where the engine reach does not walk it once in run order",
+            ),
     );
 });
 
@@ -13179,6 +13252,270 @@ main().catch(console.error);
         emitUpstreamGenerated(output, manifest.features, {
             ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
             effects: manifest.effects,
+        });
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+const FRAME_GRAPH_CONTEXT_PROGRAM = (options: string): string => `import { addTask, addTaskAtStart, createEngine, createFrameGraphContext, createRenderTarget, createUniformEffectRenderTask, createUniformEffectWrapper, registerFrameGraphContext, setUniformEffectUniforms, startEngine } from "babylon-lite";
+const FRAGMENT = "@group(0) @binding(0) var<uniform> u: vec4<f32>; @fragment fn effectFragment(input: EffectVertexOutput) -> @location(0) vec4<f32> { return u; }";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const effect = createUniformEffectWrapper(engine, { name: "pulse", fragmentWGSL: FRAGMENT, uniformByteLength: 16 });
+    const u = new Float32Array(4);
+    let elapsed = 0;
+    const source = createRenderTarget({ lbl: "pulse-source", format: engine.format, samples: 1, size: engine });
+    const context = createFrameGraphContext(engine, ${options});
+    addTaskAtStart(context.frameGraph, createUniformEffectRenderTask({ name: "pulse-source", effect, target: source }, engine));
+    addTask(context.frameGraph, createUniformEffectRenderTask({ name: "pulse-output", effect, target: engine.scRT }, engine));
+    registerFrameGraphContext(context);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+
+test("runs a frame-graph context's tasks, its update called each frame", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        FRAME_GRAPH_CONTEXT_PROGRAM(`{
+        name: "pulse",
+        update: (deltaMs) => {
+            elapsed += deltaMs;
+            u[0] = Math.sin(elapsed / 1000);
+            u[3] = 1;
+            setUniformEffectUniforms(effect, u);
+        },
+    }`),
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "frame-graph-context.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    // The engine holds the context, its update registered on it.
+    assert.match(cpp, /#include <bblite\/ir_frame_graph_context\.hpp>/);
+    assert.match(cpp, /bbl::on_frame_graph_update\(\*context, \[program = bbl::ir::ProgramCallback<bbl::ir::Value>\{/);
+    assert.match(cpp, /bbl::ir::held_frame_graph_context\(/);
+    // Its tasks are its own: no scene's default render task.
+    assert.match(cpp, /bbl::add_task_at_start\(\*\w+, /);
+    assert.match(cpp, /bbl::add_task\(\*\w+, /);
+    assert.doesNotMatch(cpp, /bbl_ensure_default_render_task/);
+    assert.match(cpp, /bbl::register_frame_graph_context\(\*\w+\)/);
+    assert.ok(manifest.features.includes("renderer:frame-graph"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/frame-graph-context");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, {
+            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+            effects: manifest.effects,
+        });
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("refuses a frame-graph context option the pin does not declare", () => {
+    assert.throws(
+        () =>
+            compileIrSource(FRAME_GRAPH_CONTEXT_PROGRAM(`{ label: "pulse" }`), {
+                fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "frame-graph-context.ts"),
+                publicUrl: pinnedLabPublicUrl(),
+            }),
+        /A frame-graph context supports name, clearColor, and update\./,
+    );
+});
+
+test("draws the scene's meshes into a surface-sized sampled-depth target, each a shadow receiver", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addMeshToTask, addTask, addToScene, createArcRotateCamera, createBox, createEngine, createRenderTask, createSceneContext, createSphere, createSurfaceRenderTargetTexture, registerScene, startEngine, withSampledDepthTexture } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, createBox(engine));
+    addToScene(scene, createSphere(engine));
+    scene.camera = createArcRotateCamera(1, 1, 5, { x: 0, y: 0, z: 0 });
+    const depth = createSurfaceRenderTargetTexture(engine, { lbl: "depth", format: engine.format, dFormat: "depth32float", samples: 1, size: engine }, withSampledDepthTexture);
+    const depthTask = createRenderTask({ name: "depth", rt: depth.rt, clr: true, cs: true }, engine, scene);
+    for (const mesh of scene.meshes) {
+        mesh.receiveShadows = true;
+        addMeshToTask(depthTask, mesh);
+    }
+    addTask(scene, depthTask);
+    // A surface-sized target is a realm program's: an await kept.
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "surface-depth.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    // Sized to the surface, its depth sampled.
+    assert.match(cpp, /bbl::create_render_target_texture\([^\n]*sampled_depth[^\n]*, true\);/);
+    assert.ok(manifest.features.includes("frame-graph:surface-target"));
+    // Each mesh the run walks: drawn with its own material, a receiver
+    // the dynamic receivers compose.
+    assert.match(cpp, /bbl::add_render_task_mesh\(\(\*\w+\), \w+, (\w+), bbl::handle_at\(\(\*\w+\)\.meshes, \1\)\.material, false\)/);
+    assert.match(cpp, /\.receives_shadows = true;/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/surface-depth");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        // A realm program runs on the window application's workers.
+        runNativeFixtureCompiler(tools, ["/Zs", "/DBBLITE_WORKERS=1", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+const CSM_CONDITIONAL_PROGRAM = (spread: string): string => `import { addToScene, createArcRotateCamera, createBox, createCsmDirectionalShadowGenerator, createDirectionalLight, createEngine, createGround, createSceneContext, enableCsmStaticCache, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(1, 1, 30, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([0, -1, -1], 0.8);
+    addToScene(scene, light);
+    const ground = createGround(engine, { width: 40, height: 40 });
+    ground.receiveShadows = true;
+    addToScene(scene, ground);
+    const left = createBox(engine);
+    left.position.set(-3, 1, 0);
+    const right = createBox(engine);
+    right.position.set(3, 1, 0);
+    addToScene(scene, left);
+    addToScene(scene, right);
+    const casters: Mesh[] = [left, right];
+    // A test only the run answers.
+    const bias = canvas.width > 0 ? 2 : 0;
+    const padding = canvas.width > 0 ? 0.125 : 0;
+    light.shadowGenerator = createCsmDirectionalShadowGenerator(engine, light, {
+        mapSize: 1024,
+        numCascades: 2,
+        bias: 0.00005,
+        ${spread}
+    });
+    setShadowTaskCasterMeshes(light.shadowGenerator, casters);
+    await enableCsmStaticCache(engine, light.shadowGenerator, {
+        refitAngle: 0.01,
+        ...(padding > 0 ? { cascadeCoveragePadding: padding } : {}),
+    });
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+
+test("selects CSM options a conditional spread decides by its run-time test", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        CSM_CONDITIONAL_PROGRAM("...(bias > 0 ? { worldSpaceBias: bias } : {}),"),
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "csm-conditional.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    // Each option the arms spell apart, selected where it is read; the
+    // arms' shared options alike.
+    assert.match(cpp, /\(\(\w+_bias > 0\.0\) \? \w+ : std::optional<double>\{\}\)/);
+    assert.match(cpp, /bbl::enable_csm_static_cache\([^\n]*\(\(\w+_padding > 0\.0\) \? std::optional<double>\{\w+_padding\} : std::nullopt\)\)/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/csm-conditional");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        // A realm program runs on the window application's workers.
+        runNativeFixtureCompiler(tools, ["/Zs", "/DBBLITE_WORKERS=1", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("refuses a run-time test selecting a CSM option that decides generated resources", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                CSM_CONDITIONAL_PROGRAM("...(bias > 0 ? { forceRefreshEveryFrame: true } : {}),"),
+                {
+                    fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "csm-conditional.ts"),
+                    publicUrl: pinnedLabPublicUrl(),
+                },
+            ),
+        /Option 'forceRefreshEveryFrame' decides generated resources: a run-time condition cannot select it\./,
+    );
+});
+
+test("chains screen-space tasks, their gates stored from a callback", async (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addTask, addToScene, createArcRotateCamera, createBox, createDirectionalLight, createEngine, createRenderTarget, createRenderTask, createSceneContext, createScreenSpaceAmbientOcclusionPostProcessTask, createScreenSpaceContactShadowsPostProcessTask, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    addToScene(scene, createBox(engine));
+    const camera = createArcRotateCamera(1, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const sun = createDirectionalLight([0.3, -1, 0.2], 0.9);
+    addToScene(scene, sun);
+    const target = createRenderTarget({ lbl: "scene", format: engine.format, dFormat: "depth24plus-stencil8", samples: 1, size: engine });
+    const sceneTask = createRenderTask({ name: "scene", rt: target, clr: true }, engine, scene);
+    const contact = createScreenSpaceContactShadowsPostProcessTask({ name: "contact", sourceTexture: target, camera, lightDirection: sun.direction, intensity: 0.6 }, engine, scene);
+    const occlusion = createScreenSpaceAmbientOcclusionPostProcessTask({ name: "ao", sourceTexture: contact.outputTexture, depthTexture: target, camera, targetTexture: engine.scRT, radius: 0.5 }, engine, scene);
+    addTask(scene, sceneTask);
+    addTask(scene, contact);
+    addTask(scene, occlusion);
+    let frames = 0;
+    onBeforeRender(scene, () => {
+        frames += 1;
+        contact.enabled = frames % 2 === 0;
+        occlusion.radius = 0.5 + (frames % 3) * 0.1;
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "screen-space.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    // Each task is its generated factory's, the contact producer reading
+    // its light live, the occlusion sampling the contact's output.
+    assert.match(cpp, /#include <bblite\/upstream\/frame_graph_screen_space\.hpp>/);
+    assert.match(cpp, /bbl::create_screen_space_task_0\([^;]*bbl::ScreenSpaceLightDirection\{\w+, bbl::Vec3d\{\}\}\)/);
+    assert.match(cpp, /bbl::create_screen_space_task_1\([^;]*\.screen_space\.output_target, /);
+    assert.match(cpp, /\.screen_space\.enabled = /);
+    assert.match(cpp, /\.screen_space\.radius = /);
+    assert.deepEqual(
+        manifest.screenSpaceTasks.map((task) => [task.intrinsic, task.hasTarget, task.hasDepthTexture]),
+        [
+            ["createScreenSpaceContactShadowsPostProcessTask", false, false],
+            ["createScreenSpaceAmbientOcclusionPostProcessTask", true, true],
+        ],
+    );
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/screen-space");
+        mkdirSync(output, { recursive: true });
+        // The factories are composed from the manifest's tasks, as the CLI composes them.
+        emitUpstreamGenerated(output, manifest.features, {
+            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+            screenSpaceTasks: await Promise.all(
+                manifest.screenSpaceTasks.map(async (task) => ({
+                    manifest: task,
+                    composed: await composeScreenSpaceTask(task),
+                })),
+            ),
         });
         const file = resolve(output, "main.cpp");
         writeFileSync(file, cpp);

@@ -12,6 +12,11 @@ import {
     RENDER_TASK_TRANSMISSION,
     sceneContextCreationCpp,
     ADDITIONAL_SURFACE,
+    FRAME_GRAPH_CONTEXT,
+    FRAME_GRAPH_CONTEXT_UPDATE,
+    SCREEN_SPACE_TASK,
+    SURFACE_RENDER_TARGET_FEATURES,
+    renderTargetTextureDimensionsRefusal,
 } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -666,26 +671,26 @@ export function compileEngineIntrinsic(
                 validateObjectProperties(
                     context,
                     options,
-                    ["name", "clearColor", "update"],
-                    "A frame-graph context supports name, clearColor, and update.",
+                    FRAME_GRAPH_CONTEXT.options,
+                    FRAME_GRAPH_CONTEXT.optionsRefusal,
                 );
             }
             const update = options
-                ? context.objectProperty(options, "update")
+                ? context.objectProperty(options, FRAME_GRAPH_CONTEXT_UPDATE.name)
                 : undefined;
-            context.reachFeature("renderer:frame-graph", call);
+            context.reachFeature(FRAME_GRAPH_CONTEXT.feature, call);
             const nativeContext =
                 context.allocateTemporaryCppName("frame_graph");
             context.emit({
                 kind: "declaration",
                 type: "auto",
                 name: nativeContext,
-                initializer: `bbl::create_frame_graph_context(${surface.cpp})`,
+                initializer: FRAME_GRAPH_CONTEXT.cpp(surface.cpp),
             });
             if (update) {
                 context.emit({
                     kind: "expression",
-                    code: `bbl::on_frame_graph_update(${nativeContext}, ${context.callbacks.compileFrameCallback(update)});`,
+                    code: `${FRAME_GRAPH_CONTEXT.updateCpp(nativeContext, context.callbacks.compileFrameCallback(update))};`,
                 });
             }
             return {
@@ -735,14 +740,16 @@ export function compileEngineIntrinsic(
             );
             const surfaceSized =
                 importedName === "createSurfaceRenderTargetTexture";
-            if (surfaceSized) {
-                context.reachFeature("frame-graph:surface-target", call);
-                context.reachFeature("engine:gpu-retirement", call);
-            }
+            if (surfaceSized)
+                for (const feature of SURFACE_RENDER_TARGET_FEATURES)
+                    context.reachFeature(feature, call);
             if ((options.surface !== undefined) !== surfaceSized) {
                 context.fail(
                     call,
-                    `${importedName} requires ${surfaceSized ? "surface-backed" : "fixed pixel"} dimensions.`,
+                    renderTargetTextureDimensionsRefusal(
+                        importedName,
+                        surfaceSized,
+                    ),
                 );
             }
             if (options.surface)
@@ -776,15 +783,12 @@ export function compileEngineIntrinsic(
             if (!options.hasColor && knownCondition(sampleDepth) !== true) {
                 context.fail(call, RENDER_TARGET_DEPTH_SAMPLING.colorless);
             }
-            for (const feature of ENGINE_OPERATIONS.createRenderTargetTexture
-                .features)
+            const operation = ENGINE_OPERATIONS[importedName];
+            for (const feature of operation.features)
                 context.reachFeature(feature, call);
             return {
                 kind: "render-target-texture",
-                cpp: ENGINE_OPERATIONS.createRenderTargetTexture.spell(
-                    engine.cpp,
-                    [engine.cpp, optionsCpp, surfaceSized ? "true" : undefined],
-                ),
+                cpp: operation.spell(engine.cpp, [engine.cpp, optionsCpp]),
                 renderTextureSource: "render-target",
                 renderTargetSignature: options.signature,
                 // `rtt.ts` hands back the colour attachment when the
@@ -1026,9 +1030,9 @@ function compileScreenSpaceIntrinsic(
         context,
         importedName,
         call,
-        "the frame function reads the scene renderer's camera matrices.",
+        SCREEN_SPACE_TASK.sceneRequired,
     );
-    context.reachFeature("renderer:screen-space", call);
+    context.reachFeature(SCREEN_SPACE_TASK.feature, call);
     const compiled = compileScreenSpaceTaskOptions(
         context,
         importedName,
@@ -1038,9 +1042,11 @@ function compileScreenSpaceIntrinsic(
     context.sceneManifest.recordScreenSpaceTask(compiled.manifest);
     return {
         kind: "task",
-        cpp:
-            `bbl::create_screen_space_task_${compiled.manifest.taskIndex}(` +
-            `${engine.cpp}, ${compiled.argumentsCpp})`,
+        cpp: SCREEN_SPACE_TASK.cpp(
+            engine.cpp,
+            compiled.manifest.taskIndex,
+            compiled.argumentsCpp,
+        ),
         engineCpp: engine.engineCpp ?? engine.cpp,
         screenSpaceTask: compiled.manifest,
     };

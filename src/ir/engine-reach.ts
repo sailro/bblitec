@@ -210,6 +210,12 @@ import {
     standardEmissiveTexture,
     processedAreaLightImageCpp,
     PROPERTY_GROUP_OPERATIONS,
+    FRAME_GRAPH_CONTEXT,
+    FRAME_GRAPH_CONTEXT_TASK_OPERATIONS,
+    effectTaskRendererFeature,
+    SCREEN_SPACE_TASK,
+    renderTargetTextureDimensionsRefusal,
+    conditionalTestCpp,
     ANIMATION_ADDITIVE,
     gltfAnimationGroupOnly,
     gltfLoadCpp,
@@ -270,6 +276,9 @@ import {
     localCalledFunctions,
     nestedBlocks,
     withPathValues,
+    literalElements,
+    literalRead,
+    forEachElementTaker,
     withoutPathValues,
     holdsPathValue,
     isGenerationList,
@@ -282,6 +291,8 @@ import {
     irPrimaryCanvasContext,
     knownLoopElements,
     objectFields,
+    conditionalOptionLiteral,
+    type OptionLiteral,
     type EngineFacts,
     type GenerationValue,
     type IrEntryOptions,
@@ -528,8 +539,17 @@ import {
     type TaskDescriptor,
     type TaskSpellings,
 } from "../compiler/intrinsics/post-process-options.js";
+import { decideScreenSpaceTask } from "../compiler/intrinsics/screen-space-options.js";
+import {
+    CONDITIONAL_OPTIONS,
+    selectConditionalOptions,
+} from "../conditional-options.js";
+import { isScreenSpaceIntrinsic } from "../pinned-screen-space.js";
 import type { PinnedOptionKind } from "../compiler/intrinsics/pinned-options.js";
-import type { PostProcessOptionValue } from "../compiler/types.js";
+import type {
+    PostProcessOptionValue,
+    ScreenSpaceTaskManifest,
+} from "../compiler/types.js";
 import {
     postProcessComposite,
     postProcessEffect,
@@ -711,24 +731,24 @@ export interface EngineReach {
      */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /**
-     * What emission spells a store the reach records from, by the store's
-     * node: the diffuse texture's storage, whether a `receiveShadows`
+     * What emission spells a store the reach records from, by the store:
+     * the diffuse texture's storage, whether a `receiveShadows`
      * mesh has a scene profile. Keyed by the store, not its value: a value
      * stays the program's (`prepared` would take it as generation's).
      */
-    readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
+    readonly storeSpellings: ReadonlyMap<IrExpression, StoreSpelling>;
     /**
      * The render textures tasks publish (`geomTask.geometryDepthTexture`),
-     * by the read's node: emission spells one only where a texture slot
+     * by the read: emission spells one only where a texture slot
      * takes it (`EngineOperand.renderTexture`), as no program value holds
      * its native reference.
      */
-    readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
+    readonly taskTextures: ReadonlyMap<IrExpression, GeometryTaskTexture>;
     /**
      * The render targets tasks publish (a pass's `outputTexture`), by the
-     * read's node: their location over the engine and the task's handle.
+     * read: their location over the engine and the task's handle.
      */
-    readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
+    readonly taskTargets: ReadonlyMap<IrExpression, TaskTarget>;
     /** The engine's sample count `createEngine` names, the manifest's (`engineMsaaSamples`). */
     readonly engineMsaaSamples: 1 | 4 | undefined;
     /** What `createEngine`'s options set of the native engine's creation. */
@@ -894,6 +914,11 @@ type Reached =
           readonly intrinsic: string;
           readonly composite: boolean;
       }
+    /** A screen-space effect task, by its record (`decideScreenSpaceTask`). */
+    | {
+          readonly kind: "screen-space-task";
+          readonly manifest: ScreenSpaceTaskManifest;
+      }
     /** A geometry renderer task, by what it was asked to write. */
     | {
           readonly kind: "geometry-task";
@@ -932,6 +957,8 @@ type Reached =
       }
     /** A local-cubemap probe set: the plan its creation packed. */
     | { readonly kind: "pbr-local-probe-set"; readonly plan: LocalCubemapPlan }
+    /** A frame-graph context (`createFrameGraphContext`), which its `frameGraph` is too. */
+    | { readonly kind: "frame-graph-context" }
     /** A node material's block selection, the emitters generation composes (`selectedBlockEmitters`). */
     | {
           readonly kind: "node-block-loader";
@@ -1103,6 +1130,12 @@ export type StoreSpelling =
       }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
+    /** A screen-space task's setting (`SCREEN_SPACE_TASK.setting`). */
+    | {
+          readonly kind: "screen-space-setting";
+          readonly field: string;
+          readonly value: "boolean" | "number";
+      }
     /** An SSAO record's setting (`SSAO_RECORD_FIELDS`), read or stored. */
     | {
           readonly kind: "ssao-setting";
@@ -1244,7 +1277,7 @@ function reachInnerMarkup(
         lowering,
     }: {
         readonly checker: ts.TypeChecker;
-        readonly storeSpellings: PathSpellings<ts.Node, StoreSpelling>;
+        readonly storeSpellings: PathSpellings<IrExpression, StoreSpelling>;
         readonly lowering: (
             store: IrExpression,
             firstId: number,
@@ -1336,7 +1369,7 @@ function reachInnerMarkup(
                         roots,
                         chosen: alternatives.length > 1,
                     });
-                storeSpellings.set(store.node, {
+                storeSpellings.set(store, {
                     kind: "lowered-alternatives",
                     alternatives,
                 });
@@ -1451,7 +1484,7 @@ function reachInnerMarkup(
                             `Retained UI querySelector('${selector}') requires a matching node in a complete static innerHTML subtree.`,
                         );
                     storeSpellings.set(
-                        call.node,
+                        call,
                         markup.chosen
                             ? {
                                   kind: "markup-query",
@@ -1535,8 +1568,8 @@ function reachOnce(
         probedCall,
     );
     const runtimeMeshes = new Map<IrExpression, number>();
-    const storeSpellings = new PathSpellings<ts.Node, StoreSpelling>(
-        (node) => node,
+    const storeSpellings = new PathSpellings<IrExpression, StoreSpelling>(
+        (each) => each.node,
         (spelling) => JSON.stringify(spelling),
     );
     /** The PBR layer setters run on each material, in run order. */
@@ -1546,8 +1579,8 @@ function reachOnce(
         Reached,
         ReadonlySet<PbrLayerSetterName>
     >();
-    const taskTextures = new Map<ts.Node, GeometryTaskTexture>();
-    const taskTargets = new Map<ts.Node, TaskTarget>();
+    const taskTextures = new Map<IrExpression, GeometryTaskTexture>();
+    const taskTargets = new Map<IrExpression, TaskTarget>();
     let engineMsaaSamples: 1 | 4 | undefined;
     let engineCreation: EngineCreationOptions = {};
     /**
@@ -2068,7 +2101,26 @@ function reachOnce(
             owner?.kind === "post-process-task" &&
             read.name === "outputTexture"
         )
-            taskTargets.set(read.node, postProcessOutputTargetCpp);
+            taskTargets.set(read, postProcessOutputTargetCpp);
+        // A screen-space task's output or stable target (`SCREEN_SPACE_TASK`).
+        const intrinsic =
+            owner?.kind === "screen-space-task"
+                ? owner.manifest.intrinsic
+                : undefined;
+        if (
+            intrinsic &&
+            SCREEN_SPACE_TASK.targetCpp("", intrinsic, "", read.name)
+        )
+            taskTargets.set(
+                read,
+                (engine, task) =>
+                    SCREEN_SPACE_TASK.targetCpp(
+                        engine,
+                        intrinsic,
+                        task,
+                        read.name,
+                    ) ?? refuse(read.node, `${read.name} is no target here.`),
+            );
     };
     /** A slot's value read out of run order: a render target a task publishes is recorded (`taskTargetRead`). */
     const slotTarget = (value: IrExpression): void => {
@@ -2093,7 +2145,7 @@ function reachOnce(
                       refuse(read.node, message),
                   )
                 : undefined;
-        if (texture) taskTextures.set(read.node, texture);
+        if (texture) taskTextures.set(read, texture);
         return texture;
     };
     /**
@@ -2194,7 +2246,11 @@ function reachOnce(
      */
     const renderTargetDescriptor = (
         bag: IrExpression,
-    ): { cpp: string; signature: RenderTargetSignature } => {
+    ): {
+        cpp: string;
+        signature: RenderTargetSignature;
+        surfaceSized: boolean;
+    } => {
         const object = unview(bag);
         if (object.kind !== "object")
             return refuse(
@@ -2307,6 +2363,7 @@ function reachOnce(
                 ...(depth ? { depthFormat: depth.key } : {}),
                 samples: count,
             },
+            surfaceSized,
         };
     };
     /**
@@ -2372,6 +2429,49 @@ function reachOnce(
             ),
         );
         return { kind: "post-process-task", intrinsic: name, composite: true };
+    };
+    /**
+     * A screen-space effect task, as the entry compiler decides it
+     * (`decideScreenSpaceTask`): recorded in reach order, its textures,
+     * camera and light spelled at run time.
+     */
+    const screenSpaceCall = (name: string, call: IrExpression): Reached => {
+        const options =
+            argument(call, 0) ??
+            refuse(call.node, `${name} takes its descriptor.`);
+        if (argument(call, 2) === undefined)
+            refuse(
+                call.node,
+                `${name} without a scene is not supported: ${SCREEN_SPACE_TASK.sceneRequired}`,
+            );
+        for (const feature of frameGraphTaskFeatures(true))
+            reachFeature(feature, call.node);
+        reachFeature(SCREEN_SPACE_TASK.feature, call.node);
+        for (const texture of ["sourceTexture", "depthTexture", "targetTexture"]) {
+            const value = objectField(options, texture);
+            if (value) renderTargetSlot(value, `${name}'s ${texture}`);
+        }
+        const descriptor = reachedTaskDescriptor(options, pinnedEnumArgument);
+        const targets = namedTargets(options, descriptor);
+        const decided = decideScreenSpaceTask(
+            descriptor,
+            name,
+            sceneManifest.screenSpaceTasks.length,
+        );
+        sceneManifest.recordScreenSpaceTask(decided.manifest);
+        preparedCalls.set(call, (engine, operands) =>
+            SCREEN_SPACE_TASK.cpp(
+                engine,
+                decided.manifest.taskIndex,
+                decided.cpp(
+                    spelledTaskDescriptor(
+                        spelledOperand(call, name, operands)(0),
+                        targets,
+                    ),
+                ),
+            ),
+        );
+        return { kind: "screen-space-task", manifest: decided.manifest };
     };
     let pbrMaterialCalls = 0;
     /**
@@ -2978,7 +3078,7 @@ function reachOnce(
         enumName: string,
     ): string | undefined => {
         const known = generationValue(value);
-        return ts.isExpression(value.node)
+        const member = ts.isExpression(value.node)
             ? pinnedEnumMemberNamed(
                   moduleReferences.symbols,
                   value.node,
@@ -2986,6 +3086,10 @@ function reachOnce(
                   typeof known === "number" ? known : undefined,
               )
             : undefined;
+        // A read of a literal the path holds (`entry.type` of a list's
+        // element): the member its field names (`literalRead`).
+        const read = member === undefined ? literalRead(value) : undefined;
+        return member ?? (read && pinnedEnumArgument(read, enumName));
     };
     const knownString = (call: IrExpression, index: number, name: string) => {
         const value = argument(call, index);
@@ -3217,8 +3321,24 @@ function reachOnce(
             args[0]?.kind === "property-animation-group"
                 ? PROPERTY_GROUP_OPERATIONS[name]
                 : undefined;
-        for (const feature of propertyVariant?.features ?? reached.features)
+        // A task add on a frame-graph context runs the context's, which
+        // builds no default render task (`FRAME_GRAPH_CONTEXT_TASK_OPERATIONS`).
+        const contextVariant =
+            args[0]?.kind === "frame-graph-context"
+                ? FRAME_GRAPH_CONTEXT_TASK_OPERATIONS[name]
+                : undefined;
+        for (const feature of (propertyVariant ?? contextVariant)?.features ??
+            reached.features)
             reachFeature(feature, call.node);
+        if (contextVariant)
+            preparedCalls.set(call, (engine, [context, task]) =>
+                task?.handle === "task"
+                    ? contextVariant.spell(engine, [context?.cpp ?? "", task.cpp])
+                    : refuse(
+                          call.node,
+                          `${name} adds a render task to a frame-graph context here.`,
+                      ),
+            );
         if (propertyVariant)
             preparedCalls.set(call, (engine, [group, ...operands]) =>
                 propertyVariant.spell(engine, [
@@ -3292,9 +3412,12 @@ function reachOnce(
             };
         if (postProcessEffect(name) || postProcessComposite(name))
             return postProcessCall(name, call);
+        if (isScreenSpaceIntrinsic(name)) return screenSpaceCall(name, call);
         switch (name) {
             case "createSurface":
                 return { kind: "surface" };
+            case "createFrameGraphContext":
+                return { kind: "frame-graph-context" };
             case "createMorphTargets":
                 return { kind: "morph-targets" };
             case "createSkeleton":
@@ -3649,14 +3772,18 @@ function reachOnce(
                     signature: descriptor.signature,
                 };
             }
-            case "createRenderTargetTexture": {
+            case "createRenderTargetTexture":
+            case "createSurfaceRenderTargetTexture": {
                 const options = argument(call, 1);
                 if (!options)
-                    return refuse(
-                        call.node,
-                        "createRenderTargetTexture takes its descriptor.",
-                    );
+                    return refuse(call.node, `${name} takes its descriptor.`);
                 const descriptor = renderTargetDescriptor(options);
+                const surfaceSized = name === "createSurfaceRenderTargetTexture";
+                if (descriptor.surfaceSized !== surfaceSized)
+                    refuse(
+                        call.node,
+                        renderTargetTextureDimensionsRefusal(name, surfaceSized),
+                    );
                 // The depth provider: `withSampledDepthTexture`, or none.
                 const provider = argument(call, 2);
                 const providerValue = provider && generationValue(provider);
@@ -5599,6 +5726,7 @@ function reachOnce(
                         `shadow_options_${index}`,
                         (struct) =>
                             reached.spell(engine, ["", at(1).cpp, struct]),
+                        (message) => refuse(call.node, message),
                     );
                 });
                 return { kind: "shadow-generator", index };
@@ -6161,6 +6289,10 @@ function reachOnce(
             }
             case "createEffectRenderTask":
             case "createUniformEffectRenderTask": {
+                reachFeature(
+                    effectTaskRendererFeature(argument(call, 2) !== undefined),
+                    call.node,
+                );
                 const options = argument(call, 0);
                 retainedClearColor(
                     options && objectField(options, "clearColor"),
@@ -7392,7 +7524,7 @@ function reachOnce(
                 if (args[0]?.kind === "scene" && args[0].surface) {
                     for (const feature of SURFACE_SCENE_REGISTRATION.features)
                         reachFeature(feature, call.node);
-                    storeSpellings.set(call.node, {
+                    storeSpellings.set(call, {
                         kind: "surface-scene-registration",
                     });
                 } else sceneRegistrations.push(call.node);
@@ -7464,19 +7596,19 @@ function reachOnce(
      */
     const ssaoRead = (
         owner: Reached | undefined,
-        node: ts.Node,
+        read: IrExpression,
         name: string,
     ): void => {
         const ssao = ssaoReachedRecord(owner);
         const field = ssao && SSAO_RECORD_FIELDS[ssao.record][name];
         if (ssao && field)
-            storeSpellings.set(node, {
+            storeSpellings.set(read, {
                 kind: "ssao-setting",
                 record: ssao.record,
                 field,
             });
         else if (ssao?.record === "task" && name === "normalTexture")
-            storeSpellings.set(node, { kind: "ssao-normal", input: "read" });
+            storeSpellings.set(read, { kind: "ssao-normal", input: "read" });
     };
     /** A store to an engine object's property; `plain` for `=`, not a compound one. */
     /**
@@ -7617,10 +7749,11 @@ function reachOnce(
         owner: Reached | undefined,
         name: string,
         value: Reached | undefined,
-        node: ts.Node,
+        site: IrExpression,
         stored: IrExpression,
         plain: boolean,
     ): void => {
+        const node = site.node;
         // An SSAO record's setting (`writtenSsaoSetting`), or a task's
         // normal input, as the entry compiler's `emitSsaoSettingAssignment`
         // records it: a setting that selects programs makes composition
@@ -7665,7 +7798,7 @@ function reachOnce(
                     );
                 }
                 sceneManifest.recordSsaoLiveSetting("normal", ssao.manifest);
-                storeSpellings.set(node, {
+                storeSpellings.set(site, {
                     kind: "ssao-normal",
                     input: !input
                         ? "none"
@@ -7680,7 +7813,7 @@ function reachOnce(
             );
             if (field.live)
                 sceneManifest.recordSsaoLiveSetting(field.live, ssao.manifest);
-            storeSpellings.set(node, {
+            storeSpellings.set(site, {
                 kind: "ssao-setting",
                 record: ssao.record,
                 field,
@@ -7703,7 +7836,22 @@ function reachOnce(
                 );
             if (!plain)
                 refuse(node, "A post-process option takes a plain store.");
-            storeSpellings.set(node, { kind: "post-process-param", slot });
+            storeSpellings.set(site, { kind: "post-process-param", slot });
+            return;
+        }
+        // A screen-space task's enabled gate or scalar setting, a field of
+        // its record the generated frame function reads.
+        if (owner?.kind === "screen-space-task") {
+            if (!plain)
+                refuse(node, "A screen-space setting takes a plain store.");
+            storeSpellings.set(site, {
+                kind: "screen-space-setting",
+                ...SCREEN_SPACE_TASK.setting(
+                    owner.manifest.intrinsic,
+                    name,
+                    (message) => refuse(node, message),
+                ),
+            });
             return;
         }
         // A material's record field store: one family's member
@@ -7764,18 +7912,25 @@ function reachOnce(
             reachFeature(deformation.feature, node);
             return;
         }
-        if (owner?.kind === "mesh" && name === "receiveShadows") {
+        // A scene mesh's, or a mesh only the run knows (a loaded
+        // container's), which composes the dynamic receivers.
+        if (
+            (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
+            name === "receiveShadows"
+        ) {
             if (!plain)
                 refuse(node, "A mesh's receiveShadows takes a plain store.");
             const known = generationValue(stored);
+            const sceneMeshIndex =
+                owner.kind === "mesh" ? owner.sceneMeshIndex : undefined;
             recordReceiveShadowsStore(
                 sceneManifest,
-                owner.sceneMeshIndex,
+                sceneMeshIndex,
                 typeof known === "boolean" ? known : undefined,
             );
-            storeSpellings.set(node, {
+            storeSpellings.set(site, {
                 kind: "receive-shadows",
-                profiled: owner.sceneMeshIndex !== undefined,
+                profiled: sceneMeshIndex !== undefined,
             });
             return;
         }
@@ -7799,7 +7954,7 @@ function reachOnce(
             if (name === "uAng")
                 facts.uAng = typeof known === "number" ? known : null;
             textureObjectFacts.set(owner, facts);
-            storeSpellings.set(node, {
+            storeSpellings.set(site, {
                 kind: "texture-uv",
                 record: uv.record,
                 ...(typeof known === "boolean" ? { known } : {}),
@@ -7825,7 +7980,7 @@ function reachOnce(
                     );
                 const { features: reached } = standardDiffuseTexture("stored");
                 for (const feature of reached) reachFeature(feature, node);
-                storeSpellings.set(node, {
+                storeSpellings.set(site, {
                     kind: "diffuse-texture",
                     storage: "stored",
                 });
@@ -7850,7 +8005,7 @@ function reachOnce(
                 value.storage === "render" ? "stored" : value.storage;
             const { features: reached } = standardDiffuseTexture(storage);
             for (const feature of reached) reachFeature(feature, node);
-            storeSpellings.set(node, { kind: "diffuse-texture", storage });
+            storeSpellings.set(site, { kind: "diffuse-texture", storage });
             return;
         }
         // A PBR texture prop on a loaded material each mesh of a proven
@@ -7873,7 +8028,7 @@ function reachOnce(
                 );
             reachFeature("material:pbr", node);
             boundTextures.add(value);
-            storeSpellings.set(node, {
+            storeSpellings.set(site, {
                 kind: "pbr-texture",
                 slot: slotProp.slot,
                 view: true,
@@ -7910,7 +8065,7 @@ function reachOnce(
                 ts.isBinaryExpression(node) &&
                     runsForEveryRenderable(node, walk),
             );
-            storeSpellings.set(node, {
+            storeSpellings.set(site, {
                 kind: "pbr-texture",
                 slot: slotProp.slot,
             });
@@ -8249,7 +8404,7 @@ function reachOnce(
         const loadedMesh: Reached = { kind: "runtime-mesh" };
         const walked = name === "material" && recursiveMeshWalkStore(stored.node);
         if (walked)
-            storeSpellings.set(stored.node, { kind: "walked-mesh-material" });
+            storeSpellings.set(stored, { kind: "walked-mesh-material" });
         const owner =
             reachedOwner ??
             (name === "material" &&
@@ -8369,7 +8524,7 @@ function reachOnce(
             owner,
             name,
             value,
-            stored.node,
+            stored,
             stored.value,
             stored.operator === undefined,
         );
@@ -8456,6 +8611,10 @@ function reachOnce(
                             ? renderTargetTextureMember(owner, name)
                             : owner?.kind === "material"
                               ? materialTexture(name)
+                              : owner?.kind === "frame-graph-context"
+                                ? name === FRAME_GRAPH_CONTEXT.graph
+                                    ? owner
+                                    : undefined
                               : owner?.kind !== "scene"
                                 ? undefined
                                 : name === "camera"
@@ -8637,7 +8796,7 @@ function reachOnce(
                     }
                 },
             );
-        storeSpellings.set(node, {
+        storeSpellings.set(value, {
             kind: "material-plugins",
             signature: recordMaterialPluginList(
                 sceneManifest,
@@ -8670,7 +8829,7 @@ function reachOnce(
                     helperDataRead(owner, value.name, "", ""));
             if (helper?.feature) reachFeature(helper.feature, value.node);
             if (owner === "scene-node" && value.name === "name")
-                storeSpellings.set(value.node, { kind: "scene-node-name" });
+                storeSpellings.set(value, { kind: "scene-node-name" });
             if (owner === "material" && value.name === "inputs")
                 reachFeature(NODE_INPUTS_FEATURE, value.node);
             if (owner === "scene" && value.name === "defaultRenderTask")
@@ -8799,7 +8958,7 @@ function reachOnce(
                     value.node,
                     "A PBR layer field written on a material without installPbrTracking after its layer's setter, whose UBO the pin re-uploads only at a later dirty mark, is not reached.",
                 );
-            storeSpellings.set(value.node, {
+            storeSpellings.set(value, {
                 kind: "tracked-layer-field",
                 field,
             });
@@ -9304,7 +9463,7 @@ function reachOnce(
                 return refuse(read.node, ENTITIES_LIST_REFUSALS.container);
             const refusal = loaderFlattenedContainerRefusal(owner.asset);
             if (refusal) return refuse(read.node, refusal);
-            storeSpellings.set(read.node, {
+            storeSpellings.set(read, {
                 kind: "mesh-walk-fill",
                 walk: demandMeshWalk(sceneManifest, owner.asset, {
                     kind: "preorder",
@@ -9322,7 +9481,7 @@ function reachOnce(
                 "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.",
             );
         reachFeature("scene:node-hierarchy", read.node);
-        storeSpellings.set(read.node, { kind: "asset-entities" });
+        storeSpellings.set(read, { kind: "asset-entities" });
     };
     /** Whether this container's `entities` read is the loop of a proven recursive fill (`recursiveMeshFlattenFill`). */
     const fillOfEntities = (read: IrExpression): boolean => {
@@ -9500,7 +9659,7 @@ function reachOnce(
                 return thisInstance(value);
             case "property": {
                 const owner = expression(value.object);
-                ssaoRead(owner, value.node, value.name);
+                ssaoRead(owner, value, value.name);
                 // Only an SSAO task publishes temporal settings, which
                 // emission spells off any task (`ssaoTemporalCpp`).
                 if (
@@ -9689,6 +9848,7 @@ function reachOnce(
                             value.node,
                         );
                     }
+                    if (eachElement(value)) return undefined;
                     // What the call evaluates runs here, in run order: its
                     // receiver and its arguments (a load it is handed); a
                     // function it is handed is walked out of order
@@ -10007,7 +10167,7 @@ function reachOnce(
                     stored?.kind === "animation-group-mask"
                 ) {
                     reachFeature(ANIMATION_GROUP_MASK_FEATURE, value.node);
-                    storeSpellings.set(value.node, stored);
+                    storeSpellings.set(value, stored);
                 }
                 // A rect area light's emission, a processed image (or a
                 // case split's selection of them, `splitCreationCases`).
@@ -10027,7 +10187,7 @@ function reachOnce(
                         .map((image) => unstoredAreaLightImages.delete(image))
                         .includes(true)
                 )
-                    storeSpellings.set(value.node, {
+                    storeSpellings.set(value, {
                         kind: "area-light-emission",
                     });
                 if (
@@ -10057,7 +10217,7 @@ function reachOnce(
                         owner,
                         value.target.name,
                         stored,
-                        value.node,
+                        value,
                         value.value,
                         value.operator === undefined,
                     );
@@ -10215,6 +10375,8 @@ function reachOnce(
         loopBody: IrBlock,
         paths: readonly {
             readonly known: ReadonlyMap<IrLocal, GenerationValue>;
+            /** Locals generation reads at a literal (`withPathValues`). */
+            readonly literals?: ReadonlyMap<IrLocal, IrExpression>;
             readonly bound?: readonly [IrLocal, Reached | undefined];
         }[],
     ): void => {
@@ -10231,11 +10393,17 @@ function reachOnce(
                     if (element) values.set(local, element);
                     else values.delete(local);
                 }
+                // A `return` ends the path: a callback's call
+                // (`eachElement`); a loop's body holds none (`leavesEarly`).
                 const walk = () =>
-                    withPathValues(path.known, () => {
-                        for (const inner of loopBody.statements)
-                            statement(inner);
-                    });
+                    withPathValues(
+                        path.known,
+                        () => {
+                            for (const inner of loopBody.statements)
+                                if (statement(inner)) break;
+                        },
+                        path.literals,
+                    );
                 if (paths.length > 1) inWalk(walk);
                 else walk();
             }
@@ -10374,6 +10542,62 @@ function reachOnce(
             return true;
         }
         inPlace(loop.body, () => reachUnordered(loop.body));
+        return true;
+    };
+    /**
+     * `list.forEach(callback)` over an array generation knows (its values,
+     * or a read-only array literal's elements, `literalElements`), its callback
+     * a function literal whose body runs an engine operation that reaches
+     * no other way out of run order (`needsRunOrder`): the callback's body
+     * walked once per element in run order (`walkPaths`), as the entry
+     * compiler unrolls it, its element and index parameters at each
+     * element's values, a `return` ending that element's call. Whether it
+     * was; any other call is walked as its operands.
+     */
+    const eachElement = (call: IrExpression): boolean => {
+        const taker = forEachElementTaker(call);
+        const literal =
+            taker && call.kind === "call"
+                ? unview(call.arguments[0]!.value)
+                : undefined;
+        if (!taker || literal?.kind !== "closure") return false;
+        const { receiver } = taker;
+        const fn = literal.function;
+        const [element, index] = fn.parameters;
+        if (
+            fn.async ||
+            fn.generator ||
+            !needsRunOrder(fn.body, parametersOf(fn))
+        )
+            return false;
+        // Each element as generation knows it: its value, or the literal a
+        // read-only array literal holds there (`literalElements`).
+        const known = generationValue(receiver);
+        const values = Array.isArray(known) ? known : undefined;
+        const literals = values ? undefined : literalElements(receiver);
+        const count = values?.length ?? literals?.length;
+        if (count === undefined) return false;
+        const list = expression(receiver);
+        // Walked in run order at each element: not again out of it.
+        followed.add(fn);
+        walkPaths(
+            call.node,
+            fn.body,
+            Array.from({ length: count }, (_, at) => ({
+                known: new Map<IrLocal, GenerationValue>([
+                    ...(element && values
+                        ? [[element.local, values[at]] as const]
+                        : []),
+                    ...(index ? [[index.local, at] as const] : []),
+                ]),
+                ...(element && literals
+                    ? { literals: new Map([[element.local, literals[at]!]]) }
+                    : {}),
+                ...(element && list?.kind === "tuple"
+                    ? { bound: [element.local, list.values[at]] as const }
+                    : {}),
+            })),
+        );
         return true;
     };
     /**
@@ -10697,6 +10921,45 @@ function reachOnce(
         recordParticleAliveGuard(particleBake, owner, test.operator, value);
         return true;
     };
+    /**
+     * The case a `switch` runs from where the current path settles it: its
+     * discriminant and every case test generation knows (`withPathValues`),
+     * and the only jumps in its cases an unlabeled `break` among a case's
+     * own statements; the first case strictly equal, else `default`.
+     * Undefined otherwise.
+     */
+    const settledCase = (
+        each: IrStatement & { kind: "switch" },
+    ): number | undefined => {
+        const known = generationValue(each.discriminant);
+        if (known === UNKNOWN_AT_GENERATION) return undefined;
+        let jumps = 0;
+        let trailing = 0;
+        for (const { body } of each.cases) {
+            walker(
+                () => undefined,
+                (statement) => {
+                    if (statement.kind === "break" || statement.kind === "continue")
+                        jumps++;
+                },
+            ).block(body);
+            trailing += body.statements.filter(
+                (inner) => inner.kind === "break" && !inner.label,
+            ).length;
+        }
+        if (jumps !== trailing) return undefined;
+        let fallback: number | undefined;
+        for (const [index, { test }] of each.cases.entries()) {
+            if (!test) {
+                fallback = index;
+                continue;
+            }
+            const value = generationValue(test);
+            if (value === UNKNOWN_AT_GENERATION) return undefined;
+            if (value === known) return index;
+        }
+        return fallback;
+    };
     /** A statement in run order; a `return`'s value is what it returns. */
     const statement = (
         each: IrStatement,
@@ -10764,6 +11027,18 @@ function reachOnce(
                 if (finished) return finished;
             }
             return result;
+        } else if (each.kind === "switch" && settledCase(each) !== undefined) {
+            // A switch the current path settles: the matched case's
+            // statements and the ones it falls through to run in order, as
+            // a block, to its `break`.
+            for (const block of each.cases
+                .slice(settledCase(each))
+                .map((each) => each.body))
+                for (const inner of block.statements) {
+                    if (inner.kind === "break") return undefined;
+                    const result = statement(inner);
+                    if (result) return result;
+                }
         } else if (each.kind === "if" && taken !== undefined) {
             // A test the current path settles (a followed call's argument,
             // a loop's element, `withPathValues`): its branch runs in order,
@@ -11157,6 +11432,9 @@ function reachOnce(
             name === "setPbrLightmap" ? enclosingWalk(call.node) : undefined;
         if (
             recordsNothingPerCall(operation) ||
+            // A mesh a task draws with its own material records nothing:
+            // only a material override does (`addMeshToTask`).
+            (name === "addMeshToTask" && argument(call, 2) === undefined) ||
             (walk !== undefined && iteratesSceneMeshes(walk, holdsScene)) ||
             (name === "setShadowTaskCasterMeshes" &&
                 added !== undefined &&
@@ -11415,7 +11693,7 @@ function reachOnce(
             if (pushCall(value) || mapCall(value, "set")) pushes.push(value);
             // An SSAO record's setting read wherever it runs.
             if (value.kind === "property" && ssaoMember(value))
-                ssaoRead(runtimeValue(value.object), value.node, value.name);
+                ssaoRead(runtimeValue(value.object), value, value.name);
             const name = engineCallName(value);
             const fn = programCallee(value);
             if (name !== undefined) calls.push({ name, call: value });
@@ -11498,13 +11776,17 @@ function reachOnce(
                     return nodeInputTextureStore(stored, false);
                 const owner = runtimeValue(stored.target.object);
                 // A live slot's guarded store records the same wherever it
-                // runs (`presenceGuardedSlotStores`).
-                if (guardedSlotStores.has(stored.node))
+                // runs (`presenceGuardedSlotStores`), as does a screen-space
+                // task's setting: a field of its record.
+                if (
+                    guardedSlotStores.has(stored.node) ||
+                    owner?.kind === "screen-space-task"
+                )
                     return store(
                         owner,
                         stored.target.name,
                         runtimeValue(stored.value),
-                        stored.node,
+                        stored,
                         stored.value,
                         stored.operator === undefined,
                     );
@@ -11617,7 +11899,7 @@ function reachOnce(
                                 "platform:packaged-fetch",
                                 expression.node,
                             );
-                            storeSpellings.set(expression.node, {
+                            storeSpellings.set(expression, {
                                 kind: "packaged-fetch",
                                 cpp: (selected) =>
                                     packagedFetchCpp(
@@ -11862,7 +12144,7 @@ function reachOnce(
                     attribute.toLowerCase() === "style" &&
                     typeof known === "string"
                 )
-                    storeSpellings.set(expression.node, {
+                    storeSpellings.set(expression, {
                         kind: "style-attribute",
                         declarations: uiStyles.lowerUiAttributeLiteral(
                             "style",
@@ -11887,7 +12169,7 @@ function reachOnce(
                 const sources = (alternativesOf ??=
                     stringAlternatives(program))(expression.value);
                 if (sources)
-                    storeSpellings.set(expression.node, {
+                    storeSpellings.set(expression, {
                         kind: "lowered-alternatives",
                         alternatives: sources.map((source) => ({
                             source,
@@ -11917,7 +12199,7 @@ function reachOnce(
                         `${native}:${known}`,
                         expression.value.node,
                     );
-                    storeSpellings.set(expression.node, {
+                    storeSpellings.set(expression, {
                         kind: "audited-style",
                     });
                 }
@@ -11939,7 +12221,7 @@ function reachOnce(
                     "A <style> element's text is a sheet generation knows here, stored whole.",
                 );
             const lowered = uiStyles.lowerUiStyleSheet(sheet, expression.node);
-            storeSpellings.set(expression.node, {
+            storeSpellings.set(expression, {
                 kind: "style-sheet",
                 statements: (engine, element) =>
                     uiStyles.uiStyleSheetCpp(engine, element, lowered),
@@ -13392,6 +13674,14 @@ function spelledTaskDescriptor(
             targets.has(name) ? field(name).cpp : "bbl::RenderTargetHandle{}",
         sourceTarget: (name) => field(name).cpp,
         camera: (name) => field(name).cpp,
+        light: (name) => {
+            const owner = field(name).owner?.();
+            return owner?.handle === "light"
+                ? owner.cpp
+                : bag.fail(
+                      `${name} must be a light's own direction or an {x, y, z} literal.`,
+                  );
+        },
         task: (name) => field(name).cpp,
         condition: (name) => spelled(field(name).boolean?.(), name),
         string: (name) => spelled(field(name).text?.(), name),
@@ -13504,58 +13794,91 @@ function lightShadowGenerator(light: Value): Reached | undefined {
  * A shadow generator factory's options (an object literal of its row's
  * names) as the reach decides them: what generation knows of each, and the
  * sizes of the artifacts generation makes from them, which their row
- * decides (`shadowGeneratorOptionCpp`).
+ * decides (`shadowGeneratorOptionCpp`); where a conditional spread
+ * decides some (`conditionalOptionLiteral`), its test and each arm's.
  */
-interface ShadowGeneratorOptions {
-    readonly known: ReadonlyMap<
-        string,
-        GenerationValue | typeof UNKNOWN_AT_GENERATION
-    >;
-    readonly sizes: Record<string, number>;
+type ShadowGeneratorOptions =
+    | {
+          readonly known: ReadonlyMap<
+              string,
+              GenerationValue | typeof UNKNOWN_AT_GENERATION
+          >;
+          readonly sizes: Record<string, number>;
+      }
+    | {
+          readonly sizes: Record<string, number>;
+          readonly then: ShadowGeneratorOptions;
+          readonly otherwise: ShadowGeneratorOptions;
+      };
+
+/** The options a run-time test selects between may not decide generated artifacts (`CONDITIONAL_OPTIONS.fixed`). */
+function shadowFixedOptions(spec: ShadowGeneratorFactory): readonly string[] {
+    return [...spec.generationResolved, "forceRefreshEveryFrame"];
 }
 
 function shadowGeneratorOptions(
     spec: ShadowGeneratorFactory,
     options: IrExpression | undefined,
 ): ShadowGeneratorOptions {
-    const known = new Map<
-        string,
-        GenerationValue | typeof UNKNOWN_AT_GENERATION
-    >();
-    const sizes: Record<string, number> = {};
-    if (!options) return { known, sizes };
-    const object = unview(options);
-    if (object.kind !== "object")
-        return refuse(
-            options.node,
-            `${spec.article}'s options are an object literal here.`,
-        );
-    const names = [...spec.options, ...(spec.unread ?? [])];
-    for (const field of object.layout.fields) {
-        if (!names.includes(field.name))
-            refuse(
-                options.node,
-                `${spec.article} has no option '${field.name}'.`,
-            );
-        const value = objectField(options, field.name);
-        if (!value) continue;
-        const generation = generationValue(value);
-        known.set(field.name, generation);
-        // What generation decides, decided now; the rest is the run's.
-        if (
-            spec.generationResolved.includes(field.name) ||
-            field.name === "forceRefreshEveryFrame"
-        )
-            shadowGeneratorOptionCpp(
-                spec,
-                field.name,
-                shadowOptionSource(generation, (message) =>
-                    refuse(value.node, message),
-                ),
-                sizes,
-            );
-    }
-    return { known, sizes };
+    if (!options) return { known: new Map(), sizes: {} };
+    const conditional = conditionalOptionLiteral(options);
+    const literal: OptionLiteral =
+        conditional ??
+        (unview(options).kind === "object"
+            ? { fields: objectFields(options)! }
+            : refuse(
+                  options.node,
+                  `${spec.article}'s options are an object literal here.`,
+              ));
+    // A value only one arm holds is spelled where its arm is selected.
+    const shared = (value: IrExpression, other: OptionLiteral): boolean =>
+        "fields" in other
+            ? [...other.fields.values()].includes(value)
+            : shared(value, other.then) && shared(value, other.otherwise);
+    const decide = (
+        each: OptionLiteral,
+        other: OptionLiteral | undefined,
+    ): ShadowGeneratorOptions => {
+        if (!("fields" in each)) {
+            if (hasEffects(each.condition, false))
+                refuse(each.condition.node, CONDITIONAL_OPTIONS.predicate);
+            const then = decide(each.then, each.otherwise);
+            const otherwise = decide(each.otherwise, each.then);
+            for (const name of new Set([
+                ...Object.keys(then.sizes),
+                ...Object.keys(otherwise.sizes),
+            ]))
+                if (then.sizes[name] !== otherwise.sizes[name])
+                    refuse(options.node, CONDITIONAL_OPTIONS.fixed(name));
+            return { sizes: then.sizes, then, otherwise };
+        }
+        const known = new Map<
+            string,
+            GenerationValue | typeof UNKNOWN_AT_GENERATION
+        >();
+        const sizes: Record<string, number> = {};
+        const names = [...spec.options, ...(spec.unread ?? [])];
+        for (const [name, value] of each.fields) {
+            if (!names.includes(name))
+                refuse(options.node, `${spec.article} has no option '${name}'.`);
+            if (other && !shared(value, other) && hasEffects(value, false))
+                refuse(value.node, CONDITIONAL_OPTIONS.plainValues);
+            const generation = generationValue(value);
+            known.set(name, generation);
+            // What generation decides, decided now; the rest is the run's.
+            if (shadowFixedOptions(spec).includes(name))
+                shadowGeneratorOptionCpp(
+                    spec,
+                    name,
+                    shadowOptionSource(generation, (message) =>
+                        refuse(value.node, message),
+                    ),
+                    sizes,
+                );
+        }
+        return { known, sizes };
+    };
+    return decide(literal, undefined);
 }
 
 /**
@@ -13587,7 +13910,9 @@ function shadowOptionSource(
  * A shadow generator's creation: its options' struct over the row's
  * defaults, an option generation does not know bound first, in source
  * order, as the options evaluate before the call; one the factory never
- * reads evaluated and dropped.
+ * reads evaluated and dropped. Under a conditional spread, each arm's
+ * options resolve apart and the spread's test selects those that differ
+ * (`resolvedBagOptions`), an option both arms read bound once.
  */
 function shadowGeneratorCpp(
     spec: ShadowGeneratorFactory,
@@ -13596,33 +13921,71 @@ function shadowGeneratorCpp(
     esmIndex: string | undefined,
     prefix: string,
     create: (struct: string) => string,
+    fail: (message: string) => never,
 ): string {
-    const resolved = new Map(Object.entries(spec.defaults));
-    if (esmIndex !== undefined) resolved.set("esmIndex", esmIndex);
     const bindings: string[] = [];
-    for (const name of bag?.names ?? []) {
-        const field = bag?.field?.(name);
-        const known = options.known.get(name);
-        if (!field || known === undefined) continue;
-        const runTime = known === UNKNOWN_AT_GENERATION;
-        if (spec.unread?.includes(name)) {
-            if (runTime) bindings.push(`static_cast<void>(${field.cpp});`);
-            continue;
+    const bound = new Map<string, string>();
+    const resolveArm = (
+        each: ShadowGeneratorOptions,
+        literal: SpelledField | undefined,
+    ): Record<string, string> => {
+        if (!("known" in each)) {
+            const arms = literal?.arms;
+            if (!arms)
+                return fail(
+                    `${spec.article}'s conditional options are not spelled here.`,
+                );
+            return selectConditionalOptions(
+                conditionalTestCpp(arms.condition),
+                resolveArm(each.then, arms.then),
+                resolveArm(each.otherwise, arms.otherwise),
+                shadowFixedOptions(spec),
+                fail,
+            );
         }
-        const spelled = shadowGeneratorOptionCpp(
-            spec,
-            name,
-            shadowOptionSource(known, field.fail, field),
-            {},
-        );
-        const local = `${prefix}_${name}`;
-        if (runTime) bindings.push(`const auto ${local} = ${spelled};`);
-        resolved.set(name, runTime ? local : spelled);
-    }
+        const resolved: Record<string, string> = { ...spec.defaults };
+        if (esmIndex !== undefined) resolved["esmIndex"] = esmIndex;
+        for (const name of literal?.names ?? []) {
+            const field = literal?.field?.(name);
+            const known = each.known.get(name);
+            if (!field || known === undefined) continue;
+            const runTime = known === UNKNOWN_AT_GENERATION;
+            if (spec.unread?.includes(name)) {
+                if (runTime && !bound.has(field.cpp)) {
+                    bound.set(field.cpp, "");
+                    bindings.push(`static_cast<void>(${field.cpp});`);
+                }
+                continue;
+            }
+            const spelled = shadowGeneratorOptionCpp(
+                spec,
+                name,
+                shadowOptionSource(known, field.fail, field),
+                {},
+            );
+            if (!runTime) {
+                resolved[name] = spelled;
+                continue;
+            }
+            let local = bound.get(spelled);
+            if (local === undefined) {
+                // Its option's name, numbered where an arm binds another value under it.
+                const taken = new Set(bound.values());
+                local = `${prefix}_${name}`;
+                for (let each = 1; taken.has(local); each++)
+                    local = `${prefix}_${name}_${each}`;
+                bound.set(spelled, local);
+                bindings.push(`const auto ${local} = ${spelled};`);
+            }
+            resolved[name] = local;
+        }
+        return resolved;
+    };
+    const resolved = resolveArm(options, bag);
     const struct = `${spec.optionsStruct}{${spec.emitted
         .map((name) => {
             // Every option has its row's default; the ESM row's ordinal is set above.
-            const spelled = resolved.get(name);
+            const spelled = resolved[name];
             if (spelled === undefined)
                 throw new Error(`${spec.article} has no default for ${name}.`);
             return spelled;
