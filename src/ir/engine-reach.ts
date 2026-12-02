@@ -12932,6 +12932,52 @@ function reachOnce(
         runtimeProfileConstructionIntrinsics.has(name) &&
         engineOperation(name)?.result === "material";
     /**
+     * Whether nothing changes the length of the array a local holds: each
+     * read of it an element read or a `length` read no store targets, or a
+     * `for...of`'s iterable.
+     */
+    const lengthKept = (local: IrLocal): boolean => {
+        const targets = new Set<object>();
+        for (const fn of program.functions)
+            walkFunction(fn, (each) => {
+                if (
+                    each.kind === "assign" ||
+                    each.kind === "update" ||
+                    each.kind === "delete"
+                )
+                    targets.add(each.target);
+            });
+        let reads = 0;
+        let kept = 0;
+        // The local itself, or one branch of a choice of it.
+        const holds = (value: IrExpression): boolean => {
+            const read = unview(value);
+            return read.kind === "conditional"
+                ? holds(read.then) || holds(read.otherwise)
+                : read.kind === "local" && read.local === local;
+        };
+        for (const fn of program.functions)
+            walkFunction(
+                fn,
+                (each) => {
+                    if (each.kind === "local" && each.local === local) reads++;
+                    if (
+                        (each.kind === "element" ||
+                            (each.kind === "property" &&
+                                each.name === "length")) &&
+                        !targets.has(each) &&
+                        holds(each.object)
+                    )
+                        kept++;
+                },
+                (statement) => {
+                    if (statement.kind === "for-of" && holds(statement.iterable))
+                        kept++;
+                },
+            );
+        return reads === kept;
+    };
+    /**
      * A counted loop's bound: the number generation knows, or the length
      * of an array literal run order bound unchanged (`boundValue`).
      */
@@ -12943,7 +12989,24 @@ function reachOnce(
             read.kind === "property" && read.name === "length"
                 ? boundValue(read.object)
                 : undefined;
-        return list?.kind === "tuple" ? list.values.length : undefined;
+        if (list?.kind === "tuple") return list.values.length;
+        // An array literal a local never reassigned holds, every read of
+        // which keeps its length (`lengthKept`): its length.
+        const holder =
+            read.kind === "property" && read.name === "length"
+                ? unview(read.object)
+                : undefined;
+        const literal =
+            holder?.kind === "local" &&
+            !holder.local.reassigned &&
+            lengthKept(holder.local)
+                ? localInitializer(holder.local)
+                : undefined;
+        const array = literal && unview(literal);
+        return array?.kind === "array" &&
+            !array.elements.some((element) => element.spread)
+            ? array.elements.length
+            : undefined;
     };
     /**
      * A counted loop's shape (`staticIndexLoopShape`) where generation
@@ -14386,6 +14449,8 @@ function reachOnce(
                 if (readsAny(value.value, parameters)) needs = true;
             if (runOrderOnly(value)) needs = true;
             const name = engineCallName(value);
+            // A thin-instance pool is attached in run order only.
+            if (name === "setThinInstances") needs = true;
             const reached = name !== undefined && engineOperation(name);
             // A thin-instance operation takes a mesh the reach knows: one a
             // parameter passes, only the walk of each call knows.
@@ -14626,6 +14691,31 @@ function reachOnce(
             joined = joined === each ? joined : selectedMaterial(joined, each);
         return known.every((each) => each !== undefined) ? joined : undefined;
     };
+    /**
+     * An element of the list a local never reassigned holds from a
+     * `list.map(callback)`: what the callback's one returned value holds
+     * at run time.
+     */
+    const mappedElementOf = (list: IrExpression): Reached | undefined => {
+        const holder = unview(list);
+        const initializer =
+            holder.kind === "local" && !holder.local.reassigned
+                ? localInitializer(holder.local)
+                : undefined;
+        const mapped = initializer && unview(initializer);
+        const [callback] =
+            mapped?.kind === "call" &&
+            mapped.callee.kind === "intrinsic" &&
+            mapped.callee.name === "Array.prototype.map"
+                ? mapped.arguments
+                : [];
+        const fn =
+            callback && !callback.spread
+                ? callbackFunction(callback.value, program)
+                : undefined;
+        const last = fn && !fn.async && !fn.generator ? returnedLast(fn) : undefined;
+        return last && runtimeValue(last.returned);
+    };
     const runtimeValue = (
         value: IrExpression | undefined,
     ): Reached | undefined => {
@@ -14656,7 +14746,8 @@ function reachOnce(
             return (
                 elementOf(runtimeValue(read.object)) ??
                 pushedElementOf(read.object) ??
-                walkFilledElementOf(read.object)
+                walkFilledElementOf(read.object) ??
+                mappedElementOf(read.object)
             );
         if (read.kind === "conditional")
             return selectedMaterial(
@@ -14675,20 +14766,35 @@ function reachOnce(
         const called = programCallee(read) ?? classMethodCallee(read);
         if (called && engineFunctions.running.has(called))
             return runtimeReturn(called);
-        // A call of a callback the path binds (`matFor(c)`), running no
-        // engine operation: what its one returned value holds.
-        const callback =
-            read.kind === "call" && read.callee.kind === "value"
-                ? callbackFunction(read.callee.value, program)
-                : undefined;
-        const returned =
-            callback &&
-            !callback.async &&
-            !callback.generator &&
-            !engineFunctions.running.has(callback)
-                ? returnedLast(callback)
-                : undefined;
-        if (returned) return runtimeValue(returned.returned);
+        // A call of a callback (`matFor(c)`) running no engine operation:
+        // what its one returned value holds, the one the path binds, else
+        // each one a call site passes the parameter holding it, joined.
+        if (read.kind === "call" && read.callee.kind === "value") {
+            const returnOf = (callback: IrFunction | undefined) => {
+                const last =
+                    callback &&
+                    !callback.async &&
+                    !callback.generator &&
+                    !engineFunctions.running.has(callback)
+                        ? returnedLast(callback)
+                        : undefined;
+                return last && runtimeValue(last.returned);
+            };
+            const bound = callbackFunction(read.callee.value, program);
+            if (bound) return returnOf(bound);
+            const holder = unview(read.callee.value);
+            const passed =
+                holder.kind === "local" && !holder.local.reassigned
+                    ? passedArguments(holder.local)
+                    : undefined;
+            const each = passed?.map((argument) =>
+                returnOf(callbackFunction(argument, program)),
+            );
+            if (each && each.length > 0 && each.every((value) => value))
+                return each.reduce((joined, value) =>
+                    joined === value ? joined : selectedMaterial(joined, value),
+                );
+        }
         const name = engineCallName(read);
         return name === undefined ? undefined : constructAt(name, read);
     };
