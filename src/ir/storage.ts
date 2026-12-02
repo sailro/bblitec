@@ -153,6 +153,17 @@ export function analyzeStorage(
             );
         return found;
     };
+    /**
+     * What each field slot is stored from: a value, or undefined for a
+     * store the analysis does not see whole (a compound store, a copy, an
+     * accessor), read by `producedSlot`.
+     */
+    const slotStores = new Map<FlowNode, (IrExpression | undefined)[]>();
+    const storeInto = (slot: FlowNode, value: IrExpression | undefined) => {
+        const stores = slotStores.get(slot);
+        if (stores) stores.push(value);
+        else slotStores.set(slot, [value]);
+    };
     const add = (into: FlowNode, value: Allocation): void => {
         if (into.values.has(value)) return;
         into.values.add(value);
@@ -205,8 +216,15 @@ export function analyzeStorage(
             return elements;
         });
 
-    /** The node of a place's current value, and how to store into it. */
-    const place = (target: IrPlace, fn: IrFunction): FlowNode => {
+    /**
+     * The node of a place's current value, and how to store into it;
+     * `stored` the value a plain store gives it (`slotStores`).
+     */
+    const place = (
+        target: IrPlace,
+        fn: IrFunction,
+        stored: IrExpression | undefined,
+    ): FlowNode => {
         switch (target.kind) {
             case "local":
             case "static":
@@ -219,6 +237,7 @@ export function analyzeStorage(
                         const slot = field(allocation, target.name);
                         flow(into, slot);
                         flow(slot, into);
+                        storeInto(slot, stored);
                     }
                 });
                 return into;
@@ -259,11 +278,11 @@ export function analyzeStorage(
         rule(source, (allocation) => {
             if (isLayout(allocation))
                 for (const copied of allocation.fields)
-                    if (!excluded.includes(copied.name))
-                        flow(
-                            field(allocation, copied.name),
-                            field(layout, copied.name),
-                        );
+                    if (!excluded.includes(copied.name)) {
+                        const slot = field(layout, copied.name);
+                        flow(field(allocation, copied.name), slot);
+                        storeInto(slot, undefined);
+                    }
         });
 
     let current: IrFunction = program.entry;
@@ -327,12 +346,11 @@ export function analyzeStorage(
                 break;
             case "object":
                 add(result, value.layout);
-                value.layout.fields.forEach((slot, index) =>
-                    flow(
-                        expression(value.fields[index]!, fn),
-                        field(value.layout, slot.name),
-                    ),
-                );
+                value.layout.fields.forEach((slot, index) => {
+                    const into = field(value.layout, slot.name);
+                    flow(expression(value.fields[index]!, fn), into);
+                    storeInto(into, value.fields[index]);
+                });
                 break;
             case "object-members":
                 add(result, value.layout);
@@ -349,8 +367,11 @@ export function analyzeStorage(
                     if (member.kind === "keyed") {
                         expression(member.key, fn);
                         const stored = expression(member.value, fn);
-                        for (const slot of value.layout.fields)
-                            flow(stored, field(value.layout, slot.name));
+                        for (const slot of value.layout.fields) {
+                            const into = field(value.layout, slot.name);
+                            flow(stored, into);
+                            storeInto(into, member.value);
+                        }
                         continue;
                     }
                     const slot = field(
@@ -359,8 +380,10 @@ export function analyzeStorage(
                     );
                     if (member.kind === "field") {
                         flow(expression(member.value, fn), slot);
+                        storeInto(slot, member.value);
                         continue;
                     }
+                    storeInto(slot, undefined);
                     // An accessor runs on the object: its getter's result is
                     // the field's value, its setter's parameter what is stored.
                     if (member.get) call(member.get, [], slot, result);
@@ -369,7 +392,7 @@ export function analyzeStorage(
                 }
                 break;
             case "delete":
-                place(value.target, fn);
+                place(value.target, fn, undefined);
                 break;
             case "optional-chain":
                 flow(expression(value.value, fn), result);
@@ -452,14 +475,18 @@ export function analyzeStorage(
                 flow(expression(value.otherwise, fn), result);
                 break;
             case "assign": {
-                const into = place(value.target, fn);
+                const into = place(
+                    value.target,
+                    fn,
+                    value.operator === undefined ? value.value : undefined,
+                );
                 const stored = expression(value.value, fn);
                 flow(stored, into);
                 flow(into, result);
                 break;
             }
             case "update":
-                place(value.target, fn);
+                place(value.target, fn, undefined);
                 break;
             case "template":
                 for (const part of value.values) expression(part, fn);
@@ -738,6 +765,7 @@ export function analyzeStorage(
         for (let owner = layout.class; owner; owner = owner.base)
             for (const [name, accessor] of owner.accessors) {
                 const slot = field(layout, name);
+                storeInto(slot, undefined);
                 const self = new FlowNode();
                 add(self, layout);
                 if (accessor.get) call(accessor.get, [], slot, self);
@@ -770,11 +798,52 @@ export function analyzeStorage(
               ? fields.get(`${value.layout.id}.${value.field.name}`)
               : nodes.get(value);
 
+    /** The one native object every store of a field slot produces (`producedHandle`). */
+    const producedSlot = (layout: IrLayout, name: string) => {
+        const slot = fields.get(`${layout.id}.${name}`);
+        const stores = (slot && slotStores.get(slot)) ?? [];
+        const handles = new Set(
+            stores.map((stored) => stored && producedHandle(stored)),
+        );
+        const [handle] = handles;
+        return handles.size === 1 ? handle : undefined;
+    };
+    /**
+     * The native object a read of an object's field holds where the field
+     * of every object it may be is a `producedSlot` of that one object: a
+     * property of that name, or an element at a run-time key of any field
+     * (a record of property animation groups indexed by state).
+     */
+    const fieldProduced = (value: IrExpression): HandleKind | undefined => {
+        const read = unview(value);
+        if (read.kind !== "property" && read.kind !== "element")
+            return undefined;
+        const objects = [...(nodes.get(read.object)?.values ?? [])];
+        if (objects.length === 0 || !objects.every(isLayout)) return undefined;
+        const handles = new Set(
+            objects.flatMap((layout) =>
+                read.kind === "property"
+                    ? [producedSlot(layout, read.name)]
+                    : layout.fields.length === 0
+                      ? [undefined]
+                      : layout.fields.map((each) =>
+                            producedSlot(layout, each.name),
+                        ),
+            ),
+        );
+        const [handle] = handles;
+        return handles.size === 1 ? handle : undefined;
+    };
+    /** The native object a value is where an operation or a field read produces it. */
+    const produces = (value: IrExpression): HandleKind | undefined =>
+        producedHandle(value) ?? fieldProduced(value);
+
     // The engine object a local holds where every store of it is an engine
-    // operation yielding one native object (`producedHandle`).
+    // operation yielding one native object, or a field read of one
+    // (`produces`).
     const producedLocals = new Map<IrLocal, HandleKind | undefined>();
     const produce = (local: IrLocal, value: IrExpression): void => {
-        const produced = producedHandle(value);
+        const produced = produces(value);
         const known = producedLocals.get(local);
         producedLocals.set(
             local,
@@ -836,7 +905,10 @@ export function analyzeStorage(
         // A view (`!`, `as`) has no run-time effect: it holds its value as the value is held.
         if (value.kind === "view") return representation(value.value);
         // A frame-graph context's graph is natively the context itself.
-        if (value.kind === "property" && value.name === FRAME_GRAPH_CONTEXT.graph) {
+        if (
+            value.kind === "property" &&
+            value.name === FRAME_GRAPH_CONTEXT.graph
+        ) {
             const object = representation(value.object);
             if (
                 object.kind === "resource" &&
@@ -848,7 +920,7 @@ export function analyzeStorage(
             representationOf(checker, value.type, bakedVideos),
             value.kind === "local"
                 ? producedLocals.get(value.local)
-                : producedHandle(value),
+                : produces(value),
         );
         // A handle local given other engine objects is read as it is held.
         return (unboxed(checked) && mayBeUnchecked(value)) ||

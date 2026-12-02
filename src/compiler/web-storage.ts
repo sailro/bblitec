@@ -34,6 +34,18 @@ export const STORAGE_METHODS: ReadonlySet<string> = new Set([
     "removeItem",
 ]);
 
+/** Each Web Storage area: the native object its methods read, and the feature it reaches. */
+export const WEB_STORAGE_AREAS = {
+    localStorage: {
+        cpp: "bbl::js::local_storage_object()",
+        feature: "storage:local",
+    },
+    sessionStorage: {
+        cpp: "bbl::js::session_storage_object()",
+        feature: "storage:session",
+    },
+} as const;
+
 /** The Web Storage area global an expression reads, through `window` too. */
 function storageGlobal(
     context: WebStorageContext,
@@ -57,17 +69,17 @@ export function compileWebStorageValue(
     const global = storageGlobal(context, expression);
     if (!global) return undefined;
     context.reachJsData();
-    if (global === "localStorage") {
-        context.reachFeature("storage:local", expression);
-        return storageValue("bbl::js::local_storage_object()");
-    }
-    if (context.options.workers?.namespace !== undefined)
+    if (
+        global === "sessionStorage" &&
+        context.options.workers?.namespace !== undefined
+    )
         return context.fail(
             expression,
             "sessionStorage is not exposed to worker realms.",
         );
-    context.reachFeature("storage:session", expression);
-    return storageValue("bbl::js::session_storage_object()");
+    const area = WEB_STORAGE_AREAS[global];
+    context.reachFeature(area.feature, expression);
+    return storageValue(area.cpp);
 }
 
 /**

@@ -191,6 +191,36 @@ export function uiCanvasSizeCpp(
     return `bbl::ui_canvas_${axis}(${engine}, ${element})`;
 }
 
+/** Element layout extents and their `bbl::UiClientRect` fields. */
+export const UI_LAYOUT_EXTENTS: ReadonlyMap<string, string> = new Map([
+    ["offsetWidth", "offset_width"],
+    ["offsetHeight", "offset_height"],
+    ["clientWidth", "width"],
+    ["clientHeight", "height"],
+    ["scrollWidth", "scroll_width"],
+    ["scrollHeight", "scroll_height"],
+]);
+
+/**
+ * A layout extent read (`UI_LAYOUT_EXTENTS`): whole CSS pixels of the
+ * element's box without its zoom, read as a client rectangle is.
+ */
+export function uiLayoutExtentCpp(
+    engine: string,
+    element: string,
+    field: string,
+): string {
+    return `std::round(bbl::ui_get_client_rect(${engine}, ${element}).unzoomed().${field})`;
+}
+
+/** A canvas's `clientWidth` or `clientHeight`: the logical box of its window element. */
+export function uiCanvasClientSizeCpp(
+    element: string,
+    axis: "width" | "height",
+): string {
+    return `bbl::pal::window_element_size(${element}).${axis}`;
+}
+
 /** `canvas.width = value` or `canvas.height = value` on a retained UI canvas (`uiCanvasSizeCpp`). */
 export function uiCanvasSizeWriteCpp(
     engine: string,

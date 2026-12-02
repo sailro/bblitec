@@ -27,6 +27,8 @@ import {
     uiSelectedCpp,
     uiTabIndexCpp,
     UI_CANVAS_TAB_INDEX,
+    UI_LAYOUT_EXTENTS,
+    uiLayoutExtentCpp,
 } from "./ui-operations.js";
 import { EVENT_TYPE_MEMBER, foreignEventTypes } from "./dom-listeners.js";
 import { AbsentRecordProperties } from "./absent-record-properties.js";
@@ -133,6 +135,7 @@ import {
     defaultRenderTaskHandleCpp,
     FRAME_GRAPH_CONTEXT,
     postProcessOutputTargetCpp,
+    propertyGroupReadCpp,
     SCREEN_SPACE_TASK,
     renderTaskTargetsCpp,
     type TypedArrayElement,
@@ -2990,15 +2993,6 @@ export function platformEventMemberRead(
 ): string {
     return `${event}${member.payload ? `.${member.payload}_payload()` : ""}.${member.field}`;
 }
-/** Element layout extents and their `bbl::UiClientRect` fields. */
-const UI_LAYOUT_EXTENTS: ReadonlyMap<string, string> = new Map([
-    ["offsetWidth", "offset_width"],
-    ["offsetHeight", "offset_height"],
-    ["clientWidth", "width"],
-    ["clientHeight", "height"],
-    ["scrollWidth", "scroll_width"],
-    ["scrollHeight", "scroll_height"],
-]);
 /** Computed style reads and the CSS properties they name. */
 const UI_COMPUTED_STYLES: ReadonlyMap<string, string> = new Map([
     ["display", "display"],
@@ -3592,12 +3586,14 @@ export class PropertyAccessLowerer {
             }
             const layoutExtent = UI_LAYOUT_EXTENTS.get(property);
             if (layoutExtent)
-                // Whole CSS pixels of the element's box without its zoom,
-                // read as a client rectangle is: a layout read, so never
-                // discarded.
+                // A layout read, so never discarded.
                 return {
                     kind: "number",
-                    cpp: `std::round(bbl::ui_get_client_rect(${this.context.requireEngine(owner, expression)}, ${owner.cpp}).unzoomed().${layoutExtent})`,
+                    cpp: uiLayoutExtentCpp(
+                        this.context.requireEngine(owner, expression),
+                        owner.cpp,
+                        layoutExtent,
+                    ),
                     dataType: { kind: "number" },
                     impure: true,
                 };
@@ -4450,29 +4446,13 @@ export class PropertyAccessLowerer {
             owner.kind === "animation-group" &&
             owner.animationGroupSource === "property"
         ) {
-            if (property === "loopAnimation" || property === "isPlaying") {
+            const field = propertyGroupReadCpp(owner.cpp, property);
+            if (field)
                 return {
-                    kind: "boolean",
-                    cpp:
-                        `${owner.cpp}->` +
-                        (property === "loopAnimation" ? "loop" : "playing"),
-                    dataType: { kind: "boolean" },
+                    kind: field.kind,
+                    cpp: field.cpp,
+                    dataType: { kind: field.kind },
                 };
-            }
-            const field = {
-                currentTime: "current_time",
-                duration: "clip.duration",
-                frameRate: "clip.frame_rate",
-                speedRatio: "speed_ratio",
-                weight: "weight",
-            }[property];
-            if (field) {
-                return {
-                    kind: "number",
-                    cpp: `${owner.cpp}->${field}`,
-                    dataType: { kind: "number" },
-                };
-            }
         }
         const browserFileProperty = compileBrowserFileProperty(
             this.context,

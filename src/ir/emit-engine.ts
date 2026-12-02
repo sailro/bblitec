@@ -140,6 +140,7 @@ import {
     lightParentCpp,
     animationGroupMaskCpp,
     propertyGroupCurrentTimeCpp,
+    propertyGroupReadCpp,
     rectAreaLightEmissionCpp,
     unprocessedAreaLightImageCpp,
     MORPH_TARGETS,
@@ -858,6 +859,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                     value: true,
                 };
+            // A property group's public field, off its record.
+            const groupField =
+                object.handle === "property-animation-group"
+                    ? propertyGroupReadCpp(object.cpp, name)
+                    : undefined;
+            if (groupField)
+                return { cpp: groupField.cpp, primitive: groupField.kind };
             // A media query list's state, as the entry compiler reads it.
             if (
                 object.handle === "worker-media-query" &&
@@ -2120,7 +2128,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 const result =
                     operator === undefined
                         ? number
-                        : `(static_cast<double>(bbl::scene_node_${transform.nativeField}(${options.engine}, ${node_}).${component}) ${arithmetic(operator, node)} ${number})`;
+                        : `(static_cast<double>(${sceneNodeVectorCpp("scene-node", node_, options.engine, transform)}.${component}) ${arithmetic(operator, node)} ${number})`;
                 return [
                     sceneNodeComponentCpp(
                         transform,
@@ -2682,8 +2690,14 @@ function spellArgument(
         case "handle":
             // The parameter fixes the handle's kind: one the program holds
             // boxed (a nullable engine object, a value typed `any`) is
-            // unboxed to it, checked.
-            if (operand.handle !== undefined) return operand.cpp;
+            // unboxed to it, checked. A scene's operations take it by
+            // reference: one a call returns here is a temporary, alive to
+            // the end of the statement, as an lvalue (`as_lvalue`).
+            if (operand.handle !== undefined)
+                return parameter.handle === "scene" &&
+                    unview(operand.expression).kind === "call"
+                    ? `bbl::ir::as_lvalue(${operand.cpp})`
+                    : operand.cpp;
             return (
                 operand.asHandle?.(parameter.handle) ??
                 refuse(

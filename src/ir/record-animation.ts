@@ -89,15 +89,17 @@ export function recordAnimationTargetCpp(
             `bbl::ir::get(${object}, ${stringLiteral(segment)}, caches[${index}])`,
         "std::get<0>(environment)",
     );
-    const caches = `std::array<bbl::ir::PropertyCache, ${owners.length + 1}> caches{};`;
-    const closure = (signature: string, body: string): string =>
-        `bbl::js::make_closure(std::tuple<bbl::ir::Value>{${root}}, []([[maybe_unused]] auto& environment, ${signature} { ${caches} ${body} })`;
+    // The caches of the reads a closure makes: the writer's owners and its
+    // store; the identity's owners only, none for the root's own field.
+    const closure = (signature: string, caches: number, body: string): string =>
+        `bbl::js::make_closure(std::tuple<bbl::ir::Value>{${root}}, []([[maybe_unused]] auto& environment, ${signature} { ${caches === 0 ? "" : `std::array<bbl::ir::PropertyCache, ${caches}> caches{}; `}${body} })`;
     return (
         `bbl::PropertyAnimationTarget{bbl::PropertyAnimationTargetKind::callback, {}, 0u, ` +
-        `${closure("float value)", `bbl::ir::set(${owner}, ${stringLiteral(property)}, bbl::ir::Value(static_cast<double>(value)), caches[${owners.length}]);`)}, ` +
+        `${closure("float value)", owners.length + 1, `bbl::ir::set(${owner}, ${stringLiteral(property)}, bbl::ir::Value(static_cast<double>(value)), caches[${owners.length}]);`)}, ` +
         `nullptr, ${stringLiteral(property)}, ` +
         closure(
             "bool retain) -> bbl::PropertyAnimationIdentity",
+            owners.length,
             `const bbl::ir::Value owner = ${owner}; const auto* object = owner.get_if<bbl::ir::ObjectRef>(); if (!object) throw std::runtime_error(${stringLiteral(`Property animation path '${path}' requires an object owner.`)}); return bbl::property_animation_identity(*object, retain);`,
         ) +
         `}`

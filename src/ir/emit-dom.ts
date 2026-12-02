@@ -25,6 +25,9 @@ import {
     uiTabIndexCpp,
     uiTabIndexStoreRefusal,
     UI_CANVAS_TAB_INDEX,
+    UI_LAYOUT_EXTENTS,
+    uiCanvasClientSizeCpp,
+    uiLayoutExtentCpp,
 } from "../compiler/ui-operations.js";
 import { declaredInDomLibrary, libraryName } from "../compiler/symbols.js";
 import {
@@ -131,10 +134,16 @@ function canvasBackingAxis(
     object: EngineOperand,
     name: string,
 ): "width" | "height" | undefined {
-    return (name === "width" || name === "height") &&
-        libraryName(object.expression.type.getSymbol()) === "HTMLCanvasElement"
+    return (name === "width" || name === "height") && isCanvasElement(object)
         ? name
         : undefined;
+}
+
+/** Whether an element handle's declared type is a canvas element. */
+function isCanvasElement(object: EngineOperand): boolean {
+    return (
+        libraryName(object.expression.type.getSymbol()) === "HTMLCanvasElement"
+    );
 }
 
 /**
@@ -285,6 +294,21 @@ export function uiElementRead(
         return {
             cpp: uiLinkHrefCpp(engine, object.cpp, documentUrl),
             primitive: "string",
+        };
+    // A layout extent, as the entry compiler reads it: a canvas's client
+    // box its window element's.
+    const extent = view === "element" ? UI_LAYOUT_EXTENTS.get(name) : undefined;
+    if (extent)
+        return {
+            cpp:
+                isCanvasElement(object) &&
+                (name === "clientWidth" || name === "clientHeight")
+                    ? uiCanvasClientSizeCpp(
+                          object.cpp,
+                          name === "clientWidth" ? "width" : "height",
+                      )
+                    : uiLayoutExtentCpp(engine, object.cpp, extent),
+            primitive: "number",
         };
     // A canvas's tabIndex is its own, as the entry compiler reads it.
     if (view === "element" && name === "tabIndex")

@@ -21,6 +21,11 @@ import {
 } from "../compiler/ui-authored-markup.js";
 import { walkFunction } from "./walk.js";
 import {
+    STORAGE_METHODS,
+    storageValue,
+    WEB_STORAGE_AREAS,
+} from "../compiler/web-storage.js";
+import {
     eventParameterUse,
     eventRecordCpp,
     isRecordEventFamily,
@@ -1779,6 +1784,47 @@ export function intrinsicCallFeatures(
     ];
 }
 
+/** The Web Storage area a row's name (`localStorage.getItem`) is a method of. */
+function webStorageArea(name: string): keyof typeof WEB_STORAGE_AREAS {
+    return name.startsWith("sessionStorage.")
+        ? "sessionStorage"
+        : "localStorage";
+}
+
+/**
+ * `localStorage` and `sessionStorage`'s methods (`STORAGE_METHODS`), as
+ * the entry compiler calls them (`storageValue`): each the area's own
+ * operation on string keys and values, `getItem` answering null for a
+ * missing key.
+ */
+function webStorageRows(): [string, Speller][] {
+    return Object.keys(WEB_STORAGE_AREAS).flatMap((area) =>
+        [...STORAGE_METHODS].map((method): [string, Speller] => [
+            `${area}.${method}`,
+            (call, spelling) => {
+                const name = `${area}.${method}`;
+                const operation =
+                    storageValue(WEB_STORAGE_AREAS[webStorageArea(name)].cpp)
+                        .recordProperties?.[method]?.cpp ??
+                    spelling.refuse(`${name} is not spelled yet.`);
+                const operands = plainArguments(
+                    call,
+                    spelling,
+                    method === "setItem" ? 2 : 1,
+                    method === "setItem" ? 2 : 1,
+                ).map((operand) => spelling.convert(operand, "string"));
+                const called = `${operation}(${operands.join(", ")})`;
+                return method === "getItem"
+                    ? {
+                          cpp: `[](const bbl::js::Nullable<std::string>& found) { return found.has_value() ? bbl::ir::Value(found.value()) : bbl::ir::Value(bbl::js::Null{}); }(${called})`,
+                          held: "value",
+                      }
+                    : { cpp: called, held: "void" };
+            },
+        ]),
+    );
+}
+
 /** The window listener rows' names, whose features each call's type decides. */
 const WINDOW_LISTENER_NAMES: ReadonlySet<string> = new Set(
     windowListenerRows().map(([name]) => name),
@@ -1799,6 +1845,10 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             ["platform:window", "ui:rml"],
         ]),
         [DISPATCH_WINDOW_CUSTOM_EVENT, ["input:dom", "data:json"]],
+        ...webStorageRows().map(([name]): [string, readonly Feature[]] => [
+            name,
+            [WEB_STORAGE_AREAS[webStorageArea(name)].feature],
+        ]),
         // A canvas's focus is the native surface's; an element's is the
         // UI's, which holding the element reached.
         ["HTMLOrSVGElement.prototype.focus", []],
@@ -2370,6 +2420,23 @@ function typedArrayRows(): [string, Speller][] {
                     };
                 },
             ],
+            // `typed.copyWithin(target, start, end)`: the typed array, its
+            // run moved as the shared array helper moves it.
+            [
+                `${name}.prototype.copyWithin`,
+                (call, spelling) => {
+                    const [target, start, end] = plainArguments(
+                        call,
+                        spelling,
+                        1,
+                        3,
+                    );
+                    return {
+                        cpp: `[](const bbl::ir::Value& typed, double target, double start, double end) { std::visit([&](auto& values) { bbl::js::array_copy_within(values, target, start, end); }, bbl::ir::typed_numbers(typed, "copyWithin")); return typed; }(${receiver(call, spelling, "value")}, ${spelling.number(target!)}, ${start ? spelling.number(start) : "0.0"}, ${end ? parameter(spelling, end, "end") : infinity})`,
+                        held: "value",
+                    };
+                },
+            ],
         ],
     );
 }
@@ -2816,6 +2883,8 @@ function webStreamRows(): [string, Speller][] {
             "Body.prototype.arrayBuffer",
             method("Response.arrayBuffer", "response_array_buffer", 0),
         ],
+        ["Body.prototype.text", method("Response.text", "response_text", 0)],
+        ["Body.prototype.json", method("Response.json", "response_json", 0)],
         [
             "fetch",
             (call, spelling) => {
@@ -3448,6 +3517,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...domListenerRows(),
     ...windowObjectRows(),
     ...windowListenerRows(),
+    ...webStorageRows(),
     ...collectionRows(),
     ...regexpRows(),
     ...dateRows(),
