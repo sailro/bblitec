@@ -12531,7 +12531,7 @@ function reachOnce(
             const reads =
                 fn.parameters.length === 1 &&
                 parameter.eventMembers.includes(member)
-                    ? eventParameterUse(fn, program.functions)
+                    ? eventParameterUse(fn, program)
                     : undefined;
             if (
                 fn.parameters.length > 0 &&

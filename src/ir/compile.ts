@@ -605,7 +605,7 @@ function engineProgram(
                     },
                     prepared: lowered.prepared,
                     callbacks: lowered.callbacks,
-                    functions: lowered.ir.functions,
+                    program: lowered.ir,
                     preparedCalls: lowered.preparedCalls,
                     heldResults: lowered.heldResults,
                     runtimeMeshes: lowered.runtimeMeshes,

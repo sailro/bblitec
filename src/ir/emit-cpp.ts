@@ -79,6 +79,7 @@ import type {
     IrStorage,
     IrUnaryOperator,
 } from "./model.js";
+import { classMethod } from "./model.js";
 import type { EngineReach, KeyedStore } from "./engine-reach.js";
 import { SSAO_COMPUTED_KEY_STORE } from "../compiler/intrinsics/ssao-options.js";
 import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
@@ -5408,18 +5409,6 @@ class ProgramEmitter {
         );
     }
 
-    /** The method a class's instances run for `name`: their class's or the nearest base's. */
-    private findMethod(
-        cls: IrClass | undefined,
-        name: string,
-    ): IrFunction | undefined {
-        for (let current = cls; current; current = current.base) {
-            const method = current.methods.get(name);
-            if (method) return method;
-        }
-        return undefined;
-    }
-
     /**
      * `super.name(...)`: the method of the base class (or the nearest class
      * it extends that has one), found statically, called on the receiver.
@@ -5430,7 +5419,7 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): Spelled {
-        const method = this.findMethod(callee.class, callee.name);
+        const method = classMethod(callee.class, callee.name);
         if (!method)
             return refuse(
                 node,
@@ -6022,8 +6011,8 @@ class ProgramEmitter {
                 this.engine(node, scope).styleAttribute(call),
             servedEventMethod: () =>
                 (this.servedEventCalls ??= servedEventMethodCalls(
-                    this.program.functions,
-                    callbackFunction,
+                    this.program,
+                    (expression) => callbackFunction(expression, this.program),
                 )).has(node),
         };
     }
@@ -6219,7 +6208,7 @@ class ProgramEmitter {
                 argument && callbackFunction(argument.value, this.program);
             const eventUse =
                 called?.parameters.length === 1
-                    ? eventParameterUse(called, this.program.functions)
+                    ? eventParameterUse(called, this.program)
                     : undefined;
             const known = argument
                 ? generationValue(argument.value)
