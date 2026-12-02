@@ -1177,6 +1177,14 @@ export type StoreSpelling =
       }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
+    /** A frozen system's column the run writes (`nodeParticleColumnWriteCpp`). */
+    | {
+          readonly kind: "particle-column";
+          readonly set: number;
+          readonly system: number;
+          readonly column: string;
+          readonly index: number;
+      }
     /** `Math.random`'s override where native sets draw from it, or the built-in generator back (`restore`). */
     | { readonly kind: "random-override"; readonly restore: boolean }
     /** A native node-particle set's system scalar (`NATIVE_NODE_PARTICLES.scalarCpp`). */
@@ -10794,24 +10802,32 @@ function reachOnce(
                         );
                     const index = generationValue(value.target.index);
                     const written = generationValue(value.value);
-                    if (
-                        recordParticleBufferWrite(
-                            particleBake,
-                            columnOwner,
-                            { name: column.name, node: column.node },
-                            {
-                                index:
-                                    typeof index === "number" ? index : undefined,
-                                node: value.target.index.node,
-                            },
-                            typeof written === "number" ? written : undefined,
-                            value.node,
-                        ) === "runtime"
-                    )
-                        return refuse(
-                            value.node,
-                            "A particle column written with a value the run computes, or after one, is not reached yet.",
-                        );
+                    const recorded = recordParticleBufferWrite(
+                        particleBake,
+                        columnOwner,
+                        { name: column.name, node: column.node },
+                        {
+                            index: typeof index === "number" ? index : undefined,
+                            node: value.target.index.node,
+                        },
+                        typeof written === "number" ? written : undefined,
+                        value.node,
+                    );
+                    if (recorded !== "baked") {
+                        // A value the run computes, or a column after one:
+                        // the run writes it natively, in run order, by the
+                        // set and system it names (not the system it reads).
+                        expression(value.value);
+                        runtimeConsumed.add(value.target.object);
+                        storeSpellings.set(value, {
+                            kind: "particle-column",
+                            set: columnOwner.set,
+                            system: columnOwner.system,
+                            column: column.name,
+                            index: recorded.runtime,
+                        });
+                        return undefined;
+                    }
                     generated.add(value);
                     return undefined;
                 }
