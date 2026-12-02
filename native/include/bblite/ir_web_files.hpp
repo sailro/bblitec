@@ -35,10 +35,7 @@ inline void revoke_object_url(const Value& url) {
 
 /** A texture load in the window application as a promise of the texture, boxed. */
 [[nodiscard]] inline Value texture_promise(const js::Promise<StoredTexture>& load) {
-    js::Promise<Value> promise;
-    load.observe([promise](const StoredTexture& texture) { promise.resolve(box_engine(texture)); },
-                 [promise](std::exception_ptr error) { promise.reject(error); });
-    return promise_object(std::move(promise));
+    return promise_boxed(load);
 }
 
 } // namespace bbl::ir

@@ -1,7 +1,11 @@
 // Web Audio method calls and writes use native context, node and buffer handles.
 import { EmissionSet } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
-import { AUDIO_CODECS, audioCodecForBytes } from "../audio-codecs.js";
+import {
+    AUDIO_CODECS,
+    audioCodecForBytes,
+    type AudioCodec,
+} from "../audio-codecs.js";
 import { readAssetBytesSync } from "./asset-bytes-sync.js";
 import ts from "typescript";
 import { receiverType } from "./dynamic-binding-storage.js";
@@ -862,6 +866,28 @@ function compileAudioReceiverMethod(
 }
 
 /**
+ * The decoders a decode of fetched bytes needs: each packaged source's
+ * codec, by its bytes; every decoder where generation cannot trace them
+ * (`sources` undefined). Both pipelines read it.
+ */
+export function decodedAudioCodecs(
+    sources: readonly string[] | undefined,
+    fileName: string,
+): readonly AudioCodec[] {
+    if (!sources) return AUDIO_CODECS;
+    return [
+        ...new Set(
+            sources.flatMap((source) => {
+                const codec = audioCodecForBytes(
+                    readAssetBytesSync(source, fileName),
+                );
+                return codec ? [codec] : [];
+            }),
+        ),
+    ];
+}
+
+/**
  * `context.decodeAudioData(encoded)` over an ArrayBuffer: the decoders its
  * fetched sources need (all of them for bytes generation cannot trace), then
  * the record's asynchronous decode, or, in a program with no realm to settle
@@ -884,17 +910,7 @@ function compileAudioDecode(
         encoded.fetchedBytes?.expression === input
             ? encoded.fetchedBytes.sources
             : undefined;
-    const codecs = sources
-        ? new Set(
-              sources.flatMap((source) => {
-                  const codec = audioCodecForBytes(
-                      readAssetBytesSync(source, context.options.fileName),
-                  );
-                  return codec ? [codec] : [];
-              }),
-          )
-        : AUDIO_CODECS;
-    for (const codec of codecs)
+    for (const codec of decodedAudioCodecs(sources, context.options.fileName))
         context.reachFeature(`audio:decode-${codec}`, call);
     if (context.options.workers)
         return context.dataLowerer.leafValue(
@@ -1066,8 +1082,69 @@ function refuseAudioWrite(
 }
 
 /**
- * The written value of an application property write the records spell,
- * with the feature it reaches; undefined for a member they do not write.
+ * A Web Audio member's written value as the records take it: a scalar, an
+ * AudioBuffer, a panner model, a node's type (closed at generation), or a
+ * source's `onended` handler.
+ */
+export type AudioWriteForm =
+    | "number"
+    | "boolean"
+    | "string"
+    | "audio-buffer"
+    | "panner-model"
+    | "node-type"
+    | "ended-handler";
+
+/**
+ * An application property write the records spell (`webAudioMemberAssign`
+ * of `record`): its value's form and the feature it reaches; undefined for
+ * a member they do not write. Both pipelines read it.
+ */
+export function audioWrite(
+    kind: string,
+    property: string,
+):
+    | {
+          readonly record: string;
+          readonly form: AudioWriteForm;
+          readonly feature?: Feature;
+      }
+    | undefined {
+    const record = AUDIO_INTERFACES[kind];
+    if (!record) return undefined;
+    if (kind === "audio-param")
+        return property === "value" ? { record, form: "number" } : undefined;
+    if (kind === "audio-element") {
+        const member = AUDIO_ELEMENT_PROPERTIES.find(
+            ([name, , , writable]) => writable && name === property,
+        );
+        return member
+            ? { record, form: member[1], feature: "audio:media-element" }
+            : undefined;
+    }
+    if (kind !== "audio-node") return undefined;
+    if (property === "onended") return { record, form: "ended-handler" };
+    if (property === "buffer")
+        return {
+            record,
+            form: "audio-buffer",
+            feature: "audio:buffer-source",
+        };
+    const loop = SOURCE_LOOP_MEMBERS.find(([name]) => name === property);
+    if (loop)
+        return { record, form: loop[1], feature: "audio:buffer-source" };
+    if (PANNER_PROPERTIES.some(([name]) => name === property))
+        return { record, form: "number", feature: "audio:panner" };
+    if (PANNER_MODELS.some(([name]) => name === property))
+        return { record, form: "panner-model", feature: "audio:panner" };
+    if (property === "type") return { record, form: "node-type" };
+    return undefined;
+}
+
+/**
+ * The written value of an application property write the records spell
+ * (`audioWrite`), with the feature it reaches; undefined for a member they
+ * do not write.
  */
 function audioWriteValue(
     context: AudioWriteContext,
@@ -1076,83 +1153,71 @@ function audioWriteValue(
     right: ts.Expression,
 ): { feature?: Feature; value: () => string } | undefined {
     const property = left.name.text;
-    if (owner.kind === "audio-param")
-        return property === "value"
-            ? { value: () => context.compileNumber(right, "double") }
-            : undefined;
-    if (owner.kind === "audio-element") {
-        const member = AUDIO_ELEMENT_PROPERTIES.find(
-            ([name, , , writable]) => writable && name === property,
+    const write = audioWrite(owner.kind, property);
+    if (!write && owner.kind === "audio-element")
+        return context.fail(
+            left.name,
+            `HTMLAudioElement.${property} writes are not lowered: an Audio element writes ${AUDIO_ELEMENT_PROPERTIES.filter(
+                ([, , , writable]) => writable,
+            )
+                .map(([name]) => name)
+                .join(", ")}.`,
         );
-        if (!member)
-            return context.fail(
-                left.name,
-                `HTMLAudioElement.${property} writes are not lowered: an Audio element writes ${AUDIO_ELEMENT_PROPERTIES.filter(
-                    ([, , , writable]) => writable,
-                )
-                    .map(([name]) => name)
-                    .join(", ")}.`,
-            );
-        return {
-            feature: "audio:media-element",
-            value: () => compileAudioScalar(context, member[1], right),
-        };
-    }
-    if (owner.kind !== "audio-node") return undefined;
-    if (property === "buffer")
-        return {
-            feature: "audio:buffer-source",
-            value: () => {
-                const buffer = context.compileValue(right);
-                if (buffer.kind !== "audio-buffer")
-                    context.fail(
-                        right,
-                        "AudioBufferSourceNode.buffer expects an AudioBuffer.",
-                    );
-                return buffer.cpp;
-            },
-        };
-    const loop = SOURCE_LOOP_MEMBERS.find(([name]) => name === property);
-    if (loop)
-        return {
-            feature: "audio:buffer-source",
-            value: () => compileAudioScalar(context, loop[1], right),
-        };
-    if (PANNER_PROPERTIES.some(([name]) => name === property))
-        return {
-            feature: "audio:panner",
-            value: () => context.compileNumber(right, "double"),
-        };
-    if (PANNER_MODELS.some(([name]) => name === property))
-        return {
-            feature: "audio:panner",
-            value: () => {
-                const model = context.compileValue(right);
-                if (!isStringValue(model))
-                    context.fail(right, `${property} takes a string.`);
-                // A model chosen at run time throws there (`audio_set_panner_model`).
-                if (model.staticString === "HRTF")
-                    context.fail(
-                        right,
-                        'panningModel "HRTF" is not lowered: it needs an HRTF database, which this build does not package.',
-                    );
-                return model.cpp;
-            },
-        };
-    if (property === "type")
-        return {
-            // The composed set of types is closed at generation.
-            value: () =>
-                context.cppString(
-                    staticTableValue(
-                        context,
-                        audioNodeType,
-                        context.compileValue(right),
-                        right,
+    if (!write || write.form === "ended-handler") return undefined;
+    const feature = write.feature ? { feature: write.feature } : {};
+    switch (write.form) {
+        case "number":
+        case "boolean":
+        case "string": {
+            const shape = write.form;
+            return {
+                ...feature,
+                value: () => compileAudioScalar(context, shape, right),
+            };
+        }
+        case "audio-buffer":
+            return {
+                ...feature,
+                value: () => {
+                    const buffer = context.compileValue(right);
+                    if (buffer.kind !== "audio-buffer")
+                        context.fail(
+                            right,
+                            "AudioBufferSourceNode.buffer expects an AudioBuffer.",
+                        );
+                    return buffer.cpp;
+                },
+            };
+        case "panner-model":
+            return {
+                ...feature,
+                value: () => {
+                    const model = context.compileValue(right);
+                    if (!isStringValue(model))
+                        context.fail(right, `${property} takes a string.`);
+                    // A model chosen at run time throws there (`audio_set_panner_model`).
+                    if (model.staticString === "HRTF")
+                        context.fail(
+                            right,
+                            'panningModel "HRTF" is not lowered: it needs an HRTF database, which this build does not package.',
+                        );
+                    return model.cpp;
+                },
+            };
+        case "node-type":
+            return {
+                // The composed set of types is closed at generation.
+                value: () =>
+                    context.cppString(
+                        staticTableValue(
+                            context,
+                            audioNodeType,
+                            context.compileValue(right),
+                            right,
+                        ),
                     ),
-                ),
-        };
-    return undefined;
+            };
+    }
 }
 
 /**
@@ -1182,7 +1247,7 @@ export function emitAudioPropertyAssignment(
     if (owner.kind === "audio-engine") return false;
     const record = AUDIO_INTERFACES[owner.kind];
 
-    if (owner.kind === "audio-node" && property === "onended") {
+    if (audioWrite(owner.kind, property)?.form === "ended-handler") {
         if (!context.options.workers) throw new ApplicationRealmRequired();
         const selected = { ...owner };
         delete selected.nativeBinding;

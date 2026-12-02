@@ -7,6 +7,11 @@ import type {
 import { isPlainRecord } from "./engine-reach.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import { MEDIA_QUERY } from "../compiler/canvas.js";
+import { audioWrite } from "../compiler/audio-surface.js";
+import {
+    webAudioMemberAssign,
+    webAudioMemberRead,
+} from "../lowering/web-platform-schema.js";
 import {
     TEXT_LAYER_SCALARS,
     textDataExtentCpp,
@@ -1204,6 +1209,56 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         },
         write: (object, name, value, site, operator) => {
             const node = site.node;
+            // A Web Audio member the records write (`audioWrite`); a
+            // compound store reads the member first.
+            const audio = object.handle && audioWrite(object.handle, name);
+            if (audio) {
+                const assign = webAudioMemberAssign(audio.record, name);
+                const number = (): string => {
+                    const spelled = spellArgument(
+                        { kind: "number", precision: "double" },
+                        value,
+                        name,
+                    );
+                    return operator === undefined
+                        ? spelled
+                        : `${webAudioMemberRead(audio.record, name)(object.cpp)} ${arithmetic(operator, node)} (${spelled})`;
+                };
+                if (operator !== undefined && audio.form !== "number")
+                    return refuse(node, `A Web Audio ${name} is stored whole.`);
+                switch (audio.form) {
+                    case "number":
+                        return `${assign(object.cpp, number())};`;
+                    case "boolean":
+                        return `${assign(object.cpp, recordBoolean(value, name, node))};`;
+                    case "audio-buffer":
+                        return `${assign(
+                            object.cpp,
+                            spellArgument(
+                                { kind: "handle", handle: "audio-buffer" },
+                                value,
+                                name,
+                            ),
+                        )};`;
+                    // The function value the source calls once it ends.
+                    case "ended-handler":
+                        return `${assign(
+                            object.cpp,
+                            `bbl::ir::void_callback(${
+                                value.boxed?.() ??
+                                refuse(
+                                    node,
+                                    "An ended handler not held as a value.",
+                                )
+                            })`,
+                        )};`;
+                    default:
+                        return refuse(
+                            node,
+                            `A store to the Web Audio member ${name} is not spelled yet.`,
+                        );
+                }
+            }
             // A render target's texture's sampler (`renderTextureSamplerCpp`),
             // the texture's target found, and checked, at run time.
             if (object.handle === "texture" && name === "sampler")

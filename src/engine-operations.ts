@@ -78,6 +78,11 @@ import {
     rectAreaLightDefaultIntensity,
 } from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
+import {
+    audioEngineUnlockCpp,
+    realmAudioEngineCpp,
+    soundSourceCpp,
+} from "./compiler/intrinsics/audio.js";
 import { SSAO_CALLS } from "./compiler/intrinsics/ssao-options.js";
 import { handleCollectionLocation } from "./compiler/properties.js";
 import { splatContainerByLoader } from "./compiler/assets.js";
@@ -1516,6 +1521,11 @@ export interface EngineOperation {
     readonly spellOperands?: PreparedCall;
     /** The features a call reaches, in order (`reachFeatureIn`). */
     readonly features: readonly Feature[];
+    /**
+     * Whether a call is a root of the pin's lowered audio family, which
+     * joins the program's library header (`recordAudioLibraryRoot`).
+     */
+    readonly audioLibraryRoot?: true;
     /** Whether generation consumes a call whole (a bake's build or step): it spells nothing. */
     readonly generation?: true;
     /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
@@ -4655,6 +4665,48 @@ function compositeGizmoOperations(): Record<string, EngineOperation> {
     );
 }
 
+/**
+ * The Lite audio engine a realm program opens, a source over a node it
+ * built, and the engine's unlock, as the entry compiler spells them
+ * (`realmAudioEngineCpp`, `soundSourceCpp`, `audioEngineUnlockCpp`): an
+ * engine opened on the program's audio session, each promise boxed. Their
+ * options are not spelled yet.
+ */
+function audioEngineOperations(): Record<string, EngineOperation> {
+    return {
+        createAudioEngineAsync: {
+            features: ["audio:pinned-engine"],
+            audioLibraryRoot: true,
+            parameters: [],
+            required: 0,
+            spell: (engine) =>
+                `bbl::ir::promise_boxed(${realmAudioEngineCpp(`${engine}.audio_session`, "bbl::AudioEngineOptions{}")})`,
+            value: true,
+            synchronous: false,
+        },
+        createSoundSourceAsync: {
+            features: ["audio:pinned-engine"],
+            audioLibraryRoot: true,
+            parameters: [handle("audio-engine"), handle("audio-node")],
+            required: 2,
+            spell: (_engine, [engine, node]) =>
+                `bbl::ir::promise_boxed(${soundSourceCpp(engine ?? "", node ?? "", "bbl::SoundSourceOptions{}")})`,
+            value: true,
+            synchronous: false,
+        },
+        // The resume runs at the call; its promise is already settled.
+        unlockAudioEngineAsync: {
+            features: [],
+            parameters: [handle("audio-engine")],
+            required: 1,
+            spell: (_engine, [engine]) =>
+                `(${audioEngineUnlockCpp(engine ?? "")}, bbl::ir::promise_resolve())`,
+            value: true,
+            synchronous: true,
+        },
+    };
+}
+
 /** Each display gizmo's factory and attach call, as rows (`DISPLAY_GIZMOS`). */
 function displayGizmoOperations(): Record<string, EngineOperation> {
     return Object.fromEntries(
@@ -5739,6 +5791,7 @@ export const ENGINE_OPERATIONS = operations({
     ...editGizmoOperations(),
     ...compositeGizmoOperations(),
     ...displayGizmoOperations(),
+    ...audioEngineOperations(),
     createBoundingBoxGizmo: {
         ordered: true,
         features: BOUNDING_BOX_GIZMO.features,

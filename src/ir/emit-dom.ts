@@ -504,18 +504,6 @@ export function uiElementWrite(store: UiElementStore): string | false {
             refused("A canvas's dataset is not spelled yet.");
         return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)), text())};`;
     }
-    // `tabIndex = 0` on a canvas: keyboard focus already targets the
-    // native surface, whose tabIndex reads 0 (the entry compiler's
-    // `isCanvasSurfaceWrite`).
-    if (
-        view === "element" &&
-        name === "tabIndex" &&
-        libraryName(object.expression.type.getSymbol()) ===
-            "HTMLCanvasElement" &&
-        written.kind === "constant" &&
-        written.value === 0
-    )
-        return "";
     const backing = view === "element" && canvasBackingAxis(object, name);
     if (backing)
         return `${uiCanvasSizeWriteCpp(
@@ -612,12 +600,14 @@ export function uiElementWrite(store: UiElementStore): string | false {
         ].join(" ");
     const reflected = UI_REFLECTED_ATTRIBUTES.get(name);
     // A link's navigation and an input's type are the entry compiler's,
-    // by what it knows of the element.
+    // by what it knows of the element; another element's type (a button's)
+    // is its attribute.
     if (
         !reflected ||
         UI_IDL_ATTRIBUTES.has(name) ||
         reflected.attribute === "href" ||
-        reflected.attribute === "type"
+        (reflected.attribute === "type" &&
+            (declaredTag(object) ?? "input") === "input")
     )
         return refused(
             `A store to the DOM property ${name} of an element is not spelled yet.`,

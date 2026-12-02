@@ -40,7 +40,10 @@ import {
     libraryName,
 } from "../compiler/symbols.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
-import { platformHandleKind } from "../compiler/data-types.js";
+import {
+    domAudioHandleKind,
+    platformHandleKind,
+} from "../compiler/data-types.js";
 
 /**
  * The native object an engine operation's value is, where its operation
@@ -1107,7 +1110,8 @@ export function representationOf(
 
 /**
  * The native handle a value of a type is: an engine object's, a DOM
- * platform object's (`DOM_PLATFORM_HANDLES`), or a DOM node's retained UI
+ * platform object's (`DOM_PLATFORM_HANDLES`), a Web Audio object's
+ * (`domAudioHandleKind`; media elements and streams not yet), or a DOM node's retained UI
  * element (`isUiElementHandleType`). An element's class list, style
  * declaration and dataset are its element's handle too: their operations
  * take the element.
@@ -1126,6 +1130,15 @@ function nativeHandleKind(type: ts.Type): HandleKind | undefined {
         return gpu;
     const platform = DOM_PLATFORM_HANDLES.get(libraryName(type.symbol) ?? "");
     if (platform) return platform;
+    // A Web Audio context, node, parameter or buffer.
+    const audio = domAudioHandleKind(type);
+    if (
+        audio === "audio-context" ||
+        audio === "audio-node" ||
+        audio === "audio-param" ||
+        audio === "audio-buffer"
+    )
+        return audio;
     return isUiElementHandleType(type.symbol) ||
         (declaredInDomLibrary(type.symbol) &&
             ["DOMTokenList", "CSSStyleDeclaration", "DOMStringMap"].includes(

@@ -99,7 +99,12 @@ import {
 } from "../compiler/ui-static-markup.js";
 import type { MarkupQuerySpelling } from "./engine-reach.js";
 import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
-import { MEDIA_QUERY } from "../compiler/canvas.js";
+import { MEDIA_QUERY, windowViewportSizeCpp } from "../compiler/canvas.js";
+import {
+    AUDIO_NODE_FACTORIES,
+    AUDIO_PARAM_SCHEDULES,
+} from "../compiler/web-audio-members.js";
+import { webAudioMemberCall } from "../lowering/web-platform-schema.js";
 import { regexpConstruction } from "../compiler/regexp-unicode.js";
 import {
     cssPropertyName,
@@ -929,6 +934,16 @@ function uiRows(): [string, Speller][] {
                 };
             },
         ],
+        // Web Animations stay outside the retained UI: an element's
+        // animation is the entry compiler's no-op (its
+        // `substituted-ui-runtime` adaptation), the state around it kept.
+        [
+            "Animatable.prototype.animate",
+            (call, spelling) => {
+                plainArguments(call, spelling, 2, 2);
+                return { cpp: "static_cast<void>(0)", held: "void" };
+            },
+        ],
         // The canvas the engine draws to takes keyboard focus natively; a
         // retained UI element through the UI's focus (`focusVisible` not
         // spelled yet).
@@ -1114,6 +1129,23 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
                 "performance.timeOrigin",
                 () => ({ cpp: PERFORMANCE_TIME_ORIGIN_CPP, held: "number" }),
             ],
+            ...(["innerWidth", "innerHeight"] as const).map(
+                (name): [string, (spelling: IntrinsicSpelling) => SpelledIntrinsic] => [
+                    name,
+                    (spelling) => ({
+                        cpp: windowViewportSizeCpp(
+                            name === "innerWidth" ? "width" : "height",
+                            spelling.realm()
+                                ? undefined
+                                : (spelling.engine() ??
+                                      spelling.refuse(
+                                          "A window size in a program without its engine is not spelled yet.",
+                                      )),
+                        ),
+                        held: "number",
+                    }),
+                ],
+            ),
         ]),
 );
 
@@ -1770,6 +1802,9 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
         // A canvas's focus is the native surface's; an element's is the
         // UI's, which holding the element reached.
         ["HTMLOrSVGElement.prototype.focus", []],
+        // The window's size reads the viewport or the engine's surface.
+        ["innerWidth", []],
+        ["innerHeight", []],
         // A window listener's are its type's (`intrinsicCallFeatures`).
         ...[...WINDOW_LISTENER_NAMES].map(
             (name): [string, readonly Feature[]] => [name, []],
@@ -1777,6 +1812,10 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
         // The web platform objects, each the IR runtime's HostObject
         // (platform:web-objects): a Compression Stream's zlib transform,
         // and a Blob and its object URLs the entry compiler's file bridge.
+        ...webAudioRows().map(([name]): [string, readonly Feature[]] => [
+            name,
+            webAudioFeatures(name),
+        ]),
         ...[...webDataRows(), ...webStreamRows(), ...objectUrlRows()].map(
             ([name]): [string, readonly Feature[]] => [
                 name,
@@ -2524,6 +2563,160 @@ function objectUrlRows(): [string, Speller][] {
     ];
 }
 
+/**
+ * A Web Audio graph an application builds: its context's node factories and
+ * decode, a node's edges and a source's schedule, a parameter's automation,
+ * each held as the handle the entry compiler holds and spelled through the
+ * records both pipelines share (`webAudioMemberCall`); each row's features
+ * are `webAudioFeatures`.
+ */
+function webAudioRows(): [string, Speller][] {
+    const context = (call: IntrinsicCall, spelling: IntrinsicSpelling) =>
+        receiver(call, spelling, "handle:audio-context");
+    const node = (call: IntrinsicCall, spelling: IntrinsicSpelling) =>
+        receiver(call, spelling, "handle:audio-node");
+    const numbers =
+        (
+            record: string,
+            method: string,
+            held: Held,
+            min: number,
+            max: number,
+        ): Speller =>
+        (call, spelling) => {
+            const args = plainArguments(call, spelling, min, max);
+            return {
+                cpp: webAudioMemberCall(record, method)(
+                    receiver(call, spelling, held),
+                    args.map((each) => spelling.number(each)),
+                ),
+                held: "void",
+            };
+        };
+    return [
+        ...AUDIO_NODE_FACTORIES.map(([name]): [string, Speller] => [
+            `BaseAudioContext.prototype.${name}`,
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: webAudioMemberCall("AudioContext", name)(
+                        context(call, spelling),
+                        [],
+                    ),
+                    held: "handle:audio-node",
+                };
+            },
+        ]),
+        // A promise of the decoded buffer, which settles on the realm.
+        [
+            "BaseAudioContext.prototype.decodeAudioData",
+            (call, spelling) => {
+                const [encoded] = plainArguments(call, spelling, 1, 1);
+                if (!spelling.realm())
+                    spelling.refuse(
+                        "decodeAudioData outside an application realm is not spelled yet.",
+                    );
+                return {
+                    cpp: `bbl::ir::promise_boxed(${webAudioMemberCall(
+                        "AudioContext",
+                        "decodeAudioData",
+                    )(context(call, spelling), [
+                        `bbl::ir::array_buffer_of(${spelling.convert(encoded!, "value")}, "BaseAudioContext.prototype.decodeAudioData")`,
+                    ])})`,
+                    held: "value",
+                };
+            },
+        ],
+        // `connect(node)` returns the node; `connect(param)` undefined.
+        [
+            "AudioNode.prototype.connect",
+            (call, spelling) => {
+                const [destination] = plainArguments(call, spelling, 1, 1);
+                const param = destination!.held === "handle:audio-param";
+                const cpp = webAudioMemberCall("AudioNode", "connect")(
+                    node(call, spelling),
+                    [
+                        spelling.convert(
+                            destination!,
+                            param ? "handle:audio-param" : "handle:audio-node",
+                        ),
+                    ],
+                );
+                return param
+                    ? { cpp: `static_cast<void>(${cpp})`, held: "void" }
+                    : { cpp, held: "handle:audio-node" };
+            },
+        ],
+        [
+            "AudioNode.prototype.disconnect",
+            (call, spelling) => {
+                const [destination, ...indices] = plainArguments(
+                    call,
+                    spelling,
+                    0,
+                    3,
+                );
+                return {
+                    cpp: webAudioMemberCall("AudioNode", "disconnect")(
+                        node(call, spelling),
+                        destination
+                            ? [
+                                  spelling.convert(
+                                      destination,
+                                      "handle:audio-node",
+                                  ),
+                                  ...indices.map((each) =>
+                                      spelling.number(each),
+                                  ),
+                              ]
+                            : [],
+                    ),
+                    held: "void",
+                };
+            },
+        ],
+        ...(
+            [
+                ["AudioScheduledSourceNode", "start", 3],
+                ["AudioBufferSourceNode", "start", 3],
+                ["AudioScheduledSourceNode", "stop", 1],
+            ] as const
+        ).map(([owner, method, max]): [string, Speller] => [
+            `${owner}.prototype.${method}`,
+            numbers("AudioNode", method, "handle:audio-node", 0, max),
+        ]),
+        ...AUDIO_PARAM_SCHEDULES.map(([method]): [string, Speller] => [
+            `AudioParam.prototype.${method}`,
+            numbers("AudioParam", method, "handle:audio-param", 2, 2),
+        ]),
+        [
+            "AudioParam.prototype.cancelScheduledValues",
+            numbers(
+                "AudioParam",
+                "cancelScheduledValues",
+                "handle:audio-param",
+                0,
+                1,
+            ),
+        ],
+    ];
+}
+
+/**
+ * The features a Web Audio row's native operations need (`webAudioRows`):
+ * the context's, a node factory's own, a decode's buffers (its decoders
+ * are its bytes', which the engine reach finds).
+ */
+function webAudioFeatures(name: string): readonly Feature[] {
+    const factory = AUDIO_NODE_FACTORIES.find(
+        ([each]) => name === `BaseAudioContext.prototype.${each}`,
+    );
+    if (factory) return ["audio:engine", ...(factory[2] ? [factory[2]] : [])];
+    if (name === "BaseAudioContext.prototype.decodeAudioData")
+        return ["audio:engine", "audio:buffer-source", "audio:decoded-buffer"];
+    return ["audio:engine"];
+}
+
 /** The Compression Streams (`ir_web_compression.hpp`, platform:compression). */
 export const IR_WEB_COMPRESSION_CLASSES: readonly string[] = [
     "CompressionStream",
@@ -3264,6 +3457,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...webDataRows(),
     ...webStreamRows(),
     ...objectUrlRows(),
+    ...webAudioRows(),
     [
         "ArrayBuffer",
         (call, spelling) => {
