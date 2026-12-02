@@ -9898,6 +9898,32 @@ void main();
     ])
         assert.ok(manifest.features.includes(feature), feature);
 });
+test("sizes a render target at run time from the canvas, as the entry compiler's render_target_dimension", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createRenderTarget, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const target = createRenderTarget({ format: engine.format, samples: 1, size: { width: Math.max(1, Math.floor(canvas.width * 0.5)), height: canvas.height } });
+    console.log(target !== undefined);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "run-time-target.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_render_target\(\w+, bbl::RenderTargetOptions\{1u, true, false, false, bbl::render_target_dimension\(/,
+    );
+    // Both lanes the run's, from the engine's extents.
+    assert.equal(
+        [...cpp.matchAll(/bbl::render_target_dimension\(/g)].length,
+        2,
+    );
+});
 test("replaces a material's occlusion texture its presence test guards, a rebuildMaterial before the start doing nothing", () => {
     const source = (
         swap: string,

@@ -436,6 +436,7 @@ import {
     engineSampleCount,
     compileRenderTextureValue,
     windowPixelRatioCapCpp,
+    renderTargetDimensionCpp,
     type RenderTextureSlot,
 } from "../compiler/intrinsics/engine-options.js";
 import { decideCopyTask } from "../compiler/intrinsics/copy-task-options.js";
@@ -2246,10 +2247,16 @@ function reachOnce(
      */
     const renderTargetDescriptor = (
         bag: IrExpression,
+        /**
+         * A `{ width, height }` lane generation does not know, spelled at
+         * run time (`renderTargetDimensionCpp`); refused without it.
+         */
+        runTimeExtent?: (name: "width" | "height") => string,
     ): {
         cpp: string;
         signature: RenderTargetSignature;
         surfaceSized: boolean;
+        runTimeSized: boolean;
     } => {
         const object = unview(bag);
         if (object.kind !== "object")
@@ -2299,10 +2306,20 @@ function reachOnce(
         const surfaceSized =
             sized?.kind === "local" &&
             values.get(sized.local)?.kind === "engine";
+        let runTimeSized = false;
         const extent = (name: "width" | "height"): string => {
             if (surfaceSized) return "0u";
             const lane = fixed && size ? objectField(size, name) : undefined;
             const value = lane && generationValue(lane);
+            if (
+                lane &&
+                value === UNKNOWN_AT_GENERATION &&
+                runTimeExtent &&
+                holdsOnly(lane.type, ["number"])
+            ) {
+                runTimeSized = true;
+                return runTimeExtent(name);
+            }
             if (
                 typeof value !== "number" ||
                 !Number.isInteger(value) ||
@@ -2364,6 +2381,8 @@ function reachOnce(
                 samples: count,
             },
             surfaceSized,
+            // Read after \`cpp\` spelled the extents.
+            runTimeSized,
         };
     };
     /**
@@ -3765,8 +3784,35 @@ function reachOnce(
                         call.node,
                         "createRenderTarget takes its descriptor.",
                     );
-                const descriptor = renderTargetDescriptor(options);
-                prepared.set(options, descriptor.cpp);
+                // An extent the run computes (`{ width: canvas.width * k }`):
+                // the whole call, its size's lanes read at run time, as the
+                // entry compiler's `compileRenderTargetDimension`.
+                const descriptor = renderTargetDescriptor(options, () => "0u");
+                if (!descriptor.runTimeSized)
+                    prepared.set(options, descriptor.cpp);
+                else
+                    preparedCalls.set(call, (engine, operands) => {
+                        const size = spelledOperand(
+                            call,
+                            name,
+                            operands,
+                        )(0).field?.("size");
+                        const runTime = renderTargetDescriptor(
+                            options,
+                            (axis) =>
+                                renderTargetDimensionCpp(
+                                    size?.field?.(axis)?.number?.() ??
+                                        refuse(
+                                            options.node,
+                                            `A render target's ${axis} is a number here.`,
+                                        ),
+                                ),
+                        );
+                        return ENGINE_OPERATIONS.createRenderTarget.spell(
+                            engine,
+                            [runTime.cpp],
+                        );
+                    });
                 return {
                     kind: "render-target",
                     signature: descriptor.signature,

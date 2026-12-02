@@ -13,6 +13,7 @@ import {
     PAGE_ENTRY_IMPORT_UNREACHED,
 } from "../compiler/page-loader.js";
 import { CACHE_MODES } from "../compiler/http.js";
+import { browserGeneratedString } from "../compiler/browser-generated-string.js";
 import {
     isImportMetaUrlSyntax,
     moduleRelativeAssetHelper,
@@ -286,6 +287,12 @@ export function engineStage(
     inlineEngineAliases(program);
     recordLocalInitializers(program);
     recordParameterArguments(program, checker);
+    // A canvas helper's data URL is generation's; the helper then goes.
+    if (foldBrowserGeneratedStrings(program, checker)) {
+        dropUncalledDeclarations(program);
+        recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
+    }
     if (unrollDocumentLoops(program, checker)) {
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
@@ -377,6 +384,60 @@ export function engineStage(
                 ? withPassedParameters(program, canvases)
                 : new Set(),
     };
+}
+
+/**
+ * A call of a scene helper that draws a canvas and returns its data URL
+ * (`createFenceTextureUrl()`), every argument a value generation knows:
+ * the string the helper returns, which generation runs in the capture
+ * browser (the entry compiler's `browserGeneratedString`), so the helper's
+ * canvas code never runs. Whether one was folded.
+ */
+function foldBrowserGeneratedStrings(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): boolean {
+    const symbols = new CompilerSymbols(checker);
+    let folded = false;
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "function" ||
+                !ts.isCallExpression(expression.node) ||
+                expression.arguments.some((each) => each.spread)
+            )
+                return undefined;
+            const operands = new Map(
+                expression.arguments.map((each) => [
+                    each.value.node,
+                    each.value,
+                ]),
+            );
+            const value = browserGeneratedString(
+                checker,
+                expression.node,
+                (argument) => {
+                    const operand = operands.get(argument);
+                    const known = operand && generationValue(operand);
+                    return typeof known === "string" ||
+                        typeof known === "number" ||
+                        typeof known === "boolean"
+                        ? known
+                        : undefined;
+                },
+                (template) => symbols.pinnedWgslTemplate(template),
+            );
+            if (value === undefined) return undefined;
+            folded = true;
+            return {
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value,
+            };
+        });
+    return folded;
 }
 
 /**
