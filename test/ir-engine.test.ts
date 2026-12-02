@@ -13179,6 +13179,84 @@ main().catch(console.error);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 
+const CSM_CONDITIONAL_PROGRAM = (spread: string): string => `import { addToScene, createArcRotateCamera, createBox, createCsmDirectionalShadowGenerator, createDirectionalLight, createEngine, createGround, createSceneContext, enableCsmStaticCache, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
+import type { Mesh } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(1, 1, 30, { x: 0, y: 0, z: 0 });
+    const light = createDirectionalLight([0, -1, -1], 0.8);
+    addToScene(scene, light);
+    const ground = createGround(engine, { width: 40, height: 40 });
+    ground.receiveShadows = true;
+    addToScene(scene, ground);
+    const left = createBox(engine);
+    left.position.set(-3, 1, 0);
+    const right = createBox(engine);
+    right.position.set(3, 1, 0);
+    addToScene(scene, left);
+    addToScene(scene, right);
+    const casters: Mesh[] = [left, right];
+    // A test only the run answers.
+    const bias = canvas.width > 0 ? 2 : 0;
+    const padding = canvas.width > 0 ? 0.125 : 0;
+    light.shadowGenerator = createCsmDirectionalShadowGenerator(engine, light, {
+        mapSize: 1024,
+        numCascades: 2,
+        bias: 0.00005,
+        ${spread}
+    });
+    setShadowTaskCasterMeshes(light.shadowGenerator, casters);
+    await enableCsmStaticCache(engine, light.shadowGenerator, {
+        refitAngle: 0.01,
+        ...(padding > 0 ? { cascadeCoveragePadding: padding } : {}),
+    });
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+
+test("selects CSM options a conditional spread decides by its run-time test", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        CSM_CONDITIONAL_PROGRAM("...(bias > 0 ? { worldSpaceBias: bias } : {}),"),
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "csm-conditional.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    // Each option the arms spell apart, selected where it is read; the
+    // arms' shared options alike.
+    assert.match(cpp, /\(\(\w+_bias > 0\.0\) \? \w+ : std::optional<double>\{\}\)/);
+    assert.match(cpp, /bbl::enable_csm_static_cache\([^\n]*\(\(\w+_padding > 0\.0\) \? std::optional<double>\{\w+_padding\} : std::nullopt\)\)/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/csm-conditional");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        // A realm program runs on the window application's workers.
+        runNativeFixtureCompiler(tools, ["/Zs", "/DBBLITE_WORKERS=1", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("refuses a run-time test selecting a CSM option that decides generated resources", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                CSM_CONDITIONAL_PROGRAM("...(bias > 0 ? { forceRefreshEveryFrame: true } : {}),"),
+                {
+                    fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "csm-conditional.ts"),
+                    publicUrl: pinnedLabPublicUrl(),
+                },
+            ),
+        /Option 'forceRefreshEveryFrame' decides generated resources: a run-time condition cannot select it\./,
+    );
+});
+
 test("chains screen-space tasks, their gates stored from a callback", async (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addTask, addToScene, createArcRotateCamera, createBox, createDirectionalLight, createEngine, createRenderTarget, createRenderTask, createSceneContext, createScreenSpaceAmbientOcclusionPostProcessTask, createScreenSpaceContactShadowsPostProcessTask, onBeforeRender, registerScene, startEngine } from "babylon-lite";

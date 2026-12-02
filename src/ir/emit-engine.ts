@@ -382,6 +382,16 @@ export interface EngineOperand {
     /** A property read's engine object (`light.direction`'s light), spelled when asked; undefined for another operand. */
     readonly owner?: () => EngineOperand | undefined;
     /**
+     * An options literal's conditional spread (`conditionalOptionLiteral`):
+     * its test, and each arm, the literal with that arm's fields, read as a
+     * record (`record`) or as a later spread's arms; never spelled whole.
+     */
+    readonly arms?: {
+        readonly condition: EngineOperand;
+        readonly then: EngineOperand;
+        readonly otherwise: EngineOperand;
+    };
+    /**
      * An object's or an array's fields at run time (a name is a property,
      * a number an element), each ToNumber: an operand whose read runs code
      * (`hasEffects`) bound once before the call, or undefined where the
@@ -2452,6 +2462,23 @@ function spelledField(
         ...(operand.color4 ? { color4: operand.color4 } : {}),
         ...(operand.renderTexture
             ? { renderTexture: operand.renderTexture }
+            : {}),
+        ...(operand.arms
+            ? {
+                  arms: {
+                      condition: spelledField(operand.arms.condition, operation),
+                      then: spelledField(
+                          operand.arms.then,
+                          operation,
+                          callback,
+                      ),
+                      otherwise: spelledField(
+                          operand.arms.otherwise,
+                          operation,
+                          callback,
+                      ),
+                  },
+              }
             : {}),
         ...(operand.owner
             ? {

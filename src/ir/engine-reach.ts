@@ -211,6 +211,7 @@ import {
     effectTaskRendererFeature,
     SCREEN_SPACE_TASK,
     renderTargetTextureDimensionsRefusal,
+    conditionalTestCpp,
     ANIMATION_ADDITIVE,
     gltfAnimationGroupOnly,
     gltfLoadCpp,
@@ -283,6 +284,8 @@ import {
     irPrimaryCanvasContext,
     knownLoopElements,
     objectFields,
+    conditionalOptionLiteral,
+    type OptionLiteral,
     type EngineFacts,
     type GenerationValue,
     type IrEntryOptions,
@@ -530,6 +533,10 @@ import {
     type TaskSpellings,
 } from "../compiler/intrinsics/post-process-options.js";
 import { decideScreenSpaceTask } from "../compiler/intrinsics/screen-space-options.js";
+import {
+    CONDITIONAL_OPTIONS,
+    selectConditionalOptions,
+} from "../conditional-options.js";
 import { isScreenSpaceIntrinsic } from "../pinned-screen-space.js";
 import type { PinnedOptionKind } from "../compiler/intrinsics/pinned-options.js";
 import type {
@@ -5703,6 +5710,7 @@ function reachOnce(
                         `shadow_options_${index}`,
                         (struct) =>
                             reached.spell(engine, ["", at(1).cpp, struct]),
+                        (message) => refuse(call.node, message),
                     );
                 });
                 return { kind: "shadow-generator", index };
@@ -13429,58 +13437,91 @@ function lightShadowGenerator(light: Value): Reached | undefined {
  * A shadow generator factory's options (an object literal of its row's
  * names) as the reach decides them: what generation knows of each, and the
  * sizes of the artifacts generation makes from them, which their row
- * decides (`shadowGeneratorOptionCpp`).
+ * decides (`shadowGeneratorOptionCpp`); where a conditional spread
+ * decides some (`conditionalOptionLiteral`), its test and each arm's.
  */
-interface ShadowGeneratorOptions {
-    readonly known: ReadonlyMap<
-        string,
-        GenerationValue | typeof UNKNOWN_AT_GENERATION
-    >;
-    readonly sizes: Record<string, number>;
+type ShadowGeneratorOptions =
+    | {
+          readonly known: ReadonlyMap<
+              string,
+              GenerationValue | typeof UNKNOWN_AT_GENERATION
+          >;
+          readonly sizes: Record<string, number>;
+      }
+    | {
+          readonly sizes: Record<string, number>;
+          readonly then: ShadowGeneratorOptions;
+          readonly otherwise: ShadowGeneratorOptions;
+      };
+
+/** The options a run-time test selects between may not decide generated artifacts (`CONDITIONAL_OPTIONS.fixed`). */
+function shadowFixedOptions(spec: ShadowGeneratorFactory): readonly string[] {
+    return [...spec.generationResolved, "forceRefreshEveryFrame"];
 }
 
 function shadowGeneratorOptions(
     spec: ShadowGeneratorFactory,
     options: IrExpression | undefined,
 ): ShadowGeneratorOptions {
-    const known = new Map<
-        string,
-        GenerationValue | typeof UNKNOWN_AT_GENERATION
-    >();
-    const sizes: Record<string, number> = {};
-    if (!options) return { known, sizes };
-    const object = unview(options);
-    if (object.kind !== "object")
-        return refuse(
-            options.node,
-            `${spec.article}'s options are an object literal here.`,
-        );
-    const names = [...spec.options, ...(spec.unread ?? [])];
-    for (const field of object.layout.fields) {
-        if (!names.includes(field.name))
-            refuse(
-                options.node,
-                `${spec.article} has no option '${field.name}'.`,
-            );
-        const value = objectField(options, field.name);
-        if (!value) continue;
-        const generation = generationValue(value);
-        known.set(field.name, generation);
-        // What generation decides, decided now; the rest is the run's.
-        if (
-            spec.generationResolved.includes(field.name) ||
-            field.name === "forceRefreshEveryFrame"
-        )
-            shadowGeneratorOptionCpp(
-                spec,
-                field.name,
-                shadowOptionSource(generation, (message) =>
-                    refuse(value.node, message),
-                ),
-                sizes,
-            );
-    }
-    return { known, sizes };
+    if (!options) return { known: new Map(), sizes: {} };
+    const conditional = conditionalOptionLiteral(options);
+    const literal: OptionLiteral =
+        conditional ??
+        (unview(options).kind === "object"
+            ? { fields: objectFields(options)! }
+            : refuse(
+                  options.node,
+                  `${spec.article}'s options are an object literal here.`,
+              ));
+    // A value only one arm holds is spelled where its arm is selected.
+    const shared = (value: IrExpression, other: OptionLiteral): boolean =>
+        "fields" in other
+            ? [...other.fields.values()].includes(value)
+            : shared(value, other.then) && shared(value, other.otherwise);
+    const decide = (
+        each: OptionLiteral,
+        other: OptionLiteral | undefined,
+    ): ShadowGeneratorOptions => {
+        if (!("fields" in each)) {
+            if (hasEffects(each.condition, false))
+                refuse(each.condition.node, CONDITIONAL_OPTIONS.predicate);
+            const then = decide(each.then, each.otherwise);
+            const otherwise = decide(each.otherwise, each.then);
+            for (const name of new Set([
+                ...Object.keys(then.sizes),
+                ...Object.keys(otherwise.sizes),
+            ]))
+                if (then.sizes[name] !== otherwise.sizes[name])
+                    refuse(options.node, CONDITIONAL_OPTIONS.fixed(name));
+            return { sizes: then.sizes, then, otherwise };
+        }
+        const known = new Map<
+            string,
+            GenerationValue | typeof UNKNOWN_AT_GENERATION
+        >();
+        const sizes: Record<string, number> = {};
+        const names = [...spec.options, ...(spec.unread ?? [])];
+        for (const [name, value] of each.fields) {
+            if (!names.includes(name))
+                refuse(options.node, `${spec.article} has no option '${name}'.`);
+            if (other && !shared(value, other) && hasEffects(value, false))
+                refuse(value.node, CONDITIONAL_OPTIONS.plainValues);
+            const generation = generationValue(value);
+            known.set(name, generation);
+            // What generation decides, decided now; the rest is the run's.
+            if (shadowFixedOptions(spec).includes(name))
+                shadowGeneratorOptionCpp(
+                    spec,
+                    name,
+                    shadowOptionSource(generation, (message) =>
+                        refuse(value.node, message),
+                    ),
+                    sizes,
+                );
+        }
+        return { known, sizes };
+    };
+    return decide(literal, undefined);
 }
 
 /**
@@ -13512,7 +13553,9 @@ function shadowOptionSource(
  * A shadow generator's creation: its options' struct over the row's
  * defaults, an option generation does not know bound first, in source
  * order, as the options evaluate before the call; one the factory never
- * reads evaluated and dropped.
+ * reads evaluated and dropped. Under a conditional spread, each arm's
+ * options resolve apart and the spread's test selects those that differ
+ * (`resolvedBagOptions`), an option both arms read bound once.
  */
 function shadowGeneratorCpp(
     spec: ShadowGeneratorFactory,
@@ -13521,33 +13564,71 @@ function shadowGeneratorCpp(
     esmIndex: string | undefined,
     prefix: string,
     create: (struct: string) => string,
+    fail: (message: string) => never,
 ): string {
-    const resolved = new Map(Object.entries(spec.defaults));
-    if (esmIndex !== undefined) resolved.set("esmIndex", esmIndex);
     const bindings: string[] = [];
-    for (const name of bag?.names ?? []) {
-        const field = bag?.field?.(name);
-        const known = options.known.get(name);
-        if (!field || known === undefined) continue;
-        const runTime = known === UNKNOWN_AT_GENERATION;
-        if (spec.unread?.includes(name)) {
-            if (runTime) bindings.push(`static_cast<void>(${field.cpp});`);
-            continue;
+    const bound = new Map<string, string>();
+    const resolveArm = (
+        each: ShadowGeneratorOptions,
+        literal: SpelledField | undefined,
+    ): Record<string, string> => {
+        if (!("known" in each)) {
+            const arms = literal?.arms;
+            if (!arms)
+                return fail(
+                    `${spec.article}'s conditional options are not spelled here.`,
+                );
+            return selectConditionalOptions(
+                conditionalTestCpp(arms.condition),
+                resolveArm(each.then, arms.then),
+                resolveArm(each.otherwise, arms.otherwise),
+                shadowFixedOptions(spec),
+                fail,
+            );
         }
-        const spelled = shadowGeneratorOptionCpp(
-            spec,
-            name,
-            shadowOptionSource(known, field.fail, field),
-            {},
-        );
-        const local = `${prefix}_${name}`;
-        if (runTime) bindings.push(`const auto ${local} = ${spelled};`);
-        resolved.set(name, runTime ? local : spelled);
-    }
+        const resolved: Record<string, string> = { ...spec.defaults };
+        if (esmIndex !== undefined) resolved["esmIndex"] = esmIndex;
+        for (const name of literal?.names ?? []) {
+            const field = literal?.field?.(name);
+            const known = each.known.get(name);
+            if (!field || known === undefined) continue;
+            const runTime = known === UNKNOWN_AT_GENERATION;
+            if (spec.unread?.includes(name)) {
+                if (runTime && !bound.has(field.cpp)) {
+                    bound.set(field.cpp, "");
+                    bindings.push(`static_cast<void>(${field.cpp});`);
+                }
+                continue;
+            }
+            const spelled = shadowGeneratorOptionCpp(
+                spec,
+                name,
+                shadowOptionSource(known, field.fail, field),
+                {},
+            );
+            if (!runTime) {
+                resolved[name] = spelled;
+                continue;
+            }
+            let local = bound.get(spelled);
+            if (local === undefined) {
+                // Its option's name, numbered where an arm binds another value under it.
+                const taken = new Set(bound.values());
+                local = `${prefix}_${name}`;
+                for (let each = 1; taken.has(local); each++)
+                    local = `${prefix}_${name}_${each}`;
+                bound.set(spelled, local);
+                bindings.push(`const auto ${local} = ${spelled};`);
+            }
+            resolved[name] = local;
+        }
+        return resolved;
+    };
+    const resolved = resolveArm(options, bag);
     const struct = `${spec.optionsStruct}{${spec.emitted
         .map((name) => {
             // Every option has its row's default; the ESM row's ordinal is set above.
-            const spelled = resolved.get(name);
+            const spelled = resolved[name];
             if (spelled === undefined)
                 throw new Error(`${spec.article} has no default for ${name}.`);
             return spelled;

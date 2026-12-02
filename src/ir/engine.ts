@@ -71,6 +71,7 @@ import type {
     IrExpression,
     IrFunction,
     IrLocal,
+    IrObjectMember,
     IrPlace,
     IrProgram,
     IrStatement,
@@ -3530,6 +3531,68 @@ export function objectField(
  * split's resolved spreads), the last setting a name winning; undefined
  * for another value.
  */
+/**
+ * An options literal as both pipelines resolve its conditional spreads
+ * (`...(test ? { a } : {})`, the entry compiler's
+ * `conditionalOptionObjects`): its fields, or its first such spread's test
+ * and the literal with each arm's fields in the spread's place.
+ */
+export type OptionLiteral =
+    | { readonly fields: ReadonlyMap<string, IrExpression> }
+    | {
+          readonly condition: IrExpression;
+          readonly then: OptionLiteral;
+          readonly otherwise: OptionLiteral;
+      };
+
+/**
+ * An options literal of plain fields and spreads of a test between two
+ * plain literals, as its arms (`OptionLiteral`); undefined for another
+ * expression, and for a plain literal (`objectFields`).
+ */
+export function conditionalOptionLiteral(
+    expression: IrExpression,
+): OptionLiteral | undefined {
+    const object = unview(expression);
+    if (
+        object.kind !== "object-members" ||
+        !object.members.some((member) => member.kind === "spread")
+    )
+        return undefined;
+    const literal = (
+        members: readonly IrObjectMember[],
+        fields: ReadonlyMap<string, IrExpression>,
+    ): OptionLiteral | undefined => {
+        const own = new Map(fields);
+        for (const [index, member] of members.entries()) {
+            if (member.kind === "field") {
+                own.set(object.layout.fields[member.field]!.name, member.value);
+                continue;
+            }
+            const spread =
+                member.kind === "spread" ? unview(member.value) : undefined;
+            if (spread?.kind !== "conditional") return undefined;
+            const arm = (value: IrExpression) => {
+                const armFields = objectFields(value);
+                return (
+                    armFields &&
+                    literal(
+                        members.slice(index + 1),
+                        new Map([...own, ...armFields]),
+                    )
+                );
+            };
+            const then = arm(spread.then);
+            const otherwise = arm(spread.otherwise);
+            return then && otherwise
+                ? { condition: spread.test, then, otherwise }
+                : undefined;
+        }
+        return { fields: own };
+    };
+    return literal(object.members, new Map());
+}
+
 export function objectFields(
     expression: IrExpression,
 ): ReadonlyMap<string, IrExpression> | undefined {
