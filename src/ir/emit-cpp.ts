@@ -105,6 +105,7 @@ import {
 } from "./engine.js";
 import { CONDITIONAL_OPTIONS } from "../conditional-options.js";
 import { hostAccessorCpp } from "../compiler/host-globals.js";
+import { documentVisibilityCpp } from "../compiler/window-events.js";
 import { texture2DParts } from "../compiler/data-sinks/resources.js";
 import { answersSceneNodeIn, childPush } from "./scene-node-reads.js";
 import {
@@ -4829,6 +4830,20 @@ class ProgramEmitter {
         if (value) return value(this.intrinsicSpelling(node, scope));
         const known = this.globalValues.get(name);
         if (known) return { cpp: known, held: "value" };
+        // The document's visibility, the engine's (`documentVisibilityCpp`).
+        const documentEngine = this.engineProgram?.facts.engineLocal;
+        if (
+            documentEngine &&
+            (name === "document.hidden" || name === "document.visibilityState")
+        ) {
+            const hidden = `${this.hostEngineReference(documentEngine, scope, node)}.document_hidden`;
+            return name === "document.hidden"
+                ? { cpp: documentVisibilityCpp(hidden, "hidden"), held: "boolean" }
+                : {
+                      cpp: documentVisibilityCpp(hidden, "visibilityState"),
+                      held: "string",
+                  };
+        }
         // A host accessor (`devicePixelRatio`), the realm's current value.
         const accessor = hostAccessorCpp(
             name,

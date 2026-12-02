@@ -191,6 +191,7 @@ import {
 import type { UiProjection } from "./ui-projection.js";
 import {
     documentHiddenCpp,
+    documentVisibilityCpp,
     isDocumentVisibilityRead,
 } from "./window-events.js";
 import type { WindowProperties } from "./window-properties.js";
@@ -4281,10 +4282,16 @@ export class PropertyAccessLowerer {
             : undefined;
         if (documentHidden !== undefined)
             return expression.name.text === "hidden"
-                ? { kind: "boolean", cpp: documentHidden }
+                ? {
+                      kind: "boolean",
+                      cpp: documentVisibilityCpp(documentHidden, "hidden"),
+                  }
                 : {
                       kind: "string",
-                      cpp: `std::string(${documentHidden} ? "hidden" : "visible")`,
+                      cpp: documentVisibilityCpp(
+                          documentHidden,
+                          "visibilityState",
+                      ),
                       dataType: { kind: "string" },
                   };
         if (ownerExpression.kind === ts.SyntaxKind.ThisKeyword) {

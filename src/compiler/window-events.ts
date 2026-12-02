@@ -396,6 +396,19 @@ export function isDocumentVisibilityRead(
     );
 }
 
+/**
+ * `document.hidden` (a bool) or `document.visibilityState` (a string) over
+ * the document's hidden state `hiddenCpp`. Both pipelines read it.
+ */
+export function documentVisibilityCpp(
+    hiddenCpp: string,
+    property: "hidden" | "visibilityState",
+): string {
+    return property === "hidden"
+        ? hiddenCpp
+        : `std::string(${hiddenCpp} ? "hidden" : "visible")`;
+}
+
 /** `document.hasFocus()`. */
 export function isDocumentFocusCall(
     context: Pick<LoweringServices, "unwrap" | "checker">,

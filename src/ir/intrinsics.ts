@@ -1625,6 +1625,46 @@ function windowListenerRows(): [string, Speller][] {
 }
 
 /**
+ * `document.addEventListener("visibilitychange", listener)` and its
+ * removal: the engine's document visibility (`on_visibility_change`), as
+ * the entry compiler's platform listener, the listener a program function
+ * declaring no parameter.
+ */
+function documentListenerRows(): [string, Speller][] {
+    const change =
+        (removing: boolean): Speller =>
+        (call, spelling) => {
+            const [type, listener] = plainArguments(call, spelling, 2, 2);
+            const name = type?.constant?.value;
+            if (name !== "visibilitychange")
+                spelling.refuse(
+                    `A document listener for '${String(name)}' is not spelled yet.`,
+                );
+            if (listener?.functionParameters !== 0)
+                spelling.refuse(
+                    "A document visibility listener other than a program function declaring no parameter is not spelled yet.",
+                );
+            const engine =
+                spelling.engine() ??
+                spelling.refuse(
+                    "A DOM operation in a program without its engine is not spelled yet.",
+                );
+            const identity = "bbl::ir::listener_identity(listener)";
+            const changed = removing
+                ? `bbl::off_visibility_change(${engine}, ${identity})`
+                : `bbl::on_visibility_change(${engine}, ${identity}, bbl::js::Callback<void(bool)>(bbl::ir::ProgramCallback<bool>{listener}))`;
+            return {
+                cpp: `[&](const bbl::ir::Value listener) { ${changed}; }(${spelling.convert(listener!, "value")})`,
+                held: "void",
+            };
+        };
+    return [
+        ["document.addEventListener", change(false)],
+        ["document.removeEventListener", change(true)],
+    ];
+}
+
+/**
  * The Window realm's platform objects (`mutation-observer-shapes.ts`): an
  * observer of attribute changes, its callback called with no argument.
  */
@@ -3564,6 +3604,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...domListenerRows(),
     ...windowObjectRows(),
     ...windowListenerRows(),
+    ...documentListenerRows(),
     ...webStorageRows(),
     ...collectionRows(),
     ...regexpRows(),
