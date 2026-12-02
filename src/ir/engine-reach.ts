@@ -198,6 +198,7 @@ import {
     FRAME_GRAPH_CONTEXT,
     FRAME_GRAPH_CONTEXT_TASK_OPERATIONS,
     effectTaskRendererFeature,
+    SCREEN_SPACE_TASK,
     ANIMATION_ADDITIVE,
     gltfAnimationGroupOnly,
     gltfLoadCpp,
@@ -516,8 +517,13 @@ import {
     type TaskDescriptor,
     type TaskSpellings,
 } from "../compiler/intrinsics/post-process-options.js";
+import { decideScreenSpaceTask } from "../compiler/intrinsics/screen-space-options.js";
+import { isScreenSpaceIntrinsic } from "../pinned-screen-space.js";
 import type { PinnedOptionKind } from "../compiler/intrinsics/pinned-options.js";
-import type { PostProcessOptionValue } from "../compiler/types.js";
+import type {
+    PostProcessOptionValue,
+    ScreenSpaceTaskManifest,
+} from "../compiler/types.js";
 import {
     postProcessComposite,
     postProcessEffect,
@@ -877,6 +883,11 @@ type Reached =
           readonly intrinsic: string;
           readonly composite: boolean;
       }
+    /** A screen-space effect task, by its record (`decideScreenSpaceTask`). */
+    | {
+          readonly kind: "screen-space-task";
+          readonly manifest: ScreenSpaceTaskManifest;
+      }
     /** A geometry renderer task, by what it was asked to write. */
     | {
           readonly kind: "geometry-task";
@@ -1082,6 +1093,12 @@ export type StoreSpelling =
       }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
+    /** A screen-space task's setting (`SCREEN_SPACE_TASK.setting`). */
+    | {
+          readonly kind: "screen-space-setting";
+          readonly field: string;
+          readonly value: "boolean" | "number";
+      }
     /** An SSAO record's setting (`SSAO_RECORD_FIELDS`), read or stored. */
     | {
           readonly kind: "ssao-setting";
@@ -2041,6 +2058,25 @@ function reachOnce(
             read.name === "outputTexture"
         )
             taskTargets.set(read.node, postProcessOutputTargetCpp);
+        // A screen-space task's output or stable target (`SCREEN_SPACE_TASK`).
+        const intrinsic =
+            owner?.kind === "screen-space-task"
+                ? owner.manifest.intrinsic
+                : undefined;
+        if (
+            intrinsic &&
+            SCREEN_SPACE_TASK.targetCpp("", intrinsic, "", read.name)
+        )
+            taskTargets.set(
+                read.node,
+                (engine, task) =>
+                    SCREEN_SPACE_TASK.targetCpp(
+                        engine,
+                        intrinsic,
+                        task,
+                        read.name,
+                    ) ?? refuse(read.node, `${read.name} is no target here.`),
+            );
     };
     /** A slot's value read out of run order: a render target a task publishes is recorded (`taskTargetRead`). */
     const slotTarget = (value: IrExpression): void => {
@@ -2344,6 +2380,49 @@ function reachOnce(
             ),
         );
         return { kind: "post-process-task", intrinsic: name, composite: true };
+    };
+    /**
+     * A screen-space effect task, as the entry compiler decides it
+     * (`decideScreenSpaceTask`): recorded in reach order, its textures,
+     * camera and light spelled at run time.
+     */
+    const screenSpaceCall = (name: string, call: IrExpression): Reached => {
+        const options =
+            argument(call, 0) ??
+            refuse(call.node, `${name} takes its descriptor.`);
+        if (argument(call, 2) === undefined)
+            refuse(
+                call.node,
+                `${name} without a scene is not supported: ${SCREEN_SPACE_TASK.sceneRequired}`,
+            );
+        for (const feature of frameGraphTaskFeatures(true))
+            reachFeature(feature, call.node);
+        reachFeature(SCREEN_SPACE_TASK.feature, call.node);
+        for (const texture of ["sourceTexture", "depthTexture", "targetTexture"]) {
+            const value = objectField(options, texture);
+            if (value) renderTargetSlot(value, `${name}'s ${texture}`);
+        }
+        const descriptor = reachedTaskDescriptor(options, pinnedEnumArgument);
+        const targets = namedTargets(options, descriptor);
+        const decided = decideScreenSpaceTask(
+            descriptor,
+            name,
+            sceneManifest.screenSpaceTasks.length,
+        );
+        sceneManifest.recordScreenSpaceTask(decided.manifest);
+        preparedCalls.set(call, (engine, operands) =>
+            SCREEN_SPACE_TASK.cpp(
+                engine,
+                decided.manifest.taskIndex,
+                decided.cpp(
+                    spelledTaskDescriptor(
+                        spelledOperand(call, name, operands)(0),
+                        targets,
+                    ),
+                ),
+            ),
+        );
+        return { kind: "screen-space-task", manifest: decided.manifest };
     };
     let pbrMaterialCalls = 0;
     /**
@@ -3276,6 +3355,7 @@ function reachOnce(
             };
         if (postProcessEffect(name) || postProcessComposite(name))
             return postProcessCall(name, call);
+        if (isScreenSpaceIntrinsic(name)) return screenSpaceCall(name, call);
         switch (name) {
             case "createSurface":
                 return { kind: "surface" };
@@ -7486,6 +7566,21 @@ function reachOnce(
             storeSpellings.set(node, { kind: "post-process-param", slot });
             return;
         }
+        // A screen-space task's enabled gate or scalar setting, a field of
+        // its record the generated frame function reads.
+        if (owner?.kind === "screen-space-task") {
+            if (!plain)
+                refuse(node, "A screen-space setting takes a plain store.");
+            storeSpellings.set(node, {
+                kind: "screen-space-setting",
+                ...SCREEN_SPACE_TASK.setting(
+                    owner.manifest.intrinsic,
+                    name,
+                    (message) => refuse(node, message),
+                ),
+            });
+            return;
+        }
         // A material's record field store: one family's member
         // (`materialRecordField`) on a material of that family, and what
         // the store changes of composition is recorded as the entry
@@ -11225,8 +11320,12 @@ function reachOnce(
                     return nodeInputTextureStore(stored, false);
                 const owner = runtimeValue(stored.target.object);
                 // A live slot's guarded store records the same wherever it
-                // runs (`presenceGuardedSlotStores`).
-                if (guardedSlotStores.has(stored.node))
+                // runs (`presenceGuardedSlotStores`), as does a screen-space
+                // task's setting: a field of its record.
+                if (
+                    guardedSlotStores.has(stored.node) ||
+                    owner?.kind === "screen-space-task"
+                )
                     return store(
                         owner,
                         stored.target.name,
@@ -12975,6 +13074,14 @@ function spelledTaskDescriptor(
             targets.has(name) ? field(name).cpp : "bbl::RenderTargetHandle{}",
         sourceTarget: (name) => field(name).cpp,
         camera: (name) => field(name).cpp,
+        light: (name) => {
+            const owner = field(name).owner?.();
+            return owner?.handle === "light"
+                ? owner.cpp
+                : bag.fail(
+                      `${name} must be a light's own direction or an {x, y, z} literal.`,
+                  );
+        },
         task: (name) => field(name).cpp,
         condition: (name) => spelled(field(name).boolean?.(), name),
         string: (name) => spelled(field(name).text?.(), name),

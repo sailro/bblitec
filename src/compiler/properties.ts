@@ -61,7 +61,6 @@ import {
     compositeScalarAccessors,
     compositeScalarFunction,
 } from "../lowering/post-process-accessors.js";
-import { screenSpaceFacts } from "../pinned-screen-space.js";
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import { readPngDimensionsSync } from "./asset-bytes-sync.js";
 import {
@@ -131,6 +130,7 @@ import {
     defaultRenderTaskHandleCpp,
     FRAME_GRAPH_CONTEXT,
     postProcessOutputTargetCpp,
+    SCREEN_SPACE_TASK,
     renderTaskTargetsCpp,
 } from "../engine-operations.js";
 import { VAT_BONE_CAPTURE_FIELDS } from "./intrinsics/vat.js";
@@ -5622,16 +5622,16 @@ export class PropertyAccessLowerer {
             // output (the composite's, or the stable effect target when it
             // composes nothing) and the stable target under the effect's
             // own name. All three are record fields the factory resolved.
-            const fields: Readonly<Record<string, string>> = {
-                outputTexture: "output_target",
-                [screenSpaceFacts(owner.screenSpaceTask.intrinsic)
-                    .stableTexture]: "stable",
-            };
-            const field = fields[expression.name.text];
-            if (field === undefined) return undefined;
+            const target = SCREEN_SPACE_TASK.targetCpp(
+                this.context.requireEngine(owner, expression),
+                owner.screenSpaceTask.intrinsic,
+                owner.cpp,
+                expression.name.text,
+            );
+            if (target === undefined) return undefined;
             return {
                 kind: "render-target",
-                cpp: `${recordAt(`${this.context.requireEngine(owner, expression)}.frame_tasks`, owner.cpp)}.screen_space.${field}`,
+                cpp: target,
                 ...(owner.engineCpp ? { engineCpp: owner.engineCpp } : {}),
             };
         }

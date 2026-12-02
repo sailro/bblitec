@@ -104,6 +104,13 @@ import {
     postProcessComposite,
     postProcessEffect,
 } from "./post-process-effects.js";
+import {
+    isScreenSpaceIntrinsic,
+    nativeSettingName,
+    SCREEN_SPACE_SCALAR_SETTINGS,
+    screenSpaceDeclaresOption,
+    screenSpaceFacts,
+} from "./pinned-screen-space.js";
 import { pinnedPolyhedron, pinnedPolyhedronCount } from "./pinned-polyhedra.js";
 import {
     pinnedMeshOptionDefault,
@@ -154,6 +161,8 @@ export interface SpelledField {
     readonly color4?: () => string | undefined;
     /** A render texture a task publishes that the value reads (`geomTask.geometryDepthTexture`), its reference. */
     readonly renderTexture?: () => string | undefined;
+    /** A property read's engine object (`light.direction`'s light), spelled when asked. */
+    readonly owner?: () => SpelledField | undefined;
     /** An object's or an array's fields at run time, each ToNumber (`EngineOperand.numberFields`). */
     readonly numberFields?: (
         keys: readonly (string | number)[],
@@ -9483,13 +9492,82 @@ const POST_PROCESS_TASK: EngineOperation = {
     synchronous: true,
 };
 
+/**
+ * A screen-space effect task (`SCREEN_SPACE_KINDS`): its creation by its
+ * generated factory from the arguments `decideScreenSpaceTask` spells, the
+ * renderer it reaches, why it requires its scene, and the targets the pin
+ * publishes on it (its output, and its stable target under the effect's
+ * own name), each a record field its factory resolved.
+ */
+export const SCREEN_SPACE_TASK = {
+    feature: "renderer:screen-space",
+    sceneRequired:
+        "the frame function reads the scene renderer's camera matrices.",
+    cpp: (engine: string, taskIndex: number, args: string): string =>
+        `bbl::create_screen_space_task_${taskIndex}(${engine}, ${args})`,
+    targetCpp: (
+        engine: string,
+        intrinsic: string,
+        task: string,
+        property: string,
+    ): string | undefined => {
+        const field =
+            property === "outputTexture"
+                ? "output_target"
+                : property === screenSpaceFacts(intrinsic).stableTexture
+                  ? "stable"
+                  : undefined;
+        return (
+            field &&
+            `${recordAt(`${engine}.frame_tasks`, task)}.screen_space.${field}`
+        );
+    },
+    /**
+     * A plain store to a task's setting: its `enabled` gate, a boolean, or
+     * a scalar its effect declares (`SCREEN_SPACE_SCALAR_SETTINGS`), a
+     * number the generated frame function reads from the task's record.
+     */
+    setting: (
+        intrinsic: string,
+        setting: string,
+        fail: (message: string) => never,
+    ): { readonly field: string; readonly value: "boolean" | "number" } =>
+        setting === "enabled"
+            ? { field: "enabled", value: "boolean" }
+            : SCREEN_SPACE_SCALAR_SETTINGS.includes(setting) &&
+                screenSpaceDeclaresOption(intrinsic, setting)
+              ? { field: nativeSettingName(setting), value: "number" }
+              : fail(
+                    `Screen-space task '${intrinsic}' has no settable scalar '${setting}'.`,
+                ),
+    settingCpp: (
+        engine: string,
+        task: string,
+        field: string,
+        value: string,
+    ): string =>
+        `${recordAt(`${engine}.frame_tasks`, task)}.screen_space.${field} = ${value};`,
+} as const;
+
+/** A screen-space task: its descriptor, which the engine reach prepares whole as the factory's arguments, the engine and its scene. */
+const SCREEN_SPACE_TASK_OPERATION: EngineOperation = {
+    features: [],
+    parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+    required: 3,
+    spell: () => "",
+    result: "task",
+    synchronous: true,
+};
+
 /** The operation a pinned export names, when the engine operations have it. */
 export function engineOperation(name: string): EngineOperation | undefined {
     return (
         operationsByName.get(name) ??
         (postProcessEffect(name) || postProcessComposite(name)
             ? POST_PROCESS_TASK
-            : undefined)
+            : isScreenSpaceIntrinsic(name)
+              ? SCREEN_SPACE_TASK_OPERATION
+              : undefined)
     );
 }
 

@@ -112,6 +112,8 @@ export interface IrCompilation {
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
     readonly postProcessCompositeCount: number;
+    /** The screen-space tasks the reach recorded, whose generated factories the entry's header declares. */
+    readonly screenSpaceTaskCount: number;
     /** The material functions over the tables the reach closed (`materialFunctionsCpp`), as the entry compiler projects them. */
     readonly materialFunctions: string;
     /** The host page's markup and surface binding (`EngineReach.hostUi`). */
@@ -280,6 +282,7 @@ function lowerIr(
         absorbed: reach.absorbed,
         postProcessCompositeCount:
             reach.sceneManifest.postProcessComposites.length,
+        screenSpaceTaskCount: reach.sceneManifest.screenSpaceTasks.length,
         materialFunctions: reach.sceneManifest.materialFunctionsCpp(),
     };
 }
@@ -537,7 +540,7 @@ function engineProgram(
                     throwReached: false,
                     postProcessCompositeCount:
                         lowered.postProcessCompositeCount,
-                    screenSpaceTaskCount: 0,
+                    screenSpaceTaskCount: lowered.screenSpaceTaskCount,
                     // A realm application's headers: its loop, its realm engine.
                     ...(lowered.facts.realm
                         ? {

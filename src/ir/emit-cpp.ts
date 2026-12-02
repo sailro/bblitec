@@ -1214,6 +1214,13 @@ class ProgramEmitter {
                         : undefined;
                 },
                 renderTexture,
+                owner: () => {
+                    const read = unview(expression);
+                    return read.kind === "property" &&
+                        this.engineTypeOf(read.object)
+                        ? this.engineOperand(read.object, scope)
+                        : undefined;
+                },
                 boxed: () => this.boxed(spelledValue(), expression.node),
                 numberList: (count) =>
                     `bbl::ir::tuple_numbers(${this.boxed(spelledValue(), expression.node)}, ${count})`,

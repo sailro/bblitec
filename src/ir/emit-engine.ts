@@ -141,6 +141,7 @@ import {
     type BagCallback,
     SURFACE_SCENE_REGISTRATION,
     FRAME_GRAPH_CONTEXT,
+    SCREEN_SPACE_TASK,
     DEFAULT_RENDER_TASK_READ,
     VAT_HANDLE,
 } from "../engine-operations.js";
@@ -366,6 +367,8 @@ export interface EngineOperand {
     readonly renderTexture?: () => string | undefined;
     /** The operand as a `double`, converted from the form it is held in (a number a value holds, checked). */
     readonly asNumber?: () => string;
+    /** A property read's engine object (`light.direction`'s light), spelled when asked; undefined for another operand. */
+    readonly owner?: () => EngineOperand | undefined;
     /**
      * An object's or an array's fields at run time (a name is a property,
      * a number an element), each ToNumber: an operand whose read runs code
@@ -1108,6 +1111,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 param?.kind === "post-process-param"
             )
                 return `${postProcessParamCpp(options.engine, object.cpp, param.slot)} = ${spellArgument({ kind: "number", precision: "double" }, value, name)};`;
+            if (
+                object.handle === "task" &&
+                param?.kind === "screen-space-setting"
+            )
+                return SCREEN_SPACE_TASK.settingCpp(
+                    options.engine,
+                    object.cpp,
+                    param.field,
+                    param.value === "boolean"
+                        ? recordBoolean(value, name, node)
+                        : spellArgument(
+                              { kind: "number", precision: "double" },
+                              value,
+                              name,
+                          ),
+                );
             // A Standard material's diffuse texture, through the setter of
             // its storage the engine reach prepared: the IR holds a texture
             // as a `bbl::StoredTexture`, and the reach prepares only the file
@@ -2409,6 +2428,14 @@ function spelledField(
         ...(operand.color4 ? { color4: operand.color4 } : {}),
         ...(operand.renderTexture
             ? { renderTexture: operand.renderTexture }
+            : {}),
+        ...(operand.owner
+            ? {
+                  owner: () => {
+                      const owner = operand.owner!();
+                      return owner && spelledField(owner, operation);
+                  },
+              }
             : {}),
         ...(elements
             ? {

@@ -1213,32 +1213,23 @@ function emitScreenSpaceSettingAssignment(
     if (owner.kind !== "task" || !owner.screenSpaceTask) {
         return false;
     }
-    const setting = left.name.text;
-    const record = `${recordAt(`${context.requireEngine(owner, expression)}.frame_tasks`, owner.cpp)}.screen_space`;
+    const engine = context.requireEngine(owner, expression);
     requireSimpleAssignment(context, expression, "screen-space setting");
-    if (setting === "enabled") {
-        context.emit({
-            kind: "expression",
-            code: `${record}.enabled = ${context.conditions.compileCondition(expression.right)};`,
-        });
-        return true;
-    }
-    if (
-        !SCREEN_SPACE_SCALAR_SETTINGS.includes(setting) ||
-        !screenSpaceDeclaresOption(owner.screenSpaceTask.intrinsic, setting)
-    ) {
-        context.fail(
-            left,
-            `Screen-space task '${owner.screenSpaceTask.intrinsic}' has no ` +
-                `settable scalar '${setting}'.`,
-        );
-    }
+    const setting = SCREEN_SPACE_TASK.setting(
+        owner.screenSpaceTask.intrinsic,
+        left.name.text,
+        (message) => context.fail(left, message),
+    );
     context.emit({
         kind: "expression",
-        code: `${record}.${nativeSettingName(setting)} = ${context.compileNumber(
-            expression.right,
-            "double",
-        )};`,
+        code: SCREEN_SPACE_TASK.settingCpp(
+            engine,
+            owner.cpp,
+            setting.field,
+            setting.value === "boolean"
+                ? context.conditions.compileCondition(expression.right)
+                : context.compileNumber(expression.right, "double"),
+        ),
     });
     return true;
 }
@@ -3090,13 +3081,9 @@ import {
     postProcessParamCpp,
     propertyGroupCurrentTimeCpp,
     rectAreaLightEmissionCpp,
+    SCREEN_SPACE_TASK,
     unprocessedAreaLightImageCpp,
 } from "../engine-operations.js";
-import {
-    SCREEN_SPACE_SCALAR_SETTINGS,
-    nativeSettingName,
-    screenSpaceDeclaresOption,
-} from "../pinned-screen-space.js";
 import { toneMappingExportNames } from "../pinned-tone-mapping.js";
 import {
     appendedMaterialPlugins,

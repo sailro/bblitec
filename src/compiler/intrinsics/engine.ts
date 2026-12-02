@@ -14,6 +14,7 @@ import {
     ADDITIONAL_SURFACE,
     FRAME_GRAPH_CONTEXT,
     FRAME_GRAPH_CONTEXT_UPDATE,
+    SCREEN_SPACE_TASK,
 } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -1028,9 +1029,9 @@ function compileScreenSpaceIntrinsic(
         context,
         importedName,
         call,
-        "the frame function reads the scene renderer's camera matrices.",
+        SCREEN_SPACE_TASK.sceneRequired,
     );
-    context.reachFeature("renderer:screen-space", call);
+    context.reachFeature(SCREEN_SPACE_TASK.feature, call);
     const compiled = compileScreenSpaceTaskOptions(
         context,
         importedName,
@@ -1040,9 +1041,11 @@ function compileScreenSpaceIntrinsic(
     context.sceneManifest.recordScreenSpaceTask(compiled.manifest);
     return {
         kind: "task",
-        cpp:
-            `bbl::create_screen_space_task_${compiled.manifest.taskIndex}(` +
-            `${engine.cpp}, ${compiled.argumentsCpp})`,
+        cpp: SCREEN_SPACE_TASK.cpp(
+            engine.cpp,
+            compiled.manifest.taskIndex,
+            compiled.argumentsCpp,
+        ),
         engineCpp: engine.engineCpp ?? engine.cpp,
         screenSpaceTask: compiled.manifest,
     };
