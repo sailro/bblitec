@@ -668,6 +668,56 @@ void new Other();`),
         named.cpp,
         /bbl::off_dom_pointer\([\w:]+\(\), bbl::DomEventTarget::node\(element\.value\), "click", bbl::ir::listener_identity\(listener\), false\)/,
     );
+    // A query of a created element no lowered markup is inside walks the
+    // retained tree at run time, in a program storing markup elsewhere.
+    const swatches = (extra: string) => `class Bar {
+    private root: HTMLElement | null = null;
+    build(): void {
+        this.root = document.createElement("div");
+        const tool = document.createElement("button");
+        tool.innerHTML = "<span>1</span>";
+        this.root.appendChild(tool);
+        document.body.appendChild(this.root);
+    }
+}
+class Swatches {
+    private root: HTMLElement | null = null;
+    build(): void {
+        this.root = document.createElement("div");
+        for (const name of ["red", "blue"]) {
+            const swatch = document.createElement("button");
+            swatch.className = "swatch " + name;
+            this.root.appendChild(swatch);
+        }
+        document.body.appendChild(this.root);
+        this.root.querySelectorAll(".swatch").forEach((el, k) => {
+            el.classList.toggle("active", k === 0);
+        });
+    }${extra}
+}
+new Bar().build();
+new Swatches().build();
+`;
+    assert.match(
+        compileIrSource(swatches(""), { fileName: "dom-query-retained.ts" })
+            .cpp,
+        /bbl::ir::array_for_each\(bbl::ir::engine_array\(bbl::ui_query_elements\(/,
+    );
+    // An element inserted that the program may not know: it may hold markup.
+    assert.throws(
+        () =>
+            compileIrSource(
+                swatches(
+                    "\n    adopt(other: HTMLElement): void { this.root?.appendChild(other); }",
+                ),
+                { fileName: "dom-query-retained.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.includes(
+                "An element query in a program storing innerHTML markup",
+            ),
+    );
     // An element's focus and blur, as the entry compiler's on a node.
     const blurred = compileIrSource(
         page("").replace(

@@ -227,11 +227,18 @@ const GLOBAL_NUMBERS: ReadonlyMap<string, number> = new Map([
     ["Infinity", Infinity],
 ]);
 
-/** The library interface whose prototype a read-only view's method is (`ReadonlyArray.map` is `Array.prototype.map`). */
+/**
+ * The library interface whose prototype a view's method is: a read-only
+ * view's (`ReadonlyArray.map` is `Array.prototype.map`), and a static
+ * NodeList's, which the IR holds as the array of its elements
+ * (`querySelectorAll`'s, the one NodeList it spells).
+ */
 const PROTOTYPE_VIEWS: ReadonlyMap<string, string> = new Map([
     ["ReadonlyArray", "Array"],
     ["ReadonlyMap", "Map"],
     ["ReadonlySet", "Set"],
+    ["NodeList", "Array"],
+    ["NodeListOf", "Array"],
 ]);
 
 /**
