@@ -375,6 +375,10 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
+        location: {
+            documentUrl: '"http://localhost/"',
+            linkNavigation: () => "",
+        },
     });
     // The entry compiler's main.cpp for scene2, but the camera's two angles,
     // which generation folds (`-Math.PI / 2` is exactly -1.5707963267948966)
@@ -3497,6 +3501,10 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
+        location: {
+            documentUrl: '"http://localhost/"',
+            linkNavigation: () => "",
+        },
     });
     const main = ir.functions.find((fn) => fn.name === "main");
     const first = main?.body.statements[0];
@@ -6066,6 +6074,67 @@ test("bakes one CSG2 solid per row of a loop, selected at run time by the row's 
     if (Math.random() > 2) solid = undefined as unknown as typeof solid;
     createMeshesFromCsg2(engine, solid, [crate], "late");`), { fileName: "csg2-written.ts" }),
         /A local only generation holds is written at run time\.|CSG2 requires a live generation-known solid/,
+    );
+});
+
+const CSG_PROGRAM = (body: string): string =>
+    CSG2_PROGRAM(body)
+        .replace(
+            "createCsg2FromMesh, createEngine, createHemisphericLight, createMeshesFromCsg2,",
+            "createCsgFromMesh, createEngine, createHemisphericLight, createMeshFromCsg,",
+        )
+        .replace("csg2Subtract, disposeCsg2, initializeCsg2Async,", "csgIntersect, csgSubtract, csgUnion,")
+        .replace("    await initializeCsg2Async();\n", "");
+
+test("bakes one CSG solid per row of a loop, the entry compiler's createMeshFromCsg", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        CSG_PROGRAM(`const rows: Array<{ y: number; op: "subtract" | "intersect" | "union"; label: typeof crate }> = [
+        { y: -4, op: "subtract", label: crate },
+        { y: 0, op: "intersect", label: grass },
+        { y: 4, op: "union", label: crate },
+    ];
+    for (const row of rows) {
+        const box = createBox(engine, 2);
+        const sphere = createSphere(engine, { diameter: 2.5, segments: 16 });
+        const boxSolid = createCsgFromMesh(box);
+        const sphereSolid = createCsgFromMesh(sphere);
+        const resultSolid = row.op === "subtract" ? csgSubtract(boxSolid, sphereSolid) : row.op === "intersect" ? csgIntersect(boxSolid, sphereSolid) : csgUnion(boxSolid, sphereSolid);
+        const result = createMeshFromCsg(engine, resultSolid, \`csg-\${row.op}\`);
+        box.material = crate;
+        result.material = row.label;
+        result.position.y = row.y;
+        addToScene(scene, box);
+        addToScene(scene, sphere);
+        addToScene(scene, result);
+    }`),
+        { fileName: "csg-rows.ts" },
+    );
+    // One bake per row, chosen by the row's operation; no solid reaches the run.
+    for (const op of ["subtract", "intersect", "union"])
+        assert.match(cpp, new RegExp(`bbl::create_mesh_from_data\\([^;]*"csg-${op}"`));
+    assert.doesNotMatch(cpp, /resultSolid|boxSolid|createCsgFromMesh/);
+    assert.ok(manifest.features.includes("mesh:csg"));
+    assert.ok(!manifest.features.includes("mesh:csg2"));
+    assert.ok(manifest.sceneMeshes.filter((mesh) => mesh.kind === "from-data").length >= 3);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/csg-rows");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A moved source refuses as the entry compiler's.
+    assert.throws(
+        () =>
+            compileIrSource(
+                CSG_PROGRAM(`const box = createBox(engine, 2);
+    box.position.x = 1;
+    addToScene(scene, createMeshFromCsg(engine, createCsgFromMesh(box)));`),
+                { fileName: "csg-moved.ts" },
+            ),
+        /createCsgFromMesh replays the pinned factory that built the mesh's retained CPU geometry/,
     );
 });
 
@@ -10584,11 +10653,11 @@ main().catch(console.error);
         2,
     );
 });
-test("replaces a material's occlusion texture its presence test guards, a rebuildMaterial before the start doing nothing", () => {
+test("replaces a material's occlusion texture its presence test guards, a rebuildMaterial before the start doing nothing", (t) => {
     const source = (
         swap: string,
         after = "",
-    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, rebuildMaterial, registerScene, startEngine } from "babylon-lite";
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, onBeforeRender, rebuildMaterial, registerScene, startEngine } from "babylon-lite";
 import type { PbrMaterialProps } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -10625,13 +10694,98 @@ main().catch(console.error);
             ),
         /A store to the engine property occlusionTexture of a material is not spelled yet/,
     );
+    // After the start, the material's rows rebuilt, its completion a
+    // promise where the pin returns one, as the entry compiler's.
+    const { cpp, manifest } = compileIrSource(
+        source(
+            "",
+            "onBeforeRender(scene, () => { if (found) void rebuildMaterial(scene, found, { rebuildViews: false }); });",
+        ),
+        { fileName: "occlusion-rebuild.ts" },
+    );
+    assert.match(cpp, /bbl::rebuild_material\([^;]*, false\); return completion\.has_value\(\) \? bbl::ir::promise_void\(completion\.value\(\)\) : bbl::ir::Value\(\);/);
+    assert.ok(manifest.features.includes("material:runtime-rebuild"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/runtime-rebuild");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
     assert.throws(
         () =>
             compile(
                 "",
-                "if (found) void rebuildMaterial(scene, found, { rebuildViews: false });",
+                "if (found) void rebuildMaterial(scene, found, { rebuildFrameGraph: true });",
             ),
-        /rebuildMaterial after startEngine, or where it may run after it, is not reached yet/,
+        /rebuildMaterial with rebuildFrameGraph after startEngine rebuilds a live frame graph, which is not lowered\./,
+    );
+});
+
+test("stores a texture slot past the first build on materials a pushed list holds, as the entry compiler admits it", (t) => {
+    const program = (normal: string) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createPlane, createSceneContext, createStandardMaterial, loadTexture2D, onBeforeRender, rebuildMaterial, registerScene, startEngine } from "babylon-lite";
+import type { PbrMaterialProps, StandardMaterialProps } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const color = await loadTexture2D(engine, "https://example.com/albedo.png");
+    const bump = await loadTexture2D(engine, "https://example.com/bump.png");
+    const pbrs: { material: PbrMaterialProps }[] = [];
+    const standards: { material: StandardMaterialProps }[] = [];
+${[-1, 1]
+    .map(
+        (x, index) => `    const mesh${index} = createPlane(engine, { width: 1, height: 1 });
+    mesh${index}.position.x = ${x};
+    const material${index} = createPbrMaterial({ baseColorTexture: color${normal} });
+    pbrs.push({ material: material${index} });
+    mesh${index}.material = material${index};
+    addToScene(scene, mesh${index});
+    const flat${index} = createPlane(engine, { width: 1, height: 1 });
+    const standard${index} = createStandardMaterial();
+    standard${index}.diffuseTexture = color;
+    standards.push({ material: standard${index} });
+    flat${index}.material = standard${index};
+    addToScene(scene, flat${index});`,
+    )
+    .join("\n")}
+    await registerScene(scene);
+    await startEngine(engine);
+    onBeforeRender(scene, () => {
+        for (const entry of pbrs) {
+            entry.material.baseColorTexture = bump;
+            entry.material.normalTexture = color;
+            void rebuildMaterial(scene, entry.material);
+        }
+        for (const entry of standards) {
+            entry.material.diffuseTexture = bump;
+            void rebuildMaterial(scene, entry.material);
+        }
+    });
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(program(", normalTexture: bump"), { fileName: "live-slots.ts" });
+    // Each slot through the setter the entry compiler fills it with.
+    assert.match(cpp, /bbl::set_pbr_texture\([^;]*bbl::MaterialTextureSlot::base_color, bbl::StoredTexture\{/);
+    assert.match(cpp, /bbl::set_pbr_texture\([^;]*bbl::MaterialTextureSlot::normal, bbl::StoredTexture\{/);
+    assert.ok(manifest.features.includes("material:runtime-rebuild"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/live-slots");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A normal texture replaces one only where every PBR material it can be was created with one.
+    assert.throws(
+        () => compileIrSource(program(""), { fileName: "live-slots-unmapped.ts" }),
+        /Replacing normalTexture is lowered for a scene-code PBR material created with one, whose composed variants carry the normal map\./,
     );
 });
 test("stores the scene camera where its value is read and sets a text renderable's transform records", () => {
@@ -10800,29 +10954,56 @@ main().catch(console.error);
         /A splat fragment is a pinned export or an object literal generation knows\./,
     );
 });
-test("walks a frame callback a local names, and one an operation out of run order takes", () => {
-    const { cpp } = compileIrSource(
-        `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+test("walks a frame callback a local names, one an operation out of run order takes, and one a helper's call returns", () => {
+    const program = (install: string) => `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+let frames = 0;
+${install}
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
     const scene = createSceneContext(engine);
-    let frames = 0;
     function tick(): void { frames += 1; }
     const tock = (): void => { frames += 2; };
     onBeforeRender(scene, tick);
     for (let i = 0; i < 2; i++) onBeforeRender(scene, tock);
+    onBeforeRender(scene, install(3));
     await registerScene(scene);
     await startEngine(engine);
 }
 main().catch(console.error);
-`,
+`;
+    const { cpp } = compileIrSource(
+        program("function install(step: number): () => void { let seen = 0; return () => { seen += step; frames += seen; }; }"),
         { fileName: "named-frame-callbacks.ts" },
     );
     const callbacks = cpp
         .split("\n")
         .filter((line) => line.includes("bbl::ir::frame_callback("));
-    assert.equal(callbacks.length, 2, cpp);
+    assert.equal(callbacks.length, 3, cpp);
+    // A helper returning another value on some path names no one callback.
+    assert.throws(
+        () =>
+            compileIrSource(
+                program("function install(step: number): () => void { if (step > 2) return () => { frames += 1; }; return () => { frames += step; }; }"),
+                { fileName: "branching-frame-callback.ts" },
+            ),
+        /onBeforeRender's callback is reached as a function literal or a local declared with one only\./,
+    );
+    // An engine object passed where the parameter's type names none, read
+    // there: emission spells its properties by its type, so it refuses.
+    assert.throws(
+        () =>
+            compileIrSource(
+                program(`function install(step: number): () => void { return () => { frames += step; }; }
+interface Pose { alpha: number }
+function poseAlpha(pose: Pose): number { return pose.alpha; }`).replace(
+                    "    await registerScene(scene);",
+                    "    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });\n    scene.camera = camera;\n    frames += poseAlpha(camera);\n    await registerScene(scene);",
+                ).replace("import { createEngine,", "import { createArcRotateCamera, createEngine,"),
+                { fileName: "structural-camera-parameter.ts" },
+            ),
+        /An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet/,
+    );
 });
 
 test("spells a mesh's visibility, and a scene disposal callback", () => {
@@ -11774,8 +11955,9 @@ export {};
         assert.match(dump, pattern);
     assert.ok(ir.functions.some((fn) => fn.name === "demoAssetUrl"));
     // Where every call folds, no call reaches the helper: it is absorbed, so
-    // emission spells none of its body (`new URL`).
-    const { cpp } = compileIrSource(
+    // emission spells none of its body (`new URL`), and neither its row's
+    // feature nor its header is reached.
+    const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 
 function demoAssetUrl(path: string, moduleUrl: string): string {
@@ -11800,6 +11982,8 @@ export {};
     );
     assert.ok(cpp.includes('"/models/ship.glb"'), cpp);
     assert.ok(!cpp.includes("demoAssetUrl"), cpp);
+    assert.ok(!cpp.includes("bblite/ir_web.hpp"), cpp);
+    assert.ok(!manifest.features.includes("platform:web-objects"));
 });
 
 test("reads a parameter as the argument every call site passes, as the entry compiler's inlined call does", () => {
@@ -12505,8 +12689,24 @@ test("builds markup of form controls as retained elements, and reads the locatio
   document.body.prepend(panel);
   var form = panel.querySelector('form');
   form.addEventListener('change', function () {});
+  var view = form.elements.namedItem('view');
+  var data = new FormData(form);
+  var link = panel.querySelector('a');
+  link.href = link.href + '#x';
+  history.replaceState(null, '', '?view=b');
+  window.dispatchEvent(new CustomEvent('panel-ready', { detail: [view !== null, data.get('view')] }));
 })();`),
     );
+    // A form's control by name, its entries, a link's href read and written.
+    assert.match(cpp, /bbl::ui_form_named_item\(/);
+    assert.match(cpp, /bbl::ir::make_form_data\(bbl::ui_form_entries\(/);
+    assert.match(cpp, /bbl::js::hyperlink_href\(bbl::ui_dataset_value\(/);
+    assert.match(cpp, /bbl::ui_set_attribute\([^;]*"href", /);
+    assert.match(
+        cpp,
+        /bbl::dispatch_custom_event\([^;]*bbl::DomEventTarget::window\(\), bbl::custom_event_from_options\("panel-ready", /,
+    );
+    assert.doesNotMatch(cpp, /replaceState/);
     // The controls are retained elements, which a run-time query walks.
     assert.match(cpp, /bbl::ui_set_inner_rml\([^;]*, ""\);/);
     assert.match(cpp, /bbl::ui_create_element\([^;]*"select"\)/);

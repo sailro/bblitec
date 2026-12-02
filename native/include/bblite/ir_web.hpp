@@ -1,11 +1,12 @@
 #pragma once
 // The web platform's data objects for IR programs, each the native value an
 // object holds (`HostObject`): DataView (`js::DataView`), TextDecoder
-// (`js::TextDecoder`) and DOMRect. Emission includes it where a program
-// reaches one.
+// (`js::TextDecoder`), DOMRect, URL (`js::Url`) and FormData. Emission
+// includes it where a program reaches one.
 #include <bblite/features/web_objects.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/js_text_codec.hpp>
+#include <bblite/js_url.hpp>
 
 #if !BBLITE_WEB_OBJECTS
 #error                                                                                             \
@@ -13,7 +14,10 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <utility>
+#include <vector>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -33,6 +37,18 @@ struct DomRectState {
     double y = 0.0;
     double width = 0.0;
     double height = 0.0;
+};
+
+/** A URL: its record (`js::Url`), and its URLSearchParams object, made at its first read. */
+struct UrlState {
+    js::Url url;
+    Value search_params;
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(search_params); }
+};
+
+/** A FormData: its entry list, name/value pairs in order. */
+struct FormDataState {
+    std::vector<std::array<std::string, 2>> entries;
 };
 
 /** The lanes a DataView reads: their width in bytes and native read. */
@@ -55,6 +71,19 @@ template <bool Horizontal, bool Far>
 [[nodiscard]] Value dom_rect_edge(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value dom_rect_to_json(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value construct_dom_rect(Array<Value> arguments);
+template <std::string (js::Url::*Member)() const>
+[[nodiscard]] Value url_get(const Value& self, Array<Value> arguments);
+template <void (js::Url::*Member)(std::string_view) const>
+[[nodiscard]] Value url_set(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value url_search_params(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value construct_url(Array<Value> arguments);
+[[nodiscard]] inline Value form_data_get_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value form_data_get_all_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value form_data_has_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value form_data_set_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value form_data_append_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value form_data_delete_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value construct_form_data(Array<Value> arguments);
 } // namespace detail
 
 inline const Class data_view_class{
@@ -110,6 +139,62 @@ inline const Class dom_rect_class{
       &detail::dom_rect_set<&DomRectState::height>}},
     &detail::construct_dom_rect,
     {}};
+
+/** URL.prototype: its components read, the settable ones written, and its query object. */
+inline const Class url_class{
+    "URL",
+    nullptr,
+    {{"toString", &detail::url_get<&js::Url::href>}, {"toJSON", &detail::url_get<&js::Url::href>}},
+    {{"href", &detail::url_get<&js::Url::href>, &detail::url_set<&js::Url::set_href>},
+     {"origin", &detail::url_get<&js::Url::origin>, nullptr},
+     {"protocol", &detail::url_get<&js::Url::protocol>, nullptr},
+     {"username", &detail::url_get<&js::Url::username>, nullptr},
+     {"password", &detail::url_get<&js::Url::password>, nullptr},
+     {"host", &detail::url_get<&js::Url::host>, nullptr},
+     {"hostname", &detail::url_get<&js::Url::hostname>, nullptr},
+     {"port", &detail::url_get<&js::Url::port>, nullptr},
+     {"pathname", &detail::url_get<&js::Url::pathname>, &detail::url_set<&js::Url::set_pathname>},
+     {"search", &detail::url_get<&js::Url::search>, &detail::url_set<&js::Url::set_search>},
+     {"hash", &detail::url_get<&js::Url::hash>, &detail::url_set<&js::Url::set_hash>},
+     {"searchParams", &detail::url_search_params, nullptr}},
+    &detail::construct_url,
+    {}};
+
+/** FormData.prototype: its entries read and changed by name. */
+inline const Class form_data_class{"FormData",
+                                   nullptr,
+                                   {{"get", &detail::form_data_get_method},
+                                    {"getAll", &detail::form_data_get_all_method},
+                                    {"has", &detail::form_data_has_method},
+                                    {"set", &detail::form_data_set_method},
+                                    {"append", &detail::form_data_append_method},
+                                    {"delete", &detail::form_data_delete_method}},
+                                   {},
+                                   &detail::construct_form_data,
+                                   {}};
+
+/** `new URL(input, base)`: the parsed URL; a TypeError where it does not parse. */
+[[nodiscard]] inline Value url_of(const Value& input, const Value& base) {
+    const std::string text = to_string(input);
+    return detail::make_builtin(
+        url_class,
+        HostObject(UrlState{base.is<Undefined>() ? js::Url(text) : js::Url(text, to_string(base)),
+                            Value()}));
+}
+
+/** A FormData of a form's entries (`ui_form_entries`), or of none. */
+[[nodiscard]] inline Value make_form_data(std::vector<std::array<std::string, 2>> entries = {}) {
+    return detail::make_builtin(form_data_class, HostObject(FormDataState{std::move(entries)}));
+}
+
+/** `data.get(name)`: its first entry's value, null where none has the name. */
+[[nodiscard]] inline Value form_data_get(const Value& data, const std::string& name) {
+    for (const auto& [key, value] :
+         detail::host_of<FormDataState>(data, "FormData.prototype.get").entries)
+        if (key == name)
+            return Value(value);
+    return Value(Null{});
+}
 
 /** A DOMRect of an origin and a size (an element's measured box). */
 [[nodiscard]] inline Value make_dom_rect(double x, double y, double width, double height) {
@@ -289,6 +374,81 @@ inline Value dom_rect_to_json(const Value& self, Array<Value>) {
                 dom_rect_get<&DomRectState::height>(self, {}),
                 dom_rect_edge<false, false>(self, {}), dom_rect_edge<true, true>(self, {}),
                 dom_rect_edge<false, true>(self, {}), dom_rect_edge<true, false>(self, {})});
+}
+template <std::string (js::Url::*Member)() const> Value url_get(const Value& self, Array<Value>) {
+    return Value((host_of<UrlState>(self, "URL.prototype").url.*Member)());
+}
+template <void (js::Url::*Member)(std::string_view) const>
+Value url_set(const Value& self, Array<Value> arguments) {
+    (host_of<UrlState>(self, "URL.prototype").url.*Member)(to_string(argument(arguments, 0)));
+    return Value();
+}
+/** `url.searchParams`: one URLSearchParams object, which shares the URL's query. */
+inline Value url_search_params(const Value& self, Array<Value>) {
+    auto& state = host_of<UrlState>(self, "URL.prototype.searchParams");
+    if (state.search_params.is<Undefined>())
+        state.search_params =
+            make_builtin(search_params_class, SearchParamsState{state.url.search_params()});
+    return state.search_params;
+}
+inline Value construct_url(Array<Value> arguments) {
+    return url_of(argument(arguments, 0), argument(arguments, 1));
+}
+inline auto& form_data_entries(const Value& self, const char* method) {
+    return host_of<FormDataState>(self, method).entries;
+}
+inline Value form_data_get_method(const Value& self, Array<Value> arguments) {
+    return form_data_get(self, to_string(argument(arguments, 0)));
+}
+inline Value form_data_get_all_method(const Value& self, Array<Value> arguments) {
+    const std::string name = to_string(argument(arguments, 0));
+    Array<Value> values;
+    for (const auto& [key, value] : form_data_entries(self, "FormData.prototype.getAll"))
+        if (key == name)
+            values.push_back(Value(value));
+    return Value(std::move(values));
+}
+inline Value form_data_has_method(const Value& self, Array<Value> arguments) {
+    const std::string name = to_string(argument(arguments, 0));
+    const auto& entries = form_data_entries(self, "FormData.prototype.has");
+    return Value(std::any_of(entries.begin(), entries.end(),
+                             [&](const auto& entry) { return entry[0] == name; }));
+}
+/** `data.set(name, value)`: the first entry of the name takes the value, the others go; else appended. */
+inline Value form_data_set_method(const Value& self, Array<Value> arguments) {
+    const std::string name = to_string(argument(arguments, 0));
+    std::string value = to_string(argument(arguments, 1));
+    auto& entries = form_data_entries(self, "FormData.prototype.set");
+    bool found = false;
+    std::erase_if(entries, [&](auto& entry) {
+        if (entry[0] != name)
+            return false;
+        if (found)
+            return true;
+        found = true;
+        entry[1] = value;
+        return false;
+    });
+    if (!found)
+        entries.push_back({name, std::move(value)});
+    return Value();
+}
+inline Value form_data_append_method(const Value& self, Array<Value> arguments) {
+    form_data_entries(self, "FormData.prototype.append")
+        .push_back({to_string(argument(arguments, 0)), to_string(argument(arguments, 1))});
+    return Value();
+}
+inline Value form_data_delete_method(const Value& self, Array<Value> arguments) {
+    const std::string name = to_string(argument(arguments, 0));
+    std::erase_if(form_data_entries(self, "FormData.prototype.delete"),
+                  [&](const auto& entry) { return entry[0] == name; });
+    return Value();
+}
+/** `new FormData()`: no entries (a form's are `make_form_data`'s, which emission reads). */
+inline Value construct_form_data(Array<Value> arguments) {
+    if (!argument(arguments, 0).is<Undefined>())
+        throw js::NamedError("TypeError", "FormData's form is not an HTMLFormElement.");
+    return make_form_data();
 }
 inline Value construct_dom_rect(Array<Value> arguments) {
     return dom_rect_of(argument(arguments, 0), argument(arguments, 1), argument(arguments, 2),

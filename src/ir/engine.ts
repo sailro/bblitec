@@ -271,6 +271,8 @@ export function engineStage(
     foldCompressedJson(program, checker);
     foldPackagedFetches(program);
     foldTopLevelWindowIdentity(program);
+    lookUpFormItemsOnTheForm(program);
+    dispatchCustomEventsWhole(program);
     pruneSettledBranches(program);
     const helpers = pageRealm ? [] : settleAwaitedHelpers(program, checker);
     // A top-level await settles in the entry itself.
@@ -6653,6 +6655,74 @@ function isGlobalObject(expression: IrExpression): boolean {
     );
 }
 
+/** The window's dispatch of a CustomEvent its call constructs (`dispatchCustomEventsWhole`). */
+export const DISPATCH_WINDOW_CUSTOM_EVENT = "window.dispatchEvent(CustomEvent)";
+
+/**
+ * `dispatchEvent(new CustomEvent(type, init))` on the window: the event
+ * the call constructs is the dispatch's own, so the dispatch takes its type
+ * and init (as the entry compiler dispatches an owned payload).
+ */
+function dispatchCustomEventsWhole(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                expression.callee.name !== "dispatchEvent" ||
+                expression.arguments.length !== 1 ||
+                expression.arguments[0]!.spread
+            )
+                return undefined;
+            const event = unview(expression.arguments[0]!.value);
+            if (event.kind !== "new-intrinsic" || event.name !== "CustomEvent")
+                return undefined;
+            return {
+                ...expression,
+                callee: {
+                    kind: "intrinsic",
+                    name: DISPATCH_WINDOW_CUSTOM_EVENT,
+                    optional: false,
+                },
+                arguments: event.arguments,
+            };
+        });
+}
+
+/** The library operation a form's controls collection answers by name. */
+export const FORM_NAMED_ITEM = "HTMLFormControlsCollection.prototype.namedItem";
+
+/**
+ * `form.elements.namedItem(name)` as the form's own lookup: the
+ * collection, live over the form's controls, is read for that call only,
+ * so the call takes the form (as the entry compiler's
+ * `compileFormNamedItem` does); another read of `elements` stays.
+ */
+function lookUpFormItemsOnTheForm(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                expression.callee.name !== FORM_NAMED_ITEM ||
+                !expression.callee.receiver
+            )
+                return undefined;
+            const collection = unview(expression.callee.receiver);
+            if (
+                collection.kind !== "property" ||
+                collection.name !== "elements" ||
+                libraryName(collection.object.type.getNonNullableType()) !==
+                    "HTMLFormElement"
+            )
+                return undefined;
+            return {
+                ...expression,
+                callee: { ...expression.callee, receiver: collection.object },
+            };
+        });
+}
+
 /**
  * An identity comparison of two names of the Window (`window.parent !==
  * window`), which the native window, a top-level browsing context, always
@@ -6963,6 +7033,27 @@ export function callbackFunction(
 ): IrFunction | undefined {
     const value = unview(expression);
     if (value.kind === "closure") return value.function;
+    // A call of a synchronous program helper that ends returning a closure,
+    // no other statement returning: the function each call's closure runs
+    // (`onBeforeRender(scene, installSync(camera))`).
+    if (value.kind === "call" && value.callee.kind === "function") {
+        const helper = value.callee.function;
+        const last =
+            !helper.async && !helper.generator
+                ? returnedLast(helper)
+                : undefined;
+        const made = last && unview(last.returned);
+        let returns = 0;
+        walker(
+            () => undefined,
+            (statement) => {
+                if (statement.kind === "return") returns++;
+            },
+        ).block(helper.body);
+        return made?.kind === "closure" && returns === 1
+            ? made.function
+            : undefined;
+    }
     const initializer =
         value.kind === "local"
             ? (literalBound(value.local) ?? localInitializers.get(value.local))

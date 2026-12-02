@@ -574,6 +574,14 @@ export interface EngineEmissionOptions {
     readonly realm: boolean;
     /** The program's native definitions, which its operations add to. */
     readonly native: NativeDefinitions;
+    /**
+     * The page's location as links read it: the document's URL
+     * (`documentUrlCpp`), and a link's navigation (`linkNavigationInstallCpp`).
+     */
+    readonly location: {
+        readonly documentUrl: string;
+        readonly linkNavigation: (engine: string) => string;
+    };
 }
 
 export function engineEmission(options: EngineEmissionOptions): EngineEmission {

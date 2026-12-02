@@ -6,6 +6,8 @@
  */
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
+    DISPATCH_WINDOW_CUSTOM_EVENT,
+    FORM_NAMED_ITEM,
     type GenerationValue,
     possibleValues,
     recordMember,
@@ -54,6 +56,7 @@ import {
     domListenerFamily,
     domListenerOffCpp,
     domListenerOnCpp,
+    isCustomDomEventName,
     type DomListenerFamily,
 } from "../compiler/dom-listeners.js";
 import {
@@ -108,6 +111,7 @@ import {
 
 import type ts from "typescript";
 import { mayReachToJson } from "../compiler/type-facts.js";
+import { jsonAbsenceCpp } from "../compiler/values/model.js";
 
 /**
  * How emission holds a value: unboxed, as a `bbl::ir::Value`, or (an
@@ -780,6 +784,18 @@ function uiRows(): [string, Speller][] {
         ["Document.prototype.querySelector", query("document")],
         ["ParentNode.prototype.querySelector", query("receiver")],
         ["Element.prototype.closest", query("receiver", true)],
+        // A form's control by id or name (`lookUpFormItemsOnTheForm`
+        // makes the form the receiver), or null.
+        [
+            FORM_NAMED_ITEM,
+            (call, spelling) => {
+                const [name] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::ir::nullable_engine(bbl::ui_form_named_item(${engine(spelling)}, ${element(call.receiver, spelling, "A form")}, ${spelling.string(name!)}))`,
+                    held: "value",
+                };
+            },
+        ],
         [
             "Element.prototype.matches",
             (call, spelling) => ({
@@ -1680,6 +1696,7 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             name,
             ["platform:window", "ui:rml"],
         ]),
+        [DISPATCH_WINDOW_CUSTOM_EVENT, ["input:dom", "data:json"]],
         // A window listener's are its type's (`intrinsicCallFeatures`).
         ...[...WINDOW_LISTENER_NAMES].map(
             (name): [string, readonly Feature[]] => [name, []],
@@ -2265,6 +2282,8 @@ export const IR_WEB_DATA_CLASSES: readonly string[] = [
     "TextDecoder",
     "DOMRect",
     "Element.prototype.getBoundingClientRect",
+    "URL",
+    "FormData",
 ];
 
 /** An optional argument as a value, undefined where it is not passed. */
@@ -2277,8 +2296,8 @@ function optionalValue(
 
 /**
  * `new DataView(...)` and its reads, `new TextDecoder(...)` and its
- * decode, `new DOMRect(...)` and an element's `getBoundingClientRect()`
- * (`ir_web.hpp`).
+ * decode, `new DOMRect(...)` and an element's `getBoundingClientRect()`,
+ * `new URL(...)`, a form's `new FormData(...)` and its entries (`ir_web.hpp`).
  */
 function webDataRows(): [string, Speller][] {
     /** The DataView lanes a `get` reads (`bbl::ir::DataViewLane`), by method name. */
@@ -2317,6 +2336,43 @@ function webDataRows(): [string, Speller][] {
         ]),
         ["TextDecoder", constructed("TextDecoder", "make_text_decoder", 2)],
         ["DOMRect", constructed("DOMRect", "dom_rect_of", 4)],
+        ["URL", constructed("URL", "url_of", 2)],
+        // A retained form's entries (`ui_form_entries`), or none.
+        [
+            "FormData",
+            (call, spelling) => {
+                if (!call.construct)
+                    spelling.refuse(
+                        "FormData called without new is a TypeError.",
+                    );
+                const [form] = plainArguments(call, spelling, 0, 1);
+                return {
+                    cpp: form
+                        ? `bbl::ir::make_form_data(bbl::ui_form_entries(${engine(spelling)}, ${element(form, spelling, "A FormData's form")}))`
+                        : "bbl::ir::make_form_data()",
+                    held: "value",
+                };
+            },
+        ],
+        ...(
+            [
+                ["get", "get", 1, 1],
+                ["getAll", "get_all", 1, 1],
+                ["has", "has", 1, 1],
+                ["set", "set", 2, 2],
+                ["append", "append", 2, 2],
+                ["delete", "delete", 1, 1],
+            ] as const
+        ).map(([method, thunk, min, max]): [string, Speller] => [
+            `FormData.prototype.${method}`,
+            (call, spelling) => {
+                const args = plainArguments(call, spelling, min, max);
+                return {
+                    cpp: `bbl::ir::detail::form_data_${thunk}_method(${receiver(call, spelling, "value")}, ${spelling.array(args)})`,
+                    held: "value",
+                };
+            },
+        ]),
         // Measured at the call: the engine's surface canvas at the client
         // origin (no CSS box around it natively), its size the client box;
         // a retained UI element its laid-out border box.
@@ -3044,6 +3100,41 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             return {
                 cpp: `bbl::ir::json_parse(${spelling.string(text!)})`,
                 held: "value",
+            };
+        },
+    ],
+    // The native window has no session history or address bar: a state
+    // entry changes nothing a run observes but its arguments' evaluation
+    // (the entry compiler erases the call).
+    ...["history.replaceState", "history.pushState"].map(
+        (name): [string, Speller] => [
+            name,
+            (call, spelling) => ({
+                cpp: `static_cast<void>(${spelling.array(plainArguments(call, spelling, 2, 3))})`,
+                held: "void",
+            }),
+        ],
+    ),
+    // The window's dispatch of a CustomEvent it constructs
+    // (`dispatchCustomEventsWhole`): its detail crosses as JSON, as the
+    // window's custom event listeners read it (`custom_event_value`).
+    [
+        DISPATCH_WINDOW_CUSTOM_EVENT,
+        (call, spelling) => {
+            const [type, init] = plainArguments(call, spelling, 1, 2);
+            const name = type!.constant?.value;
+            if (typeof name !== "string" || !isCustomDomEventName(name))
+                spelling.refuse(
+                    "A dispatched CustomEvent's type is a custom event name generation knows.",
+                );
+            // A nullish init is none, as the entry compiler's absent one.
+            const absent = jsonAbsenceCpp("undefined");
+            const options = init
+                ? `[](const bbl::ir::Value& init) { return bbl::ir::is_nullish(init) ? ${absent} : bbl::js::json_parse(bbl::ir::json_stringify(init)); }(${spelling.convert(init, "value")})`
+                : absent;
+            return {
+                cpp: `bbl::dispatch_custom_event(${engine(spelling)}, bbl::DomEventTarget::window(), bbl::custom_event_from_options(${cppStringLiteral(name as string)}, ${options}))`,
+                held: "boolean",
             };
         },
     ],
