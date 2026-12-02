@@ -153,6 +153,47 @@ export interface MaterialPluginResourceContext
             | "cppString"
         > {}
 
+/**
+ * The textures a folded plugin list binds, in bind order, each with the
+ * sampler its plugin declared for it (`materialPluginOrder`).
+ */
+export function materialPluginTextureSamplers(
+    plugins: Pick<FoldedMaterialPlugins, "manifests" | "textures">,
+): readonly {
+    readonly texture: MaterialPluginTextureBinding;
+    readonly sampler: { readonly texture: string; readonly sampler: string };
+}[] {
+    const samplers = materialPluginOrder(plugins.manifests).flatMap(
+        (index) => plugins.manifests[index]!.samplers ?? [],
+    );
+    return plugins.textures.map((texture, index) => ({
+        texture,
+        sampler: samplers[index]!,
+    }));
+}
+
+/**
+ * One plugin texture's bind on `material`, after its list's attach, as an
+ * expression: the helper its storage takes, its sampler's names spelled by
+ * `string`.
+ */
+export function materialPluginTextureCpp(
+    engine: string,
+    material: string,
+    texture: string,
+    storage: "pixels" | "file" | "stored",
+    sampler: { readonly texture: string; readonly sampler: string },
+    string: (text: string) => string,
+): string {
+    const helper =
+        storage === "pixels"
+            ? "add_material_plugin_pixels_texture"
+            : storage === "stored"
+              ? "add_material_plugin_texture"
+              : "add_material_plugin_file_texture";
+    return `bbl::${helper}(${engine}, ${material}, ${texture}, ${string(sampler.texture)}, ${string(sampler.sampler)})`;
+}
+
 /** Retain the callbacks and textures the composed source bridge consumes. */
 export function emitMaterialPluginResources(
     context: MaterialPluginResourceContext,
@@ -168,27 +209,24 @@ export function emitMaterialPluginResources(
         kind: "expression",
         code: materialPluginsAttachCpp(engine, target.cpp, signature),
     });
-    const samplers = materialPluginOrder(plugins.manifests).flatMap(
-        (index) => plugins.manifests[index]!.samplers ?? [],
-    );
-    plugins.textures.forEach((texture, index) => {
+    for (const { texture, sampler } of materialPluginTextureSamplers(plugins)) {
         context.expectSameEngine(target, texture.value, texture.node);
         const storage = texture.value.textureStorage;
         if (storage === "pixels")
             context.boundPixelsTextures.add(texture.value.cpp);
         context.reachFeature("material:plugin-textures", texture.node);
-        const helper =
-            storage === "pixels"
-                ? "add_material_plugin_pixels_texture"
-                : storage === "stored"
-                  ? "add_material_plugin_texture"
-                  : "add_material_plugin_file_texture";
-        const sampler = samplers[index]!;
         context.emit({
             kind: "expression",
-            code: `bbl::${helper}(${engine}, ${target.cpp}, ${texture.value.cpp}, ${context.cppString(sampler.texture)}, ${context.cppString(sampler.sampler)});`,
+            code: `${materialPluginTextureCpp(
+                engine,
+                target.cpp,
+                texture.value.cpp,
+                storage === "pixels" || storage === "stored" ? storage : "file",
+                sampler,
+                (text) => context.cppString(text),
+            )};`,
         });
-    });
+    }
     for (const writer of plugins.uniformWriters) {
         context.emit({
             kind: "expression",

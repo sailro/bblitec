@@ -73,9 +73,13 @@ import {
     foldMaterialPluginList,
     MATERIAL_PLUGIN_FAMILY_REFUSAL,
     materialPluginFamily,
+    materialPluginTextureCpp,
+    materialPluginTextureSamplers,
     recordMaterialPluginList,
+    type FoldedMaterialPlugins,
 } from "../compiler/material-plugin.js";
 import { materialPluginFold } from "./material-plugins.js";
+import { PINNED_PACKAGE } from "./frontend.js";
 import {
     enclosingWalk,
     foldedLightmapMeshWalk,
@@ -2374,6 +2378,8 @@ function reachOnce(
      * reach are absorbed (`absorbedFunctions`).
      */
     const consumedOptions = new Set<IrExpression>();
+    /** The binds of each plugin list store's textures (`pluginTextureReads`). */
+    const pluginTextureAdds = new Map<IrExpression, IrExpression[]>();
     const unrolled = new Set<IrStatement>();
     /**
      * A uniform setter (`SHADER_UNIFORM_WRITE_LANES`) on a shader material
@@ -10456,6 +10462,119 @@ function reachOnce(
                 plugins,
             ),
         });
+        if (plugins.textures.length > 0)
+            pluginTextureAdds.set(
+                value,
+                pluginTextureReads(value, plugins, list),
+            );
+    };
+    /**
+     * The textures a folded plugin list binds, each added after the attach
+     * (`addMaterialPluginTexture`, the statements `eraseGenerated` adds),
+     * read at run time off the factory argument the texture's root is the
+     * parameter of: `studs.baseColor` in a factory `f(studs)` stored as
+     * `[f(textures)]` reads `textures.baseColor`.
+     */
+    const pluginTextureReads = (
+        store: IrExpression & { kind: "assign" },
+        plugins: FoldedMaterialPlugins,
+        list: IrExpression,
+    ): IrExpression[] => {
+        const material =
+            store.target.kind === "property"
+                ? unview(store.target.object)
+                : undefined;
+        const elements =
+            list.kind === "array"
+                ? list.elements.map((each) => unview(each.value))
+                : [];
+        return materialPluginTextureSamplers(plugins).map(
+            ({ texture, sampler }) => {
+                const fail = (message: string): never =>
+                    refuse(texture.node, message);
+                if (material?.kind !== "local")
+                    return fail(
+                        "A plugin list binding textures, stored on a material other than a local's, is not reached yet.",
+                    );
+                const { root, path } = texture.identity;
+                const parameter =
+                    root === "this" ? undefined : root.valueDeclaration;
+                const factory =
+                    parameter && ts.isParameter(parameter)
+                        ? parameter.parent
+                        : undefined;
+                const call = elements.find(
+                    (each) =>
+                        each.kind === "call" &&
+                        each.callee.kind === "function" &&
+                        each.callee.function.declaration === factory,
+                );
+                const index =
+                    factory && parameter && ts.isParameter(parameter)
+                        ? factory.parameters.indexOf(parameter)
+                        : -1;
+                const argument =
+                    call?.kind === "call" ? call.arguments[index] : undefined;
+                const holder = argument && unview(argument.value);
+                if (!argument || argument.spread || holder?.kind !== "local")
+                    return fail(
+                        "A plugin texture other than read off a local its factory is handed is not reached yet.",
+                    );
+                // The reads of `path` off the argument, each at the node
+                // the member names it by.
+                const accesses: ts.PropertyAccessExpression[] = [];
+                for (
+                    let node: ts.Expression = unwrapExpression(texture.node);
+                    ts.isPropertyAccessExpression(node);
+                    node = unwrapExpression(node.expression)
+                )
+                    accesses.unshift(node);
+                if (accesses.length !== path.length)
+                    return fail(
+                        "A plugin texture read other than a property path is not reached yet.",
+                    );
+                const read = accesses.reduce<IrExpression>(
+                    (object, access) => ({
+                        kind: "property",
+                        object,
+                        name: access.name.text,
+                        optional: false,
+                        node: access,
+                        type: checker.getTypeAtLocation(access),
+                    }),
+                    { ...holder },
+                );
+                const add: IrExpression = {
+                    kind: "call",
+                    node: texture.node,
+                    type: checker.getVoidType(),
+                    callee: {
+                        kind: "intrinsic",
+                        name: `${PINNED_PACKAGE}#addMaterialPluginTexture`,
+                        optional: false,
+                    },
+                    arguments: [
+                        { value: { ...material }, spread: false },
+                        { value: read, spread: false },
+                    ],
+                    optional: false,
+                };
+                reachFeature("material:plugin-textures", texture.node);
+                preparedCalls.set(add, (engine, [owner, bound]) =>
+                    materialPluginTextureCpp(
+                        engine,
+                        owner?.cpp ??
+                            fail("A plugin texture takes its material."),
+                        bound?.cpp ??
+                            fail("A plugin texture takes its texture."),
+                        "stored",
+                        sampler,
+                        stringLiteral,
+                    ),
+                );
+                return add;
+            },
+        );
     };
     const reachMemberFeature = (value: IrExpression): void => {
         // A mesh's boolean record field (`meshRecordField`).
@@ -12620,7 +12739,20 @@ function reachOnce(
             rewriteBlocks(fn.body, (each) => {
                 if (each.kind === "expression") {
                     if (generated.has(each.value)) return null;
-                    if (each.value.kind === "assign" && generationAssigns.has(each.value))
+                    // A plugin list's store, then the binds of its textures.
+                    const adds = pluginTextureAdds.get(each.value);
+                    if (adds)
+                        return [
+                            each,
+                            ...adds.map((value): IrStatement => ({
+                                kind: "expression",
+                                value,
+                            })),
+                        ];
+                    if (
+                        each.value.kind === "assign" &&
+                        generationAssigns.has(each.value)
+                    )
                         return performed(each.value.value);
                     const transmission = transmissionStores.get(each.value);
                     return transmission
