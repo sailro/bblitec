@@ -66,7 +66,6 @@ import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import type {
     IrArgument,
     IrBlock,
-    IrCallee,
     IrClass,
     IrExpression,
     IrFunction,
@@ -291,6 +290,10 @@ export function engineStage(
         recordParameterArguments(program, checker);
     }
     if (unrollLiteralForEach(program)) {
+        recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
+    }
+    if (inlineHelpers(program, checker)) {
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
     }
@@ -2478,20 +2481,6 @@ function foldIteration(
     ): value is Exclude<GenerationValue, object> | null =>
         value === null ||
         (value !== UNKNOWN_AT_GENERATION && typeof value !== "object");
-    // Each call is the element's own, a creation the engine reach walks
-    // once per element.
-    const foldCallee = (callee: IrCallee): IrCallee =>
-        callee.kind === "value"
-            ? { ...callee, value: fold(callee.value) }
-            : callee.kind === "keyed-method"
-              ? {
-                    ...callee,
-                    receiver: fold(callee.receiver),
-                    key: fold(callee.key),
-                }
-              : "receiver" in callee && callee.receiver
-                ? { ...callee, receiver: fold(callee.receiver) }
-                : callee;
     const rewrite = rewriter((each) => {
         const value = generationValue(each);
         if (primitive(value))
@@ -2503,16 +2492,9 @@ function foldIteration(
             };
         const field = literalField(each);
         if (field) return field;
-        return each.kind === "call"
-            ? {
-                  ...each,
-                  callee: foldCallee(each.callee),
-                  arguments: each.arguments.map((argument) => ({
-                      ...argument,
-                      value: fold(argument.value),
-                  })),
-              }
-            : undefined;
+        // Each call is the element's own, a creation the engine reach
+        // walks once per element.
+        return each.kind === "call" ? copiedCall(each, fold) : undefined;
     });
     const fold = (value: IrExpression): IrExpression =>
         held(() => rewrite.expression(value));
@@ -2774,7 +2756,7 @@ function unrollDocumentLoops(
  */
 function unrollLiteralForEach(program: IrProgram): boolean {
     let nextId = freshLocalId(program);
-    const unrolled: { call: IrExpression; callback: IrFunction }[] = [];
+    const unrolled: { call: IrExpression; from: IrFunction }[] = [];
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind !== "expression") return undefined;
@@ -2807,35 +2789,339 @@ function unrollLiteralForEach(program: IrProgram): boolean {
                     new Map([[taker.element, element]]),
                     true,
                 );
-                const owned =
+                const moved =
                     folded &&
-                    ownedStatements(folded.statements, callback, (local) => {
-                        const own = {
-                            ...local,
-                            id: nextId++,
-                            function: fn,
-                            captured: false,
-                        };
-                        fresh.push(own);
-                        return own;
+                    movedStatements(folded.statements, callback, fn, () => nextId++);
+                if (!moved) return undefined;
+                fresh.push(...moved.locals);
+                if (moved.statements.length > 0)
+                    blocks.push({
+                        kind: "block",
+                        body: { statements: moved.statements },
                     });
-                if (!owned) return undefined;
-                if (owned.length > 0)
-                    blocks.push({ kind: "block", body: { statements: owned } });
             }
             fn.locals.push(...fresh);
-            unrolled.push({ call, callback });
+            unrolled.push({ call, from: callback });
             return { kind: "block", body: { statements: blocks } };
         });
-    for (const { call, callback } of unrolled) {
-        dropUnreachedFunctions(program, call);
-        // What only the callback captured is its caller's own local now.
-        for (const local of callback.captures)
+    dropInlined(program, unrolled);
+    return unrolled.length > 0;
+}
+
+/**
+ * The calls of program helpers called at two sites or more that the
+ * engine reach follows no record through, inlined at each call site, as
+ * the entry compiler inlines each call: each call's operations are then
+ * expressions of its own, which the reach walks and emission spells per
+ * call.
+ * - A call that is a statement or a declaration's value, of a helper
+ *   passing or returning a record of engine objects (`holdsEngineRecord`):
+ *   each argument a fresh local of the caller declared at its parameter's
+ *   place in order (of the argument's type where nothing reassigns it),
+ *   the helper's straight-line body moved in (`movedStatements`), its
+ *   final `return` the value the declaration takes (or a statement where
+ *   none does), all in the caller's own block.
+ * - A call that is a field of an object literal, of a helper whose body is
+ *   one `return` of an engine object, every argument a constant or a local
+ *   never reassigned: that value, each parameter read as its argument,
+ *   each call in it its own (`copiedCall`).
+ * A helper that holds a function or reads `this` stays called. To a
+ * fixpoint: an inlined body's own calls are inlined in turn. Whether one was.
+ */
+function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
+    let nextId = freshLocalId(program);
+    const inlined: { call: IrExpression; from: IrFunction }[] = [];
+    for (let pass = 0, grew = true; grew && pass < MAX_INLINE_PASSES; pass++) {
+        grew = false;
+        const sites = new Map<IrFunction, number>();
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "function"
+                )
+                    sites.set(
+                        expression.callee.function,
+                        (sites.get(expression.callee.function) ?? 0) + 1,
+                    );
+            });
+        const helperOf = (
+            call: IrExpression | undefined,
+            caller: IrFunction,
+            carries: (type: ts.Type) => boolean,
+        ): IrFunction | undefined => {
+            const helper =
+                call?.kind === "call" &&
+                call.callee.kind === "function" &&
+                !call.arguments.some((argument) => argument.spread)
+                    ? call.callee.function
+                    : undefined;
+            return helper &&
+                helper !== caller &&
+                (sites.get(helper) ?? 0) > 1 &&
+                call?.kind === "call" &&
+                call.arguments.length === helper.parameters.length &&
+                inlinedHelper(helper, carries)
+                ? helper
+                : undefined;
+        };
+        const records = (type: ts.Type) => holdsEngineRecord(type, checker);
+        const engineObject = (type: ts.Type) =>
+            engineHandleKind(checker.getNonNullableType(type)) !== undefined;
+        for (const fn of program.functions) {
+            rewriteBlocks(fn.body, (statement) => {
+                const call =
+                    statement.kind === "expression"
+                        ? unview(statement.value)
+                        : statement.kind === "declare" && statement.initializer
+                          ? unview(statement.initializer)
+                          : undefined;
+                const helper = helperOf(call, fn, records);
+                if (!helper || call?.kind !== "call") return undefined;
+                const body = helper.body.statements;
+                const last = body.at(-1);
+                const returned =
+                    last?.kind === "return" ? last.value : undefined;
+                const statements: IrStatement[] = [
+                    ...helper.parameters.map(
+                        (parameter, index): IrStatement => ({
+                            kind: "declare",
+                            local: parameter.local,
+                            initializer: call.arguments[index]!.value,
+                        }),
+                    ),
+                    ...(last?.kind === "return" ? body.slice(0, -1) : body),
+                    ...(statement.kind === "declare"
+                        ? [
+                              {
+                                  ...statement,
+                                  initializer: returned ?? {
+                                      node: call.node,
+                                      type: checker.getUndefinedType(),
+                                      kind: "constant" as const,
+                                      value: undefined,
+                                  },
+                              },
+                          ]
+                        : returned
+                          ? [{ kind: "expression" as const, value: returned }]
+                          : []),
+                ];
+                // A parameter nothing reassigns holds its argument: its type.
+                const argumentTypes = new Map(
+                    helper.parameters.flatMap((parameter, index) =>
+                        parameter.local.reassigned
+                            ? []
+                            : [
+                                  [
+                                      parameter.local,
+                                      call.arguments[index]!.value.type,
+                                  ] as const,
+                              ],
+                    ),
+                );
+                const moved = movedStatements(
+                    statements,
+                    helper,
+                    fn,
+                    () => nextId++,
+                    argumentTypes,
+                );
+                if (!moved) return undefined;
+                fn.locals.push(...moved.locals);
+                inlined.push({ call, from: helper });
+                grew = true;
+                // In the caller's own block: the call's declaration is the
+                // caller's, read after it.
+                return moved.statements;
+            });
+            rewriteFunction(fn, (expression) => {
+                if (expression.kind !== "object") return undefined;
+                let changed = false;
+                const fields = expression.fields.map((field) => {
+                    const call = unview(field);
+                    const helper = helperOf(call, fn, engineObject);
+                    const [only] = helper?.body.statements ?? [];
+                    if (
+                        !helper ||
+                        call.kind !== "call" ||
+                        helper.body.statements.length !== 1 ||
+                        only?.kind !== "return" ||
+                        !only.value ||
+                        !engineObject(helper.returnType) ||
+                        !call.arguments.every(({ value }) => {
+                            const read = unview(value);
+                            return (
+                                read.kind === "constant" ||
+                                (read.kind === "local" && !read.local.reassigned)
+                            );
+                        })
+                    )
+                        return field;
+                    const passed = new Map(
+                        helper.parameters.map((parameter, index) => [
+                            parameter.local,
+                            call.arguments[index]!.value,
+                        ]),
+                    );
+                    const copy = rewriter((each) =>
+                        each.kind === "local" && passed.has(each.local)
+                            ? passed.get(each.local)
+                            : each.kind === "call"
+                              ? copiedCall(each, copy.expression)
+                              : undefined,
+                    );
+                    inlined.push({ call, from: helper });
+                    changed = grew = true;
+                    return copy.expression(only.value);
+                });
+                return changed ? { ...expression, fields } : undefined;
+            });
+        }
+    }
+    dropInlined(program, inlined);
+    return inlined.length > 0;
+}
+
+/** The passes `inlineHelpers` runs at most: helpers inlined into helpers. */
+const MAX_INLINE_PASSES = 8;
+
+/**
+ * Whether a helper is one `inlineHelpers` inlines: a synchronous function
+ * of the program, no method, its parameters plain, whose body is
+ * straight-line (only its last statement a `return`), holds no function
+ * and reads no `this`, passing or returning what `carries` answers for.
+ */
+function inlinedHelper(
+    fn: IrFunction,
+    carries: (type: ts.Type) => boolean,
+): boolean {
+    if (
+        fn.async ||
+        fn.generator ||
+        fn.owner ||
+        fn.parameters.some(
+            (parameter) => parameter.rest || parameter.initializer,
+        ) ||
+        holdsFunction(fn)
+    )
+        return false;
+    let leaves = false;
+    walker(
+        (expression) => {
+            if (expression.kind === "this") leaves = true;
+        },
+        (statement) => {
+            if (
+                statement.kind === "return" &&
+                statement !== fn.body.statements.at(-1)
+            )
+                leaves = true;
+        },
+    ).block(fn.body);
+    return (
+        !leaves &&
+        [
+            fn.returnType,
+            ...fn.parameters.map((parameter) => parameter.local.type),
+        ].some(carries)
+    );
+}
+
+/** Whether a type is a record (no engine object itself, no array) with a property holding an engine object. */
+function holdsEngineRecord(type: ts.Type, checker: ts.TypeChecker): boolean {
+    const record = checker.getNonNullableType(type);
+    return (
+        engineHandleKind(record) === undefined &&
+        (record.flags & ts.TypeFlags.Object) !== 0 &&
+        !checker.isArrayType(record) &&
+        record
+            .getProperties()
+            .some(
+                (property) =>
+                    engineHandleKind(
+                        checker.getNonNullableType(
+                            checker.getTypeOfSymbol(property),
+                        ),
+                    ) !== undefined,
+            )
+    );
+}
+
+/**
+ * A call copied where it runs again (an unrolled element's, an inlined
+ * call's): a new expression, its callee's operands and its arguments
+ * through `inner`, so each copy is a creation of its own.
+ */
+function copiedCall(
+    call: IrExpression & { kind: "call" },
+    inner: (value: IrExpression) => IrExpression,
+): IrExpression {
+    const callee = call.callee;
+    return {
+        ...call,
+        callee:
+            callee.kind === "value"
+                ? { ...callee, value: inner(callee.value) }
+                : callee.kind === "keyed-method"
+                  ? {
+                        ...callee,
+                        receiver: inner(callee.receiver),
+                        key: inner(callee.key),
+                    }
+                  : "receiver" in callee && callee.receiver
+                    ? { ...callee, receiver: inner(callee.receiver) }
+                    : callee,
+        arguments: call.arguments.map((argument) => ({
+            ...argument,
+            value: inner(argument.value),
+        })),
+    };
+}
+
+/**
+ * Statements of `from`'s body moved into `into` (`ownedStatements`):
+ * each local `from` declares there a fresh one of `into`'s, which the
+ * caller adds to its locals once the move is kept. Undefined where a
+ * statement is not kept.
+ */
+function movedStatements(
+    statements: readonly IrStatement[],
+    from: IrFunction,
+    into: IrFunction,
+    nextId: () => number,
+    types: ReadonlyMap<IrLocal, ts.Type> = new Map(),
+): { statements: IrStatement[]; locals: IrLocal[] } | undefined {
+    const locals: IrLocal[] = [];
+    const moved = ownedStatements(statements, from, (local) => {
+        const own = {
+            ...local,
+            id: nextId(),
+            function: into,
+            captured: false,
+            type: types.get(local) ?? local.type,
+        };
+        locals.push(own);
+        return own;
+    });
+    return moved && { statements: moved, locals };
+}
+
+/**
+ * After calls were inlined or unrolled (their callee's body moved into
+ * the caller): the functions only those calls reached go, and what only
+ * a moved function captured is its caller's own local again.
+ */
+function dropInlined(
+    program: IrProgram,
+    inlined: readonly { call: IrExpression; from: IrFunction }[],
+): void {
+    for (const { call } of inlined) dropUnreachedFunctions(program, call);
+    for (const { from } of inlined)
+        for (const local of from.captures)
             local.captured = program.functions.some(
                 (fn) => fn !== local.function && fn.captures.includes(local),
             );
-    }
-    return unrolled.length > 0;
 }
 
 /** Whether a function's body holds a function of its own (a closure, an accessor). */
@@ -2892,7 +3178,10 @@ function ownedStatements(
                 ? { ...each, target, value: rewrite.expression(each.value) }
                 : { ...each, target };
         }
-        return undefined;
+        // Each moved call is the mover's own creation (`copiedCall`).
+        return each.kind === "call"
+            ? copiedCall(each, rewrite.expression)
+            : undefined;
     });
     const block = (body: IrBlock): IrBlock | undefined => {
         const inner = list(body.statements);
@@ -4911,14 +5200,24 @@ function settleIn(
     }
 }
 
+/** Whether a rewrite's answer is a list of statements, not one. */
+function isStatementList(
+    answer: IrStatement | readonly IrStatement[],
+): answer is readonly IrStatement[] {
+    return Array.isArray(answer);
+}
+
 /**
  * Rewrites every statement `rewrite` answers for, in `block` and the
  * blocks nested in it, in place; the statements it rewrote, as they were.
- * `null` erases a statement.
+ * `null` erases a statement; a list takes its place in the block, its
+ * declarations the block's own.
  */
 export function rewriteBlocks(
     block: IrBlock,
-    rewrite: (statement: IrStatement) => IrStatement | null | undefined,
+    rewrite: (
+        statement: IrStatement,
+    ) => IrStatement | readonly IrStatement[] | null | undefined,
 ): IrStatement[] {
     const rewrote: IrStatement[] = [];
     const statements = block.statements;
@@ -4930,11 +5229,17 @@ export function rewriteBlocks(
             statements.splice(index, 1);
             continue;
         }
-        const current = rewritten ?? statement;
-        statements[index] = current;
-        for (const nested of nestedBlocks(current))
-            rewrote.push(...rewriteBlocks(nested, rewrite));
-        index++;
+        const current: readonly IrStatement[] =
+            rewritten === undefined
+                ? [statement]
+                : isStatementList(rewritten)
+                  ? rewritten
+                  : [rewritten];
+        statements.splice(index, 1, ...current);
+        for (const each of current)
+            for (const nested of nestedBlocks(each))
+                rewrote.push(...rewriteBlocks(nested, rewrite));
+        index += current.length;
     }
     return rewrote;
 }
