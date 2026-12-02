@@ -884,16 +884,23 @@ main().catch(console.error);
             lines.some((line) => pattern.test(line)),
             `missing ${pattern} in:\n${cpp}`,
         );
+    // A shadow receiver the run marks composes the dynamic receivers.
+    assert.match(
+        compileIrSource(source("        mesh.receiveShadows = true;"), {
+            fileName: "scene-meshes-stores.ts",
+        }).cpp,
+        /\.receives_shadows = true;/,
+    );
     // Another store the reach records on such a mesh refuses at its site.
     assert.throws(
         () =>
-            compileIrSource(source("        mesh.receiveShadows = true;"), {
+            compileIrSource(source(`        mesh.id = "a";`), {
                 fileName: "scene-meshes-stores.ts",
             }),
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===
-                "A store to the property receiveShadows of a scene's mesh at run time is not reached yet.",
+                "A store to the property id of a scene's mesh at run time is not reached yet.",
     );
 });
 
@@ -13122,6 +13129,54 @@ test("refuses a frame-graph context option the pin does not declare", () => {
             }),
         /A frame-graph context supports name, clearColor, and update\./,
     );
+});
+
+test("draws the scene's meshes into a surface-sized sampled-depth target, each a shadow receiver", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addMeshToTask, addTask, addToScene, createArcRotateCamera, createBox, createEngine, createRenderTask, createSceneContext, createSphere, createSurfaceRenderTargetTexture, registerScene, startEngine, withSampledDepthTexture } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    addToScene(scene, createBox(engine));
+    addToScene(scene, createSphere(engine));
+    scene.camera = createArcRotateCamera(1, 1, 5, { x: 0, y: 0, z: 0 });
+    const depth = createSurfaceRenderTargetTexture(engine, { lbl: "depth", format: engine.format, dFormat: "depth32float", samples: 1, size: engine }, withSampledDepthTexture);
+    const depthTask = createRenderTask({ name: "depth", rt: depth.rt, clr: true, cs: true }, engine, scene);
+    for (const mesh of scene.meshes) {
+        mesh.receiveShadows = true;
+        addMeshToTask(depthTask, mesh);
+    }
+    addTask(scene, depthTask);
+    // A surface-sized target is a realm program's: an await kept.
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "surface-depth.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    // Sized to the surface, its depth sampled.
+    assert.match(cpp, /bbl::create_render_target_texture\([^\n]*sampled_depth[^\n]*, true\);/);
+    assert.ok(manifest.features.includes("frame-graph:surface-target"));
+    // Each mesh the run walks: drawn with its own material, a receiver
+    // the dynamic receivers compose.
+    assert.match(cpp, /bbl::add_render_task_mesh\(\(\*\w+\), \w+, (\w+), bbl::handle_at\(\(\*\w+\)\.meshes, \1\)\.material, false\)/);
+    assert.match(cpp, /\.receives_shadows = true;/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/surface-depth");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        // A realm program runs on the window application's workers.
+        runNativeFixtureCompiler(tools, ["/Zs", "/DBBLITE_WORKERS=1", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 
 test("chains screen-space tasks, their gates stored from a callback", async (t) => {

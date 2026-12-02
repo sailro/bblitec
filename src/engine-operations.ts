@@ -3821,6 +3821,47 @@ export function liveTaskAddCpp(
     return `bbl::add_live_task(${scene}, ${task}, ${atStart})`;
 }
 
+/** What a surface-sized render target texture (`createSurfaceRenderTargetTexture`) reaches beside a fixed one's. */
+export const SURFACE_RENDER_TARGET_FEATURES = [
+    "frame-graph:surface-target",
+    "engine:gpu-retirement",
+] as const satisfies readonly Feature[];
+
+/** A render target texture's descriptor whose dimensions are not of its factory's kind. */
+export function renderTargetTextureDimensionsRefusal(
+    name: string,
+    surfaceSized: boolean,
+): string {
+    return `${name} requires ${surfaceSized ? "surface-backed" : "fixed pixel"} dimensions.`;
+}
+
+/**
+ * `createRenderTargetTexture`, or `createSurfaceRenderTargetTexture` for a
+ * target sized to its engine's surface: its descriptor the
+ * `bbl::RenderTargetOptions` the render-target options owner spells
+ * (`renderTargetOptionsCpp`), prepared; its depth provider the engine
+ * reach's (`RENDER_TARGET_DEPTH_SAMPLING`).
+ */
+function renderTargetTextureOperation(surfaceSized: boolean): EngineOperation {
+    return {
+        features: [
+            ...(surfaceSized ? SURFACE_RENDER_TARGET_FEATURES : []),
+            "frame-graph:resources",
+            RENDER_TARGET_FACADE_FEATURE,
+        ],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_render_target_texture(${engine}, ${options}${surfaceSized ? ", true" : ""})`,
+        result: "render-target-texture",
+        synchronous: true,
+    };
+}
+
 /** A task added to a scene not registered yet, or to a frame-graph context: last, or first (`addTaskAtStart`). */
 export function taskAddCpp(owner: string, task: string, atStart: boolean): string {
     return `bbl::${atStart ? "add_task_at_start" : "add_task"}(${owner}, ${task})`;
@@ -7202,26 +7243,8 @@ export const ENGINE_OPERATIONS = operations({
         result: "mesh",
         synchronous: true,
     },
-    /**
-     * Its descriptor is the `bbl::RenderTargetOptions` the render-target
-     * options owner spells (`renderTargetOptionsCpp`), prepared.
-     */
-    createRenderTargetTexture: {
-        features: ["frame-graph:resources", RENDER_TARGET_FACADE_FEATURE],
-        // Its depth provider is the engine reach's (`RENDER_TARGET_DEPTH_SAMPLING`).
-        parameters: [
-            handle("engine"),
-            { kind: "prepared" },
-            { kind: "absorbed" },
-        ],
-        required: 2,
-        // A surface-sized one (`createSurfaceRenderTargetTexture`, the entry
-        // compiler's alone) passes `true` after its descriptor.
-        spell: (_engine, [engine, options, surfaceSized]) =>
-            `bbl::create_render_target_texture(${engine}, ${options}${surfaceSized ? `, ${surfaceSized}` : ""})`,
-        result: "render-target-texture",
-        synchronous: true,
-    },
+    createRenderTargetTexture: renderTargetTextureOperation(false),
+    createSurfaceRenderTargetTexture: renderTargetTextureOperation(true),
     /** Stamps a created PBR material's composition row with the gamma-decoded albedo (`recordScenePbrGammaAlbedo`). */
     setPbrGammaAlbedo: {
         ordered: true,

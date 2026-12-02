@@ -210,6 +210,7 @@ import {
     FRAME_GRAPH_CONTEXT_TASK_OPERATIONS,
     effectTaskRendererFeature,
     SCREEN_SPACE_TASK,
+    renderTargetTextureDimensionsRefusal,
     ANIMATION_ADDITIVE,
     gltfAnimationGroupOnly,
     gltfLoadCpp,
@@ -2226,7 +2227,11 @@ function reachOnce(
      */
     const renderTargetDescriptor = (
         bag: IrExpression,
-    ): { cpp: string; signature: RenderTargetSignature } => {
+    ): {
+        cpp: string;
+        signature: RenderTargetSignature;
+        surfaceSized: boolean;
+    } => {
         const object = unview(bag);
         if (object.kind !== "object")
             return refuse(
@@ -2339,6 +2344,7 @@ function reachOnce(
                 ...(depth ? { depthFormat: depth.key } : {}),
                 samples: count,
             },
+            surfaceSized,
         };
     };
     /**
@@ -3743,14 +3749,18 @@ function reachOnce(
                     signature: descriptor.signature,
                 };
             }
-            case "createRenderTargetTexture": {
+            case "createRenderTargetTexture":
+            case "createSurfaceRenderTargetTexture": {
                 const options = argument(call, 1);
                 if (!options)
-                    return refuse(
-                        call.node,
-                        "createRenderTargetTexture takes its descriptor.",
-                    );
+                    return refuse(call.node, `${name} takes its descriptor.`);
                 const descriptor = renderTargetDescriptor(options);
+                const surfaceSized = name === "createSurfaceRenderTargetTexture";
+                if (descriptor.surfaceSized !== surfaceSized)
+                    refuse(
+                        call.node,
+                        renderTargetTextureDimensionsRefusal(name, surfaceSized),
+                    );
                 // The depth provider: `withSampledDepthTexture`, or none.
                 const provider = argument(call, 2);
                 const providerValue = provider && generationValue(provider);
@@ -7800,18 +7810,25 @@ function reachOnce(
             reachFeature(deformation.feature, node);
             return;
         }
-        if (owner?.kind === "mesh" && name === "receiveShadows") {
+        // A scene mesh's, or a mesh only the run knows (a loaded
+        // container's), which composes the dynamic receivers.
+        if (
+            (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
+            name === "receiveShadows"
+        ) {
             if (!plain)
                 refuse(node, "A mesh's receiveShadows takes a plain store.");
             const known = generationValue(stored);
+            const sceneMeshIndex =
+                owner.kind === "mesh" ? owner.sceneMeshIndex : undefined;
             recordReceiveShadowsStore(
                 sceneManifest,
-                owner.sceneMeshIndex,
+                sceneMeshIndex,
                 typeof known === "boolean" ? known : undefined,
             );
             storeSpellings.set(node, {
                 kind: "receive-shadows",
-                profiled: owner.sceneMeshIndex !== undefined,
+                profiled: sceneMeshIndex !== undefined,
             });
             return;
         }
@@ -11175,6 +11192,9 @@ function reachOnce(
             name === "setPbrLightmap" ? enclosingWalk(call.node) : undefined;
         if (
             recordsNothingPerCall(operation) ||
+            // A mesh a task draws with its own material records nothing:
+            // only a material override does (`addMeshToTask`).
+            (name === "addMeshToTask" && argument(call, 2) === undefined) ||
             (walk !== undefined && iteratesSceneMeshes(walk, holdsScene)) ||
             (name === "setShadowTaskCasterMeshes" &&
                 added !== undefined &&
