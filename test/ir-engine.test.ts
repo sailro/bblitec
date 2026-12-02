@@ -5605,6 +5605,17 @@ main().catch(console.error);
         gated,
         /bbl::pal::window_defer_capture_until_canvas_ready\(\);/,
     );
+    // An operation needing an application realm (a Window's mutation
+    // observer) makes the entry compiler's program a window application
+    // too, captured as the run's environment says: no gate needed.
+    const realm = compileIrSource(
+        source(
+            "await new Promise<void>((resolve) => setTimeout(resolve, 1)); new MutationObserver(() => {}).observe(canvas, { attributes: true });",
+        ),
+        { fileName: "realm-operation.ts" },
+    ).cpp;
+    assert.match(realm, /bbl::pal::run_window_application\(/);
+    assert.doesNotMatch(realm, /window_defer_capture_until_canvas_ready/);
 });
 
 test("settles an entry wrapper the page canvas's presence guards", () => {
@@ -9503,6 +9514,56 @@ void run();
         assert.match(cpp, pattern);
     for (const feature of ["renderer:text", "text:layout", "text:weight"])
         assert.ok(manifest.features.includes(feature), feature);
+});
+test("replaces a material's occlusion texture its presence test guards, a rebuildMaterial before the start doing nothing", () => {
+    const source = (
+        swap: string,
+        after = "",
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, rebuildMaterial, registerScene, startEngine } from "babylon-lite";
+import type { PbrMaterialProps } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    box.material = createPbrMaterial({ baseColorTexture: createSolidTexture2D(engine, 1, 1, 1) });
+    addToScene(scene, box);
+    await registerScene(scene);
+    const found = scene.meshes.map((m) => m.material).find((mat): mat is PbrMaterialProps => !!mat && mat.name === "metal");
+    ${swap}
+    await startEngine(engine);
+    ${after}
+}
+main().catch(console.error);
+`;
+    const compile = (swap: string, after?: string) =>
+        compileIrSource(source(swap, after), { fileName: "occlusion.ts" }).cpp;
+    const guarded = compile(
+        "if (found?.occlusionTexture) { found.occlusionTexture = createSolidTexture2D(engine, 1, 1, 1); void rebuildMaterial(scene, found, { rebuildFrameGraph: true }); }",
+    );
+    // Through its PBR view; the rebuild before the start is nothing.
+    assert.match(
+        guarded,
+        /\[&\]\(const bbl::MaterialHandle material\) \{ if \(!bbl::handle_at\([^,]*\.materials, material\)\.standard_material\) bbl::set_pbr_texture\([^;]*bbl::MaterialTextureSlot::occlusion, bbl::StoredTexture\{/,
+    );
+    assert.doesNotMatch(guarded, /rebuild_material/);
+    // Without its presence test, the material may not compose the slot.
+    assert.throws(
+        () =>
+            compile(
+                "if (found) found.occlusionTexture = createSolidTexture2D(engine, 1, 1, 1);",
+            ),
+        /A store to the engine property occlusionTexture of a material is not spelled yet/,
+    );
+    assert.throws(
+        () =>
+            compile(
+                "",
+                "if (found) void rebuildMaterial(scene, found, { rebuildViews: false });",
+            ),
+        /rebuildMaterial after startEngine, or where it may run after it, is not reached yet/,
+    );
 });
 test("stores the scene camera where its value is read and sets a text renderable's transform records", () => {
     const { cpp } = compileIrSource(

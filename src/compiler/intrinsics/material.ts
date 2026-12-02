@@ -19,6 +19,8 @@ import {
     recordPbrAlphaCutoff,
     SHADER_UNIFORM_WRITE_LANES,
     scenePbrMaterialIndexOf,
+    REBUILD_MATERIAL_OPTIONS,
+    REBUILD_MATERIAL_OPTIONS_REFUSAL,
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 import { creationSideTables } from "../shader-side-tables.js";
@@ -2175,10 +2177,10 @@ function compileRebuildMaterial(
         validateObjectProperties(
             context,
             options,
-            ["rebuildViews", "rebuildFrameGraph"],
-            "rebuildMaterial options support rebuildViews and rebuildFrameGraph.",
+            REBUILD_MATERIAL_OPTIONS,
+            REBUILD_MATERIAL_OPTIONS_REFUSAL,
         );
-        for (const name of ["rebuildViews", "rebuildFrameGraph"]) {
+        for (const name of REBUILD_MATERIAL_OPTIONS) {
             const property = context.objectProperty(options, name);
             if (!property) continue;
             const value = knownCondition(context.compileBoolean(property));

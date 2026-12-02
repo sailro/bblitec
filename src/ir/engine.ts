@@ -168,6 +168,13 @@ export interface EngineFacts {
      */
     readonly canvasReadyGate: boolean;
     /**
+     * In a realm program without a canvas ready gate, the await the IR
+     * does not settle that keeps it asynchronous: the engine reach refuses
+     * it unless an operation of the program needs an application realm,
+     * as the entry compiler then runs it as a window application too.
+     */
+    readonly ungatedAwait?: ts.Node;
+    /**
      * The local holding the program's engine (`createEngine`'s result):
      * the engine every operation runs on. A program creating several
      * refuses.
@@ -322,7 +329,10 @@ export function engineStage(
     // A window realm's capture waits for its canvas's `data-ready`; one the
     // program never raises is the run's, which a window-frame capture takes
     // at the window's first frame, before the asynchronous entry draws.
-    // Generation does not know the run's capture mode, so it refuses.
+    // Generation does not know the run's capture mode: an ungated realm
+    // program is one only where the entry compiler's is too (the engine
+    // reach's `ungatedAwait` check).
+    let ungatedAwait: ts.Node | undefined;
     if (realm && !canvasReadyGate) {
         const kept = program.functions.find(
             (fn) => fn.async && !generationOnly.has(fn),
@@ -332,10 +342,7 @@ export function engineStage(
                 canvas.sourceFile,
                 "An engine program on a page running startup scripts, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
             );
-        refuse(
-            unsettledAwait(kept, checker)?.node ?? kept.declaration,
-            "An engine program kept asynchronous past an await the IR does not settle, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
-        );
+        ungatedAwait = unsettledAwait(kept, checker)?.node ?? kept.declaration;
     }
     const erasedSurfaces = eraseSurfaceCanvases(program, surfaces);
     if (engine_ && !realm) deferHostLookups(program, engine_);
@@ -360,6 +367,7 @@ export function engineStage(
               : [],
         presentationHost: presentationHost !== undefined,
         canvasReadyGate,
+        ...(ungatedAwait ? { ungatedAwait } : {}),
         engineLocal: engine_,
         surfaceCanvases: surfaces,
         documentCanvases:
