@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
@@ -23,6 +23,8 @@ import { LoweringContext } from "../src/lowering/context.js";
 import { NodeParticleLowerer } from "../src/lowering/node-particle-lowerer.js";
 import { probeValue, rightHandedProbes } from "./right-handed-process.js";
 import {
+    HEADLESS_REALM_FLAGS,
+    irRuntimeMacroFlags,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -11092,7 +11094,33 @@ void run();
     for (const feature of ["renderer:text", "text:layout", "text:weight"])
         assert.ok(manifest.features.includes(feature), feature);
 });
-test("spells a run-time packaged fetch, a Blob's stream through a DecompressionStream and a Response's arrayBuffer in a realm", () => {
+/** A realm program's C++ built natively (`/Zs`) with its features' runtime macros, where a native compiler is available. */
+function buildRealmNative(
+    t: TestContext,
+    name: string,
+    cpp: string,
+    features: string[],
+): void {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.diagnostic("Native compiler unavailable: the C++ is not built.");
+        return;
+    }
+    const directory = resolve("artifacts/ir-engine-native", name);
+    mkdirSync(directory, { recursive: true });
+    emitUpstreamGenerated(directory, features);
+    const file = resolve(directory, "main.cpp");
+    writeFileSync(file, cpp);
+    runNativeFixtureCompiler(tools, [
+        ...HEADLESS_REALM_FLAGS,
+        ...irRuntimeMacroFlags(features),
+        "/Zs",
+        "/I",
+        resolve(directory, "upstream/include"),
+        file,
+    ]);
+}
+test("spells a run-time packaged fetch, a Blob's stream through a DecompressionStream and a Response's arrayBuffer in a realm", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -11149,9 +11177,15 @@ void main();
         assert.match(cpp, pattern);
     for (const feature of ["platform:compression", "platform:packaged-fetch"])
         assert.ok(manifest.features.includes(feature), feature);
+    // A scene a call creates is registered as the temporary it is.
+    assert.match(
+        cpp,
+        /bbl_register_scene\(bbl::ir::as_lvalue\(bbl::create_scene_context\(/,
+    );
+    buildRealmNative(t, "packaged-fetch-streams", cpp, manifest.features);
 });
-test("reads a run-time packaged fetch's body as text and as JSON in a realm", () => {
-    const { cpp } = compileIrSource(
+test("reads a run-time packaged fetch's body as text and as JSON in a realm", (t) => {
+    const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
 async function main(): Promise<void> {
@@ -11188,6 +11222,7 @@ void main();
         /bbl::ir::response_text\(/,
     ])
         assert.match(cpp, pattern);
+    buildRealmNative(t, "packaged-fetch-body", cpp, manifest.features);
 });
 test("loads textures from object URLs in a realm as promises, stores them as diffuse textures at run time, and hoists a conditional's await", () => {
     const { cpp, manifest } = compileIrSource(

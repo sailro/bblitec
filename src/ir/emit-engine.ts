@@ -2627,8 +2627,14 @@ function spellArgument(
         case "handle":
             // The parameter fixes the handle's kind: one the program holds
             // boxed (a nullable engine object, a value typed `any`) is
-            // unboxed to it, checked.
-            if (operand.handle !== undefined) return operand.cpp;
+            // unboxed to it, checked. A scene's operations take it by
+            // reference: one a call returns here is a temporary, alive to
+            // the end of the statement, as an lvalue (`as_lvalue`).
+            if (operand.handle !== undefined)
+                return parameter.handle === "scene" &&
+                    unview(operand.expression).kind === "call"
+                    ? `bbl::ir::as_lvalue(${operand.cpp})`
+                    : operand.cpp;
             return (
                 operand.asHandle?.(parameter.handle) ??
                 refuse(
