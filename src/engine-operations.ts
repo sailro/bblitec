@@ -3454,6 +3454,15 @@ function generationStep(
     };
 }
 
+/** A material record's local environment, assigned (`LOCAL_CUBEMAP`). */
+function localEnvironmentCpp(
+    engine: string,
+    material: string | undefined,
+    value: string | undefined,
+): string {
+    return `${recordAt(`${engine}.materials`, material ?? "")}.local_environment = ${value ?? ""}`;
+}
+
 const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
@@ -7177,7 +7186,6 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::load_dds_environment(${scene}, ${options})`,
         synchronous: true,
     },
-    /** Its features and the options struct are `environmentLoad`'s. */
     /**
      * src/scene/transform-node.ts's deep clone of a scene node, whichever
      * node it is at run time (a mesh, a transform node, an imported root):
@@ -7207,6 +7215,7 @@ export const ENGINE_OPERATIONS = operations({
             `${scene}.environment.rotation_y = ${angle}`,
         synchronous: true,
     },
+    /** Its features and the options struct are `environmentLoad`'s. */
     loadEnvironment: {
         features: [],
         parameters: [
@@ -7677,6 +7686,63 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [material, texture, level]) =>
             pbrLightmapCpp(engine, material ?? "", texture ?? "", level ?? "1.0f"),
+        synchronous: true,
+    },
+    /** The candidate count every local-cubemap plan packs with (`LOCAL_CUBEMAP`): nothing runs. */
+    enablePbrLocalCubemap: {
+        ...generationStep(1, 0),
+        features: ["material:local-cubemap"],
+    },
+    /** A probe set: the packet the engine reach packs over its probes' environments (`localCubemapPacket`). */
+    createPbrLocalEnvironmentProbeSet: {
+        features: [],
+        parameters: [handle("scene"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [, packet]) => packet ?? "",
+        result: "pbr-local-probe-set",
+        synchronous: true,
+    },
+    /** A material's environment override: the packet the engine reach packs over the environment. */
+    setPbrEnvironment: {
+        features: [],
+        parameters: [handle("material"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [material, packet]) =>
+            localEnvironmentCpp(engine, material, packet),
+        synchronous: true,
+    },
+    /** A material's local environment: the packet of the environment and its options. */
+    setPbrLocalEnvironment: {
+        features: [],
+        parameters: [
+            handle("material"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 3,
+        spell: (engine, [material, packet]) =>
+            localEnvironmentCpp(engine, material, packet),
+        synchronous: true,
+    },
+    /** The material's candidate count, which composition reads, is recorded in run order. */
+    setPbrLocalEnvironmentProbeSet: {
+        features: [],
+        parameters: [handle("material"), handle("pbr-local-probe-set")],
+        required: 2,
+        spell: (engine, [material, set]) =>
+            localEnvironmentCpp(engine, material, set),
+        ordered: true,
+        synchronous: true,
+    },
+    /** A probe set's debug flag, which its packet carries (`LOCAL_CUBEMAP`): nothing runs. */
+    setPbrLocalEnvironmentProbeDebug: generationStep(2),
+    clearPbrLocalEnvironment: {
+        features: [],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `${recordAt(`${engine}.materials`, material ?? "")}.local_environment.reset()`,
+        ordered: true,
         synchronous: true,
     },
     /**

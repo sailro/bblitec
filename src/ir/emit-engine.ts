@@ -422,6 +422,8 @@ export interface EngineEmissionOptions {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared, by call. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
+    /** The engine objects prepared calls of rows naming no result return (`EngineReach.heldResults`). */
+    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind>;
     /** The meshes the engine reach constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** What the engine reach recorded for a store, by its node (`EngineReach.storeSpellings`). */
@@ -531,6 +533,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           `The engine operation ${name} spells nothing: generation consumes it, and the engine reach did not erase this call.`,
                       )
                     : cpp;
+            const held = options.heldResults.get(expression);
+            const result = held ? { handle: held } : engineCallResult(operation);
             const preparedCall =
                 options.preparedCalls.get(expression) ??
                 operation.spellOperands;
@@ -542,7 +546,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             args.map((operand) => spelledField(operand, name)),
                         ),
                     ),
-                    ...engineCallResult(operation),
+                    ...result,
                 };
             // A bag member's function, which the reach walked (`reachBag`).
             const walkedMember = (

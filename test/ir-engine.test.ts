@@ -334,6 +334,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         callbacks: new Set(),
         functions: [],
         preparedCalls: new Map(),
+        heldResults: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
         taskTextures: new Map(),
@@ -3270,6 +3271,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         callbacks: new Set(),
         functions: [],
         preparedCalls: new Map(),
+        heldResults: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
         taskTextures: new Map(),
@@ -11886,4 +11888,101 @@ await startEngine(engine);
         { fileName: "operand-load.ts" },
     );
     assert.match(cpp, /bbl::load_file_texture\(/);
+});
+
+test("packs local cubemaps over the environments their loads hold; a rerun of the reach keeps generation's steps", (t) => {
+    const source = (debug: string, extra = "") => `import { addToScene, createArcRotateCamera, createEngine, createPbrLocalEnvironmentProbeSet, createPbrMaterial, createSceneContext, createSphere, enablePbrLocalCubemap, loadEnvironment, registerScene, setPbrEnvironment, setPbrLocalEnvironment, setPbrLocalEnvironmentProbeDebug, setPbrLocalEnvironmentProbeSet, enablePbrLightmap, loadTexture2D, setPbrLightmap, startEngine, type PbrMaterialProps } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await enablePbrLocalCubemap({ maxCandidates: 2 });
+    const options = { brdfUrl: "/brdf-lut.png", skipGround: true, skipSkybox: true };
+    const left = await loadEnvironment(scene, "/textures/scene186/left.env", options);
+    const right = await loadEnvironment(scene, "/textures/scene186/right.env", options);
+    const blended = createPbrMaterial({});
+    const single = createPbrMaterial({});
+    const whole = createPbrMaterial({});
+    const set = createPbrLocalEnvironmentProbeSet(scene, {
+        probes: [
+            { environment: left, capturePosition: [-3, 0, 1], projectionPosition: [-3, 0, 2], projectionSize: [6, 5, 5], influencePosition: [-3, 0, 2], influenceInnerSize: [0.1, 5, 5], influenceOuterPosition: [0, 0, 2], influenceOuterSize: [24, 6, 6] },
+            { environment: right, capturePosition: [3, 0, 1], projectionPosition: [3, 0, 2], projectionSize: [6, 5, 5], influencePosition: [3, 0, 2], influenceInnerSize: [0.1, 5, 5], influenceOuterPosition: [0, 0, 2], influenceOuterSize: [24, 6, 6] },
+        ],
+        voxelGrid: { minimum: [-6, -2.5, -0.5], maximum: [6, 2.5, 4.5], cellSize: 2 },
+    });
+    setPbrLocalEnvironmentProbeDebug(set, ${debug});
+    setPbrLocalEnvironmentProbeSet(blended, set);
+    const pair = blended ? { material: single } : null;
+    if (pair) setPbrLocalEnvironment(pair.material, left, { capturePosition: [0, 0, 1], projectionPosition: [0, 0, 2], projectionSize: [6, 5, 5] });
+    setPbrEnvironment(whole, right);
+    const first = createSphere(engine, {});
+    first.material = blended;
+    addToScene(scene, first);
+    const second = createSphere(engine, {});
+    second.material = single;
+    addToScene(scene, second);
+    const third = createSphere(engine, {});
+    third.material = whole;
+    addToScene(scene, third);
+    ${extra}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (debug: string, extra?: string) =>
+        compileIrSource(source(debug, extra), {
+            fileName: "local-cubemap.ts",
+            publicUrl: pinnedLabPublicUrl(),
+            readAssetBytes: readAssetBytesSync,
+        });
+    const { cpp, manifest } = compile("false");
+    // Each load a cubemap copies from holds its state by the scene's environment identity.
+    assert.equal(cpp.match(/bbl::ir::hold_environment\(scene, bbl::load_environment\(/g)?.length, 2);
+    assert.match(cpp, /std::shared_ptr<bbl::LocalCubemapRecord> \w+ = bbl::load_local_cubemap\(bbl::asset_path\("[^"]+"\), \{bbl::ir::held_environment\(\w+_left\), bbl::ir::held_environment\(\w+_right\)\}\)/);
+    assert.equal(cpp.match(/\.local_environment = /g)?.length, 3);
+    assert.match(cpp, /#include <bblite\/ir_local_cubemap\.hpp>/);
+    assert.ok(manifest.features.includes("material:local-cubemap"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/local-cubemap");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A debug change packs the set anew over environments the call does not name.
+    assert.throws(
+        () => compile("true"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith("A probe set's debug change") === true,
+    );
+    // A function followed at one call and walked out of run order at the
+    // other: the reach runs again with it unordered, its first trial
+    // having erased no generation step, so the lightmap's refusal is its
+    // own, not `enablePbrLocalCubemap`'s.
+    assert.throws(
+        () =>
+            compile(
+                "false",
+                `await enablePbrLightmap();
+    const lightmap = await loadTexture2D(engine, "https://example.com/lightmap.png");
+    const bake = (material: PbrMaterialProps): void => setPbrLightmap(material, lightmap);
+    bake(whole);
+    if (canvas.width > 1) bake(whole);`,
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith(
+                "An engine operation that records per call",
+            ) === true,
+    );
 });

@@ -371,6 +371,11 @@ const resourceValues = {
         cppType: "bbl::EffectRendererHandle",
         pinnedType: "EffectRenderer",
     },
+    // A local-cubemap probe set: the packet its creation loaded.
+    "pbr-local-probe-set": {
+        cppType: "std::shared_ptr<bbl::LocalCubemapRecord>",
+        pinnedType: "PbrLocalEnvironmentProbeSet",
+    },
     "asset-root": { cppType: "bbl::AssetHandle" },
     "frame-graph": { cppType: "bbl::Scene", pinnedType: "FrameGraph" },
 } as const satisfies Record<

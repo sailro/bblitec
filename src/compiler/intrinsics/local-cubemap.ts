@@ -1,4 +1,5 @@
 import { assetPathCpp } from "../assets.js";
+import type { AssetRegistry } from "../asset-registry.js";
 import { writable } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
 import type ts from "typescript";
@@ -11,7 +12,7 @@ import {
     type LocalCubemapJson,
     type LocalCubemapPlan,
 } from "../../pinned-local-cubemap.js";
-import { recordAt } from "../record-access.js";
+import { ENGINE_OPERATIONS } from "../../engine-operations.js";
 import {
     knownDescriptorElements,
     knownDescriptorProperties,
@@ -38,6 +39,135 @@ export interface LocalCubemapIntrinsicContext
             | "conditions"
             | "fail"
         > {}
+
+/** The local-cubemap family's operations. */
+export const LOCAL_CUBEMAP_OPERATIONS: readonly string[] = [
+    "enablePbrLocalCubemap",
+    "createPbrLocalEnvironmentProbeSet",
+    "setPbrEnvironment",
+    "setPbrLocalEnvironment",
+    "setPbrLocalEnvironmentProbeSet",
+    "setPbrLocalEnvironmentProbeDebug",
+    "clearPbrLocalEnvironment",
+];
+
+/**
+ * The local-cubemap family's rules, in either pipeline: every call is
+ * static and runs before registration; its plan is packed at generation
+ * (`packLocalCubemapSync`) into the packet a material record holds.
+ */
+export const LOCAL_CUBEMAP = {
+    order: "Local cubemap configuration currently requires static calls before scene registration; live rebuilds are not represented.",
+    enableOptions: "enablePbrLocalCubemap accepts only static maxCandidates.",
+    unchanged: "Local cubemap maxCandidates cannot change after initialization.",
+    enabled:
+        "Call enablePbrLocalCubemap before configuring local environments.",
+    debug: "Local probe debug must be a static boolean on a retained probe set.",
+    material:
+        "Local environments currently require a statically known scene PBR material.",
+    environment: "Local environments require retained loadEnvironment results.",
+    options: "Local environment options require a static object.",
+    static: (detail?: string): string =>
+        `Local cubemap geometry and options must be static; environments must be retained loadEnvironment results${detail ? ` (${detail})` : ""}.`,
+    option: (key: string): string =>
+        `Unsupported local environment option '${key}'.`,
+    /** The plan a setter or the probe set's creation packs. */
+    planKind: (name: string): LocalCubemapPlan["kind"] =>
+        name === "createPbrLocalEnvironmentProbeSet"
+            ? "probes"
+            : name === "setPbrLocalEnvironment"
+              ? "single"
+              : "environment",
+    /** The arguments a call takes. */
+    argumentCount: (name: string): number =>
+        name === "setPbrLocalEnvironment"
+            ? 3
+            : name === "clearPbrLocalEnvironment"
+              ? 1
+              : 2,
+    /** The index of a call's options argument, if it takes one. */
+    optionArgument: (name: string): number | undefined =>
+        name === "createPbrLocalEnvironmentProbeSet"
+            ? 1
+            : name === "setPbrLocalEnvironment"
+              ? 2
+              : undefined,
+} as const;
+
+/** `enablePbrLocalCubemap`'s options, validated: its candidate count. */
+export function localCubemapMaxCandidates(
+    options: LocalCubemapJson,
+    current: number | undefined,
+    fail: (message: string) => never,
+): number {
+    if (
+        !options ||
+        typeof options !== "object" ||
+        Array.isArray(options) ||
+        Object.keys(options).some((key) => key !== "maxCandidates")
+    )
+        return fail(LOCAL_CUBEMAP.enableOptions);
+    const limits = pinnedLocalCubemapLimits();
+    const maxCandidates = options["maxCandidates"] ?? limits.defaultCandidates;
+    if (
+        typeof maxCandidates !== "number" ||
+        !Number.isInteger(maxCandidates) ||
+        maxCandidates < 1 ||
+        maxCandidates > limits.candidateCapacity
+    )
+        return fail(
+            `Local cubemap maxCandidates must be an integer from 1 to ${limits.candidateCapacity}.`,
+        );
+    if (current !== undefined && current !== maxCandidates)
+        return fail(LOCAL_CUBEMAP.unchanged);
+    return maxCandidates;
+}
+
+/** A call's options, validated against the keys its plan takes. */
+export function localCubemapOptions(
+    name: string,
+    value: LocalCubemapJson,
+    fail: (message: string) => never,
+): LocalCubemapPlan["options"] {
+    if (!value || typeof value !== "object" || Array.isArray(value))
+        return fail(LOCAL_CUBEMAP.options);
+    const allowed =
+        name === "createPbrLocalEnvironmentProbeSet"
+            ? ["probes", "voxelGrid", "parallaxCorrection"]
+            : [
+                  "shape",
+                  "projectionPosition",
+                  "projectionSize",
+                  "projectionRadius",
+                  "capturePosition",
+              ];
+    for (const key of Object.keys(value))
+        if (!allowed.includes(key)) fail(LOCAL_CUBEMAP.option(key));
+    return value;
+}
+
+/**
+ * The packet a plan packs into, packaged now: its load over its
+ * environments' states, as the caller spells them.
+ */
+export function localCubemapPacket(
+    registry: Pick<AssetRegistry, "registerAsset">,
+    plan: LocalCubemapPlan,
+    fail: (message: string) => never,
+): (environments: readonly string[]) => string {
+    let payload: string;
+    try {
+        payload = packLocalCubemapSync(plan);
+    } catch (error) {
+        return fail(String(error));
+    }
+    const asset = registry.registerAsset(
+        `data:application/json;base64,${Buffer.from(payload).toString("base64")}`,
+        "binary",
+    );
+    return (environments) =>
+        `bbl::load_local_cubemap(${assetPathCpp(asset.output)}, {${environments.join(", ")}})`;
+}
 
 function optionsJson(
     context: LocalCubemapIntrinsicContext,
@@ -73,10 +203,7 @@ function optionsJson(
                 ],
             ),
         );
-    return context.fail(
-        node,
-        `Local cubemap geometry and options must be static; environments must be retained loadEnvironment results (${value.kind}: ${value.cpp}).`,
-    );
+    return context.fail(node, LOCAL_CUBEMAP.static(`${value.kind}: ${value.cpp}`));
 }
 
 function packetExpression(
@@ -84,17 +211,9 @@ function packetExpression(
     state: NonNullable<Value["localCubemap"]>,
     node: ts.Node,
 ): string {
-    let payload: string;
-    try {
-        payload = packLocalCubemapSync(state.plan);
-    } catch (error) {
-        return context.fail(node, String(error));
-    }
-    const asset = context.assetRegistry.registerAsset(
-        `data:application/json;base64,${Buffer.from(payload).toString("base64")}`,
-        "binary",
-    );
-    return `bbl::load_local_cubemap(${assetPathCpp(asset.output)}, {${state.environments.map((environment) => environment.cpp).join(", ")}})`;
+    return localCubemapPacket(context.assetRegistry, state.plan, (message) =>
+        context.fail(node, message),
+    )(state.environments.map((environment) => environment.cpp));
 }
 
 export function compileLocalCubemapIntrinsic(
@@ -102,82 +221,33 @@ export function compileLocalCubemapIntrinsic(
     name: string,
     call: ts.CallExpression,
 ): Value | undefined {
-    const names = [
-        "enablePbrLocalCubemap",
-        "createPbrLocalEnvironmentProbeSet",
-        "setPbrEnvironment",
-        "setPbrLocalEnvironment",
-        "setPbrLocalEnvironmentProbeSet",
-        "setPbrLocalEnvironmentProbeDebug",
-        "clearPbrLocalEnvironment",
-    ];
-    if (!names.includes(name)) return undefined;
+    if (!LOCAL_CUBEMAP_OPERATIONS.includes(name)) return undefined;
     if (
         context.hasRegisteredScene() ||
         context.engineLifecycle.engineHasStarted() ||
         context.isRuntimeResourceConstruction()
     )
-        context.fail(
-            call,
-            "Local cubemap configuration currently requires static calls before scene registration; live rebuilds are not represented.",
-        );
+        context.fail(call, LOCAL_CUBEMAP.order);
     if (name === "enablePbrLocalCubemap") {
         context.expectArgumentCount(call, 0, 1);
-        const value = call.arguments[0]
-            ? optionsJson(
-                  context,
-                  context.compileValue(call.arguments[0]),
-                  call.arguments[0],
-                  [],
-              )
-            : {};
-        if (
-            !value ||
-            typeof value !== "object" ||
-            Array.isArray(value) ||
-            Object.keys(value).some((key) => key !== "maxCandidates")
-        )
-            context.fail(
-                call,
-                "enablePbrLocalCubemap accepts only static maxCandidates.",
-            );
-        const limits = pinnedLocalCubemapLimits();
-        const maxCandidates =
-            value["maxCandidates"] ?? limits.defaultCandidates;
-        if (
-            typeof maxCandidates !== "number" ||
-            !Number.isInteger(maxCandidates) ||
-            maxCandidates < 1 ||
-            maxCandidates > limits.candidateCapacity
-        )
-            context.fail(
-                call,
-                `Local cubemap maxCandidates must be an integer from 1 to ${limits.candidateCapacity}.`,
-            );
-        if (
-            context.localCubemapState.maxCandidates !== undefined &&
-            context.localCubemapState.maxCandidates !== maxCandidates
-        )
-            context.fail(
-                call,
-                "Local cubemap maxCandidates cannot change after initialization.",
-            );
-        context.localCubemapState.maxCandidates = maxCandidates;
+        context.localCubemapState.maxCandidates = localCubemapMaxCandidates(
+            call.arguments[0]
+                ? optionsJson(
+                      context,
+                      context.compileValue(call.arguments[0]),
+                      call.arguments[0],
+                      [],
+                  )
+                : {},
+            context.localCubemapState.maxCandidates,
+            (message) => context.fail(call, message),
+        );
         context.reachFeature("material:local-cubemap", call);
         return { kind: "void", cpp: "" };
     }
     const maxCandidates = context.localCubemapState.maxCandidates;
-    if (maxCandidates === undefined)
-        context.fail(
-            call,
-            "Call enablePbrLocalCubemap before configuring local environments.",
-        );
-    const argumentCount =
-        name === "setPbrLocalEnvironment"
-            ? 3
-            : name === "clearPbrLocalEnvironment"
-              ? 1
-              : 2;
+    if (maxCandidates === undefined) context.fail(call, LOCAL_CUBEMAP.enabled);
+    const argumentCount = LOCAL_CUBEMAP.argumentCount(name);
     context.expectArgumentCount(call, argumentCount, argumentCount);
     const first = context.compileValue(argumentAt(call, 0));
     if (name === "setPbrLocalEnvironmentProbeDebug") {
@@ -186,10 +256,7 @@ export function compileLocalCubemapIntrinsic(
             argumentAt(call, 1),
         );
         if (knownCondition(enabled) === undefined || !first.localCubemap)
-            context.fail(
-                call,
-                "Local probe debug must be a static boolean on a retained probe set.",
-            );
+            context.fail(call, LOCAL_CUBEMAP.debug);
         if (
             (first.localCubemap.plan.debug ?? false) ===
             (knownCondition(enabled) === true)
@@ -207,40 +274,42 @@ export function compileLocalCubemapIntrinsic(
     else {
         context.expectKind(first, "material", argumentAt(call, 0));
         if (first.scenePbrMaterialIndex === undefined)
-            context.fail(
-                call,
-                "Local environments currently require a statically known scene PBR material.",
-            );
-        const material =
-            context.sceneManifest.scenePbrMaterials[
-                first.scenePbrMaterialIndex
-            ]!;
+            context.fail(call, LOCAL_CUBEMAP.material);
         if (name === "clearPbrLocalEnvironment") {
-            delete writable(material).localCubemapCandidates;
+            context.sceneManifest.recordScenePbrLocalCubemap(
+                first.scenePbrMaterialIndex,
+                undefined,
+            );
             return {
                 kind: "void",
-                cpp: `${recordAt(`${first.engineCpp}.materials`, first.cpp)}.local_environment.reset()`,
+                cpp: ENGINE_OPERATIONS.clearPbrLocalEnvironment.spell(
+                    first.engineCpp!,
+                    [first.cpp],
+                ),
             };
         }
-        writable(material).localCubemapCandidates = maxCandidates;
+        context.sceneManifest.recordScenePbrLocalCubemap(
+            first.scenePbrMaterialIndex,
+            maxCandidates,
+        );
         if (name === "setPbrLocalEnvironmentProbeSet") {
             const set = context.compileValue(argumentAt(call, 1));
             context.expectKind(set, "pbr-local-probe-set", argumentAt(call, 1));
             context.expectSameEngine(first, set, call);
             return {
                 kind: "void",
-                cpp: `${recordAt(`${first.engineCpp}.materials`, first.cpp)}.local_environment = ${set.cpp}`,
+                cpp: ENGINE_OPERATIONS.setPbrLocalEnvironmentProbeSet.spell(
+                    first.engineCpp!,
+                    [first.cpp, set.cpp],
+                ),
             };
         }
     }
     const environments: Value[] = [];
     let options: LocalCubemapPlan["options"] = {};
+    const optionIndex = LOCAL_CUBEMAP.optionArgument(name);
     const optionArgument =
-        name === "createPbrLocalEnvironmentProbeSet"
-            ? call.arguments[1]
-            : name === "setPbrLocalEnvironment"
-              ? call.arguments[2]
-              : undefined;
+        optionIndex === undefined ? undefined : call.arguments[optionIndex];
     if (name !== "createPbrLocalEnvironmentProbeSet") {
         const environment = context.compileValue(argumentAt(call, 1));
         context.expectKind(
@@ -249,10 +318,7 @@ export function compileLocalCubemapIntrinsic(
             argumentAt(call, 1),
         );
         if (!environment.environmentAsset)
-            context.fail(
-                call,
-                "Local environments require retained loadEnvironment results.",
-            );
+            context.fail(call, LOCAL_CUBEMAP.environment);
         environments.push(environment);
     }
     if (optionArgument) {
@@ -268,39 +334,16 @@ export function compileLocalCubemapIntrinsic(
                     value.environmentAsset !== undefined,
                 "opaque",
             );
-        const value = optionsJson(context, input, optionArgument, environments);
-        if (!value || typeof value !== "object" || Array.isArray(value))
-            context.fail(
-                optionArgument,
-                "Local environment options require a static object.",
-            );
-        options = value;
-        const allowed =
-            name === "createPbrLocalEnvironmentProbeSet"
-                ? ["probes", "voxelGrid", "parallaxCorrection"]
-                : [
-                      "shape",
-                      "projectionPosition",
-                      "projectionSize",
-                      "projectionRadius",
-                      "capturePosition",
-                  ];
-        for (const key of Object.keys(options))
-            if (!allowed.includes(key))
-                context.fail(
-                    optionArgument,
-                    `Unsupported local environment option '${key}'.`,
-                );
+        options = localCubemapOptions(
+            name,
+            optionsJson(context, input, optionArgument, environments),
+            (message) => context.fail(optionArgument, message),
+        );
     }
     for (const environment of environments)
         context.expectSameEngine(first, environment, call);
     const plan: LocalCubemapPlan = {
-        kind:
-            name === "createPbrLocalEnvironmentProbeSet"
-                ? "probes"
-                : name === "setPbrLocalEnvironment"
-                  ? "single"
-                  : "environment",
+        kind: LOCAL_CUBEMAP.planKind(name),
         maxCandidates,
         entryFileName: context.options.fileName,
         environments: environments.map(
@@ -319,6 +362,10 @@ export function compileLocalCubemapIntrinsic(
           }
         : {
               kind: "void",
-              cpp: `${recordAt(`${first.engineCpp}.materials`, first.cpp)}.local_environment = ${cpp}`,
+              cpp: ENGINE_OPERATIONS[
+                  name === "setPbrLocalEnvironment"
+                      ? "setPbrLocalEnvironment"
+                      : "setPbrEnvironment"
+              ].spell(first.engineCpp!, [first.cpp, cpp]),
           };
 }

@@ -1,3 +1,4 @@
+import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import { navMeshBuildArm } from "../navigation-shapes.js";
 import { resolve as resolvePath } from "node:path";
@@ -121,6 +122,7 @@ import type {
 type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
 import {
     engineOperation,
+    ENGINE_OPERATIONS,
     ENVIRONMENT_ROTATION,
     type EngineArgument,
     type EngineOperation,
@@ -310,6 +312,16 @@ import {
     type EnvironmentLoadOptions,
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
+import {
+    LOCAL_CUBEMAP,
+    localCubemapMaxCandidates,
+    localCubemapOptions,
+    localCubemapPacket,
+} from "../compiler/intrinsics/local-cubemap.js";
+import type {
+    LocalCubemapJson,
+    LocalCubemapPlan,
+} from "../pinned-local-cubemap.js";
 import { isSplatFragmentExport } from "../pinned-splat-fragments.js";
 import {
     propertyAnimationClip,
@@ -638,6 +650,12 @@ export interface EngineReach {
     /** The calls whose whole spelling the reach prepared (`PreparedCall`). */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /**
+     * The engine object a prepared call returns where its row names none
+     * and the program holds this call's result (a `loadEnvironment` a
+     * local cubemap copies from, `holdEnvironment`).
+     */
+    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind>;
+    /**
      * The meshes constructed out of run order, by call: the runtime
      * profile each draws through (`runtimeMeshCreationCpp`).
      */
@@ -846,6 +864,19 @@ type Reached =
           readonly whole?: true;
       }
     | { readonly kind: "material"; readonly value: Value }
+    /**
+     * A `loadEnvironment` result: its `.env` source, which a local cubemap
+     * packs, and its call and options, whose load holds it where a local
+     * cubemap copies from it (`heldEnvironment`).
+     */
+    | {
+          readonly kind: "environment";
+          readonly source: string;
+          readonly call: IrExpression;
+          readonly initializer: string;
+      }
+    /** A local-cubemap probe set: the plan its creation packed. */
+    | { readonly kind: "pbr-local-probe-set"; readonly plan: LocalCubemapPlan }
     /** A node material's block selection, the emitters generation composes (`selectedBlockEmitters`). */
     | {
           readonly kind: "node-block-loader";
@@ -1416,6 +1447,7 @@ function reachOnce(
         (spelling) =>
             typeof spelling === "string" ? spelling : spelling("engine"),
     );
+    const heldResults = new Map<IrExpression, EngineObjectKind>();
     const preparedCalls = new PathSpellings<IrExpression, PreparedCall>(
         (each) => each.node,
         probedCall,
@@ -2891,6 +2923,195 @@ function reachOnce(
      * An engine operation, its arguments reached first; `atRunTime` where
      * the reach does not walk it once in run order (`constructAt`).
      */
+    /** `enablePbrLocalCubemap`'s candidate count, once it ran. */
+    let localCubemapCandidates: number | undefined;
+    /**
+     * A local cubemap's options as its plan packs them
+     * (`localCubemapOptions`), each `loadEnvironment` result in them the
+     * index of its environment, which `environments` lists in first-seen
+     * order and `paths` locates among the call's operands.
+     */
+    const localCubemapJson = (
+        value: IrExpression,
+        environments: (Reached & { kind: "environment" })[],
+        paths: (readonly (string | number)[])[],
+        path: readonly (string | number)[],
+    ): LocalCubemapJson => {
+        const bound = boundValue(value);
+        if (bound?.kind === "environment") {
+            const index = environments.indexOf(bound);
+            if (index >= 0) return index;
+            environments.push(bound);
+            paths.push(path);
+            return environments.length - 1;
+        }
+        const fields = objectFields(value);
+        if (fields)
+            return Object.fromEntries(
+                [...fields].map(([key, field]) => [
+                    key,
+                    localCubemapJson(field, environments, paths, [...path, key]),
+                ]),
+            );
+        const read = unview(value);
+        if (read.kind === "array" && read.elements.every((each) => !each.spread))
+            return read.elements.map((element, index) =>
+                localCubemapJson(element.value, environments, paths, [
+                    ...path,
+                    index,
+                ]),
+            );
+        return (
+            generationJson(generationValue(value)) ??
+            refuse(value.node, LOCAL_CUBEMAP.static())
+        );
+    };
+    /**
+     * The local-cubemap family (`LOCAL_CUBEMAP`, the entry compiler's
+     * rules): static calls before registration, each plan packed at
+     * generation into the packet a material record or a probe set holds,
+     * loaded over the states its environments' loads hold
+     * (`bbl::ir::held_environment`).
+     */
+    const localCubemapCall = (
+        name: string,
+        call: IrExpression,
+        args: readonly (Reached | undefined)[],
+        atRunTime: boolean,
+    ): Reached | undefined => {
+        if (atRunTime || registered || started)
+            return refuse(call.node, LOCAL_CUBEMAP.order);
+        const failAt =
+            (node: ts.Node) =>
+            (message: string): never =>
+                refuse(node, message);
+        if (name === "enablePbrLocalCubemap") {
+            const options = argument(call, 0);
+            localCubemapCandidates = localCubemapMaxCandidates(
+                options ? localCubemapJson(options, [], [], []) : {},
+                localCubemapCandidates,
+                failAt(call.node),
+            );
+            return undefined;
+        }
+        const maxCandidates =
+            localCubemapCandidates ?? refuse(call.node, LOCAL_CUBEMAP.enabled);
+        if (name === "setPbrLocalEnvironmentProbeDebug") {
+            const [set] = args;
+            const enabled = argument(call, 1);
+            const known = enabled && generationValue(enabled);
+            if (set?.kind !== "pbr-local-probe-set" || typeof known !== "boolean")
+                return refuse(call.node, LOCAL_CUBEMAP.debug);
+            // The set's packet carries its flag: a change packs it anew over
+            // the set's environments, which this call does not name.
+            if ((set.plan.debug ?? false) !== known)
+                return refuse(
+                    call.node,
+                    "A probe set's debug change re-packs the set over its probes' environments, which the engine reach does not spell at this call.",
+                );
+            return undefined;
+        }
+        if (name === "createPbrLocalEnvironmentProbeSet") {
+            if (args[0]?.kind !== "scene")
+                return refuse(
+                    call.node,
+                    "createPbrLocalEnvironmentProbeSet takes a scene the engine reach knows.",
+                );
+        } else {
+            const index = scenePbrMaterialOf(name, call, args);
+            sceneManifest.recordScenePbrLocalCubemap(
+                index,
+                name === "clearPbrLocalEnvironment" ? undefined : maxCandidates,
+            );
+            if (name === "clearPbrLocalEnvironment") return undefined;
+            if (name === "setPbrLocalEnvironmentProbeSet")
+                return args[1]?.kind === "pbr-local-probe-set"
+                    ? undefined
+                    : refuse(
+                          call.node,
+                          "setPbrLocalEnvironmentProbeSet takes a probe set the engine reach knows.",
+                      );
+        }
+        const environments: (Reached & { kind: "environment" })[] = [];
+        const paths: (readonly (string | number)[])[] = [];
+        if (name !== "createPbrLocalEnvironmentProbeSet") {
+            const environment = args[1];
+            if (environment?.kind !== "environment")
+                return refuse(call.node, LOCAL_CUBEMAP.environment);
+            environments.push(environment);
+            paths.push([1]);
+        }
+        const optionIndex = LOCAL_CUBEMAP.optionArgument(name);
+        const optionArgument =
+            optionIndex === undefined ? undefined : argument(call, optionIndex);
+        const plan: LocalCubemapPlan = {
+            kind: LOCAL_CUBEMAP.planKind(name),
+            maxCandidates,
+            entryFileName: fileName,
+            options:
+                optionArgument && optionIndex !== undefined
+                    ? localCubemapOptions(
+                          name,
+                          localCubemapJson(
+                              optionArgument,
+                              environments,
+                              paths,
+                              [optionIndex],
+                          ),
+                          failAt(optionArgument.node),
+                      )
+                    : {},
+            environments: environments.map((environment) => environment.source),
+        };
+        for (const environment of environments) holdEnvironment(environment);
+        const packet = localCubemapPacket(assetRegistry, plan, failAt(call.node));
+        const spell = engineOperation(name)!.spell;
+        preparedCalls.set(call, (engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            const states = paths.map(([operand, ...keys]) => {
+                const field = keys.reduce<SpelledField | undefined>(
+                    (current, key) =>
+                        typeof key === "number"
+                            ? current?.elements?.()[key]
+                            : current?.field?.(key),
+                    at(Number(operand)),
+                );
+                return `bbl::ir::held_environment(${
+                    field?.cpp ??
+                    refuse(
+                        call.node,
+                        "A local cubemap's environment is not spelled where its options hold it.",
+                    )
+                })`;
+            });
+            return spell(engine, [at(0).cpp, packet(states)]);
+        });
+        return name === "createPbrLocalEnvironmentProbeSet"
+            ? { kind: "pbr-local-probe-set", plan }
+            : undefined;
+    };
+    /**
+     * The load of an environment a local cubemap copies from, which holds
+     * its result by the scene's environment identity
+     * (`bbl::ir::hold_environment`): the pin's `EnvironmentTextures` is
+     * held as that identity.
+     */
+    const holdEnvironment = (
+        environment: Reached & { kind: "environment" },
+    ): void => {
+        if (preparedCalls.has(environment.call)) return;
+        heldResults.set(environment.call, "gpu-environment");
+        preparedCalls.set(environment.call, (engine, [scene]) => {
+            const load = ENGINE_OPERATIONS.loadEnvironment.spell(engine, [
+                "scene",
+                environment.initializer,
+            ]);
+            return `[&](auto&& scene) { return bbl::ir::hold_environment(scene, ${load}); }(${
+                scene?.cpp ??
+                refuse(environment.call.node, "loadEnvironment takes its scene.")
+            })`;
+        });
+    };
     const operation = (
         name: string,
         call: IrExpression,
@@ -3619,6 +3840,14 @@ function reachOnce(
                 });
                 return undefined;
             }
+            case "enablePbrLocalCubemap":
+            case "createPbrLocalEnvironmentProbeSet":
+            case "setPbrEnvironment":
+            case "setPbrLocalEnvironment":
+            case "setPbrLocalEnvironmentProbeSet":
+            case "setPbrLocalEnvironmentProbeDebug":
+            case "clearPbrLocalEnvironment":
+                return localCubemapCall(name, call, args, atRunTime);
             // The lightmap extension's registration (`setPbrLightmap` reads it).
             case "enablePbrLightmap":
                 pbrLightmapEnabled = true;
@@ -6178,7 +6407,12 @@ function reachOnce(
                         ENVIRONMENT_ROTATION.laterSkyboxRefusal,
                     );
                 prepared.set(value, load.initializer);
-                return undefined;
+                return {
+                    kind: "environment",
+                    source: load.environmentAsset.source,
+                    call,
+                    initializer: load.initializer,
+                };
             }
             // The scene's Y rotation, in run order: refused where a visible
             // textured skybox loaded before it (`ENVIRONMENT_ROTATION`).
@@ -10782,7 +11016,8 @@ function reachOnce(
             call.node,
             "A processed area-light image other than stored to a light's emissionTexture is not spelled yet.",
         );
-    eraseGenerated();
+    // A trial `engineReach` runs again leaves the program as it found it.
+    if (mixed.length === 0) eraseGenerated();
     sceneManifest.settle();
 
     const positions = (nodes: readonly ts.Node[]): Set<number> =>
@@ -10796,6 +11031,7 @@ function reachOnce(
         prepared,
         callbacks,
         preparedCalls,
+        heldResults,
         runtimeMeshes,
         storeSpellings,
         taskTextures,
@@ -12967,6 +13203,27 @@ function animationDocument(
 }
 
 /** An object literal's value generation knows. */
+/** A value generation knows as a local cubemap's plan packs it (finite numbers, strings, booleans, lists and records of them). */
+function generationJson(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+): LocalCubemapJson | undefined {
+    if (typeof value === "number")
+        return Number.isFinite(value) ? value : undefined;
+    if (typeof value === "string" || typeof value === "boolean") return value;
+    if (isGenerationList(value)) {
+        const items = value.map(generationJson);
+        return items.every((item) => item !== undefined) ? items : undefined;
+    }
+    if (!isKnownRecord(value)) return undefined;
+    const record: { [key: string]: LocalCubemapJson } = {};
+    for (const [key, member] of Object.entries(value)) {
+        const json = generationJson(member);
+        if (json === undefined) return undefined;
+        record[key] = json;
+    }
+    return record;
+}
+
 function isKnownRecord(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
 ): value is { readonly [key: string]: GenerationValue } {
