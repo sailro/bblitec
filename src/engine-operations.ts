@@ -4775,7 +4775,6 @@ function compositeGizmoOperations(): Record<string, EngineOperation> {
                 [
                     shape.factory,
                     {
-                        ordered: true,
                         features: compositeGizmoFeatures(shape),
                         parameters: [
                             handle("engine"),
@@ -4818,7 +4817,6 @@ function compositeGizmoOperations(): Record<string, EngineOperation> {
                 [
                     shape.attach,
                     {
-                        ordered: true,
                         features: [],
                         parameters: [handle(shape.kind), handle("mesh")],
                         required: 2,
