@@ -32,6 +32,7 @@ import {
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
     runGeneratedProgram,
+    irRuntimeMacroFlags,
 } from "./native-fixture.js";
 
 const native = optionalNativeFixtureTools(false);
@@ -1434,7 +1435,9 @@ try {
     console.log(error instanceof RangeError);
 }
 `;
-    const { cpp } = compileIrSource(source, { fileName: "web-data.ts" });
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "web-data.ts",
+    });
     assert.match(cpp, /#include <bblite\/ir_web\.hpp>/);
     // A fresh Node context has no TextDecoder: what Node prints, written out.
     return t.test(
@@ -1443,8 +1446,11 @@ try {
         () => {
             runGeneratedProgram(native!, "ir-emit/web-data", cpp, {
                 expectedOutput: "101010256 1347093766 1541 -61 8\nhé!\ntrue\n",
-                // The HostObject slot (platform:web-objects).
-                flags: [...OBSERVE_CONSOLE_FLAGS, "/DBBLITE_WEB_OBJECTS=1"],
+                // The HostObject slot its features reach (platform:web-objects).
+                flags: [
+                    ...OBSERVE_CONSOLE_FLAGS,
+                    ...irRuntimeMacroFlags(manifest.features),
+                ],
             });
         },
     );
