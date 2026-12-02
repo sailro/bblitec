@@ -94,6 +94,7 @@ import {
     uiReplaceChildrenCpp,
     uiSetAttributeCpp,
     uiHasAttributeCpp,
+    uiClickCpp,
     canvasFocusCpp,
     uiFocusCpp,
 } from "../compiler/ui-operations.js";
@@ -1027,6 +1028,20 @@ function uiRows(): [string, Speller][] {
                               engine(spelling),
                               element(call.receiver, spelling, "A focused element"),
                           ),
+                    held: "void",
+                };
+            },
+        ],
+        // An element's activation (`ui_click`): a link's or a file input's.
+        [
+            "HTMLElement.prototype.click",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: uiClickCpp(
+                        engine(spelling),
+                        element(call.receiver, spelling, "click's element"),
+                    ),
                     held: "void",
                 };
             },
@@ -2111,7 +2126,9 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
                     name === "DecompressionStream"
                         ? (["platform:compression"] as const)
                         : []),
-                    ...(name === "Blob" || name.startsWith("URL.")
+                    ...(name === "Blob" ||
+                    name === "Blob.prototype.text" ||
+                    name.startsWith("URL.")
                         ? (["browser:file"] as const)
                         : []),
                 ],
@@ -3115,6 +3132,7 @@ function webStreamRows(): [string, Speller][] {
             ),
         ],
         ["Blob.prototype.stream", method("Blob.stream", "blob_stream", 0)],
+        ["Blob.prototype.text", method("Blob.text", "blob_text", 0)],
         [
             "ReadableStream.prototype.pipeThrough",
             method("ReadableStream.pipeThrough", "stream_pipe_through", 1),

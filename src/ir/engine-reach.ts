@@ -11195,6 +11195,29 @@ function reachOnce(
         );
     };
     const reachMemberFeature = (value: IrExpression): void => {
+        // A download anchor, a file input and its selection: the browser
+        // file bridge (`browser:file`), its selection Blobs web objects.
+        const member =
+            value.kind === "property"
+                ? value
+                : value.kind === "assign" && value.target.kind === "property"
+                  ? value.target
+                  : undefined;
+        if (
+            member &&
+            engineHandleKind(member.object.type) === "ui-element" &&
+            (value.kind === "property"
+                ? member.name === "files"
+                : member.name === "download" ||
+                  member.name === "accept" ||
+                  (member.name === "type" &&
+                      value.kind === "assign" &&
+                      generationValue(value.value) === "file"))
+        ) {
+            reachFeature("browser:file", value.node);
+            if (member.name === "files")
+                reachFeature("platform:web-objects", value.node);
+        }
         // A mesh's boolean record field (`meshRecordField`).
         const meshField =
             value.kind === "assign" &&

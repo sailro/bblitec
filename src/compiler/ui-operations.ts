@@ -354,6 +354,43 @@ export function canvasFocusCpp(engine: string): string {
     return `bbl::focus_canvas(${engine})`;
 }
 
+/** `input.type = "file"`: the input a native file picker. */
+export function uiSetFileInputCpp(engine: string, element: string): string {
+    return `bbl::ui_set_file_input(${engine}, ${element})`;
+}
+
+/** A file input's `accept`, its canonical list (`validateFileAccept`) as C++. */
+export function uiSetFileAcceptCpp(
+    engine: string,
+    element: string,
+    accept: string,
+): string {
+    return `bbl::ui_set_file_accept(${engine}, ${element}, ${accept})`;
+}
+
+/** A download anchor's `href`, an object URL handle's C++. */
+export function uiSetDownloadUrlCpp(
+    engine: string,
+    element: string,
+    url: string,
+): string {
+    return `bbl::ui_set_download_url(${engine}, ${element}, ${url})`;
+}
+
+/** A download anchor's `download` name. */
+export function uiSetDownloadNameCpp(
+    engine: string,
+    element: string,
+    name: string,
+): string {
+    return `bbl::ui_set_download_name(${engine}, ${element}, ${name})`;
+}
+
+/** `element.click()`. */
+export function uiClickCpp(engine: string, element: string): string {
+    return `bbl::ui_click(${engine}, ${element})`;
+}
+
 /** `element.hasAttribute(name)`. */
 export function uiHasAttributeCpp(
     engine: string,

@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { validateFileAccept } from "../compiler/browser-file.js";
 import {
     UI_DISABLED_TAGS,
     UI_FORM_VALUE_TAGS,
@@ -24,6 +25,10 @@ import {
     uiSetTabIndexCpp,
     uiTabIndexCpp,
     uiTabIndexStoreRefusal,
+    uiSetDownloadNameCpp,
+    uiSetDownloadUrlCpp,
+    uiSetFileAcceptCpp,
+    uiSetFileInputCpp,
     UI_CANVAS_TAB_INDEX,
     UI_LAYOUT_EXTENTS,
     uiCanvasClientSizeCpp,
@@ -225,6 +230,21 @@ function isCanvas2DContext(object: EngineOperand): boolean {
     );
 }
 
+/** Whether a value is an object URL (`URL.createObjectURL`'s), directly or a local's never reassigned. */
+function objectUrlRead(value: IrExpression): boolean {
+    const read = unview(value);
+    const made =
+        read.kind === "local" && !read.local.reassigned
+            ? localInitializer(read.local)
+            : read;
+    const call = made && unview(made);
+    return (
+        call?.kind === "call" &&
+        call.callee.kind === "intrinsic" &&
+        call.callee.name === "URL.createObjectURL"
+    );
+}
+
 /** Whether a dataset view is a canvas's, whose dataset is the capture handshake. */
 function isCanvasDataset(object: EngineOperand): boolean {
     const view = unview(object.expression);
@@ -286,6 +306,9 @@ export function uiElementRead(
             primitive: "string",
         };
     }
+    // A file input's selection (`input_files_value`).
+    if (view === "element" && name === "files" && createdTag(object) === "input")
+        return { cpp: `bbl::ir::input_files_value(${engine}, ${object.cpp})`, value: true };
     // A link's href: its attribute resolved against the document's URL.
     if (
         view === "element" &&
@@ -597,6 +620,31 @@ export function uiElementWrite(store: UiElementStore): string | false {
                         on,
                     )
         };`;
+    }
+    // A download anchor, as the entry compiler stores it: its object URL
+    // (`URL.createObjectURL`'s) and its file name.
+    if (
+        name === "href" &&
+        declaresTags(object, ["a", "area"]) &&
+        objectUrlRead(value.expression)
+    )
+        return `${uiSetDownloadUrlCpp(engine, object.cpp, `bbl::ir::object_url_handle(${text()})`)};`;
+    if (name === "download" && declaresTags(object, ["a", "area"]))
+        return `${uiSetDownloadNameCpp(engine, object.cpp, text())};`;
+    // A file input, as the entry compiler makes one: its type a known
+    // "file", its accept a known list (`validateFileAccept`).
+    if (name === "type" && createdTag(object) === "input") {
+        if (generationValue(value.expression) !== "file")
+            refused("A created input's type other than a known \"file\" is not spelled yet.");
+        return `${uiSetFileInputCpp(engine, object.cpp)};`;
+    }
+    if (name === "accept" && createdTag(object) === "input") {
+        const given = generationValue(value.expression);
+        const accept =
+            typeof given === "string"
+                ? given
+                : refused("A file input's accept is a string generation knows.");
+        return `${uiSetFileAcceptCpp(engine, object.cpp, stringLiteral(validateFileAccept({ fail: (_node, message) => refused(message) }, accept, node)))};`;
     }
     // A link's href: its navigation installed, then its attribute, as the
     // entry compiler stores it (the reach read the location at run time).

@@ -39,6 +39,10 @@ import {
     uiPrimaryCanvasCpp,
     uiSetTabIndexCpp,
     uiTabIndexStoreRefusal,
+    uiSetDownloadNameCpp,
+    uiSetDownloadUrlCpp,
+    uiSetFileAcceptCpp,
+    uiSetFileInputCpp,
     UPDATE_WINDOW_DOCUMENT_CPP,
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "./ui-operations.js";
@@ -3649,7 +3653,7 @@ export class UiProjection {
                 }
                 writable(element).uiFileInput = true;
                 this.context.reachFeature("browser:file", site);
-                return `bbl::ui_set_file_input(${engine}, ${element.cpp})`;
+                return uiSetFileInputCpp(engine, element.cpp);
             }
             if (name === "accept") {
                 if (!element.uiFileInput) {
@@ -3664,9 +3668,10 @@ export class UiProjection {
                     assigned.site,
                 );
                 this.context.reachFeature("browser:file", site);
-                return (
-                    `bbl::ui_set_file_accept(${engine}, ${element.cpp}, ` +
-                    `${this.context.cppString(accept)})`
+                return uiSetFileAcceptCpp(
+                    engine,
+                    element.cpp,
+                    this.context.cppString(accept),
                 );
             }
         }
@@ -3696,7 +3701,7 @@ export class UiProjection {
             this.context.expectKind(url, "object-url", assigned.site);
             this.context.expectSameEngine(element, url, site);
             this.context.reachFeature("browser:file", site);
-            return `bbl::ui_set_download_url(${engine}, ${element.cpp}, ${url.cpp})`;
+            return uiSetDownloadUrlCpp(engine, element.cpp, url.cpp);
         }
         if (name === "download") {
             if (element.uiLinkHref)
@@ -3706,9 +3711,10 @@ export class UiProjection {
                 );
             writable(element).uiDownload = true;
             this.context.reachFeature("browser:file", site);
-            return (
-                `bbl::ui_set_download_name(${engine}, ${element.cpp}, ` +
-                `${this.uiStringCpp(assigned.site, "anchor download", assigned.value)})`
+            return uiSetDownloadNameCpp(
+                engine,
+                element.cpp,
+                this.uiStringCpp(assigned.site, "anchor download", assigned.value),
             );
         }
         return undefined;

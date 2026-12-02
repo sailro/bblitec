@@ -62,6 +62,7 @@ import {
     uiRemoveCpp,
     uiSetAttributeCpp,
     uiHasAttributeCpp,
+    uiClickCpp,
     canvasFocusCpp,
     uiFocusCpp,
 } from "./ui-operations.js";
@@ -2133,7 +2134,7 @@ export class PlatformCalls {
             const engine = this.context.requireEngine(element, call);
             return {
                 kind: "void",
-                cpp: `bbl::ui_click(${engine}, ${element.cpp})`,
+                cpp: uiClickCpp(engine, element.cpp),
             };
         }
         if (

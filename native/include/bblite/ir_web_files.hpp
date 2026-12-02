@@ -33,6 +33,28 @@ inline void revoke_object_url(const Value& url) {
     throw std::runtime_error("Native object URL is unknown or has been revoked.");
 }
 
+/** `blob.text()` (a File's too): a promise of its bytes as UTF-8, a byte order mark removed. */
+[[nodiscard]] inline Value blob_text(const Value& blob) {
+    return promise_boxed(js::blob_text(detail::host_of<js::Blob>(blob, "Blob.prototype.text")));
+}
+
+#if BBLITE_HAS_UI
+/**
+ * `input.files` of a file input: a list of the file it selected, a Blob of
+ * its bytes, or an empty list before a selection.
+ */
+[[nodiscard]] inline Value input_files_value(Engine& engine, UiElementHandle input) {
+    const js::FileList files = js::input_files(engine, input);
+    Array<Value> list;
+    if (files.length() > 0) {
+        const std::string_view bytes = js::file_bytes(engine, files.first);
+        const std::vector<std::string> whole{std::string(bytes)};
+        list.push_back(detail::make_builtin(blob_class, HostObject(js::Blob::from_parts(whole, ""))));
+    }
+    return Value(std::move(list));
+}
+#endif
+
 /** A texture load in the window application as a promise of the texture, boxed. */
 [[nodiscard]] inline Value texture_promise(const js::Promise<StoredTexture>& load) {
     return promise_boxed(load);
