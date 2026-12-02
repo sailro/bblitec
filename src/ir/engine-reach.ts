@@ -14595,6 +14595,20 @@ function reachOnce(
         const called = programCallee(read) ?? classMethodCallee(read);
         if (called && engineFunctions.running.has(called))
             return runtimeReturn(called);
+        // A call of a callback the path binds (`matFor(c)`), running no
+        // engine operation: what its one returned value holds.
+        const callback =
+            read.kind === "call" && read.callee.kind === "value"
+                ? callbackFunction(read.callee.value, program)
+                : undefined;
+        const returned =
+            callback &&
+            !callback.async &&
+            !callback.generator &&
+            !engineFunctions.running.has(callback)
+                ? returnedLast(callback)
+                : undefined;
+        if (returned) return runtimeValue(returned.returned);
         const name = engineCallName(read);
         return name === undefined ? undefined : constructAt(name, read);
     };

@@ -1012,7 +1012,8 @@ export function constructorField(
                 }
             }
         }
-        // A name written anywhere else, on any object, is no constructor's.
+        // A name written anywhere else, on any object but an engine object
+        // (which no program instance is), is no constructor's.
         const elsewhere = new Set<string>();
         let assignsAny = false;
         for (const fn of program.functions)
@@ -1022,7 +1023,9 @@ export function constructorField(
                         expression.kind === "delete" ||
                         expression.kind === "update") &&
                     expression.target.kind === "property" &&
-                    !stores.has(expression)
+                    !stores.has(expression) &&
+                    engineHandleKind(expression.target.object.type) ===
+                        undefined
                 )
                     elsewhere.add(expression.target.name);
                 if (
