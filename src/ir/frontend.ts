@@ -29,6 +29,40 @@ import {
 } from "../pinned-program-sources.js";
 
 /**
+ * A chain of two or more plain stores (`a.x = b.y = v`), each to a local
+ * or a member reached through locals, `this` and named members (whose
+ * reference reads no code): its places, outermost first, and its value.
+ */
+function assignmentChain(
+    expression: ts.Expression,
+): { targets: ts.Expression[]; value: ts.Expression } | undefined {
+    const reference = (node: ts.Expression): boolean => {
+        const read = withoutParentheses(node);
+        return (
+            ts.isIdentifier(read) ||
+            read.kind === ts.SyntaxKind.ThisKeyword ||
+            (ts.isPropertyAccessExpression(read) &&
+                !read.questionDotToken &&
+                ts.isIdentifier(read.name) &&
+                reference(read.expression))
+        );
+    };
+    const targets: ts.Expression[] = [];
+    let value = expression;
+    for (
+        let store = withoutParentheses(value);
+        ts.isBinaryExpression(store) &&
+        store.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+        store = withoutParentheses(value)
+    ) {
+        if (!reference(store.left)) return undefined;
+        targets.push(store.left);
+        value = store.right;
+    }
+    return targets.length > 1 ? { targets, value } : undefined;
+}
+
+/**
  * A file the frontend lowers: a program source, or a pinned or vendored
  * module compiling as program code (`pinned-program-sources.ts`).
  */
@@ -1119,6 +1153,16 @@ class Frontend {
                 this.expression(assignment.right),
                 out,
             );
+            return;
+        }
+        // A chain of plain stores (`a.x = b.y = v`) to places whose
+        // references read no code: the value held once, then stored
+        // innermost first, as the chain stores it.
+        const chain = assignmentChain(expression);
+        if (chain) {
+            const held = this.temporary(this.expression(chain.value), out);
+            for (const target of chain.targets.reverse())
+                this.assignPattern(target, this.read(held, chain.value), out);
             return;
         }
         out.push({ kind: "expression", value: this.expression(expression) });

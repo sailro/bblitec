@@ -2039,6 +2039,26 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
 }
 
 /**
+ * `new Error(message, options)`: an options object having `cause` gives
+ * the error an own non-enumerable `cause`, read once; another options
+ * value gives none.
+ */
+[[nodiscard]] inline Value make_error(std::string_view name, std::string message,
+                                      const Value& options) {
+    Value error = make_error(name, std::move(message));
+    const bool object = options.get_if<ObjectRef>() || options.get_if<Array<Value>>() ||
+                        options.get_if<Function>();
+    if (!object || !has_property(options, Value(std::string("cause"))))
+        return error;
+    PropertyCache cache;
+    Value cause = get(options, "cause", cache);
+    Object& target = **error.get_if<ObjectRef>();
+    target.shape = &target.shape->with("cause", false);
+    target.slots.push_back(std::move(cause));
+    return error;
+}
+
+/**
  * A method call's receiver, checked before the arguments run: a call on
  * null or undefined is a TypeError before them, as JavaScript reads the
  * method first.

@@ -2697,9 +2697,9 @@ function typedArrayRows(): [string, Speller][] {
 /** `Error`, `TypeError` and `RangeError` called as constructors. */
 function errorConstructor(name: string): Speller {
     return (call, spelling) => {
-        const [message] = plainArguments(call, spelling, 0, 1);
+        const [message, options] = plainArguments(call, spelling, 0, 2);
         return {
-            cpp: `bbl::ir::make_error("${name}", ${message ? spelling.convert(message, "string") : "std::string()"})`,
+            cpp: `bbl::ir::make_error("${name}", ${message ? spelling.convert(message, "string") : "std::string()"}${options ? `, ${spelling.convert(options, "value")}` : ""})`,
             held: "value",
         };
     };
