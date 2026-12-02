@@ -1402,12 +1402,31 @@ function reachInnerMarkup(
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             if (
-                expression.kind === "assign" &&
-                expression.target.kind === "property" &&
+                expression.kind !== "assign" ||
+                expression.target.kind !== "property"
+            )
+                return;
+            if (
                 expression.target.name === "innerHTML" &&
                 isElement(expression.target.object.type)
             )
                 stores.push(expression);
+            // A link's href store installs its navigation (`uiElementWrite`).
+            const link = libraryName(
+                checker.getNonNullableType(expression.target.object.type),
+            );
+            if (
+                expression.target.name === "href" &&
+                (link === "HTMLAnchorElement" || link === "HTMLAreaElement")
+            ) {
+                if (!location.realm)
+                    refuse(
+                        expression.node,
+                        "A link's href, which navigates the window, outside a window application is not reached yet.",
+                    );
+                if (!location.runtime)
+                    throw new RuntimeSearchParamsRequired(true);
+            }
         });
     if (stores.length === 0) return;
     // Each store's markup: the one generation knows, else every markup it

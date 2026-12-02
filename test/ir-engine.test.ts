@@ -375,6 +375,10 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
+        location: {
+            documentUrl: '"http://localhost/"',
+            linkNavigation: () => "",
+        },
     });
     // The entry compiler's main.cpp for scene2, but the camera's two angles,
     // which generation folds (`-Math.PI / 2` is exactly -1.5707963267948966)
@@ -3497,6 +3501,10 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         engineSamples: 4,
         realm: false,
         native: new NativeDefinitions(),
+        location: {
+            documentUrl: '"http://localhost/"',
+            linkNavigation: () => "",
+        },
     });
     const main = ir.functions.find((fn) => fn.name === "main");
     const first = main?.body.statements[0];
@@ -12198,8 +12206,24 @@ test("builds markup of form controls as retained elements, and reads the locatio
   document.body.prepend(panel);
   var form = panel.querySelector('form');
   form.addEventListener('change', function () {});
+  var view = form.elements.namedItem('view');
+  var data = new FormData(form);
+  var link = panel.querySelector('a');
+  link.href = link.href + '#x';
+  history.replaceState(null, '', '?view=b');
+  window.dispatchEvent(new CustomEvent('panel-ready', { detail: [view !== null, data.get('view')] }));
 })();`),
     );
+    // A form's control by name, its entries, a link's href read and written.
+    assert.match(cpp, /bbl::ui_form_named_item\(/);
+    assert.match(cpp, /bbl::ir::make_form_data\(bbl::ui_form_entries\(/);
+    assert.match(cpp, /bbl::js::hyperlink_href\(bbl::ui_dataset_value\(/);
+    assert.match(cpp, /bbl::ui_set_attribute\([^;]*"href", /);
+    assert.match(
+        cpp,
+        /bbl::dispatch_custom_event\([^;]*bbl::DomEventTarget::window\(\), bbl::custom_event_from_options\("panel-ready", /,
+    );
+    assert.doesNotMatch(cpp, /replaceState/);
     // The controls are retained elements, which a run-time query walks.
     assert.match(cpp, /bbl::ui_set_inner_rml\([^;]*, ""\);/);
     assert.match(cpp, /bbl::ui_create_element\([^;]*"select"\)/);
