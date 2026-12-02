@@ -245,24 +245,72 @@ export function emitParticleBufferWrite(
     const name =
         alias?.nodeParticleColumn ??
         (column as ts.PropertyAccessExpression).name.text;
-    if (!Object.hasOwn(nodeParticleColumnWidths, name)) {
-        context.fail(
-            column,
-            `Particle buffer column '${name}' is not lowered.`,
-        );
-    }
-    requireParticleBakeWritable(context, owner, expression);
     if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) {
+        requireParticleColumn(context, owner, name, column, expression);
         context.fail(
             expression.operatorToken,
             "A particle column takes a plain assignment.",
         );
     }
     const index = staticNumberValue(context, left.argumentExpression);
-    const value = staticNumberValue(context, expression.right);
-    if (index === undefined || !Number.isInteger(index) || index < 0) {
+    const written = recordParticleBufferWrite(
+        context,
+        owner,
+        { name, node: column },
+        { index, node: left.argumentExpression },
+        staticNumberValue(context, expression.right),
+        expression,
+    );
+    if (written === "runtime")
+        context.emit({
+            kind: "expression",
+            code: `bbl::upstream::write_node_particle_column(${owner.set}, ${owner.system}, "${name}", ${index}, ${context.compileNumber(expression.right, "double")});`,
+        });
+    return true;
+}
+
+/** A column write's column and system, checked: one the bake carries, written while the bake runs. */
+function requireParticleColumn(
+    context: Pick<
+        ParticleBufferContext,
+        "sceneManifest" | "fail" | "isRuntimeResourceConstruction"
+    >,
+    owner: BufferIdentity,
+    name: string,
+    column: ts.Node,
+    node: ts.Node,
+): void {
+    if (!Object.hasOwn(nodeParticleColumnWidths, name)) {
         context.fail(
-            left.argumentExpression,
+            column,
+            `Particle buffer column '${name}' is not lowered.`,
+        );
+    }
+    requireParticleBakeWritable(context, owner, node);
+}
+
+/**
+ * `system.buffer.<column>[<index>] = <value>` in either pipeline: a bake
+ * step where the value is a number generation knows and the system's
+ * columns have not gone to run time; `runtime` otherwise, the column's
+ * request marked, for the caller to write natively.
+ */
+export function recordParticleBufferWrite(
+    context: Pick<
+        ParticleBufferContext,
+        "sceneManifest" | "fail" | "isRuntimeResourceConstruction"
+    >,
+    owner: BufferIdentity,
+    column: { readonly name: string; readonly node: ts.Node },
+    slot: { readonly index: number | undefined; readonly node: ts.Node },
+    value: number | undefined,
+    node: ts.Node,
+): "baked" | "runtime" {
+    requireParticleColumn(context, owner, column.name, column.node, node);
+    const index = slot.index;
+    if (index === undefined || !Number.isInteger(index) || index < 0) {
+        return context.fail(
+            slot.node,
             "A particle column is written at a static slot: the write " +
                 "happens while the simulation is still running.",
         );
@@ -275,23 +323,19 @@ export function emitParticleBufferWrite(
             entry.runtime,
     );
     if (value === undefined || runtime) {
-        const request = frozenParticleBuffer(context, owner, expression);
+        const request = frozenParticleBuffer(context, owner, node);
         writable(request).runtime = true;
-        context.emit({
-            kind: "expression",
-            code: `bbl::upstream::write_node_particle_column(${owner.set}, ${owner.system}, "${name}", ${index}, ${context.compileNumber(expression.right, "double")});`,
-        });
-        return true;
+        return "runtime";
     }
-    context.sceneManifest.reachedNodeParticles.steps.push({
+    program.steps.push({
         op: "buffer-write",
         set: owner.set,
         system: owner.system,
-        column: name,
+        column: column.name,
         index,
         value,
     });
-    return true;
+    return "baked";
 }
 
 /**
@@ -312,22 +356,7 @@ export function emitParticleAliveGuard(
         return false;
     }
     const owner = bufferOwner(context, left.expression);
-    if (!owner) return false;
-    if (context.sceneManifest.reachedNodeParticles.sets[owner.set]?.native)
-        return false;
-    if (
-        context.isRuntimeResourceConstruction() ||
-        context.sceneManifest.reachedNodeParticles.sprite2d.some(
-            (entry) => entry.set === owner.set,
-        ) ||
-        context.sceneManifest.reachedNodeParticles.buffers.some(
-            (entry) =>
-                entry.set === owner.set &&
-                entry.system === owner.system &&
-                entry.observed,
-        )
-    )
-        return false;
+    if (!owner || !particleAliveGuardApplies(context, owner)) return false;
     const operator =
         condition.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
             ? "==="
@@ -335,33 +364,63 @@ export function emitParticleAliveGuard(
                 ts.SyntaxKind.ExclamationEqualsEqualsToken
               ? "!=="
               : undefined;
-    if (!operator) {
-        context.fail(
-            condition.operatorToken,
-            "A particle buffer's live count is compared with === or !==.",
-        );
-    }
+    if (!operator)
+        context.fail(condition.operatorToken, PARTICLE_ALIVE_GUARD.operator);
     const value = staticNumberValue(context, condition.right);
-    if (value === undefined) {
-        context.fail(
-            condition.right,
-            "A particle buffer's live count is compared against a static " +
-                "number.",
-        );
-    }
-    if (!guardThrows(context, statement)) {
-        context.fail(
-            statement,
-            "A particle buffer's live count is checked by a guard that " +
-                "throws; nothing else about it reaches native code.",
-        );
-    }
-    if (statement.elseStatement) {
-        context.fail(
-            statement.elseStatement,
-            "A particle live-count guard carries no else branch.",
-        );
-    }
+    if (value === undefined)
+        context.fail(condition.right, PARTICLE_ALIVE_GUARD.value);
+    if (!guardThrows(context, statement))
+        context.fail(statement, PARTICLE_ALIVE_GUARD.throws);
+    if (statement.elseStatement)
+        context.fail(statement.elseStatement, PARTICLE_ALIVE_GUARD.otherwise);
+    recordParticleAliveGuard(context, owner, operator, value);
+    return true;
+}
+
+/** A live-count guard's refusals, in either pipeline. */
+export const PARTICLE_ALIVE_GUARD = {
+    operator: "A particle buffer's live count is compared with === or !==.",
+    value:
+        "A particle buffer's live count is compared against a static " +
+        "number.",
+    throws:
+        "A particle buffer's live count is checked by a guard that " +
+        "throws; nothing else about it reaches native code.",
+    otherwise: "A particle live-count guard carries no else branch.",
+} as const;
+
+/**
+ * Whether a frozen system's live count is still the bake's to check: not a
+ * provider-backed set's, nor once a binding or a native read observed it.
+ */
+export function particleAliveGuardApplies(
+    context: Pick<
+        ParticleBufferContext,
+        "sceneManifest" | "isRuntimeResourceConstruction"
+    >,
+    owner: BufferIdentity,
+): boolean {
+    const program = context.sceneManifest.reachedNodeParticles;
+    return (
+        !program.sets[owner.set]?.native &&
+        !context.isRuntimeResourceConstruction() &&
+        !program.sprite2d.some((entry) => entry.set === owner.set) &&
+        !program.buffers.some(
+            (entry) =>
+                entry.set === owner.set &&
+                entry.system === owner.system &&
+                entry.observed,
+        )
+    );
+}
+
+/** The guard as a bake step: the driver raises the count it produced when the comparison fails. */
+export function recordParticleAliveGuard(
+    context: Pick<ParticleBufferContext, "sceneManifest">,
+    owner: BufferIdentity,
+    operator: "===" | "!==",
+    value: number,
+): void {
     context.sceneManifest.reachedNodeParticles.steps.push({
         op: "expect-alive",
         set: owner.set,
@@ -369,7 +428,6 @@ export function emitParticleAliveGuard(
         operator,
         value,
     });
-    return true;
 }
 
 /**
