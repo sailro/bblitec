@@ -7,8 +7,11 @@
 import {
     generationValue,
     literalOf,
+    localInitializer,
     passedArguments,
+    unchangedLocal,
     unview,
+    unwrittenField,
 } from "./engine.js";
 import type { IrExpression, IrLocal, IrProgram } from "./model.js";
 import { walkFunction } from "./walk.js";
@@ -240,7 +243,13 @@ export function stringAlternatives(
                 ]);
             // A field of each record literal the object may be.
             case "property": {
-                const each = records(value.object, bound);
+                // A field no store writes is the literal's wherever its
+                // record is read from a table nothing changes.
+                const each = records(
+                    value.object,
+                    bound,
+                    unwrittenField(program, value.name),
+                );
                 return (
                     each &&
                     union(
@@ -327,6 +336,7 @@ export function stringAlternatives(
     const records = (
         expression: IrExpression,
         bound: ReadonlyMap<IrLocal, readonly string[]>,
+        stableFields = false,
     ): readonly RecordLiteral[] | undefined => {
         const literal = literalOf(expression);
         if (literal) return literal.kind === "object" ? [literal] : undefined;
@@ -356,7 +366,7 @@ export function stringAlternatives(
             reading.add(local);
             try {
                 const each = [...passed, ...written].map((source) =>
-                    records(source, bound),
+                    records(source, bound, stableFields),
                 );
                 return each.some((set) => set === undefined)
                     ? undefined
@@ -366,7 +376,22 @@ export function stringAlternatives(
             }
         }
         if (value.kind !== "element") return undefined;
-        const table = literalOf(value.object);
+        // A table no read changes (`literalOf`), or, for a field no store
+        // writes, one never reassigned whose every read leaves it as it is
+        // (`unchangedLocal`): its entries are its literal's.
+        const holder = unview(value.object);
+        const initializer =
+            stableFields &&
+            holder.kind === "local" &&
+            !holder.local.reassigned &&
+            unchangedLocal(holder.local)
+                ? localInitializer(holder.local)
+                : undefined;
+        const table =
+            literalOf(value.object) ??
+            (initializer && unview(initializer).kind === "object"
+                ? (unview(initializer) as RecordLiteral)
+                : undefined);
         if (table?.kind !== "object") return undefined;
         const keys = strings(value.index, bound);
         const entries = table.layout.fields.flatMap((field, index) =>
