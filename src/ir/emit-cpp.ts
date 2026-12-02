@@ -124,7 +124,12 @@ import type {
     NativeDefinitions,
 } from "./emit-engine.js";
 import { STORED_ENGINE_HANDLE_CPP } from "./emit-engine.js";
-import { definesAccessors, hasEffects } from "./effects.js";
+import {
+    accessorNames,
+    definesAccessors,
+    hasEffects,
+    readsRunAccessor,
+} from "./effects.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
@@ -600,6 +605,8 @@ class ProgramEmitter {
     private readonly globalDefinitions: string[] = [];
     /** Whether the program defines accessors: a property read may then run a getter. */
     private readonly accessorsDefined: boolean;
+    /** The names the program's accessors run for (`accessorNames`). */
+    private readonly accessorNames: ReadonlySet<string>;
     private temporaries = 0;
     private labels = 0;
     /** The last `await` spelled: the one an enclosing lambda refuses. */
@@ -651,6 +658,7 @@ class ProgramEmitter {
         this.findReceivers();
         this.findPrivateNames();
         this.accessorsDefined = definesAccessors(program);
+        this.accessorNames = accessorNames(program);
     }
 
     public emit(): string {
@@ -1438,7 +1446,10 @@ class ProgramEmitter {
                 // bound once, before the call, where the call binds.
                 numberFields: (keys) => {
                     let object = this.boxed(spelledValue(), expression.node);
-                    if (hasEffects(expression, this.accessorsDefined)) {
+                    if (
+                        hasEffects(expression, false) ||
+                        readsRunAccessor(expression, this.accessorNames)
+                    ) {
                         if (!bindings) return undefined;
                         const bound = this.temporary();
                         bindings.push({

@@ -2380,6 +2380,9 @@ function reachOnce(
     const consumedOptions = new Set<IrExpression>();
     /** The binds of each plugin list store's textures (`pluginTextureReads`). */
     const pluginTextureAdds = new Map<IrExpression, IrExpression[]>();
+    /** The stores each `markMaterialUboDirty` makes again first (`materialArrayRestores`). */
+    const uboRestores = new Map<IrExpression, IrExpression[]>();
+    const restoredMarks = new Set<IrExpression>();
     const unrolled = new Set<IrStatement>();
     /**
      * A uniform setter (`SHADER_UNIFORM_WRITE_LANES`) on a shader material
@@ -5626,12 +5629,11 @@ function reachOnce(
                 });
                 return undefined;
             }
+            // The arrays the material holds, stored again first
+            // (`materialArrayRestores`).
             case "markMaterialUboDirty":
                 if (materialArraysMayChange())
-                    return refuse(
-                        call.node,
-                        "markMaterialUboDirty where a material field holds an array the program may change, which the pin re-reads there, is not reached yet.",
-                    );
+                    uboRestores.set(call, materialArrayRestores(call, args[0]));
                 return undefined;
             // Composition decorates the meshes a call can reach; one the
             // reach does not name can be any.
@@ -12670,6 +12672,110 @@ function reachOnce(
             });
             return held;
         }));
+    /**
+     * The stores a `markMaterialUboDirty` of `material` makes again before
+     * it: the pin keeps each array a store of the material holds, which a
+     * mark re-reads. Each is the store's array read where the mark runs: a
+     * field of `this`, in a method of the class whose method stored it,
+     * that no other store replaces.
+     */
+    const materialArrayRestores = (
+        mark: IrExpression,
+        material: Reached | undefined,
+    ): IrExpression[] => {
+        const fail = (message: string): never => refuse(mark.node, message);
+        const markArgument = argument(mark, 0);
+        if (material?.kind !== "material" || !markArgument)
+            return fail(
+                "markMaterialUboDirty of a material the engine reach does not know, where a material field holds an array the program may change, is not reached yet.",
+            );
+        const enclosing = (value: IrExpression): IrFunction | undefined =>
+            program.functions.find((fn) => {
+                let found = false;
+                walkFunction(fn, (each) => {
+                    if (each === value) found = true;
+                });
+                return found;
+            });
+        const markOwner = enclosing(mark)?.owner;
+        const restores: IrExpression[] = [];
+        for (const fn of program.functions)
+            walkFunction(fn, (store) => {
+                if (
+                    engineCallName(store) === "setPbrEmissive" &&
+                    unview(argument(store, 1) ?? store).kind !== "array"
+                )
+                    fail(
+                        "markMaterialUboDirty where setPbrEmissive's colour is an array the program may change is not reached yet.",
+                    );
+                if (
+                    store.kind !== "assign" ||
+                    store.target.kind !== "property" ||
+                    pinnedHandleKind(store.target.object.type) !== "material" ||
+                    !checker.isArrayLikeType(store.value.type) ||
+                    unview(store.value).kind === "array"
+                )
+                    return;
+                const target = boundValue(store.target.object);
+                if (target?.kind !== "material")
+                    fail(
+                        "markMaterialUboDirty where an array the program may change is stored on a material the engine reach does not know is not reached yet.",
+                    );
+                if (
+                    target?.kind !== "material" ||
+                    target.value !== material.value
+                )
+                    return;
+                const held = unview(store.value);
+                const field =
+                    held.kind === "property" &&
+                    unview(held.object).kind === "this"
+                        ? checker
+                              .getNonNullableType(held.object.type)
+                              .getProperty(held.name)
+                        : undefined;
+                let stores = 0;
+                for (const each of program.functions)
+                    walkFunction(each, (other) => {
+                        if (
+                            field &&
+                            (other.kind === "assign" ||
+                                other.kind === "update") &&
+                            other.target.kind === "property" &&
+                            checker
+                                .getNonNullableType(other.target.object.type)
+                                .getProperty(other.target.name) === field &&
+                            // A declared field's first, undefined value.
+                            !(
+                                other.kind === "assign" &&
+                                unview(other.value).kind === "constant" &&
+                                generationValue(other.value) === undefined
+                            )
+                        )
+                            stores += 1;
+                    });
+                if (
+                    held.kind !== "property" ||
+                    !field ||
+                    stores !== 1 ||
+                    !markOwner ||
+                    enclosing(store)?.owner !== markOwner
+                )
+                    fail(
+                        "markMaterialUboDirty where a material holds an array other than a field of the mark's own `this` its class stores once is not reached yet.",
+                    );
+                if (held.kind !== "property") return;
+                restores.push({
+                    ...store,
+                    target: { ...store.target, object: { ...markArgument } },
+                    value: {
+                        ...held,
+                        object: { ...unview(held.object) },
+                    },
+                });
+            });
+        return restores;
+    };
     let stored: Set<IrLocal> | undefined;
     /** The locals a store of the program reaches through (`localsStoredThrough`). */
     const storedThrough = (): ReadonlySet<IrLocal> =>
@@ -12739,6 +12845,19 @@ function reachOnce(
             rewriteBlocks(fn.body, (each) => {
                 if (each.kind === "expression") {
                     if (generated.has(each.value)) return null;
+                    // A mark stores the arrays its material holds again
+                    // first (`materialArrayRestores`).
+                    const restores = uboRestores.get(each.value);
+                    if (restores && restores.length > 0) {
+                        restoredMarks.add(each.value);
+                        return [
+                            ...restores.map((value): IrStatement => ({
+                                kind: "expression",
+                                value,
+                            })),
+                            each,
+                        ];
+                    }
                     // A plugin list's store, then the binds of its textures.
                     const adds = pluginTextureAdds.get(each.value);
                     if (adds)
@@ -12781,6 +12900,14 @@ function reachOnce(
         // statement, an initializer, an assignment's value, a case split's
         // arm), takes its stand-in.
         for (const fn of program.functions) rewriteFunction(fn, standIn);
+        // A mark other than a statement stores the arrays its material
+        // holds again nowhere.
+        for (const [mark, restores] of uboRestores)
+            if (restores.length > 0 && !restoredMarks.has(mark))
+                refuse(
+                    mark.node,
+                    "markMaterialUboDirty other than a statement, where its material holds an array the program may change, is not reached yet.",
+                );
         // A closure captures an erased local no more.
         for (const fn of program.functions) {
             const kept = fn.captures.filter(
