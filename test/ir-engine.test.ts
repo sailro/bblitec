@@ -7430,6 +7430,62 @@ main().catch(console.error);
     );
 });
 
+test("inlines per call site the helpers that carry records of engine objects, and a record's field calls of a material helper", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Mesh, PbrMaterialProps } from "babylon-lite";
+interface Pair { floor: Mesh; back: Mesh }
+interface Materials { floor: PbrMaterialProps; back: PbrMaterialProps }
+function surface(engine: EngineContext, rough: boolean): PbrMaterialProps {
+    return createPbrMaterial({ ormTexture: createSolidTexture2D(engine, 1, rough ? 0.8 : 0.1, 0, 1), environmentIntensity: rough ? 0.35 : 1 });
+}
+function pair(engine: EngineContext, size: number): Pair {
+    const floor = createBox(engine, size);
+    return { floor, back: createBox(engine, size * 2) };
+}
+function dress(scene: ReturnType<typeof createSceneContext>, faces: Pair, materials: Materials): void {
+    faces.floor.material = materials.floor;
+    faces.back.material = materials.back;
+    addToScene(scene, faces.floor);
+    addToScene(scene, faces.back);
+}
+function dull(engine: EngineContext, materials: Materials): void {
+    materials.floor.ormTexture = createSolidTexture2D(engine, 1, 0.01, 1, 1);
+    materials.back.environmentIntensity = 0;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const left: Materials = { floor: surface(engine, true), back: surface(engine, false) };
+    const right: Materials = { floor: surface(engine, true), back: surface(engine, false) };
+    const leftFaces = pair(engine, 1);
+    const rightFaces = pair(engine, 2);
+    dull(engine, left);
+    dull(engine, right);
+    dress(scene, leftFaces, left);
+    dress(scene, rightFaces, right);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "inline-helpers.ts" },
+    );
+    // Each call its own creations: four materials, four boxes, no helper left.
+    assert.equal(cpp.match(/bbl::create_pbr_material\(/g)?.length, 4);
+    assert.equal(cpp.match(/bbl::create_box\(/g)?.length, 4);
+    assert.doesNotMatch(cpp, /\b\w+_(surface|pair|dress|dull)\(/);
+    // A scene-code PBR material's ORM slot before registration, and the
+    // environment intensity with the lane keeping the program's own number.
+    assert.match(cpp, /bbl::set_pbr_texture\([^;]*MaterialTextureSlot::orm/);
+    assert.match(
+        cpp,
+        /\.environment_intensity = static_cast<float>\(\*\([^;]*\.source_environment_intensity = /,
+    );
+});
+
 test("spells a heightfield, the world's gravity, an aggregate's built shape and geometry a helper's record holds", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";

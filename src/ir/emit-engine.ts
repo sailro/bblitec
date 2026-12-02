@@ -79,6 +79,7 @@ import {
     sceneLightListClearCpp,
     standardDiffuseTexture,
     materialRecordField,
+    materialSourceStoreCpp,
     meshRecordField,
     storedDiffuseOperand,
 } from "../compiler/assignments.js";
@@ -1696,6 +1697,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         value,
                         name,
                     );
+                    if (recordField.source)
+                        return materialSourceStoreCpp(
+                            record,
+                            recordField.field,
+                            recordField.source,
+                            number,
+                        );
                     return `${record}.${recordField.field} = ${recordField.precision === "float" ? `static_cast<float>(${number})` : number};`;
                 }
                 const spelled =

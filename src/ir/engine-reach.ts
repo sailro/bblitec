@@ -8345,6 +8345,32 @@ function reachOnce(
             });
             return;
         }
+        // A scene-code PBR material's ORM or base-colour slot written before
+        // its first build, as the entry compiler admits it
+        // (`PBR_TEXTURE_SLOT_PROPS`): the slot takes the texture whole,
+        // whatever made it (`set_pbr_texture`); its presence composes nothing.
+        if (
+            owner?.kind === "material" &&
+            (slotProp?.slot === "orm" || slotProp?.slot === "base_color") &&
+            !owner.value.assetPbrMaterial &&
+            !owner.value.assetWholeMeshList &&
+            materialValueFamily(owner.value) === "pbr"
+        ) {
+            if (!plain || registered || started)
+                return refuse(
+                    node,
+                    `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`,
+                );
+            if (value?.kind !== "texture")
+                return refuse(
+                    node,
+                    `A PBR ${name} the engine reach does not know as a texture is not reached yet.`,
+                );
+            reachFeature("material:pbr", node);
+            boundTextures.add(value);
+            storeSpellings.set(site, { kind: "pbr-texture", slot: slotProp.slot });
+            return;
+        }
         if (owner?.kind === "material" && slotProp) {
             const walk = owner.value.assetWholeMeshList;
             if (
@@ -11212,13 +11238,15 @@ function reachOnce(
     };
     /**
      * A local's truthiness the reach settles: one bound to a node-particle
-     * set, its systems or one of them, which a build made (`settledTest`).
+     * set, its systems or one of them, which a build made, or to a record
+     * an object literal made (`settledTest`).
      */
     const madeTruthiness: KnownTruthiness = (local) => {
         const reached = local.reassigned ? undefined : values.get(local);
         return reached?.kind === "particle-set" ||
             reached?.kind === "particle-systems" ||
-            reached?.kind === "particle-system"
+            reached?.kind === "particle-system" ||
+            reached?.kind === "record"
             ? true
             : undefined;
     };
@@ -15624,6 +15652,7 @@ const MATERIAL_FAMILY_NAMES = {
     standard: "Standard",
     pbr: "PBR",
     "standard-or-pbr": "Standard or PBR",
+    any: "any",
 } as const;
 
 /** A material's record fields whose stores composition records (`recordMaterialFieldStore`). */

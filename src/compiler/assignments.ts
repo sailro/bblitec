@@ -172,10 +172,15 @@ export function gltfGroupFieldStore(
 /** A material family's property stored in its record (`materialRecordField`). */
 export interface MaterialRecordField {
     /** The families whose member the property is (`materialFieldHolds`). */
-    readonly family: "standard" | "pbr" | "standard-or-pbr";
+    readonly family: "standard" | "pbr" | "standard-or-pbr" | "any";
     readonly collection: "materials";
     /** The record field, or the pair a two-number value writes lane by lane. */
     readonly field: string | readonly [string, string];
+    /**
+     * The lane keeping the number the program stored, which its reads
+     * answer (`materialSourceStoreCpp`), beside the writer's field.
+     */
+    readonly source?: string;
     readonly value: "boolean" | "color3" | "number" | "number2";
     readonly invert: boolean;
     /** The width of a pair's lanes. */
@@ -183,12 +188,12 @@ export interface MaterialRecordField {
 }
 
 /**
- * A Standard or PBR material's property the program writes as one record
- * field holding a boolean, a colour or a number (`disableLighting`,
- * `emissiveColor`, `alpha`), or as a field pair holding two numbers
- * (`uvScale`), as the entry compiler's record-field assignment stores it;
- * undefined for any other, and for a number the record also keeps as the
- * program's own (`environmentIntensity`).
+ * A material's property the program writes as one record field holding
+ * a boolean, a colour or a number (`disableLighting`, `emissiveColor`,
+ * `alpha`), with the lane keeping the program's own number where the
+ * record has one (`environmentIntensity`), or as a field pair holding two
+ * numbers (`uvScale`), as the entry compiler's record-field assignment
+ * stores it; undefined for any other.
  */
 export function materialRecordField(
     property: string,
@@ -196,12 +201,7 @@ export function materialRecordField(
     const found = recordFieldAssignments.find(
         (each) => each.kind === "material" && each.property === property,
     );
-    if (
-        found?.kind !== "material" ||
-        found.materialFamily === "any" ||
-        found.source !== undefined ||
-        found.collection !== "materials"
-    )
+    if (found?.kind !== "material" || found.collection !== "materials")
         return undefined;
     const value =
         typeof found.field === "string"
@@ -222,7 +222,22 @@ export function materialRecordField(
               value,
               invert: found.invert === true,
               precision: found.scalarPrecision ?? "float",
+              ...(found.source !== undefined ? { source: found.source } : {}),
           };
+}
+
+/**
+ * A number stored in a material's field and the lane keeping the
+ * program's own (`MaterialRecordField.source`): the lane takes `value`,
+ * the field its float.
+ */
+export function materialSourceStoreCpp(
+    record: string,
+    field: string,
+    source: string,
+    value: string,
+): string {
+    return `${record}.${field} = static_cast<float>(*(${record}.${source} = ${value}));`;
 }
 
 /** A mesh's boolean property stored in its record (`meshRecordField`). */
@@ -3563,8 +3578,9 @@ function emitTargetPropertyAssignment(
             // the lane and, at the writer's width, in its field.
             const lane = `${record}.${recordField.source}`;
             const field = recordField.field;
+            const source = recordField.source;
             const store = (value: string): string =>
-                `${record}.${field} = static_cast<float>(*(${lane} = ${value}));`;
+                materialSourceStoreCpp(record, field, source, value);
             if (operator === "=")
                 context.emit({
                     kind: "expression",
