@@ -1,4 +1,8 @@
-import type { EngineObjectKind } from "../compiler/data-types/handles.js";
+import {
+    handleCppType,
+    type EngineObjectKind,
+} from "../compiler/data-types/handles.js";
+import type { HandleKind } from "../compiler/data-types/model.js";
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import { navMeshBuildArm } from "../navigation-shapes.js";
 import { resolve as resolvePath } from "node:path";
@@ -231,6 +235,7 @@ import {
     VAT_HANDLE,
     GPU_ERROR_LISTENER,
     spelledNumber,
+    spelledText,
     nullablePhysicsFieldCpp,
     retainedMeshFromDataCpp,
     runtimeStreamsMeshCpp,
@@ -273,6 +278,8 @@ import {
     SURFACE_SCENE_REGISTRATION,
     DEFAULT_RENDER_TASK_READ,
     TYPED_ARRAY_ELEMENTS,
+    typedArrayElementNamed,
+    type TypedArrayElement,
 } from "../engine-operations.js";
 import {
     NODE_INPUT_REFUSALS,
@@ -289,6 +296,8 @@ import {
     isDecodedDocument,
     isDocumentPart,
     objectField,
+    possibleExpressions,
+    possibleObjectFields,
     localInitializer,
     loopIterable,
     unchangedField,
@@ -389,6 +398,19 @@ import {
     recordParticleSystemPush,
 } from "../compiler/particle-buffer.js";
 import { EXTERNAL_TEXTURE } from "../compiler/intrinsics/external-texture.js";
+import {
+    COMPUTE_UNIFORM_FIELDS_REFUSAL,
+    computeUniformLayoutCpp,
+} from "../compiler/intrinsics/compute-uniform.js";
+import {
+    COMPUTE_SHADER,
+    type ComputeProgram,
+} from "../compiler/intrinsics/compute-shader.js";
+import { COMPUTE_TASK } from "../compiler/intrinsics/compute-task.js";
+import { COMPUTE_BINDING_SET } from "../compiler/intrinsics/compute-bindings.js";
+import { COMPUTE_STORAGE_TEXTURE } from "../compiler/intrinsics/compute-texture.js";
+import { COMPUTE_TEXTURE_OPTIONS } from "../compiler/intrinsics/compute-texture-options.js";
+import { COMPUTE_STORAGE_BUFFER } from "../compiler/intrinsics/storage-buffer.js";
 import { SPRITE_ATLAS_FROM_FRAMES } from "../compiler/intrinsics/sprite.js";
 import { BAKED_VIDEO } from "../compiler/executed-video-function.js";
 import {
@@ -474,6 +496,7 @@ import type { PbrTextureSlot } from "../compiler/pbr-texture-slots.js";
 import {
     carriedMaterialFacts,
     helperDataRead,
+    helperNumberRead,
     helperHandleRead,
 } from "../compiler/properties.js";
 import { blendStateOf } from "../compiler/blend-state.js";
@@ -2168,6 +2191,21 @@ function reachOnce(
         reached?.kind === "particle-2d-bridge";
     /** The writes of a local only generation holds (`heldByGeneration`), which erasure drops but for the operation the run still performs. */
     const generationAssigns = new Set<IrExpression>();
+    /**
+     * What every walk of a compute creation's call proves of what it is
+     * passed (each path may pass other literals), which its spelling reads.
+     */
+    const computeShaderSites = new Map<IrExpression, { readonly keys: readonly string[]; readonly programs: ComputeProgram[] }>();
+    const storageBufferSites = new Map<IrExpression, { readonly kinds: Set<"number" | TypedArrayElement>; readonly optionKeys: Set<string> }>();
+    const bindingSetSites = new Map<IrExpression, { readonly shapes: Map<string, ComputeBindingResource>; readonly partial: Set<string>; literals: number }>();
+    const storageTextureSites = new Map<IrExpression, { readonly keys: Set<string>; readonly samplerKeys: Set<string> }>();
+    /**
+     * A compute creation's spelling, recorded at its call's first walk: it
+     * reads what every walk adds to its site, so each path spells the same.
+     */
+    const preparedOnce = (call: IrExpression, spell: PreparedCall): void => {
+        if (!preparedCalls.has(call)) preparedCalls.set(call, spell);
+    };
     /** The video producers the engine stage folded, by name (`createBakedVideo`'s operand). */
     const bakedVideoProducers = new Set<string>();
     /** Whether run order passed `initializeCsg2Async`. */
@@ -4861,6 +4899,396 @@ function reachOnce(
                 if (!state || typeof known !== "number")
                     return refuse(call.node, "setBakedVideoReadyState takes the readyState generation measured.");
                 prepared.set(state, String(known));
+                return undefined;
+            }
+            // Its program from the WGSL and entry point generation knows of
+            // each options literal it may be passed (`possibleObjectFields`),
+            // recorded as the entry compiler's (`COMPUTE_SHADER.program`);
+            // the artifact the run's WGSL selects among them, its other
+            // options read at run time.
+            case "createComputeShader": {
+                if (!facts.realm)
+                    return refuse(call.node, COMPUTE_SHADER.realmRefusal);
+                const options = argument(call, 1);
+                const literals = options && possibleObjectFields(options);
+                if (!options || !literals)
+                    return refuse(
+                        call.node,
+                        "createComputeShader's options are object literals here.",
+                    );
+                // Each walk of the call adds the programs its path passes.
+                const site = computeShaderSites.get(call) ?? {
+                    keys: [...literals[0]!.keys()],
+                    programs: [],
+                };
+                computeShaderSites.set(call, site);
+                const { keys, programs } = site;
+                for (const fields of literals) {
+                    if (
+                        fields.size !== keys.length ||
+                        keys.some((key) => !fields.has(key))
+                    )
+                        return refuse(
+                            options.node,
+                            "createComputeShader's options name the same fields at every call here.",
+                        );
+                    for (const key of keys)
+                        if (
+                            key !== "bindings" &&
+                            !COMPUTE_SHADER.stringMembers.has(key)
+                        )
+                            return refuse(
+                                options.node,
+                                COMPUTE_SHADER.unrepresented(key),
+                            );
+                    const source = fields.get("computeSource");
+                    const entry = fields.get("entryPoint");
+                    const knownSource = source && generationValue(source);
+                    const knownEntry = entry
+                        ? generationValue(entry)
+                        : COMPUTE_SHADER.defaultEntryPoint();
+                    if (
+                        typeof knownSource !== "string" ||
+                        typeof knownEntry !== "string"
+                    )
+                        return refuse(options.node, COMPUTE_SHADER.knownRefusal);
+                    const program = COMPUTE_SHADER.program(
+                        knownSource,
+                        knownEntry,
+                    );
+                    COMPUTE_SHADER.record(sceneManifest, program);
+                    if (!programs.some((each) => each.name === program.name))
+                        programs.push(program);
+                }
+                // The run's WGSL selects among the programs every path
+                // records. Their set is exactly what the call may be passed:
+                // every walk reaching the call adds its path's literals, and
+                // a walk knowing no literal refuses above; so the last one is
+                // the selection's exhaustive else.
+                const artifact = (): string =>
+                    `[&]() -> std::string { const std::string compute_entry = compute_options.entry_point.value_or(${stringLiteral(COMPUTE_SHADER.defaultEntryPoint())}); static_cast<void>(compute_entry); ${programs
+                        .slice(0, -1)
+                        .map(
+                            (program) =>
+                                `if (compute_options.source == ${stringLiteral(program.source)} && compute_entry == ${stringLiteral(program.entryPoint)}) return ${COMPUTE_SHADER.artifactCpp(program)}; `,
+                        )
+                        .join("")}return ${COMPUTE_SHADER.artifactCpp(programs.at(-1)!)}; }()`;
+                preparedOnce(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const writes = keys.map((key) => {
+                        const value =
+                            at(1).field?.(key) ??
+                            at(1).fail(`its ${key} is not spelled.`);
+                        const member = COMPUTE_SHADER.stringMembers.get(key);
+                        return member
+                            ? `compute_options.${member} = ${spelledText(value, key)}; `
+                            : `compute_options.bindings = bbl::ir::engine_handles<bbl::ComputeBindingDeclPtr>(${value.boxed?.() ?? value.fail("its bindings are an array value here.")}, "a compute binding declaration"); `;
+                    });
+                    return `[&]() { bbl::ComputeShaderOptions compute_options; ${writes.join("")}auto compute_shader = ${COMPUTE_SHADER.createCpp(`bbl::pal::owned_engine(${at(0).cpp})`, "compute_options")}; compute_shader->artifact = ${artifact()}; return compute_shader; }()`;
+                });
+                return undefined;
+            }
+            case "createComputeTask":
+                if (!facts.realm)
+                    return refuse(call.node, COMPUTE_TASK.realmRefusal);
+                return undefined;
+            // A realm engine's buffer: its source each kind its possible
+            // values' types prove (a byte length, or a typed array of a
+            // class the pin takes), selected at run time among those alone;
+            // its options records of the pin's names whose types prove
+            // each one's form (`COMPUTE_STORAGE_BUFFER`), read at run time.
+            case "createStorageBuffer": {
+                if (!facts.realm)
+                    return refuse(call.node, COMPUTE_STORAGE_BUFFER.realmRefusal);
+                const source = argument(call, 1);
+                const sources = source && possibleExpressions(source);
+                // Each walk of the call adds the kinds its path passes.
+                const site = storageBufferSites.get(call) ?? {
+                    kinds: new Set<"number" | TypedArrayElement>(),
+                    optionKeys: new Set<string>(),
+                };
+                storageBufferSites.set(call, site);
+                const { kinds, optionKeys } = site;
+                // Each member of each possible value's type a kind.
+                for (const each of sources ?? [])
+                    for (const member of unionMembers(each.type)) {
+                        const element = typedArrayElementNamed(
+                            member.symbol?.getName(),
+                        );
+                        if (holdsOnly(member, ["number"])) kinds.add("number");
+                        else if (element) kinds.add(element);
+                        else
+                            return refuse(
+                                each.node,
+                                "createStorageBuffer's source is a byte length or a Float32Array, Uint32Array or Uint16Array here.",
+                            );
+                    }
+                if (!source || kinds.size === 0)
+                    return refuse(call.node, "createStorageBuffer takes its source.");
+                const options = argument(call, 2);
+                const literals = options && possibleObjectFields(options);
+                if (!literals)
+                    return refuse(
+                        call.node,
+                        "createStorageBuffer takes options records generation knows here.",
+                    );
+                for (const fields of literals)
+                    for (const [key, value] of fields) {
+                        if (!COMPUTE_STORAGE_BUFFER.optionNames.includes(key))
+                            return refuse(
+                                value.node,
+                                COMPUTE_STORAGE_BUFFER.optionRefusal(key),
+                            );
+                        if (!holdsOnly(value.type, [key === "label" ? "string" : "boolean"]))
+                            return refuse(
+                                value.node,
+                                `createStorageBuffer's ${key} is a ${key === "label" ? "string" : "boolean"} here.`,
+                            );
+                        optionKeys.add(key);
+                    }
+                const sourceCpp = (value: string): string => {
+                    const typed = [...kinds].filter(
+                        (kind): kind is TypedArrayElement => kind !== "number",
+                    );
+                    const array = typed.length
+                        ? `bbl::storage_buffer_source(bbl::ir::typed_array_of<${typed.map((kind) => TYPED_ARRAY_ELEMENTS[kind].cpp).join(", ")}>(${value}, "createStorageBuffer's source"))`
+                        : undefined;
+                    const number = `bbl::storage_buffer_source(bbl::ir::to_number(${value}))`;
+                    // The kinds the types prove alone: a number, else the typed arrays.
+                    return !array
+                        ? number
+                        : kinds.has("number")
+                          ? `(${value}.is<double>() ? ${number} : ${array})`
+                          : array;
+                };
+                const optionsCpp = (value: string): string =>
+                    `[&](const bbl::ir::Value& compute_record) { bbl::StorageBufferOptions compute_options; ${[
+                        ...optionKeys,
+                    ]
+                        .map(
+                            (key) =>
+                                `{ bbl::ir::PropertyCache compute_cache; const bbl::ir::Value compute_value = bbl::ir::get(compute_record, ${stringLiteral(key)}, compute_cache); if (!compute_value.is<bbl::ir::Undefined>()) compute_options.${key} = ${key === "label" ? "bbl::ir::to_string(compute_value)" : "bbl::ir::truthy(compute_value)"}; } `,
+                        )
+                        .join("")}return compute_options; }(${value})`;
+                preparedOnce(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const boxed = (index: number) =>
+                        at(index).boxed?.() ??
+                        at(index).fail("it is not held as a value here.");
+                    return COMPUTE_STORAGE_BUFFER.createCpp(
+                        `bbl::pal::owned_engine(${at(0).cpp})`,
+                        `[&](const bbl::ir::Value& compute_source) { return ${sourceCpp("compute_source")}; }(${boxed(1)})`,
+                        optionsCpp(boxed(2)),
+                    );
+                });
+                return undefined;
+            }
+            // Its resources records whose every field's type proves the
+            // resource it is (`computeBindingResource`), the same at every
+            // literal it may be passed; each read at run time as that one.
+            case "createComputeBindingSet": {
+                const resources = argument(call, 1);
+                const literals = resources && possibleObjectFields(resources);
+                if (!resources || !literals)
+                    return refuse(
+                        call.node,
+                        "createComputeBindingSet's resources are object literals here.",
+                    );
+                // Each walk of the call adds the literals its path passes; a
+                // binding some literal does not name is read where the run's
+                // record has it.
+                const site = bindingSetSites.get(call) ?? {
+                    shapes: new Map<string, ComputeBindingResource>(),
+                    partial: new Set<string>(),
+                    literals: 0,
+                };
+                bindingSetSites.set(call, site);
+                const { shapes, partial } = site;
+                for (const fields of literals) {
+                    for (const key of shapes.keys())
+                        if (!fields.has(key)) partial.add(key);
+                    for (const key of fields.keys())
+                        if (site.literals > 0 && !shapes.has(key)) partial.add(key);
+                    site.literals++;
+                    for (const [key, value] of fields) {
+                        const shape = computeBindingResource(value);
+                        if (!shape)
+                            return refuse(
+                                value.node,
+                                COMPUTE_BINDING_SET.resourceRefusal(key),
+                            );
+                        const known = shapes.get(key);
+                        if (known && JSON.stringify(known) !== JSON.stringify(shape))
+                            return refuse(
+                                value.node,
+                                `createComputeBindingSet's ${key} is the same resource at every call here.`,
+                            );
+                        shapes.set(key, shape);
+                    }
+                }
+                preparedOnce(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const record =
+                        at(1).boxed?.() ??
+                        at(1).fail("its resources are not held as a value here.");
+                    const assignments = [...shapes].map(([key, shape]) => {
+                        const assign = `{ bbl::ir::PropertyCache compute_cache; const bbl::ir::Value compute_value = bbl::ir::get(compute_record, ${stringLiteral(key)}, compute_cache); ${COMPUTE_BINDING_SET.slotCpp("compute_resources", key)} = ${computeBindingResourceCpp(shape, "compute_value")}; } `;
+                        return partial.has(key)
+                            ? `if (bbl::ir::has_own(compute_record, ${stringLiteral(key)})) ${assign}`
+                            : assign;
+                    });
+                    return COMPUTE_BINDING_SET.createCpp(
+                        at(0).cpp,
+                        `[&](const bbl::ir::Value& compute_record) { bbl::ComputeBindingResources compute_resources; ${assignments.join("")}return compute_resources; }(${record})`,
+                    );
+                });
+                return undefined;
+            }
+            // Its options records generation knows the names of (each
+            // literal it may be passed, `possibleObjectFields`), as the
+            // entry compiler's retained options (`COMPUTE_TEXTURE_OPTIONS`):
+            // each field read at run time, an undefined one left absent; an
+            // access a string generation knows.
+            case "createComputeStorageTexture": {
+                if (!facts.realm)
+                    return refuse(call.node, COMPUTE_STORAGE_TEXTURE.realmRefusal);
+                const options = argument(call, 1);
+                const literals = options && possibleObjectFields(options);
+                if (!options || !literals)
+                    return refuse(
+                        call.node,
+                        "createComputeStorageTexture's options are object literals here.",
+                    );
+                const table = COMPUTE_TEXTURE_OPTIONS;
+                // Each walk of the call adds the fields its path passes.
+                const site = storageTextureSites.get(call) ?? {
+                    keys: new Set<string>(),
+                    samplerKeys: new Set<string>(),
+                };
+                storageTextureSites.set(call, site);
+                const { keys, samplerKeys } = site;
+                for (const fields of literals) {
+                    for (const key of table.required)
+                        if (!fields.has(key))
+                            return refuse(options.node, table.requiredRefusal(key));
+                    for (const [key, value] of fields) {
+                        keys.add(key);
+                        if (key === "sampler") {
+                            const sampler = objectFields(value);
+                            if (!sampler)
+                                return refuse(
+                                    value.node,
+                                    "A compute texture's sampler is an object literal here.",
+                                );
+                            for (const [mode, setting] of sampler) {
+                                if (
+                                    !table.samplerModes.has(mode) &&
+                                    mode !== "maxAnisotropy"
+                                )
+                                    return refuse(value.node, table.samplerRefusal(mode));
+                                if (!holdsOnly(setting.type, [mode === "maxAnisotropy" ? "number" : "string"]))
+                                    return refuse(setting.node, `A compute sampler's ${mode} is a ${mode === "maxAnisotropy" ? "number" : "string"} here.`);
+                                samplerKeys.add(mode);
+                            }
+                        } else if (key === "access") {
+                            if (typeof generationValue(value) !== "string")
+                                return refuse(
+                                    value.node,
+                                    "A compute texture's access is a string generation knows here.",
+                                );
+                        } else {
+                            const form = table.numbers.has(key)
+                                ? "number"
+                                : table.flags.has(key)
+                                  ? "boolean"
+                                  : table.strings.has(key)
+                                    ? "string"
+                                    : undefined;
+                            if (!form)
+                                return refuse(options.node, table.optionRefusal(key));
+                            if (!holdsOnly(value.type, [form]))
+                                return refuse(value.node, `A compute texture's ${key} is a ${form} here.`);
+                        }
+                    }
+                }
+                // A field of `source` read into `value` (named for its depth), its assignment where it is not undefined.
+                const read = (
+                    source: string,
+                    key: string,
+                    assign: (value: string) => string,
+                    value = "compute_value",
+                ) =>
+                    `{ bbl::ir::PropertyCache ${value}_cache; const bbl::ir::Value ${value} = bbl::ir::get(${source}, ${stringLiteral(key)}, ${value}_cache); if (!${value}.is<bbl::ir::Undefined>()) { ${assign(value)} } } `;
+                const assignments = (): string[] => [...keys].map((key) => {
+                    const number = table.numbers.get(key);
+                    const flag = table.flags.get(key);
+                    const text = table.strings.get(key);
+                    const source = "compute_record";
+                    const options = "compute_options";
+                    if (number)
+                        return read(source, key, (value) => `${options}.${number} = bbl::ir::to_number(${value});`);
+                    if (flag)
+                        return read(source, key, (value) => `${options}.${flag} = bbl::ir::truthy(${value});`);
+                    if (text)
+                        return read(source, key, (value) => `${options}.${text} = bbl::ir::to_string(${value});`);
+                    if (key === "access")
+                        return read(
+                            source,
+                            key,
+                            (value) =>
+                                `${table.accessCpp(options, `bbl::ir::to_string(${value})`)} ${table.accessSuppliedCpp(options)}`,
+                        );
+                    return read(source, key, (sampler) =>
+                        [...samplerKeys]
+                            .map((mode) => {
+                                const member = table.samplerModes.get(mode);
+                                return read(
+                                    sampler,
+                                    mode,
+                                    (value) =>
+                                        member
+                                            ? table.samplerModeCpp(options, member, `bbl::ir::to_string(${value})`)
+                                            : table.anisotropyCpp(options, `bbl::ir::to_number(${value})`),
+                                    "compute_sampler_value",
+                                );
+                            })
+                            .join(""),
+                    );
+                });
+                preparedOnce(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const source =
+                        at(1).boxed?.() ?? at(1).fail("its options are a value here.");
+                    const spelled = `[&](const bbl::ir::Value& compute_record) { bbl::ComputeStorageTextureOptions compute_options; ${assignments().join("")}return compute_options; }(${source})`;
+                    return `bbl::ir::promise_engine(${COMPUTE_STORAGE_TEXTURE.createCpp(`bbl::pal::owned_engine(${at(0).cpp})`, spelled)})`;
+                });
+                return undefined;
+            }
+            // Its fields' names and types generation knows, laid out as the
+            // entry compiler's (`computeUniformLayoutCpp`).
+            case "createComputeUniformLayout": {
+                const list = argument(call, 0);
+                const known = list && generationValue(list);
+                const fields =
+                    known !== undefined &&
+                    known !== UNKNOWN_AT_GENERATION &&
+                    isKnownList(known)
+                        ? known.map((field) =>
+                              isKnownRecord(field) &&
+                              typeof field.name === "string" &&
+                              typeof field.type === "string"
+                                  ? { name: field.name, type: field.type }
+                                  : undefined,
+                          )
+                        : undefined;
+                if (!list || !fields || fields.some((field) => !field))
+                    return refuse(call.node, COMPUTE_UNIFORM_FIELDS_REFUSAL);
+                prepared.set(
+                    list,
+                    computeUniformLayoutCpp(
+                        fields.filter((field) => field !== undefined),
+                    ),
+                );
                 return undefined;
             }
             // Its target by the object's pinned type: a billboard system, a
@@ -10434,7 +10862,8 @@ function reachOnce(
             const helper =
                 owner &&
                 (helperHandleRead(owner, value.name, "", "") ??
-                    helperDataRead(owner, value.name, "", ""));
+                    helperDataRead(owner, value.name, "", "") ??
+                    helperNumberRead(owner, value.name, "", ""));
             if (helper?.feature) reachFeature(helper.feature, value.node);
             if (owner === "scene-node" && value.name === "name")
                 storeSpellings.set(value, { kind: "scene-node-name" });
@@ -17047,6 +17476,74 @@ const REALM_FEATURES: readonly Feature[] = [
     "platform:window",
     "ui:rml",
 ];
+
+/**
+ * A compute binding set's resource as its type proves it: an engine object
+ * of a kind `COMPUTE_BINDING_SET` takes, or a record of a buffer and an
+ * offset and size, each one's type proving it.
+ */
+type ComputeBindingResource =
+    | { readonly kind: "handle"; readonly handle: HandleKind }
+    | {
+          readonly kind: "range";
+          readonly buffer: HandleKind;
+          readonly numbers: readonly string[];
+      };
+
+/** The resource a binding set's field is (`ComputeBindingResource`); undefined where its type proves none. */
+function computeBindingResource(
+    value: IrExpression,
+): ComputeBindingResource | undefined {
+    const handle = (type: ts.Type): HandleKind | undefined => {
+        const kind = holdsOnly(type, ["object"]) ? pinnedHandleKind(type) : undefined;
+        return kind &&
+            (COMPUTE_BINDING_SET.bufferKinds.includes(kind) ||
+                COMPUTE_BINDING_SET.resourceKinds.includes(kind))
+            ? kind
+            : undefined;
+    };
+    const own = handle(value.type);
+    if (own) return { kind: "handle", handle: own };
+    const fields = objectFields(value);
+    const buffer = fields?.get("buffer");
+    const bufferKind = buffer && handle(buffer.type);
+    if (
+        !fields ||
+        !bufferKind ||
+        !COMPUTE_BINDING_SET.bufferKinds.includes(bufferKind)
+    )
+        return undefined;
+    const numbers = [...fields.keys()].filter((key) => key !== "buffer");
+    return numbers.every(
+        (key) =>
+            COMPUTE_BINDING_SET.rangeFields.includes(key) &&
+            holdsOnly(fields.get(key)!.type, ["number"]),
+    )
+        ? { kind: "range", buffer: bufferKind, numbers }
+        : undefined;
+}
+
+/** A proven binding resource read from `value` (`computeBindingResource`), as its native binding input. */
+function computeBindingResourceCpp(
+    shape: ComputeBindingResource,
+    value: string,
+): string {
+    const unboxed = (kind: HandleKind, held: string) =>
+        `bbl::ir::unbox_engine<${handleCppType(kind)}>(${held}, ${stringLiteral(`a ${kind}`)})`;
+    if (shape.kind === "handle")
+        return COMPUTE_BINDING_SET.bufferKinds.includes(shape.handle)
+            ? COMPUTE_BINDING_SET.wholeBufferCpp(unboxed(shape.handle, value))
+            : unboxed(shape.handle, value);
+    const read = (key: string) =>
+        `[&]() { bbl::ir::PropertyCache cache; return bbl::ir::get(${value}, ${stringLiteral(key)}, cache); }()`;
+    return `bbl::ComputeBufferRange{${COMPUTE_BINDING_SET.bufferReferenceCpp(unboxed(shape.buffer, read("buffer")))}, ${["offset", "size"]
+        .map((key) =>
+            shape.numbers.includes(key)
+                ? `std::optional<double>(bbl::ir::to_number(${read(key)}))`
+                : "std::optional<double>()",
+        )
+        .join(", ")}}`;
+}
 
 /** Whether a value generation knows is a list (`Array.isArray` types it `any[]`). */
 function isKnownList(

@@ -33,6 +33,22 @@ export function isGpuBufferSourceType(type: DataType | undefined): boolean {
     );
 }
 
+/**
+ * A realm engine's GPU storage buffer (`createStorageBuffer` with options),
+ * which the entry compiler and the IR share: its features, its options
+ * (a label and flags), its spelling and refusals.
+ */
+export const COMPUTE_STORAGE_BUFFER = {
+    features: ["material:shader-storage", "compute:storage-buffer"] as const,
+    /** Its options: `label` a string, each other a flag. */
+    optionNames: ["label", "writable", "vertex", "index", "indirect"] as readonly string[],
+    optionRefusal: (name: string) => `Unrepresented storage option: ${name}.`,
+    realmRefusal: "GPU storage allocations require a realm-owned engine.",
+    /** `source` a `bbl::StorageBufferSource`, `options` a `bbl::StorageBufferOptions`. */
+    createCpp: (engine: string, source: string, options: string) =>
+        `bbl::create_gpu_storage_buffer(${engine}, ${source}, ${options})`,
+};
+
 export function compileCreateStorageBuffer(
     context: StorageBufferIntrinsicContext,
     call: ts.CallExpression,
@@ -62,7 +78,7 @@ export function compileCreateStorageBuffer(
         options?.dataType?.kind === "struct" ||
         options?.dataType?.kind === "optional" ||
         options?.dataType?.kind === "union";
-    context.reachFeature("material:shader-storage", call);
+    context.reachFeature(COMPUTE_STORAGE_BUFFER.features[0], call);
     if (!numeric && isTypedArrayType(data.dataType) && !record) {
         if (
             options &&
@@ -86,12 +102,9 @@ export function compileCreateStorageBuffer(
             engineCpp,
         };
     }
-    context.reachFeature("compute:storage-buffer", call);
+    context.reachFeature(COMPUTE_STORAGE_BUFFER.features[1], call);
     if (!engine.ownedEngineCpp)
-        return context.fail(
-            call,
-            "GPU storage allocations require a realm-owned engine.",
-        );
+        return context.fail(call, COMPUTE_STORAGE_BUFFER.realmRefusal);
     const target = context.allocateTemporaryCppName("storage_options");
     context.emit(`bbl::StorageBufferOptions ${target};`);
     const writeOptions = (value: Value): void => {
@@ -150,14 +163,10 @@ export function compileCreateStorageBuffer(
                 member.value?.kind === "void"
             )
                 continue;
-            if (
-                !["label", "writable", "vertex", "index", "indirect"].includes(
-                    member.name,
-                )
-            )
+            if (!COMPUTE_STORAGE_BUFFER.optionNames.includes(member.name))
                 context.fail(
                     optionsExpression!,
-                    `Unrepresented storage option: ${member.name}.`,
+                    COMPUTE_STORAGE_BUFFER.optionRefusal(member.name),
                 );
             emitPresentOption(context, member, (field) =>
                 emitScalarOption(
@@ -173,7 +182,7 @@ export function compileCreateStorageBuffer(
     if (options) writeOptions(options);
     return {
         kind: "storage-buffer",
-        cpp: `bbl::create_gpu_storage_buffer(${engine.ownedEngineCpp}, bbl::storage_buffer_source(${source.cpp}), std::move(${target}))`,
+        cpp: COMPUTE_STORAGE_BUFFER.createCpp(engine.ownedEngineCpp, `bbl::storage_buffer_source(${source.cpp})`, `std::move(${target})`),
         engineCpp: engine.cpp,
     };
 }

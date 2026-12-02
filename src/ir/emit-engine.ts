@@ -32,6 +32,7 @@ import {
     isBarrierProperty,
     fieldPrimitive,
     accessNumberRead,
+    helperNumberRead,
     handleCollectionLocation,
     spriteRendererLayersCpp,
     fieldValueKind,
@@ -1097,6 +1098,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 object.handle &&
                 accessNumberRead(object.handle, name, object.cpp);
             if (accessed) return { cpp: accessed, primitive: "number" };
+            // A helper's number (a uniform layout's `byteLength`).
+            const number =
+                object.handle &&
+                helperNumberRead(object.handle, name, object.cpp, options.engine);
+            if (number) return { cpp: number.cpp, primitive: "number" };
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);

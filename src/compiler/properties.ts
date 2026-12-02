@@ -629,6 +629,26 @@ export function helperDataRead(
 }
 
 /**
+ * A helper rule's read of an engine object `owner.property` producing a
+ * number (`layout.byteLength`): its native call, as `helperHandleRead`'s,
+ * and the feature the read reaches.
+ */
+export function helperNumberRead(
+    owner: string,
+    property: string,
+    ownerCpp: string,
+    engineCpp: string,
+): { readonly cpp: string; readonly feature?: Feature } | undefined {
+    const rule = helperRule(owner, property);
+    return rule?.helper !== undefined && rule.value === "number"
+        ? {
+              cpp: helperCallCpp(rule, rule.helper, ownerCpp, engineCpp),
+              ...(rule.feature ? { feature: rule.feature } : {}),
+          }
+        : undefined;
+}
+
+/**
  * A retag rule's read of an engine object `owner.property` that may find
  * nothing (a pick's `pickedMesh`): the kind it retags the owner as, and
  * the test that the owner held as `ownerCpp` holds one (`optionalFound`);

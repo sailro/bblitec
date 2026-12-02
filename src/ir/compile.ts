@@ -693,6 +693,11 @@ function engineProgram(
                 )
                     ? ["#include <bblite/ir_node_particles.hpp>"]
                     : []),
+                // A compute storage texture's promise of its handle
+                // (`bbl::ir::promise_engine`).
+                ...(callsEngineOperation(lowered.ir, "createComputeStorageTexture")
+                    ? ["#include <bblite/ir_compute.hpp>"]
+                    : []),
                 // The frame-graph contexts the engine holds
                 // (`bbl::ir::held_frame_graph_context`).
                 ...(callsEngineOperation(lowered.ir, "createFrameGraphContext")

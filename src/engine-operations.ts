@@ -80,6 +80,17 @@ import {
 import { recordAt } from "./compiler/record-access.js";
 import { SSAO_CALLS } from "./compiler/intrinsics/ssao-options.js";
 import { EXTERNAL_TEXTURE } from "./compiler/intrinsics/external-texture.js";
+import { COMPUTE_UNIFORM_ARENA } from "./compiler/intrinsics/compute-uniform-arena.js";
+import { COMPUTE_BINDING_DECL } from "./compiler/intrinsics/compute-binding-decl.js";
+import { COMPUTE_BINDING_SET } from "./compiler/intrinsics/compute-bindings.js";
+import { COMPUTE_DISPATCH } from "./compiler/intrinsics/compute-dispatch.js";
+import { COMPUTE_SHADER } from "./compiler/intrinsics/compute-shader.js";
+import { COMPUTE_TASK } from "./compiler/intrinsics/compute-task.js";
+import { COMPUTE_ONE_SHOT } from "./compiler/intrinsics/compute-one-shot.js";
+import { COMPUTE_STORAGE_TEXTURE } from "./compiler/intrinsics/compute-texture.js";
+import { COMPUTE_STORAGE_BUFFER } from "./compiler/intrinsics/storage-buffer.js";
+import { computeBindingFactories } from "./lowering/compute-binding-decl-lowerer.js";
+import { COMPUTE_UNIFORM_WRITER } from "./compiler/intrinsics/compute-uniform-writer.js";
 import {
     clearBillboardSpritesCpp,
     SPRITE_ATLAS_FROM_FRAMES,
@@ -143,6 +154,15 @@ export const TYPED_ARRAY_ELEMENTS = {
     u16: { pinned: "Uint16Array", cpp: "std::uint16_t" },
 } as const;
 export type TypedArrayElement = keyof typeof TYPED_ARRAY_ELEMENTS;
+
+/** The element of the typed-array class `name` names (`Float32Array`), where an engine operation takes it. */
+export function typedArrayElementNamed(
+    name: string | undefined,
+): TypedArrayElement | undefined {
+    for (const element of ["f32", "u32", "u16"] as const)
+        if (TYPED_ARRAY_ELEMENTS[element].pinned === name) return element;
+    return undefined;
+}
 
 /**
  * One field of an options bag as emission spells it at run time: its C++,
@@ -2577,6 +2597,123 @@ function sprite2DHandleCpp(
     return `[&](const bbl::ir::Value& handle) { bbl::ir::PropertyCache layer_cache, id_cache; const auto layer = bbl::ir::unbox_engine<bbl::Sprite2DLayerHandle>(bbl::ir::get(handle, "layer", layer_cache), "a sprite layer"); const auto id = static_cast<std::uint32_t>(bbl::ir::to_number(bbl::ir::get(handle, "id", id_cache))); return ${body("layer", "id")}; }(${handle})`;
 }
 
+/** A compute resource's options, `{ label }`: its label as the native optional string. */
+const COMPUTE_LABEL_OPTIONS: EngineArgument = {
+    kind: "bag",
+    spell: (options) => {
+        for (const name of options.names ??
+            options.fail("its options are an object literal here."))
+            if (name !== "label") options.fail("its options are a label.");
+        const label = options.field?.("label");
+        return label
+            ? `std::optional<std::string>(${spelledText(label, "Its label")})`
+            : "std::optional<std::string>()";
+    },
+};
+
+/**
+ * A compute binding declaration's options (`COMPUTE_BINDING_DECL`), an
+ * object literal whose fields the run gives, as the native
+ * `ComputeBindingOptions`; a field that may be undefined refuses.
+ */
+function computeBindingOptionsCpp(options: SpelledField): string {
+    const names =
+        options.names ?? options.fail("its options are an object literal here.");
+    for (const key of COMPUTE_BINDING_DECL.required)
+        if (!names.includes(key))
+            options.fail(COMPUTE_BINDING_DECL.requiredRefusal(key));
+    const writes = names.map((name) => {
+        const option =
+            COMPUTE_BINDING_DECL.option(name) ??
+            options.fail(COMPUTE_BINDING_DECL.unrepresented(name));
+        const field =
+            options.field?.(name) ?? options.fail(`its ${name} is not spelled.`);
+        if (field.orAbsent)
+            field.fail(`its ${name} may be undefined; it is present here.`);
+        const value =
+            option.form === "number"
+                ? spelledNumber(field, name)
+                : option.form === "boolean"
+                  ? spelledBoolean(field, name)
+                  : spelledText(field, name);
+        return `options.${option.cpp} = ${value}; `;
+    });
+    return `[&]() { bbl::ComputeBindingOptions options; ${writes.join("")}return options; }()`;
+}
+
+/**
+ * A compute dispatch's options (`COMPUTE_DISPATCH`), an object literal of a
+ * size literal and `enabled`, as the native `ComputeDispatchOptions`.
+ */
+function computeDispatchOptionsCpp(options: SpelledField): string {
+    const literal = (field: SpelledField): readonly string[] =>
+        field.names ?? field.fail("it is an object literal here.");
+    const present = (field: SpelledField | undefined, refusal: string): SpelledField => {
+        if (!field || field.orAbsent) return options.fail(refusal);
+        return field;
+    };
+    const size = present(options.field?.("size"), COMPUTE_DISPATCH.optionsRefusal);
+    const dimensions = literal(size);
+    if (!dimensions.includes("x")) size.fail(COMPUTE_DISPATCH.sizeRefusal);
+    const writes = dimensions.map((name) => {
+        if (!COMPUTE_DISPATCH.dimensions.includes(name))
+            size.fail(COMPUTE_DISPATCH.dimensionRefusal(name));
+        const value = present(size.field?.(name), COMPUTE_DISPATCH.sizeRefusal);
+        return `options.size.${name} = ${spelledNumber(value, name)}; `;
+    });
+    for (const name of literal(options)) {
+        if (name === "size") continue;
+        if (name !== "enabled") options.fail(COMPUTE_DISPATCH.optionRefusal(name));
+        const value = present(options.field?.(name), COMPUTE_DISPATCH.optionRefusal(name));
+        writes.push(`options.enabled = ${spelledBoolean(value, name)}; `);
+    }
+    return `[&]() { bbl::ComputeDispatchOptions options; ${writes.join("")}return options; }()`;
+}
+
+/** A task's dispatch added or removed (`COMPUTE_TASK.membershipCpp`). */
+function computeTaskMembership(add: boolean): EngineOperation {
+    return {
+        features: [COMPUTE_TASK.executionFeature],
+        parameters: [handle("compute-task"), handle("compute-dispatch")],
+        required: 2,
+        spell: (_engine, [task, dispatch]) =>
+            COMPUTE_TASK.membershipCpp(add, task ?? "", dispatch ?? ""),
+        synchronous: true,
+    };
+}
+
+/** A compute binding declaration's factory (`computeTextureBinding`): its name and its options. */
+function computeBindingDeclaration(factory: string): EngineOperation {
+    return {
+        features: [COMPUTE_BINDING_DECL.feature],
+        parameters: [
+            { kind: "bag", spell: (label) => spelledText(label, "A compute binding's name") },
+            { kind: "bag", spell: computeBindingOptionsCpp },
+        ],
+        required: 2,
+        spell: (_engine, [label, options]) =>
+            COMPUTE_BINDING_DECL.callCpp(factory, label ?? "", options ?? ""),
+        result: "compute-binding-decl",
+        synchronous: true,
+    };
+}
+
+/** A uniform writer's scalar setter (`setComputeUniformF32`): its field by name, its value a float. */
+function computeUniformScalarSetter(setter: string): EngineOperation {
+    return {
+        features: COMPUTE_UNIFORM_WRITER.features,
+        parameters: [
+            handle("compute-uniform-writer"),
+            { kind: "bag", spell: (field) => spelledText(field, "A uniform's field name") },
+            { kind: "number", precision: "float" },
+        ],
+        required: 3,
+        spell: (_engine, [writer, field, value]) =>
+            COMPUTE_UNIFORM_WRITER.setCpp(setter, writer ?? "", field ?? "", value ?? ""),
+        synchronous: true,
+    };
+}
+
 /** A `Sprite2DHandle` argument: its record, as a value. */
 const SPRITE_2D_HANDLE: EngineArgument = {
     kind: "bag",
@@ -3398,6 +3535,11 @@ export function runtimeUniformValueCpp(
 /** A spelled operand as a double, however the operand holds it; refuses another. */
 export function spelledNumber(field: SpelledField, what: string): string {
     return field.number?.() ?? field.fail(`${what} is a number here.`);
+}
+
+/** A spelled operand as a `std::string`, however the operand holds it; refuses another. */
+export function spelledText(field: SpelledField, what: string): string {
+    return field.text?.() ?? field.fail(`${what} is a string here.`);
 }
 
 /** A spelled operand as a bool, however the operand holds it; refuses another. */
@@ -9731,6 +9873,282 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [video, readyState]) =>
             BAKED_VIDEO.readyStateCpp(video ?? "", readyState ?? ""),
+        synchronous: true,
+    },
+    /** Its fields generation knows, laid out as the pin does (`computeUniformLayoutCpp`), prepared. */
+    createComputeUniformLayout: {
+        features: ["compute:uniform-layout"],
+        parameters: [{ kind: "prepared", anywhere: true }],
+        required: 1,
+        spell: (_engine, [layout]) => layout ?? "",
+        result: "compute-uniform-layout",
+        synchronous: true,
+    },
+    /** Its options a label, as the pin's `{ label }` (`COMPUTE_LABEL_OPTIONS`). */
+    createComputeUniformArena: {
+        features: COMPUTE_UNIFORM_ARENA.features,
+        parameters: [
+            handle("compute-task"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            COMPUTE_LABEL_OPTIONS,
+        ],
+        required: 3,
+        spell: (_engine, [task, length, count, label]) =>
+            COMPUTE_UNIFORM_ARENA.createCpp(
+                task ?? "",
+                length ?? "",
+                count ?? "",
+                label ?? "std::optional<std::string>()",
+            ),
+        result: "compute-uniform-arena",
+        synchronous: true,
+    },
+    getComputeUniformSlotOffset: {
+        features: ["compute:uniform-arena"],
+        parameters: [
+            handle("compute-uniform-arena"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [arena, slot]) =>
+            COMPUTE_UNIFORM_ARENA.slotOffsetCpp(arena ?? "", slot ?? ""),
+        primitive: "number",
+        synchronous: true,
+    },
+    createComputeUniformWriter: {
+        features: COMPUTE_UNIFORM_WRITER.features,
+        parameters: [
+            handle("compute-uniform-arena"),
+            { kind: "number", precision: "double" },
+            handle("compute-uniform-layout"),
+        ],
+        required: 3,
+        spell: (_engine, [arena, slot, layout]) =>
+            COMPUTE_UNIFORM_WRITER.createCpp(arena ?? "", slot ?? "", layout ?? ""),
+        result: "compute-uniform-writer",
+        synchronous: true,
+    },
+    ...Object.fromEntries(
+        Object.keys(computeBindingFactories).flatMap((name) => {
+            const factory = COMPUTE_BINDING_DECL.factory(name);
+            return factory ? [[name, computeBindingDeclaration(factory)]] : [];
+        }),
+    ),
+    /**
+     * Its program the engine reach records from the WGSL and entry point
+     * generation knows (`COMPUTE_SHADER.program`) and prepares the call
+     * for, its other options read at run time.
+     */
+    createComputeShader: {
+        features: COMPUTE_SHADER.features,
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [, shader]) => shader ?? "",
+        result: "compute-shader",
+        synchronous: true,
+    },
+    prepareComputeShader: {
+        features: ["compute:shader"],
+        parameters: [handle("compute-shader")],
+        required: 1,
+        spell: (_engine, [shader]) =>
+            `bbl::ir::promise_void(${COMPUTE_SHADER.prepareCpp(shader ?? "")})`,
+        value: true,
+        synchronous: false,
+    },
+    disposeComputeShader: {
+        features: ["compute:shader"],
+        parameters: [handle("compute-shader")],
+        required: 1,
+        spell: (_engine, [shader]) => COMPUTE_SHADER.disposeCpp(shader ?? ""),
+        synchronous: true,
+    },
+    /** Its resources each one its type proves, read at run time as that one (prepared by the engine reach). */
+    createComputeBindingSet: {
+        features: [COMPUTE_BINDING_SET.feature],
+        parameters: [handle("compute-shader"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [shader, resources]) =>
+            COMPUTE_BINDING_SET.createCpp(shader ?? "", resources ?? ""),
+        result: "compute-binding-set",
+        synchronous: true,
+    },
+    disposeComputeBindingSet: {
+        features: [COMPUTE_BINDING_SET.feature],
+        parameters: [handle("compute-binding-set")],
+        required: 1,
+        spell: (_engine, [bindings]) => COMPUTE_BINDING_SET.disposeCpp(bindings ?? ""),
+        synchronous: true,
+    },
+    createComputeDispatch: {
+        features: COMPUTE_DISPATCH.features,
+        parameters: [
+            handle("compute-shader"),
+            handle("compute-binding-set"),
+            { kind: "bag", spell: computeDispatchOptionsCpp },
+        ],
+        required: 3,
+        spell: (_engine, [shader, bindings, options]) =>
+            COMPUTE_DISPATCH.createCpp(shader ?? "", bindings ?? "", options ?? ""),
+        result: "compute-dispatch",
+        synchronous: true,
+    },
+    setComputeDispatchDynamicOffset: {
+        features: COMPUTE_DISPATCH.features,
+        parameters: [
+            handle("compute-dispatch"),
+            { kind: "bag", spell: (binding) => spelledText(binding, "A dispatch's binding name") },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [dispatch, binding, offset]) =>
+            COMPUTE_DISPATCH.dynamicOffsetCpp(dispatch ?? "", binding ?? "", offset ?? ""),
+        synchronous: true,
+    },
+    /** A realm engine's task (the engine reach refuses another), its label optional. */
+    createComputeTask: {
+        features: [COMPUTE_TASK.feature],
+        parameters: [
+            handle("engine"),
+            { kind: "bag", spell: (label) => spelledText(label, "A compute task's label") },
+        ],
+        required: 1,
+        spell: (_engine, [engine, label]) =>
+            COMPUTE_TASK.createCpp(`bbl::pal::owned_engine(${engine ?? ""})`, label),
+        result: "compute-task",
+        synchronous: true,
+    },
+    /**
+     * A realm engine's texture (the engine reach refuses another), its
+     * options checked and spelled by the reach, a promise of its handle
+     * (`bbl::ir::promise_engine`).
+     */
+    createComputeStorageTexture: {
+        features: [COMPUTE_STORAGE_TEXTURE.feature],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [engine, options]) =>
+            `bbl::ir::promise_engine(${COMPUTE_STORAGE_TEXTURE.createCpp(`bbl::pal::owned_engine(${engine ?? ""})`, options ?? "")})`,
+        value: true,
+        synchronous: false,
+    },
+    disposeComputeStorageTexture: {
+        features: [COMPUTE_STORAGE_TEXTURE.feature],
+        parameters: [handle("compute-storage-texture")],
+        required: 1,
+        spell: (_engine, [texture]) => COMPUTE_STORAGE_TEXTURE.disposeCpp(texture ?? ""),
+        synchronous: true,
+    },
+    /** Its textures an array value, each unboxed as a storage texture. */
+    createComputeStorageTextureMipmapsTask: {
+        features: [COMPUTE_STORAGE_TEXTURE.mipmapsFeature],
+        parameters: [
+            { kind: "bag", spell: (label) => spelledText(label, "A mipmap task's label") },
+            engineHandleList(
+                "createComputeStorageTextureMipmapsTask",
+                "textures",
+                "std::shared_ptr<bbl::ComputeStorageTexture>",
+                "a compute storage texture",
+            ),
+        ],
+        required: 2,
+        spell: (_engine, [label, textures]) =>
+            COMPUTE_STORAGE_TEXTURE.mipmapsTaskCpp(label ?? "", textures ?? ""),
+        result: "compute-task",
+        synchronous: true,
+    },
+    createComputeOneShot: {
+        features: [COMPUTE_ONE_SHOT.feature],
+        parameters: [handle("compute-task")],
+        required: 1,
+        spell: (_engine, [task]) => COMPUTE_ONE_SHOT.createCpp(task ?? ""),
+        result: "compute-one-shot",
+        synchronous: true,
+    },
+    armComputeOneShot: {
+        features: [COMPUTE_ONE_SHOT.feature],
+        parameters: [handle("compute-one-shot")],
+        required: 1,
+        spell: (_engine, [oneShot]) =>
+            `bbl::ir::promise_void(${COMPUTE_ONE_SHOT.armCpp(oneShot ?? "")})`,
+        value: true,
+        synchronous: false,
+    },
+    disposeComputeOneShot: {
+        features: [COMPUTE_ONE_SHOT.feature],
+        parameters: [handle("compute-one-shot")],
+        required: 1,
+        spell: (_engine, [oneShot]) => COMPUTE_ONE_SHOT.disposeCpp(oneShot ?? ""),
+        synchronous: true,
+    },
+    addComputeDispatch: computeTaskMembership(true),
+    removeComputeDispatch: computeTaskMembership(false),
+    prepareComputeTask: {
+        features: [COMPUTE_TASK.executionFeature],
+        parameters: [handle("compute-task")],
+        required: 1,
+        spell: (_engine, [task]) =>
+            `bbl::ir::promise_void(${COMPUTE_TASK.prepareCpp(task ?? "")})`,
+        value: true,
+        synchronous: false,
+    },
+    /** Its tasks an array value, each unboxed as a task. */
+    submitComputeTasks: {
+        features: [COMPUTE_TASK.executionFeature],
+        parameters: [
+            engineHandleList(
+                "submitComputeTasks",
+                "tasks",
+                "std::shared_ptr<bbl::ComputeTask>",
+                "a compute task",
+            ),
+        ],
+        required: 1,
+        spell: (_engine, [tasks]) => COMPUTE_TASK.submitCpp(tasks ?? ""),
+        synchronous: true,
+    },
+    /**
+     * A realm engine's GPU storage buffer: its source and options the kinds
+     * their types prove, read at run time as those (prepared by the engine
+     * reach, which refuses another engine and unproven kinds).
+     */
+    createStorageBuffer: {
+        features: COMPUTE_STORAGE_BUFFER.features,
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 3,
+        spell: (_engine, [engine, source, options]) =>
+            COMPUTE_STORAGE_BUFFER.createCpp(
+                `bbl::pal::owned_engine(${engine ?? ""})`,
+                source ?? "",
+                options ?? "",
+            ),
+        result: "storage-buffer",
+        synchronous: true,
+    },
+    setComputeUniformF32: computeUniformScalarSetter("f32"),
+    setComputeUniformU32: computeUniformScalarSetter("u32"),
+    setComputeUniformI32: computeUniformScalarSetter("i32"),
+    /** Its elements a Float32Array, read as the native numeric view. */
+    setComputeUniformVector: {
+        features: COMPUTE_UNIFORM_WRITER.features,
+        parameters: [
+            handle("compute-uniform-writer"),
+            { kind: "bag", spell: (field) => spelledText(field, "A uniform's field name") },
+            { kind: "typed-array", element: "f32" },
+        ],
+        required: 3,
+        spell: (_engine, [writer, field, elements]) =>
+            COMPUTE_UNIFORM_WRITER.setCpp(
+                "vector",
+                writer ?? "",
+                field ?? "",
+                COMPUTE_UNIFORM_WRITER.numericViewCpp(elements ?? ""),
+            ),
         synchronous: true,
     },
     /** Its descriptor, which generation records, is prepared as its index (`recordEffect`). */
