@@ -68,6 +68,7 @@ import {
 import {
     demandMeshWalk,
     isRecursiveImportedMeshWalk,
+    loaderFlattenedContainerRefusal,
     recursiveMeshFlattenFill,
     sourceMeshFlattenWalk,
 } from "../compiler/handle-collections.js";
@@ -80,6 +81,15 @@ import {
     type ExecutedModuleReferenceContext,
 } from "../compiler/assets.js";
 import { isSupportedFunction, unwrapExpression } from "../compiler/syntax.js";
+import {
+    PHYSICS_DEBUG_EXTRACTION_REFUSAL,
+    physicsViewerColor,
+    physicsViewerCpp,
+    reachPhysicsViewerMaterialProgram,
+    recordPhysicsDebugMesh,
+    showPhysicsBodyCpp,
+    SHOWN_BODY_DISCARDED_REFUSAL,
+} from "../compiler/physics-viewer-material.js";
 import {
     LINEAR_DEPTH_OPTIONS,
     linearDepthPlanes,
@@ -130,6 +140,7 @@ import {
     nodeMaterialCreation,
     type PreparedCall,
     type PreparedSpelling,
+    PHYSICS_CHILD_PLACEMENT_REFUSAL,
     EFFECT_CLEAR_COLOR_DEFAULT,
     isSubtreeNodeKind,
     subtreeVisibleCpp,
@@ -697,6 +708,11 @@ export interface EngineReach {
     readonly pageSurface: boolean;
     /** The functions only prepared arguments reach (`absorbedFunctions`), which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
+    /**
+     * The parameters typed as any scene node every call passes one kind of
+     * node (`sceneNodeKinds`), which emission reads as that node's handle.
+     */
+    readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
     /** The program's adaptations for its ordered features. */
     adaptations(features: readonly Feature[]): CompileAdaptation[];
 }
@@ -957,6 +973,12 @@ type Reached =
           readonly set: number;
           readonly system: number;
       }
+    /** A physics debug viewer: its line material's variant (`reachPhysicsViewerMaterialProgram`) and its scene. */
+    | {
+          readonly kind: "physics-viewer";
+          readonly variant: string;
+          readonly scene: Reached | undefined;
+      }
     /** A glTF container's `animationGroups`, and one of them: the engine's glTF groups, never a property group. */
     | { readonly kind: "gltf-animation-groups" | "gltf-animation-group" }
     /** A glTF container's `entities`, and one of them, by its container's asset and load (`container`). */
@@ -1069,6 +1091,8 @@ export type StoreSpelling =
     | { readonly kind: "scene-node-name" }
     /** A material store a recursive walk makes only on a mesh (`recursiveMeshWalkStore`), on that mesh (`scene_node_mesh`). */
     | { readonly kind: "walked-mesh-material" }
+    /** The `entities` a proven recursive fill loops over (`recursiveMeshFlattenFill`): its list filled from the container's packaged walk (`walk`, `demandMeshWalk`) in the loop's place. */
+    | { readonly kind: "mesh-walk-fill"; readonly walk: number }
     /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
     | { readonly kind: "tracked-layer-field"; readonly field: string }
     /** A `Texture2D`'s UV transform property (`TEXTURE_UV_PROPERTIES`): its record field, and its value when generation settles it (`invertY`). */
@@ -3166,15 +3190,19 @@ function reachOnce(
                 ),
             );
         }
-        // A scene mesh's clone, in run order, a mesh of its own
-        // (`EngineOperation.cloneOf`, the entry compiler's rule).
+        // A scene mesh's clone, or a loaded one's, in run order, a mesh of
+        // its own (`EngineOperation.cloneOf`, the entry compiler's rule).
         const cloned =
             reached.cloneOf === undefined ? undefined : args[reached.cloneOf];
-        if (!atRunTime && cloned?.kind === "mesh")
+        if (
+            !atRunTime &&
+            (cloned?.kind === "mesh" ||
+                (cloned?.kind === "runtime-mesh" && !cloned.whole))
+        )
             return {
                 kind: "mesh",
                 sceneMeshIndex: sceneManifest.recordMeshClone(
-                    cloned.sceneMeshIndex,
+                    cloned.kind === "mesh" ? cloned.sceneMeshIndex : undefined,
                 ),
             };
         if (reached.sceneMesh !== undefined)
@@ -3480,7 +3508,7 @@ function reachOnce(
                         options,
                         babylonLoadOptionsCpp(loadCamera, loadTextures),
                     );
-                return { kind: "asset" };
+                return { kind: "asset", asset };
             }
             case "createSolidTexture2D":
                 return { kind: "texture", storage: "file" };
@@ -4832,12 +4860,25 @@ function reachOnce(
                 const node = argument(call, 1);
                 if (
                     name === "createPhysicsBody" &&
-                    !(node && sceneNodeKind(node))
+                    !(node && sceneNodeKinds(node))
                 )
                     return refuse(
                         node?.node ?? call.node,
                         "createPhysicsBody binds a body to a scene node: a mesh or a transform node.",
                     );
+                return undefined;
+            }
+            // A child shape placed by its node's pose under its parent's:
+            // each a mesh or a transform node.
+            case "addPhysicsShapeChildFromParent": {
+                for (const index of [2, 4]) {
+                    const node = argument(call, index);
+                    if (!(node && sceneNodeKinds(node)))
+                        refuse(
+                            node?.node ?? call.node,
+                            PHYSICS_CHILD_PLACEMENT_REFUSAL,
+                        );
+                }
                 return undefined;
             }
             // An ArcRotate camera's limits, each a number; a limit typed
@@ -6225,6 +6266,72 @@ function reachOnce(
                     },
                 };
             }
+            // The physics debug viewer over its line material's variant,
+            // folded from its colour, as the entry compiler folds it.
+            case "createPhysicsViewer": {
+                if (facts.realm)
+                    refuse(call.node, PHYSICS_DEBUG_EXTRACTION_REFUSAL);
+                const options = argument(call, 2);
+                const known = options && generationValue(options);
+                if (known === UNKNOWN_AT_GENERATION)
+                    refuse(
+                        options?.node ?? call.node,
+                        "Physics viewer options are construction-known here.",
+                    );
+                const variant = reachPhysicsViewerMaterialProgram(
+                    { sceneManifest, fail: refuse },
+                    call.node,
+                    physicsViewerColor(known, (message) =>
+                        refuse(options?.node ?? call.node, message),
+                    ),
+                );
+                preparedCalls.set(call, (_engine, [scene, world]) =>
+                    physicsViewerCpp(
+                        scene?.cpp ??
+                            refuse(call.node, `${name} takes its scene.`),
+                        world?.cpp ??
+                            refuse(call.node, `${name} takes its world.`),
+                        variant.id,
+                    ),
+                );
+                return {
+                    kind: "physics-viewer",
+                    variant: variant.name,
+                    scene: args[0],
+                };
+            }
+            // A body's debug mesh, drawn with the viewer's variant: a mesh
+            // from data the call builds at run time, of a profile of its own.
+            case "showPhysicsBody": {
+                const [viewer] = args;
+                if (!discardedCalls.has(call))
+                    refuse(call.node, SHOWN_BODY_DISCARDED_REFUSAL);
+                if (viewer?.kind !== "physics-viewer")
+                    return refuse(
+                        call.node,
+                        "A physics viewer the engine reach does not know.",
+                    );
+                // One profile per call and variant, on each path it runs.
+                const shown = shownBodyProfiles.get(call);
+                const profile =
+                    shown?.variant === viewer.variant
+                        ? shown.profile
+                        : recordPhysicsDebugMesh(sceneManifest, viewer.variant);
+                shownBodyProfiles.set(call, {
+                    variant: viewer.variant,
+                    profile,
+                });
+                preparedCalls.set(call, (_engine, [shown, body]) =>
+                    showPhysicsBodyCpp(
+                        shown?.cpp ??
+                            refuse(call.node, `${name} takes its viewer.`),
+                        body?.cpp ??
+                            refuse(call.node, `${name} takes its body.`),
+                        profile,
+                    ),
+                );
+                return undefined;
+            }
             // The pin's linear-depth material, folded from its planes.
             case "createLinearDepthMaterial": {
                 const options = argument(call, 0);
@@ -6987,30 +7094,84 @@ function reachOnce(
         Reached,
         { invertY?: boolean; uAng?: number | null }
     >();
+    /** The debug-mesh profile each `showPhysicsBody` call recorded (`recordPhysicsDebugMesh`), for its viewer's variant. */
+    const shownBodyProfiles = new Map<
+        IrExpression,
+        { readonly variant: string; readonly profile: number }
+    >();
     /**
-     * What a parameter read may hold, out of run order: what the reach
-     * knows of the argument each call of its function passes it
-     * (`callSites`, a function the program takes as a value having none),
-     * through the parameters those arguments read, a recursive call's
-     * passing a parameter on to itself adding nothing; none for another
-     * value.
+     * The kinds of scene node `node` holds: its own (`sceneNodeKind`), a
+     * program call's one `return`'s (`soleReturn`), a local's initializer's,
+     * or each one the calls of its function pass a parameter
+     * (`passedKnown`); undefined where one is not known.
      */
-    const passedValues = (
-        value: IrExpression,
+    const sceneNodeKinds = (
+        node: IrExpression | IrLocal,
+        seen: ReadonlySet<IrLocal> = new Set(),
+    ): readonly ("mesh" | "transform-node")[] | undefined => {
+        let local: IrLocal;
+        if ("kind" in node) {
+            const typed = sceneNodeKind(node);
+            if (typed) return [typed];
+            const read = unview(node);
+            if (read.kind === "call") {
+                const fn = programCallee(read);
+                const returned = fn && soleReturn(fn);
+                return returned && sceneNodeKinds(returned, seen);
+            }
+            if (read.kind !== "local") return undefined;
+            local = read.local;
+        } else local = node;
+        if (seen.has(local) || local.reassigned) return undefined;
+        const walked = new Set(seen).add(local);
+        const initializer = localInitializer(local);
+        if (initializer) return sceneNodeKinds(initializer, walked);
+        const passed = passedKnown(local, (argument) =>
+            sceneNodeKinds(argument, walked),
+        );
+        const known = passed.filter(
+            (each): each is readonly ("mesh" | "transform-node")[] =>
+                each !== undefined,
+        );
+        return known.length > 0 && known.length === passed.length
+            ? [...new Set(known.flat())]
+            : undefined;
+    };
+    /** What a parameter read may hold, out of run order, as the reach knows it (`passedKnown`). */
+    const passedValues = (value: IrExpression): (Reached | undefined)[] =>
+        passedKnown(value, runtimeValue);
+    /**
+     * What `know` knows of a parameter read, out of run order: of the
+     * argument each call of its function passes it (`callSites`, a
+     * function the program takes as a value having none, unless only a
+     * local's direct calls call it, `calledDirectly`), through the
+     * parameters those arguments read, a recursive call's passing a
+     * parameter on to itself adding nothing; none for another value.
+     */
+    const passedKnown = <T,>(
+        value: IrExpression | IrLocal,
+        know: (argument: IrExpression) => T | undefined,
         seen = new Set<IrLocal>(),
-    ): (Reached | undefined)[] => {
-        const read = unview(value);
-        if (read.kind !== "local" || read.local.reassigned) return [];
-        const fn = read.local.function;
+    ): (T | undefined)[] => {
+        const read = "kind" in value ? unview(value) : undefined;
+        const local = !("kind" in value)
+            ? value
+            : read?.kind === "local"
+              ? read.local
+              : undefined;
+        if (!local || local.reassigned) return [];
+        const fn = local.function;
         const index = fn.parameters.findIndex(
-            (parameter) => parameter.local === read.local,
+            (parameter) => parameter.local === local,
         );
         const sites =
-            index < 0 || fn.parameters[index]!.rest || referenced.has(fn)
+            index < 0 ||
+            fn.parameters[index]!.rest ||
+            (referenced.has(fn) && !calledDirectly.has(fn))
                 ? undefined
                 : callSites.get(fn);
         if (!sites) return [];
-        seen.add(read.local);
+        seen.add(local);
         return sites.flatMap((call) => {
             const argument =
                 call.kind === "call" &&
@@ -7022,9 +7183,9 @@ function reachOnce(
             if (!argument) return [undefined];
             const each = unview(argument);
             if (each.kind === "local" && seen.has(each.local)) return [];
-            const known = runtimeValue(argument);
+            const known = know(argument);
             if (known) return [known];
-            const nested = passedValues(argument, seen);
+            const nested = passedKnown(argument, know, seen);
             return nested.length > 0 ? nested : [undefined];
         });
     };
@@ -7792,7 +7953,9 @@ function reachOnce(
                 ? { kind: "ssao-temporal", manifest: owner.manifest }
                 : owner?.kind === "mesh" && name === "material"
                   ? meshMaterial(owner.sceneMeshIndex)
-                  : owner?.kind === "asset" && name === "animationGroups"
+                  : owner?.kind === "physics-viewer" && name === "scene"
+                    ? owner.scene
+                    : owner?.kind === "asset" && name === "animationGroups"
                     ? { kind: "gltf-animation-groups" }
                     : owner?.kind === "asset" && name === "entities"
                     ? {
@@ -8400,7 +8563,9 @@ function reachOnce(
      * every push is a mesh of the walk): a mesh of that container, where
      * the list is `Mesh[]`, read only as an element, its length, by a loop
      * over it or by the proven visit (`readsOnlyAllow`). A loop's element
-     * is one of them, not every one (`wholeWalkElement`).
+     * is one of them, not every one (`wholeWalkElement`). Its walk is the
+     * one glTF container's the `entities` read reached; another
+     * container's mesh, or one of several, is a mesh of no known walk.
      */
     const walkFilledElementOf = (object: IrExpression): Reached | undefined => {
         const read = unview(object);
@@ -8419,15 +8584,17 @@ function reachOnce(
         const [owner, ...others] = fill
             ? (entitiesOwners.get(fill.entities) ?? [])
             : [];
-        const walk = owner && others.length === 0 && containerWalk(owner);
-        return walk &&
-            readsOnlyAllow(
+        if (
+            !fill ||
+            !readsOnlyAllow(
                 read.local,
-                (each) => each.node === fill!.visit,
+                (each) => each.node === fill.visit,
                 "engine",
             )
-            ? { kind: "runtime-mesh", walk }
-            : undefined;
+        )
+            return undefined;
+        const walk = owner && others.length === 0 && containerWalk(owner);
+        return walk ? { kind: "runtime-mesh", walk } : { kind: "runtime-mesh" };
     };
     /** The program functions a proven container flatten is (`sourceMeshFlattenWalk`), by function. */
     const flattenWalkOf = (
@@ -8651,7 +8818,28 @@ function reachOnce(
         owner: Reached & { kind: "asset" },
         read: IrExpression,
     ): void => {
-        if (!owner.asset) refuse(read.node, ENTITIES_LIST_REFUSALS.container);
+        const owners = entitiesOwners.get(read.node) ?? [];
+        if (!owners.includes(owner)) owners.push(owner);
+        entitiesOwners.set(read.node, owners);
+        // A proven recursive fill of an empty mesh list: the packaged
+        // preorder walk of each container it reads, as the entry compiler
+        // folds it (`assetRecursiveFlattenDeclaration`); emission fills
+        // the list from the walk in the loop's place.
+        if (fillOfEntities(read)) {
+            if (!owner.asset)
+                return refuse(read.node, ENTITIES_LIST_REFUSALS.container);
+            const refusal = loaderFlattenedContainerRefusal(owner.asset);
+            if (refusal) return refuse(read.node, refusal);
+            storeSpellings.set(read.node, {
+                kind: "mesh-walk-fill",
+                walk: demandMeshWalk(sceneManifest, owner.asset, {
+                    kind: "preorder",
+                }),
+            });
+            return;
+        }
+        if (owner.asset?.kind !== "gltf")
+            refuse(read.node, ENTITIES_LIST_REFUSALS.container);
         const lights =
             gltfEntitiesSoleRoot(gltf, read.node, owner.asset) !== true;
         if (!followedEntitiesRead(read, lights))
@@ -8661,30 +8849,9 @@ function reachOnce(
             );
         reachFeature("scene:node-hierarchy", read.node);
         storeSpellings.set(read.node, { kind: "asset-entities" });
-        const owners = entitiesOwners.get(read.node) ?? [];
-        if (!owners.includes(owner)) owners.push(owner);
-        entitiesOwners.set(read.node, owners);
     };
-    /** The `entities` reads an engine-typed use holds (`followedEntitiesRead`). */
-    let heldEntities: Set<IrExpression> | undefined;
-    /**
-     * Whether a container's scene nodes read from this `entities` reach
-     * only reads the IR runtime answers (`ir_engine.hpp`: a node's
-     * children, `_gpu`, material and name): in a proven flatten's body
-     * (`sourceMeshFlattenWalk`), as the loop of a proven recursive fill
-     * (`recursiveMeshFlattenFill`), where every use the program makes of
-     * them is one it answers (`readsOnlyAnsweredSceneNodes`), as an entity
-     * held as an engine handle type (emission spells it through the
-     * engine), or as each entity a loop only adds to a scene. Where the
-     * loader appended `lights`, which are no scene node handle, only the
-     * proven flattens and the uses the runtime answers of a light.
-     */
-    const followedEntitiesRead = (
-        read: IrExpression,
-        lights: boolean,
-    ): boolean => {
-        const enclosing = ts.findAncestor(read.node, ts.isFunctionDeclaration);
-        if (enclosing && sourceMeshFlattenWalk(enclosing)) return true;
+    /** Whether this container's `entities` read is the loop of a proven recursive fill (`recursiveMeshFlattenFill`). */
+    const fillOfEntities = (read: IrExpression): boolean => {
         const loop = ts.findAncestor(read.node, ts.isForOfStatement);
         const siblings =
             loop && (ts.isBlock(loop.parent) || ts.isSourceFile(loop.parent))
@@ -8697,12 +8864,31 @@ function reachOnce(
             declared.declarationList.declarations.length === 1
                 ? declared.declarationList.declarations[0]!
                 : undefined;
-        if (
-            list &&
+        return (
+            list !== undefined &&
             recursiveMeshFlattenFill(list, checker, fail)?.entities ===
                 read.node
-        )
-            return true;
+        );
+    };
+    /** The `entities` reads an engine-typed use holds (`followedEntitiesRead`). */
+    let heldEntities: Set<IrExpression> | undefined;
+    /**
+     * Whether a container's scene nodes read from this `entities` reach
+     * only reads the IR runtime answers (`ir_engine.hpp`: a node's
+     * children, `_gpu`, material and name): in a proven flatten's body
+     * (`sourceMeshFlattenWalk`), where every use the program makes of
+     * them is one it answers (`readsOnlyAnsweredSceneNodes`), as an entity
+     * held as an engine handle type (emission spells it through the
+     * engine), or as each entity a loop only adds to a scene. Where the
+     * loader appended `lights`, which are no scene node handle, only the
+     * proven flattens and the uses the runtime answers of a light.
+     */
+    const followedEntitiesRead = (
+        read: IrExpression,
+        lights: boolean,
+    ): boolean => {
+        const enclosing = ts.findAncestor(read.node, ts.isFunctionDeclaration);
+        if (enclosing && sourceMeshFlattenWalk(enclosing)) return true;
         if (
             ts.isExpression(read.node) &&
             readsOnlyAnsweredSceneNodes(read.node, checker, lights)
@@ -9033,14 +9219,16 @@ function reachOnce(
                     // receiver and its arguments (a load it is handed); a
                     // function it is handed is walked out of order
                     // (`expression`'s default), and its callee runs no
-                    // engine operation the reach follows.
+                    // engine operation the reach follows. A program
+                    // function's result is what its one `return` reached
+                    // at run time (`runtimeReturn`).
                     if (value.callee.kind === "method")
                         expression(value.callee.receiver);
                     else if (value.callee.kind === "value")
                         expression(value.callee.value);
                     for (const argument of value.arguments)
                         expression(argument.value);
-                    return undefined;
+                    return called && runtimeReturn(called);
                 }
                 const args = value.arguments.map((argument) =>
                     expression(argument.value),
@@ -9195,7 +9383,11 @@ function reachOnce(
                         set: owner.set,
                         system: index,
                     };
-                return owner?.kind === "tuple" && typeof index === "number"
+                // An index past the literal's elements reads what the list
+                // grew by after it (a push, a proven fill).
+                return owner?.kind === "tuple" &&
+                    typeof index === "number" &&
+                    index < owner.values.length
                     ? owner.values[index]
                     : (elementOf(owner) ??
                           pushedElementOf(value.object) ??
@@ -10204,11 +10396,8 @@ function reachOnce(
         bindings.set(fn, sites);
         return runtimeReturn(fn);
     };
-    /** The functions whose `runtimeReturn` is being answered, which answer none inside it. */
-    const returning = new Set<IrFunction>();
-    /** What a program function's one `return` reached at run time (`runtimeValue`). */
-    const runtimeReturn = (fn: IrFunction): Reached | undefined => {
-        if (returning.has(fn)) return undefined;
+    /** What a program function's one `return` with a value returns; undefined for another. */
+    const soleReturn = (fn: IrFunction): IrExpression | undefined => {
         const returns: IrExpression[] = [];
         walker(
             () => undefined,
@@ -10217,8 +10406,15 @@ function reachOnce(
                     returns.push(statement.value);
             },
         ).block(fn.body);
-        const [returned] = returns;
-        if (returns.length !== 1) return undefined;
+        return returns.length === 1 ? returns[0] : undefined;
+    };
+    /** The functions whose `runtimeReturn` is being answered, which answer none inside it. */
+    const returning = new Set<IrFunction>();
+    /** What a program function's one `return` reached at run time (`runtimeValue`). */
+    const runtimeReturn = (fn: IrFunction): Reached | undefined => {
+        if (returning.has(fn)) return undefined;
+        const returned = soleReturn(fn);
+        if (!returned) return undefined;
         returning.add(fn);
         try {
             return runtimeValue(returned);
@@ -10354,7 +10550,7 @@ function reachOnce(
                 added !== undefined &&
                 (addedKind === "mesh" ||
                     (entity?.kind === "asset-entity" &&
-                        entity.asset !== undefined &&
+                        entity.asset?.kind === "gltf" &&
                         gltfEntitiesSoleRoot(gltf, call.node, entity.asset) ===
                             true)))
         )
@@ -10703,6 +10899,8 @@ function reachOnce(
     /** The calls whose results nothing reads: a statement's, or its await's. */
     const discardedCalls = new Set<IrExpression>();
     const referenced = new Set<IrFunction>();
+    /** A function a local is declared with, called only through it (`localCalledFunctions`): its calls are all direct. */
+    const calledDirectly = new Set<IrFunction>();
     /** The stores to a glTF group's field (`gltfGroupFieldStore`). */
     const groupFieldStores: (IrExpression & { kind: "assign" })[] = [];
     /** The calls and stores that may change a scene node's `children` list (`childrenMutation`), and the locals holding one. */
@@ -10796,6 +10994,19 @@ function reachOnce(
                     );
             },
         );
+    for (const [fn, sites] of localCalledFunctions(program)) {
+        calledDirectly.add(fn);
+        callSites.set(fn, sites);
+    }
+    // Each parameter typed as any scene node that every call passes one
+    // kind of node (`sceneNodeKinds`).
+    const nodeParameterKinds = new Map<IrLocal, "mesh" | "transform-node">();
+    for (const fn of program.functions)
+        for (const { local } of fn.parameters) {
+            if (engineHandleKind(local.type) !== "scene-node") continue;
+            const kinds = sceneNodeKinds(local);
+            if (kinds?.length === 1) nodeParameterKinds.set(local, kinds[0]!);
+        }
     // A scene node's `children` read is a copy of its list (the IR
     // runtime's `scene_node_children_value`): the list changes only by a
     // push of one child, as a statement, onto a mesh's or a transform
@@ -10806,14 +11017,24 @@ function reachOnce(
             value.node,
             () => {
                 const owner = childrenMutation(value, childrenAliases);
-                if (!owner || !engineHandleKind(owner.type)) return;
-                const kind = sceneNodeKind(owner);
+                if (!owner) return;
+                // A union holding an engine object (`Mesh | SceneNode`)
+                // reads its list as a copy too, its kind the run's.
+                if (!engineHandleKind(owner.type)) {
+                    if (
+                        owner.type.isUnion() &&
+                        owner.type.types.some((each) => engineHandleKind(each))
+                    )
+                        refuse(value.node, RUNTIME_KIND_CHILD_PUSH_REFUSAL);
+                    return;
+                }
+                // A parameter typed as any scene node, of the one kind
+                // every call passes (`nodeParameterKinds`).
+                const kinds = sceneNodeKinds(owner);
+                const kind = kinds?.length === 1 ? kinds[0] : undefined;
                 const pushed = childPush(value) && discardedCalls.has(value);
                 if (pushed && !kind)
-                    refuse(
-                        value.node,
-                        "A push onto the children of a scene node whose kind, a mesh's or a transform node's list, only the run knows is not reached yet.",
-                    );
+                    refuse(value.node, RUNTIME_KIND_CHILD_PUSH_REFUSAL);
                 if (pushed && kind) {
                     for (const feature of CHILD_PUSH.features(kind))
                         reachFeature(feature, value.node);
@@ -10826,13 +11047,6 @@ function reachOnce(
             },
             () => undefined,
         );
-    // A function a local is declared with, called only through it
-    // (`localCalledFunctions`): its calls are all direct.
-    const calledDirectly = new Set<IrFunction>();
-    for (const [fn, sites] of localCalledFunctions(program)) {
-        calledDirectly.add(fn);
-        callSites.set(fn, sites);
-    }
     /** Whether the program calls `fn` at one site, and takes it as a value nowhere. */
     const calledOnce = (fn: IrFunction): boolean =>
         callers.get(fn)?.length === 1 && !referenced.has(fn);
@@ -11229,6 +11443,7 @@ function reachOnce(
             ...prepared.keys(),
             ...consumedOptions,
         ]),
+        nodeParameterKinds,
         adaptations: (ordered) =>
             compileAdaptations(
                 {
@@ -13150,6 +13365,10 @@ function physicsAggregateOptionsFromBag(bag: SpelledField): string {
             : "false",
     });
 }
+
+/** Why a children push onto a node whose kind only the run knows refuses. */
+const RUNTIME_KIND_CHILD_PUSH_REFUSAL =
+    "A push onto the children of a scene node whose kind, a mesh's or a transform node's list, only the run knows is not reached yet.";
 
 /**
  * A scene node's own kind, a mesh's or a transform node's: by its type or,

@@ -37,6 +37,13 @@ import ts from "typescript";
 import { argumentAt, unwrapExpression } from "../syntax.js";
 import { characterVectorValue } from "./character-controller.js";
 import { vec3Record } from "./mesh.js";
+import {
+    physicsViewerColor,
+    physicsViewerCpp,
+    recordPhysicsDebugMesh,
+    showPhysicsBodyCpp,
+    SHOWN_BODY_DISCARDED_REFUSAL,
+} from "../physics-viewer-material.js";
 import { isDataTuple, tupleComponents } from "../data-types.js";
 import {
     pinnedEnumMember,
@@ -70,7 +77,10 @@ import {
     physicsConstraintCpp,
     physicsEnumValueCpp,
     physicsMeshShapeCpp,
+    physicsNodeCpp,
     physicsPrimitiveShapeCpp,
+    PHYSICS_CHILD_PLACEMENT_REFUSAL,
+    PHYSICS_DEBUG_MESH_FEATURES,
     PHYSICS_RAYCAST,
 } from "../../engine-operations.js";
 import {
@@ -919,34 +929,14 @@ function compileCreatePhysicsViewer(
     context.expectKind(scene, "scene", argumentAt(call, 0));
     context.expectKind(world, "physics-world", argumentAt(call, 1));
     context.expectSameEngine(scene, world, call);
-    let color: readonly [number, number, number, number] = [1, 1, 1, 1];
-    if (call.arguments[2]) {
-        const options = context.expectObjectLiteral(call.arguments[2]);
-        validateObjectProperties(
-            context,
-            options,
-            ["color"],
-            "Physics viewer options support color only.",
-        );
-        const expression = context.objectProperty(options, "color");
-        if (expression) {
-            const values = staticJsonValue(context, expression);
-            if (
-                !Array.isArray(values) ||
-                values.length !== 4 ||
-                !values.every(
-                    (value) =>
-                        typeof value === "number" && Number.isFinite(value),
-                )
-            ) {
-                context.fail(
-                    expression,
-                    "Physics viewer color requires four construction-known finite numbers.",
-                );
-            }
-            color = values as [number, number, number, number];
-        }
-    }
+    const options = call.arguments[2];
+    const known =
+        options === undefined
+            ? undefined
+            : staticJsonValue(context, context.expectObjectLiteral(options));
+    const color = physicsViewerColor(known, (message) =>
+        context.fail(options ?? call, message),
+    );
     context.reachFeature("physics:viewer", call);
     const variant = context.intrinsicOptions.reachPhysicsViewerMaterial(
         call,
@@ -954,7 +944,7 @@ function compileCreatePhysicsViewer(
     );
     return {
         kind: "physics-viewer",
-        cpp: `bbl::upstream::create_physics_viewer(${scene.cpp}, ${world.cpp}, ${variant.id}u)`,
+        cpp: physicsViewerCpp(scene.cpp, world.cpp, variant.id),
         ...(scene.engineCpp ? { engineCpp: scene.engineCpp } : {}),
         shaderVariant: variant.name,
     };
@@ -965,12 +955,8 @@ function compileShowPhysicsBody(
     call: ts.CallExpression,
 ): Value | undefined {
     context.expectArgumentCount(call, 2, 2);
-    if (!ts.isExpressionStatement(call.parent)) {
-        context.fail(
-            call,
-            "Physics debug geometry materialization requires a discarded showPhysicsBody return; observing its debug mesh or nullable result is not yet supported.",
-        );
-    }
+    if (!ts.isExpressionStatement(call.parent))
+        context.fail(call, SHOWN_BODY_DISCARDED_REFUSAL);
     const viewer = context.compileValue(argumentAt(call, 0));
     const body = context.compileValue(argumentAt(call, 1));
     context.expectKind(viewer, "physics-viewer", argumentAt(call, 0));
@@ -980,29 +966,15 @@ function compileShowPhysicsBody(
             argumentAt(call, 0),
             "Physics viewer material must retain its construction-known variant.",
         );
-    const profile = context.sceneManifest.recordSceneMesh("from-data", {
-        hasUv2: false,
-        hasTangents: false,
-        hasColors: false,
-    });
-    context.sceneManifest.recordRuntimeMeshProfile(profile);
-    context.sceneManifest.recordSceneMeshMaterial(profile, {
-        pbrMaterial: null,
-        nodeMaterial: null,
-        standardMaterial: false,
-        sceneShaderVariant: viewer.shaderVariant,
-    });
-    for (const feature of [
-        "physics:viewer",
-        "mesh:from-data",
-        "material:shader",
-        "renderer:scene",
-        "scene:remove",
-    ] as const)
+    const profile = recordPhysicsDebugMesh(
+        context.sceneManifest,
+        viewer.shaderVariant,
+    );
+    for (const feature of PHYSICS_DEBUG_MESH_FEATURES)
         context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp: `bbl::upstream::show_physics_body(${viewer.cpp}, ${body.cpp}, ${profile}u)`,
+        cpp: showPhysicsBodyCpp(viewer.cpp, body.cpp, profile),
     };
 }
 
@@ -1370,20 +1342,23 @@ function compileAddPhysicsShapeChildFromParent(
             values[index]!.kind !== "mesh" &&
             values[index]!.kind !== "transform-node"
         ) {
-            context.fail(
-                argumentAt(call, index),
-                "Physics child placement requires a mesh or transform node.",
-            );
+            context.fail(argumentAt(call, index), PHYSICS_CHILD_PLACEMENT_REFUSAL);
         }
     }
     for (const value of values.slice(1))
         context.expectSameEngine(world!, value, call);
-    context.reachFeature("physics:container", call);
+    const operation = ENGINE_OPERATIONS.addPhysicsShapeChildFromParent;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::add_physics_shape_child_from_parent(${world!.cpp}, ${container!.cpp}, ` +
-            `bbl::upstream::physics_node(${parent!.cpp}), ${child!.cpp}, bbl::upstream::physics_node(${node!.cpp}))`,
+        cpp: operation.spell(world!.cpp, [
+            world!.cpp,
+            container!.cpp,
+            physicsNodeCpp(parent!.cpp),
+            child!.cpp,
+            physicsNodeCpp(node!.cpp),
+        ]),
     };
 }
 
@@ -1443,7 +1418,7 @@ function compileCreatePhysicsBody(
         kind: "physics-body",
         cpp: operation.spell(world.cpp, [
             world.cpp,
-            node.cpp,
+            physicsNodeCpp(node.cpp),
             motion,
             startsAsleep,
         ]),

@@ -15,6 +15,7 @@ import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
 import { compileSource } from "../src/compiler.js";
 import { CompileError } from "../src/compiler/compile-error.js";
+import { SHOWN_BODY_DISCARDED_REFUSAL } from "../src/compiler/physics-viewer-material.js";
 import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
@@ -1666,7 +1667,7 @@ main().catch(console.error);
     );
 });
 
-test("pushes a child onto a scene node's own children list, and refuses any other change of a children read", (t) => {
+test("pushes a child onto a scene node's own children list, or a parameter's every call passes one kind of, and refuses any other change of a children read", (t) => {
     const source = (body: string) =>
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createTransformNode, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -1724,14 +1725,41 @@ main().catch(console.error);
                     "A scene node's children list changed other than by a push of one child, as a statement, onto a mesh's or a transform node's own list is not reached yet: the program reads the list as a copy.",
             body,
         );
-    // A node whose list only the run knows (a SceneNode parameter).
+    // A scene-node parameter every call passes a transform node: the push
+    // onto the transform node the union holds.
+    const passed = compileIrSource(
+        source(
+            "const attach = (node: typeof flip, child: typeof box): void => { node.children.push(child); }; attach(flip, box);",
+        ),
+        { fileName: "children-parameter.ts" },
+    );
+    assert.match(
+        passed.cpp,
+        /bbl::push_transform_node_child\([^;]*std::get<bbl::TransformNodeHandle>\(/,
+    );
+    if (tools) {
+        const directory = resolve(
+            "artifacts/ir-engine-native/children-parameter",
+        );
+        mkdirSync(directory, { recursive: true });
+        emitUpstreamGenerated(directory, passed.manifest.features);
+        const file = resolve(directory, "main.cpp");
+        writeFileSync(file, passed.cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(directory, "upstream/include"),
+            file,
+        ]);
+    }
+    // One whose calls pass nodes of two kinds: only the run knows its list.
     assert.throws(
         () =>
             compileIrSource(
                 source(
-                    "const attach = (node: typeof flip, child: typeof box): void => { node.children.push(child); }; attach(flip, box);",
+                    "const attach = (node: typeof flip | typeof box, child: typeof box): void => { node.children.push(child); }; attach(flip, box); attach(box, createBox(engine, 1));",
                 ),
-                { fileName: "children-parameter.ts" },
+                { fileName: "children-parameter-kinds.ts" },
             ),
         (error: unknown) =>
             error instanceof CompileError &&
@@ -6541,7 +6569,7 @@ test("spells a glTF container's entities, whose scene nodes the engine reads, an
     const source = (
         helper: string,
         use: string,
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createStandardMaterial, loadGltf, loadTexture2D, registerScene, setPbrUnlit, startEngine } from "babylon-lite";
+    ) => `import { addToScene, cloneTransformNode, createArcRotateCamera, createEngine, createSceneContext, createStandardMaterial, loadGltf, loadTexture2D, registerScene, setPbrUnlit, startEngine } from "babylon-lite";
 import type { AssetContainer, Mesh, PbrMaterialProps, SceneNode } from "babylon-lite";
 function visit(node: unknown, out: Mesh[]): void {
     const n = node as { _gpu?: unknown; children?: unknown[] };
@@ -6621,6 +6649,15 @@ main().catch(console.error);
     }
     meshes[0]!.material = createStandardMaterial();`;
     const { cpp, manifest } = compile(filled);
+    // The fill is the container's packaged preorder walk, in the loop's place.
+    assert.match(
+        cpp,
+        /static_cast<void>\(bbl::ir::array_push\(\w+, bbl::ir::collect\(bbl::ir::engine_array\(bbl::asset_mesh_walk\(\w+, \w+, 0\)\)\)\)\);/,
+    );
+    assert.deepEqual(
+        manifest.assets?.find((each) => each.kind === "gltf")?.meshWalks,
+        [0],
+    );
     assert.match(cpp, /#include <bblite\/ir_engine\.hpp>/);
     assert.match(cpp, /bbl::ir::asset_entities\(/);
     assert.match(
@@ -6632,6 +6669,26 @@ main().catch(console.error);
         /bbl::set_mesh_material\(\w+, bbl::ir::unbox_engine<bbl::MeshHandle>\(bbl::ir::element\(\w+, 0\.0\), "a mesh"\), /,
     );
     assert.ok(manifest.features.includes("scene:node-transforms"));
+    // A helper's fill over each of two containers: a mesh of no one walk,
+    // whose clone is a mesh of its own (`recordMeshClone`).
+    const cloned = compile(`    const other = await loadGltf(engine, "https://example.com/other.gltf");
+    const first = (owner: AssetContainer): Mesh => {
+        const meshes: Mesh[] = [];
+        for (const entity of owner.entities) {
+            visit(entity, meshes);
+        }
+        return meshes[0]!;
+    };
+    const copy = cloneTransformNode(first(container)) as Mesh;
+    copy.name = "copy";
+    copy.position.set(1, 0, 0);
+    copy.material = createStandardMaterial();
+    addToScene(scene, copy);
+    const otherCopy = cloneTransformNode(first(other)) as Mesh;
+    otherCopy.material = createStandardMaterial();
+    addToScene(scene, otherCopy);`);
+    assert.match(cloned.cpp, /bbl::clone_scene_node\(/);
+    assert.match(cloned.cpp, /bbl::set_mesh_material\(/);
     // A loop over the fill binds one of its meshes; a loaded material's
     // base colour texture is its source's, or undefined where it has none.
     const looped = (store: string) => `    const meshes: Mesh[] = [];
@@ -7209,6 +7266,125 @@ main().catch(console.error);
     assert.match(
         cpp,
         /bbl::upstream::create_physics_body\(\w+, bbl::upstream::physics_node\(\w+\), static_cast<bbl::upstream::PhysicsMotionType>\(/,
+    );
+});
+
+test("shows physics bodies through a viewer, and runs its construction for their debug geometry", () => {
+    const source = (show: string) => `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createPhysicsViewer, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyShape, showPhysicsBody, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const viewer = createPhysicsViewer(scene, world, { color: [1, 0, 0, 1] });
+    const box = createBox(engine, 1);
+    addToScene(viewer.scene, box);
+    const shape = createPhysicsShape(world, { type: PhysicsShapeType.BOX, parameters: { center: { x: 0, y: 0, z: 0 }, extents: { x: 1, y: 1, z: 1 } } });
+    const body = createPhysicsBody(world, box, PhysicsMotionType.STATIC);
+    setPhysicsBodyShape(world, body, shape);
+    ${show}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("showPhysicsBody(viewer, body);"),
+        { fileName: "physics-viewer.ts" },
+    );
+    assert.match(cpp, /bbl::upstream::create_physics_viewer\(\w+, \w+, \d+u\)/);
+    assert.match(cpp, /bbl::add_to_scene\(\w+->scene, \w+\)/);
+    assert.match(cpp, /bbl::upstream::show_physics_body\(\w+, \w+, \d+u\)/);
+    assert.ok(manifest.features.includes("physics:viewer"));
+    // Generation runs the entry until it starts its engine, collecting the
+    // shapes the viewer shows.
+    assert.match(
+        cpp,
+        /static void extract_physics_constructor_inputs\(const char\* output_path\) \{\n    bbl::pal::PhysicsDebugExtractionScope extraction;\n    try \{\n        bbl_program::entry\(\);\n    \} catch \(const bbl::pal::ConstructionComplete&\) \{/,
+    );
+    assert.match(cpp, /"--physics-constructor-inputs"/);
+    // A shown body's debug mesh the program reads refuses.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source("const shown = showPhysicsBody(viewer, body); void shown;"),
+                { fileName: "physics-viewer-read.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail === SHOWN_BODY_DISCARDED_REFUSAL,
+    );
+});
+
+test("binds bodies and child shapes to scene-node parameters whose calls pass meshes and transform nodes", () => {
+    const source = (extra: string) => `import HavokPhysics from "@babylonjs/havok";
+import { addPhysicsShapeChildFromParent, addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createSceneContext, createTransformNode, PhysicsMotionType, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
+import type { PhysicsWorld, SceneNode } from "babylon-lite";
+function bind(world: PhysicsWorld, node: SceneNode): void {
+    createPhysicsBody(world, node, PhysicsMotionType.DYNAMIC);
+}
+function helper(parent: SceneNode, name: string): SceneNode {
+    const made = createTransformNode(name);
+    made.parent = parent;
+    parent.children.push(made);
+    return made;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const root = createTransformNode("root");
+    addToScene(scene, root);
+    const container = createPhysicsShape(world, { type: PhysicsShapeType.CONTAINER });
+    const head = helper(root, "head");
+    const sphere = createPhysicsShape(world, { type: PhysicsShapeType.SPHERE, parameters: { center: { x: 0, y: 0, z: 0 }, radius: 0.5 } });
+    addPhysicsShapeChildFromParent(world, container, root, sphere, head);
+    bind(world, box);
+    bind(world, root);
+    ${extra}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source(""), { fileName: "node-kinds.ts" });
+    // `parent` is a transform node at every call: read as one.
+    assert.match(
+        cpp,
+        /bbl::push_transform_node_child\([^;]*, std::get<bbl::TransformNodeHandle>\(\w+\), /,
+    );
+    // `head` is what the helper's one return is, a transform node, held
+    // as the union the helper returns.
+    assert.match(
+        cpp,
+        /bbl::upstream::add_physics_shape_child_from_parent\(\w+, \w+, bbl::upstream::physics_node\(\w+\), \w+, std::visit\(/,
+    );
+    // `node` is a mesh or a transform node: the union visited.
+    assert.match(
+        cpp,
+        /bbl::upstream::create_physics_body\(\w+, std::visit\(\[\]\(const auto& held\) -> bbl::upstream::PhysicsNodeRef/,
+    );
+    // A node of a kind no call settles refuses.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "const loose = JSON.parse(\"null\") as SceneNode; bind(world, loose);",
+                ),
+                { fileName: "node-kinds-loose.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail ===
+                "createPhysicsBody binds a body to a scene node: a mesh or a transform node.",
     );
 });
 
