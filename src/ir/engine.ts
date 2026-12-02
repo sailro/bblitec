@@ -691,10 +691,14 @@ function spillLeadingAwaits(program: IrProgram): void {
             };
             // `expression` up to and including its first await, the
             // operands before it spilled; undefined where this does not
-            // reach it.
+            // reach it, or where an engine operation takes or makes what
+            // is awaited, which the stage settles in place.
             const spill = (expression: IrExpression): IrExpression | undefined => {
+                if (engineCallName(expression) !== undefined) return undefined;
                 switch (expression.kind) {
                     case "await": {
+                        if (engineCallName(unview(expression.value)) !== undefined)
+                            return undefined;
                         const inner = awaits(expression.value)
                             ? spill(expression.value)
                             : expression.value;
