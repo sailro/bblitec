@@ -201,7 +201,6 @@ import {
 } from "../compiler/intrinsics/ssao-options.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
 import { holdsOnly, isNullable, nullability } from "../compiler/type-facts.js";
-import { hasEffects } from "./effects.js";
 
 /**
  * Engine emission: how the IR's engine operations, engine object
@@ -440,6 +439,12 @@ export interface EngineOperand {
     readonly renderTexture?: () => string | undefined;
     /** The operand as a `double`, converted from the form it is held in (a number a value holds, checked). */
     readonly asNumber?: () => string;
+    /**
+     * The operand as a `double` a spelling may read several times (an
+     * option several fields default to): one whose read runs code is bound
+     * once before the call; undefined where the call binds nothing.
+     */
+    readonly onceNumber?: () => string | undefined;
     /** A property read's engine object (`light.direction`'s light), spelled when asked; undefined for another operand. */
     readonly owner?: () => EngineOperand | undefined;
     /**
@@ -2853,10 +2858,14 @@ function optionSpellings(
         scalar !== undefined &&
         options.forms[scalar] === "number" &&
         holdsOnly(operand.expression.type, ["number"]) &&
-        operand.asNumber &&
         (options.required ?? []).every((name) => name === scalar)
     ) {
-        const number = operand.asNumber();
+        const number =
+            operand.onceNumber?.() ??
+            refuse(
+                node,
+                `${operation}'s ${scalar}, which runs code, is not spelled here.`,
+            );
         const cpp =
             parameter.precision === "float"
                 ? `static_cast<float>(${number})`
@@ -2864,16 +2873,13 @@ function optionSpellings(
         return (name) => (name === scalar ? cpp : undefined);
     }
     // An object literal some of whose number options only the run knows
-    // (a size a function's parameter gives): those read at run time, each
-    // once, where the builder's own order of them cannot reorder code they
-    // run (one alone, or none running any); any other generation knows.
+    // (a size a function's parameter gives): those read at run time, one
+    // that runs code bound once before the call (`onceNumber`), as the
+    // builder may read it for several fields; any other generation knows.
     const fields =
         value === UNKNOWN_AT_GENERATION
             ? objectFields(operand.expression)
             : undefined;
-    const runtimeFields = [...(fields ?? [])].filter(
-        ([, field]) => generationValue(field) === UNKNOWN_AT_GENERATION,
-    );
     const spelled = new Map<string, string>();
     const known: Record<string, GenerationValue> = {};
     for (const [name, field] of fields ?? []) {
@@ -2884,9 +2890,8 @@ function optionSpellings(
         }
         const form = options.forms[name];
         const number =
-            (form === "number" || form === "float" || form === "double") &&
-            (runtimeFields.length === 1 || !hasEffects(field, true))
-                ? operand.field?.(name)?.asNumber?.()
+            form === "number" || form === "float" || form === "double"
+                ? operand.field?.(name)?.onceNumber?.()
                 : undefined;
         if (number === undefined)
             return refuse(

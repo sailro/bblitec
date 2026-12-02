@@ -1379,6 +1379,32 @@ class ProgramEmitter {
                         expression.node,
                     );
                 },
+                // A number the spelling may read several times: an operand
+                // whose read runs code bound once, before the call, where
+                // the call binds.
+                onceNumber: () => {
+                    const spelled = spelledValue();
+                    const number = this.convert(
+                        spelled.cpp,
+                        spelled.held,
+                        "number",
+                        expression.node,
+                    );
+                    if (
+                        !hasEffects(expression, this.accessorsDefined) ||
+                        bindings?.some(
+                            (binding) => binding.expression === expression,
+                        )
+                    )
+                        return number;
+                    if (!bindings) return undefined;
+                    const bound = this.temporary();
+                    bindings.push({
+                        expression,
+                        statements: [`const double ${bound} = ${number};`],
+                    });
+                    return bound;
+                },
                 color4: () => {
                     const read = unview(expression);
                     return read.kind === "property" &&

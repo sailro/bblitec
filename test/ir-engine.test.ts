@@ -14243,13 +14243,22 @@ await startEngine(engine);
         /bbl::create_box\(.*, bbl::BoxOptions\{static_cast<float>\(\w+_size\), /,
     );
     assert.ok(manifest.features.includes("renderer:geometry-velocity"));
-    assert.throws(
-        () =>
-            compileIrSource(source("Math.random()"), {
-                fileName: "velocity-random.ts",
-            }),
-        /createBox's size takes a number generation knows here\./,
-    );
+    // A size that runs code, which the box reads for each extent, is bound
+    // once before the call, as an options literal's field or as the scalar.
+    for (const [form, file] of [
+        ["{ size: Math.random() }", "velocity-random.ts"],
+        ["Math.random()", "velocity-random-scalar.ts"],
+    ] as const) {
+        const random = compileIrSource(
+            source("size").replace("{ size: size }", form),
+            { fileName: file },
+        ).cpp;
+        assert.match(
+            random,
+            /\[&\]\(\) \{ const double (\w+) = static_cast<double>\(bbl::js::random_js\(\)\); return [^;]*bbl::create_box\([^;]*bbl::BoxOptions\{static_cast<float>\(\1\), static_cast<float>\(\1\), static_cast<float>\(\1\)\}\)/,
+            form,
+        );
+    }
 });
 
 test("reads a tuple each call passes a function where its reach needs the value", () => {
