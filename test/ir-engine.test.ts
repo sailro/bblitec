@@ -9733,8 +9733,62 @@ main().catch(console.error);
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===
-                "A MaterialPlugin member read as a value (a bound texture, a factory's argument, a priority, its defines or a uniform writer) is not reached by the IR pipeline yet.",
+                "A MaterialPlugin read as a value other than a texture or a factory's argument (a plugin held elsewhere, a priority, its defines or a uniform writer) is not reached by the IR pipeline yet.",
     );
+});
+
+test("binds the textures a plugin factory names off its argument, read at run time after the attach", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, createTexture2DFromPixels, enableMaterialPlugins, registerScene, startEngine } from "babylon-lite";
+import type { MaterialPlugin, Texture2D } from "babylon-lite";
+interface Tiles { base: Texture2D; detail: Texture2D }
+function tilePlugin(tiles: Tiles): MaterialPlugin {
+    return {
+        name: "tiles",
+        getSamplers: () => [
+            { texture: "tileBT", sampler: "tileBS" },
+            { texture: "tileDT", sampler: "tileDS" },
+        ],
+        getCustomCode: (shaderType) =>
+            shaderType === "fragment"
+                ? { CUSTOM_FRAGMENT_UPDATE_ALPHA: "baseColor = baseColor * textureSample(tileBT, tileBS, vec2<f32>(0.5)).rgb * textureSample(tileDT, tileDS, vec2<f32>(0.5)).rgb;" }
+                : null,
+        bindTextures: (out) => {
+            out.push({ texture: tiles.base }, { texture: tiles.detail });
+        },
+        getActiveTextures: (out) => {
+            out.push(tiles.base, tiles.detail);
+        },
+    };
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const texel = (r: number) => createTexture2DFromPixels(engine, new Uint8Array([r, 128, 255, 255]), 1, 1);
+    const tiles: Tiles = { base: texel(200), detail: texel(100) };
+    const material = createStandardMaterial();
+    material.plugins = [tilePlugin(tiles)];
+    const box = createBox(engine, 1);
+    box.material = material;
+    addToScene(scene, box);
+    enableMaterialPlugins(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "material-plugin-textures.ts" },
+    );
+    // The attach, then each texture read off the record the factory was
+    // handed, under the sampler its plugin declared for it.
+    assert.match(
+        cpp,
+        /bbl::set_material_plugins\([^;]*;\s*static_cast<void>\(bbl::add_material_plugin_texture\([^;]*"base"[^;]*"tileBT", "tileBS"\)\);\s*static_cast<void>\(bbl::add_material_plugin_texture\([^;]*"detail"[^;]*"tileDT", "tileDS"\)\);/,
+    );
+    assert.ok(manifest.features.includes("material:plugin-textures"));
+    buildIrNative(t, "material-plugin-textures", cpp, manifest.features);
 });
 
 test("writes regions of a pixels texture, makes a grid atlas, and stores the textures a helper is passed by their one storage", (t) => {
@@ -11093,37 +11147,86 @@ main().catch(console.error);
     );
     // The alias is generation's: the run writes the column it names, by set and system.
     assert.doesNotMatch(cpp, /\bv_buffer\b/);
-    assert.match(cpp, /bbl::upstream::write_node_particle_column\(0, 0, "posX", 0, /);
+    assert.match(
+        cpp,
+        /bbl::upstream::write_node_particle_column\(0, 0, "posX", 0, /,
+    );
     // The guard is the bake's; a column after a run-time one is the run's too.
     assert.doesNotMatch(cpp, /no live particle/);
-    assert.match(cpp, /bbl::upstream::write_node_particle_column\(0, 0, "size", 0, 0\.25\);/);
+    assert.match(
+        cpp,
+        /bbl::upstream::write_node_particle_column\(0, 0, "size", 0, 0\.25\);/,
+    );
     assert.match(cpp, /bbl::upstream::node_particle_frozen_capacity\(0, 0\)/);
-    assert.match(cpp, /bbl::upstream::set_frozen_node_particle_sheet\(0, 0, 64\.0, 64\.0, bbl::ir::typed_array<std::uint16_t>\(/);
-    assert.match(cpp, /bbl::upstream::register_node_particle_set_2d\([^;]*, 0, std::array<double, 2>\{/);
+    assert.match(
+        cpp,
+        /bbl::upstream::set_frozen_node_particle_sheet\(0, 0, 64\.0, 64\.0, bbl::ir::typed_array<std::uint16_t>\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::register_node_particle_set_2d\([^;]*, 0, std::array<double, 2>\{/,
+    );
     // The listener's reads: the frozen count and a column's element, absent past its end.
     assert.match(cpp, /bbl::upstream::node_particle_frozen_alive\(0, 0\)/);
-    assert.match(cpp, /bbl::ir::optional_number\(bbl::upstream::node_particle_frozen_column\(0, 0, "age", /);
+    assert.match(
+        cpp,
+        /bbl::ir::optional_number\(bbl::upstream::node_particle_frozen_column\(0, 0, "age", /,
+    );
     assert.deepEqual(
-        nodeParticles?.buffers.map(({ set, system, sheet, observed, columns }) => ({ set, system, sheet, observed, columns })),
+        nodeParticles?.buffers.map(
+            ({ set, system, sheet, observed, columns }) => ({
+                set,
+                system,
+                sheet,
+                observed,
+                columns,
+            }),
+        ),
         [{ set: 0, system: 0, sheet: true, observed: true, columns: ["age"] }],
     );
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
         const output = resolve("artifacts/ir-engine-native/frozen-sheet");
         mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        emitUpstreamGenerated(
+            output,
+            manifest.features,
+            DEFAULT_UPSTREAM_EMIT_OPTIONS,
+        );
         // The frozen-set declarations the 2D request reaches, no bake needed for their header.
         const lowered = new NodeParticleLowerer(new LoweringContext()).lower(
             [],
-            [{ systems: [{ set: 0, system: 0 }], exact: false, autoStart: false, pixelsPerUnit: 220, originPx: [0, 0], invertY: true, retainFrozen: true }],
+            [
+                {
+                    systems: [{ set: 0, system: 0 }],
+                    exact: false,
+                    autoStart: false,
+                    pixelsPerUnit: 220,
+                    originPx: [0, 0],
+                    invertY: true,
+                    retainFrozen: true,
+                },
+            ],
             [],
         );
-        writeFileSync(resolve(output, "upstream/include/bblite/upstream/node_particles.hpp"), lowered.header);
+        writeFileSync(
+            resolve(
+                output,
+                "upstream/include/bblite/upstream/node_particles.hpp",
+            ),
+            lowered.header,
+        );
         const file = resolve(output, "main.cpp");
         writeFileSync(file, cpp);
         // The column read's helper is the node-particle feature's (`BBLITE_HAS_NODE_PARTICLES`).
         assert.ok(manifest.features.includes("particle:node"));
-        runNativeFixtureCompiler(tools, ["/Zs", "/DBBLITE_HAS_NODE_PARTICLES=1", "/I", resolve(output, "upstream/include"), file]);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/DBBLITE_HAS_NODE_PARTICLES=1",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 

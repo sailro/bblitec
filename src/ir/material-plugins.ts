@@ -3,13 +3,15 @@
  * through the entry compiler's own fold (`foldMaterialPluginList`): its
  * plugins are object literals, written in place or held by module constants
  * only plugin stores read, their custom code run closed
- * (`closedRunContext`). What the fold
- * would compile as a value (a bound texture, a factory's argument, a
- * uniform writer) refuses.
+ * (`closedRunContext`). What the fold would compile as a value (a
+ * uniform writer, a priority) refuses, but a factory's argument and the
+ * textures its members name, which the engine reach reads at run time off
+ * the arguments (`pluginTextureReads`).
  */
 import ts from "typescript";
 import { executeApplicationFunction } from "../compiler/executed-application-function.js";
 import type { MaterialPluginFoldContext } from "../compiler/material-plugin.js";
+import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import { resolvedSymbol } from "../compiler/symbols.js";
 import {
     isConstDeclaration,
@@ -22,7 +24,7 @@ import { closedRunContext } from "./shader-builders.js";
 
 /** What a plugin member the IR pipeline does not fold refuses with. */
 const UNFOLDED =
-    "A MaterialPlugin member read as a value (a bound texture, a factory's argument, a priority, its defines or a uniform writer) is not reached by the IR pipeline yet.";
+    "A MaterialPlugin read as a value other than a texture or a factory's argument (a plugin held elsewhere, a priority, its defines or a uniform writer) is not reached by the IR pipeline yet.";
 
 /** The fold's compiler for a plugin list stored at `store`. */
 export function materialPluginFold(
@@ -135,11 +137,26 @@ export function materialPluginFold(
                       "A MaterialPlugin's string other than a literal is not reached by the IR pipeline yet.",
                   );
         },
-        compileValue: (expression) => refuse(expression, UNFOLDED),
+        // A texture a member names, as the pin's stored texture, and a
+        // factory's argument: the reach reads them at run time.
+        compileValue: (expression) =>
+            pinnedHandleKind(checker.getTypeAtLocation(expression)) ===
+            "texture"
+                ? {
+                      kind: "texture",
+                      cpp: "",
+                      textureStorage: "stored",
+                      dataType: { kind: "handle", handle: "texture" },
+                  }
+                : ts.isCallExpression(expression.parent) &&
+                    expression.parent.arguments.some(
+                        (argument) => argument === expression,
+                    )
+                  ? { kind: "record", cpp: "", recordProperties: {} }
+                  : refuse(expression, UNFOLDED),
         withRecordScopes: (_owner, _work, method) =>
             refuse(method ?? store, UNFOLDED),
-        compileStoredDataFunction: (expression) =>
-            refuse(expression, UNFOLDED),
+        compileStoredDataFunction: (expression) => refuse(expression, UNFOLDED),
         dataValue: () => refuse(store, UNFOLDED),
         runGenerationFunction: (declaration, args, label) =>
             executeApplicationFunction(
@@ -150,14 +167,10 @@ export function materialPluginFold(
             ),
         fail: (node, message) => refuse(node, message),
         bindings: {
-            withBoundParameters: (parameters, work) =>
-                parameters.length === 0
-                    ? work()
-                    : refuse(parameters[0]!.name, UNFOLDED),
+            withBoundParameters: (_parameters, work) => work(),
         },
         dataLowerer: {
-            fixedTupleElement: (_value, _index, node) =>
-                refuse(node, UNFOLDED),
+            fixedTupleElement: (_value, _index, node) => refuse(node, UNFOLDED),
         },
     };
 }
