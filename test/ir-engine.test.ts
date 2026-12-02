@@ -7911,10 +7911,6 @@ main().catch(console.error);
             "setAnimationAdditive(walk, { referenceFrame: Math.random() });",
             "An additive animation reference resolves at generation: the pinned setter validates it before any frame runs.",
         ],
-        [
-            "createAnimationManager({ engine, onUpdate: () => {} });",
-            "createAnimationManager: an onUpdate callback is not spelled yet.",
-        ],
     ] as const)
         assert.throws(
             () =>
@@ -7925,6 +7921,14 @@ main().catch(console.error);
                 error instanceof CompileError && error.detail === detail,
             setup,
         );
+    // A manager's update callback, on the engine its options name.
+    assert.match(
+        compileIrSource(
+            source("createAnimationManager({ engine, onUpdate: () => {} });"),
+            { fileName: "managed-groups.ts" },
+        ).cpp,
+        /bbl::create_animation_manager\([^;]*\.on_update = \[program = bbl::ir::ProgramCallback<>/,
+    );
 });
 
 test("inlines a view of a material or a scene where the engine spells each of its reads, and keeps one it does not dynamic", (t) => {
