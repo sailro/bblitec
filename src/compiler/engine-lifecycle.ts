@@ -22,6 +22,7 @@ import { stringLiteral } from "../cpp-literals.js";
 import {
     DEVICE_LOST_INFO,
     DEVICE_RECOVERY_CALLBACKS,
+    ENGINE_DISPOSAL,
     deviceRecoveryRegistrationCpp,
     forcedDeviceLossCpp,
 } from "../engine-operations.js";
@@ -533,7 +534,7 @@ export class EngineLifecycle {
         this.context.expectKind(engine, "engine", argumentAt(call, 0));
         this.context.reachFeature(
             name === "disposeEngine"
-                ? "engine:dispose"
+                ? ENGINE_DISPOSAL.feature
                 : "engine:device-recovery",
             call,
         );
@@ -595,7 +596,7 @@ export class EngineLifecycle {
             kind: "void",
             cpp:
                 name === "disposeEngine"
-                    ? `bbl::dispose_engine(${engine.cpp})`
+                    ? ENGINE_DISPOSAL.cpp(engine.cpp)
                     : forcedDeviceLossCpp(engine.cpp),
         };
     }

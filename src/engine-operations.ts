@@ -2173,13 +2173,21 @@ export const SCENE_CLIP_PLANE = {
 } as const;
 
 /**
- * A registered scene's withdrawal (`unregisterScene`) and the rebuild of
- * its renderables a topology change armed (`rebuildSceneRenderables`).
+ * A registered scene's withdrawal (`unregisterScene`), the rebuild of
+ * its renderables a topology change armed (`rebuildSceneRenderables`),
+ * and its disposal (`disposeScene`).
  */
 export const SCENE_REGISTRATION = {
     unregisterCpp: (scene: string): string => `bbl::unregister_scene(${scene})`,
+    disposeCpp: (scene: string): string => `bbl::dispose_scene(${scene})`,
     rebuildCpp: (scene: string): string =>
         `bbl::rebuild_scene_renderables(${scene})`,
+} as const;
+
+/** `disposeEngine(engine)`, as both pipelines spell it. */
+export const ENGINE_DISPOSAL = {
+    feature: "engine:dispose",
+    cpp: (engine: string): string => `bbl::dispose_engine(${engine})`,
 } as const;
 
 /**
@@ -6763,6 +6771,21 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [scene, , gravity]) =>
             havokWorldCpp(scene ?? "", gravity),
         result: "physics-world",
+        synchronous: true,
+    },
+    disposeScene: {
+        features: [],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) => SCENE_REGISTRATION.disposeCpp(scene ?? ""),
+        synchronous: true,
+    },
+    /** The engine's own disposal (`ENGINE_DISPOSAL`). */
+    disposeEngine: {
+        features: [ENGINE_DISPOSAL.feature],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: (_engine, [engine]) => ENGINE_DISPOSAL.cpp(engine ?? ""),
         synchronous: true,
     },
     /** The pin's own end of the render loop: a flag the frame conductor reads. */

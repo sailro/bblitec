@@ -620,7 +620,7 @@ export function compileSceneIntrinsic(
             context.expectKind(scene, "scene", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp: `bbl::dispose_scene(${scene.cpp})`,
+                cpp: SCENE_REGISTRATION.disposeCpp(scene.cpp),
             };
         }
 
