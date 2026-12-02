@@ -871,6 +871,56 @@ function uiRows(): [string, Speller][] {
                 };
             },
         ],
+        // `new ImageData(rgba, width, height)`: its pixels (a
+        // Uint8ClampedArray, as the constructor takes) and its size, an
+        // object the program reads as the platform's.
+        [
+            "ImageData",
+            (call, spelling) => {
+                const [rgba, width, height] = plainArguments(
+                    call,
+                    spelling,
+                    3,
+                    3,
+                );
+                return {
+                    cpp: `[&](bbl::ir::Value data, double width, double height) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"data", "width", "height"}); return bbl::ir::make_object(shape, {std::move(data), bbl::ir::Value(width), bbl::ir::Value(height)}); }(${spelling.convert(rgba!, "value")}, ${spelling.number(width!)}, ${spelling.number(height!)})`,
+                    held: "value",
+                };
+            },
+        ],
+        // `drawImage(source, ...)` from a canvas or img element, at two,
+        // four or eight coordinates (`ui_canvas_draw_image`).
+        [
+            "CanvasDrawImage.prototype.drawImage",
+            (call, spelling) => {
+                const [source, ...coordinates] = plainArguments(
+                    call,
+                    spelling,
+                    3,
+                    9,
+                );
+                if (![2, 4, 8].includes(coordinates.length))
+                    spelling.refuse(
+                        "drawImage takes (image, dx, dy), (image, dx, dy, dw, dh) or (image, sx, sy, sw, sh, dx, dy, dw, dh).",
+                    );
+                return {
+                    cpp: `bbl::ui_canvas_draw_image(${engine(spelling)}, ${element(call.receiver, spelling, "A 2D context")}, ${element(source, spelling, "drawImage's canvas or img source")}, ${coordinates.map((each) => spelling.number(each)).join(", ")})`,
+                    held: "void",
+                };
+            },
+        ],
+        // `putImageData(imageData, dx, dy)` over the image's pixels in place.
+        [
+            "CanvasImageData.prototype.putImageData",
+            (call, spelling) => {
+                const [image, dx, dy] = plainArguments(call, spelling, 3, 3);
+                return {
+                    cpp: `[&](const bbl::ir::Value image, double dx, double dy) { bbl::ir::PropertyCache data, width, height; bbl::ui_canvas_put_image_data(${engine(spelling)}, ${element(call.receiver, spelling, "A 2D context")}, bbl::ir::typed_array<bbl::js::ClampedByte>(bbl::ir::get(image, "data", data), "putImageData"), bbl::ir::to_number(bbl::ir::get(image, "width", width)), bbl::ir::to_number(bbl::ir::get(image, "height", height)), dx, dy); }(${spelling.convert(image!, "value")}, ${spelling.number(dx!)}, ${spelling.number(dy!)})`,
+                    held: "void",
+                };
+            },
+        ],
         ...[...CANVAS_2D_METHODS].map(
             ([name, { declaredBy }]): [string, Speller] => [
                 `${declaredBy}.prototype.${name}`,
