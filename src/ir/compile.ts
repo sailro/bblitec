@@ -62,6 +62,7 @@ import {
     type TaskTarget,
 } from "./engine-reach.js";
 import { bakeBrowserTextureCalls } from "./browser-textures.js";
+import { foldThinInstanceUploads } from "./thin-instance-uploads.js";
 import type { TaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineCallName,
@@ -274,6 +275,8 @@ function lowerIr(
     const bakedTextures = refusalOrigin("engine", () =>
         bakeBrowserTextureCalls(ir, checker, fileName),
     );
+    // An application's thin-instance upload helper, the pin's upload.
+    foldThinInstanceUploads(ir, checker);
     // What generation knows of the browser host and the engine.
     const facts = refusalOrigin("engine", () =>
         engineStage(

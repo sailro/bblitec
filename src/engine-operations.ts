@@ -9625,6 +9625,23 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * An application's thin-instance matrix upload helper's call: no export
+     * names it; the IR rewrites each call of the helper
+     * (`foldThinInstanceUploads`), which the engine reach spells as the
+     * entry compiler lowers it (`lowerThinInstanceUploadBody`).
+     */
+    uploadThinInstanceMatrices: {
+        features: THIN_INSTANCE_UPDATES.features,
+        parameters: [
+            handle("mesh"),
+            { kind: "typed-array", element: "f32" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: () => "",
+        synchronous: true,
+    },
+    /**
      * A plugin texture's bind after its list's attach: no export names it;
      * the engine reach adds one per texture a folded `plugins` list binds
      * (`pluginTextureReads`), spelled as the entry compiler binds it

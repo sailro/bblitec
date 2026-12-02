@@ -6301,6 +6301,10 @@ class ProgramEmitter {
             realm: () => this.engineProgram?.facts.realm ?? false,
             programEngine: () =>
                 engine && this.hostEngineReference(engine, scope, node),
+            argument: (index) =>
+                call?.kind === "call" || call?.kind === "new-intrinsic"
+                    ? call.arguments[index]?.value
+                    : undefined,
             engineCanvasReceiver: () => {
                 const receiver =
                     call?.kind === "call" && call.callee.kind === "intrinsic"

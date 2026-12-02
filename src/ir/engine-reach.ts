@@ -10,6 +10,8 @@ import ts from "typescript";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { parseHtmlFragments } from "../host-page-parser.js";
 import { uiSelectorId } from "../ui-selector.js";
+import { lowerThinInstanceUploadBody } from "../compiler/thin-instance-upload.js";
+import { thinInstanceUploadOf } from "./thin-instance-uploads.js";
 import {
     lowerUiStaticMarkup,
     uiMarkupChunks,
@@ -289,6 +291,7 @@ import {
     TYPED_ARRAY_ELEMENTS,
     typedArrayElementNamed,
     type TypedArrayElement,
+    THIN_INSTANCE_UPDATES,
 } from "../engine-operations.js";
 import {
     NODE_INPUT_REFUSALS,
@@ -4393,6 +4396,57 @@ function reachOnce(
               }
             : { kind: "texture", storage: "file" };
     };
+    /**
+     * An application's thin-instance upload helper's call
+     * (`foldThinInstanceUploads`): the pin's upload of the pool the mesh
+     * holds, as the entry compiler lowers the helper
+     * (`lowerThinInstanceUploadBody`).
+     */
+    const thinInstanceUpload = (
+        call: IrExpression,
+        mesh: Reached | undefined,
+    ): undefined => {
+        const upload =
+            thinInstanceUploadOf(call) ??
+            refuse(call.node, "A thin-instance upload the IR did not fold.");
+        // A mesh the reach knows records its pool; one only the run knows
+        // holds a pool the program attached (`setThinInstances`), else the
+        // upload throws, as the helper's read of its absent pool does.
+        let attaches = false;
+        for (const fn of program.functions)
+            walkFunction(fn, (value) => {
+                if (engineCallName(value) === "setThinInstances")
+                    attaches = true;
+            });
+        if (mesh === undefined ? !attaches : mesh.kind !== "mesh")
+            return refuse(
+                call.node,
+                "A thin-instance upload takes a mesh the engine reach knows, or one of a program attaching pools.",
+            );
+        for (const feature of THIN_INSTANCE_UPDATES.features)
+            reachFeature(feature, call.node);
+        if (mesh?.kind === "mesh")
+            sceneManifest.recordThinInstanceMesh(mesh.sceneMeshIndex);
+        preparedCalls.set(call, (engine, [owner, matrices, count]) => {
+            const lowered = lowerThinInstanceUploadBody(
+                upload.declaration,
+                upload.parameters,
+                engine,
+                "upload_mesh",
+                "upload_matrices",
+                "upload_count",
+                "upload_pool",
+            );
+            const typed =
+                matrices?.typedArray?.("f32", "uploadThinInstanceMatrices") ??
+                refuse(
+                    call.node,
+                    "A thin-instance upload's matrices are a Float32Array.",
+                );
+            return `[&](const bbl::MeshHandle upload_mesh, const bbl::js::F32Array& upload_matrices, double upload_count) { if (!bbl::handle_at(${engine}.meshes, upload_mesh).thin_instances) throw bbl::js::NamedError("TypeError", "A mesh without a thin-instance pool has no upload."); ${lowered}; }(${owner?.cpp ?? ""}, ${typed}, ${count?.number?.() ?? count?.cpp ?? ""})`;
+        });
+        return undefined;
+    };
     const operation = (
         name: string,
         call: IrExpression,
@@ -4400,6 +4454,8 @@ function reachOnce(
         atRunTime = false,
     ): Reached | undefined => {
         if (name === "bakedBrowserTexture") return bakedTexture(call);
+        if (name === "uploadThinInstanceMatrices")
+            return thinInstanceUpload(call, args[0]);
         const reached = engineOperation(name);
         if (!reached) return refuseUnknownOperation(name, call);
         // A group operation on a property group runs the property one in

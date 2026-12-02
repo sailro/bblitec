@@ -1345,6 +1345,18 @@ template <typename... Args> struct ProgramCallback {
     return js::Callback<void()>(ProgramCallback<>{std::move(function)});
 }
 
+/** A program's function the host calls for a number (a host accessor's getter): its result, ToNumber. */
+struct ProgramNumber {
+    Value function;
+    double operator()() const { return to_number(call(function, Value(), Array<Value>{})); }
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
+};
+
+/** A getter the host calls for a number with no argument (`Object.defineProperty`'s `get`). */
+[[nodiscard]] inline js::Callback<double()> number_callback(Value function) {
+    return js::Callback<double()>(ProgramNumber{std::move(function)});
+}
+
 /** A program's predicate the engine calls back with `Args`, as values: its result, ToBoolean. */
 template <typename... Args> struct ProgramPredicate {
     Value function;

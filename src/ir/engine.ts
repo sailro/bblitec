@@ -292,6 +292,7 @@ export function engineStage(
     foldCompressedJson(program, checker);
     foldPackagedFetches(program);
     foldTopLevelWindowIdentity(program);
+    foldGlobalDefinitions(program);
     lookUpFormItemsOnTheForm(program);
     dispatchCustomEventsWhole(program);
     pruneSettledBranches(program);
@@ -7937,6 +7938,40 @@ function lookUpFormItemsOnTheForm(program: IrProgram): void {
             return {
                 ...expression,
                 callee: { ...expression.callee, receiver: collection.object },
+            };
+        });
+}
+
+/** The intrinsic a definition on the global object is (`foldGlobalDefinitions`). */
+export const GLOBAL_DEFINE_PROPERTY = "Object.defineProperty(globalThis)";
+
+/**
+ * `Object.defineProperty(globalThis, key, descriptor)`, the global object
+ * read by one of its names: a definition on the global object
+ * (`GLOBAL_DEFINE_PROPERTY`) of the key and the descriptor, the global
+ * object, which runs no code, never read as a value.
+ */
+function foldGlobalDefinitions(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                expression.callee.name !== "Object.defineProperty" ||
+                expression.arguments.length !== 3 ||
+                expression.arguments.some((argument) => argument.spread)
+            )
+                return undefined;
+            const target = unview(expression.arguments[0]!.value);
+            if (
+                target.kind !== "global" ||
+                !["globalThis", "window", "self"].includes(target.name)
+            )
+                return undefined;
+            return {
+                ...expression,
+                callee: { ...expression.callee, name: GLOBAL_DEFINE_PROPERTY },
+                arguments: expression.arguments.slice(1),
             };
         });
 }

@@ -8,6 +8,8 @@ import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
     DISPATCH_WINDOW_CUSTOM_EVENT,
     FORM_NAMED_ITEM,
+    GLOBAL_DEFINE_PROPERTY,
+    generationValue,
     type GenerationValue,
     possibleValues,
     recordMember,
@@ -15,6 +17,10 @@ import {
     unview,
 } from "./engine.js";
 import type { IrArgument, IrExpression, IrFunction } from "./model.js";
+import {
+    defineHostAccessor,
+    globalDefinitionRefusal,
+} from "../compiler/host-globals.js";
 import {
     svgCreationFeatures,
     svgCreationRefusal,
@@ -202,6 +208,8 @@ export interface IntrinsicSpelling {
     realm(): boolean;
     /** The C++ naming the engine the program creates, or undefined in a program without one. */
     programEngine(): string | undefined;
+    /** The IR expression of the call's argument at `index`; undefined where it has none. */
+    argument(index: number): IrExpression | undefined;
     /** Whether the call's receiver is the canvas the program's engine was created on (`EngineFacts.engineCanvases`). */
     engineCanvasReceiver(): boolean;
     /** The DOM library interface the call's receiver is typed as (`HTMLCanvasElement`); undefined for another. */
@@ -1778,6 +1786,61 @@ function documentListenerRows(): [string, Speller][] {
         ["document.removeEventListener", change(true)],
         ["Element.prototype.requestPointerLock", pointerLock("request")],
         ["document.exitPointerLock", pointerLock("exit")],
+    ];
+}
+
+/**
+ * `Object.defineProperty(globalThis, name, { get, configurable })` in an
+ * application realm: a host accessor (`devicePixelRatio`) the getter
+ * answers (`defineHostAccessor`), as the entry compiler defines it; the
+ * descriptor a literal of a getter and a known `configurable`.
+ */
+function hostAccessorRows(): [string, Speller][] {
+    return [
+        [
+            GLOBAL_DEFINE_PROPERTY,
+            (call, spelling) => {
+                const [key, descriptor] = plainArguments(call, spelling, 2, 2);
+                const literal = spelling.argument(1);
+                const fields = literal && unview(literal);
+                const name = key?.constant?.value;
+                if (!spelling.realm() || typeof name !== "string")
+                    return spelling.refuse(
+                        "Object.defineProperty other than a host accessor of an application realm's global object is not spelled yet.",
+                    );
+                const refusal = globalDefinitionRefusal(name);
+                if (refusal)
+                    spelling.refuse(`Object.defineProperty ${refusal}`);
+                const names =
+                    fields?.kind === "object"
+                        ? fields.layout.fields.map((field) => field.name)
+                        : [];
+                const configurable =
+                    fields?.kind === "object"
+                        ? fields.fields[names.indexOf("configurable")]
+                        : undefined;
+                const known = configurable && generationValue(configurable);
+                const getter =
+                    fields?.kind === "object"
+                        ? fields.fields[names.indexOf("get")]
+                        : undefined;
+                if (
+                    !getter ||
+                    unview(getter).kind !== "closure" ||
+                    names.some(
+                        (each) => each !== "get" && each !== "configurable",
+                    ) ||
+                    (configurable !== undefined && typeof known !== "boolean")
+                )
+                    spelling.refuse(
+                        `Object.defineProperty defines the global ${name} only with a getter and a known configurable.`,
+                    );
+                return {
+                    cpp: `[&](const bbl::ir::Value descriptor) { bbl::ir::PropertyCache getter; ${defineHostAccessor(name, 'bbl::ir::number_callback(bbl::ir::get(descriptor, "get", getter))', known === true)} }(${spelling.convert(descriptor!, "value")})`,
+                    held: "void",
+                };
+            },
+        ],
     ];
 }
 
@@ -3722,6 +3785,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...windowObjectRows(),
     ...windowListenerRows(),
     ...documentListenerRows(),
+    ...hostAccessorRows(),
     ...webStorageRows(),
     ...collectionRows(),
     ...regexpRows(),

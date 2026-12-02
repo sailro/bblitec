@@ -12,7 +12,10 @@ import { thinInstanceOwnershipFailure } from "./thin-instance-admission.js";
 import { reachFeatureIn } from "./compiler/feature-reach.js";
 import { projectCompileResult } from "./compiler/compile-result.js";
 import { entryOptions } from "./compiler/entry-options.js";
-import { lowerThinInstanceUploadBody } from "./compiler/thin-instance-upload.js";
+import {
+    lowerThinInstanceUploadBody,
+    thinInstanceUploadParameters,
+} from "./compiler/thin-instance-upload.js";
 import {
     isNonThenableDataType,
     readsErasedVoid,
@@ -3874,24 +3877,10 @@ class Compiler implements LoweringServices {
         const declaration = this.symbols
             .valueSymbol(callee)
             ?.declarations?.find(ts.isFunctionDeclaration);
-        if (!declaration?.body || declaration.parameters.length !== 3) {
-            return undefined;
-        }
-        const names = declaration.parameters.map(({ name }) => name);
-        if (!names.every(ts.isIdentifier)) return undefined;
-        const [meshParameter, bufferParameter, countParameter] = names.map(
-            (name) => name.text,
-        );
-        if (
-            !this.isDirectThinInstanceUploadBody(
-                declaration.body,
-                meshParameter!,
-                bufferParameter!,
-                countParameter!,
-            )
-        ) {
-            return undefined;
-        }
+        const parameters =
+            declaration &&
+            thinInstanceUploadParameters(this.checker, declaration);
+        if (!declaration || !parameters) return undefined;
         this.expectArgumentCount(call, 3, 3);
         const mesh = this.bindings.pinValueToTemporary(
             this.compileValue(argumentAt(call, 0)),
@@ -3923,7 +3912,7 @@ class Compiler implements LoweringServices {
             kind: "void",
             cpp: lowerThinInstanceUploadBody(
                 declaration,
-                [meshParameter!, bufferParameter!, countParameter!],
+                parameters,
                 this.requireEngine(mesh, call),
                 mesh.cpp,
                 matrices.cpp,
@@ -4009,64 +3998,6 @@ class Compiler implements LoweringServices {
                 `${this.requireEngine(texture, call)}, ` +
                 `${texture.cpp}, ${pixelValue.cpp})`,
         };
-    }
-
-    private isDirectThinInstanceUploadBody(
-        body: ts.Block,
-        meshParameter: string,
-        bufferParameter: string,
-        countParameter: string,
-    ): boolean {
-        let thinInstancesRead = false;
-        let directUpload = false;
-        const dirtyFields = new EmissionSet<string>();
-        const visit = (root: ts.Node): void =>
-            forEachAnalysisNode(root, (node) => {
-                if (
-                    ts.isPropertyAccessExpression(node) &&
-                    node.name.text === "thinInstances" &&
-                    ts.isIdentifier(node.expression) &&
-                    node.expression.text === meshParameter
-                ) {
-                    thinInstancesRead = true;
-                }
-                if (
-                    ts.isCallExpression(node) &&
-                    namedMember(this.checker, node.expression)?.name ===
-                        "writeBuffer" &&
-                    node.arguments.length === 5
-                ) {
-                    const source = argumentAt(node, 2);
-                    const offset = argumentAt(node, 3);
-                    const size = argumentAt(node, 4);
-                    directUpload =
-                        ts.isPropertyAccessExpression(source) &&
-                        source.name.text === "buffer" &&
-                        ts.isIdentifier(source.expression) &&
-                        source.expression.text === bufferParameter &&
-                        ts.isPropertyAccessExpression(offset) &&
-                        offset.name.text === "byteOffset" &&
-                        ts.isIdentifier(offset.expression) &&
-                        offset.expression.text === bufferParameter &&
-                        ts.isBinaryExpression(size) &&
-                        size.operatorToken.kind ===
-                            ts.SyntaxKind.AsteriskToken &&
-                        ts.isIdentifier(size.left) &&
-                        size.left.text === countParameter &&
-                        ts.isNumericLiteral(size.right) &&
-                        Number(size.right.text) === 64;
-                }
-                if (
-                    ts.isPropertyAccessExpression(node) &&
-                    ["_version", "_dirtyMin", "_dirtyMax"].includes(
-                        node.name.text,
-                    )
-                ) {
-                    dirtyFields.add(node.name.text);
-                }
-            });
-        visit(body);
-        return thinInstancesRead && directUpload && dirtyFields.size === 3;
     }
 
     public guardStaticConstructionRead(operation: string): void {
