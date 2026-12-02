@@ -11908,6 +11908,7 @@ function reachOnce(
                             for (const feature of intrinsicCallFeatures(
                                 name,
                                 expression.arguments,
+                                checker,
                             ))
                                 reachFeature(feature, expression.node);
                     },

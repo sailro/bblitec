@@ -5757,8 +5757,9 @@ function dropSurfaceParameters(
 /**
  * The surface canvases' lookups (`surfaceCanvasLocals`), erased once the
  * host's erasure ran (`eraseBrowserHost`): what still reads one is a size
- * read (`canvasSizeAxis`), which emission spells over the engine; any
- * other use refuses. Returns the erased lookups.
+ * read (`canvasSizeAxis`) or a measure of its box (`getBoundingClientRect`),
+ * which emission spells over the engine; any other use refuses. Returns
+ * the erased lookups.
  */
 function eraseSurfaceCanvases(
     program: IrProgram,
@@ -5768,13 +5769,18 @@ function eraseSurfaceCanvases(
     const sized = new Set<IrExpression>();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (expression.kind !== "property") return;
-            const owner = unview(expression.object);
-            if (
-                owner.kind === "local" &&
-                surfaces.has(owner.local) &&
+            const owner =
+                expression.kind === "property" &&
                 canvasSizeAxis(expression.name)
-            )
+                    ? unview(expression.object)
+                    : expression.kind === "call" &&
+                        expression.callee.kind === "intrinsic" &&
+                        expression.callee.name ===
+                            "Element.prototype.getBoundingClientRect" &&
+                        expression.callee.receiver
+                      ? unview(expression.callee.receiver)
+                      : undefined;
+            if (owner?.kind === "local" && surfaces.has(owner.local))
                 sized.add(owner);
         });
     for (const fn of program.functions)
@@ -5786,7 +5792,7 @@ function eraseSurfaceCanvases(
             )
                 refuse(
                     expression.node,
-                    "The canvas that is the engine's surface is read here other than as an engine operation's surface, a dataset instrumentation write or its size.",
+                    "The canvas that is the engine's surface is read here other than as an engine operation's surface, a dataset instrumentation write, its size or its measured box.",
                 );
         });
     const erased: ts.Node[] = [];

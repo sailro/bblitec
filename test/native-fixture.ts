@@ -1049,13 +1049,17 @@ export function writeFixtureHeaders(
 
 /** The defines a program run in `headlessRealmHost` builds with. */
 /** The feature macros the IR runtime reads (`ir_runtime.hpp` includes their headers). */
-const IR_RUNTIME_MACROS: readonly string[] = ["BBLITE_WEB_OBJECTS"];
+const IR_RUNTIME_MACROS: readonly string[] = [
+    "BBLITE_WEB_OBJECTS",
+    "BBLITE_JSON_TO_JSON",
+];
 
 /**
  * A generated IR program's runtime macros its manifest's features reach,
  * as fixture flags, as a scene build's macro headers define them: the
  * HostObject slot where it holds a web platform object
- * (platform:web-objects).
+ * (platform:web-objects), JSON.stringify's toJSON step
+ * (data:json-to-json).
  */
 export function irRuntimeMacroFlags(features: readonly string[]): string[] {
     return featureMacros

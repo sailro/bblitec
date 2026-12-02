@@ -998,6 +998,20 @@ export const GPU_PICKING = {
     /** A pick's surface normal (picking-helpers.ts), world or local, null where none: the detailed pipeline's. */
     normal: (info: string, world: string): string =>
         `bbl::picked_normal(${info}, ${world})`,
+    /**
+     * A pick's `pickedMesh` as a program value: the mesh or splat mesh it
+     * hit, null for a miss and for a billboard sprite (the pin hangs that
+     * on `_spritePick` instead).
+     */
+    pickedNode: (info: string): string =>
+        `[](const bbl::PickingInfo& info) -> bbl::ir::Value { switch (info.picked_kind) { case bbl::PickedNodeKind::mesh: return bbl::ir::box_engine(bbl::picked_mesh(info)); case bbl::PickedNodeKind::splat_mesh: return bbl::ir::box_engine(bbl::SplatMeshHandle{info.picked_index}); default: return bbl::ir::Value(bbl::js::Null{}); } }(${info})`,
+    /**
+     * A pick's `ray` as a program value: the pin's `{ origin, direction,
+     * length }` a detailed pick made, null for a basic one
+     * (`info.ray = detailed ? pickRay : null`).
+     */
+    ray: (info: string): string =>
+        `[](const bbl::PickingInfo& info) -> bbl::ir::Value { if (!info.ray) return bbl::ir::Value(bbl::js::Null{}); static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"origin", "direction", "length"}); return bbl::ir::make_object(shape, {bbl::ir::tuple_value(bbl::js::Tuple<3>{info.ray->origin}), bbl::ir::tuple_value(bbl::js::Tuple<3>{info.ray->direction}), bbl::ir::Value(info.ray->length)}); }(${info})`,
 } as const;
 
 /**
@@ -4965,6 +4979,26 @@ export function renderTextureSamplerCpp(
     return `bbl::set_render_texture_sampler(${engine}, ${reference}, ${sampler});`;
 }
 
+/**
+ * An optional world point (`applyPhysicsImpulse`'s): none for null or
+ * undefined, an `{ x, y, z }` literal's lanes, or, for a value the run
+ * chooses (`point ? { ... } : undefined`), none where it is nullish and its
+ * lanes, each ToNumber, otherwise.
+ */
+function optionalPhysicsPointCpp(point: SpelledField): string {
+    if (point.isNull) return "std::optional<bbl::Vec3d>{}";
+    const lanes = (["x", "y", "z"] as const).map((lane) => point.field?.(lane));
+    if (lanes.every((lane) => lane !== undefined))
+        return `std::optional<bbl::Vec3d>{bbl::Vec3d{${lanes
+            .map((lane, index) =>
+                spelledNumber(lane, `A point's ${"xyz"[index]!}`),
+            )
+            .join(", ")}}}`;
+    const boxed =
+        point.boxed?.() ?? point.fail("A point is held as a value here.");
+    return `[](const bbl::ir::Value& point) -> std::optional<bbl::Vec3d> { if (bbl::ir::is_nullish(point)) return std::nullopt; bbl::ir::PropertyCache x, y, z; return bbl::Vec3d{bbl::ir::to_number(bbl::ir::get(point, "x", x)), bbl::ir::to_number(bbl::ir::get(point, "y", y)), bbl::ir::to_number(bbl::ir::get(point, "z", z))}; }(${boxed})`;
+}
+
 /** `getPhysicsBodyInstanceCount`: how many native bodies a (thin-instanced) body holds, as both pipelines spell it. */
 export function physicsBodyInstanceCountCpp(body: string): string {
     return `bbl::upstream::get_physics_body_instance_count(${body})`;
@@ -6870,6 +6904,46 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [body, type]) =>
             `bbl::upstream::set_physics_body_prestep_type(${body}, ${type})`,
+        synchronous: true,
+    },
+    /** The world's own fixed step, in milliseconds. */
+    setPhysicsTimestepMs: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [world, milliseconds]) =>
+            `bbl::upstream::set_physics_timestep_ms(${world}, ${milliseconds})`,
+        synchronous: true,
+    },
+    /** An impulse on a body, at a world point the run may give (`optionalPhysicsPointCpp`). */
+    applyPhysicsImpulse: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            {
+                kind: "bag",
+                spell: (impulse) =>
+                    `bbl::Vec3d{${(["x", "y", "z"] as const)
+                        .map((lane) =>
+                            spelledNumber(
+                                impulse.field?.(lane) ??
+                                    impulse.fail(
+                                        "An impulse is an { x, y, z } object literal here.",
+                                    ),
+                                `An impulse's ${lane}`,
+                            ),
+                        )
+                        .join(", ")}}`,
+            },
+            { kind: "bag", spell: optionalPhysicsPointCpp },
+        ],
+        required: 3,
+        spell: (_engine, [world, body, impulse, point]) =>
+            `bbl::upstream::apply_physics_impulse(${world}, ${body}, ${impulse}, ${point ?? "std::optional<bbl::Vec3d>{}"})`,
         synchronous: true,
     },
     setPhysicsBodyMass: {

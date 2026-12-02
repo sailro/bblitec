@@ -3931,6 +3931,12 @@ export type Feature =
      * never writes or reads a document links nothing for it.
      */
     | "data:json"
+    /**
+     * An IR program's `JSON.stringify` of a value whose type declares
+     * `toJSON` (or does not say): the IR runtime serializes an object as
+     * what its `toJSON` returns (BBLITE_JSON_TO_JSON).
+     */
+    | "data:json-to-json"
     | "data:locale"
     /** BigInt values and BigInt64/BigUint64 arrays: brings js_bigint.hpp. */
     | "data:bigint"
