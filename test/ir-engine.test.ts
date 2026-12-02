@@ -12651,3 +12651,73 @@ main().catch(console.error);
             error.detail?.startsWith("A particle column written with a value the run computes") === true,
     );
 });
+
+test("creates a line material, draws a line system through it and replaces its geometry", (t) => {
+    const source = (extra: string) => `import { addToScene, createArcRotateCamera, createEngine, createLineMaterial, createLineSystem, createSceneContext, registerScene, startEngine, updateLineSystem } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createLineMaterial({ useVertexAlpha: true });
+    const mesh = createLineSystem(engine, { name: "lines", lines: [[{ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 0 }]], material${extra} });
+    updateLineSystem(engine, mesh, { lines: [[{ x: 0, y: 1, z: 0 }, { x: 1, y: 0, z: 0 }]] });
+    addToScene(scene, mesh);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(""), { fileName: "line-material.ts" });
+    assert.match(cpp, /bbl::MaterialHandle (\w+) = bbl::create_shader_material\(\w+, \d+u\);[\s\S]*bbl::create_line_system\(\w+, "lines", [^;]*, \{\}, \1\)/);
+    assert.match(cpp, /bbl::update_line_system\(\w+, \w+, std::vector<std::vector<bbl::Vec3>>\{\{bbl::Vec3\{0\.0f, 1\.0f, 0\.0f\}/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/line-material");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // The material owns its flags: the system names none of them.
+    assert.throws(
+        () => compileIrSource(source(", useVertexAlpha: false"), { fileName: "line-material.ts" }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith("A line system given a `material` cannot also set `useVertexAlpha`") === true,
+    );
+});
+
+test("attaches a configurable free control whose detach function a scene's disposal takes", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { attachConfigurableFreeControl, createEngine, createFreeCamera, createSceneContext, onSceneDispose, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createFreeCamera({ x: 0, y: 2, z: -5 }, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    onSceneDispose(scene, attachConfigurableFreeControl(camera, canvas, scene, { upKeys: ["Space"], fastMultiplier: 5 }));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "configurable-free.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(bbl::ir::Value\(bbl::ir::Function\(bbl::js::make_closure\(std::tuple<bbl::js::Callback<void\(\)>>\{bbl::attach_configurable_free_control\(\w+, \w+, \w+, bbl::ConfigurableFreeControlOptions\{std::vector<std::string>\{[^}]*\}, std::nullopt, std::nullopt, 5\.0\}\)\}/,
+    );
+    assert.ok(manifest.features.includes("camera:configurable-free"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/configurable-free");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});

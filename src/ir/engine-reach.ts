@@ -227,6 +227,7 @@ import {
 import { eventParameterUse, eventReaderRefusal } from "./event-records.js";
 import {
     engineCallName,
+    detachCall,
     generationValue,
     callbackFunction,
     engineConstantName,
@@ -456,10 +457,17 @@ import {
     LINE_SYSTEM_SHAPE,
     lineRowsCpp,
     lineSystemCreationCpp,
+    lineMaterialCreationCpp,
+    lineSystemUpdateCpp,
+    lineSystemOwnedOption,
+    lineSystemOwnedRefusal,
+    LINE_MATERIAL_OPTIONS,
+    LINE_MATERIAL_REFUSALS,
 } from "../compiler/intrinsics/line.js";
 import {
     lineMaterialPermutation,
     reachLineMaterialProgram,
+    lineMaterialOwnColor,
     type ReachedLineMaterial,
 } from "../compiler/line-material.js";
 import {
@@ -6235,23 +6243,50 @@ function reachOnce(
                         call.node,
                         "createLineSystem's options are an object literal here.",
                     );
-                const system = lineSystemOptions(options);
-                checkLineThinInstanceFlags(
-                    system.flags.useThinInstances,
-                    system.flags.useThinInstanceColors,
-                    (message) => refuse(options.node, message),
+                const value = lineOptionValues(
+                    options,
+                    LINE_SYSTEM_OPTIONS,
+                    LINE_SYSTEM_SHAPE.supported,
                 );
+                const system = {
+                    name: lineName(options, value, LINE_SYSTEM_SHAPE.name),
+                    ...lineGeometry(options, value, LINE_SYSTEM_SHAPE.missing),
+                };
                 const context = { sceneManifest, fail: refuse };
-                const variant = reachLineMaterialProgram(
-                    context,
-                    call.node,
-                    system.flags,
-                );
-                sceneManifest.recordSceneMaterialSlot();
+                // A material the call passes owns every option but the
+                // geometry's; else the call's own flags make one, its
+                // vertex-colour fork the geometry's.
+                const supplied = objectField(options, "material");
+                const owned =
+                    supplied &&
+                    lineSystemOwnedOption([
+                        ...(objectFields(options)?.keys() ?? []),
+                    ]);
+                if (owned)
+                    return refuse(options.node, lineSystemOwnedRefusal(owned));
+                const material = supplied && boundValue(supplied);
+                const variantName = supplied
+                    ? material?.kind === "material" &&
+                      material.value.shaderVariant !== undefined
+                        ? material.value.shaderVariant
+                        : refuse(supplied.node, LINE_MATERIAL_REFUSALS.material)
+                    : undefined;
+                const variant =
+                    variantName === undefined
+                        ? reachLineMaterialProgram(context, call.node, {
+                              ...lineMaterialKnownFlags(options, value),
+                              useVertexColor: system.colors !== undefined,
+                          })
+                        : undefined;
+                if (variant) sceneManifest.recordSceneMaterialSlot();
                 checkLineSystemPermutation(
-                    lineMaterialPermutation(context, variant.name, call.node),
+                    lineMaterialPermutation(
+                        context,
+                        variantName ?? variant!.name,
+                        call.node,
+                    ),
                     system.colors !== undefined,
-                    (message) => refuse(options.node, message),
+                    (message) => refuse((supplied ?? options).node, message),
                 );
                 const sceneMeshIndex = sceneManifest.recordSceneMesh(
                     "from-data",
@@ -6261,7 +6296,7 @@ function reachOnce(
                         hasColors: system.colors !== undefined,
                     },
                 );
-                preparedCalls.set(call, (_engine, [engine]) => {
+                preparedCalls.set(call, (_engine, [engine, bag]) => {
                     const owner =
                         engine?.cpp ??
                         refuse(call.node, "createLineSystem takes its engine.");
@@ -6271,10 +6306,84 @@ function reachOnce(
                         lineRowsCpp("bbl::Vec3", system.lines),
                         system.colors &&
                             lineRowsCpp("bbl::Vec4", system.colors),
-                        `bbl::create_shader_material(${owner}, ${variant.id}u)`,
+                        variant
+                            ? lineMaterialCreationCpp(owner, variant.id)
+                            : (bag?.field?.("material")?.cpp ??
+                                  refuse(
+                                      call.node,
+                                      "A line system's material is not spelled here.",
+                                  )),
                     );
                 });
                 return { kind: "mesh", sceneMeshIndex };
+            }
+            // A line material of the permutation its flags settle; one
+            // whose colour differs from its program's registered one sets
+            // its own uniform, which is not reached yet.
+            case "createLineMaterial": {
+                const options = argument(call, 0);
+                if (options && unview(options).kind !== "object")
+                    return refuse(options.node, LINE_MATERIAL_REFUSALS.options);
+                const value = options
+                    ? lineOptionValues(
+                          options,
+                          LINE_MATERIAL_OPTIONS,
+                          LINE_MATERIAL_REFUSALS.options,
+                      )
+                    : () => undefined;
+                if (options) lineName(options, value, "");
+                const flags = lineMaterialKnownFlags(options ?? call, value);
+                sceneManifest.recordSceneMaterialSlot();
+                const context = { sceneManifest, fail: refuse };
+                const variant = reachLineMaterialProgram(
+                    context,
+                    call.node,
+                    flags,
+                );
+                if (
+                    lineMaterialOwnColor(
+                        context,
+                        variant.name,
+                        call.node,
+                        flags.color,
+                    )
+                )
+                    return refuse(
+                        call.node,
+                        "A line material whose colour differs from the one its program registered sets its own lineColor uniform, which is not reached yet.",
+                    );
+                preparedCalls.set(call, (engine) =>
+                    lineMaterialCreationCpp(engine, variant.id),
+                );
+                return {
+                    kind: "material",
+                    value: { kind: "material", cpp: "", shaderVariant: variant.name },
+                };
+            }
+            // A line system's geometry replaced, rows generation knows.
+            case "updateLineSystem": {
+                const options = argument(call, 2);
+                if (!options)
+                    return refuse(call.node, LINE_MATERIAL_REFUSALS.update);
+                const geometry = lineGeometry(
+                    options,
+                    lineOptionValues(
+                        options,
+                        ["lines", "colors"],
+                        LINE_MATERIAL_REFUSALS.update,
+                    ),
+                    "A line-system update requires its `lines`.",
+                );
+                preparedCalls.set(call, (engine, operands) =>
+                    lineSystemUpdateCpp(
+                        engine,
+                        spelledOperand(call, name, operands)(1).cpp,
+                        lineRowsCpp("bbl::Vec3", geometry.lines),
+                        geometry.colors &&
+                            lineRowsCpp("bbl::Vec4", geometry.colors),
+                    ),
+                );
+                return undefined;
             }
             // The pin's grid, folded from options generation knows.
             case "createGridMaterial": {
@@ -10344,6 +10453,8 @@ function reachOnce(
                 continue;
             const callback = argument(call, index);
             const fn = callback && callbackFunction(callback);
+            // The detach function an engine operation returns, natively a callback.
+            if (!fn && callback && detachCall(callback)) continue;
             if (!fn)
                 refuse(
                     callback?.node ?? call.node,
@@ -13140,45 +13251,44 @@ function engineOptions(options: IrExpression): {
 }
 
 /**
- * `createLineSystem`'s options, an object literal generation knows: its
- * mesh name, its rows of `{ x, y, z }` points and of `{ r, g, b, a }`
- * colours (one per point, as the pin checks), and its material's flags
- * through the pin's defaults (`lineMaterialFlags`'); a supplied
- * `material` is not reached yet.
+ * A line call's options, an object literal generation knows of the names
+ * `names` (`refusal` otherwise): each named one's generation value.
  */
-function lineSystemOptions(options: IrExpression): {
-    readonly name: string;
-    readonly lines: number[][][];
-    readonly colors?: number[][][];
-    readonly flags: ReachedLineMaterial & {
-        useThinInstances: boolean;
-        useThinInstanceColors: boolean;
-    };
-} {
+function lineOptionValues(
+    options: IrExpression,
+    names: readonly string[],
+    refusal: string,
+): (name: string) => GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined {
     const object = unview(options);
-    const names: readonly string[] = LINE_SYSTEM_OPTIONS;
     if (
         object.kind !== "object" ||
         object.layout.fields.some((field) => !names.includes(field.name))
     )
-        return refuse(options.node, LINE_SYSTEM_SHAPE.supported);
-    if (objectField(options, "material"))
-        refuse(
-            options.node,
-            "A line system given a material is not reached yet.",
-        );
-    const document = (name: string) => {
+        return refuse(options.node, refusal);
+    return (name) => {
         const field = objectField(options, name);
         return field ? generationDocument(field) : undefined;
     };
+}
+
+/**
+ * A line call's geometry: its rows of `{ x, y, z }` points (`missing`
+ * where it names none) and of `{ r, g, b, a }` colours, one per point, as
+ * the pin checks.
+ */
+function lineGeometry(
+    options: IrExpression,
+    value: ReturnType<typeof lineOptionValues>,
+    missing: string,
+): { readonly lines: number[][][]; readonly colors?: number[][][] } {
     const rows = (
         name: string,
         lanes: readonly string[],
     ): number[][][] | undefined => {
-        const value = document(name);
-        if (value === undefined) return undefined;
+        const known = value(name);
+        if (known === undefined) return undefined;
         const read = (
-            value === UNKNOWN_AT_GENERATION ? undefined : knownList(value)
+            known === UNKNOWN_AT_GENERATION ? undefined : knownList(known)
         )?.map((row) =>
             knownList(row)?.map((point) => recordLanes(point, lanes)),
         );
@@ -13192,13 +13302,11 @@ function lineSystemOptions(options: IrExpression): {
         )
             return refuse(
                 options.node,
-                `createLineSystem's ${name} are rows of { ${lanes.join(", ")} } generation knows here.`,
+                `A line call's ${name} are rows of { ${lanes.join(", ")} } generation knows here.`,
             );
         return read;
     };
-    const lines =
-        rows("lines", ["x", "y", "z"]) ??
-        refuse(options.node, LINE_SYSTEM_SHAPE.missing);
+    const lines = rows("lines", ["x", "y", "z"]) ?? refuse(options.node, missing);
     const colors = rows("colors", ["r", "g", "b", "a"]);
     if (colors) {
         if (colors.length !== lines.length)
@@ -13212,46 +13320,72 @@ function lineSystemOptions(options: IrExpression): {
                 "Line system data requires one color per point.",
             );
     }
+    return { lines, ...(colors ? { colors } : {}) };
+}
+
+/**
+ * A line material's flags through the pin's defaults (the entry compiler's
+ * `lineMaterialFlags`), its thin-instance pair checked; `options` is the
+ * call where it names none.
+ */
+function lineMaterialKnownFlags(
+    options: IrExpression,
+    value: ReturnType<typeof lineOptionValues>,
+): ReachedLineMaterial & {
+    useThinInstances: boolean;
+    useThinInstanceColors: boolean;
+} {
     const flag = (name: string, fallback: boolean): boolean => {
-        const value = document(name);
-        if (value === undefined) return fallback;
-        return typeof value === "boolean"
-            ? value
+        const known = value(name);
+        if (known === undefined) return fallback;
+        return typeof known === "boolean"
+            ? known
             : refuse(
                   options.node,
-                  `createLineSystem's ${name} is a boolean generation knows here.`,
+                  `A line material's ${name} is a boolean generation knows here.`,
               );
     };
-    const name = document("name");
-    if (name !== undefined && typeof name !== "string")
-        refuse(
-            options.node,
-            "createLineSystem's name is a string generation knows here.",
-        );
-    const color = document("color");
+    const color = value("color");
     const colorLanes =
-        color === undefined
-            ? undefined
-            : recordLanes(color, ["r", "g", "b", "a"]);
+        color === undefined ? undefined : recordLanes(color, ["r", "g", "b", "a"]);
     if (color !== undefined && !(colorLanes && isRgba(colorLanes)))
         refuse(
             options.node,
-            "createLineSystem's color is an { r, g, b, a } generation knows here.",
+            "A line material's color is an { r, g, b, a } generation knows here.",
         );
+    const useThinInstances = flag("useThinInstances", false);
+    const useThinInstanceColors = flag("useThinInstanceColors", false);
+    checkLineThinInstanceFlags(
+        useThinInstances,
+        useThinInstanceColors,
+        (message) => refuse(options.node, message),
+    );
     return {
-        name: typeof name === "string" ? name : LINE_SYSTEM_SHAPE.name,
-        lines,
-        ...(colors ? { colors } : {}),
-        flags: {
-            // createLineSystem infers the vertex-colour fork from the
-            // geometry rather than taking it as an option.
-            useVertexColor: colors !== undefined,
-            useVertexAlpha: flag("useVertexAlpha", true),
-            useThinInstances: flag("useThinInstances", false),
-            useThinInstanceColors: flag("useThinInstanceColors", false),
-            ...(colorLanes && isRgba(colorLanes) ? { color: colorLanes } : {}),
-        },
+        useVertexColor: flag("useVertexColor", false),
+        useVertexAlpha: flag("useVertexAlpha", true),
+        useThinInstances,
+        useThinInstanceColors,
+        ...(colorLanes && isRgba(colorLanes) ? { color: colorLanes } : {}),
+        ...(value("depthWrite") === undefined
+            ? {}
+            : { depthWrite: flag("depthWrite", true) }),
     };
+}
+
+/** A line call's `name`, a string generation knows, else `fallback`. */
+function lineName(
+    options: IrExpression,
+    value: ReturnType<typeof lineOptionValues>,
+    fallback: string,
+): string {
+    const name = value("name");
+    if (name === undefined) return fallback;
+    return typeof name === "string"
+        ? name
+        : refuse(
+              options.node,
+              "A line call's name is a string generation knows here.",
+          );
 }
 
 /** A record's numbers at `lanes`, in order, where generation knows each; undefined otherwise. */
