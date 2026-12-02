@@ -7332,6 +7332,71 @@ main().catch(console.error);
     );
 });
 
+test("walks a forEach callback over a literal list per element in run order, its switch settled by the element", () => {
+    const source = (list: string) => `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createPhysicsViewer, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyShape, showPhysicsBody, startEngine } from "babylon-lite";
+import type { PhysicsViewer, PhysicsWorld, Mesh } from "babylon-lite";
+const SIZES = ${list};
+function sized(kind: number): number {
+    switch (kind) {
+        case 1:
+            return 1;
+        case 2:
+            return 2;
+        default:
+            return 3;
+    }
+}
+function show(world: PhysicsWorld, viewer: PhysicsViewer, box: Mesh): void {
+    const shape = createPhysicsShape(world, { type: PhysicsShapeType.BOX, parameters: { center: { x: 0, y: 0, z: 0 }, extents: { x: 1, y: 1, z: 1 } } });
+    const body = createPhysicsBody(world, box, PhysicsMotionType.STATIC);
+    setPhysicsBodyShape(world, body, shape);
+    showPhysicsBody(viewer, body);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const viewer = createPhysicsViewer(scene, world);
+    SIZES.forEach((entry, i) => {
+        const box = createBox(engine, sized(entry.kind) + i);
+        addToScene(scene, box);
+        if (entry.kind === 3) return;
+        show(world, viewer, box);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    // Each element's walk shows its body in run order, its early return
+    // ending that element's call, the switch settled by its kind.
+    const { cpp } = compileIrSource(
+        source("[{ kind: 1 }, { kind: 2 }, { kind: 3 }]"),
+        { fileName: "for-each.ts" },
+    );
+    assert.match(cpp, /bbl::upstream::show_physics_body\(\w+, \w+, \d+u\)/);
+    // A list the program may change is walked out of run order, where the
+    // shown body refuses.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "[{ kind: 1 }, { kind: 2 }]; SIZES.push({ kind: 3 })",
+                ),
+                { fileName: "for-each-changed.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail.startsWith(
+                "An engine operation that records per call, where the engine reach does not walk it once in run order",
+            ),
+    );
+});
+
 test("binds bodies and child shapes to scene-node parameters whose calls pass meshes and transform nodes", () => {
     const source = (extra: string) => `import HavokPhysics from "@babylonjs/havok";
 import { addPhysicsShapeChildFromParent, addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createSceneContext, createTransformNode, PhysicsMotionType, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
