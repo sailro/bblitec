@@ -11755,6 +11755,47 @@ window.addEventListener("resize", () => draw(canvas, target));
     assert.ok(!manifest.features.includes("platform:window"));
 });
 
+test("holds a Sprite2D handle as the pin's record of its layer and id, and plays sprite animations stepped by the program", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addSprite2D, createEngine, createGridSpriteAtlas, createSolidTexture2D, createSprite2DLayer, createSpriteAnimationManager, createSpriteRenderer, enableSprite2DYSort, getSprite2DHandleIndex, playSprite2DAnimation, registerSpriteRenderer, setSprite2DYSortHandleBias, startEngine, updateSprite2D, updateSpriteAnimationManager } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const atlas = createGridSpriteAtlas(createSolidTexture2D(engine, 1, 1, 1, 1), { cellWidthPx: 1, cellHeightPx: 1, columns: 1, rows: 1 });
+const layer = createSprite2DLayer(atlas, { capacity: 2, depth: "none" });
+const sprite = addSprite2D(layer, { positionPx: [10, 20], frame: 0 });
+const state = enableSprite2DYSort(layer, { defaultBias: 2 });
+updateSprite2D(sprite, { positionPx: [30, 40] });
+setSprite2DYSortHandleBias(sprite, 5);
+const manager = createSpriteAnimationManager();
+playSprite2DAnimation(manager, sprite, 0, 3, true, 100, { removeWhenFinished: false });
+for (let step = 0; step < 4; step++) updateSpriteAnimationManager(manager, 100);
+const renderer = createSpriteRenderer(engine, { layers: [layer] });
+renderer._beforeUpdate.push(() => updateSprite2D(sprite, { frame: 1 }));
+registerSpriteRenderer(renderer);
+await startEngine(engine);
+console.log(getSprite2DHandleIndex(sprite), state.enabled);
+`,
+        { fileName: "sprite-handles.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"layer", "id"\}\), \{bbl::ir::box_engine<bbl::Sprite2DLayerHandle>\(layer\), bbl::ir::Value\(bbl::add_sprite_2d\(/,
+    );
+    for (const spelled of [
+        /bbl::update_sprite_2d_id\([^;]*, layer, id, /,
+        /bbl::set_sprite_2d_y_sort_bias_id\([^;]*, layer, id, 5(?:\.0)?\)/,
+        /bbl::enable_sprite_2d_y_sort\([^;]*std::optional<double>\{2(?:\.0)?\}/,
+        /bbl::upstream::create_sprite_animation_manager\(/,
+        /bbl::SpriteAnimationTarget\{bbl::SpriteAnimationTargetKind::sprite_2d, layer, id, \{\}\}, 0(?:\.0)?, 3(?:\.0)?, true, 100(?:\.0)?, false\)/,
+        /bbl::upstream::update_sprite_animation_manager\(/,
+        /bbl::sprite_2d_handle_index\(/,
+        // The renderer's own hook list, its push the hook's installation.
+        /bbl::sprite_renderer_before_update\([^;]*, bbl::ir::frame_callback\(/,
+    ])
+        assert.match(cpp, spelled);
+    for (const feature of ["sprite:2d", "sprite:2d-y-sort", "sprite:animation"])
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
 test("runs a page script observing its canvas with a named callback and removing an element from its parent", () => {
     const { cpp } = compileIrSource(
         STARTUP_ENTRY,
@@ -12499,7 +12540,10 @@ await startEngine(engine);
 });
 
 test("packs local cubemaps over the environments their loads hold; a rerun of the reach keeps generation's steps", (t) => {
-    const source = (debug: string, extra = "") => `import { addToScene, createArcRotateCamera, createEngine, createPbrLocalEnvironmentProbeSet, createPbrMaterial, createSceneContext, createSphere, enablePbrLocalCubemap, loadEnvironment, registerScene, setPbrEnvironment, setPbrLocalEnvironment, setPbrLocalEnvironmentProbeDebug, setPbrLocalEnvironmentProbeSet, enablePbrLightmap, loadTexture2D, setPbrLightmap, startEngine, type PbrMaterialProps } from "babylon-lite";
+    const source = (
+        debug: string,
+        extra = "",
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrLocalEnvironmentProbeSet, createPbrMaterial, createSceneContext, createSphere, enablePbrLocalCubemap, loadEnvironment, registerScene, setPbrEnvironment, setPbrLocalEnvironment, setPbrLocalEnvironmentProbeDebug, setPbrLocalEnvironmentProbeSet, enablePbrLightmap, loadTexture2D, setPbrLightmap, startEngine, type PbrMaterialProps } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -12547,8 +12591,15 @@ main().catch(console.error);
         });
     const { cpp, manifest } = compile("false");
     // Each load a cubemap copies from holds its state by the scene's environment identity.
-    assert.equal(cpp.match(/bbl::ir::hold_environment\(scene, bbl::load_environment\(/g)?.length, 2);
-    assert.match(cpp, /std::shared_ptr<bbl::LocalCubemapRecord> \w+ = bbl::load_local_cubemap\(bbl::asset_path\("[^"]+"\), \{bbl::ir::held_environment\(\w+_left\), bbl::ir::held_environment\(\w+_right\)\}\)/);
+    assert.equal(
+        cpp.match(/bbl::ir::hold_environment\(scene, bbl::load_environment\(/g)
+            ?.length,
+        2,
+    );
+    assert.match(
+        cpp,
+        /std::shared_ptr<bbl::LocalCubemapRecord> \w+ = bbl::load_local_cubemap\(bbl::asset_path\("[^"]+"\), \{bbl::ir::held_environment\(\w+_left\), bbl::ir::held_environment\(\w+_right\)\}\)/,
+    );
     assert.equal(cpp.match(/\.local_environment = /g)?.length, 3);
     assert.match(cpp, /#include <bblite\/ir_local_cubemap\.hpp>/);
     assert.ok(manifest.features.includes("material:local-cubemap"));
@@ -12593,4 +12644,179 @@ main().catch(console.error);
                 "An engine operation that records per call",
             ) === true,
     );
+});
+
+test("loads a .basis texture generation transcodes, its texture object's invertY set", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadBasisTexture2D, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const texture = await loadBasisTexture2D(engine, "https://example.com/plane.basis");
+    const material = createStandardMaterial();
+    material.diffuseTexture = texture;
+    setStandardEmissiveTexture(material, texture);
+    const box = createBox(engine, 2);
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "basis.ts", readAssetBytes: readAssetBytesSync },
+    );
+    assert.match(
+        cpp,
+        /bbl::StoredTexture \w+ = bbl::load_compressed_texture\(\w+, bbl::asset_path\("[^"]+-plane\.ktx"\), true\);/,
+    );
+    assert.ok(manifest.features.includes("texture:compressed"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/basis");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("bakes a seeded window, its restore, a column write and a live-count guard, then binds the frozen set in 2D", () => {
+    const source = (column: string) => `import { animateParticleSystem, buildNodeParticleSet, createEngine, createSceneContext, createSpriteRenderer, parseNodeParticleSource, registerNodeParticleSet2DWithBlendModes, registerSpriteRenderer, startEngine, startParticleSystem } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const build = createSceneContext(engine);
+    const set = await buildNodeParticleSet(engine, build, parseNodeParticleSource(GRAPH));
+    const system = set.systems[0];
+    if (!system) throw new Error("no system");
+    const original = Math.random;
+    let seed = 1;
+    Math.random = () => {
+        const x = Math.sin(seed++) * 10000;
+        return x - Math.floor(x);
+    };
+    try {
+        startParticleSystem(system);
+        animateParticleSystem(system, 1);
+        if (system.buffer.alive !== 1) throw new Error("expected one particle");
+        system.updateSpeed = 0;
+        system.buffer.posX[0] = ${column};
+    } finally {
+        Math.random = original;
+    }
+    const renderer = createSpriteRenderer(engine, { layers: [] });
+    registerNodeParticleSet2DWithBlendModes(renderer, set, { autoStart: false, invertY: false, layer: { opacity: 0.5, order: 10 } });
+    registerSpriteRenderer(renderer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, nodeParticles } = compileIrSource(source("4"), {
+        fileName: "node-particles-2d.ts",
+    });
+    assert.match(cpp, /bbl::upstream::register_node_particle_set_2d\(\w+, \w+, 0\)/);
+    assert.doesNotMatch(cpp, /Math|random|buffer|no system|expected one/);
+    assert.deepEqual(
+        nodeParticles?.steps.map((step) => step.op),
+        ["random", "start", "animate", "expect-alive", "scalar", "buffer-write", "random-restore"],
+    );
+    assert.deepEqual(nodeParticles?.sprite2d[0], {
+        set: 0,
+        exact: true,
+        autoStart: false,
+        invertY: false,
+        pixelsPerUnit: nodeParticles?.sprite2d[0]?.pixelsPerUnit,
+        originPx: nodeParticles?.sprite2d[0]?.originPx,
+        opacity: 0.5,
+        order: 10,
+    });
+    assert.throws(
+        () =>
+            compileIrSource(source("canvas.width"), {
+                fileName: "node-particles-2d.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith("A particle column written with a value the run computes") === true,
+    );
+});
+
+test("creates a line material, draws a line system through it and replaces its geometry", (t) => {
+    const source = (extra: string) => `import { addToScene, createArcRotateCamera, createEngine, createLineMaterial, createLineSystem, createSceneContext, registerScene, startEngine, updateLineSystem } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createLineMaterial({ useVertexAlpha: true });
+    const mesh = createLineSystem(engine, { name: "lines", lines: [[{ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 0 }]], material${extra} });
+    updateLineSystem(engine, mesh, { lines: [[{ x: 0, y: 1, z: 0 }, { x: 1, y: 0, z: 0 }]] });
+    addToScene(scene, mesh);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(""), { fileName: "line-material.ts" });
+    assert.match(cpp, /bbl::MaterialHandle (\w+) = bbl::create_shader_material\(\w+, \d+u\);[\s\S]*bbl::create_line_system\(\w+, "lines", [^;]*, \{\}, \1\)/);
+    assert.match(cpp, /bbl::update_line_system\(\w+, \w+, std::vector<std::vector<bbl::Vec3>>\{\{bbl::Vec3\{0\.0f, 1\.0f, 0\.0f\}/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/line-material");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // The material owns its flags: the system names none of them.
+    assert.throws(
+        () => compileIrSource(source(", useVertexAlpha: false"), { fileName: "line-material.ts" }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith("A line system given a `material` cannot also set `useVertexAlpha`") === true,
+    );
+});
+
+test("attaches a configurable free control whose detach function a scene's disposal takes", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { attachConfigurableFreeControl, createEngine, createFreeCamera, createSceneContext, onSceneDispose, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createFreeCamera({ x: 0, y: 2, z: -5 }, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    onSceneDispose(scene, attachConfigurableFreeControl(camera, canvas, scene, { upKeys: ["Space"], fastMultiplier: 5 }));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "configurable-free.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(bbl::ir::Value\(bbl::ir::Function\(bbl::js::make_closure\(std::tuple<bbl::js::Callback<void\(\)>>\{bbl::attach_configurable_free_control\(\w+, \w+, \w+, bbl::ConfigurableFreeControlOptions\{std::vector<std::string>\{[^}]*\}, std::nullopt, std::nullopt, 5\.0\}\)\}/,
+    );
+    assert.ok(manifest.features.includes("camera:configurable-free"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/configurable-free");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });

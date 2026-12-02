@@ -17,7 +17,9 @@ import { handleCppType } from "../data-types/handles.js";
 import {
     ENGINE_OPERATIONS,
     SPRITE_2D_HIT,
+    SPRITE_ANIMATION_MANAGER_OPTIONS_REFUSAL,
     SPRITE_DEPTH_HOST_REFUSAL,
+    SPRITE_RENDERER_DEPTH_REFUSAL,
     sprite2DLayerOptionsCpp,
     sprite2DPropsStructCpp,
     billboardOptions,
@@ -720,12 +722,8 @@ function rejectDepthHostedStandaloneLayer(
     layer: Value,
     node: ts.Node,
 ): void {
-    if (layer.spriteDepthMode && layer.spriteDepthMode !== "none") {
-        context.fail(
-            node,
-            'SpriteRenderer layers require depth: "none"; attach depth-enabled layers to a scene.',
-        );
-    }
+    if (layer.spriteDepthMode && layer.spriteDepthMode !== "none")
+        context.fail(node, SPRITE_RENDERER_DEPTH_REFUSAL);
 }
 
 /** `clearValue: { r, g, b, a }`, defaulting to the pinned opaque black. */
@@ -1581,10 +1579,7 @@ function compileCreateSpriteAnimationManager(
             context,
             optionsLiteral(context, call.arguments[0]),
             [],
-            "createSpriteAnimationManager's options are unreached: " +
-                "fixedDeltaMs overrides the caller's own step, and " +
-                "onUpdate is a per-tick callback of the autonomous " +
-                "loop this port does not run.",
+            SPRITE_ANIMATION_MANAGER_OPTIONS_REFUSAL,
         );
     }
     const engineCpp = context.requireDefaultEngine(call);
@@ -2131,7 +2126,12 @@ function compileUpdateTexture2DFromPixels(
     );
     return {
         kind: "void",
-        cpp: updateTexture2DFromPixelsCpp(engineCpp, textureCpp, dataCpp, region),
+        cpp: updateTexture2DFromPixelsCpp(
+            engineCpp,
+            textureCpp,
+            dataCpp,
+            region,
+        ),
     };
 }
 

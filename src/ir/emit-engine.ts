@@ -150,6 +150,7 @@ import {
     callbackFunction,
     engineConstantName,
     generationValue,
+    detachCall,
     objectFields,
     possibleValues,
     recordMember,
@@ -632,6 +633,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     parameter.kind === "callback" ||
                     parameter.kind === "event-callback"
                 ) {
+                    if (
+                        parameter.kind === "callback" &&
+                        detachCall(operand.expression)
+                    )
+                        return `bbl::ir::void_callback(${operand.cpp})`;
                     const callback = callbackFunction(operand.expression);
                     if (!callback || !options.callbacks.has(callback))
                         refuse(

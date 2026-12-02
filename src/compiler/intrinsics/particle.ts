@@ -43,6 +43,7 @@ import type {
 import type {
     NodeParticleBuilder,
     NodeParticleGraphSource,
+    NodeParticleSprite2DRequest,
 } from "../../pinned-node-particle.js";
 // The pin's own bridge defaults, read from the one table
 // `node-particle-lowerer.ts` asserts against the pinned declarations —
@@ -246,6 +247,31 @@ function staticArgumentJson(
     context.fail(node, "A node-particle graph factory takes static arguments.");
 }
 
+/** A pure-2D binding's option names, its layer's, in either pipeline. */
+export const SPRITE2D_OPTIONS = {
+    keys: ["autoStart", "pixelsPerUnit", "originPx", "invertY", "layer"],
+    keysRefusal:
+        "A pure-2D node-particle binding takes autoStart, pixelsPerUnit, " +
+        "originPx, invertY and layer.",
+    layerKeys: ["opacity", "visible", "order"],
+    layerKeysRefusal:
+        "A bridge-owned layer takes opacity, visible and order; its " +
+        "view is not lowered.",
+} as const;
+
+/** A pure-2D binding's options the call leaves out: the pin's defaults. */
+export function sprite2dDefaults(): Pick<
+    ParticleSprite2DOptions,
+    "autoStart" | "pixelsPerUnit" | "originPx" | "invertY"
+> {
+    return {
+        autoStart: pinnedDefaultFlag("sprite2dAutoStart"),
+        pixelsPerUnit: pinnedDefaultNumber("sprite2dPixelsPerUnit"),
+        originPx: pinnedDefaultVec2("sprite2dOriginPx"),
+        invertY: pinnedDefaultFlag("sprite2dInvertY"),
+    };
+}
+
 /**
  * Registration options use pinned defaults; origin may be a runtime tuple.
  * Layer views remain outside the supported bridge-owned presentation fields.
@@ -269,20 +295,14 @@ function sprite2dOptions(
         originPx: readonly [number, number];
         invertY: boolean;
         originCpp?: string;
-    } = {
-        autoStart: pinnedDefaultFlag("sprite2dAutoStart"),
-        pixelsPerUnit: pinnedDefaultNumber("sprite2dPixelsPerUnit"),
-        originPx: pinnedDefaultVec2("sprite2dOriginPx"),
-        invertY: pinnedDefaultFlag("sprite2dInvertY"),
-    };
+    } = sprite2dDefaults();
     if (!expression) return resolved;
     const options = context.expectObjectLiteral(expression);
     validateObjectProperties(
         context,
         options,
-        ["autoStart", "pixelsPerUnit", "originPx", "invertY", "layer"],
-        "A pure-2D node-particle binding takes autoStart, pixelsPerUnit, " +
-            "originPx, invertY and layer.",
+        SPRITE2D_OPTIONS.keys,
+        SPRITE2D_OPTIONS.keysRefusal,
     );
     const flag = (name: "autoStart" | "invertY"): void => {
         resolved[name] = compileOptionalStaticBoolean(
@@ -328,9 +348,8 @@ function sprite2dOptions(
     validateObjectProperties(
         context,
         layerOptions,
-        ["opacity", "visible", "order"],
-        "A bridge-owned layer takes opacity, visible and order; its " +
-            "view is not lowered.",
+        SPRITE2D_OPTIONS.layerKeys,
+        SPRITE2D_OPTIONS.layerKeysRefusal,
     );
     const numeric = (name: "opacity" | "order"): number | undefined => {
         const named = context.objectProperty(layerOptions, name);
@@ -656,6 +675,83 @@ export function recordParticleRegistration(
         );
     program.registrations.push({ set, autoStart });
     return program.registrations.length - 1;
+}
+
+/** What a pure-2D binding reaches. */
+export const PARTICLE_SPRITE2D_FEATURES = ["sprite:2d", "particle:node"] as const;
+
+/** A pure-2D binding's options, its origin static (`sprite2dOptions`). */
+export type ParticleSprite2DOptions = Omit<
+    NodeParticleSprite2DRequest,
+    "set" | "exact" | "live" | "retainFrozen"
+>;
+
+/**
+ * `registerNodeParticleSet2D` (`exact`: `...WithBlendModes`): one binding
+ * per set. A set the scene never stepped or froze is live: the pin's
+ * registrar animates it every frame from the renderer's hook, and the
+ * lowering simulates it natively from the graph
+ * (`src/lowering/node-particle-live-lowerer.ts`), its random draws the
+ * pinned generator's. Its request index, which the native binding names
+ * (`particleSprite2DCpp`).
+ */
+export function recordParticleSprite2D(
+    context: ParticleBakeContext,
+    set: number,
+    exact: boolean,
+    options: ParticleSprite2DOptions,
+    node: ts.Node,
+): { readonly request: number; readonly live: boolean } {
+    const program = context.sceneManifest.reachedNodeParticles;
+    if (program.sets[set]?.native)
+        context.fail(
+            node,
+            "Provider-backed particle systems draw through registerNodeParticleSet; the pure-2D provider bridge is not lowered.",
+        );
+    if (program.sprite2d.some((entry) => entry.set === set))
+        context.fail(
+            node,
+            "This node-particle set already has a pure-2D " +
+                "binding; the bake carries one state per system.",
+        );
+    const live =
+        !program.steps.some((step) => "set" in step && step.set === set) &&
+        !program.billboards.some((frozen) => frozen.set === set);
+    const sheet = program.buffers.some(
+        (buffer) => buffer.set === set && buffer.sheet,
+    );
+    if (live && sheet)
+        context.fail(
+            node,
+            "A scene-supplied particle sprite sheet requires a frozen system; live sprite-sheet simulation is not lowered.",
+        );
+    if (live && program.buffers.some((buffer) => buffer.set === set))
+        context.fail(
+            node,
+            "A frozen particle buffer read cannot be combined with live particle simulation.",
+        );
+    program.sprite2d.push({
+        set,
+        exact,
+        ...options,
+        ...(live ? { live: true as const } : {}),
+        ...(sheet ? { retainFrozen: true as const } : {}),
+    });
+    return { request: program.sprite2d.length - 1, live };
+}
+
+/** The native pure-2D binding of request `request` (`recordParticleSprite2D`), its origin a run-time pair where `originCpp` names one. */
+export function particleSprite2DCpp(
+    engine: string,
+    renderer: string,
+    request: number,
+    originCpp?: string,
+): string {
+    return `bbl::upstream::register_node_particle_set_2d(${engine}, ${renderer}, ${request}${
+        originCpp
+            ? `, std::array<double, 2>{${originCpp}[0], ${originCpp}[1]}`
+            : ""
+    })`;
 }
 
 /** The native registration of request `registration` (`recordParticleRegistration`): which systems it walks is what the bake observed. */
@@ -1076,86 +1172,28 @@ export function compileParticleIntrinsic(
             const set = context.compileValue(argumentAt(call, 1));
             context.expectKind(set, "node-particle-set", argumentAt(call, 1));
             const index = set.nodeParticleSetIndex!;
-            if (
-                context.sceneManifest.reachedNodeParticles.sets[index]?.native
-            ) {
-                context.fail(
-                    call,
-                    "Provider-backed particle systems draw through registerNodeParticleSet; the pure-2D provider bridge is not lowered.",
-                );
-            }
-            if (
-                context.sceneManifest.reachedNodeParticles.sprite2d.some(
-                    (entry) => entry.set === index,
-                )
-            ) {
-                context.fail(
-                    call,
-                    "This node-particle set already has a pure-2D " +
-                        "binding; the bake carries one state per system.",
-                );
-            }
-            // A set the scene never stepped or froze is LIVE: the pin's
-            // registrar animates it every frame from the renderer's hook,
-            // and the lowering simulates it natively from the graph
-            // (`src/lowering/node-particle-live-lowerer.ts`). Its random
-            // draws are then the pinned generator's, which the browser
-            // reference must install too.
-            const live =
-                !context.sceneManifest.reachedNodeParticles.steps.some(
-                    (step) => "set" in step && step.set === index,
-                ) &&
-                !context.sceneManifest.reachedNodeParticles.billboards.some(
-                    (frozen) => frozen.set === index,
-                );
-            if (live) context.reachJsRandom();
-            const sheet =
-                context.sceneManifest.reachedNodeParticles.buffers.some(
-                    (buffer) => buffer.set === index && buffer.sheet,
-                );
-            if (live && sheet) {
-                context.fail(
-                    call,
-                    "A scene-supplied particle sprite sheet requires a frozen system; live sprite-sheet simulation is not lowered.",
-                );
-            }
-            if (
-                live &&
-                context.sceneManifest.reachedNodeParticles.buffers.some(
-                    (buffer) => buffer.set === index,
-                )
-            ) {
-                context.fail(
-                    call,
-                    "A frozen particle buffer read cannot be combined with live particle simulation.",
-                );
-            }
             const { originCpp, ...options } = sprite2dOptions(
                 context,
                 call.arguments[2],
             );
-            context.sceneManifest.reachedNodeParticles.sprite2d.push({
-                set: index,
-                exact:
-                    importedName === "registerNodeParticleSet2DWithBlendModes",
-                ...options,
-                ...(live ? { live: true as const } : {}),
-                ...(sheet ? { retainFrozen: true as const } : {}),
-            });
-            context.reachFeature("sprite:2d", call);
-            context.reachFeature("particle:node", call);
-            const request =
-                context.sceneManifest.reachedNodeParticles.sprite2d.length - 1;
+            const { request, live } = recordParticleSprite2D(
+                context,
+                index,
+                importedName === "registerNodeParticleSet2DWithBlendModes",
+                options,
+                call,
+            );
+            if (live) context.reachJsRandom();
+            for (const feature of PARTICLE_SPRITE2D_FEATURES)
+                context.reachFeature(feature, call);
             context.emit({
                 kind: "expression",
-                code:
-                    "bbl::upstream::register_node_particle_set_2d(" +
-                    `${renderer.engineCpp ?? context.requireDefaultEngine(call)}, ` +
-                    `${renderer.cpp}, ${request}` +
-                    (originCpp
-                        ? `, std::array<double, 2>{${originCpp}[0], ${originCpp}[1]}`
-                        : "") +
-                    ");",
+                code: `${particleSprite2DCpp(
+                    renderer.engineCpp ?? context.requireDefaultEngine(call),
+                    renderer.cpp,
+                    request,
+                    originCpp,
+                )};`,
             });
             // The binding upstream owns the hook and the layers it attached,
             // and every operation on it -- disposal above all -- refuses at

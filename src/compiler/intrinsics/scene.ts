@@ -1,6 +1,7 @@
 import {
     attachControlCpp,
     cameraControlOptionsCpp,
+    CONFIGURABLE_FREE_CONTROL,
     ENGINE_OPERATIONS,
     ENVIRONMENT_ROTATION,
     FOG_OPTIONS,
@@ -365,51 +366,47 @@ export function compileSceneIntrinsic(
                     .features)
                     context.reachFeature(feature, call);
             }
-            let configuration = "bbl::ConfigurableFreeControlOptions{}";
+            let fields: string | undefined;
             if (configurable) {
                 context.reachFeature("camera:configurable-free", call);
                 const options = call.arguments[3]
                     ? context.expectObjectLiteral(call.arguments[3])
                     : undefined;
-                const names = [
-                    "upKeys",
-                    "downKeys",
-                    "fastKeys",
-                    "fastMultiplier",
-                ] as const;
-                if (options)
+                if (options) {
                     validateObjectProperties(
                         context,
                         options,
-                        names,
-                        "configurable free camera controls",
+                        CONFIGURABLE_FREE_CONTROL.options,
+                        CONFIGURABLE_FREE_CONTROL.optionsRefusal,
                     );
-                const fields = names.map((name) => {
-                    const value = options
-                        ? context.objectProperty(options, name)
-                        : undefined;
-                    if (!value) return "std::nullopt";
-                    if (name === "fastMultiplier")
-                        return context.compileNumber(value, "double");
-                    const literal = context.unwrap(value);
-                    if (!ts.isArrayLiteralExpression(literal))
-                        return context.fail(
-                            value,
-                            "Configurable camera key lists require array literals.",
+                    fields = CONFIGURABLE_FREE_CONTROL.fields((name) => {
+                        const value = context.objectProperty(options, name);
+                        if (!value) return undefined;
+                        if (name === "fastMultiplier")
+                            return context.compileNumber(value, "double");
+                        const literal = context.unwrap(value);
+                        if (!ts.isArrayLiteralExpression(literal))
+                            return context.fail(
+                                value,
+                                CONFIGURABLE_FREE_CONTROL.keysRefusal,
+                            );
+                        return literal.elements.map((key) =>
+                            JSON.stringify(context.compileStringLiteral(key)),
                         );
-                    return `std::vector<std::string>{${literal.elements
-                        .map((key) => context.compileStringLiteral(key))
-                        .map((key) => JSON.stringify(key))
-                        .join(", ")}}`;
-                });
-                configuration = `bbl::ConfigurableFreeControlOptions{${fields.join(", ")}}`;
+                    });
+                }
             }
             const engine = context.requireEngine(camera, call);
             const options = cameraControlOptionsCpp(deferrals);
             return {
                 kind: "data",
                 cpp: configurable
-                    ? `bbl::attach_configurable_free_control(${engine}, ${camera.cpp}, ${scene.cpp}, ${configuration})`
+                    ? CONFIGURABLE_FREE_CONTROL.cpp(
+                          engine,
+                          camera.cpp,
+                          scene.cpp,
+                          fields,
+                      )
                     : importedName === "attachFreeControl"
                       ? ENGINE_OPERATIONS.attachFreeControl.spell(engine, [
                             camera.cpp,

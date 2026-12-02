@@ -81,7 +81,10 @@ import { recordAt } from "./compiler/record-access.js";
 import { SSAO_CALLS } from "./compiler/intrinsics/ssao-options.js";
 import { handleCollectionLocation } from "./compiler/properties.js";
 import { splatContainerByLoader } from "./compiler/assets.js";
-import { PARTICLE_REGISTRATION_FEATURES } from "./compiler/intrinsics/particle.js";
+import {
+    PARTICLE_REGISTRATION_FEATURES,
+    PARTICLE_SPRITE2D_FEATURES,
+} from "./compiler/intrinsics/particle.js";
 import { isPbrMaterialValue } from "./compiler/values/model.js";
 import {
     PBR_LAYER_SETTERS,
@@ -1310,6 +1313,12 @@ export interface EngineOperation {
      * not of the handle's type (a solid texture, held as a file one).
      */
     readonly held?: (result: string) => string;
+    /**
+     * Whether its result is the pin's detach function, held as the function
+     * value `detachFunctionCpp` makes of the native callback: a callback
+     * parameter takes it as any function value.
+     */
+    readonly detach?: true;
     /** Whether its result is a plain JavaScript value its spelling builds (`bbl::ir::Value`), not an engine object. */
     readonly value?: true;
     /** Its result where it is a native primitive (`addSprite2DIndex`'s index, a double). */
@@ -2347,6 +2356,89 @@ export function sprite2DPropsStructCpp(props: Sprite2DPropsSpelling): string {
 }
 
 /** The refusal of a depth-hosted layer created with depth "none", which the pinned host rejects. */
+/** A standalone sprite renderer's layer: depth "none", a depth-enabled one drawing in a scene's pass. */
+export const SPRITE_RENDERER_DEPTH_REFUSAL =
+    'SpriteRenderer layers require depth: "none"; attach depth-enabled layers to a scene.';
+
+/** Why a sprite animation manager's options refuse: the pin's fields are this port's caller's. */
+export const SPRITE_ANIMATION_MANAGER_OPTIONS_REFUSAL =
+    "createSpriteAnimationManager's options are unreached: fixedDeltaMs overrides the caller's own step, and onUpdate is a per-tick callback of the autonomous loop this port does not run.";
+
+/** The pin's `Sprite2DHandle` (`sprite-2d-handle.ts`): a plain record of the sprite's layer and its stable id, which survives the layer's swap-remove. */
+function sprite2DHandleRecordCpp(layer: string, id: string): string {
+    return `bbl::ir::make_object(bbl::ir::Shape::literal({"layer", "id"}), {bbl::ir::box_engine<bbl::Sprite2DLayerHandle>(${layer}), bbl::ir::Value(${id})})`;
+}
+
+/** An operation on a `Sprite2DHandle` record (`handle`, a `bbl::ir::Value`): `body` over its layer and its id, read once. */
+function sprite2DHandleCpp(
+    handle: string,
+    body: (layer: string, id: string) => string,
+): string {
+    return `[&](const bbl::ir::Value& handle) { bbl::ir::PropertyCache layer_cache, id_cache; const auto layer = bbl::ir::unbox_engine<bbl::Sprite2DLayerHandle>(bbl::ir::get(handle, "layer", layer_cache), "a sprite layer"); const auto id = static_cast<std::uint32_t>(bbl::ir::to_number(bbl::ir::get(handle, "id", id_cache))); return ${body("layer", "id")}; }(${handle})`;
+}
+
+/** A `Sprite2DHandle` argument: its record, as a value. */
+const SPRITE_2D_HANDLE: EngineArgument = {
+    kind: "bag",
+    spell: (handle) =>
+        handle.boxed?.() ?? handle.fail("its handle is not held as a value."),
+};
+
+/**
+ * A sprite frame animation's play arguments after its manager and its
+ * sprite: from, to, loop, delay, and its options, of which
+ * `removeWhenFinished` settles at generation (it decides whether the sprite
+ * survives) and `onEnd` is not reached (no scene code runs as it ends).
+ */
+function spriteAnimationParameters(
+    sprite: EngineArgument,
+): readonly EngineArgument[] {
+    return [
+        handle("sprite-animation-manager"),
+        sprite,
+        { kind: "number", precision: "double" },
+        { kind: "number", precision: "double" },
+        {
+            kind: "bag",
+            spell: (loop) => spelledBoolean(loop, "A sprite animation's loop"),
+        },
+        { kind: "number", precision: "double" },
+        {
+            kind: "bag",
+            spell: (options) => {
+                for (const name of options.names ??
+                    options.fail(
+                        "its options are spelled from an object literal only.",
+                    ))
+                    if (name !== "removeWhenFinished")
+                        options.fail(
+                            name === "onEnd"
+                                ? "its onEnd callback is unreached: a native animation has no place to run scene code as it finishes."
+                                : "its options are removeWhenFinished and onEnd.",
+                        );
+                const remove = options.field?.("removeWhenFinished")?.cpp;
+                return remove === undefined ||
+                    remove === "true" ||
+                    remove === "false"
+                    ? (remove ?? "false")
+                    : options.fail(
+                          "its removeWhenFinished decides whether the sprite survives its own animation, so it settles at generation.",
+                      );
+            },
+        },
+    ];
+}
+
+/** `bbl::upstream::play_sprite_frame_animation` of a target: from, to, loop, delay and removeWhenFinished spelled (an omitted removal false). */
+function spriteFrameAnimationCpp(
+    engine: string,
+    manager: string,
+    target: string,
+    [from, to, loop, delay, remove]: readonly (string | undefined)[],
+): string {
+    return `bbl::upstream::play_sprite_frame_animation(${engine}, ${manager}, ${target}, ${from}, ${to}, ${loop}, ${delay}, ${remove ?? "false"})`;
+}
+
 export const SPRITE_DEPTH_HOST_REFUSAL =
     'Depth-hosted sprites require depth != "none".';
 
@@ -3495,6 +3587,45 @@ function generationStep(
     };
 }
 
+/** A native `js::Callback<void()>` (a control's detach) as the program's function value, called with no argument. */
+function detachFunctionCpp(native: string): string {
+    return `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::js::Callback<void()>>{${native}}, [](auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { std::get<0>(environment)(); return bbl::ir::Value(); })))`;
+}
+
+/**
+ * `attachConfigurableFreeControl`'s options, in either pipeline: each key
+ * list a vector of key codes, the multiplier a double, a missing one the
+ * native default (`std::nullopt`).
+ */
+export const CONFIGURABLE_FREE_CONTROL = {
+    options: ["upKeys", "downKeys", "fastKeys", "fastMultiplier"],
+    optionsRefusal: "configurable free camera controls",
+    keysRefusal: "Configurable camera key lists require array literals.",
+    /** The options' initializer fields, from each option's spelling: a key list's codes or the multiplier. */
+    fields: (
+        option: (
+            name: string,
+        ) => string | readonly string[] | undefined,
+    ): string =>
+        CONFIGURABLE_FREE_CONTROL.options
+            .map((name) => {
+                const spelled = option(name);
+                return spelled === undefined
+                    ? "std::nullopt"
+                    : typeof spelled === "string"
+                      ? spelled
+                      : `std::vector<std::string>{${spelled.join(", ")}}`;
+            })
+            .join(", "),
+    cpp: (
+        engine: string,
+        camera: string,
+        scene: string,
+        fields: string | undefined,
+    ): string =>
+        `bbl::attach_configurable_free_control(${engine}, ${camera}, ${scene}, bbl::ConfigurableFreeControlOptions{${fields ?? ""}})`,
+} as const;
+
 /** A material record's local environment, assigned (`LOCAL_CUBEMAP`). */
 function localEnvironmentCpp(
     engine: string,
@@ -3508,6 +3639,19 @@ const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
 });
+
+/** A frozen set's pure-2D binding, which the engine reach records and spells (`recordParticleSprite2D`). */
+const particleSprite2DRegistration: EngineOperation = {
+    features: [...PARTICLE_SPRITE2D_FEATURES],
+    parameters: [
+        handle("sprite-renderer"),
+        { kind: "absorbed" },
+        { kind: "absorbed" },
+    ],
+    required: 2,
+    spell: () => "",
+    synchronous: true,
+};
 
 /** A container loader's call over its scene and the asset path the reach prepared, by its row (`splatContainerByLoader`). */
 function splatContainerLoad(loader: string): EngineOperation {
@@ -5643,6 +5787,23 @@ export const ENGINE_OPERATIONS = operations({
      * mesh made from data, drawn by the line variant its flags settle; the
      * engine reach spells it whole (`lineSystemCreationCpp`).
      */
+    /** A line material of the permutation its flags settle (`lineMaterialCreationCpp`). */
+    createLineMaterial: {
+        features: ["mesh:lines", "material:shader", "renderer:scene"],
+        parameters: [{ kind: "absorbed" }],
+        required: 0,
+        spell: () => "",
+        result: "material",
+        synchronous: true,
+    },
+    /** Its rows, which generation knows, are the engine reach's (`lineSystemUpdateCpp`). */
+    updateLineSystem: {
+        features: ["mesh:lines", "material:shader", "renderer:scene"],
+        parameters: [handle("engine"), handle("mesh"), { kind: "absorbed" }],
+        required: 3,
+        spell: () => "",
+        synchronous: true,
+    },
     createLineSystem: {
         features: [
             "mesh:lines",
@@ -6316,6 +6477,57 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [camera, limits]) =>
             cameraLimitsWrite(engine, camera ?? "", limits ?? ""),
+        synchronous: true,
+    },
+    /** The free camera's control with its key lists and fast multiplier (`CONFIGURABLE_FREE_CONTROL`). */
+    attachConfigurableFreeControl: {
+        features: ["camera:free", "camera:configurable-free"],
+        parameters: [
+            handle("camera"),
+            { kind: "surface" },
+            handle("scene"),
+            {
+                kind: "bag",
+                spell: (bag) => {
+                    for (const name of bag.names ?? [])
+                        if (
+                            !(
+                                CONFIGURABLE_FREE_CONTROL.options as readonly string[]
+                            ).includes(name)
+                        )
+                            bag.fail(CONFIGURABLE_FREE_CONTROL.optionsRefusal);
+                    return CONFIGURABLE_FREE_CONTROL.fields((name) => {
+                        const field = bag.field?.(name);
+                        if (!field) return undefined;
+                        if (name === "fastMultiplier")
+                            return (
+                                field.number?.() ??
+                                field.fail("A configurable camera's fastMultiplier is a number here.")
+                            );
+                        const keys =
+                            field.elements?.() ??
+                            field.fail(CONFIGURABLE_FREE_CONTROL.keysRefusal);
+                        return keys.map(
+                            (key) =>
+                                key.text?.() ??
+                                key.fail(CONFIGURABLE_FREE_CONTROL.keysRefusal),
+                        );
+                    });
+                },
+            },
+        ],
+        required: 3,
+        spell: (engine, [camera, , scene, options]) =>
+            detachFunctionCpp(
+                CONFIGURABLE_FREE_CONTROL.cpp(
+                    engine,
+                    camera ?? "",
+                    scene ?? "",
+                    options,
+                ),
+            ),
+        value: true,
+        detach: true,
         synchronous: true,
     },
     attachFreeControl: {
@@ -7340,6 +7552,17 @@ export const ENGINE_OPERATIONS = operations({
         result: "texture",
         synchronous: true,
     },
+    registerNodeParticleSet2D: particleSprite2DRegistration,
+    registerNodeParticleSet2DWithBlendModes: particleSprite2DRegistration,
+    /** Its `.basis` file, transcoded at generation, is the engine reach's (`compressedTextureLoadCpp`). */
+    loadBasisTexture2D: {
+        features: ["texture:compressed"],
+        parameters: [handle("engine"), { kind: "absorbed" }],
+        required: 2,
+        spell: () => "",
+        result: "texture",
+        synchronous: true,
+    },
     /** The file, sampler and upload flags are `texture2DLoadSpelling`'s. */
     loadTexture2D: {
         features: ["texture:file"],
@@ -7647,6 +7870,219 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [surface, options]) =>
             `bbl::create_sprite_renderer(${surface}, ${options})`,
         result: "sprite-renderer",
+        synchronous: true,
+    },
+    /** A Sprite2D sprite by stable id: the pin's `Sprite2DHandle` record (`sprite2DHandleRecordCpp`). */
+    addSprite2D: {
+        features: ["sprite:2d"],
+        parameters: [
+            handle("sprite-layer"),
+            {
+                kind: "bag",
+                spell: (props) => sprite2DPropsFromBag(props, "addSprite2D"),
+            },
+        ],
+        required: 2,
+        spell: (engine, [layer, props]) =>
+            `[&](const bbl::Sprite2DLayerHandle layer) { return ${sprite2DHandleRecordCpp("layer", `bbl::add_sprite_2d(${engine}, layer, ${props})`)}; }(${layer})`,
+        value: true,
+        synchronous: true,
+    },
+    /** Its patch over the slot the id names now (`Sprite2DProps`). */
+    updateSprite2D: {
+        features: ["sprite:2d"],
+        parameters: [
+            SPRITE_2D_HANDLE,
+            {
+                kind: "bag",
+                spell: (props) => sprite2DPropsFromBag(props, undefined),
+            },
+        ],
+        required: 2,
+        spell: (engine, [handle, props]) =>
+            sprite2DHandleCpp(
+                handle ?? "",
+                (layer, id) =>
+                    `bbl::update_sprite_2d_id(${engine}, ${layer}, ${id}, ${props})`,
+            ),
+        synchronous: true,
+    },
+    /** The slot the id names now, which a removal or a Y-sort moves. */
+    getSprite2DHandleIndex: {
+        features: ["sprite:2d"],
+        parameters: [SPRITE_2D_HANDLE],
+        required: 1,
+        spell: (engine, [handle]) =>
+            sprite2DHandleCpp(
+                handle ?? "",
+                (layer, id) =>
+                    `bbl::sprite_2d_handle_index(${engine}, ${layer}, ${id})`,
+            ),
+        primitive: "number",
+        synchronous: true,
+    },
+    /**
+     * The layer's Y-sort, the pin's opt-in: its state record, the bias
+     * the pin resolves (`options.defaultBias ?? 0`).
+     */
+    enableSprite2DYSort: {
+        features: ["sprite:2d", "sprite:2d-y-sort"],
+        parameters: [
+            handle("sprite-layer"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    for (const name of options.names ??
+                        options.fail(
+                            "its options are spelled from an object literal only.",
+                        ))
+                        if (name !== "defaultBias")
+                            options.fail(
+                                "enableSprite2DYSort takes defaultBias.",
+                            );
+                    const bias = options.field?.("defaultBias");
+                    return bias
+                        ? spelledNumber(bias, "A Y-sort's default bias")
+                        : "";
+                },
+            },
+        ],
+        required: 1,
+        spell: (engine, [layer, bias]) =>
+            `[&](const bbl::Sprite2DLayerHandle layer) { static_cast<void>(bbl::enable_sprite_2d_y_sort(${engine}, layer, ${bias ? `std::optional<double>{${bias}}` : "std::nullopt"})); return bbl::ir::make_object(bbl::ir::Shape::literal({"layer", "defaultBias", "enabled"}), {bbl::ir::box_engine<bbl::Sprite2DLayerHandle>(layer), bbl::ir::Value(${bias || "0.0"}), bbl::ir::Value(true)}); }(${layer})`,
+        value: true,
+        synchronous: true,
+    },
+    setSprite2DYSortHandleBias: {
+        features: ["sprite:2d", "sprite:2d-y-sort"],
+        parameters: [SPRITE_2D_HANDLE, { kind: "number", precision: "double" }],
+        required: 2,
+        spell: (engine, [handle, bias]) =>
+            sprite2DHandleCpp(
+                handle ?? "",
+                (layer, id) =>
+                    `bbl::set_sprite_2d_y_sort_bias_id(${engine}, ${layer}, ${id}, ${bias})`,
+            ),
+        synchronous: true,
+    },
+    clearSprite2DLayer: {
+        features: ["sprite:2d"],
+        parameters: [handle("sprite-layer")],
+        required: 1,
+        spell: (engine, [layer]) =>
+            `bbl::clear_sprite_2d_layer(${engine}, ${layer})`,
+        synchronous: true,
+    },
+    /** A standalone renderer's layer list, which its pass is rebuilt from (depth "none" only, `SPRITE_RENDERER_DEPTH_REFUSAL`). */
+    addSpriteRendererLayer: {
+        features: ["renderer:sprite"],
+        parameters: [handle("sprite-renderer"), handle("sprite-layer")],
+        required: 2,
+        spell: (engine, [renderer, layer]) =>
+            `bbl::add_sprite_renderer_layer(${engine}, ${renderer}, ${layer})`,
+        synchronous: true,
+    },
+    /** Whether the layer was the renderer's. */
+    removeSpriteRendererLayer: {
+        features: ["renderer:sprite"],
+        parameters: [handle("sprite-renderer"), handle("sprite-layer")],
+        required: 2,
+        spell: (engine, [renderer, layer]) =>
+            `bbl::ir::Value(bbl::remove_sprite_renderer_layer(${engine}, ${renderer}, ${layer}))`,
+        value: true,
+        synchronous: true,
+    },
+    /** Sprite frame animations stepped together; its options are not reached (`SPRITE_ANIMATION_MANAGER_OPTIONS_REFUSAL`). */
+    createSpriteAnimationManager: {
+        features: ["sprite:animation"],
+        parameters: [
+            {
+                kind: "bag",
+                spell: (options) =>
+                    (
+                        options.names ??
+                        options.fail(
+                            "its options are spelled from an object literal only.",
+                        )
+                    ).length > 0
+                        ? options.fail(SPRITE_ANIMATION_MANAGER_OPTIONS_REFUSAL)
+                        : "",
+            },
+        ],
+        required: 0,
+        spell: (engine) =>
+            `bbl::upstream::create_sprite_animation_manager(${engine})`,
+        result: "sprite-animation-manager",
+        synchronous: true,
+    },
+    playSprite2DAnimation: {
+        features: ["sprite:animation"],
+        parameters: spriteAnimationParameters(SPRITE_2D_HANDLE),
+        required: 6,
+        spell: (engine, [manager, handle, from, to, loop, delay, remove]) =>
+            sprite2DHandleCpp(handle ?? "", (layer, id) =>
+                spriteFrameAnimationCpp(
+                    engine,
+                    manager ?? "",
+                    `bbl::SpriteAnimationTarget{bbl::SpriteAnimationTargetKind::sprite_2d, ${layer}, ${id}, {}}`,
+                    [from, to, loop, delay, remove],
+                ),
+            ),
+        synchronous: true,
+    },
+    playBillboardSpriteAnimation: {
+        features: ["sprite:animation"],
+        parameters: spriteAnimationParameters(handle("billboard-sprite")),
+        required: 6,
+        spell: (engine, [manager, sprite, from, to, loop, delay, remove]) =>
+            spriteFrameAnimationCpp(
+                engine,
+                manager ?? "",
+                `bbl::SpriteAnimationTarget{bbl::SpriteAnimationTargetKind::billboard, {}, 0u, ${sprite}}`,
+                [from, to, loop, delay, remove],
+            ),
+        synchronous: true,
+    },
+    updateSpriteAnimationManager: {
+        features: ["sprite:animation"],
+        parameters: [
+            handle("sprite-animation-manager"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [manager, delta]) =>
+            `bbl::upstream::update_sprite_animation_manager(${engine}, ${manager}, ${delta})`,
+        synchronous: true,
+    },
+    addBillboardSprite: {
+        features: ["sprite:billboard"],
+        parameters: [
+            handle("billboard-system"),
+            {
+                kind: "bag",
+                spell: (props) =>
+                    billboardPropsFromBag(props, "addBillboardSprite"),
+            },
+        ],
+        required: 2,
+        spell: (engine, [system, props]) =>
+            `bbl::add_billboard_sprite(${engine}, ${system}, ${props})`,
+        result: "billboard-sprite",
+        synchronous: true,
+    },
+    /**
+     * `renderer._beforeUpdate.push(hook)`: the pin keeps a renderer's
+     * per-frame hooks in an ordinary array (`sprite-renderer.ts`), which
+     * `spriteRendererUpdate` runs before it reads its layers. No export
+     * names it: the engine stage rewrites the push to this operation
+     * (`spriteRendererHookPushes`), as the entry compiler recognizes it.
+     */
+    spriteRendererBeforeUpdate: {
+        features: [],
+        parameters: [handle("sprite-renderer"), { kind: "frame-callback" }],
+        required: 2,
+        spell: (engine, [renderer, hook]) =>
+            `bbl::sprite_renderer_before_update(${engine}, ${renderer}, ${hook})`,
         synchronous: true,
     },
     registerSpriteRenderer: {

@@ -219,6 +219,7 @@ import {
     SET_PARENT,
     CHILD_PUSH,
     SPRITE_DEPTH_HOST_REFUSAL,
+    SPRITE_RENDERER_DEPTH_REFUSAL,
     SCENE_REMOVAL,
     SCENE_SKELETON,
     rectAreaLightingCpp,
@@ -237,6 +238,7 @@ import {
 import { eventParameterUse, eventReaderRefusal } from "./event-records.js";
 import {
     engineCallName,
+    detachCall,
     generationValue,
     callbackFunction,
     engineConstantName,
@@ -256,6 +258,7 @@ import {
     isGeneratedGltfData,
     settledNullish,
     settledTest,
+    type KnownTruthiness,
     assignedValueRead,
     localCalledFunctions,
     nestedBlocks,
@@ -324,6 +327,12 @@ import {
     type EnvironmentLoadOptions,
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
+import {
+    PARTICLE_ALIVE_GUARD,
+    particleAliveGuardApplies,
+    recordParticleAliveGuard,
+    recordParticleBufferWrite,
+} from "../compiler/particle-buffer.js";
 import {
     LOCAL_CUBEMAP,
     localCubemapMaxCandidates,
@@ -459,10 +468,17 @@ import {
     LINE_SYSTEM_SHAPE,
     lineRowsCpp,
     lineSystemCreationCpp,
+    lineMaterialCreationCpp,
+    lineSystemUpdateCpp,
+    lineSystemOwnedOption,
+    lineSystemOwnedRefusal,
+    LINE_MATERIAL_OPTIONS,
+    LINE_MATERIAL_REFUSALS,
 } from "../compiler/intrinsics/line.js";
 import {
     lineMaterialPermutation,
     reachLineMaterialProgram,
+    lineMaterialOwnColor,
     type ReachedLineMaterial,
 } from "../compiler/line-material.js";
 import {
@@ -598,6 +614,11 @@ import {
     recordParticleBillboardSync,
     recordParticleBlendModes,
     recordParticleRegistration,
+    recordParticleSprite2D,
+    particleSprite2DCpp,
+    sprite2dDefaults,
+    SPRITE2D_OPTIONS,
+    type ParticleSprite2DOptions,
     recordParticleScalar,
     recordParticleStep,
     recordParticleTexture,
@@ -621,6 +642,7 @@ import type { StaticTextLayout } from "../pinned-text-data.js";
 import {
     isDeterministicRandomRead,
     recordDeterministicRandomArrow,
+    recordDeterministicRandomRestore,
 } from "../compiler/deterministic-random.js";
 import { libraryGlobal, libraryName } from "../compiler/symbols.js";
 import {
@@ -4590,6 +4612,36 @@ function reachOnce(
                 );
                 return undefined;
             }
+            // A frozen set's pure-2D binding, its options generation knows.
+            case "registerNodeParticleSet2D":
+            case "registerNodeParticleSet2DWithBlendModes": {
+                const set = args[1];
+                if (set?.kind !== "particle-set")
+                    return refuse(
+                        call.node,
+                        `${name} takes a set a node-particle build made.`,
+                    );
+                const { request, live } = recordParticleSprite2D(
+                    particleBake,
+                    set.set,
+                    name === "registerNodeParticleSet2DWithBlendModes",
+                    sprite2dKnownOptions(argument(call, 2)),
+                    call.node,
+                );
+                if (live)
+                    return refuse(
+                        call.node,
+                        "A pure-2D binding of a set the scene never stepped or froze simulates it natively with the pinned generator; that live set is not reached yet.",
+                    );
+                preparedCalls.set(call, (engine, operands) =>
+                    particleSprite2DCpp(
+                        engine,
+                        spelledOperand(call, name, operands)(0).cpp,
+                        request,
+                    ),
+                );
+                return undefined;
+            }
             case "createParticleBillboard": {
                 const [system] = args;
                 if (system?.kind !== "particle-system")
@@ -5906,7 +5958,7 @@ function reachOnce(
                     if (layer.depth !== "none")
                         refuse(
                             element.value.node,
-                            'SpriteRenderer layers require depth: "none"; attach depth-enabled layers to a scene.',
+                            SPRITE_RENDERER_DEPTH_REFUSAL,
                         );
                 }
                 // The entry compiler spells a literal colour the program
@@ -5917,6 +5969,20 @@ function reachOnce(
                     "A sprite clear colour generation does not know is not reached yet.",
                 );
                 sceneManifest.recordPureSpriteVertex();
+                return undefined;
+            }
+            // A standalone renderer's layer, one the reach knows created
+            // without depth.
+            case "addSpriteRendererLayer": {
+                const added = argument(call, 1);
+                const layer = added && expression(added);
+                if (!added || layer?.kind !== "sprite-layer")
+                    return refuse(
+                        added?.node ?? call.node,
+                        "A sprite renderer layer the engine reach does not know.",
+                    );
+                if (layer.depth !== "none")
+                    refuse(added.node, SPRITE_RENDERER_DEPTH_REFUSAL);
                 return undefined;
             }
             // A depth-hosted layer, one the reach knows created with a depth.
@@ -6181,6 +6247,20 @@ function reachOnce(
                 );
                 return { kind: "texture", storage: "file" };
             }
+            // The `.basis` file generation transcodes, packaged as the entry
+            // compiler's: `basis-loader.ts` sets the texture object's invertY.
+            case "loadBasisTexture2D": {
+                const { url } = knownString(call, 1, name);
+                const path = assetPathCpp(
+                    assetRegistry.registerAsset(url, "basis").output,
+                );
+                preparedCalls.set(call, (engine) =>
+                    compressedTextureLoadCpp(engine, [path], true),
+                );
+                const loaded: Reached = { kind: "texture", storage: "file" };
+                textureObjectFacts.set(loaded, { invertY: true });
+                return loaded;
+            }
             // A line system of polylines generation knows, drawn by the line
             // variant its flags settle.
             case "createLineSystem": {
@@ -6190,23 +6270,50 @@ function reachOnce(
                         call.node,
                         "createLineSystem's options are an object literal here.",
                     );
-                const system = lineSystemOptions(options);
-                checkLineThinInstanceFlags(
-                    system.flags.useThinInstances,
-                    system.flags.useThinInstanceColors,
-                    (message) => refuse(options.node, message),
+                const value = lineOptionValues(
+                    options,
+                    LINE_SYSTEM_OPTIONS,
+                    LINE_SYSTEM_SHAPE.supported,
                 );
+                const system = {
+                    name: lineName(options, value, LINE_SYSTEM_SHAPE.name),
+                    ...lineGeometry(options, value, LINE_SYSTEM_SHAPE.missing),
+                };
                 const context = { sceneManifest, fail: refuse };
-                const variant = reachLineMaterialProgram(
-                    context,
-                    call.node,
-                    system.flags,
-                );
-                sceneManifest.recordSceneMaterialSlot();
+                // A material the call passes owns every option but the
+                // geometry's; else the call's own flags make one, its
+                // vertex-colour fork the geometry's.
+                const supplied = objectField(options, "material");
+                const owned =
+                    supplied &&
+                    lineSystemOwnedOption([
+                        ...(objectFields(options)?.keys() ?? []),
+                    ]);
+                if (owned)
+                    return refuse(options.node, lineSystemOwnedRefusal(owned));
+                const material = supplied && boundValue(supplied);
+                const variantName = supplied
+                    ? material?.kind === "material" &&
+                      material.value.shaderVariant !== undefined
+                        ? material.value.shaderVariant
+                        : refuse(supplied.node, LINE_MATERIAL_REFUSALS.material)
+                    : undefined;
+                const variant =
+                    variantName === undefined
+                        ? reachLineMaterialProgram(context, call.node, {
+                              ...lineMaterialKnownFlags(options, value),
+                              useVertexColor: system.colors !== undefined,
+                          })
+                        : undefined;
+                if (variant) sceneManifest.recordSceneMaterialSlot();
                 checkLineSystemPermutation(
-                    lineMaterialPermutation(context, variant.name, call.node),
+                    lineMaterialPermutation(
+                        context,
+                        variantName ?? variant!.name,
+                        call.node,
+                    ),
                     system.colors !== undefined,
-                    (message) => refuse(options.node, message),
+                    (message) => refuse((supplied ?? options).node, message),
                 );
                 const sceneMeshIndex = sceneManifest.recordSceneMesh(
                     "from-data",
@@ -6216,7 +6323,7 @@ function reachOnce(
                         hasColors: system.colors !== undefined,
                     },
                 );
-                preparedCalls.set(call, (_engine, [engine]) => {
+                preparedCalls.set(call, (_engine, [engine, bag]) => {
                     const owner =
                         engine?.cpp ??
                         refuse(call.node, "createLineSystem takes its engine.");
@@ -6226,10 +6333,84 @@ function reachOnce(
                         lineRowsCpp("bbl::Vec3", system.lines),
                         system.colors &&
                             lineRowsCpp("bbl::Vec4", system.colors),
-                        `bbl::create_shader_material(${owner}, ${variant.id}u)`,
+                        variant
+                            ? lineMaterialCreationCpp(owner, variant.id)
+                            : (bag?.field?.("material")?.cpp ??
+                                  refuse(
+                                      call.node,
+                                      "A line system's material is not spelled here.",
+                                  )),
                     );
                 });
                 return { kind: "mesh", sceneMeshIndex };
+            }
+            // A line material of the permutation its flags settle; one
+            // whose colour differs from its program's registered one sets
+            // its own uniform, which is not reached yet.
+            case "createLineMaterial": {
+                const options = argument(call, 0);
+                if (options && unview(options).kind !== "object")
+                    return refuse(options.node, LINE_MATERIAL_REFUSALS.options);
+                const value = options
+                    ? lineOptionValues(
+                          options,
+                          LINE_MATERIAL_OPTIONS,
+                          LINE_MATERIAL_REFUSALS.options,
+                      )
+                    : () => undefined;
+                if (options) lineName(options, value, "");
+                const flags = lineMaterialKnownFlags(options ?? call, value);
+                sceneManifest.recordSceneMaterialSlot();
+                const context = { sceneManifest, fail: refuse };
+                const variant = reachLineMaterialProgram(
+                    context,
+                    call.node,
+                    flags,
+                );
+                if (
+                    lineMaterialOwnColor(
+                        context,
+                        variant.name,
+                        call.node,
+                        flags.color,
+                    )
+                )
+                    return refuse(
+                        call.node,
+                        "A line material whose colour differs from the one its program registered sets its own lineColor uniform, which is not reached yet.",
+                    );
+                preparedCalls.set(call, (engine) =>
+                    lineMaterialCreationCpp(engine, variant.id),
+                );
+                return {
+                    kind: "material",
+                    value: { kind: "material", cpp: "", shaderVariant: variant.name },
+                };
+            }
+            // A line system's geometry replaced, rows generation knows.
+            case "updateLineSystem": {
+                const options = argument(call, 2);
+                if (!options)
+                    return refuse(call.node, LINE_MATERIAL_REFUSALS.update);
+                const geometry = lineGeometry(
+                    options,
+                    lineOptionValues(
+                        options,
+                        ["lines", "colors"],
+                        LINE_MATERIAL_REFUSALS.update,
+                    ),
+                    "A line-system update requires its `lines`.",
+                );
+                preparedCalls.set(call, (engine, operands) =>
+                    lineSystemUpdateCpp(
+                        engine,
+                        spelledOperand(call, name, operands)(1).cpp,
+                        lineRowsCpp("bbl::Vec3", geometry.lines),
+                        geometry.colors &&
+                            lineRowsCpp("bbl::Vec4", geometry.colors),
+                    ),
+                );
+                return undefined;
             }
             // The pin's grid, folded from options generation knows.
             case "createGridMaterial": {
@@ -9410,6 +9591,48 @@ function reachOnce(
                     frameGraphTransmission(value);
                     return undefined;
                 }
+                // `system.buffer.<column>[<index>] = <value>`: a bake step.
+                const column =
+                    value.target.kind === "element"
+                        ? unview(value.target.object)
+                        : undefined;
+                const columnOwner =
+                    column?.kind === "property"
+                        ? particleBufferOwner(column.object)
+                        : undefined;
+                if (
+                    value.target.kind === "element" &&
+                    column?.kind === "property" &&
+                    columnOwner
+                ) {
+                    if (value.operator !== undefined)
+                        return refuse(
+                            value.node,
+                            "A particle column takes a plain assignment.",
+                        );
+                    const index = generationValue(value.target.index);
+                    const written = generationValue(value.value);
+                    if (
+                        recordParticleBufferWrite(
+                            particleBake,
+                            columnOwner,
+                            { name: column.name, node: column.node },
+                            {
+                                index:
+                                    typeof index === "number" ? index : undefined,
+                                node: value.target.index.node,
+                            },
+                            typeof written === "number" ? written : undefined,
+                            value.node,
+                        ) === "runtime"
+                    )
+                        return refuse(
+                            value.node,
+                            "A particle column written with a value the run computes, or after one, is not reached yet.",
+                        );
+                    generated.add(value);
+                    return undefined;
+                }
                 // `Math.random = <arrow>`: a frozen bake's seed, which
                 // generation runs before the steps after it; any other
                 // store of it is emission's to refuse.
@@ -9422,6 +9645,25 @@ function reachOnce(
                     ts.isPropertyAccessExpression(value.node.left) &&
                     isDeterministicRandomRead(randomContext, value.node.left)
                 ) {
+                    // `Math.random = original`: the generator a local saved
+                    // before the seed, which generation restores; the local
+                    // holds nothing at run time.
+                    const saved = unview(value.value);
+                    const original =
+                        saved.kind === "local" && !saved.local.reassigned
+                            ? localInitializer(saved.local)?.node
+                            : undefined;
+                    if (
+                        saved.kind === "local" &&
+                        original &&
+                        ts.isPropertyAccessExpression(original) &&
+                        isDeterministicRandomRead(randomContext, original)
+                    ) {
+                        recordDeterministicRandomRestore(randomContext);
+                        generationLocals.add(saved.local);
+                        generated.add(value);
+                        return undefined;
+                    }
                     recordDeterministicRandomArrow(
                         randomContext,
                         value.node,
@@ -9970,6 +10212,12 @@ function reachOnce(
                     return rebuilt && { kind: "expression", value: rebuilt };
                 }
                 if (each.kind === "loop" && unrolled.has(each)) return null;
+                if (each.kind === "if" && reachSettledTests.has(each)) {
+                    const branch = reachSettledTests.get(each)
+                        ? each.then
+                        : each.otherwise;
+                    return branch ? { kind: "block", body: branch } : null;
+                }
                 if (each.kind === "declare") {
                     if (generationLocals.has(each.local)) return null;
                     const rebuilt =
@@ -10093,14 +10341,89 @@ function reachOnce(
                 : stored,
         );
     };
+    /**
+     * A local's truthiness the reach settles: one bound to a node-particle
+     * set, its systems or one of them, which a build made (`settledTest`).
+     */
+    const madeTruthiness: KnownTruthiness = (local) => {
+        const reached = local.reassigned ? undefined : values.get(local);
+        return reached?.kind === "particle-set" ||
+            reached?.kind === "particle-systems" ||
+            reached?.kind === "particle-system"
+            ? true
+            : undefined;
+    };
+    /** The `if` statements a test only the reach settles decides (`madeTruthiness`), by the branch taken. */
+    const reachSettledTests = new Map<IrStatement, boolean>();
+    /** The frozen system a `<system>.buffer` read names. */
+    const particleBufferOwner = (
+        buffer: IrExpression,
+    ): { set: number; system: number } | undefined => {
+        const read = unview(buffer);
+        const system =
+            read.kind === "property" && read.name === "buffer"
+                ? boundValue(read.object)
+                : undefined;
+        return system?.kind === "particle-system"
+            ? { set: system.set, system: system.system }
+            : undefined;
+    };
+    /**
+     * `if (system.buffer.alive <op> <n>) throw new Error(...)`: the bake's
+     * live-count check (`recordParticleAliveGuard`); the statement runs
+     * nothing at run time.
+     */
+    const particleAliveGuard = (each: IrStatement & { kind: "if" }): boolean => {
+        const test = unview(each.test);
+        const alive = test.kind === "binary" ? unview(test.left) : undefined;
+        const owner =
+            alive?.kind === "property" && alive.name === "alive"
+                ? particleBufferOwner(alive.object)
+                : undefined;
+        if (
+            test.kind !== "binary" ||
+            !owner ||
+            !particleAliveGuardApplies(particleBake, owner)
+        )
+            return false;
+        if (test.operator !== "===" && test.operator !== "!==")
+            return refuse(each.test.node, PARTICLE_ALIVE_GUARD.operator);
+        const value = generationValue(test.right);
+        if (typeof value !== "number")
+            return refuse(test.right.node, PARTICLE_ALIVE_GUARD.value);
+        const [only, ...rest] = each.then.statements;
+        const thrown = only?.kind === "throw" ? unview(only.value) : undefined;
+        if (
+            rest.length > 0 ||
+            thrown?.kind !== "new-intrinsic" ||
+            thrown.name !== "Error"
+        )
+            return refuse(each.test.node, PARTICLE_ALIVE_GUARD.throws);
+        if (each.otherwise)
+            return refuse(each.test.node, PARTICLE_ALIVE_GUARD.otherwise);
+        recordParticleAliveGuard(particleBake, owner, test.operator, value);
+        return true;
+    };
     /** A statement in run order; a `return`'s value is what it returns. */
     const statement = (
         each: IrStatement,
     ): { returned: Reached | undefined } | undefined => {
+        if (each.kind === "if" && particleAliveGuard(each)) {
+            reachSettledTests.set(each, false);
+            return undefined;
+        }
         const taken =
             each.kind === "if"
-                ? settledTest(each.test, accessorReads)
+                ? settledTest(each.test, accessorReads, madeTruthiness)
                 : undefined;
+        // A test only what the reach made settles: the run never takes the
+        // other branch, which emission drops (`eraseGenerated`).
+        if (
+            each.kind === "if" &&
+            taken !== undefined &&
+            settledTest(each.test, accessorReads) === undefined
+        )
+            reachSettledTests.set(each, taken);
         if (each.kind === "expression") expression(each.value);
         else if (each.kind === "declare") {
             const reached = each.initializer && expression(each.initializer);
@@ -10302,6 +10625,8 @@ function reachOnce(
                 continue;
             const callback = argument(call, index);
             const fn = callback && callbackFunction(callback);
+            // The detach function an engine operation returns, natively a callback.
+            if (!fn && callback && detachCall(callback)) continue;
             if (!fn)
                 refuse(
                     callback?.node ?? call.node,
@@ -13121,45 +13446,44 @@ function engineOptions(options: IrExpression): {
 }
 
 /**
- * `createLineSystem`'s options, an object literal generation knows: its
- * mesh name, its rows of `{ x, y, z }` points and of `{ r, g, b, a }`
- * colours (one per point, as the pin checks), and its material's flags
- * through the pin's defaults (`lineMaterialFlags`'); a supplied
- * `material` is not reached yet.
+ * A line call's options, an object literal generation knows of the names
+ * `names` (`refusal` otherwise): each named one's generation value.
  */
-function lineSystemOptions(options: IrExpression): {
-    readonly name: string;
-    readonly lines: number[][][];
-    readonly colors?: number[][][];
-    readonly flags: ReachedLineMaterial & {
-        useThinInstances: boolean;
-        useThinInstanceColors: boolean;
-    };
-} {
+function lineOptionValues(
+    options: IrExpression,
+    names: readonly string[],
+    refusal: string,
+): (name: string) => GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined {
     const object = unview(options);
-    const names: readonly string[] = LINE_SYSTEM_OPTIONS;
     if (
         object.kind !== "object" ||
         object.layout.fields.some((field) => !names.includes(field.name))
     )
-        return refuse(options.node, LINE_SYSTEM_SHAPE.supported);
-    if (objectField(options, "material"))
-        refuse(
-            options.node,
-            "A line system given a material is not reached yet.",
-        );
-    const document = (name: string) => {
+        return refuse(options.node, refusal);
+    return (name) => {
         const field = objectField(options, name);
         return field ? generationDocument(field) : undefined;
     };
+}
+
+/**
+ * A line call's geometry: its rows of `{ x, y, z }` points (`missing`
+ * where it names none) and of `{ r, g, b, a }` colours, one per point, as
+ * the pin checks.
+ */
+function lineGeometry(
+    options: IrExpression,
+    value: ReturnType<typeof lineOptionValues>,
+    missing: string,
+): { readonly lines: number[][][]; readonly colors?: number[][][] } {
     const rows = (
         name: string,
         lanes: readonly string[],
     ): number[][][] | undefined => {
-        const value = document(name);
-        if (value === undefined) return undefined;
+        const known = value(name);
+        if (known === undefined) return undefined;
         const read = (
-            value === UNKNOWN_AT_GENERATION ? undefined : knownList(value)
+            known === UNKNOWN_AT_GENERATION ? undefined : knownList(known)
         )?.map((row) =>
             knownList(row)?.map((point) => recordLanes(point, lanes)),
         );
@@ -13173,13 +13497,11 @@ function lineSystemOptions(options: IrExpression): {
         )
             return refuse(
                 options.node,
-                `createLineSystem's ${name} are rows of { ${lanes.join(", ")} } generation knows here.`,
+                `A line call's ${name} are rows of { ${lanes.join(", ")} } generation knows here.`,
             );
         return read;
     };
-    const lines =
-        rows("lines", ["x", "y", "z"]) ??
-        refuse(options.node, LINE_SYSTEM_SHAPE.missing);
+    const lines = rows("lines", ["x", "y", "z"]) ?? refuse(options.node, missing);
     const colors = rows("colors", ["r", "g", "b", "a"]);
     if (colors) {
         if (colors.length !== lines.length)
@@ -13193,46 +13515,72 @@ function lineSystemOptions(options: IrExpression): {
                 "Line system data requires one color per point.",
             );
     }
+    return { lines, ...(colors ? { colors } : {}) };
+}
+
+/**
+ * A line material's flags through the pin's defaults (the entry compiler's
+ * `lineMaterialFlags`), its thin-instance pair checked; `options` is the
+ * call where it names none.
+ */
+function lineMaterialKnownFlags(
+    options: IrExpression,
+    value: ReturnType<typeof lineOptionValues>,
+): ReachedLineMaterial & {
+    useThinInstances: boolean;
+    useThinInstanceColors: boolean;
+} {
     const flag = (name: string, fallback: boolean): boolean => {
-        const value = document(name);
-        if (value === undefined) return fallback;
-        return typeof value === "boolean"
-            ? value
+        const known = value(name);
+        if (known === undefined) return fallback;
+        return typeof known === "boolean"
+            ? known
             : refuse(
                   options.node,
-                  `createLineSystem's ${name} is a boolean generation knows here.`,
+                  `A line material's ${name} is a boolean generation knows here.`,
               );
     };
-    const name = document("name");
-    if (name !== undefined && typeof name !== "string")
-        refuse(
-            options.node,
-            "createLineSystem's name is a string generation knows here.",
-        );
-    const color = document("color");
+    const color = value("color");
     const colorLanes =
-        color === undefined
-            ? undefined
-            : recordLanes(color, ["r", "g", "b", "a"]);
+        color === undefined ? undefined : recordLanes(color, ["r", "g", "b", "a"]);
     if (color !== undefined && !(colorLanes && isRgba(colorLanes)))
         refuse(
             options.node,
-            "createLineSystem's color is an { r, g, b, a } generation knows here.",
+            "A line material's color is an { r, g, b, a } generation knows here.",
         );
+    const useThinInstances = flag("useThinInstances", false);
+    const useThinInstanceColors = flag("useThinInstanceColors", false);
+    checkLineThinInstanceFlags(
+        useThinInstances,
+        useThinInstanceColors,
+        (message) => refuse(options.node, message),
+    );
     return {
-        name: typeof name === "string" ? name : LINE_SYSTEM_SHAPE.name,
-        lines,
-        ...(colors ? { colors } : {}),
-        flags: {
-            // createLineSystem infers the vertex-colour fork from the
-            // geometry rather than taking it as an option.
-            useVertexColor: colors !== undefined,
-            useVertexAlpha: flag("useVertexAlpha", true),
-            useThinInstances: flag("useThinInstances", false),
-            useThinInstanceColors: flag("useThinInstanceColors", false),
-            ...(colorLanes && isRgba(colorLanes) ? { color: colorLanes } : {}),
-        },
+        useVertexColor: flag("useVertexColor", false),
+        useVertexAlpha: flag("useVertexAlpha", true),
+        useThinInstances,
+        useThinInstanceColors,
+        ...(colorLanes && isRgba(colorLanes) ? { color: colorLanes } : {}),
+        ...(value("depthWrite") === undefined
+            ? {}
+            : { depthWrite: flag("depthWrite", true) }),
     };
+}
+
+/** A line call's `name`, a string generation knows, else `fallback`. */
+function lineName(
+    options: IrExpression,
+    value: ReturnType<typeof lineOptionValues>,
+    fallback: string,
+): string {
+    const name = value("name");
+    if (name === undefined) return fallback;
+    return typeof name === "string"
+        ? name
+        : refuse(
+              options.node,
+              "A line call's name is a string generation knows here.",
+          );
 }
 
 /** A record's numbers at `lanes`, in order, where generation knows each; undefined otherwise. */
@@ -13607,6 +13955,68 @@ function animationDocument(
 }
 
 /** An object literal's value generation knows. */
+/**
+ * A pure-2D binding's options as generation knows them (`SPRITE2D_OPTIONS`),
+ * over the pin's defaults; an origin the run computes refuses.
+ */
+function sprite2dKnownOptions(
+    options: IrExpression | undefined,
+): ParticleSprite2DOptions {
+    const resolved: ParticleSprite2DOptions = sprite2dDefaults();
+    if (!options) return resolved;
+    const known = generationValue(options);
+    const fail = (message: string): never => refuse(options.node, message);
+    const record = (
+        value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+        keys: readonly string[],
+        refusal: string,
+    ): { readonly [key: string]: GenerationValue } =>
+        isKnownRecord(value) && Object.keys(value).every((key) => keys.includes(key))
+            ? value
+            : fail(refusal);
+    const bag = record(known, SPRITE2D_OPTIONS.keys, SPRITE2D_OPTIONS.keysRefusal);
+    const typed = <T,>(
+        value: GenerationValue,
+        test: (each: GenerationValue) => each is T & GenerationValue,
+        what: string,
+    ): T | undefined =>
+        value === undefined
+            ? undefined
+            : test(value)
+              ? value
+              : fail(`A pure-2D node-particle binding's ${what} is a value generation knows.`);
+    const isBoolean = (each: GenerationValue): each is boolean =>
+        typeof each === "boolean";
+    const isNumber = (each: GenerationValue): each is number =>
+        typeof each === "number";
+    const isPair = (each: GenerationValue): each is readonly [number, number] =>
+        isGenerationList(each) && each.length === 2 && each.every(isNumber);
+    const autoStart = typed(bag["autoStart"], isBoolean, "autoStart");
+    const invertY = typed(bag["invertY"], isBoolean, "invertY");
+    const pixelsPerUnit = typed(bag["pixelsPerUnit"], isNumber, "pixelsPerUnit");
+    const originPx = typed(bag["originPx"], isPair, "originPx");
+    const layer =
+        bag["layer"] === undefined
+            ? {}
+            : record(
+                  bag["layer"],
+                  SPRITE2D_OPTIONS.layerKeys,
+                  SPRITE2D_OPTIONS.layerKeysRefusal,
+              );
+    const opacity = typed(layer["opacity"], isNumber, "layer opacity");
+    const visible = typed(layer["visible"], isBoolean, "layer visible");
+    const order = typed(layer["order"], isNumber, "layer order");
+    return {
+        autoStart: autoStart ?? resolved.autoStart,
+        invertY: invertY ?? resolved.invertY,
+        pixelsPerUnit: pixelsPerUnit ?? resolved.pixelsPerUnit,
+        originPx: originPx ?? resolved.originPx,
+        ...(opacity === undefined ? {} : { opacity }),
+        ...(visible === undefined ? {} : { visible }),
+        ...(order === undefined ? {} : { order }),
+    };
+}
+
 /** A value generation knows as a local cubemap's plan packs it (finite numbers, strings, booleans, lists and records of them). */
 function generationJson(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,

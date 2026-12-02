@@ -321,6 +321,10 @@ const resourceValues = {
         cppType: "bbl::PropertyAnimationManager",
         pinnedType: "AnimationManager",
     },
+    "sprite-animation-manager": {
+        cppType: "bbl::SpriteAnimationManagerHandle",
+        pinnedType: "SpriteAnimationManager",
+    },
     surface: { cppType: "bbl::Surface", pinnedType: "SurfaceContext" },
     "gpu-picker": { cppType: "bbl::GpuPickerHandle", pinnedType: "GpuPicker" },
     "navigation-crowd": {

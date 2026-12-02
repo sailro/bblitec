@@ -36,6 +36,34 @@ function pureStringCall(value: IrExpression): boolean {
     );
 }
 
+/** The library functions of numbers that read nothing but their arguments; every `Math` member but `random` too. */
+const PURE_NUMBER_FUNCTIONS: ReadonlySet<string> = new Set([
+    "Number",
+    "Number.isFinite",
+    "Number.isNaN",
+    "Number.isInteger",
+    "parseFloat",
+    "parseInt",
+]);
+
+/** A call of a pure number function (`PURE_NUMBER_FUNCTIONS`), its arguments primitives, whose conversions run no code. */
+function pureNumberCall(value: IrExpression): boolean {
+    if (
+        value.kind !== "call" ||
+        value.callee.kind !== "intrinsic" ||
+        value.callee.receiver !== undefined
+    )
+        return false;
+    const name = value.callee.name;
+    return (
+        (PURE_NUMBER_FUNCTIONS.has(name) ||
+            (name.startsWith("Math.") && name !== "Math.random")) &&
+        value.arguments.every(
+            (argument) => !argument.spread && primitive(argument.value),
+        )
+    );
+}
+
 /**
  * Whether the program defines accessors (an object literal's or a
  * class's): where it does, a property read may run a getter's code.
@@ -79,7 +107,8 @@ export function hasEffects(expression: IrExpression, reads: boolean): boolean {
                 // A module's evaluation runs its top level.
                 "dynamic-import",
             ].includes(value.kind) &&
-                !pureStringCall(value)) ||
+                !pureStringCall(value) &&
+                !pureNumberCall(value)) ||
             (reads &&
                 ["property", "element", "super-property"].includes(value.kind))
         )

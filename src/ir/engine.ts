@@ -77,6 +77,7 @@ import type {
 } from "./model.js";
 import { rewriteFunction, rewriter, walkFunction, walker } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
+import { pinnedResourceValueKind } from "../compiler/data-types/pinned-handles.js";
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import {
     foldedSearchParamGet,
@@ -251,6 +252,7 @@ export function engineStage(
         };
     }
     foldPinnedConstants(program, checker);
+    spriteRendererHookPushes(program, checker);
     hoistEngineArguments(program);
     // Before the awaits settle: a fetch it folds awaits nothing any more,
     // nor does a branch generation does not take (a debug import).
@@ -2979,6 +2981,59 @@ function foldPinnedConstants(
 }
 
 /**
+ * A statement pushing a hook onto a sprite renderer's own per-frame list
+ * (`renderer._beforeUpdate.push(hook)`): the engine operation that
+ * installs it (`spriteRendererBeforeUpdate`). A push whose length is
+ * read stays a push of the list, which the engine does not hold.
+ */
+function spriteRendererHookPushes(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            const push =
+                statement.kind === "expression" ? statement.value : undefined;
+            // The list's `push`, a method of the pin's field.
+            const hooks =
+                push?.kind === "call" &&
+                push.callee.kind === "method" &&
+                push.callee.name === "push" &&
+                !push.callee.optional
+                    ? unview(push.callee.receiver)
+                    : undefined;
+            const [hook, ...others] =
+                push?.kind === "call" ? push.arguments : [];
+            if (
+                push?.kind !== "call" ||
+                hooks?.kind !== "property" ||
+                hooks.name !== "_beforeUpdate" ||
+                pinnedResourceValueKind(hooks.object.type) !==
+                    "sprite-renderer" ||
+                !hook ||
+                hook.spread ||
+                others.length > 0
+            )
+                return undefined;
+            return {
+                kind: "expression",
+                value: {
+                    kind: "call",
+                    node: push.node,
+                    type: checker.getVoidType(),
+                    callee: {
+                        kind: "intrinsic",
+                        name: `${PINNED_PACKAGE}#spriteRendererBeforeUpdate`,
+                        optional: false,
+                    },
+                    arguments: [{ value: hooks.object, spread: false }, hook],
+                    optional: false,
+                },
+            };
+        });
+}
+
+/**
  * Reads the page's `location` as the values generation knows (the
  * deployment's, `deploymentLocation`), as the entry compiler folds them.
  */
@@ -3132,22 +3187,32 @@ function generationTruthy(value: GenerationValue): boolean {
 export function settledTest(
     test: IrExpression,
     reads: boolean,
+    known?: KnownTruthiness,
 ): boolean | undefined {
     if (hasEffects(test, reads)) return undefined;
-    return settledTruthiness(test);
+    return settledTruthiness(test, new Set(), known);
 }
+
+/** What a caller knows of a local's truthiness that generation does not (the engine reach's made objects). */
+export type KnownTruthiness = (local: IrLocal) => boolean | undefined;
 
 /**
  * Whether a value is truthy where generation settles that, though not
  * always the value itself: an engine object an operation made, an object,
- * array or function literal whatever its members, a never-reassigned local
- * through its initializer, and `!`, `&&`, `||`, `??` and a conditional over
+ * array or function literal whatever its members, a local `known` answers
+ * for, a never-reassigned local through its initializer, and `!`, `&&`,
+ * `||`, `??` and a conditional over
  * such operands.
  */
 function settledTruthiness(
     expression: IrExpression,
     seen: ReadonlySet<IrLocal> = new Set(),
+    known?: KnownTruthiness,
 ): boolean | undefined {
+    const settle = (
+        each: IrExpression,
+        within: ReadonlySet<IrLocal> = seen,
+    ): boolean | undefined => settledTruthiness(each, within, known);
     const value = generationValue(expression);
     if (value !== UNKNOWN_AT_GENERATION) return generationTruthy(value);
     if (madeEngineObject(expression)) return true;
@@ -3158,26 +3223,25 @@ function settledTruthiness(
         case "closure":
             return true;
         case "local": {
+            const answered = known?.(read.local);
+            if (answered !== undefined) return answered;
             const initializer = localInitializers.get(read.local);
             if (read.local.reassigned || seen.has(read.local) || !initializer)
                 return undefined;
-            return settledTruthiness(
-                initializer,
-                new Set([...seen, read.local]),
-            );
+            return settle(initializer, new Set([...seen, read.local]));
         }
         case "unary": {
             const operand =
                 read.operator === "!"
-                    ? settledTruthiness(read.operand, seen)
+                    ? settle(read.operand)
                     : undefined;
             return operand === undefined ? undefined : !operand;
         }
         case "conditional": {
-            const test = settledTruthiness(read.test, seen);
+            const test = settle(read.test);
             return test === undefined
                 ? undefined
-                : settledTruthiness(test ? read.then : read.otherwise, seen);
+                : settle(test ? read.then : read.otherwise);
         }
         // A program function's result where its body declares and evaluates,
         // then returns one value: that value's.
@@ -3186,18 +3250,19 @@ function settledTruthiness(
             const shape = fn && !fn.async && !fn.generator && returnedLast(fn);
             return shape &&
                 shape.before.every(
-                    (each) => each.kind === "declare" || each.kind === "expression",
+                    (each) =>
+                        each.kind === "declare" || each.kind === "expression",
                 )
-                ? settledTruthiness(shape.returned, seen)
+                ? settle(shape.returned)
                 : undefined;
         }
         case "logical": {
             if (read.operator === "??") return undefined;
-            const left = settledTruthiness(read.left, seen);
+            const left = settle(read.left);
             if (left === undefined) return undefined;
             return left === (read.operator === "||")
                 ? left
-                : settledTruthiness(read.right, seen);
+                : settle(read.right);
         }
         default:
             return undefined;
@@ -3572,6 +3637,12 @@ export function engineCallName(expression: IrExpression): string | undefined {
         PINNED_SUBPATH_OPERATIONS.has(expression.callee.name)
         ? name
         : undefined;
+}
+
+/** Whether a value is the call of an engine operation returning its detach function (`EngineOperation.detach`). */
+export function detachCall(value: IrExpression): boolean {
+    const name = engineCallName(unview(value));
+    return name !== undefined && engineOperation(name)?.detach === true;
 }
 
 /** The pinned export an engine constant reads (`spriteBlendAlpha`), or undefined for any other expression. */
